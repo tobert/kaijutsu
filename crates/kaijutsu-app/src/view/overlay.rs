@@ -144,9 +144,16 @@ pub fn spawn_input_overlay(
 // ANIMATION SYSTEMS
 // ============================================================================
 
-/// Update summon animation state when focus changes.
-pub fn update_summon_animation(focus: Res<FocusArea>, mut summon: ResMut<OverlaySummonState>) {
-    let should_show = matches!(*focus, FocusArea::Compose);
+/// Update summon animation state when focus or surface changes.
+///
+/// Only shows the floating chat overlay when `ActiveSurface::Chat` + `FocusArea::Compose`.
+/// Shell surface uses the bottom dock instead.
+pub fn update_summon_animation(
+    focus: Res<FocusArea>,
+    surface: Res<crate::input::focus::ActiveSurface>,
+    mut summon: ResMut<OverlaySummonState>,
+) {
+    let should_show = matches!(*focus, FocusArea::Compose) && !surface.is_shell();
     if summon.target_visible != should_show {
         summon.target_visible = should_show;
         summon.animating = true;
