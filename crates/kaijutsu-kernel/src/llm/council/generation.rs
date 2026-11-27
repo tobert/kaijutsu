@@ -120,46 +120,30 @@ impl Client {
 
         let mut decisions = Vec::new();
         let mut ride_spec = None;
-        use crate::vfs::VfsOps as _;
         if opts.ride_vibe && identity.has(Capability::Ride) {
-            let vibe_path = kaijutsu_types::paths::config_path("council/vibe.json");
-            let mut vibe_bytes = None;
-            if let Some(vfs) = &opts.vfs {
-                match vfs.read_all(std::path::Path::new(&vibe_path)).await {
-                    Ok(b) => vibe_bytes = Some(b),
-                    Err(e) if e.is_not_found() => {
-                        let config_root = std::path::Path::new(kaijutsu_types::paths::CONFIG_ROOT);
-                        if vfs.read_all(config_root).await.is_ok() || vfs.readdir(config_root).await.is_ok() {
-                            // /config/kernel mounted, operator deleted vibe.json -> skip riding
-                        } else {
-                            vibe_bytes = Some(crate::config_seed::DEFAULT_COUNCIL_VIBE.as_bytes().to_vec());
+            let path = kaijutsu_types::paths::config_path(crate::council::decisions_judge::VIBE_SPEC_PATH);
+            if let Some(text) = crate::council::decisions_judge::load_vibe_spec_json(opts.vfs.as_deref()).await {
+                match serde_json::from_str::<serde_json::Value>(&text)
+                    .map_err(|e| format!("invalid JSON: {e}"))
+                    .and_then(|val| {
+                        gogi_proto::spec::parse_spec(&val, &gogi_proto::spec::SpecRules::default())
+                            .map_err(|e| format!("invalid council spec: {e:?}"))
+                    }) {
+                    Ok(spec) => match self.ensure_spec(&turn, &spec).await {
+                        Ok(_) => {
+                            decisions.push(gogi_proto::generation::RidingDecision {
+                                spec_id: spec.id(),
+                                ask: None,
+                                when: gogi_proto::generation::RideWhen::After,
+                            });
+                            ride_spec = Some(spec);
                         }
-                    }
-                    Err(e) => {
-                        tracing::warn!("failed to read council/vibe.json: {e}");
-                    }
-                }
-            } else {
-                vibe_bytes = Some(crate::config_seed::DEFAULT_COUNCIL_VIBE.as_bytes().to_vec());
-            }
-
-            if let Some(bytes) = vibe_bytes {
-                if let Ok(text) = String::from_utf8(bytes) {
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-                        match gogi_proto::spec::parse_spec(&val, &gogi_proto::spec::SpecRules::default()) {
-                            Ok(spec) => {
-                                self.ensure_spec(&turn, &spec).await.map_err(|(_, e)| e)?;
-                                decisions.push(gogi_proto::generation::RidingDecision {
-                                    spec_id: spec.id(),
-                                    ask: None,
-                                    when: gogi_proto::generation::RideWhen::After,
-                                });
-                                ride_spec = Some(spec);
-                            }
-                            Err(e) => {
-                                tracing::warn!("failed to parse council/vibe.json spec: {e:?}");
-                            }
+                        Err((_, e)) => {
+                            tracing::warn!(path = %path, error = %e, "vibe spec registration failed; the turn runs without riding");
                         }
+                    },
+                    Err(why) => {
+                        tracing::warn!(path = %path, error = %why, "ignoring invalid vibe spec; the turn runs without riding");
                     }
                 }
             }
