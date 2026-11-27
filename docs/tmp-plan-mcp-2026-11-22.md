@@ -8,7 +8,7 @@ Target SDK: `rmcp 3.11.0` (MCP `2026-07-28`, backward-compatible with `2025-11-2
 
 1. **Architecture (Option A):** `kaijutsu-mcp` remains the standalone MCP bridge over SSH to `kaijutsu-server`. SSH stays Kaijutsu's boundary.
 2. **Subscriptions first, hooks as fallback:** Implement MCP `2026-07-28` `subscriptions/listen` with coalesced drift and event delivery for capable clients (including future cross-kernel MCP communication). Keep lifecycle hooks as the fallback when a client (Claude Code, Antigravity) does not maintain a `subscriptions/listen` stream, and suppress hook drift injection when a live subscription already covers that context's drift.
-3. **Service mode (UDS + optional loopback HTTP):** Allow `kaijutsu-mcp` to run as a long-lived service listening on a Unix domain socket (`--listen-unix`) and/or loopback HTTP (`--listen-http`), while keeping stdio as the default when neither flag is set. Mount `POST /hook` on the same router so hooks talk to the service instead of per-PID sockets.
+3. **Service mode (deleted):** `kaijutsu-mcp` once ran as a long-lived Streamable HTTP service (`--listen-unix`, `--listen-http`, `POST /hook`). It was deleted: a shared service would have to proxy one kernel connection per agent session, and nothing configured it. Stdio is the one path: one agent session, one process, one context, with hooks on the per-process `hook-{pid}.sock`.
 4. **Antigravity (`agy`) support:** `agy` supports Stdio + Streamable HTTP (`url`) and `hooks.json` lifecycle hooks (camelCase JSON). Add `NativeHookSource::Antigravity` so `agy` gets hook mirroring and drift injection too.
 5. **Elicitation & MRTR:** Support protocol-aware elicitation (`InputRequiredResult` on `2026-07-28+`, `peer.elicit` on `2025-11-25`), and wire `create_elicitation` on the `kaijutsu-kernel` broker client.
 6. **Tasks & cancellation:** Wire `rmcp::task_manager::TaskManager` (SEP-2663) and real `on_cancelled` handling.
@@ -36,7 +36,7 @@ Target SDK: `rmcp 3.11.0` (MCP `2026-07-28`, backward-compatible with `2025-11-2
   - [x] TDD tests: in-memory `rmcp` `2026-07-28` client subscribing via `subscriptions/listen`, receiving coalesced `notifications/resources/updated`, and reading `/events`, `/turns`, and `/drift`.
 
 ### Slice 3 — `kaijutsu-mcp` Service Mode (UDS + Loopback HTTP), Unified `/hook`, & `agy` Hook Adapter
-- Status: **Merged** (`mcp-slice3-service-mode`, `5d29e5f0`)
+- Status: **Merged; the service mode, `/hook` HTTP endpoint, and HTTP-over-UDS hook client were deleted afterward. The `agy` adapter and drift suppression remain.** (`mcp-slice3-service-mode`, `5d29e5f0`)
 - Scope (`crates/kaijutsu-mcp`):
   - [x] Enable `transport-streamable-http-server` on `rmcp` in `kaijutsu-mcp`.
   - [x] Add `--listen-unix <path>` and `--listen-http <addr>` flags (stdio remains default).

@@ -71,14 +71,9 @@ fn assert_result(response: &Value, key: &str) {
 
 /// Claude Code's connect, byte-for-byte in method, id, and params shape.
 ///
-/// Ignored: rmcp 3.4.0 locks the session to the inline lifecycle on a
-/// discover opener, which modelcontextprotocol/rust-sdk#1248 fixes and no
-/// release carries yet. Claude Code sends this pipelined sequence only when
-/// its discover probe times out, and `tests/mcp_startup.rs` holds startup
-/// work behind the handshake so ours does not. Remove the ignore once an rmcp
-/// release passes it.
+/// Claude Code sends this pipelined sequence when its discover probe times
+/// out; `tests/mcp_startup.rs` holds startup work behind the handshake.
 #[tokio::test]
-#[ignore = "needs rmcp with rust-sdk#1248 (discover opener stays bootstrap-neutral)"]
 async fn claude_codes_pipelined_discover_then_initialize_lists_everything() {
     let client_info = json!({
         "name": "claude-code", "title": "Claude Code", "version": "2.1.278",
