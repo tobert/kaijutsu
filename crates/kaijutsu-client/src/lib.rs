@@ -22,6 +22,7 @@ mod ledger_wire;
 pub mod midi_exchange;
 mod outbox_error;
 pub mod rank;
+pub mod rehydrate;
 pub mod rpc;
 pub mod sftp;
 pub mod share_server;
@@ -53,6 +54,7 @@ pub use context_feed::{
 pub use context_create::{CreateContextError, CreatedContext, ParentChoice, ParentSource, archive_runs_from, choose_parent, context_archive_argv, context_create_argv, context_create_argv_under, context_id_from_create_result, live_mcp_hub};
 pub use shell_toggle::{ShellToggle, shell_label, shell_toggle};
 pub use document_store::{DocumentEntry, DocumentStore, FeedSignal};
+pub use rehydrate::{RehydrateKind, RehydrateRequest, RehydrateTracker};
 pub use draft_outbox::{DraftEdit, DraftOutbox, DraftSink};
 pub use editor_outbox::{EditorOutbox, EditorSink};
 pub use colon::vi_statement;

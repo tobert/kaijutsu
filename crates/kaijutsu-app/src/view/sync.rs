@@ -18,8 +18,13 @@ use crate::cell::{
 };
 use crate::connection::{RpcResultMessage, ServerEventMessage};
 use crate::ui::screen::Screen;
-use kaijutsu_client::{ServerEvent, follow_target};
+use kaijutsu_client::{RehydrateKind, RehydrateRequest, RehydrateTracker, ServerEvent, follow_target};
 use kaijutsu_types::{ContextId, PrincipalId};
+
+/// Which change-feed recoveries are in flight or waiting to retry
+/// (`kaijutsu_client::RehydrateTracker`).
+#[derive(Resource, Default)]
+pub struct RehydrateState(pub RehydrateTracker);
 
 /// The `Screen` a *landed* context switch should reveal, or `None` if the
 /// current screen already shows the active context.
@@ -101,6 +106,7 @@ pub fn handle_block_events(
 pub fn drain_context_hydrations(
     channel: Res<crate::connection::ContextHydrationChannel>,
     mut doc_cache: ResMut<crate::cell::DocumentCache>,
+    mut rehydrates: ResMut<RehydrateState>,
 ) {
     use crate::connection::ContextHydration;
     for item in channel.drain() {
@@ -133,19 +139,27 @@ pub fn drain_context_hydrations(
                 blocks,
                 version,
             } => match doc_cache.apply_snapshot_for_epoch(context_id, epoch, blocks, version) {
-                Ok(true) => info!("Cache: re-hydrated snapshot for {} (version {})", context_id, version),
+                Ok(true) => {
+                    rehydrates.0.finished(context_id, epoch);
+                    info!("Cache: re-hydrated snapshot for {} (version {})", context_id, version);
+                }
                 Ok(false) => debug!(
                     "Cache: rejected obsolete snapshot for {} (epoch {}, version {})",
                     context_id, epoch, version
                 ),
-                Err(e) => error!("Cache: snapshot apply error for {}: {}", context_id, e),
+                Err(e) => {
+                    error!("Cache: snapshot apply error for {}: {}", context_id, e);
+                    rehydrates.0.failed(context_id, epoch, std::time::Instant::now());
+                }
             },
+            ContextHydration::RehydrateFailed { context_id, epoch } => {
+                rehydrates.0.failed(context_id, epoch, std::time::Instant::now());
+            }
             ContextHydration::JoinFailed { context_id } => {
                 // The initial subscribe+hydrate failed — start an empty,
-                // unfed mirror so the view has something to render. Nothing
-                // will fill it further until the user switches away and back
-                // (respawning the actor); there is no poll-driven staleness
-                // fallback any more, the feed itself is the recovery path.
+                // unfed mirror so the view has something to render.
+                // `retry_rehydrates` finds an entry with no feed and
+                // subscribes and hydrates it again, with backoff.
                 if !doc_cache.contains(context_id) {
                     doc_cache.install(
                         context_id,
@@ -170,90 +184,107 @@ pub fn drain_context_feeds(
     mut doc_cache: ResMut<crate::cell::DocumentCache>,
     actor: Option<Res<crate::connection::RpcActor>>,
     hydration_channel: Res<crate::connection::ContextHydrationChannel>,
+    mut rehydrates: ResMut<RehydrateState>,
 ) {
     let signals = doc_cache.drain_feeds();
-    if signals.is_empty() {
-        return;
-    }
-    let Some(ref actor) = actor else {
-        // No actor to re-hydrate with — the signals still applied locally
-        // (mirrors already switched to buffering by `drain_feeds`); recovery
-        // resumes once an actor exists again.
-        return;
-    };
+    let now = std::time::Instant::now();
 
     for (context_id, signal) in signals {
-        match signal {
-            kaijutsu_client::FeedSignal::Updated => {}
+        let (epoch, kind) = match signal {
+            kaijutsu_client::FeedSignal::Updated => continue,
             kaijutsu_client::FeedSignal::Desynced { error: e, epoch } => {
                 error!(
                     "context mirror desynced for {}: {} — re-hydrating from a fresh snapshot",
                     context_id, e
                 );
-                spawn_snapshot_refetch(&actor.handle, context_id, epoch, &hydration_channel);
+                (epoch, RehydrateKind::Snapshot)
             }
             kaijutsu_client::FeedSignal::Resubscribed { epoch } => {
                 trace!("context {} resubscribed — re-hydrating from a fresh snapshot", context_id);
-                spawn_snapshot_refetch(&actor.handle, context_id, epoch, &hydration_channel);
+                (epoch, RehydrateKind::Snapshot)
             }
             kaijutsu_client::FeedSignal::Terminated { epoch } => {
                 warn!("context {} feed terminated — re-subscribing and re-hydrating", context_id);
-                spawn_full_rehydrate(&actor.handle, context_id, epoch, &hydration_channel);
+                (epoch, RehydrateKind::Full)
             }
+        };
+        match actor.as_ref() {
+            Some(actor) => {
+                rehydrates.0.begin(context_id, epoch, kind);
+                spawn_rehydrate(
+                    &actor.handle,
+                    RehydrateRequest { context_id, epoch, kind },
+                    &hydration_channel,
+                );
+            }
+            // No connection to recover on: the mirror is already buffering,
+            // so queue the recovery for `retry_rehydrates`.
+            None => rehydrates.0.defer(context_id, epoch, kind, now),
         }
     }
 }
 
-/// The `Resubscribed`/`Desynced` recovery: the existing feed receiver is
-/// still good, so only a fresh snapshot is needed.
-fn spawn_snapshot_refetch(
-    handle: &kaijutsu_client::ActorHandle,
-    context_id: ContextId,
-    epoch: u64,
-    hydration_channel: &crate::connection::ContextHydrationChannel,
+/// Start the recoveries the tracker has due: retries whose backoff elapsed,
+/// deferred recoveries that had no connection, and entries with no feed that
+/// nothing is recovering (a failed first join, or a failed `Terminated`
+/// recovery).
+pub fn retry_rehydrates(
+    doc_cache: Res<crate::cell::DocumentCache>,
+    actor: Option<Res<crate::connection::RpcActor>>,
+    hydration_channel: Res<crate::connection::ContextHydrationChannel>,
+    mut rehydrates: ResMut<RehydrateState>,
 ) {
-    let handle = handle.clone();
-    let tx = hydration_channel.sender();
-    bevy::tasks::IoTaskPool::get()
-        .spawn(async move {
-            match handle.fetch_context_snapshot(context_id).await {
-                Ok((blocks, version)) => {
-                    let _ = tx.send(crate::connection::ContextHydration::Snapshot {
-                        context_id,
-                        epoch,
-                        blocks,
-                        version,
-                    });
-                }
-                Err(e) => log::warn!("re-hydrate snapshot fetch failed for {}: {}", context_id, e),
-            }
-        })
-        .detach();
+    let Some(actor) = actor else {
+        return;
+    };
+    for request in rehydrates.0.poll(&doc_cache.0, std::time::Instant::now()) {
+        info!("context {} recovery ({:?}) starting", request.context_id, request.kind);
+        spawn_rehydrate(&actor.handle, request, &hydration_channel);
+    }
 }
 
-/// The `Terminated` recovery: the receiver is spent, so subscribe from
-/// scratch and hydrate a brand-new mirror over the new receiver.
-fn spawn_full_rehydrate(
+/// Run one recovery in the background and report its result on the
+/// hydration channel. `Snapshot` keeps the existing feed receiver and only
+/// fetches a snapshot; `Full` subscribes from scratch and hydrates a
+/// brand-new mirror over the new receiver. A failure is reported as
+/// `RehydrateFailed` so `drain_context_hydrations` can schedule the retry.
+fn spawn_rehydrate(
     handle: &kaijutsu_client::ActorHandle,
-    context_id: ContextId,
-    epoch: u64,
+    request: RehydrateRequest,
     hydration_channel: &crate::connection::ContextHydrationChannel,
 ) {
+    let RehydrateRequest { context_id, epoch, kind } = request;
     let handle = handle.clone();
     let tx = hydration_channel.sender();
     bevy::tasks::IoTaskPool::get()
         .spawn(async move {
-            match handle.hydrate_context(context_id).await {
-                Ok((mirror, feed)) => {
-                    let _ = tx.send(crate::connection::ContextHydration::Joined {
-                        context_id,
-                        expected_epoch: Some(epoch),
-                        mirror,
-                        feed,
-                    });
+            let result = match kind {
+                RehydrateKind::Snapshot => {
+                    handle.fetch_context_snapshot(context_id).await.map(|(blocks, version)| {
+                        crate::connection::ContextHydration::Snapshot {
+                            context_id,
+                            epoch,
+                            blocks,
+                            version,
+                        }
+                    }).map_err(|e| e.to_string())
                 }
-                Err(e) => log::warn!("re-subscribe+hydrate failed for {}: {}", context_id, e),
-            }
+                RehydrateKind::Full => {
+                    handle.hydrate_context(context_id).await.map(|(mirror, feed)| {
+                        crate::connection::ContextHydration::Joined {
+                            context_id,
+                            expected_epoch: Some(epoch),
+                            mirror,
+                            feed,
+                        }
+                    }).map_err(|e| e.to_string())
+                }
+            };
+            let message = result.unwrap_or_else(|e| {
+                log::warn!("{kind:?} recovery failed for {context_id}: {e}");
+                crate::connection::ContextHydration::RehydrateFailed { context_id, epoch }
+            });
+            let _ = tx.send(message);
         })
         .detach();
 }

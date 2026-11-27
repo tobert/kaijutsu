@@ -61,6 +61,32 @@ const FEED_BATCH_MAX: usize = 512;
 /// How long the observer has to accept one delivery.
 const FEED_CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Start one context's feed: subscribe to the bus now, run the feed when the
+/// returned future is polled.
+///
+/// The subscription exists when this function returns, so every event
+/// published after the caller's reply reaches the feed even if the future is
+/// spawned and first polled later. A client's snapshot read follows the reply;
+/// subscribing inside the future would leave a window where an event is in
+/// neither the snapshot nor the feed.
+pub(crate) fn start_context_feed(
+    observer: context_observer::Client,
+    context_id: ContextId,
+    block_flows: &kaijutsu_kernel::flows::SharedBlockFlowBus,
+    kernel_id: KernelId,
+    conn_cancel: CancellationToken,
+    disconnect: CancellationToken,
+) -> impl std::future::Future<Output = ()> + 'static {
+    // `block.*` is a superset: the feed's own filter decides which event kinds
+    // it carries, while scoping by `context_id` at the bus keeps other
+    // contexts' traffic from waking or overflowing this feed.
+    let sub = block_flows
+        .subscribe_filtered("block.*", move |flow| flow.context_id() == context_id);
+    async move {
+        run_context_feed(observer, context_id, sub, kernel_id, conn_cancel, disconnect).await;
+    }
+}
+
 /// Run one context's feed until the connection closes or the subscriber is
 /// terminated for falling behind.
 ///
@@ -506,6 +532,37 @@ mod tests {
                 crate::kaijutsu_capnp::SubscriptionEndReason::InternalFault, 1,
             )), "only acknowledged deliveries advance the recovery version");
             assert_eq!(rx.recv().await, None, "no later append may cross a failed delivery");
+        }).await;
+    }
+
+    /// An event published after `start_context_feed` returns but before its
+    /// future is first polled still reaches the observer.
+    #[tokio::test(start_paused = true)]
+    async fn start_context_feed_subscribes_before_the_future_is_polled() {
+        use kaijutsu_kernel::flows::{OpSource, shared_block_flow_bus};
+
+        tokio::task::LocalSet::new().run_until(async {
+            let ctx = ContextId::new();
+            let id = BlockId::new(ctx, PrincipalId::new(), 1);
+            let bus = shared_block_flow_bus(8);
+            let (deliveries, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (terminations, _ended) = tokio::sync::mpsc::unbounded_channel();
+            let observer = capnp_rpc::new_client(FailingObserver {
+                timeout: false, notice_timeout: false, deliveries, terminations,
+            });
+            let cancel = CancellationToken::new();
+            let feed = start_context_feed(
+                observer, ctx, &bus, KernelId::new(), cancel.clone(), CancellationToken::new(),
+            );
+            bus.publish(BlockFlow::TextAppended {
+                context_id: ctx, block_id: id, suffix: "x".into(), version: 1,
+                source: OpSource::Local,
+            });
+            let feed = tokio::task::spawn_local(feed);
+            let first = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+            cancel.cancel();
+            feed.await.unwrap();
+            assert_eq!(first, Ok(Some(1)), "an event published before the feed first ran was lost");
         }).await;
     }
 

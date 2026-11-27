@@ -40,6 +40,9 @@ pub struct ConfigMounts {
 /// The keys `[workspace]` accepts.
 const WORKSPACE_KEYS: [&str; 2] = ["rw", "create"];
 
+/// The sections `mounts.toml` accepts.
+const TOP_LEVEL_KEYS: [&str; 2] = ["workspace", "mounts"];
+
 impl ConfigMounts {
     /// Every tree defaulting to a subdirectory of `root`.
     pub fn new(root: impl Into<PathBuf>) -> Self {
@@ -103,9 +106,19 @@ impl ConfigMounts {
         if let Some(workspace) = parsed.get("workspace") {
             self.load_workspace(workspace).map_err(|e| format!("{}: {e}", path.display()))?;
         }
-        let Some(table) = parsed.get("mounts").and_then(|m| m.as_table()) else {
+        if let Some(key) = parsed.keys().find(|k| !TOP_LEVEL_KEYS.contains(&k.as_str())) {
+            return Err(format!(
+                "{}: no key '{key}' — expected one of {}",
+                path.display(),
+                TOP_LEVEL_KEYS.join(", ")
+            ));
+        }
+        let Some(mounts) = parsed.get("mounts") else {
             return Ok(0);
         };
+        let table = mounts
+            .as_table()
+            .ok_or_else(|| format!("{}: mounts must be a table", path.display()))?;
         let mut n = 0;
         for (tree, value) in table {
             let dir = value
@@ -307,6 +320,23 @@ mod tests {
         )
         .unwrap();
         assert!(m.load_declarations().is_err(), "an unknown tree must fail loud");
+    }
+
+    /// A `mounts` key that is not a table, and a misspelled section, are
+    /// declarations the operator wrote on purpose; each must fail loud rather
+    /// than boot on default mounts.
+    #[test]
+    fn a_misshapen_or_misspelled_declaration_is_an_error_not_an_empty_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = ConfigMounts::new(dir.path());
+        for (why, body) in [
+            ("mounts as a string", "mounts = \"/x\"\n"),
+            ("a misspelled [mount] section", "[mount]\n\"/config/rc\" = \"/tmp/x\"\n"),
+        ] {
+            std::fs::write(dir.path().join("mounts.toml"), body).unwrap();
+            let err = m.load_declarations().expect_err(why);
+            assert!(err.contains("mounts"), "{why}: the error must name the valid keys: {err}");
+        }
     }
 
     /// `[workspace]` declares read-write host directories, mounted at their

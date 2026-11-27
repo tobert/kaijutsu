@@ -125,6 +125,7 @@ impl Plugin for CellPlugin {
             .init_resource::<PendingSubmitRecoveries>()
             .init_resource::<PendingIdentityTransition>()
             .init_resource::<DocumentCache>()
+            .init_resource::<view_sync::RehydrateState>()
             .init_resource::<crate::cell::ScrollOffsets>()
             .init_resource::<PendingContextSwitch>()
             .init_resource::<EditorEntities>()
@@ -152,6 +153,7 @@ impl Plugin for CellPlugin {
                 view_sync::drain_context_feeds
                     .after(view_sync::drain_context_hydrations)
                     .after(view_sync::handle_context_switch),
+                view_sync::retry_rehydrates.after(view_sync::drain_context_feeds),
                 view_sync::sync_main_cell_to_conversation
                     .after(view_sync::handle_block_events)
                     .after(view_sync::handle_context_switch)
