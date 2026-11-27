@@ -425,6 +425,11 @@ pub struct KjDispatcher {
     semantic_index: parking_lot::RwLock<Option<Arc<kaijutsu_index::SemanticIndex>>>,
     /// Per-character sliding-window rate limiter for `open` boards.
     board_rate_limiter: Arc<board::BoardRateLimiter>,
+    /// Orders board writes against board state changes: a content write
+    /// authorizes and lands under the read side, so a change that holds the
+    /// write side cannot land between the two. Always taken before the
+    /// document guard and the `KernelDb` guard; never held across an await.
+    board_fence: parking_lot::RwLock<()>,
     notes_write: tokio::sync::Mutex<()>,
     /// Per-`(sender, target)` sliding-window rate limiter for `kj ping`.
     ping_rate_limiter: Arc<ping::PingRateLimiter>,
@@ -523,6 +528,7 @@ impl KjDispatcher {
             weak_self: parking_lot::RwLock::new(None),
             semantic_index: parking_lot::RwLock::new(None),
             board_rate_limiter: Arc::new(board::BoardRateLimiter::default()),
+            board_fence: parking_lot::RwLock::new(()),
             notes_write: tokio::sync::Mutex::new(()),
             ping_rate_limiter: Arc::new(ping::PingRateLimiter::default()),
         }
@@ -531,6 +537,11 @@ impl KjDispatcher {
     /// Sliding-window rate limiter for `open` boards.
     pub(crate) fn board_rate_limiter(&self) -> &board::BoardRateLimiter {
         &self.board_rate_limiter
+    }
+
+    /// The fence that orders board writes against board state changes.
+    pub(crate) fn board_fence(&self) -> &parking_lot::RwLock<()> {
+        &self.board_fence
     }
 
     /// Sliding-window rate limiter for `kj ping`.

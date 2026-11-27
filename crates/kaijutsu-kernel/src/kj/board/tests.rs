@@ -1850,7 +1850,8 @@ fn topic_row(d: &KjDispatcher, short: &str) -> BoardTopicRow {
 }
 
 /// Every write verb on a locked board, for each role: only root (or house)
-/// gets through, and every refusal names the lock.
+/// gets through, except that the board's moderators may `unlock`; every
+/// refusal names the lock.
 #[tokio::test]
 async fn locked_board_refuses_every_write_verb_except_root_or_house() {
     let d = test_dispatcher().await;
@@ -1898,7 +1899,7 @@ async fn locked_board_refuses_every_write_verb_except_root_or_house() {
         ("reopen", vec![s("reopen"), s("librarian/vault/shared")]),
         ("pin", vec![s("pin"), s("librarian/vault/shared")]),
         ("unpin", vec![s("unpin"), s("librarian/vault/pinned")]),
-        ("archive", vec![s("archive"), s("librarian/vault/shared")]),
+        ("archive", vec![s("archive"), s("librarian/vault/pinned")]),
         ("set", vec![s("set"), s("librarian/vault"), s("--policy"), s("open")]),
     ];
 
@@ -1907,6 +1908,10 @@ async fn locked_board_refuses_every_write_verb_except_root_or_house() {
             let mut argv = vec![s("board")];
             argv.extend(args.iter().cloned());
             let res = d.dispatch(&argv, who).await;
+            if *verb == "unlock" && matches!(role, "owner" | "senpai") {
+                assert!(res.is_ok(), "{role} may unlock on a locked board: {}", res.message());
+                continue;
+            }
             assert!(!res.is_ok(), "{role} must not {verb} on a locked board: {}", res.message());
             assert!(
                 res.message().contains("locked"),
@@ -2119,4 +2124,234 @@ async fn held_post_without_an_ask_cannot_be_published_by_unhide() {
         assert!(!read.message().contains("orphan_post_token"), "{}", read.message());
         assert!(!read.message().contains("orphan_reply_token"), "{}", read.message());
     }
+}
+
+/// Authority comes from who the caller is, not from how its shell was built:
+/// an rc-lifecycle caller (`privileged`) with no relation to a board gets
+/// the same answer as any other stranger.
+#[tokio::test]
+async fn privileged_shell_flag_grants_no_board_authority() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let owner_id = create_character(&d, "librarian", false).await;
+    let stranger_id = create_character(&d, "stranger", false).await;
+    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(root_ctx), &worker_binding());
+    let stranger_ctx = register_bound_context(&d, "out-ctx", stranger_id, Some(root_ctx), &worker_binding());
+    let owner = caller_as(owner_id, Some(owner_ctx));
+    let rc = KjCaller { privileged: true, ..caller_as(stranger_id, Some(stranger_ctx)) };
+
+    assert!(d.dispatch(&[s("board"), s("create"), s("vault")], &owner).await.is_ok());
+    let posted = d
+        .dispatch(&[s("board"), s("post"), s("librarian/vault"), s("--title"), s("Seed"), s("one")], &owner)
+        .await;
+    assert!(posted.is_ok(), "{}", posted.message());
+    assert!(
+        d.dispatch(&[s("board"), s("set"), s("librarian/vault"), s("--policy"), s("locked")], &owner)
+            .await
+            .is_ok()
+    );
+
+    let locked_post = d
+        .dispatch(&[s("board"), s("post"), s("librarian/vault"), s("--title"), s("Sneak"), s("body")], &rc)
+        .await;
+    assert!(!locked_post.is_ok(), "a privileged shell must not post to a foreign locked board");
+    assert!(locked_post.message().contains("locked"), "{}", locked_post.message());
+
+    let moderate = d
+        .dispatch(&[s("board"), s("set"), s("librarian/vault"), s("--policy"), s("open")], &rc)
+        .await;
+    assert!(!moderate.is_ok(), "a privileged shell must not moderate a foreign board");
+    assert!(
+        d.kernel_db().lock().get_character_board_by_slug(owner_id, "vault").unwrap().unwrap().write_policy
+            == BoardWritePolicy::Locked
+    );
+}
+
+/// A pinned topic is unpinned before it is archived, like `resolve`.
+#[tokio::test]
+async fn archive_refuses_a_pinned_topic() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let owner_id = create_character(&d, "librarian", false).await;
+    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(root_ctx), &worker_binding());
+    let owner = caller_as(owner_id, Some(owner_ctx));
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &owner).await.is_ok());
+    let posted = d
+        .dispatch(&[s("board"), s("post"), s("librarian/notes"), s("--title"), s("Keep"), s("body")], &owner)
+        .await;
+    let hex = data_str(&posted, "short_id");
+    assert!(d.dispatch(&[s("board"), s("pin"), s(&hex)], &owner).await.is_ok());
+
+    let res = d.dispatch(&[s("board"), s("archive"), s(&hex)], &owner).await;
+    assert!(!res.is_ok(), "a pinned topic must not archive: {}", res.message());
+    assert!(res.message().contains("unpin"), "{}", res.message());
+    assert_eq!(topic_row(&d, &hex).status, TopicStatus::Pinned);
+
+    assert!(d.dispatch(&[s("board"), s("unpin"), s(&hex)], &owner).await.is_ok());
+    let res = d.dispatch(&[s("board"), s("archive"), s(&hex)], &owner).await;
+    assert!(res.is_ok(), "{}", res.message());
+}
+
+/// A topic document is retained like a context: `kj doc delete` refuses it
+/// and leaves the topic row and blocks in place.
+#[tokio::test]
+async fn doc_delete_refuses_a_board_topic() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let owner_id = create_character(&d, "librarian", false).await;
+    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(root_ctx), &worker_binding());
+    let owner = caller_as(owner_id, Some(owner_ctx));
+    // `kj doc` is outside the worker loadout; the rc shell's flag skips that gate only.
+    let doc_caller = KjCaller { confirmed: true, privileged: true, ..owner.clone() };
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &owner).await.is_ok());
+    let posted = d
+        .dispatch(&[s("board"), s("post"), s("librarian/notes"), s("--title"), s("Keep"), s("body")], &owner)
+        .await;
+    let hex = data_str(&posted, "short_id");
+    let doc_id = ContextId::parse(&data_str(&posted, "document_id")).unwrap();
+
+    let res = d.dispatch(&[s("doc"), s("delete"), doc_id.to_hex()], &doc_caller).await;
+    assert!(!res.is_ok(), "a topic document must not delete: {}", res.message());
+    assert!(res.message().contains("kj board archive"), "{}", res.message());
+    assert!(d.block_store().get(doc_id).is_some(), "the topic document must survive");
+    assert_eq!(topic_row(&d, &hex).status, TopicStatus::Open);
+}
+
+/// `set` on a context board that does not exist yet creates nothing for a
+/// caller that may not moderate it.
+#[tokio::test]
+async fn refused_set_does_not_create_a_context_board() {
+    let d = test_dispatcher().await;
+    let (root, root_ctx) = seed_root(&d);
+    let a = create_character(&d, "track-a", false).await;
+    let score_ctx = register_bound_context(&d, "track-score", root, Some(root_ctx), &worker_binding());
+    let a_ctx = register_bound_context(&d, "track-a-work", a, Some(root_ctx), &worker_binding());
+    d.kernel_db().lock().upsert_track(&crate::kernel_db::PersistedTrack {
+        track_id: "band".into(), period_ms: 500, beats_per_phrase: 4, playhead_tick: None,
+        playing: false, score_context_id: Some(score_ctx), clock_kind: "system".into(),
+    }).unwrap();
+    let a = caller_as(a, Some(a_ctx));
+
+    let res = d.dispatch(&[s("board"), s("set"), s("@track/band"), s("--desc"), s("mine")], &a).await;
+    assert!(!res.is_ok(), "a stranger must not moderate a track board: {}", res.message());
+    assert!(
+        d.kernel_db().lock().get_context(score_ctx).unwrap().unwrap().board_id.is_none(),
+        "a refused set must not create the board row"
+    );
+}
+
+/// Replies from many threads each get their own post number.
+#[tokio::test]
+async fn concurrent_replies_report_distinct_post_numbers() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let owner_id = create_character(&d, "librarian", false).await;
+    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(root_ctx), &worker_binding());
+    let owner = caller_as(owner_id, Some(owner_ctx));
+    d.board_rate_limiter().configure(10_000, 60_000);
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &owner).await.is_ok());
+    let posted = d
+        .dispatch(&[s("board"), s("post"), s("librarian/notes"), s("--title"), s("Busy"), s("one")], &owner)
+        .await;
+    let hex = data_str(&posted, "short_id");
+
+    let numbers: Vec<u64> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..16)
+            .map(|worker| {
+                let (d, owner, hex) = (&d, &owner, &hex);
+                scope.spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                    (0..40)
+                        .map(|i| {
+                            let res = rt.block_on(d.dispatch(
+                                &[s("board"), s("reply"), s(hex), format!("w{worker} r{i}")],
+                                owner,
+                            ));
+                            let KjResult::Ok { data: Some(v), .. } = res else { panic!("reply failed: {res:?}") };
+                            v["post_number"].as_u64().unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+    });
+    let mut sorted = numbers.clone();
+    sorted.sort_unstable();
+    let duplicates: Vec<u64> = sorted.windows(2).filter(|w| w[0] == w[1]).map(|w| w[0]).collect();
+    assert!(duplicates.is_empty(), "replies reported the same post number: {duplicates:?}");
+    assert_eq!(sorted, (2..=641).collect::<Vec<u64>>(), "every reply must report its own post number");
+}
+
+/// An edit replaces the text it read: a post that grew since the read
+/// refuses the edit and keeps the new text.
+#[tokio::test]
+async fn edit_refuses_a_post_that_changed_since_it_was_read() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let owner_id = create_character(&d, "librarian", false).await;
+    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(root_ctx), &worker_binding());
+    let owner = caller_as(owner_id, Some(owner_ctx));
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &owner).await.is_ok());
+    let posted = d
+        .dispatch(&[s("board"), s("post"), s("librarian/notes"), s("--title"), s("Grow"), s("short")], &owner)
+        .await;
+    let hex = data_str(&posted, "short_id");
+    let topic = topic_row(&d, &hex);
+    let snapshot = d.block_store().non_draft_snapshots(topic.document_id).unwrap().remove(0);
+
+    d.block_store().append_text(topic.document_id, &snapshot.id, " and longer").unwrap();
+
+    let err = d
+        .replace_post_text(&topic, &snapshot, "rewritten", &owner)
+        .expect_err("a changed post must refuse the edit");
+    assert!(err.contains("changed"), "{err}");
+    let now = d.block_store().get_block_snapshot(topic.document_id, &snapshot.id).unwrap().unwrap();
+    assert_eq!(now.content, "short and longer");
+}
+
+/// A content write and a board state change are serialized: a write
+/// that authorized under one board state lands under that state.
+#[tokio::test]
+async fn board_writes_and_state_changes_exclude_each_other() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let owner_id = create_character(&d, "librarian", false).await;
+    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(root_ctx), &worker_binding());
+    let owner = caller_as(owner_id, Some(owner_ctx));
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &owner).await.is_ok());
+    let posted = d
+        .dispatch(&[s("board"), s("post"), s("librarian/notes"), s("--title"), s("Busy"), s("one")], &owner)
+        .await;
+    let hex = data_str(&posted, "short_id");
+    let finished = std::sync::atomic::AtomicBool::new(false);
+    let run = |argv: Vec<String>, flag: &std::sync::atomic::AtomicBool| {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let res = rt.block_on(d.dispatch(&argv, &owner));
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        res
+    };
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(250));
+
+    // A state change waits for a write that is mid-flight.
+    let write_in_flight = d.board_fence().read();
+    std::thread::scope(|scope| {
+        let lock = scope.spawn(|| run(vec![s("board"), s("lock"), s(&hex)], &finished));
+        pause();
+        assert!(!finished.load(std::sync::atomic::Ordering::SeqCst), "lock ran while a write was in flight");
+        drop(write_in_flight);
+        assert!(lock.join().unwrap().is_ok());
+    });
+
+    // A write waits for a state change that is mid-flight, then sees its result.
+    finished.store(false, std::sync::atomic::Ordering::SeqCst);
+    let change_in_flight = d.board_fence().write();
+    std::thread::scope(|scope| {
+        let reply = scope.spawn(|| run(vec![s("board"), s("reply"), s(&hex), s("late")], &finished));
+        pause();
+        assert!(!finished.load(std::sync::atomic::Ordering::SeqCst), "reply ran during a state change");
+        drop(change_in_flight);
+        let res = reply.join().unwrap();
+        assert!(!res.is_ok() && res.message().contains("locked"), "{}", res.message());
+    });
 }

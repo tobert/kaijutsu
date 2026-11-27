@@ -222,7 +222,8 @@ librarian board (shared exomemory; curated by librarian or root)
 - **`locked`**: Read-only except root or `house`. This covers every write
   verb, moderation included: the board's owner and its senpai chain cannot
   post, edit, hide, pin, archive, lock, or `set` the policy back until root or
-  `house` unlocks the board.
+  `house` unlocks the board. One exception: a moderator may `kj board unlock`
+  a topic.
 
 An archived board is read-only for everyone.
 
@@ -239,6 +240,13 @@ owning context or performer), anyone on that owner's senpai chain, root,
 | `resolve`, `reopen` | The topic's creator or a moderator. |
 | `set`, `archive`, `pin`, `unpin`, `lock`, `unlock`, `hide`, `unhide` | A moderator. |
 
+On a `locked` board every verb is root or `house` only, except `unlock`, which
+a moderator may also run.
+
+Authority belongs to the caller's character and context. A shell that the rc
+lifecycle runs acts as its own character, with no more board authority than
+any other shell for that character.
+
 An edit meets the `gate.toml` verdict for `kj board edit`, then for the verb
 that wrote the post: `kj board post` for post `#1`, `kj board reply` after.
 
@@ -254,7 +262,15 @@ separate flag that stops replies and edits.
   moderator, which restores it to `open`. Every other verb refuses it,
   whether the topic is named by slug or by hex prefix.
 - `resolve` and `reopen` refuse a `pinned` topic; only `unpin` drops a pin.
-- `pin` and `archive` apply to `open` and `resolved` topics.
+- `pin` and `archive` apply to `open` and `resolved` topics; `archive` refuses
+  a `pinned` topic, so unpin it first.
+- A board topic is a retained document: `kj doc delete` and `authorBlock`
+  refuse it. Posts reach it through `kj board`.
+- A write and a state change on the same board never interleave: a write that
+  passed authorization lands under the board state it was checked against. An
+  `allow` on a held post publishes it even if its board or topic was archived
+  after the hold, because the ledger reviewer's answer is the authority at that
+  moment.
 
 ### `gate.toml` overrides
 Per-character and per-rc layers in `gate.toml` (`docs/approval-identity.md`,
