@@ -21,7 +21,6 @@ pub mod hook_listener;
 pub mod hook_adapter;
 pub mod hook_types;
 mod models;
-pub mod service;
 pub mod subscriptions;
 mod tree;
 
@@ -1508,6 +1507,15 @@ fn truncate_at_char_boundary(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
+/// `content` cut to `max` bytes with a trailing `...` when it is longer.
+fn content_preview(content: &str, max: usize) -> String {
+    if content.len() > max {
+        format!("{}...", truncate_at_char_boundary(content, max))
+    } else {
+        content.to_string()
+    }
+}
+
 /// Render one block as a live progress line, or `None` for a block that
 /// should not narrate.
 ///
@@ -2630,11 +2638,7 @@ impl KaijutsuMcp {
         if focus == "all" || focus == "content" {
             content.push_str("## Content Summary\n\n");
             for (i, block) in blocks.iter().enumerate() {
-                let preview = if block.content.len() > 200 {
-                    format!("{}...", &block.content[..200])
-                } else {
-                    block.content.clone()
-                };
+                let preview = content_preview(&block.content, 200);
                 content.push_str(&format!(
                     "### Block {} [{}/{}]\n{}\n\n",
                     i + 1,
@@ -2824,11 +2828,7 @@ impl KaijutsuMcp {
                 .map_err(|e| McpError::internal_error(e, None))?;
             if let Some(parent_snap) = parent_snap {
                 content.push_str("## Parent Context\n\n");
-                let preview = if parent_snap.content.len() > 500 {
-                    format!("{}...", &parent_snap.content[..500])
-                } else {
-                    parent_snap.content.clone()
-                };
+                let preview = content_preview(&parent_snap.content, 500);
                 content.push_str(&format!(
                     "[{}/{}]\n```\n{}\n```\n\n",
                     parent_snap.role.as_str(),
@@ -3243,11 +3243,7 @@ impl ServerHandler for KaijutsuMcp {
                         "role": s.role.as_str(),
                         "kind": s.kind.as_str(),
                         "status": s.status.as_str(),
-                        "content_preview": if s.content.len() > 100 {
-                            format!("{}...", &s.content[..100])
-                        } else {
-                            s.content.clone()
-                        }
+                        "content_preview": content_preview(&s.content, 100)
                     })
                 })
                 .collect();
@@ -3477,7 +3473,15 @@ impl ServerHandler for KaijutsuMcp {
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
-                            tracing::debug!("subscription listener lagged by {n} notifications");
+                            // Missed notifications cannot be replayed: tell the
+                            // client every subscribed resource may have changed.
+                            tracing::warn!("subscription listener lagged by {n} notifications; resyncing all subscribed resources");
+                            for accepted_uri in accepted_map.values() {
+                                match context.sink().notify_resource_updated(accepted_uri.clone()).await {
+                                    Ok(()) => {}
+                                    Err(_) => return Ok(()),
+                                }
+                            }
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -3715,6 +3719,18 @@ fn normalize_peer_params(params: &serde_json::Value) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn content_preview_cuts_multibyte_text_at_a_char_boundary() {
+        // 3 bytes per char; byte 100 falls inside the 34th char.
+        let text = "会".repeat(60);
+        let preview = super::content_preview(&text, 100);
+        assert!(preview.ends_with("..."), "{preview}");
+        assert!(preview.len() <= 103, "{}", preview.len());
+        assert_eq!(super::content_preview("short", 100), "short");
+        let ascii = "a".repeat(150);
+        assert_eq!(super::content_preview(&ascii, 100), format!("{}...", "a".repeat(100)));
+    }
+
     use super::*;
 
     /// Registration retries a call that got no answer, including an untyped

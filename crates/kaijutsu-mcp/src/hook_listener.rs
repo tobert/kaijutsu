@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 
 use kaijutsu_types::{BlockKind, ContentType, ContextId, PrincipalId, Role, Status, ToolKind};
@@ -39,6 +39,25 @@ const BIND_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Maximum size of a block's content created from hook events.
 const DEFAULT_MAX_BLOCK_SIZE: usize = 4096;
+
+/// Longest hook request line the socket accepts.
+const MAX_HOOK_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Events the listener handles; anything else is answered with an error.
+const KNOWN_HOOK_EVENTS: &[&str] = &[
+    "ping",
+    "session.start",
+    "session.end",
+    "prompt.submit",
+    "tool.before",
+    "tool.after",
+    "tool.error",
+    "agent.stop",
+    "agent.compact",
+    "file.edit",
+    "subagent.start",
+    "subagent.stop",
+];
 
 /// Timeout for `kj context archive` at process shutdown so a wedged kernel cannot hang exit.
 const ARCHIVE_ON_SHUTDOWN_TIMEOUT: Duration = tiers::REQUEST;
@@ -140,9 +159,6 @@ pub struct HookListener {
     /// active MCP `subscriptions/listen` stream already covers drift for the
     /// context.
     subscriptions: crate::subscriptions::SubscriptionHub,
-    /// When true (service mode shared listener), accept hook events from any
-    /// `session_id` without enforcing single-host foreign-session refusal.
-    multi_session: bool,
 }
 
 /// Whether `incoming`, carried by a hook event named `event`, replaces the
@@ -205,7 +221,6 @@ impl HookListener {
             pending_label_base: Mutex::new(None),
             session_end_recorded: Mutex::new(false),
             subscriptions: crate::subscriptions::SubscriptionHub::new(),
-            multi_session: false,
         }
     }
 
@@ -215,12 +230,6 @@ impl HookListener {
         subscriptions: crate::subscriptions::SubscriptionHub,
     ) -> Self {
         self.subscriptions = subscriptions;
-        self
-    }
-
-    /// Enable or disable multi-session mode (for shared service-mode `POST /hook`).
-    pub fn with_multi_session(mut self, multi_session: bool) -> Self {
-        self.multi_session = multi_session;
         self
     }
 
@@ -270,7 +279,6 @@ impl HookListener {
             pending_label_base: Mutex::new(pending_label_base),
             session_end_recorded: Mutex::new(false),
             subscriptions,
-            multi_session: false,
         }
     }
 
@@ -418,44 +426,35 @@ impl HookListener {
     }
 
     /// Process one parsed [`HookEvent`] with session checks, label
-    /// stabilization, and the hook path budget. Shared by the newline-JSON
-    /// Unix socket listener and the service-mode `POST /hook` endpoint.
+    /// stabilization, and the hook path budget.
     pub async fn handle_event(&self, event: HookEvent) -> HookResponse {
-        if !self.multi_session {
-            // Capture session_id from hook events: the first id fills a void,
-            // and `session.start` renames (`/clear` starts a new session id in
-            // the same host process). See `should_adopt_session_id`.
-            if let Some(ref event_session_id) = event.session_id
-                && let Ok(mut guard) = self.session_id.lock()
-                && should_adopt_session_id(guard.as_deref(), &event.event, event_session_id)
-            {
-                tracing::info!(
-                    session_id = %event_session_id,
-                    replaced = ?guard.as_deref(),
-                    "Captured session ID from hook event"
-                );
-                *guard = Some(event_session_id.clone());
-            }
-
-            // Refuse an event that names another session, before it writes
-            // anything. Routing delivers only this host's events, so this fires
-            // only on a routing bug; say so loudly.
-            let stored = self.session_id.lock().ok().and_then(|g| g.clone());
-            if is_foreign_session(stored.as_deref(), event.session_id.as_deref()) {
-                tracing::warn!(
-                    event = %event.event,
-                    stored_session_id = ?stored,
-                    event_session_id = ?event.session_id,
-                    "refused a hook event from another session"
-                );
-                return HookResponse::allow();
-            }
-        } else if let Some(ref event_session_id) = event.session_id
-            && !event_session_id.trim().is_empty()
+        // Capture session_id from hook events: the first id fills a void,
+        // and `session.start` renames (`/clear` starts a new session id in
+        // the same host process). See `should_adopt_session_id`.
+        if let Some(ref event_session_id) = event.session_id
             && let Ok(mut guard) = self.session_id.lock()
-            && guard.is_none()
+            && should_adopt_session_id(guard.as_deref(), &event.event, event_session_id)
         {
+            tracing::info!(
+                session_id = %event_session_id,
+                replaced = ?guard.as_deref(),
+                "Captured session ID from hook event"
+            );
             *guard = Some(event_session_id.clone());
+        }
+
+        // Refuse an event that names another session, before it writes
+        // anything. Routing delivers only this host's events, so this fires
+        // only on a routing bug; say so loudly.
+        let stored = self.session_id.lock().ok().and_then(|g| g.clone());
+        if is_foreign_session(stored.as_deref(), event.session_id.as_deref()) {
+            tracing::warn!(
+                event = %event.event,
+                stored_session_id = ?stored,
+                event_session_id = ?event.session_id,
+                "refused a hook event from another session"
+            );
+            return HookResponse::allow();
         }
 
         // Hook source is authoritative when startup agent detection was not
@@ -483,7 +482,20 @@ impl HookListener {
         let mut buf_reader = BufReader::new(reader);
         let mut line = String::new();
 
-        buf_reader.read_line(&mut line).await?;
+        // Read at most one byte past the cap so an oversize line is detected
+        // without buffering it.
+        let read = (&mut buf_reader)
+            .take(MAX_HOOK_LINE_BYTES as u64 + 1)
+            .read_line(&mut line)
+            .await?;
+        if read > MAX_HOOK_LINE_BYTES {
+            let err = serde_json::json!({
+                "error": format!("hook request exceeds {MAX_HOOK_LINE_BYTES} bytes")
+            });
+            writer.write_all(err.to_string().as_bytes()).await?;
+            writer.write_all(b"\n").await?;
+            return Ok(());
+        }
         let line = line.trim();
 
         if line.is_empty() {
@@ -505,6 +517,15 @@ impl HookListener {
             let ping = self.handle_ping().await;
             let json = serde_json::to_string(&ping).unwrap_or_default();
             writer.write_all(json.as_bytes()).await?;
+            writer.write_all(b"\n").await?;
+            return Ok(());
+        }
+
+        if !KNOWN_HOOK_EVENTS.contains(&event.event.as_str()) {
+            let err = serde_json::json!({
+                "error": format!("unknown hook event: {}", event.event)
+            });
+            writer.write_all(err.to_string().as_bytes()).await?;
             writer.write_all(b"\n").await?;
             return Ok(());
         }
@@ -1719,6 +1740,64 @@ mod tests {
             principal_id: None,
             agent_type: None,
             trigger: None,
+        }
+    }
+
+    /// Serve one connection of `listener` over a socket pair and return what
+    /// it answers after `request` bytes arrive and the write side closes.
+    async fn exchange(listener: HookListener, request: Vec<u8>) -> String {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let serving = tokio::spawn(async move { listener.handle_connection(server).await });
+        let (reader, mut writer) = client.into_split();
+        // The server may close before reading everything; ignore the broken pipe.
+        let _ = writer.write_all(&request).await;
+        let _ = writer.shutdown().await;
+        let mut reply = String::new();
+        BufReader::new(reader).read_line(&mut reply).await.unwrap();
+        let _ = serving.await;
+        reply
+    }
+
+    /// A hook line past `MAX_HOOK_LINE_BYTES` is refused with an error reply,
+    /// not buffered without bound.
+    ///
+    /// Falsified by an unbounded `read_line`: the oversize line parses as
+    /// JSON garbage and the reply is not the size error.
+    #[tokio::test]
+    async fn an_oversize_hook_line_is_refused_with_an_error() {
+        let (listener, _store, _ctx) = local_listener_with_context();
+        let mut request = vec![b'x'; MAX_HOOK_LINE_BYTES + 1024];
+        request.push(b'\n');
+        let reply = exchange(listener, request).await;
+        let value: serde_json::Value = serde_json::from_str(reply.trim()).unwrap();
+        let error = value["error"].as_str().unwrap_or_default();
+        assert!(error.contains("exceeds"), "reply: {reply}");
+    }
+
+    /// An event no handler knows answers with an error, not `allow`.
+    ///
+    /// Falsified by routing the unknown event through `handle_event`, which
+    /// answers `{"block":"allow"}`.
+    #[tokio::test]
+    async fn an_unknown_hook_event_answers_with_an_error() {
+        let (listener, _store, _ctx) = local_listener_with_context();
+        let event = empty_hook_event("bogus.event");
+        let line = format!("{}\n", serde_json::to_string(&event).unwrap());
+        let reply = exchange(listener, line.into_bytes()).await;
+        let value: serde_json::Value = serde_json::from_str(reply.trim()).unwrap();
+        let error = value["error"].as_str().unwrap_or_default();
+        assert!(error.contains("bogus.event"), "reply: {reply}");
+    }
+
+    /// Every event the adapters emit is one the listener handles.
+    #[test]
+    fn every_adapter_event_is_a_known_hook_event() {
+        for event in [
+            "session.start", "session.end", "prompt.submit", "tool.before", "tool.after",
+            "tool.error", "agent.stop", "agent.compact", "file.edit", "subagent.start",
+            "subagent.stop", "ping",
+        ] {
+            assert!(KNOWN_HOOK_EVENTS.contains(&event), "{event}");
         }
     }
 

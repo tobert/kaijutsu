@@ -6,6 +6,19 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 
 ---
 
+## kaijutsu-mcp stdio bridge: what deleting service mode leaves open (2026-11-27)
+- `tests/mrtr_tasks.rs` `on_cancelled_cancels_matching_inflight_token` seeds
+  the in-flight map by hand (`track_inflight_token`). Drive it through a real
+  `call_tool` once a test tool can block, then cancel by the call's real
+  `RequestId`.
+- `subscriptions` polls the remote `drift_queue` every 2 s and on each
+  change-watch wake, once per drift-subscribed stream (`lib.rs`
+  `poll_remote_drifts`). Share one poll per context, or push drift from a
+  kernel event; test that two streams cost one RPC per tick.
+- A drift resource read consumes drifts (`drift_cancel` remotely,
+  `drain_local_drifts` locally). Decide whether a read is idempotent; if so,
+  move consumption to an explicit acknowledgment.
+
 ## Approval UX and `gate.toml` ergonomics (2026-11-24)
 
 - **Frequent `'t a'` approvals in interactive use.** Amy is hitting too many manual `'t a'` approvals during normal banto/senpai/kohai work; needs a design discussion on how to reduce approval friction (e.g., broader safe defaults, scoped standing rules, or board/handoff scoping across senpai/kohai) without weakening the turn-identity / auth model (`docs/approval-identity.md`).

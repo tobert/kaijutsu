@@ -79,7 +79,6 @@ mod register_session_request_tests {
     #[test]
     fn register_session_takes_only_a_label_and_refuses_a_context_type() {
         let schema = serde_json::to_value(schemars::schema_for!(RegisterSessionRequest)).unwrap();
-        println!("{}", serde_json::to_string_pretty(&schema).unwrap());
         let properties: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
         assert_eq!(properties, ["label"], "{schema}");
         assert!(serde_json::from_value::<RegisterSessionRequest>(serde_json::json!({
