@@ -218,10 +218,10 @@ impl KjDispatcher {
                     principal: caller.actor_id,
                 },
             };
-            if self.kernel().turns().offer_input(target, live) {
+            if self.kernel().turns().offer_input(target, live.clone()) {
                 return Self::ping_ack(target, &target_name);
             }
-            // The turn finished before accepting the notice; start one if still idle.
+            // The turn finished or is stopping; start one if the context is idle.
             let request = crate::runtime::turn_request::TurnRequest {
                 context_id: target,
                 after_block_id: block,
@@ -230,10 +230,11 @@ impl KjDispatcher {
                 continuation_epoch: None,
                 score: None,
             };
-            if let Err(e) = self.kernel().request_turn_if_idle(request) {
-                return KjResult::Err(format!("kj ping: turn was not admitted: {e}"));
-            }
-            return Self::ping_ack(target, &target_name);
+            return match self.kernel().request_turn_if_idle(request) {
+                Ok(crate::runtime::turn_request::TurnAdmission::Accepted { .. }) => Self::ping_ack(target, &target_name),
+                Ok(crate::runtime::turn_request::TurnAdmission::AlreadyActive) => self.offer_to_running_turn(target, &target_name, live),
+                Err(e) => KjResult::Err(format!("kj ping: turn was not admitted: {e}")),
+            };
         }
 
         // Idle path: reserve runtime slot and context admission before writing
@@ -266,20 +267,44 @@ impl KjDispatcher {
         match self.kernel().request_turn_if_idle_admitted(request, slot, admission) {
             Ok(crate::runtime::turn_request::TurnAdmission::Accepted { .. }) => {}
             Ok(crate::runtime::turn_request::TurnAdmission::AlreadyActive) => {
-                // A turn started in the window between our check and admission;
-                // hand the block to its ingress so the wake is never lost.
+                // A turn started in the window between our check and admission.
                 let live = crate::runtime::turn_state::LiveInput {
                     block,
                     wake: crate::runtime::turn_state::Wake::Ping {
                         principal: caller.actor_id,
                     },
                 };
-                let _ = self.kernel().turns().offer_input(target, live);
+                return self.offer_to_running_turn(target, &target_name, live);
             }
             Err(e) => return KjResult::Err(format!("kj ping: turn was not admitted: {e}")),
         }
 
         Self::ping_ack(target, &target_name)
+    }
+
+    /// Hand a written notice to the turn that kept a new one from starting.
+    /// A stopping turn refuses it, so no turn reads the notice until the
+    /// target's next turn starts, and the ack says so.
+    fn offer_to_running_turn(
+        &self,
+        target: ContextId,
+        target_name: &str,
+        live: crate::runtime::turn_state::LiveInput,
+    ) -> KjResult {
+        if self.kernel().turns().offer_input(target, live) {
+            return Self::ping_ack(target, target_name);
+        }
+        KjResult::Ok {
+            message: format!(
+                "pinged '{target_name}'; its turn is ending and took no new input, \
+                 so the notice waits in its log until its next turn starts"
+            ),
+            content_type: ContentType::Plain,
+            ephemeral: false,
+            data: Some(serde_json::json!({
+                "context_id": target.to_hex(),
+            })),
+        }
     }
 
     fn ping_ack(target: ContextId, target_name: &str) -> KjResult {

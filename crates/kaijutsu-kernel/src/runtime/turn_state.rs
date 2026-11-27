@@ -34,8 +34,6 @@ pub(crate) struct PendingRotation {
     pub label: Option<String>,
     /// The predecessor's display name, for messages.
     pub name: String,
-    /// A root console's successor has no senpai until the commit.
-    pub root_console: bool,
     /// Who asked for the rotation; the archive lifecycle runs as this caller.
     pub principal: PrincipalId,
     pub actor: PrincipalId,
@@ -300,7 +298,7 @@ impl Drop for TurnLease {
                 context = %self.context,
                 predecessor = %rotation.predecessor,
                 successor = %rotation.successor,
-                "a turn ended without settling its rotation; {} stays live and successor {} is unlabeled",
+                "a turn ended without settling its rotation; {} stays live, possibly off its tracks, and successor {} stays live until the kernel's next start abandons the rotation",
                 rotation.name,
                 rotation.successor.short(),
             );
@@ -847,7 +845,6 @@ mod rotation_tests {
             successor: ContextId::new(),
             label: Some("seat".into()),
             name: "seat".into(),
-            root_console: false,
             principal: PrincipalId::new(),
             actor: PrincipalId::new(),
             reviewer: None,

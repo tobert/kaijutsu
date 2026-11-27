@@ -1,10 +1,10 @@
 use std::time::Duration;
 
-use kaijutsu_types::{BlockKind, ContentType, ContextId, ContextState, PrincipalId, Role, SessionId, Status};
+use kaijutsu_types::{BlockKind, ContentType, ContextId, PrincipalId, Role, SessionId, Status};
 
 use super::super::test_helpers::{caller_with_context, register_context, test_dispatcher};
 use crate::flows::TurnFlow;
-use crate::kernel_db::{CharacterRow, ContextRow};
+use crate::kernel_db::CharacterRow;
 use crate::kj::KjCaller;
 
 fn s(x: &str) -> String {
@@ -210,8 +210,11 @@ async fn ping_while_target_is_busy_offers_live_input_without_stacking_turns() {
     insert_char(&d, alice_id, "busy-alice", false);
     insert_char(&d, bob_id, "busy-bob", false);
 
+    let carol_id = PrincipalId::new();
+    insert_char(&d, carol_id, "busy-carol", false);
     let alice = register_live_context(&d, "busy-alice-ctx", None, alice_id);
     let bob = register_live_context(&d, "busy-bob-ctx", None, bob_id);
+    let carol = register_live_context(&d, "busy-carol-ctx", None, carol_id);
 
     // Simulate an active turn holding bob's ingress open.
     let lease = d.kernel().turns().begin(bob);
@@ -224,13 +227,7 @@ async fn ping_while_target_is_busy_offers_live_input_without_stacking_turns() {
     let res = d.dispatch(&[s("ping"), s("busy-bob-ctx")], &caller).await;
     assert!(res.is_ok(), "ping while busy failed: {}", res.message());
 
-    // No second TurnFlow::Requested was published while bob is busy.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(80), sub.recv())
-            .await
-            .is_err(),
-        "ping must not stack a concurrent turn on a busy context"
-    );
+    assert_next_requested_is(&d, &mut sub, ("busy-carol-ctx", carol), &caller, "ping must not stack a concurrent turn on a busy context").await;
 
     // Closing ingress returns the undelivered Wake::Ping input.
     let undelivered = d.kernel().turns().close_ingress(bob, lease.id());
@@ -240,6 +237,67 @@ async fn ping_while_target_is_busy_offers_live_input_without_stacking_turns() {
         crate::runtime::turn_state::Wake::Ping { principal } if principal == alice_id
     ));
     assert!(undelivered[0].wake.continues_turn());
+    drop(lease);
+}
+
+/// Ping `barrier`, an idle context, and wait for the turn it requests. Bus
+/// delivery is in order, so a turn requested by anything dispatched earlier
+/// arrives first and fails the assertion.
+async fn assert_next_requested_is(
+    d: &crate::kj::KjDispatcher,
+    sub: &mut crate::flows::Subscription<TurnFlow>,
+    barrier: (&str, ContextId),
+    caller: &KjCaller,
+    why: &str,
+) {
+    let res = d.dispatch(&[s("ping"), s(barrier.0)], caller).await;
+    assert!(res.is_ok(), "barrier ping failed: {}", res.message());
+    let ev = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("timed out waiting for the barrier's TurnFlow::Requested")
+        .expect("turn flow channel closed");
+    assert!(
+        matches!(ev.payload, TurnFlow::Requested { context_id, .. } if context_id == barrier.1),
+        "{why}: {:?}",
+        ev.payload
+    );
+}
+
+/// A ping to a turn that is stopping cannot join it, and the running turn
+/// keeps a new one from starting. The notice is in the target's log, and the
+/// ack says the wake waits for the target's next turn.
+#[tokio::test]
+async fn ping_to_a_stopping_turn_says_the_wake_waits() {
+    let d = test_dispatcher().await;
+    let alice_id = PrincipalId::new();
+    let bob_id = PrincipalId::new();
+    let carol_id = PrincipalId::new();
+    insert_char(&d, alice_id, "stop-alice", false);
+    insert_char(&d, bob_id, "stop-bob", false);
+    insert_char(&d, carol_id, "stop-carol", false);
+
+    let alice = register_live_context(&d, "stop-alice-ctx", None, alice_id);
+    let bob = register_live_context(&d, "stop-bob-ctx", None, bob_id);
+    let carol = register_live_context(&d, "stop-carol-ctx", None, carol_id);
+
+    let lease = d.kernel().turns().begin(bob);
+    d.kernel().turns().open_ingress(bob, lease.id(), lease.interrupt());
+    assert!(d.kernel().turns().interrupt(bob, false), "precondition: bob's turn is running");
+
+    let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
+    let caller = caller_with_context(alice).with_actor(alice_id, None);
+    let res = d.dispatch(&[s("ping"), s("stop-bob-ctx")], &caller).await;
+    assert!(res.is_ok(), "{}", res.message());
+    assert!(
+        res.message().starts_with("pinged 'stop-bob-ctx'") && res.message().contains("waits in its log"),
+        "the ack says the wake is delayed: {}",
+        res.message()
+    );
+    let last = d.block_store().block_snapshots(bob).unwrap().pop().unwrap();
+    assert_eq!(last.content, "Ping from stop-alice-ctx (stop-alice).");
+
+    assert_next_requested_is(&d, &mut sub, ("stop-carol-ctx", carol), &caller, "no turn starts on bob").await;
+    assert!(d.kernel().turns().close_ingress(bob, lease.id()).is_empty(), "the stopping turn took no input");
     drop(lease);
 }
 
@@ -318,10 +376,9 @@ async fn ping_to_non_turn_contexts_is_opaque_noop() {
     let person_ctx = register_live_context(&d, "amy-shell", None, amy_id);
     let archived_ctx = register_live_context(&d, "old-lane", None, bob_id);
     d.kernel_db().lock().archive_context(archived_ctx).unwrap();
-
-    // Verify archived context row has archived_at set.
-    let row: ContextRow = d.kernel_db().lock().get_context(archived_ctx).unwrap().unwrap();
-    assert!(row.is_archived() || row.context_state == ContextState::Archived);
+    let carol_id = PrincipalId::new();
+    insert_char(&d, carol_id, "noop-carol", false);
+    let carol = register_live_context(&d, "noop-carol-ctx", None, carol_id);
 
     let caller = caller_with_context(alice).with_actor(alice_id, None);
     let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
@@ -342,12 +399,7 @@ async fn ping_to_non_turn_contexts_is_opaque_noop() {
         );
     }
 
-    assert!(
-        tokio::time::timeout(Duration::from_millis(80), sub.recv())
-            .await
-            .is_err(),
-        "no turn should be requested for non-turn contexts"
-    );
+    assert_next_requested_is(&d, &mut sub, ("noop-carol-ctx", carol), &caller, "no turn should be requested for non-turn contexts").await;
 }
 
 #[tokio::test]

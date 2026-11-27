@@ -702,19 +702,10 @@ impl BeatScheduler {
         let _ = self.persist_track(&track_id);
         let _ = self.persist_attachment(&track_id, context_id);
 
-        // Backstop half of the hydration invariant (docs/chameleon.md; the
-        // fork-side half lives in `kj/fork.rs`): a context that gains a
-        // beat-track attachment must carry a hydration-window policy, or an
-        // at-tempo driver hydrates the full, ever-growing history every turn
-        // until the model's context window overflows — the exact crash-loop
-        // this guards (an unwindowed gemma player hit 70k tokens against a
-        // 32k window, retrying every beat). The create-rc lifecycle normally
-        // sets one at musician-create time, but THIS path (`kj transport
-        // attach` run by hand, or any other manual/API attach) bypasses that
-        // lifecycle entirely — so it's the second birth-site of the same gap.
-        // Hydration policy is opt-in (musicians set their own sliding window
-        // via rc `S30-hydrate.kai`); attaching to a track does not install a
-        // default tail window.
+        // Attach writes no hydration policy. A beat-driven turn hydrates
+        // what the context's own policy and exclusions give any turn there;
+        // a musician's create lifecycle sets its window (`S30-hydrate.kai`),
+        // and `kj context hydrate` sets one by hand.
 
         Ok(())
     }
@@ -4609,23 +4600,14 @@ mod tests {
         );
     }
 
-    /// The attach-side half of the hydration invariant (docs/chameleon.md; the
-    /// fork-side half lives in `kj/fork.rs`): a context that gains a beat-track
-    /// attachment OUTSIDE the create-rc lifecycle (`kj transport attach` run by
-    /// hand, or any other manual attach) must not be left hydrating its full,
-    /// ever-growing history every turn. Attaching a policy-less, block-bearing
-    /// context installs the shared default window, anchored at the context's
-    /// own tail — the exact crash-loop this guards (an unwindowed gemma player
-    /// hit 70k tokens against a 32k window, retrying every beat).
+    /// Attach writes no hydration policy: a context with none keeps none, so
+    /// its beat-driven turns hydrate as any turn there does. The context has
+    /// a tail block, so a default window would have a marker to anchor on.
     #[tokio::test]
     async fn attach_of_context_without_policy_leaves_policy_unset() {
         let (kernel, documents, db, ctx) = db_backed_kernel_and_docs().await;
-        // Give the context at least one block — a real musician always has its
-        // create-turn seed block first, and the guard needs a tail to anchor a
-        // marker on (a blockless context is skipped: nothing to mark, and it
-        // can't be driven anyway).
         let player = PrincipalId::new();
-        let tail = insert_player_abc(&documents, ctx, player, "X:1\nT:t\nK:C\nC|\n");
+        insert_player_abc(&documents, ctx, player, "X:1\nT:t\nK:C\nC|\n");
         assert!(
             db.lock().get_hydration_policy(ctx).unwrap().is_none(),
             "precondition: no policy yet"
@@ -4641,13 +4623,10 @@ mod tests {
             db.lock().get_hydration_policy(ctx).unwrap().is_none(),
             "attach must leave hydration policy unset when none existed (musicians set their own via rc)"
         );
-        let _ = tail;
     }
 
-    /// Never override: an operator's explicit `kj context hydrate` (or a
-    /// create-rc window that already ran) must survive a re-attach or restart —
-    /// the backstop only fills an ABSENT policy, it never clobbers one that's
-    /// already there.
+    /// An operator's explicit `kj context hydrate` (or a create-rc window
+    /// that already ran) survives a re-attach or restart unchanged.
     #[tokio::test]
     async fn attach_does_not_override_existing_policy() {
         let (kernel, documents, db, ctx) = db_backed_kernel_and_docs().await;

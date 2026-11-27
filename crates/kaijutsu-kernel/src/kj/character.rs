@@ -429,10 +429,14 @@ impl KjDispatcher {
     /// deadlocks the whole tree beneath it: rebind needs a shell, a shell
     /// needs a loadout. The kernel calls this at start; a character it
     /// cannot repair fails boot rather than serve from a deadlock. It first
-    /// archives any root context a rotation left uncommitted. Returns
+    /// abandons every rotation that never committed
+    /// ([`Self::abandon_unfinished_rotations`]) and archives any other root
+    /// context a rotation left uncommitted. Returns
     /// the contexts it created (not the ones it rebound). It also gives each
     /// live root its MCP hub ([`Self::ensure_mcp_hub`]).
     pub async fn ensure_root_contexts(&self, requester: PrincipalId) -> Result<Vec<ContextId>, String> {
+        // A rotation that never committed leaves its successor live.
+        self.abandon_unfinished_rotations()?;
         // A root-console rotation that never committed leaves its successor
         // live with no senpai; the predecessor is still the console.
         let abandoned = self.kernel_db().lock().archive_uncommitted_root_successors().map_err(|e| e.to_string())?;

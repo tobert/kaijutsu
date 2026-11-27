@@ -520,6 +520,33 @@ fn commit_rotation_reparents_live_kohai_and_repoints_a_handoff_log() {
     assert_eq!(db.get_character(owner).unwrap().unwrap().handoff_ctx, Some(handoff_next.context_id));
 }
 
+/// A seat may archive a live kohai that names the seat's own archived
+/// rotation predecessor as senpai. Another archived context the same
+/// character played gives the seat no hold over that context's kohai.
+#[test]
+fn a_seat_archives_kohai_of_its_own_rotation_predecessor_only() {
+    let db = KernelDb::temporary().unwrap();
+    let ws_id = setup_test_db(&db);
+    let [amy, coder, lane_character] = seed_characters(&db, &["amy", "coder", "lane"])[..] else { unreachable!() };
+    let console = senpai_ctx_row(&db, ws_id, "amy", None, Some(amy));
+    let predecessor = senpai_ctx_row(&db, ws_id, "seat-old", Some(&console), Some(coder));
+    let unrelated = senpai_ctx_row(&db, ws_id, "seat-other", Some(&console), Some(coder));
+    let seat = senpai_ctx_row(&db, ws_id, "seat", Some(&console), Some(coder));
+    db.set_context_env(seat.context_id, "ROTATED_FROM", &predecessor.context_id.to_hex()).unwrap();
+    let own_lane = senpai_ctx_row(&db, ws_id, "own-lane", Some(&predecessor), Some(lane_character));
+    let other_lane = senpai_ctx_row(&db, ws_id, "other-lane", Some(&unrelated), Some(lane_character));
+    db.archive_context(predecessor.context_id).unwrap();
+    db.archive_context(unrelated.context_id).unwrap();
+
+    assert!(
+        db.may_archive_direct_kohai(own_lane.context_id, Some(seat.context_id), coder).unwrap(),
+        "the seat supervises the kohai its rotation predecessor left"
+    );
+    assert!(
+        !db.may_archive_direct_kohai(other_lane.context_id, Some(seat.context_id), coder).unwrap(),
+        "another archived context of the same character is not the seat's predecessor"
+    );
+}
 
 // ── 22d2. the one authority rule ────────────────────────────────────
 
