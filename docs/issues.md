@@ -541,6 +541,24 @@ Feedback retains its original source anchor when available and retries missing a
 - `ExecResult.output` cannot carry structured data past kaish's output limiter.
 - `vte` 0.15.0 drops control bytes after chunked partial UTF-8 codepoints.
 
+### Test stacks: the kaish-sized test thread
+Every test that hosts a kernel runs its runtime on a 16 MiB thread through
+`kaijutsu_kernel::run_test_on_kaish_thread` (server tests reach it through
+`common::run_local`; kernel unit tests through `on_rc_thread`; the acp test
+kernel through `spawn_kaish_thread`). Remove that pin, and run these tests on
+the default 2 MiB test thread again, when one `kj context rotate` nest fits
+there in a debug build.
+
+A debug-build rotate nest is about 2.1 MiB deep in 99 frames; it is depth,
+not recursion, and it passes at 3 MiB. Kaish is about a quarter of it
+(`execute_stmt_flow_dispatch` is 127 KB a frame). The rest is ours:
+- `ContextCommand::augment_subcommands` (clap derive, `kj/context.rs`) uses
+  526 KB in one frame, and it runs on every `kj context` parse.
+- `KjDispatcher::dispatch`'s instrumented body (`kj/mod.rs`) uses 185 KB a
+  frame, twice per nest.
+- `dispatch_context`, `context_rotate`, `rc::run`, and `rc::run_kai_script`
+  use 54–71 KB each.
+
 ---
 
 ## Technical Debt & Subsystems

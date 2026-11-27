@@ -1982,8 +1982,12 @@ mod tests {
     /// `--rc` names one in the same call; demoting leaves it.
     ///
     /// Falsified by dropping the default from `character_set`.
-    #[tokio::test]
-    async fn set_root_defaults_the_rc_directory() {
+    #[test]
+    fn set_root_defaults_the_rc_directory() {
+        crate::on_rc_thread(set_root_defaults_the_rc_directory_body);
+    }
+
+    async fn set_root_defaults_the_rc_directory_body() {
         let d = rc_capable_dispatcher().await;
         let caller = test_caller();
         let rc_of = |name: &str| d.kernel_db().lock().get_character_by_name(name).unwrap().unwrap().rc_dir;

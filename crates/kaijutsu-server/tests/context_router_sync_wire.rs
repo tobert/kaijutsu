@@ -23,7 +23,7 @@ fn hold_router_read(kernel: &kaijutsu_server::SharedKernel) -> std::thread::Join
 /// DB.
 #[test]
 fn rename_updates_the_router_while_another_thread_reads_it() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
@@ -43,7 +43,7 @@ fn rename_updates_the_router_while_another_thread_reads_it() {
 /// router showing the context concluded.
 #[test]
 fn conclude_updates_the_router_while_another_thread_reads_it() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();

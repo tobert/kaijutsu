@@ -64,7 +64,9 @@ impl Kernel {
         let key_path = dir.path().join("root_key");
         let (ready_tx, ready_rx) = channel::<(u16, Db)>();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let thread = std::thread::spawn(move || {
+        // The kernel runs rc and kaish on this thread; see
+        // `kaijutsu_kernel::run_test_on_kaish_thread`.
+        let thread = kaijutsu_kernel::spawn_kaish_thread("acp-test-kernel", move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -72,7 +74,8 @@ impl Kernel {
             let _entered = runtime.enter();
             let local = tokio::task::LocalSet::new();
             runtime.block_on(local.run_until(serve_kernel(script, key_path, ready_tx, stop_rx)));
-        });
+        })
+        .expect("spawn the kernel thread");
         let (port, db) = ready_rx
             .recv_timeout(Duration::from_secs(60))
             .expect("the kernel never reported its port");

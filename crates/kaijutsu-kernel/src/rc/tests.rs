@@ -2652,8 +2652,12 @@ esac
     /// wall-clock note. Musical time (`$PHRASE`/ticks/the track clock) is
     /// the musician's only time base; a wall-clock drip is pure cache/
     /// attention pollution for both narrow roles.
-    #[tokio::test]
-    async fn create_seeds_no_datetime_notification_for_clockless_types() {
+    #[test]
+    fn create_seeds_no_datetime_notification_for_clockless_types() {
+        crate::on_rc_thread(create_seeds_no_datetime_notification_for_clockless_types_body);
+    }
+
+    async fn create_seeds_no_datetime_notification_for_clockless_types_body() {
         for dir in ["musician", "toolie"] {
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();

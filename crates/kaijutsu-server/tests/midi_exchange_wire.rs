@@ -115,7 +115,7 @@ async fn seat_a_sink(
 /// answer comes back as a **pulled** fact at `/run/midi/<device>`.
 #[test]
 fn identify_round_trips_over_the_wire_and_files_a_pulled_fact() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -145,7 +145,7 @@ fn identify_round_trips_over_the_wire_and_files_a_pulled_fact() {
 /// words to the player — bounded and loud, never an empty reply.
 #[test]
 fn a_sinks_refusal_reaches_the_player_over_the_wire() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -170,7 +170,7 @@ fn a_sinks_refusal_reaches_the_player_over_the_wire() {
 /// rather than a silent wait.
 #[test]
 fn a_client_with_no_sink_installed_refuses_immediately() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -196,7 +196,7 @@ fn a_client_with_no_sink_installed_refuses_immediately() {
 /// absent, and never a guess at some other connection.
 #[test]
 fn identify_without_any_presence_report_is_an_unknown_state_error() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();

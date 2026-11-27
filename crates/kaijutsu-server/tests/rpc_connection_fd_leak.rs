@@ -96,7 +96,7 @@ const SETTLE_TIME: Duration = Duration::from_millis(1500);
 #[test]
 fn plain_connect_disconnect_does_not_leak_eventpoll_fds() {
     let _serial = serial();
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
 
         // Warm the pool: the first connection or two may allocate long-lived
@@ -147,7 +147,7 @@ fn plain_connect_disconnect_does_not_leak_eventpoll_fds() {
 #[test]
 fn peer_attach_connect_disconnect_does_not_leak_eventpoll_fds() {
     let _serial = serial();
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
 
         for i in 0..2 {
@@ -272,7 +272,7 @@ async fn bind_kernel_raw_expect_refused(addr: std::net::SocketAddr) {
 #[test]
 fn bind_kernel_refusal_does_not_leak_eventpoll_fds() {
     let _serial = serial();
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
 
         for _ in 0..2 {
@@ -315,7 +315,7 @@ fn bind_kernel_refusal_does_not_leak_eventpoll_fds() {
 #[test]
 fn full_audiod_shape_connect_disconnect_does_not_leak_eventpoll_fds() {
     let _serial = serial();
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
 
         async fn one_cycle(addr: std::net::SocketAddr, i: usize) {
@@ -384,7 +384,7 @@ fn full_audiod_shape_connect_disconnect_does_not_leak_eventpoll_fds() {
 #[test]
 fn concurrent_reconnect_loops_do_not_leak_eventpoll_fds() {
     let _serial = serial();
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
 
         // Warm up both shapes once, sequentially, before racing them.
@@ -478,7 +478,7 @@ fn concurrent_reconnect_loops_do_not_leak_eventpoll_fds() {
 #[test]
 fn subscribe_blocks_filtered_fresh_instance_leaks_eventpoll_fds() {
     let _serial = serial();
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
 
         async fn one_cycle(addr: std::net::SocketAddr, i: usize) {

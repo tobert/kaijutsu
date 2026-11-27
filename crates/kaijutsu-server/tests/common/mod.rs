@@ -15,16 +15,23 @@ use kaijutsu_server::{SshServer, SshServerConfig};
 use kaijutsu_types::{BlockId, BlockKind, BlockQuery, ContextId, Status};
 
 /// Run async test code on a single-threaded runtime with LocalSet (capnp-rpc requirement).
+///
+/// The runtime runs on a thread from `kaijutsu_kernel::run_test_on_kaish_thread`,
+/// because an in-process kernel runs rc and kaish on this thread. `body`
+/// builds the future on that thread, so the future itself need not be `Send`.
 #[allow(dead_code)] // Shared helper: not every test binary that compiles `common` uses it.
-pub fn run_local<F: std::future::Future<Output = ()>>(f: F) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    // Retained channel/task destructors still need the runtime during teardown.
-    let _entered = rt.enter();
-    let local = LocalSet::new();
-    rt.block_on(local.run_until(f));
+pub fn run_local<F: std::future::Future<Output = ()>>(body: impl FnOnce() -> F + Send + 'static) {
+    kaijutsu_kernel::run_test_on_kaish_thread(move || {
+        let f = body();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Retained channel/task destructors still need the runtime during teardown.
+        let _entered = rt.enter();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(f));
+    });
 }
 
 /// The root SSH key bound for each server this process has started, keyed by

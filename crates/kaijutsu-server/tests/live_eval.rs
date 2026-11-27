@@ -77,7 +77,7 @@ fn live_eval_wc_clone_skeleton() {
         .unwrap_or_else(|e| panic!("read wc_clone.kai: {e}"));
     let harness_program = format!("# === lib.kai ===\n{lib}\n# === kj.kai ===\n{kj}\n# === wc_clone.kai ===\n{scenario}\n");
 
-    run_local(async move {
+    run_local(move || async move {
         let addr = start_server_with_state_dir(state_dir.clone()).await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.expect("bind_kernel");
@@ -467,7 +467,7 @@ fn live_eval_conversation_session_slice_a() {
     let tap_for_async = tap.clone();
     let run_root_for_async = run_root.clone();
 
-    run_local(async move {
+    run_local(move || async move {
         let addr = start_server_with_state_dir(state_dir.clone()).await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.expect("bind_kernel");

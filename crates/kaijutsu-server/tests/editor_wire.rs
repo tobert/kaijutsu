@@ -19,7 +19,7 @@ const RC_PATH: &str = "/config/rc/coder/create/S00-stance.kai";
 
 #[test]
 fn shared_editor_input_and_rollback_use_the_authenticated_player() {
-    run_local(async {
+    run_local(|| async {
         let (addr, owner) = common::start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (handle, _) = client.bind_kernel().await.unwrap();
@@ -61,7 +61,7 @@ fn shared_editor_input_and_rollback_use_the_authenticated_player() {
 /// the files again as the same person joins that session.
 #[test]
 fn an_argument_list_moves_over_the_wire_and_a_second_open_joins_it() {
-    run_local(async {
+    run_local(|| async {
         const SECOND: &str = "/config/rc/coder/create/S10-binding.kai";
         let (addr, owner) = common::start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
@@ -186,7 +186,7 @@ fn reg_write(kind: kaijutsu_types::editor::RegisterWriteKind, text: &str) -> kai
 #[test]
 fn a_register_put_reaches_the_players_other_connections_only() {
     use kaijutsu_types::editor::RegisterWriteKind;
-    run_local(async {
+    run_local(|| async {
         let mut p = register_players().await;
         let deleted = reg_write(RegisterWriteKind::Delete, "from a1\n");
         p.a1.registers_put(&[deleted.clone()]).await.unwrap();
@@ -214,7 +214,7 @@ fn a_register_put_reaches_the_players_other_connections_only() {
 #[test]
 fn a_kernel_vi_delete_reaches_every_connection_of_the_typist() {
     use kaijutsu_types::editor::RegisterWriteKind;
-    run_local(async {
+    run_local(|| async {
         let mut p = register_players().await;
         let session = p.a1.editor_open(RC_PATH).await.unwrap().session;
         let first_line = p.a1.editor_state(session).await.unwrap().text.split('\n').next().unwrap().to_string();
@@ -278,7 +278,7 @@ async fn recv_closed(rx: &mut Receiver<ServerEvent>) -> u64 {
 
 #[test]
 fn editor_open_keys_state_push_and_rollback_over_the_wire() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -338,7 +338,7 @@ fn editor_open_keys_state_push_and_rollback_over_the_wire() {
 /// carries an `EditorState` with no yank field to write a clipboard from.
 #[test]
 fn a_yank_rides_the_reply_to_the_keys_that_made_it() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let typist = connect_client(addr).await;
         let (kernel, _) = typist.bind_kernel().await.unwrap();
@@ -375,7 +375,7 @@ fn a_yank_rides_the_reply_to_the_keys_that_made_it() {
 
 #[test]
 fn lt_and_navigation_tokens_travel_over_the_wire() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -406,7 +406,7 @@ fn visual_selection_travels_over_the_wire() {
     // alone (docs/vi.md, "Selection rects"): the keys() return and the push
     // both carry it, and leaving visual mode clears it.
     use kaijutsu_types::editor::{EditorSelection, SelectionShape};
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -449,7 +449,7 @@ fn editor_insert_pastes_at_the_cursor_and_pushes_over_the_wire() {
     // The paste target (docs/vi.md): `editorInsert` lands text at the cursor
     // without touching the session's mode, and mirrors + pushes exactly like
     // `editorKeys` — proven end to end over the wire, not just in the kernel.
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -491,7 +491,7 @@ fn editor_insert_pastes_at_the_cursor_and_pushes_over_the_wire() {
 
 #[test]
 fn editor_insert_refuses_while_the_command_line_is_open_over_the_wire() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -526,7 +526,7 @@ fn editor_insert_refuses_while_the_command_line_is_open_over_the_wire() {
 
 #[test]
 fn editor_save_clears_dirty_and_pushes_over_the_wire() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -561,7 +561,7 @@ fn a_peer_edit_reconciles_and_pushes_merged_state_to_a_sibling_session() {
     // reconciler must merge A's edit into B's stale buffer and push B's new
     // state — even though B made no edit. This is the reason the channel is
     // push, not poll.
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -601,7 +601,7 @@ fn colon_commands_save_and_close_over_the_wire() {
     // `:wq` keystroke stream must save the edit and close the session (pushing
     // Closed), and the in-progress `:`-line must surface on `command_line` so a
     // renderer can draw the strip without tracking mode.
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -647,7 +647,7 @@ fn colon_substitute_edits_the_block_over_the_wire() {
     // (keystrokes → EditOps → kernel block). Open a clean block, prepend a known marker
     // so we have something deterministic to substitute, run `:s`, and read the
     // result back over the wire.
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -679,7 +679,7 @@ fn unknown_colon_command_reports_on_the_status_line_over_the_wire() {
     // Slice 3 polish: an unknown `:command` must NOT error the `editorKeys` call
     // (which the renderer would surface as a hard failure / popped editor) — it
     // returns a normal state carrying the vim-E492 message, session still open.
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -709,7 +709,7 @@ fn dirty_quit_refusal_reports_on_the_status_line_over_the_wire() {
     // The error-channel unification (2026-07-07): `:q` on a dirty buffer refuses
     // on the STATUS LINE (vim E37), not as an RPC error — a hard error never
     // reached the GUI, and with no state push the `:`-strip kept the stale `:q`.
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -739,7 +739,7 @@ fn colon_r_reads_a_file_into_the_buffer_over_the_wire() {
     // Slice 3: `:r <file>` fetches content (VFS) inside the now-async editor_keys
     // and splices it at the cursor. Read the editor's own seeded file into itself
     // at the top — the buffer grows and still contains the original content.
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -769,7 +769,7 @@ fn colon_r_reads_a_file_into_the_buffer_over_the_wire() {
 
 #[test]
 fn editor_shell_reads_complete_text_and_refuses_binary_over_the_wire() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -796,7 +796,7 @@ fn editor_shell_reads_complete_text_and_refuses_binary_over_the_wire() {
 
 #[test]
 fn read_only_model_shell_cannot_drive_editor_mutations_over_the_wire() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -837,7 +837,7 @@ fn vi_over_the_shell_signals_the_app_peer_to_open_a_renderer() {
     // attach as the well-known app peer, run `vi` over the same connection's
     // shell, and assert the peer receives an `open_editor` invocation carrying
     // the session + path — submitter-aware fan-out reaching our window.
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -895,7 +895,7 @@ fn vi_over_the_shell_signals_the_app_peer_to_open_a_renderer() {
 /// and no recovery record.
 #[test]
 fn wire_quit_settles_the_rolled_back_file_and_deletes_the_record() {
-    run_local(async {
+    run_local(|| async {
         let (addr, owner) = common::start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (handle, _) = client.bind_kernel().await.unwrap();

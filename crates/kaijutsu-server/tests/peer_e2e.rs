@@ -41,7 +41,7 @@ where
 
 #[test]
 fn test_invoke_peer_round_trip() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
 
         // Client A — registers as a peer under nick "echo".
@@ -80,7 +80,7 @@ fn test_invoke_peer_round_trip() {
 
 #[test]
 fn test_invoke_unknown_peer_errors_cleanly() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -99,7 +99,7 @@ fn test_invoke_unknown_peer_errors_cleanly() {
 
 #[test]
 fn test_reattach_replaces_invocation_channel() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
 
         // Client A registers as "kaijutsu-app" twice. First registration is

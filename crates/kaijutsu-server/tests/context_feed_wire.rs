@@ -126,7 +126,7 @@ async fn kernel_version(kernel: &KernelHandle, context_id: ContextId) -> u64 {
 /// non-append edit arrives as a whole-text replace. No merge on the client side.
 #[test]
 fn appends_and_an_edit_reproduce_the_kernel_text() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -192,7 +192,7 @@ fn appends_and_an_edit_reproduce_the_kernel_text() {
 /// so model-turn startup cannot hide a feed failure behind unrelated events.
 #[test]
 fn submitted_draft_metadata_reaches_the_mirror_over_ssh() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = common::start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -220,7 +220,7 @@ fn submitted_draft_metadata_reaches_the_mirror_over_ssh() {
 /// reads as plausible text rather than as an error.
 #[test]
 fn subscribing_before_the_snapshot_does_not_double_apply() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -270,7 +270,7 @@ fn subscribing_before_the_snapshot_does_not_double_apply() {
 /// without polling — in the same ordered stream as the text it completed.
 #[test]
 fn status_changes_arrive_on_the_same_feed_as_text() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -315,7 +315,7 @@ fn status_changes_arrive_on_the_same_feed_as_text() {
 /// either one meaningless.
 #[test]
 fn a_feed_carries_only_its_own_context() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -388,7 +388,7 @@ fn a_feed_carries_only_its_own_context() {
 /// exists to avoid.
 #[test]
 fn an_append_crosses_the_wire_as_a_suffix() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -451,7 +451,7 @@ fn an_append_crosses_the_wire_as_a_suffix() {
 
 #[test]
 fn a_running_shell_write_updates_one_diff_and_reconnect_restores_it() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_types::{ContentType, Status};
 
         let dir = tempfile::tempdir_in("/tmp").unwrap();

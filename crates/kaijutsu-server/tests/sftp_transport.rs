@@ -41,7 +41,7 @@ fn unique_tmp_name(tag: &str) -> String {
 
 #[test]
 fn sftp_reads_a_seeded_file_over_real_ssh() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
 
         let name = unique_tmp_name("read");
@@ -63,7 +63,7 @@ fn sftp_reads_a_seeded_file_over_real_ssh() {
 
 #[test]
 fn sftp_read_of_a_missing_path_fails_loud() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
 
         let sftp = SftpClient::connect(ephemeral_config(addr))
@@ -84,7 +84,7 @@ fn sftp_read_of_a_missing_path_fails_loud() {
 /// together (the resolver unit tests use a stub; this pins the live mount).
 #[test]
 fn object_resolves_over_v_cas_and_verifies() {
-    run_local(async {
+    run_local(|| async {
         // Seed an object into the server's CAS *before* it starts — CasFs reads the
         // pool live, and the resolver's sharded path maps straight onto it.
         let state = tempfile::tempdir().expect("state dir");
@@ -122,7 +122,7 @@ fn object_resolves_over_v_cas_and_verifies() {
 /// integrity.
 #[test]
 fn a_corrupted_server_object_fails_verification_and_caches_nothing() {
-    run_local(async {
+    run_local(|| async {
         let state = tempfile::tempdir().expect("state dir");
         let server_cas = FileStore::at_path(state.path().join("cas"));
         let body: &[u8] = b"the real clip bytes, long enough to matter\n";

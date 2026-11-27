@@ -18,7 +18,7 @@ async fn tick(server: &kaijutsu_server::SharedKernel, context: ContextId, perfor
 
 #[test]
 fn conversation_observer_publishes_and_reads_previous_summary_once_per_change() {
-    common::run_local(async {
+    common::run_local(|| async {
         let (addr, server) = common::start_server_with_mock_llm_kernel_handle().await;
         let client = common::connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();

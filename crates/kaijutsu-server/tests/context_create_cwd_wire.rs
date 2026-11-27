@@ -30,7 +30,7 @@ async fn connected_actor(addr: std::net::SocketAddr) -> ActorHandle {
 
 #[test]
 fn a_client_directory_the_kernel_sees_becomes_the_cwd_and_one_it_cannot_is_reported() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let actor = connected_actor(addr).await;
         let contexts = actor.list_contexts().await.unwrap();
@@ -76,7 +76,7 @@ fn a_held_create_drops_a_directory_the_kernel_cannot_see_when_it_runs() {
     use russh::keys::{Algorithm, PrivateKey};
     use std::sync::Arc;
 
-    run_local(async {
+    run_local(|| async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let config = kaijutsu_server::SshServerConfig::ephemeral_with_root(addr.port(), "amy");

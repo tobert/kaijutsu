@@ -7723,8 +7723,12 @@ mod tests {
     /// root privilege follows the human for rotate as for archive: a live
     /// root character rotates a worker that lacks Operator, as `Ctrl+A r`
     /// does on a coder seat. The worker's model seat is refused.
-    #[tokio::test]
-    async fn a_root_character_rotates_from_inside_a_lane() {
+    #[test]
+    fn a_root_character_rotates_from_inside_a_lane() {
+        crate::on_rc_thread(a_root_character_rotates_from_inside_a_lane_body);
+    }
+
+    async fn a_root_character_rotates_from_inside_a_lane_body() {
         let f = placement_fixture().await;
         let coder = placement_caller(f.lane, f.coder);
         let refused = f.d.dispatch(&[s("context"), s("rotate"), s("lane")], &coder).await;
@@ -8302,8 +8306,12 @@ mod tests {
     /// `--cwd-optional` decides when the create runs: a directory the kernel
     /// cannot use is dropped, the context takes the caller's cwd, and the
     /// result says why in its message and its `cwd_refused` data.
-    #[tokio::test]
-    async fn context_create_cwd_optional_drops_a_directory_the_kernel_cannot_use() {
+    #[test]
+    fn context_create_cwd_optional_drops_a_directory_the_kernel_cannot_use() {
+        crate::on_rc_thread(context_create_cwd_optional_drops_a_directory_the_kernel_cannot_use_body);
+    }
+
+    async fn context_create_cwd_optional_drops_a_directory_the_kernel_cannot_use_body() {
         let d = wired_dispatcher().await;
         let parent = register_context(&d, Some("parent"), None, PrincipalId::new());
         mount_scratch_work(&d).await;
@@ -8341,8 +8349,12 @@ mod tests {
 
     /// `/` is accepted as a cwd, and every command that leaves a context
     /// there says so in its output. Another directory draws no warning.
-    #[tokio::test]
-    async fn a_root_cwd_is_accepted_with_a_warning() {
+    #[test]
+    fn a_root_cwd_is_accepted_with_a_warning() {
+        crate::on_rc_thread(a_root_cwd_is_accepted_with_a_warning_body);
+    }
+
+    async fn a_root_cwd_is_accepted_with_a_warning_body() {
         let d = wired_dispatcher().await;
         let parent = register_context(&d, Some("parent"), None, PrincipalId::new());
         mount_scratch_work(&d).await;
@@ -9485,8 +9497,12 @@ mod tests {
     /// A create without `--cwd` starts where the caller stands, as `kj fork`
     /// does; `--cwd` names another directory. The caller's context is the
     /// source even when `--parent` places the new context elsewhere.
-    #[tokio::test]
-    async fn context_create_inherits_the_callers_cwd() {
+    #[test]
+    fn context_create_inherits_the_callers_cwd() {
+        crate::on_rc_thread(context_create_inherits_the_callers_cwd_body);
+    }
+
+    async fn context_create_inherits_the_callers_cwd_body() {
         let d = wired_dispatcher().await;
         let principal = PrincipalId::new();
         let caller = register_context(&d, Some("caller"), None, principal);
@@ -9670,8 +9686,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn context_create_musician_arms_the_beat() {
+    #[test]
+    fn context_create_musician_arms_the_beat() {
+        crate::on_rc_thread(context_create_musician_arms_the_beat_body);
+    }
+
+    async fn context_create_musician_arms_the_beat_body() {
         // A musician created via `kj` MUST arm the beat scheduler. The OODA Act
         // (ABC→cell→MIDI) never fires for an un-armed context and
         // `kj transport play` is silently ignored ("play on un-armed context").

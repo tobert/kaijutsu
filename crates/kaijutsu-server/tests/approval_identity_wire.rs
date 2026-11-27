@@ -52,7 +52,7 @@ async fn kj_fails(kernel: &KernelHandle, context_id: kaijutsu_types::ContextId, 
 
 #[test]
 fn amy_default_and_escalation_route_approval_over_the_wire() {
-    run_local(async {
+    run_local(|| async {
         let temp = tempfile::tempdir().unwrap();
         let auth_path = temp.path().join("auth.db");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

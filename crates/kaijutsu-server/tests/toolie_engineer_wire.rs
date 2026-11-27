@@ -40,7 +40,7 @@ async fn tick(server: &kaijutsu_server::SharedKernel, context: ContextId, perfor
 
 #[test]
 fn engineer_claims_and_reports_once_across_rotation() {
-    kaijutsu_kernel::spawn_kaish_thread("engineer-wire", || common::run_local(async {
+    kaijutsu_kernel::spawn_kaish_thread("engineer-wire", || common::run_local(|| async {
         let (addr, server) = common::start_server_with_mock_llm_kernel_handle().await;
         let client = common::connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
@@ -205,7 +205,7 @@ fn engineer_claims_and_reports_once_across_rotation() {
 
 #[test]
 fn engineer_forwards_only_addressed_native_notes_once_across_rotation() {
-    kaijutsu_kernel::spawn_kaish_thread("engineer-notes-wire", || common::run_local(async {
+    kaijutsu_kernel::spawn_kaish_thread("engineer-notes-wire", || common::run_local(|| async {
         let (addr, server) = common::start_server_with_mock_llm_kernel_handle().await;
         let client = common::connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();

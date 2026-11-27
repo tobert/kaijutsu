@@ -22,7 +22,7 @@ async fn run(kernel: &KernelHandle, code: &str, context: ContextId) -> (Status, 
 
 #[test]
 fn a_toolie_seat_rpc_shell_refuses_writes_while_a_writable_seat_writes() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let scratch = tempfile::tempdir().unwrap();
         let client = connect_client(addr).await;
@@ -76,7 +76,7 @@ async fn stream(kernel: &KernelHandle, code: &str) -> (i32, String) {
 
 #[test]
 fn the_streaming_execute_rpc_follows_the_shell_facade() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let scratch = tempfile::tempdir().unwrap();
         let client = connect_client(addr).await;

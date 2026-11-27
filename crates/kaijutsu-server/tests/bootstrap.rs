@@ -35,7 +35,7 @@ fn kernel_db(config: &SshServerConfig) -> KernelDb {
 /// bootstrap finds nothing to do.
 #[test]
 fn a_bootstrapped_kernel_answers_in_root() {
-    run_local(async {
+    run_local(|| async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local addr");
         let config = SshServerConfig::ephemeral_with_root(addr.port(), "amy");
@@ -110,7 +110,7 @@ fn a_bootstrapped_kernel_answers_in_root() {
 /// model. A later bootstrap with a backend adds only the backend.
 #[test]
 fn without_a_backend_root_waits_for_one() {
-    run_local(async {
+    run_local(|| async {
         let config = SshServerConfig::ephemeral_with_root(0, "amy");
 
         let bare = bootstrap(&config, &options(&config, None)).await.expect("bootstrap without a backend");
@@ -152,7 +152,7 @@ fn without_a_backend_root_waits_for_one() {
 /// Falsified by counting a role slot as the performer's model.
 #[test]
 fn a_performer_with_only_a_distill_slot_gets_a_model() {
-    run_local(async {
+    run_local(|| async {
         let config = SshServerConfig::ephemeral_with_root(0, "amy");
         bootstrap(&config, &options(&config, None)).await.expect("bootstrap without a backend");
         {
@@ -180,7 +180,7 @@ fn a_performer_with_only_a_distill_slot_gets_a_model() {
 /// Falsified by reading the slot's existence as a usable model.
 #[test]
 fn a_console_on_a_council_server_slot_is_rotated() {
-    run_local(async {
+    run_local(|| async {
         let config = SshServerConfig::ephemeral_with_root(0, "amy");
         bootstrap(&config, &options(&config, None)).await.expect("bootstrap without a backend");
         let before = {
@@ -217,7 +217,7 @@ fn a_console_on_a_council_server_slot_is_rotated() {
 /// Falsified by a bootstrap that stops at the refusal.
 #[test]
 fn a_refused_console_rotation_is_reported_and_bootstrap_goes_on() {
-    run_local(async {
+    run_local(|| async {
         let config = SshServerConfig::ephemeral_with_root(0, "amy");
         bootstrap(&config, &options(&config, None)).await.expect("bootstrap without a backend");
         let console = {
@@ -254,7 +254,7 @@ fn a_refused_console_rotation_is_reported_and_bootstrap_goes_on() {
 /// says so and names the verb that adds one.
 #[test]
 fn an_unknown_model_is_named_in_the_report() {
-    run_local(async {
+    run_local(|| async {
         let config = SshServerConfig::ephemeral_with_root(0, "amy");
         let report = bootstrap(&config, &options(&config, Some(BackendChoice::mock("mystery-model"))))
             .await
@@ -270,7 +270,7 @@ fn an_unknown_model_is_named_in_the_report() {
 /// reviews it. Naming the root is refused, and nothing is made.
 #[test]
 fn the_root_cannot_play_root() {
-    run_local(async {
+    run_local(|| async {
         let config = SshServerConfig::ephemeral_with_root(0, "amy");
         let mut opts = options(&config, None);
         opts.console_performer = "amy".to_string();
@@ -285,7 +285,7 @@ fn the_root_cannot_play_root() {
 /// rotated for nothing.
 #[test]
 fn a_different_console_performer_is_reported_and_root_is_left_alone() {
-    run_local(async {
+    run_local(|| async {
         let config = SshServerConfig::ephemeral_with_root(0, "amy");
         let mut opts = options(&config, Some(BackendChoice::mock("mock-model")));
         bootstrap(&config, &opts).await.expect("bootstrap");
@@ -303,7 +303,7 @@ fn a_different_console_performer_is_reported_and_root_is_left_alone() {
 /// gives the console its model moves the pointer to the successor.
 #[test]
 fn bootstrap_points_the_root_at_the_console_and_rotation_moves_it() {
-    run_local(async {
+    run_local(|| async {
         let config = SshServerConfig::ephemeral_with_root(0, "amy");
         let bare = bootstrap(&config, &options(&config, None)).await.expect("bootstrap without a backend");
         assert!(bare.ran.iter().any(|l| l == "kj character set amy --console console"), "{bare:?}");
@@ -332,7 +332,7 @@ fn bootstrap_points_the_root_at_the_console_and_rotation_moves_it() {
 /// bootstrap sets the pointer without making another context.
 #[test]
 fn bootstrap_adopts_an_existing_console_the_sheet_does_not_point_at() {
-    run_local(async {
+    run_local(|| async {
         let config = SshServerConfig::ephemeral_with_root(0, "amy");
         bootstrap(&config, &options(&config, None)).await.expect("bootstrap without a backend");
         let console = {
@@ -358,7 +358,7 @@ fn bootstrap_adopts_an_existing_console_the_sheet_does_not_point_at() {
 /// when the character plays a context of another type: it names that context.
 #[test]
 fn the_rc_note_warns_that_the_change_moves_every_context_the_character_plays() {
-    run_local(async {
+    run_local(|| async {
         let config = SshServerConfig::ephemeral_with_root(0, "amy");
         let opts = options(&config, Some(BackendChoice::mock("mock-model")));
         bootstrap(&config, &opts).await.expect("bootstrap");
@@ -396,7 +396,7 @@ fn the_rc_note_warns_that_the_change_moves_every_context_the_character_plays() {
 /// a second run changes nothing. Falsified by looking it up another way.
 #[test]
 fn bootstrap_finds_the_console_by_the_pointer() {
-    run_local(async {
+    run_local(|| async {
         let config = SshServerConfig::ephemeral_with_root(0, "amy");
         let opts = options(&config, Some(BackendChoice::mock("mock-model")));
         bootstrap(&config, &opts).await.expect("bootstrap");
@@ -416,7 +416,7 @@ fn bootstrap_finds_the_console_by_the_pointer() {
 /// is made or pointed at.
 #[test]
 fn bootstrap_leaves_a_console_label_it_does_not_accept_alone() {
-    run_local(async {
+    run_local(|| async {
         let config = SshServerConfig::ephemeral_with_root(0, "amy");
         let opts = options(&config, None);
         bootstrap(&config, &opts).await.expect("bootstrap");
@@ -450,7 +450,7 @@ fn shipped() -> Vec<&'static str> {
 /// second run creates nothing and names each character it left alone.
 #[test]
 fn a_fresh_bootstrap_creates_the_shipped_characters() {
-    run_local(async {
+    run_local(|| async {
         let config = SshServerConfig::ephemeral_with_root(0, "amy");
         let opts = options(&config, Some(BackendChoice::mock("mock-model")));
         let first = bootstrap(&config, &opts).await.expect("bootstrap");
@@ -485,7 +485,7 @@ fn a_fresh_bootstrap_creates_the_shipped_characters() {
 /// the report names the verb that gives each its model.
 #[test]
 fn without_a_model_the_report_names_each_model_set() {
-    run_local(async {
+    run_local(|| async {
         let config = SshServerConfig::ephemeral_with_root(0, "amy");
         let report = bootstrap(&config, &options(&config, None)).await.expect("bootstrap");
         assert!(report.ran.iter().any(|l| l == "kj character create coder --rc coder"), "{report:?}");
@@ -505,7 +505,7 @@ fn without_a_model_the_report_names_each_model_set() {
 /// model and is named in the report.
 #[test]
 fn an_existing_kernel_gets_only_the_missing_characters() {
-    run_local(async {
+    run_local(|| async {
         let config = SshServerConfig::ephemeral_with_root(0, "amy");
         {
             let db = kernel_db(&config);
