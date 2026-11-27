@@ -19,6 +19,16 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   `drain_local_drifts` locally). Decide whether a read is idempotent; if so,
   move consumption to an explicit acknowledgment.
 
+## Kernel MCP client: what the hardening pass leaves open (2026-11-27)
+- The client no longer advertises elicitation, because nothing answers it.
+  Advertise it again when a responder routes the request to a person or the
+  ledger (`handle_elicitation` in `mcp/servers/external.rs` stays for
+  in-task requests).
+- A legacy `resources/subscribe` subscription is not tracked, so it is not
+  re-established after a reconnect; only `subscriptions/listen` streams are.
+- `shutdown`'s bounded `service.cancel()` has no test; a test server that
+  never finishes its close would pin it.
+
 ## Approval UX and `gate.toml` ergonomics (2026-11-24)
 
 - **Frequent `'t a'` approvals in interactive use.** Amy is hitting too many manual `'t a'` approvals during normal banto/senpai/kohai work; needs a design discussion on how to reduce approval friction (e.g., broader safe defaults, scoped standing rules, or board/handoff scoping across senpai/kohai) without weakening the turn-identity / auth model (`docs/approval-identity.md`).
