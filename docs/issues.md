@@ -28,6 +28,13 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   re-established after a reconnect; only `subscriptions/listen` streams are.
 - `shutdown`'s bounded `service.cancel()` has no test; a test server that
   never finishes its close would pin it.
+- The broker's per-context subscription teardown on unbind
+  (`mcp/broker.rs`) awaits `server.unsubscribe` sequentially and unbounded;
+  give it the concurrent, bounded teardown `teardown_subscriptions_for_instance`
+  uses.
+- `subscribe` racing `shutdown` (the `closed` flag) has no deterministic
+  test; only a multi-thread interleave between `open_listen` returning and
+  the insert exposes it.
 
 ## Rotation: what the compensation pass leaves open (2026-11-27)
 - A crash between `--migrate`/`--compact` copying the successor document and
