@@ -177,7 +177,7 @@ impl KjDispatcher {
             return match self.kernel().request_turn_if_idle(request) {
                 Ok(crate::runtime::turn_request::TurnAdmission::Accepted { .. }) => Self::ping_ack(target, &target_name),
                 Ok(crate::runtime::turn_request::TurnAdmission::AlreadyActive) => self.offer_to_running_turn(target, &target_name, live),
-                Err(e) => KjResult::Err(format!("kj ping: turn was not admitted: {e}")),
+                Err(e) => KjResult::Err(Self::notice_without_turn(&target_name, &e)),
             };
         }
 
@@ -220,15 +220,24 @@ impl KjDispatcher {
                 };
                 return self.offer_to_running_turn(target, &target_name, live);
             }
-            Err(e) => return KjResult::Err(format!("kj ping: turn was not admitted: {e}")),
+            Err(e) => return KjResult::Err(Self::notice_without_turn(&target_name, &e)),
         }
 
         Self::ping_ack(target, &target_name)
     }
 
+    /// The error for a notice that is in the target's log while no turn was
+    /// admitted to read it.
+    fn notice_without_turn(target_name: &str, reason: &str) -> String {
+        format!(
+            "kj ping: the notice was written to '{target_name}' but no turn was admitted: {reason}; \
+             it waits in its log until its next turn starts"
+        )
+    }
+
     /// Hand a written notice to the turn that kept a new one from starting.
-    /// A stopping turn refuses it, so no turn reads the notice until the
-    /// target's next turn starts, and the ack says so.
+    /// A turn that does not take it leaves it in the log until the target's
+    /// next turn starts, and the ack says so.
     fn offer_to_running_turn(
         &self,
         target: ContextId,
@@ -240,8 +249,8 @@ impl KjDispatcher {
         }
         KjResult::Ok {
             message: format!(
-                "pinged '{target_name}'; its turn is ending and took no new input, \
-                 so the notice waits in its log until its next turn starts"
+                "pinged '{target_name}'; the running turn did not take the notice, \
+                 so it waits in its log until its next turn starts"
             ),
             content_type: ContentType::Plain,
             ephemeral: false,

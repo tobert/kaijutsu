@@ -225,8 +225,9 @@ enum ContextCommand {
     /// `archive` rc lifecycle runs, with its judge shadows. A rotation asked
     /// for from the context's own running turn finishes when that turn ends:
     /// the turn gets one more call offering only `done`, then the archive
-    /// lifecycle runs and the same commit lands. The kernel moves
-    /// no context that answers to the predecessor. The senpai's
+    /// lifecycle runs and the same commit lands. The predecessor's live kohai
+    /// then answer to the successor, and its archived kohai keep the
+    /// predecessor as their senpai. The senpai's
     /// character, the lineage root, or the context's own character may
     /// rotate. Rotating a character's handoff log points the character at the
     /// successor. The output ends with both contexts' full ids on one line.
@@ -2470,6 +2471,13 @@ impl KjDispatcher {
             )),
             Err(e) => return KjResult::Err(format!("kj context rotate: {e}")),
         }
+        // The reservation is free, so no rotation of this context is running
+        // and no turn will settle one: a recorded rotation is one whose turn
+        // ended without settling it. Abandon it before starting another.
+        if let Some(stale) = self.orphaned_rotation_of(predecessor.context_id) {
+            let tracks = self.attached_tracks(predecessor.context_id).unwrap_or_default();
+            self.abandon_orphaned_rotation(predecessor.context_id, stale, &tracks, "was never settled; its turn ended first");
+        }
 
         // Resolve the drop before anything is created, so a bad entry
         // refuses cleanly.
@@ -2594,10 +2602,10 @@ impl KjDispatcher {
 
         // Rotation is a gap, not an overlap: the predecessor leaves its tracks
         // before the successor's `create` lifecycle attaches the same performer.
-        // A plain detach keeps the attachment rows the successor copied. A
-        // partial detach counts: the abandon re-attaches every track.
-        attempt.detached = true;
-        if let Err(e) = self.detach_from_scheduler(predecessor.context_id).await {
+        // A plain detach keeps the attachment rows the successor copied. The
+        // abandon attaches the predecessor to the tracks it left, a partial
+        // detach included.
+        if let Err(e) = self.detach_from_scheduler(predecessor.context_id, &mut attempt.left).await {
             let fate = attempt.abandon();
             return KjResult::Err(format!(
                 "kj context rotate: the successor {successor_id} ran no lifecycle; {fate}{name} stays live: {e}"
@@ -2758,12 +2766,11 @@ impl KjDispatcher {
     /// archived with its shadows, its track attachments are detached and
     /// deleted, and its record in `context_rotations` goes in the same
     /// transaction; its blocks stay for inspection. Its archive lifecycle
-    /// does not run: it never took the predecessor's place. When
-    /// `reattach` is set and the predecessor is still live, the predecessor
-    /// is attached again to every track its rows name, queued after the
-    /// successor's detach. Returns what happened to the successor for the
-    /// caller's message, ending in "; ".
-    pub(crate) fn abandon_rotation(&self, predecessor: ContextId, successor: ContextId, reattach: bool) -> String {
+    /// does not run: it never took the predecessor's place. When the
+    /// predecessor is still live, it is attached again to the `reattach`
+    /// tracks, queued after the successor's detach. Returns what happened to
+    /// the successor for the caller's message, ending in "; ".
+    pub(crate) fn abandon_rotation(&self, predecessor: ContextId, successor: ContextId, reattach: &[String]) -> String {
         let archived = self.kernel_db().lock().abandon_rotation(successor);
         let fate = match archived {
             Ok(archived) => {
@@ -2777,10 +2784,10 @@ impl KjDispatcher {
                 format!("could not archive the successor {successor} ({e}), which stays live; ")
             }
         };
-        if reattach {
+        if !reattach.is_empty() {
             let live = self.kernel_db().lock().get_context(predecessor);
             match live {
-                Ok(Some(row)) if !row.is_archived() => self.attach_from_rows(predecessor),
+                Ok(Some(row)) if !row.is_archived() => self.attach_from_rows(predecessor, Some(reattach)),
                 Ok(_) => {}
                 Err(e) => tracing::error!(
                     predecessor = %predecessor.short(),
@@ -2800,24 +2807,75 @@ impl KjDispatcher {
         let unfinished = self.kernel_db().lock().unfinished_rotations().map_err(|e| e.to_string())?;
         let mut abandoned = Vec::new();
         for (predecessor, successor) in unfinished {
-            let fate = self.abandon_rotation(predecessor, successor, false);
-            tracing::warn!(
-                predecessor = %predecessor.short(),
-                successor = %successor.short(),
-                "abandoned a rotation that never committed: {fate}"
-            );
-            if !self.block_store().contains(predecessor)
-                && let Err(e) = self.block_store().load_one_from_db(predecessor)
-            {
-                tracing::error!(predecessor = %predecessor.short(), "could not load the log to note the abandoned rotation: {e}");
-            }
-            self.record_rotation_notice(
-                predecessor,
-                &format!("The rotation to {successor} did not finish before the kernel stopped; {fate}this context stays live."),
-            );
+            self.abandon_orphaned_rotation(predecessor, successor, &[], "did not finish before the kernel stopped");
             abandoned.push(successor);
         }
         Ok(abandoned)
+    }
+
+    /// Abandon a rotation nothing is running any more and say so in the
+    /// predecessor's log. `cause` finishes the sentence "The rotation to
+    /// <successor> ...".
+    fn abandon_orphaned_rotation(&self, predecessor: ContextId, successor: ContextId, reattach: &[String], cause: &str) {
+        let fate = self.abandon_rotation(predecessor, successor, reattach);
+        tracing::warn!(
+            predecessor = %predecessor.short(),
+            successor = %successor.short(),
+            "abandoned a rotation that never committed: {fate}"
+        );
+        if !self.block_store().contains(predecessor)
+            && let Err(e) = self.block_store().load_one_from_db(predecessor)
+        {
+            tracing::error!(predecessor = %predecessor.short(), "could not load the log to note the abandoned rotation: {e}");
+        }
+        self.record_rotation_notice(
+            predecessor,
+            &format!("The rotation to {successor} {cause}; {fate}this context stays live."),
+        );
+    }
+
+    /// Settle the loose ends of a `rotate` lifecycle the beat scheduler ran
+    /// for `context` after detaching it at its rotate horizon. A rotation
+    /// that committed archived the context, and one a running turn settles
+    /// later holds the context's reservation; for any other ending (a
+    /// failed rotation, a script that never rotates, a rotation row no
+    /// turn will settle), the context goes back on its tracks. An attach
+    /// never rewinds a pulse, so a context the scheduler still holds keeps
+    /// its own.
+    pub(crate) fn attach_after_rotate_verb(&self, context: ContextId) {
+        let Some(_reservation) = self.kernel().turns().try_reserve_rotation(context) else {
+            return;
+        };
+        let tracks = match self.attached_tracks(context) {
+            Ok(tracks) => tracks,
+            Err(e) => {
+                tracing::error!(context = %context.short(), "the context may stay off its tracks after its rotate lifecycle: {e}");
+                return;
+            }
+        };
+        if let Some(successor) = self.orphaned_rotation_of(context) {
+            self.abandon_orphaned_rotation(context, successor, &tracks, "was never settled; its turn ended first");
+            return;
+        }
+        let live = self.kernel_db().lock().get_context(context);
+        match live {
+            Ok(Some(row)) if !row.is_archived() => self.attach_from_rows(context, None),
+            Ok(_) => {}
+            Err(e) => tracing::error!(context = %context.short(), "could not read the context to attach it after its rotate lifecycle: {e}"),
+        }
+    }
+
+    /// The successor of a rotation recorded for `predecessor`. The caller
+    /// holds the predecessor's rotation reservation, so no rotation runs
+    /// and no turn will settle one: a row is left over.
+    fn orphaned_rotation_of(&self, predecessor: ContextId) -> Option<ContextId> {
+        match self.kernel_db().lock().pending_rotation_successor(predecessor) {
+            Ok(successor) => successor,
+            Err(e) => {
+                tracing::error!(predecessor = %predecessor.short(), "could not read the predecessor's recorded rotation: {e}");
+                None
+            }
+        }
     }
 
     /// Ask `predecessor`'s running turn to take a signoff call before the
@@ -2918,7 +2976,7 @@ impl KjDispatcher {
         self.archived_in_router(commit.shadows.iter().copied());
         self.archived_in_router(std::iter::once(predecessor));
         self.delete_persisted_attachments(commit.shadows.iter().copied().chain(std::iter::once(predecessor)));
-        self.attach_from_rows(successor);
+        self.attach_from_rows(successor, None);
         let label_error = label.and_then(|label| {
             let mut drift = self.drift_router().write();
             drift.rename(successor, Some(label)).err().map(|e| e.to_string())
@@ -2981,7 +3039,10 @@ impl KjDispatcher {
     ) -> Result<String, String> {
         // The predecessor left its tracks when the rotation began.
         let mut attempt = RotationAttempt::new(self, predecessor, successor);
-        attempt.detached = true;
+        match self.attached_tracks(predecessor) {
+            Ok(tracks) => attempt.left = tracks,
+            Err(e) => tracing::error!(predecessor = %predecessor.short(), "the predecessor of a settling rotation may stay off its tracks if it is abandoned: {e}"),
+        }
         // Another writer archived the predecessor first. The commit refuses a
         // rotation whose predecessor is gone, so say why before running the
         // lifecycle. The row is read into a binding first: a match scrutinee's
@@ -3611,20 +3672,21 @@ pub(crate) struct RotationAttempt<'a> {
     kj: &'a KjDispatcher,
     predecessor: ContextId,
     successor: ContextId,
-    /// The predecessor may be off its tracks: the abandon attaches it again.
-    detached: bool,
+    /// The tracks the predecessor may have left: the abandon attaches it to
+    /// them again and to no others.
+    left: Vec<String>,
     open: bool,
 }
 
 impl<'a> RotationAttempt<'a> {
     fn new(kj: &'a KjDispatcher, predecessor: ContextId, successor: ContextId) -> Self {
-        Self { kj, predecessor, successor, detached: false, open: true }
+        Self { kj, predecessor, successor, left: Vec::new(), open: true }
     }
 
     /// Abandon the rotation; the text is for the caller's message.
     fn abandon(mut self) -> String {
         self.open = false;
-        self.kj.abandon_rotation(self.predecessor, self.successor, self.detached)
+        self.kj.abandon_rotation(self.predecessor, self.successor, &self.left)
     }
 
     fn committed(mut self) {
@@ -3644,7 +3706,7 @@ impl Drop for RotationAttempt<'_> {
                 successor = %self.successor.short(),
                 "a rotation stopped before its commit without settling; abandoning it"
             );
-            let fate = self.kj.abandon_rotation(self.predecessor, self.successor, self.detached);
+            let fate = self.kj.abandon_rotation(self.predecessor, self.successor, &self.left);
             tracing::warn!(predecessor = %self.predecessor.short(), "abandoned rotation: {fate}");
         }
     }
@@ -3695,15 +3757,21 @@ impl KjDispatcher {
     /// wired, nothing is live and nothing is sent. A refused detach, or one
     /// unanswered within [`ROTATION_DETACH_TIMEOUT`], is an error: the caller
     /// must not go on to attach a second context of the same performer.
-    async fn detach_from_scheduler(&self, context: ContextId) -> Result<(), String> {
+    /// `left` collects each track the scheduler may have detached the
+    /// context from: every track but one it refused.
+    async fn detach_from_scheduler(&self, context: ContextId, left: &mut Vec<String>) -> Result<(), String> {
         for track in self.attached_tracks(context)? {
             let track_id = kaijutsu_types::TrackId::new(track.clone())
                 .map_err(|e| format!("track '{track}' of {} is not a valid track id: {e}", context.short()))?;
             let command = crate::hyoushigi::BeatCommand::Detach { track: track_id, context_id: context };
             let Some(reply) = self.kernel().send_beat_request(command) else { return Ok(()) };
+            left.push(track.clone());
             match tokio::time::timeout(ROTATION_DETACH_TIMEOUT, reply).await {
                 Ok(Ok(Ok(_))) => {}
-                Ok(Ok(Err(reason))) => return Err(format!("the beat scheduler refused to detach {} from track '{track}': {reason}", context.short())),
+                Ok(Ok(Err(reason))) => {
+                    left.pop();
+                    return Err(format!("the beat scheduler refused to detach {} from track '{track}': {reason}", context.short()));
+                }
                 Ok(Err(_)) => return Err(format!("the beat scheduler dropped the detach of {} from track '{track}'", context.short())),
                 Err(_) => return Err(format!(
                     "the beat scheduler did not answer the detach of {} from track '{track}' within {} s",
@@ -3766,8 +3834,9 @@ impl KjDispatcher {
     /// with each track's policy, and play a track whose row says it plays.
     /// A rotation attaches its successor this way after the predecessor's
     /// detach, and an abandoned rotation its predecessor after the
-    /// successor's detach; the beat ingress keeps them in that order.
-    fn attach_from_rows(&self, context: ContextId) {
+    /// successor's detach; the beat ingress keeps them in that order. `only`
+    /// limits the attach to the tracks it names.
+    fn attach_from_rows(&self, context: ContextId, only: Option<&[String]>) {
         let entries: Vec<_> = {
             let db = self.kernel_db().lock();
             let rows = match db.list_attachments_for_context(context) {
@@ -3781,6 +3850,7 @@ impl KjDispatcher {
                 }
             };
             rows.into_iter()
+                .filter(|row| only.is_none_or(|tracks| tracks.contains(&row.track_id)))
                 .map(|row| {
                     let (policy, was_playing) = match db.get_track(&row.track_id) {
                         Ok(Some(t)) => (
@@ -6393,6 +6463,149 @@ mod tests {
             "the predecessor is attached again: {cmds:?}"
         );
         assert!(live_strays(&f).is_empty(), "no live successor is left");
+    }
+
+    /// The emitted help for `kj context rotate` says what the commit does to
+    /// kohai: live ones follow the successor.
+    #[test]
+    fn rotate_help_says_live_kohai_follow_the_successor() {
+        crate::on_rc_thread(rotate_help_says_live_kohai_follow_the_successor_body);
+    }
+
+    async fn rotate_help_says_live_kohai_follow_the_successor_body() {
+        let f = rotation_fixture().await;
+        let help = f.d.dispatch(&[s("context"), s("rotate"), s("--help")], &rotation_caller(f.seat, f.banto)).await;
+        assert!(help.is_ok(), "{}", help.message());
+        let text = help.message().split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(text.contains("live kohai then answer to the successor"), "{text}");
+        assert!(!text.contains("moves no context"), "{text}");
+    }
+
+    /// The beat scheduler detaches a context at its rotate horizon, then runs
+    /// the `rotate` lifecycle. When the verb ends and the context is still
+    /// live with no rotation to settle, it goes back on its tracks; a
+    /// context the rotation archived does not.
+    ///
+    /// Falsified by an `attach_after_rotate_verb` that attaches nothing.
+    #[test]
+    fn a_rotate_verb_that_ends_without_rotating_attaches_the_context_again() {
+        crate::on_rc_thread(a_rotate_verb_that_ends_without_rotating_attaches_the_context_again_body);
+    }
+
+    async fn a_rotate_verb_that_ends_without_rotating_attaches_the_context_again_body() {
+        use crate::hyoushigi::BeatCommand;
+        let f = rotation_fixture().await;
+        let mut rx = wire_beat_stub(&f, true);
+        seat_on_kaiten(&f);
+        // The rotation fails before it creates anything, so it never detaches
+        // the predecessor itself: only the scheduler did.
+        deny_inserts_into(&f, "context_rotations");
+        let failed = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+        allow_every_write(&f);
+        assert!(!failed.is_ok(), "{}", failed.message());
+        forwarded(&mut rx).await;
+
+        f.d.attach_after_rotate_verb(f.seat);
+        let cmds = forwarded(&mut rx).await;
+        assert!(
+            matches!(&cmds[..], [BeatCommand::Attach { track, context_id, .. }] if track.as_str() == "kaiten" && *context_id == f.seat),
+            "the live context is attached to the track the scheduler took it from: {cmds:?}"
+        );
+
+        let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+        assert!(rotated.is_ok(), "{}", rotated.message());
+        forwarded(&mut rx).await;
+        f.d.attach_after_rotate_verb(f.seat);
+        let cmds = forwarded(&mut rx).await;
+        assert!(cmds.is_empty(), "an archived predecessor stays off its tracks: {cmds:?}");
+    }
+
+    /// A scheduler that refuses one of the predecessor's detaches leaves it on
+    /// that track. The abandon attaches it again only to the tracks it left.
+    ///
+    /// Falsified by an abandon that attaches every track its rows name.
+    #[test]
+    fn an_abandoned_rotation_attaches_the_predecessor_only_to_the_tracks_it_left() {
+        crate::on_rc_thread(an_abandoned_rotation_attaches_the_predecessor_only_to_the_tracks_it_left_body);
+    }
+
+    async fn an_abandoned_rotation_attaches_the_predecessor_only_to_the_tracks_it_left_body() {
+        use crate::hyoushigi::{BeatCommand, BeatRequest};
+        use crate::kernel_db::{PersistedAttachment, PersistedTrack};
+        let f = rotation_fixture().await;
+        let (tx, mut ingress) = tokio::sync::mpsc::unbounded_channel::<BeatRequest>();
+        assert!(f.d.kernel().set_beat_ingress(tx), "test owns the ingress");
+        let (cmd_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<BeatCommand>();
+        tokio::spawn(async move {
+            while let Some(req) = ingress.recv().await {
+                if let BeatRequest::Command { command, reply } = req {
+                    let refused = matches!(&command, BeatCommand::Detach { track, .. } if track.as_str() == "bbb");
+                    let _ = cmd_tx.send(command);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(if refused { Err("busy".into()) } else { Ok(None) });
+                    }
+                }
+            }
+        });
+        {
+            let db = f.d.kernel_db().lock();
+            for track in ["aaa", "bbb"] {
+                db.upsert_track(&PersistedTrack {
+                    track_id: s(track), period_ms: 1000, beats_per_phrase: 32,
+                    playhead_tick: None, playing: false, score_context_id: None, clock_kind: s("system"),
+                }).unwrap();
+                db.upsert_attachment(&PersistedAttachment {
+                    track_id: s(track), context_id: f.seat, wakeup_every: 3600,
+                    rotate_every_phrases: None, ooda_armed: true,
+                }).unwrap();
+            }
+        }
+        let result = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+        assert!(!result.is_ok() && result.message().contains("refused to detach"), "{}", result.message());
+
+        let cmds = forwarded(&mut rx).await;
+        let tracks_of = |want_attach: bool| -> std::collections::BTreeSet<String> {
+            cmds.iter().filter_map(|c| match c {
+                BeatCommand::Attach { track, context_id, .. } if want_attach && *context_id == f.seat => Some(track.as_str().to_string()),
+                BeatCommand::Detach { track, context_id } if !want_attach && *context_id == f.seat && track.as_str() != "bbb" => Some(track.as_str().to_string()),
+                _ => None,
+            }).collect()
+        };
+        assert_eq!(tracks_of(true), tracks_of(false), "the predecessor returns to the tracks the scheduler took it from, not to bbb: {cmds:?}");
+    }
+
+    /// A deferred rotation whose turn ends without settling it leaves its
+    /// record. The next rotation of that context abandons the old one, so the
+    /// old successor does not stay live beside the new one.
+    ///
+    /// Falsified by a rotation start that leaves the old record in place.
+    #[test]
+    fn a_rotation_abandons_the_unsettled_rotation_before_it() {
+        crate::on_rc_thread(a_rotation_abandons_the_unsettled_rotation_before_it_body);
+    }
+
+    async fn a_rotation_abandons_the_unsettled_rotation_before_it_body() {
+        let f = rotation_fixture().await;
+        let lease = f.d.kernel().turns().begin(f.seat);
+        f.d.kernel().turns().open_ingress(f.seat, lease.id(), lease.interrupt());
+        let deferred = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+        assert!(deferred.is_ok() && deferred.message().contains("under way"), "{}", deferred.message());
+        let first = the_one_successor(&f);
+        f.d.kernel().turns().close_ingress(f.seat, lease.id());
+        drop(lease);
+        assert_eq!(f.d.kernel_db().lock().unfinished_rotations().unwrap(), vec![(f.seat, first)]);
+
+        let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+        assert!(rotated.is_ok(), "{}", rotated.message());
+        let db = f.d.kernel_db().lock();
+        assert!(db.get_context(first).unwrap().unwrap().is_archived(), "the unsettled rotation's successor is archived");
+        assert!(db.unfinished_rotations().unwrap().is_empty(), "no record of a rotation is left");
+        drop(db);
+        let log = f.d.block_store().block_snapshots(f.seat).unwrap();
+        assert!(
+            log.iter().any(|b| b.content.contains("was never settled")),
+            "the predecessor's log says the earlier rotation was abandoned"
+        );
     }
 
     /// A rotation that stops before its commit leaves no live successor:

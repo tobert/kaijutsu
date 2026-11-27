@@ -397,6 +397,16 @@ impl KernelDb {
         })
     }
 
+    /// The successor of the rotation of `predecessor` that started and
+    /// neither committed nor was abandoned, if there is one.
+    pub(crate) fn pending_rotation_successor(&self, predecessor: ContextId) -> KernelDbResult<Option<ContextId>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT successor_id FROM context_rotations WHERE predecessor_id = ?1 ORDER BY started_at, successor_id LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![blob_param(predecessor.as_bytes())], |r| read_context_id(r, 0))?;
+        Ok(rows.next().transpose()?)
+    }
+
     /// The rotations that started and neither committed nor were abandoned,
     /// as `(predecessor, successor)`, oldest first.
     pub fn unfinished_rotations(&self) -> KernelDbResult<Vec<(ContextId, ContextId)>> {
