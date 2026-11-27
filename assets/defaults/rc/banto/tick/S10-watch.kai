@@ -2,13 +2,22 @@
 #
 # Runs on the beat scheduler's OODA boundary (e.g. 60 BPM, wakeup 60 = 1 min).
 # Pure kaish probes run with zero LLM tokens and decide whether to wake banto:
-#   - Urgent signal (new pending ask or probe failure):
-#     reset backoff and wake immediately via `kj drive --if-idle`.
+#   - Urgent signal (a pending ask banto may answer, a board post by another
+#     character, or a probe failure): wake via `kj drive --if-idle`, but never
+#     faster than a floor. A changed state waits BANTO_URGENT_MIN_SECS
+#     (default 60s) since the last wake and resets the backoff; an unchanged one
+#     (a stuck ask, a failing probe) waits the backoff, which doubles up to
+#     BANTO_MAX_BACKOFF_SECS, so a signal that never clears cannot hot-loop
+#     inference.
 #   - Routine sweep (no urgent signal): obey an exponential backoff starting at
 #     BANTO_BACKOFF_SECS (default 300s) and capped at BANTO_MAX_BACKOFF_SECS
 #     (default 3600s), with a floor of BANTO_MIN_SWEEP_SECS (default 3000s = 50m)
 #     between idle inference calls so commercial APIs stay cheap and 1h caches
 #     stay warm when active. Set BANTO_IDLE_SWEEP=0 to suppress idle sweeps.
+#
+# A wake that starts a turn moves the board cursor (BANTO_BOARD_SEEN_EPOCH) to
+# now and names the changed topics in its prompt; drive and tick turns run no
+# `submit` verb, so this tick is the only place the cursor moves.
 #
 # Every wake passes live token usage and context age in the prompt so banto can
 # judge when to rotate itself (`kj context rotate --handoff "..."`) without
@@ -28,6 +37,7 @@ last_state="$(echo $info | jq -r '.env.BANTO_LAST_STATE // ""')"
 backoff="$(echo $info | jq -r '.env.BANTO_BACKOFF_SECS // "300"')"
 max_backoff="$(echo $info | jq -r '.env.BANTO_MAX_BACKOFF_SECS // "3600"')"
 min_sweep="$(echo $info | jq -r '.env.BANTO_MIN_SWEEP_SECS // "3000"')"
+urgent_min="$(echo $info | jq -r '.env.BANTO_URGENT_MIN_SECS // "60"')"
 idle_sweep="$(echo $info | jq -r '.env.BANTO_IDLE_SWEEP // "1"')"
 born_ctx="$(echo $info | jq -r '.env.BANTO_CTX_ID // ""')"
 born_epoch="$(echo $info | jq -r '.env.BANTO_BORN_EPOCH // ""')"
@@ -95,7 +105,6 @@ state_sig="asks=$asks_count:board=$board_count:roster=$roster_count"
 changed=0
 if [[ "$state_sig" != "$last_state" ]]; then
   changed=1
-  kj context set --env "BANTO_LAST_STATE=$state_sig"
 fi
 
 if [[ -n "$used_pct" ]]; then
@@ -107,15 +116,51 @@ fi
 elapsed=$((now - last_inf))
 echo "banto tick: $state_sig $usage_note changed=$changed urgent=$urgent elapsed=${elapsed}s backoff=${backoff}s"
 
+# An urgent signal shortens the wait but never removes it. A new state is held
+# for the floor and is remembered until a wake reports it.
 if [[ "$urgent" -eq 1 ]]; then
-  kj context set --env "BANTO_BACKOFF_SECS=300"
-  kj context set --env "BANTO_LAST_INFERENCE_EPOCH=$now"
+  if [[ "$changed" -eq 1 ]]; then
+    urgent_wait="$urgent_min"
+    next_backoff=300
+  else
+    urgent_wait="$backoff"
+    next_backoff=$((backoff * 2))
+    if [[ "$next_backoff" -gt "$max_backoff" ]]; then
+      next_backoff="$max_backoff"
+    fi
+  fi
+  if [[ "$elapsed" -lt "$urgent_wait" ]]; then
+    echo "banto tick: urgent held ($state_sig; ${elapsed}s < ${urgent_wait}s)"
+    exit 0
+  fi
+  prompt="tick (urgent): $state_sig | $usage_note"
+  if [[ "$board_count" != "0" ]]; then
+    board_lines="$(echo $raw_board | jq -r '.[] | "- " + .path + " (" + .title + ", " + .age + ")"')"
+    prompt="$prompt
+Board activity on ${who}/${who} since your last wake. Read a topic with: kj board read '<id>'
+$board_lines"
+  fi
   echo "banto tick: urgent signal ($state_sig); waking if idle"
-  kj drive --if-idle --prompt "tick (urgent): $state_sig | $usage_note"
+  out="$(kj drive --if-idle --prompt "$prompt")"
+  echo "$out"
+  case "$out" in
+    *"nothing started"*)
+      echo "banto tick: busy; the signal stays pending"
+      ;;
+    *)
+      kj context set --env "BANTO_LAST_STATE=$state_sig"
+      kj context set --env "BANTO_BACKOFF_SECS=$next_backoff"
+      kj context set --env "BANTO_LAST_INFERENCE_EPOCH=$now"
+      if [[ "$rc_board" -eq 0 ]]; then
+        kj context set --env "BANTO_BOARD_SEEN_EPOCH=$now"
+      fi
+      ;;
+  esac
   exit 0
 fi
 
 if [[ "$changed" -eq 1 ]]; then
+  kj context set --env "BANTO_LAST_STATE=$state_sig"
   next_backoff=300
 else
   next_backoff=$((backoff * 2))

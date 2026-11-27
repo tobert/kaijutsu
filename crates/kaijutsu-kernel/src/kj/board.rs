@@ -974,6 +974,7 @@ impl KjDispatcher {
             topics.retain(|t| self.topic_has_visible_posts(t.document_id));
         }
         if others_only {
+            let subject = crate::kj::ledger::filter_subject(&self.kernel_db().lock(), caller);
             topics.retain(|t| {
                 self.block_store()
                     .non_draft_snapshots(t.document_id)
@@ -983,7 +984,7 @@ impl KjDispatcher {
                             .into_iter()
                             .rev()
                             .find(|b| include_hidden || !b.excluded)
-                            .map(|b| b.author() != caller.actor_id)
+                            .map(|b| b.author() != subject)
                     })
                     .unwrap_or(false)
             });

@@ -1689,6 +1689,37 @@ async fn board_list_all_and_empty_hint_and_compact_read_data() {
     assert!(bob_others.message().contains("Hello"), "{}", bob_others.message());
 }
 
+/// An rc tick shell runs as the privileged system principal for the context it
+/// serves; `--others` judges "mine" by that context's performer.
+#[tokio::test]
+async fn recent_others_in_a_tick_shell_follows_the_served_contexts_performer() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let alice_id = create_character(&d, "alice", false).await;
+    let bob_id = create_character(&d, "bob", false).await;
+    let alice_ctx = register_bound_context(&d, "alice-ctx", alice_id, Some(root_ctx), &worker_binding());
+    let bob_ctx = register_bound_context(&d, "bob-ctx", bob_id, Some(root_ctx), &worker_binding());
+    let alice = caller_as(alice_id, Some(alice_ctx));
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &alice).await.is_ok());
+    assert!(
+        d.dispatch(&[s("board"), s("post"), s("alice/notes"), s("--title"), s("Hello"), s("body text")], &alice)
+            .await
+            .is_ok()
+    );
+    let tick = |ctx| {
+        let mut c = caller_as(alice_id, Some(ctx));
+        c.principal_id = kaijutsu_types::PrincipalId::system();
+        c.actor_id = kaijutsu_types::PrincipalId::system();
+        c.privileged = true;
+        c
+    };
+    let recent = [s("board"), s("recent"), s("--board"), s("alice/notes"), s("--others")];
+    let own = d.dispatch(&recent, &tick(alice_ctx)).await;
+    assert!(own.message().contains("(no recent topics)"), "alice's own post is not news to alice: {}", own.message());
+    let other = d.dispatch(&recent, &tick(bob_ctx)).await;
+    assert!(other.message().contains("Hello"), "bob's tick sees alice's post: {}", other.message());
+}
+
 #[test]
 fn notes_commands_accept_track_and_pagination() {
     let args = ["notes", "--track", "bass", "--performer", "alice", "--before", "7", "--limit", "4", "--json"];

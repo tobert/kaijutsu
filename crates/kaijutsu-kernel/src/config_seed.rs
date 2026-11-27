@@ -1,15 +1,11 @@
 //! Embedded default config-file bodies + the config seed manifest.
 //!
-//! The config TOMLs (`theme.toml`, `mcp.toml`, `gate.toml`) seed
+//! The config files in the seed manifest seed
 //! [`CONFIG_VFS_ROOT`], an ordinary host directory reached
 //! through `LocalBackend` (`docs/config-namespace.md`), exactly like
 //! `/config/rc`: [`seed_entries_into_dir`] writes each compiled-in default
 //! only while the tree is empty, and after that the directory is the
 //! content — a file a human edited survives, one they deleted stays deleted.
-//!
-//! These consts used to live on `ConfigDocBackend`; that disk-coupled backend
-//! was deleted in slice 2. The bodies moved here so the embedded defaults — the
-//! one thing still needed — survive independently of any backend.
 
 /// Embedded default theme content (TOML).
 pub const DEFAULT_THEME: &str = include_str!("../../../assets/defaults/theme.toml");

@@ -624,26 +624,26 @@ impl KjDispatcher {
             match crate::ledger_view::list_asks(&db, &filter) {
                 Ok(listing) => {
                     if answerable_only {
-                        let caller_is_root = caller.privileged
-                            || db
-                                .get_character(caller.actor_id)
-                                .ok()
-                                .flatten()
-                                .is_some_and(|c| c.is_live_root());
+                        let subject = filter_subject(&db, caller);
+                        let caller_is_root = db
+                            .get_character(subject)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|c| c.is_live_root());
                         let mut filtered: Vec<_> = listing
                             .asks
                             .into_iter()
                             .filter(|r| {
-                                let self_authored = r.performer.as_ref().map(|p| p.id) == Some(caller.actor_id);
+                                let self_authored = r.performer.as_ref().map(|p| p.id) == Some(subject);
                                 if self_authored {
                                     return false;
                                 }
                                 if caller_is_root {
                                     return true;
                                 }
-                                let is_reviewer = r.reviewer.as_ref().map(|p| p.id) == Some(caller.actor_id);
+                                let is_reviewer = r.reviewer.as_ref().map(|p| p.id) == Some(subject);
                                 let unassigned = r.reviewer.is_none();
-                                let is_lineage_root = r.lineage_root.as_ref().map(|p| p.id) == Some(caller.actor_id);
+                                let is_lineage_root = r.lineage_root.as_ref().map(|p| p.id) == Some(subject);
                                 is_reviewer || unassigned || is_lineage_root
                             })
                             .collect();
@@ -2291,6 +2291,21 @@ impl Classify for SignalCommand {
             SignalCommand::Add { .. } => Effect::Write,
         }
     }
+}
+
+/// The character a "mine" or "others" filter judges by. A scheduled rc shell
+/// acts as the system principal for the context it serves, so the filter
+/// follows that context's performer; every other caller is its own actor.
+/// `privileged` grants nothing here.
+pub(crate) fn filter_subject(db: &crate::kernel_db::KernelDb, caller: &KjCaller) -> kaijutsu_types::PrincipalId {
+    if caller.actor_id != kaijutsu_types::PrincipalId::system() {
+        return caller.actor_id;
+    }
+    caller
+        .context_id
+        .and_then(|ctx| db.get_context(ctx).ok().flatten())
+        .and_then(|row| row.performer)
+        .unwrap_or(caller.actor_id)
 }
 
 #[cfg(test)]
@@ -5532,5 +5547,39 @@ mod tests {
             let result = d.dispatch(&[s("ledger"), s("list")], &c).await;
             assert!(result.is_ok(), "{result:?}");
         }
+    }
+
+    /// The caller an rc `tick` shell presents: the system principal, privileged,
+    /// serving `ctx`.
+    fn tick_shaped(ctx: ContextId) -> KjCaller {
+        let mut caller = crate::kj::test_helpers::test_caller();
+        caller.principal_id = kaijutsu_types::PrincipalId::system();
+        caller.actor_id = kaijutsu_types::PrincipalId::system();
+        caller.reviewer_id = None;
+        caller.context_id = Some(ctx);
+        caller.privileged = true;
+        caller
+    }
+
+    /// `--answerable` leaves out the asks the served context's own character
+    /// raised, even when the rc shell runs as the privileged system principal.
+    #[tokio::test]
+    async fn answerable_in_a_tick_shell_leaves_out_the_served_contexts_own_asks() {
+        let d = test_dispatcher().await;
+        let c = registered_caller(&d);
+        let ctx = c.context_id.unwrap();
+        let first = gate_once(&d, &c, spec()).await;
+        assert_eq!(first.verdict, crate::kj::gate::GateVerdict::Pending);
+
+        let own = d.dispatch(&[s("ledger"), s("list"), s("--answerable")], &tick_shaped(ctx)).await;
+        assert!(own.is_ok(), "{own:?}");
+        assert!(data_ids(&own).is_empty(), "the context's own ask is not its to answer: {own:?}");
+
+        // The character that reviews it, serving another context, still sees it.
+        let reviewer = crate::kj::test_helpers::test_reviewer_principal();
+        let other = register_context(&d, None, None, reviewer);
+        d.kernel_db.lock().update_performer(other, Some(reviewer)).unwrap();
+        let seen = d.dispatch(&[s("ledger"), s("list"), s("--answerable")], &tick_shaped(other)).await;
+        assert_eq!(data_ids(&seen).len(), 1, "the reviewer's tick sees the ask: {seen:?}");
     }
 }
