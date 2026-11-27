@@ -42,7 +42,7 @@ character.
   activation (`S00-stance.md`) from Kaijutsu mechanics (`S05-env.md`) and link
   the shared inline model-tuning check (`S08-model-tuning.kai`).
 - `banto/`, `coder/`, `companion/`, `storyteller/`, `musician/`, `toolie/`,
-  `assistant/`, `council/`: other shipped model characters (`banto` and `coder`
+  `assistant/`, `chomosuke/`, `council/`: other shipped model characters (`banto` and `coder`
   remain during the transition to `senpai` and `kohai`).
 - `judge/`: council judge shadow character (runs no chat turns and binds no
   tool loadout).

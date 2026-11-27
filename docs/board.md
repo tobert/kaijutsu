@@ -24,12 +24,12 @@ Three mechanisms carry text in Kaijutsu. Keep them separate:
 
 | Mechanism | Storage | Hydrates into LLM? | Wakes a turn? | Use |
 |---|---|---|---|---|
-| **Context** | `Conversation` document + `contexts` row | Yes (`llm/hydrate.rs`) | On prompt or `kj drive` | One performer's live work (`docs/contexts.md`). |
+| **Context** | `Conversation` document + `contexts` row | Yes (`llm/hydrate.rs`) | On prompt, `kj drive '<ctx>'`, or `kj ping '<ctx>'` | One performer's live work (`docs/contexts.md`). |
 | **Drift** | `BlockKind::Drift` block in a target context | Yes (via mailbox cursor) | Only if target `drift` rc calls `kj drive` | Direct messages pushed to a specific context (`docs/contexts.md`, "Drift and dead letters"). |
 | **Board** | `Topic` documents + `boards` / `board_topics` rows | No | Never | Shared posting rooms, task scratchpads, handoffs, and exomemory. |
 
 Drift is direct messages; boards are posting rooms. They compose without
-merging: post detail to a board topic, then `kj ping <target>` (or
+merging: post detail to a board topic, then `kj ping '<target>'` (or
 `kj drift push .senpai`) when another context needs to take a turn soon.
 
 ## Ownership, coordination, and lifecycle
