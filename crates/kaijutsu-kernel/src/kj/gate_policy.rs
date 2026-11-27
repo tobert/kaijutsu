@@ -3299,7 +3299,7 @@ deny = ["kj context create"]
 "#;
 
     #[test]
-    fn the_shipped_default_parses_and_every_kj_key_names_a_live_leaf() {
+    fn the_shipped_default_parses_and_carries_the_handoff_note_allow() {
         let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
         assert!(
             cfg.entries()
@@ -3747,6 +3747,45 @@ uncovered = "allow"
             first_verdict("kj context set count-kj-rs --cwd /tmp", &cfg, Some("banto")),
             PolicyVerdict::Uncovered
         );
+    }
+
+    /// The shipped default's `kj` allow keys, seat by seat: board writes and
+    /// `kj ping` are global; rotate, board archive, and board set belong to
+    /// the seats that moderate; context archive belongs to the mcp seat, which
+    /// the uncovered tier would also let through. A
+    /// widened or dropped key turns one of these cells.
+    #[test]
+    fn the_shipped_default_grants_each_kj_key_to_exactly_its_seats() {
+        let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
+        let person = GatePerformer { name: "amy".into(), rc_dir: Some("person".into()), root: true };
+        let seat = |name: &str| -> Option<GatePerformer> { Some(if name == "root" { person.clone() } else { dir(name) }) };
+        // (statement, seats that may run it, seats that ask)
+        let table: &[(&str, &[&str], &[&str])] = &[
+            ("kj board post alice/notes --title Hi body", &["kohai", "senpai", "banto", "coder", "root"], &[]),
+            ("kj board reply alice/notes/hi text", &["kohai", "senpai", "banto", "coder", "root"], &[]),
+            ("kj board edit alice/notes/hi#1 text", &["kohai", "senpai", "banto", "coder", "root"], &[]),
+            ("kj board resolve alice/notes/hi", &["kohai", "senpai", "banto", "coder", "root"], &[]),
+            ("kj board reopen alice/notes/hi", &["kohai", "senpai", "banto", "coder", "root"], &[]),
+            ("kj ping lane", &["kohai", "senpai", "banto", "coder", "root"], &[]),
+            ("kj context rotate", &["senpai", "banto"], &["kohai", "coder", "root"]),
+            ("kj board archive alice/notes/hi", &["senpai", "banto", "root"], &["kohai", "coder"]),
+            ("kj board set alice/notes --policy locked", &["banto", "root"], &["senpai", "kohai", "coder"]),
+            ("kj context archive lane", &["mcp"], &["senpai", "banto", "kohai", "coder", "root"]),
+        ];
+        for (source, may, may_not) in table {
+            for name in *may {
+                let v = first_verdict_for(source, &cfg, seat(name).as_ref());
+                assert!(!allow_keys(&v).is_empty(), "{name} should run `{source}`: {v:?}");
+                assert!(
+                    allow_keys(&v).iter().all(|(layer, _)| !matches!(layer, Layer::UncoveredAllow(_))),
+                    "{name} runs `{source}` by an allow key, not the uncovered tier: {v:?}"
+                );
+            }
+            for name in *may_not {
+                let v = first_verdict_for(source, &cfg, seat(name).as_ref());
+                assert_eq!(v, PolicyVerdict::Uncovered, "{name} should ask for `{source}`: {v:?}");
+            }
+        }
     }
 
     /// The shipped default leaves a model's `shell_write` statement to ask,
