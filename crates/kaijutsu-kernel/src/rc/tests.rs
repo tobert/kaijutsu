@@ -125,6 +125,8 @@
                 expected.push(String::from_utf8(data).unwrap());
             }
             // S18-arrival.md is route data the arrival card reads, not an instruction.
+            // S00-engineer.md is the sound-engineer stance, opt-in by KJ_ENGINEER_TOPIC
+            // (`toolie_engineer_stance_is_opt_in`).
             assert!(!expected.is_empty(), "{dir} must exercise companion data");
             if dir == "musician" {
                 // The chair script (S05) reads its text from `chairs/`, bass by default.
