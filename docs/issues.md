@@ -541,6 +541,13 @@ Feedback retains its original source anchor when available and retries missing a
 - `ExecResult.output` cannot carry structured data past kaish's output limiter.
 - `vte` 0.15.0 drops control bytes after chunked partial UTF-8 codepoints.
 
+### Hard-linked workspace files are rewritten in place
+`LocalBackend::write_mounted_file` replaces a file atomically unless the file
+has other hard links; then it truncates and rewrites in place so every alias
+sees the update, and a failed write there can leave the file truncated. A
+durable alias update needs a different mechanism (e.g. one canonical name per
+inode, with the aliases as symlinks).
+
 ### Test stacks: the kaish-sized test thread
 Every test that hosts a kernel runs its runtime on a 16 MiB thread through
 `kaijutsu_kernel::run_test_on_kaish_thread` (server tests reach it through
