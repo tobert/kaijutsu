@@ -18,7 +18,7 @@ async fn tick(server: &kaijutsu_server::SharedKernel, context: ContextId, perfor
 
 #[test]
 fn score_observer_publishes_once_for_new_music_on_two_tracks() {
-    kaijutsu_kernel::spawn_kaish_thread("chomosuke-score-test", || common::run_local(async {
+    kaijutsu_kernel::spawn_kaish_thread("chomosuke-score-test", || common::run_local(|| async {
         let (addr, server) = common::start_server_with_mock_llm_kernel_handle().await;
         let client = common::connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
@@ -196,7 +196,7 @@ fn score_observer_publishes_once_for_new_music_on_two_tracks() {
 #[test]
 #[ignore = "requires a General MIDI SoundFont in the model directory at soundfont/default.sf2"]
 fn score_listener_renders_and_replaces_audio_in_model_turns() {
-    kaijutsu_kernel::spawn_kaish_thread("chomosuke-listen-test", || common::run_local(async {
+    kaijutsu_kernel::spawn_kaish_thread("chomosuke-listen-test", || common::run_local(|| async {
         use kaijutsu_kernel::llm::{ContentBlock, MessageContent};
         let (addr, server) = common::start_server_with_mock_llm_kernel_handle().await;
         let client = common::connect_client(addr).await;

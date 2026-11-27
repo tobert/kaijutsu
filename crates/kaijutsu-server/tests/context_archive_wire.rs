@@ -25,7 +25,7 @@ fn archived_context_refuses_chat_submit_without_consuming_draft() { archived_sub
 fn archived_context_refuses_shell_submit_without_consuming_draft() { archived_submission("shell-draft"); }
 
 fn archived_submission(path: &'static str) {
-    run_local(async move {
+    run_local(move || async move {
         let (addr, server) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();

@@ -6,7 +6,7 @@ use kaijutsu_kernel::llm::{MockClient, Provider, stream::StreamEvent};
 
 #[test]
 fn native_note_is_mirrored_to_vibe() {
-    kaijutsu_kernel::spawn_kaish_thread("chomosuke-note-test", || common::run_local(async {
+    kaijutsu_kernel::spawn_kaish_thread("chomosuke-note-test", || common::run_local(|| async {
         let (addr, server) = common::start_server_with_mock_llm_kernel_handle().await;
         let client = common::connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();

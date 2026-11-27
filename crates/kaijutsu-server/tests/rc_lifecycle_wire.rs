@@ -53,7 +53,7 @@ async fn wait_child(server: &SharedKernel, label: &str) -> ContextId {
 
 #[test]
 fn shutdown_joins_nested_rc_before_settling_the_command() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -82,7 +82,7 @@ fn shutdown_joins_nested_rc_before_settling_the_command() {
 
 #[test]
 fn accepted_nested_rc_survives_disconnect_and_archive() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -128,7 +128,7 @@ fn accepted_nested_rc_survives_disconnect_and_archive() {
 
 #[test]
 fn client_reads_complete_rc_output_from_successful_and_failed_scripts() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();

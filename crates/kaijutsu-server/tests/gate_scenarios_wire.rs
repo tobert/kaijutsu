@@ -270,7 +270,7 @@ fn read(path: &Path) -> String {
 /// meets the rule and is refused with no ask.
 #[test]
 fn a_rule_remembered_after_an_ask_leaves_that_ask_alone() {
-    run_local(async {
+    run_local(|| async {
         let h = Seat::new("rule-after-ask", &gate(&[], ""), false).await;
         let (sent, mut events) = h.drive(vec![
             calls(vec![shell_write("late-1", "mkdir late"), shell_write("late-2", "mkdir late")]),
@@ -300,7 +300,7 @@ fn a_rule_remembered_after_an_ask_leaves_that_ask_alone() {
 /// statement it covers is refused in the same turn.
 #[test]
 fn a_learned_allow_beats_a_config_deny_added_later() {
-    run_local(async {
+    run_local(|| async {
         let h = Seat::new("learned-beats-deny", &gate(&[], ""), false).await;
         let (_, mut events) = h.drive(vec![
             calls(vec![shell_write("run-1", "echo ran >> runs.txt")]),
@@ -332,7 +332,7 @@ fn a_learned_allow_beats_a_config_deny_added_later() {
 /// Later calls in the turn see the changed state.
 #[test]
 fn an_approved_shell_write_runs_with_the_cwd_and_env_it_showed() {
-    run_local(async {
+    run_local(|| async {
         let h = Seat::new("runs-what-was-shown", &gate(&["mkdir", "export", "sleep"], ""), false).await;
         let (_, mut events) = h.drive(vec![
             calls(vec![shell_write("d-1", "mkdir sub")]),
@@ -366,7 +366,7 @@ fn an_approved_shell_write_runs_with_the_cwd_and_env_it_showed() {
 /// nothing runs, and the error names the hook.
 #[test]
 fn a_failing_pre_call_hook_denies_with_no_ask() {
-    run_local(async {
+    run_local(|| async {
         let h = Seat::new("hook-fails", &gate(&[], ""), false).await;
         h.hook_shell_write("seat-hook", "no-such-command-in-the-seat").await;
         let sent = h.drive_to_end(vec![calls(vec![shell_write("crash", "mkdir crashed")]), reply("refused")]).await;
@@ -382,7 +382,7 @@ fn a_failing_pre_call_hook_denies_with_no_ask() {
 /// allow then runs the command.
 #[test]
 fn a_proceeding_pre_call_hook_leaves_the_gate_ask() {
-    run_local(async {
+    run_local(|| async {
         let h = Seat::new("hook-proceeds", &gate(&[], ""), false).await;
         let saw = h.path("hook-saw.txt");
         h.hook_shell_write("seat-hook",
@@ -405,7 +405,7 @@ fn a_proceeding_pre_call_hook_leaves_the_gate_ask() {
 /// A config deny refuses a read-only `shell` call with no ask.
 #[test]
 fn a_config_deny_refuses_a_read_only_shell_call() {
-    run_local(async {
+    run_local(|| async {
         let h = Seat::new("deny-read-only-shell", &gate(&[], "deny = [\"cat\"]"), false).await;
         std::fs::write(h.path("seed.txt"), "seed\n").unwrap();
         let sent = h.drive_to_end(vec![
@@ -425,7 +425,7 @@ fn a_config_deny_refuses_a_read_only_shell_call() {
 /// same way, does show a denied row.
 #[test]
 fn a_denied_ask_is_listed_in_the_ledger_history() {
-    run_local(async {
+    run_local(|| async {
         let h = Seat::new("denied-history", &gate(&[], ""), false).await;
         let (_sent, mut events) = h.drive(vec![
             calls(vec![shell_write("made", "mkdir refused")]),
@@ -448,7 +448,7 @@ fn a_denied_ask_is_listed_in_the_ledger_history() {
 #[test]
 #[ignore = "F8 in docs/issues.md: a PreCall deny writes no ledger row"]
 fn a_config_deny_is_listed_in_the_ledger_history() {
-    run_local(async {
+    run_local(|| async {
         let h = Seat::new("deny-history", &gate(&[], "deny = [\"cat\"]"), false).await;
         std::fs::write(h.path("seed.txt"), "seed\n").unwrap();
         let sent = h.drive_to_end(vec![
@@ -470,7 +470,7 @@ fn a_config_deny_is_listed_in_the_ledger_history() {
 /// real git through `shell_write` and its `write` tool with no asks.
 #[test]
 fn a_contained_model_commits_with_real_git() {
-    run_local(async {
+    run_local(|| async {
         let h = Seat::new("git-commit", &gate(&[], "uncovered = \"allow\""), true).await;
         let git = "git -c user.name=seat -c user.email=seat@example.invalid -c commit.gpgsign=false";
         let sent = h.drive_to_end(vec![

@@ -43,7 +43,7 @@ async fn wait_until_gone(kernel: &kaijutsu_server::SharedKernel, nick: &str) -> 
 
 #[test]
 fn a_dropped_connection_takes_its_peer_registration_with_it() {
-    run_local(async {
+    run_local(|| async {
         let (addr, kernel) = start_server_with_kernel_handle().await;
 
         let client = connect_client(addr).await;
@@ -72,7 +72,7 @@ fn a_dropped_connection_takes_its_peer_registration_with_it() {
 
 #[test]
 fn a_restarted_node_leaves_exactly_one_registration() {
-    run_local(async {
+    run_local(|| async {
         let (addr, kernel) = start_server_with_kernel_handle().await;
 
         // First daemon process.
@@ -111,7 +111,7 @@ fn a_restarted_node_leaves_exactly_one_registration() {
 
 #[test]
 fn a_reconnect_under_the_same_instance_survives_the_old_connections_drop() {
-    run_local(async {
+    run_local(|| async {
         let (addr, kernel) = start_server_with_kernel_handle().await;
 
         // Same process, same instance token: a network blip makes the actor

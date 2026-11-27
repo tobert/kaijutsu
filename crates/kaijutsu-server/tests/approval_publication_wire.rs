@@ -10,7 +10,7 @@ use kaijutsu_types::{ContextId, PrincipalId};
 
 #[test]
 fn typed_client_distinguishes_approval_from_publication_abandonment() {
-    common::run_local(async {
+    common::run_local(|| async {
         for allow in [true, false] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();

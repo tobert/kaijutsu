@@ -18,7 +18,7 @@ use common::*;
 /// (`context_label_resolve.rs`).
 #[test]
 fn set_context_origin_host_round_trips_through_resolve_context_label() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -58,7 +58,7 @@ fn set_context_origin_host_round_trips_through_resolve_context_label() {
 /// never disagree.
 #[test]
 fn set_context_origin_host_is_visible_in_list_contexts() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -81,7 +81,7 @@ fn set_context_origin_host_is_visible_in_list_contexts() {
 /// interface) — never "" masquerading as a real, empty-string hostname.
 #[test]
 fn set_context_origin_host_with_empty_string_clears_it() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -104,7 +104,7 @@ fn set_context_origin_host_with_empty_string_clears_it() {
 /// succeed.
 #[test]
 fn set_context_origin_host_on_unknown_context_fails() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -132,7 +132,7 @@ fn set_context_origin_host_on_unknown_context_fails() {
 /// context.
 #[test]
 fn context_cwd_round_trips_through_resolve_context_label_and_list_contexts() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -199,7 +199,7 @@ fn context_cwd_round_trips_through_resolve_context_label_and_list_contexts() {
 /// behavior.
 #[test]
 fn origin_host_survives_a_kernel_restart() {
-    run_local(async {
+    run_local(|| async {
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().to_path_buf();
 

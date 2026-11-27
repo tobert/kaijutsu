@@ -50,7 +50,7 @@ async fn register(actor: &ActorHandle, label: &str, performer: &str) -> kaijutsu
 /// other's.
 #[test]
 fn a_non_root_registration_lands_under_the_hub_and_archives_itself_with_no_ask() {
-    run_local(async {
+    run_local(|| async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let config = kaijutsu_server::SshServerConfig::ephemeral_with_root(addr.port(), "amy");

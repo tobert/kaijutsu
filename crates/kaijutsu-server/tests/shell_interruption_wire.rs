@@ -9,7 +9,7 @@ use kaijutsu_types::{OutputData, Status};
 
 #[test]
 fn interrupted_shell_keeps_observations_through_the_typed_client() {
-    common::run_local(async {
+    common::run_local(|| async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let config = SshServerConfig::ephemeral_with_root(addr.port(), "amy");
@@ -121,7 +121,7 @@ fn interrupted_shell_keeps_observations_through_the_typed_client() {
 
 #[test]
 fn job_completion_reports_execution_while_operation_publication_is_pending() {
-    common::run_local(async {
+    common::run_local(|| async {
         for retention_fault in [false, true] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

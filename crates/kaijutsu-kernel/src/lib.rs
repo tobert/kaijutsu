@@ -87,18 +87,31 @@ pub fn spawn_kaish_thread<T: Send + 'static>(
         .spawn(f)
 }
 
-/// Run a test body on a thread sized like production's kaish threads.
+/// Run a test body on a thread sized like production's kaish threads, and
+/// re-raise its panic on the calling test thread.
 ///
-/// A test that runs an rc lifecycle (creating a coder, a fork, `kj` from a
-/// `.kai` script) needs more than the 2 MiB test-thread stack.
+/// Every test that hosts a kernel (an in-process kernel, a server under test,
+/// an rc lifecycle, `kj` from a `.kai` script) runs its runtime through this.
+/// Do not use `RUST_MIN_STACK` or a raw `std::thread::spawn` instead.
+///
+/// Pin: an unoptimized test build needs about 2.1 MiB of stack for one
+/// `kj context rotate` nest, so the 2 MiB libtest thread overflows and aborts
+/// the whole test binary. Most of that stack is kaijutsu's own frames, not
+/// kaish's. Remove this pin when a rotate nest fits in the default test stack;
+/// see `docs/issues.md`, "Test stacks: the kaish-sized test thread".
+#[cfg(any(test, feature = "test-util"))]
+pub fn run_test_on_kaish_thread<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+    let handle = spawn_kaish_thread("kaish-test-thread", body).expect("spawn the kaish-sized test thread");
+    handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+/// Run an async test body on a current-thread runtime on a kaish-sized
+/// thread. See [`run_test_on_kaish_thread`].
 #[cfg(test)]
 pub(crate) fn on_rc_thread<F: std::future::Future<Output = ()> + 'static>(body: fn() -> F) {
-    spawn_kaish_thread("rc-test-thread", move || {
+    run_test_on_kaish_thread(move || {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(body());
-    })
-    .unwrap()
-    .join()
-    .unwrap();
+    });
 }
 
 pub use peers::{

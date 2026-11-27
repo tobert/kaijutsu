@@ -329,7 +329,7 @@ impl Scenario {
 
 #[test]
 fn kaijutsu_session_scenario() {
-    run_local(async {
+    run_local(|| async {
         let s = boot().await;
 
         // ------------------------------------------------------------

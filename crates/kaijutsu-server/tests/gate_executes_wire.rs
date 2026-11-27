@@ -451,7 +451,7 @@ impl Seats {
 
 #[test]
 fn shutdown_keeps_the_approved_turns_delivery_seed() {
-    run_local(async {
+    run_local(|| async {
         let scratch = Scratch::new("shutdown-seed");
         let s = seats().await;
         let marker = scratch.marker();
@@ -473,7 +473,7 @@ fn shutdown_keeps_the_approved_turns_delivery_seed() {
 
 #[test]
 fn shutdown_settles_an_approved_command_before_returning() {
-    run_local(async {
+    run_local(|| async {
         let scratch = Scratch::new("shutdown");
         let s = seats().await;
         let marker = scratch.marker();
@@ -503,7 +503,7 @@ fn shutdown_settles_an_approved_command_before_returning() {
 /// `sleep` is Kaish's builtin, so this fixture keeps host execution denied.
 #[test]
 fn shutdown_joins_pre_call_kaish_hook_before_the_target_runs() {
-    run_local(async {
+    run_local(|| async {
         let s = seats().await;
         s.kernel.kernel.broker().hooks().write().await.pre_call.entries.push(HookEntry {
             id: HookId("shutdown-pre-call-kaish".into()),
@@ -573,7 +573,7 @@ fn shutdown_joins_pre_call_kaish_hook_before_the_target_runs() {
 /// while cancelling and joining the result hook before its later effects run.
 #[test]
 fn shutdown_joins_result_hook_and_retains_captured_shell_output() {
-    run_local(async {
+    run_local(|| async {
         let s = seats().await;
         s.kernel.kernel.broker().hooks().write().await.post_call.entries.push(HookEntry {
             id: HookId("shutdown-result-kaish".into()),
@@ -639,7 +639,7 @@ fn shutdown_joins_result_hook_and_retains_captured_shell_output() {
 /// session-owned pair's context anyway (a seed block would appear).
 #[test]
 fn an_allowed_ask_fills_the_pair_that_was_waiting_on_it() {
-    run_local(async {
+    run_local(|| async {
         let scratch = Scratch::new("allowed");
         let s = seats().await;
         let marker = scratch.marker();
@@ -724,7 +724,7 @@ fn an_allowed_ask_fills_the_pair_that_was_waiting_on_it() {
 /// never learn its approved tool call ran.
 #[test]
 fn an_allowed_ask_that_fills_a_turns_pair_tells_the_model() {
-    run_local(async {
+    run_local(|| async {
         let scratch = Scratch::new("turnpair");
         let s = seats().await;
         let marker = scratch.marker();
@@ -785,7 +785,7 @@ fn an_allowed_ask_that_fills_a_turns_pair_tells_the_model() {
 /// performer cannot make it redeemable again.
 #[test]
 fn a_turn_pair_with_a_changed_performer_settles_without_execution_or_reuse() {
-    run_local(async {
+    run_local(|| async {
         let scratch = Scratch::new("stale-performer");
         let s = seats().await;
         let marker = scratch.marker();
@@ -868,7 +868,7 @@ fn a_turn_pair_with_a_changed_performer_settles_without_execution_or_reuse() {
 /// Falsified by skipping the seed: the marker reads `moved-appeared`.
 #[test]
 fn an_allowed_ask_runs_with_the_values_it_was_asked_about() {
-    run_local(async {
+    run_local(|| async {
         let scratch = Scratch::new("env");
         let s = seats().await;
         let marker = scratch.marker();
@@ -913,7 +913,7 @@ fn an_allowed_ask_runs_with_the_values_it_was_asked_about() {
 
 #[test]
 fn approval_captures_default_environment_and_original_directory() {
-    run_local(async {
+    run_local(|| async {
         let original = Scratch::new("env-original");
         let moved = Scratch::new("env-moved");
         let s = seats().await;
@@ -958,7 +958,7 @@ fn approval_captures_default_environment_and_original_directory() {
 /// marker file would exist.
 #[test]
 fn a_denied_ask_settles_its_pair_to_error_and_runs_nothing() {
-    run_local(async {
+    run_local(|| async {
         let scratch = Scratch::new("denied");
         let s = seats().await;
         let marker = scratch.marker();
@@ -999,7 +999,7 @@ fn a_denied_ask_settles_its_pair_to_error_and_runs_nothing() {
 /// not run; a session-owned pair above deliberately stays settle-only.
 #[test]
 fn a_denied_turn_pair_tells_the_model_it_did_not_run() {
-    run_local(async {
+    run_local(|| async {
         let scratch = Scratch::new("denied-turn");
         let s = seats().await;
         let marker = scratch.marker();
@@ -1045,7 +1045,7 @@ fn a_denied_turn_pair_tells_the_model_it_did_not_run() {
 /// waiting model pair, is spent, and explicitly says that no command ran.
 #[test]
 fn a_cancelled_turn_pair_tells_the_model_it_did_not_run() {
-    run_local(async {
+    run_local(|| async {
         let scratch = Scratch::new("cancelled-turn");
         let s = seats().await;
         let marker = scratch.marker();
@@ -1080,7 +1080,7 @@ fn a_cancelled_turn_pair_tells_the_model_it_did_not_run() {
 /// model run an approved action twice.
 #[test]
 fn default_async_shell_write_waits_then_approval_fills_its_operation_pair() {
-    run_local(async {
+    run_local(|| async {
         let scratch = Scratch::new("async-wait");
         let s = seats().await;
         let marker = scratch.marker();
@@ -1135,7 +1135,7 @@ fn default_async_shell_write_waits_then_approval_fills_its_operation_pair() {
 
 #[test]
 fn an_allowed_ask_with_no_pair_authors_one_and_tells_the_model() {
-    run_local(async {
+    run_local(|| async {
         let scratch = Scratch::new("nopair");
         let s = seats().await;
         let marker = scratch.marker();
@@ -1229,7 +1229,7 @@ fn an_allowed_ask_with_no_pair_authors_one_and_tells_the_model() {
 /// the marker would be created somewhere and the pair would settle `Done`.
 #[test]
 fn an_allowed_ask_whose_cwd_is_gone_runs_nothing_and_names_the_directory() {
-    run_local(async {
+    run_local(|| async {
         let scratch = Scratch::new("deadcwd");
         let s = seats().await;
         let dir = scratch.path().to_path_buf();
@@ -1297,7 +1297,7 @@ fn an_allowed_ask_whose_cwd_is_gone_runs_nothing_and_names_the_directory() {
 /// before acting: the marker would appear.
 #[test]
 fn an_archived_context_runs_nothing_after_its_ask_is_answered() {
-    run_local(async {
+    run_local(|| async {
         let scratch = Scratch::new("archived");
         let s = seats().await;
         let marker = scratch.marker();
@@ -1386,7 +1386,7 @@ fn an_archived_context_runs_nothing_after_its_ask_is_answered() {
 /// for a shell-shaped call (the answer becomes a wake and nothing runs).
 #[test]
 fn shell_box_pair_fills_when_its_own_ask_is_allowed() {
-    run_local(async {
+    run_local(|| async {
         let scratch = Scratch::new("shellbox-allow");
         let s = seats().await;
         s.install_ask_hook_on_worker().await;
@@ -1469,7 +1469,7 @@ fn shell_box_pair_fills_when_its_own_ask_is_allowed() {
 /// settles.
 #[test]
 fn shell_box_pair_settles_error_when_its_own_ask_is_denied() {
-    run_local(async {
+    run_local(|| async {
         let scratch = Scratch::new("shellbox-deny");
         let s = seats().await;
         s.install_ask_hook_on_worker().await;
@@ -1595,7 +1595,7 @@ async fn result_review_case(on_error: bool, allow: bool, script: bool, twice: bo
 
 #[test]
 fn result_review_checkpoint_failure_refuses_without_publishing_an_ask() {
-    run_local(async {
+    run_local(|| async {
         let s = seats().await;
         let scratch = Scratch::new("review-checkpoint");
         let marker = scratch.marker();
@@ -1633,32 +1633,32 @@ fn result_review_checkpoint_failure_refuses_without_publishing_an_ask() {
 
 #[test]
 fn post_call_approval_continues_hooks_without_executing_again() {
-    run_local(result_review_case(false, true, false, false));
+    run_local(|| result_review_case(false, true, false, false));
 }
 
 #[test]
 fn denied_result_review_stops_remaining_hooks() {
-    run_local(result_review_case(false, false, false, false));
+    run_local(|| result_review_case(false, false, false, false));
 }
 
 #[test]
 fn on_error_approval_continues_after_the_captured_fault() {
-    run_local(result_review_case(true, true, false, false));
+    run_local(|| result_review_case(true, true, false, false));
 }
 
 #[test]
 fn kaish_result_hook_escalation_resumes_after_approval() {
-    run_local(result_review_case(false, true, true, false));
+    run_local(|| result_review_case(false, true, true, false));
 }
 
 #[test]
 fn sequential_result_reviews_collapse_to_one_ask() {
-    run_local(result_review_case(false, true, false, true));
+    run_local(|| result_review_case(false, true, false, true));
 }
 
 #[test]
 fn shutdown_settles_quiet_and_authored_structured_result_reviews() {
-    run_local(async {
+    run_local(|| async {
         for (quiet, storage_fault, abandon_fault) in [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, true, true), (true, true, true)] {
             let s = seats().await;
             s.kernel.kernel.broker().hooks().write().await.post_call.entries.push(HookEntry {
@@ -1710,7 +1710,7 @@ fn shutdown_settles_quiet_and_authored_structured_result_reviews() {
 
 #[test]
 fn structured_result_review_survives_rpc_disconnect() {
-    run_local(async {
+    run_local(|| async {
         let s = seats().await;
         s.worker_kj.join_context(s.worker, "structured-retained-review").await.unwrap();
         s.kernel.kernel.broker().hooks().write().await.post_call.entries.push(HookEntry {
@@ -1746,7 +1746,7 @@ fn structured_result_review_survives_rpc_disconnect() {
 
 #[test]
 fn structured_result_review_returns_pending_then_continues_without_repeating_kj() {
-    run_local(async {
+    run_local(|| async {
         let s = seats().await;
         s.kernel.kernel.broker().hooks().write().await.post_call.entries.push(HookEntry {
             id: HookId("structured-review".into()), match_instance: None,
@@ -1779,7 +1779,7 @@ fn structured_result_review_returns_pending_then_continues_without_repeating_kj(
 
 #[test]
 fn quiet_result_review_keeps_its_result_without_a_transcript_pair() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::mcp::{KernelToolResult, ToolContent};
         let s = seats().await;
         let help = s.approver_kj.execute_kj_quiet(s.approver,
@@ -1855,7 +1855,7 @@ async fn streaming_output(
 
 #[test]
 fn streaming_hooks_replace_output_in_every_phase() {
-    run_local(async {
+    run_local(|| async {
         for phase in ["pre", "post", "error"] {
             let scratch = Scratch::new("stream-replacement");
             let s = seats().await;
@@ -1891,7 +1891,7 @@ fn streaming_hooks_replace_output_in_every_phase() {
 
 #[test]
 fn streaming_result_reviews_wait_for_answer_or_interrupt_without_reexecution() {
-    run_local(async {
+    run_local(|| async {
         for decision in ["allow", "deny", "interrupt"] {
             let scratch = Scratch::new("stream-review");
             let s = seats().await;
@@ -1937,7 +1937,7 @@ fn streaming_result_reviews_wait_for_answer_or_interrupt_without_reexecution() {
 
 #[test]
 fn streaming_output_limit_preserves_the_command_exit() {
-    run_local(async {
+    run_local(|| async {
         let s = seats().await;
         s.worker_kj.join_context(s.worker, "stream-spill").await.unwrap();
         let mut rx = s.worker_kj.subscribe_output().await.unwrap();
@@ -1951,7 +1951,7 @@ fn streaming_output_limit_preserves_the_command_exit() {
 
 #[test]
 fn disconnect_settles_retained_stream_review_and_removes_the_session() {
-    run_local(async {
+    run_local(|| async {
         let s = seats().await;
         s.worker_kj.join_context(s.worker, "disconnect-review").await.unwrap();
         s.kernel.kernel.broker().hooks().write().await.post_call.entries.push(HookEntry {
@@ -1987,7 +1987,7 @@ fn disconnect_settles_retained_stream_review_and_removes_the_session() {
 
 #[test]
 fn shutdown_settles_retained_stream_review_before_join_returns() {
-    run_local(async {
+    run_local(|| async {
         let s = seats().await;
         s.worker_kj.join_context(s.worker, "shutdown-stream-review").await.unwrap();
         s.kernel.kernel.broker().hooks().write().await.post_call.entries.push(HookEntry {
@@ -2020,7 +2020,7 @@ fn shutdown_settles_retained_stream_review_before_join_returns() {
 
 #[test]
 fn native_shell_result_review_survives_submitter_disconnect() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::mcp::{Capability, ContextToolBinding, KernelToolResult};
         let s = seats().await;
         let mut binding = ContextToolBinding::new();

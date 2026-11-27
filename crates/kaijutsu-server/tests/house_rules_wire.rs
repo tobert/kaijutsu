@@ -30,7 +30,7 @@ async fn house_rules_block(label: &str, cwd: &Path) -> Option<BlockSnapshot> {
 /// system instruction, the way other coding harnesses read it.
 #[test]
 fn a_coder_reads_the_agents_md_in_its_cwd() {
-    run_local(async {
+    run_local(|| async {
         let cwd = tempfile::tempdir().unwrap();
         std::fs::write(cwd.path().join("AGENTS.md"), "# Rules\n\nhouse-rule-marker-7f3a: commit small steps.\n").unwrap();
         let block = house_rules_block("house-rules-cwd", cwd.path()).await
@@ -49,7 +49,7 @@ fn a_coder_reads_the_agents_md_in_its_cwd() {
 /// applies; one above the repository belongs to another project.
 #[test]
 fn a_coder_reads_agents_md_up_to_the_repository_root_and_no_further() {
-    run_local(async {
+    run_local(|| async {
         let outer = tempfile::tempdir().unwrap();
         std::fs::write(outer.path().join("AGENTS.md"), "outer-marker-c41d\n").unwrap();
         let repo = outer.path().join("repo");
@@ -74,7 +74,7 @@ fn a_coder_reads_agents_md_up_to_the_repository_root_and_no_further() {
 /// A long `AGENTS.md` is cut at the cap, and the block says so.
 #[test]
 fn a_long_agents_md_is_cut_and_says_so() {
-    run_local(async {
+    run_local(|| async {
         let cwd = tempfile::tempdir().unwrap();
         std::fs::write(cwd.path().join("AGENTS.md"), "x".repeat(40_000)).unwrap();
         let block = house_rules_block("house-rules-long", cwd.path()).await

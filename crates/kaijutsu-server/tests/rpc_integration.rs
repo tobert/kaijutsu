@@ -13,7 +13,7 @@ use common::*;
 /// resolved identity.
 #[test]
 fn test_whoami() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
 
@@ -28,7 +28,7 @@ fn test_whoami() {
 /// mints or binds a character for it.
 #[test]
 fn an_unknown_key_is_rejected_not_auto_registered() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
 
         let config = kaijutsu_client::SshConfig {
@@ -53,7 +53,7 @@ fn an_unknown_key_is_rejected_not_auto_registered() {
 /// (`docs/character.md`, "One name, one source").
 #[test]
 fn character_name_renders_identically_over_repeated_whoami_calls() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
 
@@ -73,7 +73,7 @@ fn character_name_renders_identically_over_repeated_whoami_calls() {
 /// silently fell back to "attach RPC to any channel", whoami would succeed here.
 #[test]
 fn test_unknown_subsystem_is_not_bound_to_rpc() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
 
         let config = kaijutsu_client::SshConfig {
@@ -112,7 +112,7 @@ fn test_unknown_subsystem_is_not_bound_to_rpc() {
 
 #[test]
 fn test_list_kernels_shows_shared_kernel() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
 
@@ -124,7 +124,7 @@ fn test_list_kernels_shows_shared_kernel() {
 
 #[test]
 fn test_bind_kernel_creates_kernel() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
 
@@ -181,7 +181,7 @@ async fn bind_kernel_raw_expect_refused(addr: SocketAddr, client_wire_version: u
 /// stale.
 #[test]
 fn test_bind_kernel_rejects_stale_client() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         // 0 is the reserved "predates this field" sentinel — always below
         // any real version, so this is always the client-stale direction.
@@ -210,7 +210,7 @@ fn test_bind_kernel_rejects_stale_client() {
 /// client that is actually correct.
 #[test]
 fn test_bind_kernel_rejects_stale_kernel() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         const NEWER_CLIENT_VERSION: u32 = 999_999;
         assert!(
@@ -237,7 +237,7 @@ fn test_bind_kernel_rejects_stale_kernel() {
 
 #[test]
 fn test_kernel_appears_in_list() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
 
@@ -255,7 +255,7 @@ fn test_kernel_appears_in_list() {
 /// theme.toml comes back non-empty; an unknown file is a loud error, not "".
 #[test]
 fn test_get_config_reads_kernel_owned_theme() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -284,7 +284,7 @@ fn test_get_config_reads_kernel_owned_theme() {
 /// tree happens to carry no `.gitignore`.
 #[test]
 fn test_vfs_snapshot_round_trips_over_rpc() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -315,7 +315,7 @@ fn test_vfs_snapshot_round_trips_over_rpc() {
 /// under `/config/kernel`. `/config/rc` carried this until it moved to disk.
 #[test]
 fn test_vfs_snapshot_of_a_virtual_backend_is_never_ignored() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -342,7 +342,7 @@ fn test_vfs_snapshot_of_a_virtual_backend_is_never_ignored() {
 
 #[test]
 fn test_create_context_returns_valid_id() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
 
@@ -358,7 +358,7 @@ fn test_create_context_returns_valid_id() {
 
 #[test]
 fn test_create_context_appears_in_list() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
 
@@ -394,7 +394,7 @@ fn test_create_context_appears_in_list() {
 /// through `BlockStore::journal_op`) advances it to a fresh, recent value.
 #[test]
 fn test_context_last_activity_at_populated_after_block_op() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
 
@@ -450,7 +450,7 @@ fn test_context_last_activity_at_populated_after_block_op() {
 
 #[test]
 fn test_create_context_joinable() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
 
@@ -478,7 +478,7 @@ fn test_create_context_invalid_label_is_hard_error() {
     //
     // The fix must (1) return Err from create_context when KernelDb insert fails
     // and (2) not leak the context into DriftRouter.
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
 
@@ -505,7 +505,7 @@ fn test_create_context_invalid_label_is_hard_error() {
 
 #[test]
 fn test_join_nonexistent_context_fails() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
 
@@ -523,7 +523,7 @@ fn test_join_nonexistent_context_fails() {
 
 #[test]
 fn test_create_context_unique_ids() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
 
@@ -541,7 +541,7 @@ fn test_create_context_unique_ids() {
 
 #[test]
 fn shell_dispatches_broker_tool_over_ssh() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -555,7 +555,7 @@ fn shell_dispatches_broker_tool_over_ssh() {
 
 #[test]
 fn unknown_shell_command_retains_its_diagnostic_over_ssh() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -594,7 +594,7 @@ async fn setup_execute_context(
 /// tool call.
 #[test]
 fn pre_call_deny_on_shell_write_blocks_shell_execute_end_to_end() {
-    run_local(async {
+    run_local(|| async {
         let (addr, kernel) = start_server_with_kernel_handle().await;
 
         // Create the context before the hook: `kj context create` runs through
@@ -637,7 +637,7 @@ fn pre_call_deny_on_shell_write_blocks_shell_execute_end_to_end() {
 
 #[test]
 fn test_execute_returns_immediately() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
 
@@ -670,7 +670,7 @@ fn test_execute_returns_immediately() {
 
 #[test]
 fn test_execute_output_events() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
 
@@ -731,7 +731,7 @@ fn test_execute_output_events() {
 
 #[test]
 fn test_interrupt_cancels_execution() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
 
@@ -767,7 +767,7 @@ fn test_interrupt_cancels_execution() {
 
 #[test]
 fn test_concurrent_execute_rejected() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
 
@@ -826,7 +826,7 @@ async fn wait_for_exit_code(
 /// connections in quick succession — it should not hang or wedge.
 #[test]
 fn test_drift_router_concurrent_access_does_not_wedge() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
 
         // Open three concurrent clients on the same kernel; each creates a
@@ -859,7 +859,7 @@ fn test_drift_router_concurrent_access_does_not_wedge() {
 /// without sending FIN.
 #[test]
 fn test_subscribe_blocks_filtered_cleans_up_on_client_drop() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         {
             let client = connect_client(addr).await;
@@ -929,7 +929,7 @@ async fn collect_output_events(
 /// a rejected path must not overwrite the last durable value.
 #[test]
 fn test_context_cwd_is_addressed_and_vfs_validated() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -997,7 +997,7 @@ fn test_context_cwd_is_addressed_and_vfs_validated() {
 
 #[test]
 fn unreadable_context_cwd_is_an_rpc_error_not_unset() {
-    run_local(async {
+    run_local(|| async {
         let state = tempfile::tempdir().unwrap();
         let addr = start_server_with_state_dir(state.path().to_owned()).await;
         let client = connect_client(addr).await;
@@ -1022,7 +1022,7 @@ fn unreadable_context_cwd_is_an_rpc_error_not_unset() {
 
 #[test]
 fn test_kj_rpc_is_addressed_curated_and_keeps_ambient_context() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -1066,7 +1066,7 @@ fn test_kj_rpc_is_addressed_curated_and_keeps_ambient_context() {
 /// `serde_json` the field's content, not just observe that it exists.
 #[test]
 fn test_execute_kj_carries_structured_data_when_the_verb_produces_it() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -1101,7 +1101,7 @@ fn test_execute_kj_carries_structured_data_when_the_verb_produces_it() {
 
 #[test]
 fn test_shell_var_round_trips_through_context() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
 
@@ -1136,7 +1136,7 @@ fn test_shell_var_round_trips_through_context() {
 /// model where each connection held its own transient shell scope.
 #[test]
 fn test_shell_var_shared_across_connections() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
 
         // Connection A creates + joins a context and sets a var.
@@ -1174,7 +1174,7 @@ fn test_shell_var_shared_across_connections() {
 /// replaced the cached per-connection kaish.
 #[test]
 fn test_shell_var_seeds_materialized_shell() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
 
@@ -1219,7 +1219,7 @@ fn test_shell_var_seeds_materialized_shell() {
 /// (`<client-id>.current_context`).
 #[test]
 fn test_client_view_round_trips_over_rpc() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
 
@@ -1245,7 +1245,7 @@ fn test_client_view_round_trips_over_rpc() {
 /// row per installation, not a history of every context ever viewed.
 #[test]
 fn test_client_view_set_twice_returns_latest() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
 
@@ -1270,7 +1270,7 @@ fn test_client_view_set_twice_returns_latest() {
 /// distinct client ids on ONE connection rather than distinct connections).
 #[test]
 fn test_client_view_is_namespaced_per_client() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
 
@@ -1299,7 +1299,7 @@ fn test_client_view_is_namespaced_per_client() {
 /// steward context, because no seat places its own context.
 #[test]
 fn test_promote_demote_pause_round_trip_over_rpc() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
 
@@ -1389,7 +1389,7 @@ fn test_promote_demote_pause_round_trip_over_rpc() {
 /// confirmed run archives, and a retried confirmed run still succeeds.
 #[test]
 fn test_kj_context_archive_latches_then_archives_over_rpc() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
 
@@ -1428,7 +1428,7 @@ fn test_kj_context_archive_latches_then_archives_over_rpc() {
 /// succeed (`docs/character.md`, "The console places contexts").
 #[test]
 fn test_the_human_places_and_archives_a_coder_card_from_inside_it() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
         let verb = |verb: &str, ctx: kaijutsu_types::ContextId, confirm: bool| {
@@ -1465,7 +1465,7 @@ fn test_the_human_places_and_archives_a_coder_card_from_inside_it() {
 /// is sticky.
 #[test]
 fn test_set_last_context_auto_promotes_a_fresh_context_but_not_a_demoted_one() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
         let client_id = uuid::Uuid::new_v4().to_string();
@@ -1512,7 +1512,7 @@ fn test_set_last_context_auto_promotes_a_fresh_context_but_not_a_demoted_one() {
 /// than erroring.
 #[test]
 fn test_active_ring_cap_enforced_over_rpc() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
         let steward = create_context(&kernel, "steward").await.unwrap();
@@ -1559,7 +1559,7 @@ fn test_active_ring_cap_enforced_over_rpc() {
 /// the same property.)
 #[test]
 fn test_get_context_version_matches_get_blocks_versioned() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -1620,7 +1620,7 @@ fn test_get_context_version_matches_get_blocks_versioned() {
 /// been bitten by twice.
 #[test]
 fn test_get_blocks_returns_the_version_it_read_at() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -1686,7 +1686,7 @@ fn test_get_blocks_returns_the_version_it_read_at() {
 /// no tag, no spans.
 #[test]
 fn test_shell_ansi_output_arrives_stripped_with_spans_on_the_wire() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -1773,7 +1773,7 @@ fn test_local_task_teardown_keeps_the_runtime_entered() {
     }
     let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observed = entered.clone();
-    run_local(async move {
+    run_local(move || async move {
         let (started, ready) = tokio::sync::oneshot::channel();
         tokio::task::spawn_local(async move {
             let _guard = RuntimeAtDrop(observed);

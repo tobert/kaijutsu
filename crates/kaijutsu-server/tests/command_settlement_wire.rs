@@ -18,7 +18,7 @@ fn interactive_execution_survives_rpc_disconnect() {
 
 #[test]
 fn interactive_submission_uses_its_addressed_context() {
-    run_local(async {
+    run_local(|| async {
         let (addr, kernel) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
@@ -53,7 +53,7 @@ fn interactive_submission_uses_its_addressed_context() {
 /// be the claim); see the doc's history there.
 #[test]
 fn two_in_flight_submissions_to_one_context_each_pair_its_own_command_atomically() {
-    run_local(async {
+    run_local(|| async {
         let (addr, kernel) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
@@ -115,7 +115,7 @@ fn shutdown_settles_interactive_execution_paused_in_post_call() {
 
 #[test]
 fn shutdown_settles_streaming_execution_paused_in_post_call() {
-    run_local(async {
+    run_local(|| async {
         let (addr, kernel) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
@@ -149,7 +149,7 @@ fn shutdown_settles_streaming_execution_paused_in_post_call() {
 
 #[test]
 fn interactive_exit_124_settles_consistently_in_receipt_blocks_and_job() {
-    run_local(async {
+    run_local(|| async {
         let (addr, kernel) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
@@ -179,7 +179,7 @@ fn interactive_exit_124_settles_consistently_in_receipt_blocks_and_job() {
 
 #[test]
 fn a_human_shell_command_is_performed_by_the_connected_human_not_the_context_performer() {
-    run_local(async {
+    run_local(|| async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let config = kaijutsu_server::SshServerConfig::ephemeral(addr.port());
@@ -232,7 +232,7 @@ fn a_human_shell_command_is_performed_by_the_connected_human_not_the_context_per
 
 #[test]
 fn stopped_runtime_refuses_streaming_execution() {
-    run_local(async {
+    run_local(|| async {
         let (addr, kernel) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
@@ -246,7 +246,7 @@ fn stopped_runtime_refuses_streaming_execution() {
 }
 
 fn interactive_lifetime(shutdown: bool) {
-    run_local(async move {
+    run_local(move || async move {
         let (addr, kernel) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
@@ -297,7 +297,7 @@ fn interactive_lifetime(shutdown: bool) {
 
 #[test]
 fn archiving_preserves_an_accepted_commands_settlement_and_receipt() {
-    run_local(async {
+    run_local(|| async {
         let (addr, kernel) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
@@ -353,7 +353,7 @@ impl Hook for PausedHook {
 
 #[test]
 fn structured_kj_blocks_wait_for_post_call() {
-    run_local(async {
+    run_local(|| async {
         let (addr, kernel) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
@@ -390,7 +390,7 @@ fn structured_kj_blocks_wait_for_post_call() {
 
 #[test]
 fn interactive_hook_replacements_agree_with_durable_receipts() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::mcp::KernelToolResult;
         use kaijutsu_kernel::runtime::command_outcome::CommandExecution;
         let (addr, kernel) = start_server_with_kernel_handle().await;
@@ -445,7 +445,7 @@ fn interactive_hook_replacements_agree_with_durable_receipts() {
 /// replacement.
 #[test]
 fn interactive_on_error_replacement_agrees_with_durable_receipts() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::mcp::KernelToolResult;
         let (addr, kernel) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
@@ -489,7 +489,7 @@ fn interactive_on_error_replacement_agrees_with_durable_receipts() {
 
 #[test]
 fn structured_kj_replacements_preserve_data_and_clear_execution_metadata() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::mcp::{KernelToolResult, ToolContent};
         let (addr, kernel) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
@@ -538,7 +538,7 @@ fn structured_kj_replacements_preserve_data_and_clear_execution_metadata() {
 /// the refusal happens before anything is created, not after.
 #[test]
 fn pool_full_refuses_shell_structured_streaming_prompt_and_draft_submission() {
-    run_local(async {
+    run_local(|| async {
         let (addr, kernel) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
