@@ -108,7 +108,9 @@ pub(super) fn wanted_title(app: &App) -> Option<String> {
 /// already carries it, or when there is nothing to name. Pure, so the rule
 /// is tested without a terminal; [`set_title`] is the write.
 fn title_to_send(sent: &mut Option<String>, want: Option<String>) -> Option<String> {
-    let want = want?;
+    // A context label is a player's or a model's text; OSC 0 ends at the
+    // first control byte and the rest would run as terminal commands.
+    let want = crate::terminal_safe::terminal_safe(&want?);
     if sent.as_deref() == Some(want.as_str()) {
         return None;
     }
@@ -340,6 +342,19 @@ mod tests {
             Some(format!("{} — kaijutsu", id.short())),
             "an unlabeled context is named by its short id, as the status line names it"
         );
+    }
+
+    /// A label carries whatever a player or a model typed. Written raw into
+    /// OSC 0 it would end the title early and run the rest (OSC 52 sets the
+    /// clipboard), so the title that is written holds no control byte.
+    #[test]
+    fn a_hostile_label_never_reaches_the_terminal_as_a_control_sequence() {
+        let mut sent: Option<String> = None;
+        let hostile = "x\x07\x1b]52;c;ZXZpbA==\x07\u{9d}2J\nline — kaijutsu";
+        let title = title_to_send(&mut sent, Some(hostile.to_string())).expect("a new title is sent");
+        assert!(!title.chars().any(char::is_control), "got {title:?}");
+        assert!(title.contains("kaijutsu"), "the printable text stays: {title:?}");
+        assert_eq!(sent.as_deref(), Some(title.as_str()), "what is remembered is what was written");
     }
 
     /// The one place the title is sent: a repeat is not written again, and a

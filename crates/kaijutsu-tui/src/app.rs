@@ -166,6 +166,84 @@ impl ContextView {
     }
 }
 
+/// The surface laid over the transcript. One at a time: opening one
+/// replaces whatever was up, so two can never be alive together.
+#[derive(Default)]
+pub enum Overlay {
+    #[default]
+    None,
+    Picker(crate::picker::PickerModel),
+    Ledger(crate::asks::LedgerViewState),
+    Boards(crate::boards::BoardsModel),
+    Stage(crate::stage::StageModel),
+}
+
+impl Overlay {
+    pub fn picker(&self) -> Option<&crate::picker::PickerModel> {
+        match self {
+            Overlay::Picker(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn picker_mut(&mut self) -> Option<&mut crate::picker::PickerModel> {
+        match self {
+            Overlay::Picker(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn ledger(&self) -> Option<&crate::asks::LedgerViewState> {
+        match self {
+            Overlay::Ledger(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn ledger_mut(&mut self) -> Option<&mut crate::asks::LedgerViewState> {
+        match self {
+            Overlay::Ledger(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn boards(&self) -> Option<&crate::boards::BoardsModel> {
+        match self {
+            Overlay::Boards(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn boards_mut(&mut self) -> Option<&mut crate::boards::BoardsModel> {
+        match self {
+            Overlay::Boards(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn stage(&self) -> Option<&crate::stage::StageModel> {
+        match self {
+            Overlay::Stage(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn stage_mut(&mut self) -> Option<&mut crate::stage::StageModel> {
+        match self {
+            Overlay::Stage(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        !matches!(self, Overlay::None)
+    }
+
+    pub fn close(&mut self) {
+        *self = Overlay::None;
+    }
+}
+
 /// The whole client's state.
 pub struct App {
     /// The local principal's display name, for the role divider.
@@ -255,6 +333,9 @@ pub struct App {
     /// records it; the event loop drains it and runs each item on its own
     /// task (`crate::run`), so no key waits on the kernel for an ask.
     pub ask_work: Vec<crate::asks::AskWork>,
+    /// Kernel work the boards browser and the stage asked for, run the same
+    /// way as [`Self::ask_work`].
+    pub overlay_work: Vec<crate::overlay_work::OverlayWork>,
     /// The ask card showing in the live region, when one is — never more
     /// than one at a time (`docs/tui.md`, "Asks": it draws as an overlay, it
     /// is not a queue of modals).
@@ -262,8 +343,6 @@ pub struct App {
     /// The ask card's arming: whether its answer keys act yet
     /// ([`Self::tick_ask_arming`]).
     ask_arming: Option<crate::asks::CardArming>,
-    /// The ledger view (`Ctrl+A l`), when open.
-    pub ledger_view: Option<crate::asks::LedgerViewState>,
     /// The `kj` command catalog (`get_kj_command_catalog`), fetched once at
     /// connect and cached for `:kj ` completion (`completion.rs`).
     pub kj_catalog: Vec<kaijutsu_client::rpc::KjCommandInfo>,
@@ -285,12 +364,10 @@ pub struct App {
     /// The picker's single-line tail buffer, fed from the same kernel-wide
     /// stream, independent of which context is watched.
     pub tails: crate::picker::PickerTails,
-    /// The full-screen context browser (`Ctrl+A "` / `Ctrl+A w`), when open.
-    pub picker: Option<crate::picker::PickerModel>,
-    /// The full-screen message board browser (`Ctrl+A b`), when open.
-    pub boards: Option<crate::boards::BoardsModel>,
-    /// The full-screen live music / stage surface (`Ctrl+A m`), when open.
-    pub stage: Option<crate::stage::StageModel>,
+    /// The one surface laid over the transcript, if any: the context
+    /// browser (`Ctrl+A "` / `Ctrl+A w`), the ledger view (`Ctrl+A l`), the
+    /// message board browser (`Ctrl+A b`) or the stage (`Ctrl+A m`).
+    pub overlay: Overlay,
     /// A kj verb this client ran may have changed the roster: a placement
     /// from the picker or any `:kj` line. The loop takes it and starts a
     /// refresh round now.
@@ -349,18 +426,16 @@ impl App {
             ledger_folded: false,
             card_reads_missed: HashSet::new(),
             ask_work: Vec::new(),
+            overlay_work: Vec::new(),
             ask_card: None,
             ask_arming: None,
-            ledger_view: None,
             kj_catalog: Vec::new(),
             completion: None,
             tracks: Vec::new(),
             track_infos: Vec::new(),
             beats: kaijutsu_present::beats::WellBeats::default(),
             tails: crate::picker::PickerTails::new(),
-            picker: None,
-            boards: None,
-            stage: None,
+            overlay: Overlay::None,
             track_pulse: false,
             focused: true,
             rotation_primed: HashSet::new(),
@@ -390,7 +465,7 @@ impl App {
 
     /// Open the picker over what the app holds now.
     pub fn open_picker(&mut self, now_millis: u64) {
-        self.picker = Some(crate::picker::PickerModel::build(
+        self.overlay = crate::app::Overlay::Picker(crate::picker::PickerModel::build(
             &self.contexts,
             &self.tracks,
             &self.activity_set(),
@@ -404,8 +479,9 @@ impl App {
     /// closed. The refresh calls this after every round so a promote,
     /// a demote, or an archive from any seat shows without reopening.
     pub fn refresh_picker(&mut self, now_millis: u64) {
-        if let Some(picker) = self.picker.as_ref() {
-            self.picker = Some(picker.refreshed(&self.contexts, &self.tracks, &self.activity_set(), &self.tails, now_millis));
+        if let Some(picker) = self.overlay.picker() {
+            let refreshed = picker.refreshed(&self.contexts, &self.tracks, &self.activity_set(), &self.tails, now_millis);
+            self.overlay = Overlay::Picker(refreshed);
         }
     }
 
@@ -557,7 +633,14 @@ impl App {
             .collect();
         hot.extend(self.current);
         hot.extend(self.previous);
+        hot.extend(self.stage_score_context());
         hot
+    }
+
+    /// The score context of the track the open stage has selected: resident
+    /// while the stage shows it, so its ABC renders without switching seats.
+    fn stage_score_context(&self) -> Option<ContextId> {
+        self.overlay.stage()?.selected_track(&self.track_infos).map(|t| t.score_context_id)
     }
 
     /// Hot contexts this client is not watching yet, current first and then
@@ -570,7 +653,8 @@ impl App {
             .current
             .into_iter()
             .chain(self.previous)
-            .chain(self.seats.iter().map(|seat| seat.context_id));
+            .chain(self.seats.iter().map(|seat| seat.context_id))
+            .chain(self.stage_score_context());
         for id in ordered {
             if hot.contains(&id) && !self.views.contains_key(&id) && !out.contains(&id) {
                 out.push(id);
@@ -1036,6 +1120,30 @@ mod tests {
             "the ring, the screen and the toggle — and nothing else"
         );
         assert!(!app.hot_set().contains(&cold_id), "a RECENT seat is not resident");
+    }
+
+    /// The open stage shows the selected track's score, so that context is
+    /// resident while the stage is up and is hydrated like any hot one.
+    #[test]
+    fn the_open_stage_keeps_its_score_context_hot() {
+        let score = ContextId::new();
+        let mut app = App::new("amy");
+        app.track_infos = vec![kaijutsu_client::TrackInfo {
+            id: "jam".to_string(),
+            score_context_id: score,
+            playing: false,
+            playhead_tick: 0,
+            period_us: 500_000,
+            beats_per_phrase: 16,
+            beat_count: 0,
+            last_epoch_ns: 0,
+            clock_kind: "system".to_string(),
+            attached: vec![score],
+        }];
+        assert!(!app.hot_set().contains(&score), "no stage, no score context");
+        app.overlay = crate::app::Overlay::Stage(crate::stage::StageModel::new());
+        assert!(app.hot_set().contains(&score));
+        assert_eq!(app.unwatched_hot(), vec![score]);
     }
 
     /// A context that leaves the ring without being on screen is released:

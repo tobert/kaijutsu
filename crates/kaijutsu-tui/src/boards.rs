@@ -1,17 +1,18 @@
 //! Full-screen Message Board browser (`Ctrl+A b`).
 //!
 //! Pure model + renderer over `kj board` (`docs/board.md`): no RPC, no I/O,
-//! no clock. The event loop drives `bridge.execute_kj` in response to
-//! [`BoardsOutcome`] and feeds stdout back into [`BoardsModel`].
+//! no clock. The event loop runs `kj board` verbs off the loop in response to
+//! [`BoardsOutcome`] and feeds the decoded `.data` back into [`BoardsModel`].
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use unicode_width::UnicodeWidthChar;
+use kaijutsu_present::board::{BoardRow, PostRow, TopicRead, TopicRow};
 
 use crate::present::Palette;
+use crate::width::{display_width, ellipsize};
 
 /// Virtual board handle showing recent topics across all boards (`kj board recent`).
 pub const RECENT_BOARD: &str = "recent";
@@ -46,9 +47,9 @@ pub struct TopicEntry {
 pub struct PostEntry {
     /// 1-based post number (`#1`, `#2`, ...).
     pub number: usize,
-    /// Header line as emitted by `kj board read` (e.g. `#1 @amy (4m)`).
+    /// Header line (e.g. `#1 @amy (4m)`).
     pub header: String,
-    /// Body text (including any `[re #N ...]` backref header).
+    /// Body text, led by a `[re #N]` line when the post answers another.
     pub body: String,
 }
 
@@ -107,14 +108,18 @@ pub struct BoardsModel {
     pub board_idx: usize,
     pub topics: Vec<TopicEntry>,
     pub topic_idx: usize,
-    pub posts_text: String,
+    /// A topic has been read: tells "(select a topic to read)" from a read
+    /// topic with no posts.
+    pub posts_loaded: bool,
     pub posts_header: String,
     pub posts: Vec<PostEntry>,
     pub post_idx: usize,
-    pub posts_scroll: usize,
     pub focus: Focus,
     pub compose: Option<BoardCompose>,
     pub status: Option<String>,
+    /// What a topic verb says once the reload it triggered has landed; the
+    /// reload's own setters would otherwise clear it.
+    pub after_reload: Option<String>,
 }
 
 impl BoardsModel {
@@ -155,27 +160,31 @@ impl BoardsModel {
             .unwrap_or(0)
             .min(self.topics.len().saturating_sub(1));
         if self.topics.is_empty() {
-            self.posts_text.clear();
-            self.posts_header.clear();
-            self.posts.clear();
-            self.post_idx = 0;
-            self.posts_scroll = 0;
+            self.clear_posts();
+            self.status = self.after_reload.take();
+        } else {
+            self.status = self.after_reload.clone();
         }
-        self.status = None;
     }
 
-    pub fn set_posts(&mut self, text: String) {
+    pub fn clear_posts(&mut self) {
+        self.posts_loaded = false;
+        self.posts_header.clear();
+        self.posts.clear();
+        self.post_idx = 0;
+    }
+
+    /// Show a topic read from the kernel. `now_ms` stamps the post ages.
+    pub fn set_posts(&mut self, read: &TopicRead, now_ms: u64) {
         let prev_num = self.selected_post().map(|p| p.number);
-        let (header, posts) = parse_post_list(&text);
-        self.posts_text = text;
-        self.posts_header = header;
-        self.posts = posts;
+        self.posts_header = topic_header(read);
+        self.posts = read.posts.iter().map(|p| post_entry(p, now_ms)).collect();
+        self.posts_loaded = true;
         self.post_idx = prev_num
             .and_then(|n| self.posts.iter().position(|p| p.number == n))
             .unwrap_or(0)
             .min(self.posts.len().saturating_sub(1));
-        self.posts_scroll = 0;
-        self.status = None;
+        self.status = self.after_reload.take();
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> BoardsOutcome {
@@ -379,10 +388,6 @@ impl BoardsModel {
                 if !self.posts.is_empty() {
                     let max = self.posts.len() - 1;
                     self.post_idx = (self.post_idx as isize + delta).clamp(0, max as isize) as usize;
-                } else {
-                    let total = self.posts_text.lines().count();
-                    let max = total.saturating_sub(1);
-                    self.posts_scroll = (self.posts_scroll as isize + delta).clamp(0, max as isize) as usize;
                 }
                 BoardsOutcome::None
             }
@@ -395,7 +400,6 @@ impl BoardsModel {
             Focus::Topics => self.step(-(self.topic_idx as isize)),
             Focus::Posts => {
                 self.post_idx = 0;
-                self.posts_scroll = 0;
                 BoardsOutcome::None
             }
         }
@@ -407,95 +411,23 @@ impl BoardsModel {
             Focus::Topics => self.step(self.topics.len() as isize),
             Focus::Posts => {
                 self.post_idx = self.posts.len().saturating_sub(1);
-                self.posts_scroll = self.posts_text.lines().count().saturating_sub(1);
                 BoardsOutcome::None
             }
         }
     }
 }
 
-/// Parse `kj board read` stdout into `(topic_header, Vec<PostEntry>)`.
-pub fn parse_post_list(stdout: &str) -> (String, Vec<PostEntry>) {
-    let mut topic_header = String::new();
-    let mut posts: Vec<PostEntry> = Vec::new();
-    let mut current: Option<(usize, String, Vec<&str>)> = None;
-
-    for line in stdout.lines() {
-        if let Some(num) = parse_post_header_number(line) {
-            if let Some((n, h, body_lines)) = current.take() {
-                posts.push(PostEntry {
-                    number: n,
-                    header: h,
-                    body: trim_trailing_blank_lines(&body_lines),
-                });
-            }
-            current = Some((num, line.to_string(), Vec::new()));
-        } else if let Some((_, _, ref mut body_lines)) = current {
-            body_lines.push(line);
-        } else if topic_header.is_empty() && !line.trim().is_empty() {
-            topic_header = line.to_string();
-        }
-    }
-    if let Some((n, h, body_lines)) = current {
-        posts.push(PostEntry {
-            number: n,
-            header: h,
-            body: trim_trailing_blank_lines(&body_lines),
-        });
-    }
-    (topic_header, posts)
-}
-
-fn parse_post_header_number(line: &str) -> Option<usize> {
-    let rest = line.strip_prefix('#')?;
-    let (digits, tail) = rest.split_once(' ')?;
-    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    // `kj board read` emits `#<N> @<author> (<age>)` (tests may omit `@`).
-    if tail.trim().is_empty() {
-        return None;
-    }
-    let num: usize = digits.parse().ok()?;
-    (num >= 1).then_some(num)
-}
-
-fn trim_trailing_blank_lines(lines: &[&str]) -> String {
-    let mut end = lines.len();
-    while end > 0 && lines[end - 1].trim().is_empty() {
-        end -= 1;
-    }
-    lines[..end].join("\n")
-}
-
-/// Parse `kj board list` stdout into [`BoardEntry`] rows, always appending the
-/// virtual `recent` board so cross-board activity is one keypress away.
-pub fn parse_board_list(stdout: &str) -> Vec<BoardEntry> {
-    let mut out = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("(no boards") {
-            continue;
-        }
-        let parts: Vec<&str> = trimmed.split("  ").map(str::trim).filter(|s| !s.is_empty()).collect();
-        let Some(handle) = parts.first() else {
-            continue;
-        };
-        let policy = parts
-            .get(1)
-            .map(|s| s.trim_matches(|c| c == '[' || c == ']').to_string())
-            .unwrap_or_default();
-        let description = if parts.len() > 2 {
-            parts[2..].join("  ")
-        } else {
-            String::new()
-        };
-        out.push(BoardEntry {
-            handle: (*handle).to_string(),
-            policy,
-            description,
-        });
-    }
+/// The boards pane rows for a `kj board list` result, with the virtual
+/// `recent` board appended so cross-board activity is one keypress away.
+pub fn board_entries(rows: &[BoardRow]) -> Vec<BoardEntry> {
+    let mut out: Vec<BoardEntry> = rows
+        .iter()
+        .map(|r| BoardEntry {
+            handle: r.handle.clone(),
+            policy: r.policy.clone(),
+            description: r.description.clone(),
+        })
+        .collect();
     out.push(BoardEntry {
         handle: RECENT_BOARD.to_string(),
         policy: String::new(),
@@ -504,47 +436,61 @@ pub fn parse_board_list(stdout: &str) -> Vec<BoardEntry> {
     out
 }
 
-/// Parse `kj board topics` / `kj board recent` stdout into [`TopicEntry`] rows.
-///
-/// Expected line format (`kj/board.rs::format_topic_line`):
-/// `<short_id>  [<status>]  <N>p  <age>  <slug>  "<title>"`
-pub fn parse_topic_list(stdout: &str) -> Vec<TopicEntry> {
-    let mut out = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed == "(no topics)" || trimmed.starts_with("(no ") {
-            continue;
-        }
-        // Format: `<short_id>  [<status padded>]  <N>p  <age>  <summary...>`
-        let Some((id_part, after_bracket_open)) = trimmed.split_once('[') else {
-            continue;
-        };
-        let Some((status_part, rest)) = after_bracket_open.split_once(']') else {
-            continue;
-        };
-        let id = id_part.trim().to_string();
-        if id.is_empty() {
-            continue;
-        }
-        let status = status_part.trim().to_string();
-        let mut rest_iter = rest.trim().splitn(3, char::is_whitespace);
-        let posts = rest_iter.next().unwrap_or("").trim().to_string();
-        let after_posts = rest_iter.next().unwrap_or("").trim_start();
-        let mut tail = format!("{after_posts} {}", rest_iter.next().unwrap_or("")).trim().to_string();
-        // Split `<age>` off the front of `tail`.
-        let (age, summary) = match tail.split_once(char::is_whitespace) {
-            Some((a, s)) => (a.trim().to_string(), s.trim().to_string()),
-            None => (std::mem::take(&mut tail), String::new()),
-        };
-        out.push(TopicEntry {
-            id,
-            status,
-            posts,
-            age,
-            summary,
-        });
+/// The topics pane rows for a `kj board topics|recent` result. `with_path`
+/// names each topic by `<board>/<slug>` (the `recent` view, which mixes
+/// boards) instead of its slug.
+pub fn topic_entries(rows: &[TopicRow], with_path: bool) -> Vec<TopicEntry> {
+    rows.iter()
+        .map(|t| {
+            let name = if with_path { &t.path } else { &t.slug };
+            let lock = if t.locked { " [locked]" } else { "" };
+            let tags = if t.tags.is_empty() { String::new() } else { format!(" ({})", t.tags.join(", ")) };
+            TopicEntry {
+                id: t.id.clone(),
+                status: t.status.clone(),
+                posts: format!("{}p", t.post_count),
+                age: t.age.clone(),
+                summary: format!("{name}{lock}  \"{}\"{tags}", t.title),
+            }
+        })
+        .collect()
+}
+
+fn topic_header(read: &TopicRead) -> String {
+    let lock = if read.locked { " [locked]" } else { "" };
+    let tags = if read.tags.is_empty() { String::new() } else { format!(" ({})", read.tags.join(", ")) };
+    format!("# {} [{}]{lock}{tags}  {}", read.title, read.status, read.short_id)
+}
+
+fn post_entry(post: &PostRow, now_ms: u64) -> PostEntry {
+    let hidden = if post.excluded { " [hidden]" } else { "" };
+    let held = if post.status == "pending" { " [held]" } else { "" };
+    let header = format!(
+        "#{} @{} ({}){hidden}{held}",
+        post.number,
+        post.author,
+        age_compact(post.created_at, now_ms)
+    );
+    let body = match post.parent_number {
+        Some(n) => format!("[re #{n}]\n{}", post.text.trim_end()),
+        None => post.text.trim_end().to_string(),
+    };
+    PostEntry { number: post.number, header, body }
+}
+
+/// Compact age of a millisecond timestamp, as the kernel prints it:
+/// `now`, `4m`, `3h`, `2d`.
+fn age_compact(created_ms: u64, now_ms: u64) -> String {
+    let secs = now_ms.saturating_sub(created_ms) / 1000;
+    if secs < 60 {
+        "now".to_string()
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86400)
     }
-    out
 }
 
 // ============================================================================
@@ -584,7 +530,7 @@ pub fn draw_fullscreen(
     let left = format!(" BOARDS  {board_name}{topic_part}");
     let right = format!("{} boards · {} topics ", model.boards.len(), model.topics.len());
     let right_w = display_width(&right);
-    let left_clipped = truncate_chars(&left, width.saturating_sub(right_w + 1));
+    let left_clipped = ellipsize(&left, width.saturating_sub(right_w + 1));
     let gap = width.saturating_sub(display_width(&left_clipped) + right_w);
     let header = Line::from(vec![
         Span::styled(left_clipped, palette.status_active()),
@@ -656,7 +602,7 @@ pub fn draw_fullscreen(
     let footer = if armed {
         crate::status::legend_line(area.width, palette)
     } else if let Some(msg) = model.status.as_deref().or(notice) {
-        let clipped = truncate_chars(msg, width);
+        let clipped = ellipsize(msg, width);
         let pad = width.saturating_sub(display_width(&clipped));
         Line::from(vec![
             Span::styled(clipped, palette.status_warning()),
@@ -671,7 +617,7 @@ pub fn draw_fullscreen(
         ])
     } else {
         let hints = if display_width(HINTS_FULL) <= width { HINTS_FULL } else { HINTS_SHORT };
-        let clipped = truncate_chars(hints, width);
+        let clipped = ellipsize(hints, width);
         let pad = width.saturating_sub(display_width(&clipped));
         Line::from(vec![
             Span::styled(clipped, palette.status_bar()),
@@ -688,7 +634,7 @@ fn pane_heading(title: &str, focused: bool, width: usize, palette: &Palette) -> 
         palette.divider()
     };
     let text = format!(" {title}");
-    Line::from(Span::styled(truncate_chars(&text, width), style))
+    Line::from(Span::styled(ellipsize(&text, width), style))
 }
 
 fn render_boards_pane(model: &BoardsModel, width: usize, height: usize, palette: &Palette) -> Vec<Line<'static>> {
@@ -711,7 +657,7 @@ fn render_boards_pane(model: &BoardsModel, width: usize, height: usize, palette:
             format!(" [{}]", b.policy)
         };
         let raw = format!("{marker}{}{policy}", b.handle);
-        let clipped = truncate_chars(&raw, width);
+        let clipped = ellipsize(&raw, width);
         let fill = width.saturating_sub(display_width(&clipped));
         let style = if selected && model.focus == Focus::Boards {
             palette.copy_selection()
@@ -749,7 +695,7 @@ fn render_topics_pane(model: &BoardsModel, width: usize, height: usize, palette:
             _ => "",
         };
         let raw = format!("{marker}{badge}{} ({}) {}", t.summary, t.posts, t.age);
-        let clipped = truncate_chars(&raw, width);
+        let clipped = ellipsize(&raw, width);
         let fill = width.saturating_sub(display_width(&clipped));
         let style = if selected && model.focus == Focus::Topics {
             palette.copy_selection()
@@ -775,21 +721,8 @@ fn render_posts_pane(model: &BoardsModel, width: usize, height: usize, palette: 
     if body_h == 0 {
         return lines;
     }
-    if model.posts_text.trim().is_empty() {
+    if !model.posts_loaded {
         lines.push(Line::from(Span::styled("  (select a topic to read)", palette.divider())));
-        return lines;
-    }
-    if model.posts.is_empty() {
-        for line in model.posts_text.lines().skip(model.posts_scroll).take(body_h) {
-            let style = if line.starts_with('#') || line.starts_with("──") {
-                palette.status().add_modifier(Modifier::BOLD)
-            } else if line.starts_with('>') {
-                palette.divider()
-            } else {
-                palette.compose()
-            };
-            lines.push(Line::from(Span::styled(truncate_chars(line, width), style)));
-        }
         return lines;
     }
 
@@ -797,7 +730,7 @@ fn render_posts_pane(model: &BoardsModel, width: usize, height: usize, palette: 
     let mut selected_start = 0usize;
     if !model.posts_header.is_empty() {
         rendered.push(Line::from(Span::styled(
-            truncate_chars(&model.posts_header, width),
+            ellipsize(&model.posts_header, width),
             palette.status().add_modifier(Modifier::BOLD),
         )));
     }
@@ -809,7 +742,7 @@ fn render_posts_pane(model: &BoardsModel, width: usize, height: usize, palette: 
         }
         let marker = if selected { "› " } else { "  " };
         let header_raw = format!("{marker}{}", post.header);
-        let clipped = truncate_chars(&header_raw, width);
+        let clipped = ellipsize(&header_raw, width);
         let fill = width.saturating_sub(display_width(&clipped));
         let header_style = if selected && model.focus == Focus::Posts {
             palette.copy_selection()
@@ -829,7 +762,7 @@ fn render_posts_pane(model: &BoardsModel, width: usize, height: usize, palette: 
             } else {
                 palette.compose()
             };
-            rendered.push(Line::from(Span::styled(truncate_chars(&indented, width), style)));
+            rendered.push(Line::from(Span::styled(ellipsize(&indented, width), style)));
         }
     }
 
@@ -852,31 +785,6 @@ fn scroll_window(selected: usize, total: usize, view_h: usize) -> usize {
     }
 }
 
-fn display_width(s: &str) -> usize {
-    s.chars().map(|c| c.width().unwrap_or(0)).sum()
-}
-
-fn truncate_chars(s: &str, width: usize) -> String {
-    if display_width(s) <= width {
-        return s.to_string();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let mut out = String::new();
-    let mut w = 0usize;
-    for ch in s.chars() {
-        let cw = ch.width().unwrap_or(0);
-        if w + cw > width.saturating_sub(1) {
-            break;
-        }
-        out.push(ch);
-        w += cw;
-    }
-    out.push('…');
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -887,10 +795,66 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    fn board_row(handle: &str, policy: &str, description: &str) -> BoardRow {
+        BoardRow {
+            handle: handle.to_string(),
+            board_id: "b".repeat(32),
+            policy: policy.to_string(),
+            description: description.to_string(),
+            owner: None,
+        }
+    }
+
+    fn topic_row(id: &str, status: &str, posts: usize, age: &str, slug: &str, title: &str, tags: &[&str]) -> TopicRow {
+        TopicRow {
+            id: id.to_string(),
+            document_id: id.repeat(4),
+            board_id: "b".repeat(32),
+            board: "coder/notes".to_string(),
+            slug: slug.to_string(),
+            path: format!("coder/notes/{slug}"),
+            title: title.to_string(),
+            status: status.to_string(),
+            locked: false,
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            post_count: posts,
+            last_post_at: 0,
+            age: age.to_string(),
+        }
+    }
+
+    fn post_row(number: usize, author: &str, text: &str, parent: Option<usize>) -> PostRow {
+        PostRow {
+            number,
+            block_id: format!("blk-{number}"),
+            author: author.to_string(),
+            author_id: "a".repeat(32),
+            created_at: 0,
+            status: "done".to_string(),
+            excluded: false,
+            parent_number: parent,
+            text: text.to_string(),
+        }
+    }
+
+    fn topic_read(posts: Vec<PostRow>) -> TopicRead {
+        TopicRead {
+            document_id: "d".repeat(32),
+            short_id: "a1b2c3d4".to_string(),
+            board_id: "b".repeat(32),
+            slug: "slug".to_string(),
+            title: "Hello".to_string(),
+            status: "open".to_string(),
+            locked: false,
+            tags: Vec::new(),
+            post_count: posts.len(),
+            posts,
+        }
+    }
+
     #[test]
-    fn parses_board_list_and_appends_recent() {
-        let out = ".  [open]  (context board)\ncoder/notes  [curated]  design notes\n";
-        let boards = parse_board_list(out);
+    fn board_rows_become_entries_with_recent_appended() {
+        let boards = board_entries(&[board_row(".", "open", "context board"), board_row("coder/notes", "curated", "design notes")]);
         assert_eq!(boards.len(), 3);
         assert_eq!(boards[0].handle, ".");
         assert_eq!(boards[0].policy, "open");
@@ -898,13 +862,16 @@ mod tests {
         assert_eq!(boards[1].policy, "curated");
         assert_eq!(boards[1].description, "design notes");
         assert_eq!(boards[2].handle, RECENT_BOARD);
+        assert_eq!(board_entries(&[]).len(), 1, "no boards still leaves `recent`");
     }
 
     #[test]
-    fn parses_topic_list_from_kj_board_format() {
-        let out = "a1b2c3d4  [open    ]    3p    4m  tui-cleanup  \"Make TUI clean\"\n\
-                   e5f60718  [pinned  ]    1p    2h  rules  \"House rules\" (meta)\n";
-        let topics = parse_topic_list(out);
+    fn topic_rows_become_entries() {
+        let rows = [
+            topic_row("a1b2c3d4", "open", 3, "4m", "tui-cleanup", "Make TUI clean", &[]),
+            topic_row("e5f60718", "pinned", 1, "2h", "rules", "House rules [v2]  (draft)", &["meta"]),
+        ];
+        let topics = topic_entries(&rows, false);
         assert_eq!(topics.len(), 2);
         assert_eq!(topics[0].id, "a1b2c3d4");
         assert_eq!(topics[0].status, "open");
@@ -912,16 +879,41 @@ mod tests {
         assert_eq!(topics[0].age, "4m");
         assert!(topics[0].summary.contains("Make TUI clean"));
         assert_eq!(topics[1].status, "pinned");
+        assert!(
+            topics[1].summary.contains("House rules [v2]  (draft)"),
+            "brackets and double spaces in a title stay in the title: {}",
+            topics[1].summary
+        );
+        assert!(topic_entries(&rows, true)[0].summary.starts_with("coder/notes/tui-cleanup"));
     }
 
     #[test]
-    fn parses_posts_and_navigates_to_edit_reply_and_new_topic_in_vi() {
+    fn a_post_body_that_looks_like_a_header_stays_in_its_post() {
         let mut model = BoardsModel::new();
-        model.set_boards(parse_board_list(".  [open]  (context board)\n"));
-        model.set_topics(parse_topic_list("a1b2c3d4  [open    ]    2p    1m  slug  \"Hello\"\n"));
+        model.set_posts(&topic_read(vec![post_row(1, "amy", "opening\n#2 is the one\nmore", None)]), 0);
+        assert_eq!(model.posts.len(), 1);
+        assert_eq!(model.posts[0].body, "opening\n#2 is the one\nmore");
+    }
+
+    #[test]
+    fn a_reply_names_its_parent() {
+        let mut model = BoardsModel::new();
+        model.set_posts(&topic_read(vec![post_row(1, "amy", "a", None), post_row(2, "sol", "b", Some(1))]), 0);
+        assert_eq!(model.posts[1].body, "[re #1]\nb");
+        assert!(model.posts[1].header.starts_with("#2 @sol"));
+    }
+
+    #[test]
+    fn posts_navigate_to_edit_reply_and_new_topic_in_vi() {
+        let mut model = BoardsModel::new();
+        model.set_boards(board_entries(&[board_row(".", "open", "context board")]));
+        model.set_topics(topic_entries(&[topic_row("a1b2c3d4", "open", 2, "1m", "slug", "Hello", &[])], false));
         model.set_posts(
-            "# Hello [open]  a1b2c3d4\n\n#1 @amy (4m)\nOpening post\nline two\n\n#2 @sol (1m)\n[re #1 @amy: \"Opening post\"]\nReply body\n"
-                .to_string(),
+            &topic_read(vec![
+                post_row(1, "amy", "Opening post\nline two\n", None),
+                post_row(2, "sol", "Reply body", Some(1)),
+            ]),
+            0,
         );
         assert_eq!(model.posts.len(), 2);
         assert_eq!(model.posts[0].number, 1);
@@ -976,9 +968,9 @@ mod tests {
     #[test]
     fn draw_fullscreen_renders_all_three_panes_and_footer() {
         let mut model = BoardsModel::new();
-        model.set_boards(parse_board_list(".  [open]  (context board)\n"));
-        model.set_topics(parse_topic_list("a1b2c3d4  [open    ]    2p    3m  tui  \"TUI cleanup\"\n"));
-        model.set_posts("#1 amy (3m)\nLet's make it clean.".to_string());
+        model.set_boards(board_entries(&[board_row(".", "open", "context board")]));
+        model.set_topics(topic_entries(&[topic_row("a1b2c3d4", "open", 2, "3m", "tui", "TUI cleanup", &[])], false));
+        model.set_posts(&topic_read(vec![post_row(1, "amy", "Let's make it clean.", None)]), 0);
 
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).expect("backend");
         terminal

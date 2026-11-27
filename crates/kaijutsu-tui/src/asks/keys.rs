@@ -258,20 +258,20 @@ fn clamp_selected(view: &mut LedgerViewState) {
 /// reassign the selected row. An answer or reassignment closes the view; the ledger push updates the
 /// seat flags and the pending count.
 pub fn ledger_key(app: &mut App, key: KeyEvent) {
-    if app.ledger_view.as_ref().is_some_and(|view| view.detail.is_some()) {
+    if app.overlay.ledger().is_some_and(|view| view.detail.is_some()) {
         if key.code == KeyCode::Esc && key.modifiers.is_empty()
-            && let Some(view) = app.ledger_view.as_mut()
+            && let Some(view) = app.overlay.ledger_mut()
         {
             view.detail = None;
         }
         return;
     }
-    let Some(view) = app.ledger_view.as_mut() else { return };
+    let Some(view) = app.overlay.ledger_mut() else { return };
     let filtering = view.filtering;
     let action = ledger_key_to_action(key, filtering);
     let decision = match action {
         LedgerAction::Back => {
-            app.ledger_view = None;
+            app.overlay.close();
             return;
         }
         LedgerAction::Up => {
@@ -321,7 +321,7 @@ pub fn ledger_key(app: &mut App, key: KeyEvent) {
         app.note(notice);
         return;
     }
-    app.ledger_view = None;
+    app.overlay.close();
     if !dispatch(app, decision, request_id.clone()) {
         app.asks_set_aside.insert(request_id);
     }
@@ -478,7 +478,7 @@ mod tests {
 
     fn ledger_with(ids: &[&str]) -> App {
         let mut app = App::new("amy");
-        app.ledger_view = Some(LedgerViewState {
+        app.overlay = crate::app::Overlay::Ledger(LedgerViewState {
             rows: ids
                 .iter()
                 .map(|id| {
@@ -513,13 +513,13 @@ mod tests {
         for c in "alpha".chars() {
             ledger_key(&mut app, key(KeyCode::Char(c)));
         }
-        let view = app.ledger_view.as_ref().unwrap();
+        let view = app.overlay.ledger().unwrap();
         assert_eq!(view.selected_request_id().as_deref(), Some("alpha"), "the cursor follows the filter");
         ledger_key(&mut app, key(KeyCode::Enter));
         ledger_key(&mut app, key(KeyCode::Enter));
         assert_eq!(app.ask_work, vec![AskWork::Show("alpha".into())]);
         ledger_key(&mut app, key(KeyCode::Char('d')));
-        assert!(app.ledger_view.is_none(), "an answer closes the view");
+        assert!(app.overlay.ledger().is_none(), "an answer closes the view");
         assert!(matches!(app.ask_work.last(), Some(AskWork::Decide { request_id, .. }) if request_id == "alpha"));
     }
 
@@ -591,7 +591,7 @@ mod tests {
 
     fn ledger_of(offer: Offer) -> App {
         let mut app = App::new("amy");
-        app.ledger_view = Some(LedgerViewState { rows: vec![row_with("p-1", offer)], ..Default::default() });
+        app.overlay = crate::app::Overlay::Ledger(LedgerViewState { rows: vec![row_with("p-1", offer)], ..Default::default() });
         app
     }
 
@@ -601,7 +601,7 @@ mod tests {
         let full = Offer { review: true, always: true, remember: true, escalate: true, take_over: false };
         let mut app = ledger_of(full);
         ledger_key(&mut app, key(KeyCode::Char('C')));
-        assert!(app.ledger_view.is_none());
+        assert!(app.overlay.ledger().is_none());
         assert_eq!(
             app.ask_work,
             vec![AskWork::Decide {
@@ -621,7 +621,7 @@ mod tests {
         ledger_key(&mut app, key(KeyCode::Char('e')));
         ledger_key(&mut app, key(KeyCode::Char('a')));
         assert!(app.ask_work.is_empty(), "a root that is not the reviewer holds only t: {:?}", app.ask_work);
-        assert!(app.ledger_view.is_some(), "a refused key leaves the view up");
+        assert!(app.overlay.ledger().is_some(), "a refused key leaves the view up");
         // `t` names the viewer, who the ledger view does not know by itself.
         app.principal = Some(PrincipalId::new());
         let me = app.principal;

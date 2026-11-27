@@ -23,6 +23,7 @@ use kaijutsu_types::{
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
+use crate::width::{display_width, ellipsize};
 
 use crate::layout::layout_output;
 
@@ -606,7 +607,7 @@ fn divider_text_with_rule(view: &BlockView<'_>, width: u16, rule_ch: char) -> (S
     let rule = width.saturating_sub(head_w + tail_w);
     if rule == 0 {
         // Too narrow for the stamp — the identity is what must survive.
-        (truncate(&head, width), false)
+        (ellipsize(&head, width), false)
     } else {
         let mut fill = String::with_capacity(rule * rule_ch.len_utf8());
         for _ in 0..rule {
@@ -838,7 +839,7 @@ fn ansi_segments(block: &BlockSnapshot, base: Style, palette: &Palette) -> Optio
 /// rather than wrapped.
 fn stub_line(mark: &str, text: &str, width: u16, style: Style) -> Line<'static> {
     let first = text.lines().next().unwrap_or("").trim_end();
-    let body = truncate(
+    let body = ellipsize(
         &format!("{mark} {first}"),
         usize::from(width),
     );
@@ -914,7 +915,7 @@ fn fit_or_align_openrc_line(line: &mut Line<'static>, width: u16) {
                 used += sw;
                 kept.push(span);
             } else {
-                let clipped = truncate(span.content.as_ref(), room - used);
+                let clipped = ellipsize(span.content.as_ref(), room - used);
                 used += display_width(&clipped);
                 kept.push(Span::styled(clipped, span.style));
                 break;
@@ -928,7 +929,7 @@ fn fit_or_align_openrc_line(line: &mut Line<'static>, width: u16) {
     } else {
         let joined: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         let style = line.spans.first().map(|s| s.style).unwrap_or_default();
-        line.spans = vec![Span::styled(truncate(&joined, target_w), style)];
+        line.spans = vec![Span::styled(ellipsize(&joined, target_w), style)];
     }
 }
 
@@ -968,7 +969,7 @@ fn right_align_openrc_badge(line: &mut Line<'static>, width: u16) {
 /// wrapped.
 fn marked_line(what: &str, width: u16, style: Style) -> Line<'static> {
     Line::from(Span::styled(
-        truncate(&format!("{COLLAPSED_MARK} {what}"), usize::from(width)),
+        ellipsize(&format!("{COLLAPSED_MARK} {what}"), usize::from(width)),
         style,
     ))
 }
@@ -1049,32 +1050,6 @@ fn coalesce(chars: Vec<(char, Style)>) -> Line<'static> {
         spans.push(Span::styled(run, s));
     }
     Line::from(spans)
-}
-
-fn display_width(s: &str) -> usize {
-    s.chars().map(|c| c.width().unwrap_or(0)).sum()
-}
-
-/// Cut to `width` columns, marking the cut with `…` when anything was lost.
-fn truncate(s: &str, width: usize) -> String {
-    if display_width(s) <= width {
-        return s.to_string();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let mut out = String::new();
-    let mut w = 0usize;
-    for ch in s.chars() {
-        let cw = ch.width().unwrap_or(0);
-        if w + cw > width.saturating_sub(1) {
-            break;
-        }
-        out.push(ch);
-        w += cw;
-    }
-    out.push('…');
-    out
 }
 
 /// Wrapped lines per block, keyed by everything the render reads.

@@ -76,6 +76,21 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   and repeat. Page the rescan, or coalesce the contexts to refresh before
   sending them.
 
+## Tui: what the review pass leaves open (2026-11-27)
+- A `BufferOverflow` while a rehydrate is in flight clears the mirror's
+  buffer, and the running round's snapshot may predate the dropped
+  deliveries. Re-run the rehydrate when the round lands (`run/feeds.rs`
+  `apply_delivery`, `land_rehydrate`).
+- The stage's `bpm_from_period` falls back to 120 when `period_us == 0`, and
+  `track_row_from` falls back to 0; both hard-code `BEATS_PER_BAR` instead of
+  `TrackInfo.beats_per_phrase`. Use one helper, show `--`, and leave the tempo
+  keys inert.
+- `ensure_svg` does not cache a failed rasterization, so a bad SVG re-parses
+  every frame.
+- A hydrate failure for the stage's score context is only logged.
+- Lane L6 items not taken today: F6.9, F6.10, F6.13, F6.15, and blank-line
+  drift in `run/terminal.rs` and `signals.rs`.
+
 ## Context HUD and streaming: what the review pass leaves open (2026-11-27)
 - listContexts runs `last_turn_was_refused`, `performer_of`, `hud_gate_info`,
   and a ledger query per context under the KernelDb mutex

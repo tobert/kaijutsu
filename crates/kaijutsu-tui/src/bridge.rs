@@ -375,6 +375,19 @@ impl KernelBridge {
             .context("execute addressed kj command")
     }
 
+    /// Execute `argv` authoring no block: a client's own read, never a
+    /// player's command.
+    pub async fn execute_kj_quiet(
+        &self,
+        context_id: ContextId,
+        argv: Vec<String>,
+    ) -> Result<KjExecutionResult> {
+        self.actor
+            .execute_kj_quiet(context_id, argv)
+            .await
+            .context("execute quiet kj command")
+    }
+
     /// The context's authoritative, loadout-filtered `kj` command surface —
     /// what `completion.rs`'s `:kj ` completion offers.
     pub async fn kj_command_catalog(

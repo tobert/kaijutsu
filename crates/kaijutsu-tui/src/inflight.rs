@@ -12,29 +12,9 @@ use std::time::Duration;
 
 use kaijutsu_types::{AskSummary, BlockId, BlockKind, BlockSnapshot, Status};
 use ratatui::text::{Line, Span};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use crate::width::{clip_cols, display_width};
 
 use crate::present::Palette;
-
-/// Return the display column width of a string.
-pub(crate) fn display_width(s: &str) -> usize {
-    UnicodeWidthStr::width(s)
-}
-
-/// Clip a string to at most `max_cols` display columns, never splitting a 2-column glyph.
-pub(crate) fn clip_cols(s: &str, max_cols: usize) -> String {
-    let mut out = String::new();
-    let mut cols = 0;
-    for ch in s.chars() {
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if cols + w > max_cols {
-            break;
-        }
-        out.push(ch);
-        cols += w;
-    }
-    out
-}
 
 /// What one unsettled tool call is doing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -507,6 +487,7 @@ fn short_ask(ask: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_width::UnicodeWidthStr;
     use kaijutsu_types::{BlockSnapshotBuilder, ContextId, PrincipalId, Role};
 
     use std::collections::BTreeMap;

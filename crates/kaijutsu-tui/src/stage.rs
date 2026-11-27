@@ -20,8 +20,10 @@ use kaijutsu_abc::ast::Tune;
 use kaijutsu_abc::midi::events as midi_events;
 use kaijutsu_client::TrackInfo;
 use kaijutsu_types::{BlockSnapshot, ContextId};
+use std::rc::Rc;
+
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -330,6 +332,19 @@ struct StageScoreCache {
     systems: Vec<EngravedSystem>,
 }
 
+/// The newest ABC score of one score context, parsed once per mirror
+/// version: a frame driven by the beat finds it here instead of scanning
+/// every block and parsing the tune again.
+struct AbcCache {
+    context_id: ContextId,
+    /// The mirror's version the scan was made at.
+    version: u64,
+    /// `(title, raw ABC)` of the newest openable ABC block, if any.
+    latest: Option<Rc<(String, String)>>,
+    /// The first tune of `latest` with its piano roll, or the parse error.
+    parsed: Option<Rc<Result<(Tune, PianoRoll), String>>>,
+}
+
 /// Full-screen Live Music / Stage surface state (`Ctrl+A m`).
 #[derive(Default)]
 pub struct StageModel {
@@ -337,6 +352,10 @@ pub struct StageModel {
     pub view_mode: StageViewMode,
     pub score_scroll: usize,
     score_cache: Option<StageScoreCache>,
+    abc_cache: Option<AbcCache>,
+    /// Scans of a mirror's blocks the cache has had to make.
+    #[cfg(test)]
+    abc_scans: usize,
 }
 
 impl StageModel {
@@ -479,38 +498,53 @@ impl StageModel {
         }
     }
 
-    fn ensure_engraved(
-        &mut self,
-        raw_abc: &str,
-        tune: &Tune,
-        width: u16,
-        cell_px: CellPixels,
-        fg: &'static str,
-    ) -> &[EngravedSystem] {
+    /// The newest ABC score in `blocks`, scanned and parsed again only when
+    /// the context or its mirror `version` is not the one cached.
+    fn abc_for(&mut self, context_id: ContextId, version: u64, blocks: &[BlockSnapshot]) -> &AbcCache {
+        let hit = self
+            .abc_cache
+            .as_ref()
+            .is_some_and(|c| c.context_id == context_id && c.version == version);
+        if !hit {
+            #[cfg(test)]
+            {
+                self.abc_scans += 1;
+            }
+            let latest = latest_abc_in_blocks(blocks).map(Rc::new);
+            let parsed = latest.as_ref().map(|found| {
+                Rc::new(parse_first_tune(&found.1).map(|tune| {
+                    let roll = extract_piano_roll(&tune);
+                    (tune, roll)
+                }))
+            });
+            self.abc_cache = Some(AbcCache { context_id, version, latest, parsed });
+        }
+        self.abc_cache.as_ref().expect("the cache was just filled")
+    }
+
+    /// The cached score's engraved systems at this width, engraved again only
+    /// when the score, width, cell size or color changed.
+    fn engraved(&mut self, width: u16, cell_px: CellPixels, fg: &'static str) -> &[EngravedSystem] {
+        let Some(AbcCache { latest: Some(found), parsed: Some(parsed), .. }) = self.abc_cache.as_ref() else {
+            return &[];
+        };
+        let (raw_abc, Ok((tune, _))) = (&found.1, parsed.as_ref()) else {
+            return &[];
+        };
         let hit = self.score_cache.as_ref().is_some_and(|c| {
-            c.raw_abc == raw_abc && c.width == width && c.cell_px == cell_px && c.fg == fg
+            c.raw_abc == *raw_abc && c.width == width && c.cell_px == cell_px && c.fg == fg
         });
         if !hit {
-            let systems = engrave_measured_systems(
-                raw_abc,
-                0,
-                tune,
-                width,
-                STAGE_MAX_ROWS_PER_SYSTEM,
-                cell_px,
-                fg,
-            );
+            let systems = engrave_measured_systems(raw_abc, 0, tune, width, STAGE_MAX_ROWS_PER_SYSTEM, cell_px, fg);
             self.score_cache = Some(StageScoreCache {
-                raw_abc: raw_abc.to_string(),
+                raw_abc: raw_abc.clone(),
                 width,
                 cell_px,
                 fg,
                 systems,
             });
         }
-        self.score_cache
-            .as_ref()
-            .map_or(&[], |c| c.systems.as_slice())
+        self.score_cache.as_ref().map_or(&[], |c| c.systems.as_slice())
     }
 }
 
@@ -550,9 +584,9 @@ pub fn prepare_stage(app: &mut App, width: u16, height: u16, armed: bool) -> Pre
     let body_h = height.saturating_sub(2);
     let main_h = if wide { body_h } else { body_h.saturating_sub(6).max(4) };
 
-    let selected_idx = app.stage.as_ref().map_or(0, |s| s.selected);
-    let view_mode = app.stage.as_ref().map_or(StageViewMode::PianoRoll, |s| s.view_mode);
-    let selected_track = app.stage.as_ref().and_then(|s| s.selected_track(&tracks)).cloned();
+    let selected_idx = app.overlay.stage().map_or(0, |s| s.selected);
+    let view_mode = app.overlay.stage().map_or(StageViewMode::PianoRoll, |s| s.view_mode);
+    let selected_track = app.overlay.stage().and_then(|s| s.selected_track(&tracks)).cloned();
 
     // 1. Pinned Top Transport Bar
     let transport = match &selected_track {
@@ -593,7 +627,7 @@ pub fn prepare_stage(app: &mut App, width: u16, height: u16, armed: bool) -> Pre
 
     // 2. Left Roster (Tracks + attached musician chairs)
     let mut roster = Vec::new();
-    let flat_rows = app.stage.as_ref().map_or_else(Vec::new, |s| s.roster(&tracks));
+    let flat_rows = app.overlay.stage().map_or_else(Vec::new, |s| s.roster(&tracks));
     let clamped_sel = if flat_rows.is_empty() { 0 } else { selected_idx.min(flat_rows.len() - 1) };
     if flat_rows.is_empty() {
         roster.push(Line::from(Span::styled(" (no tracks)", palette.score_dim())));
@@ -645,84 +679,75 @@ pub fn prepare_stage(app: &mut App, width: u16, height: u16, armed: bool) -> Pre
     }
 
     // 3. Main Stage Pane (Piano Roll or Engraved Score)
-    let latest_abc = selected_track.as_ref().and_then(|t| {
-        let view = app.views.get(&t.score_context_id)?;
-        latest_abc_in_blocks(view.mirror.blocks())
-    });
     let playhead_beat = selected_track
         .as_ref()
         .filter(|t| t.playing)
         .and_then(|t| app.beats.beat_position(&t.score_context_id, now));
 
-    let main_pane = match latest_abc {
-        Some((title, raw_abc)) => match parse_first_tune(&raw_abc) {
-            Ok(tune) => match view_mode {
-                StageViewMode::PianoRoll => {
-                    let roll = extract_piano_roll(&tune);
-                    let mut lines = Vec::with_capacity(usize::from(main_h));
-                    lines.push(Line::from(Span::styled(
-                        format!(" ♪ {title} — {} notes · {:.0} beats", roll.notes.len(), roll.total_beats),
-                        palette.score_heading(),
-                    )));
-                    lines.extend(render_piano_roll(
-                        &roll,
-                        playhead_beat,
-                        main_w,
-                        main_h.saturating_sub(1),
-                        &palette,
-                    ));
-                    lines
-                }
-                StageViewMode::Score => {
-                    let fg = notation_color(&palette);
-                    let mut lines = Vec::new();
-                    lines.push(Line::from(Span::styled(
-                        format!(" ♪ {title}  (Tab piano roll · o full score)"),
-                        palette.score_heading(),
-                    )));
-                    if app.kitty.enabled && main_w >= 20 {
-                        let cell_px = app.kitty.cell_px;
-                        let systems: Vec<EngravedSystem> = app
-                            .stage
-                            .as_mut()
-                            .map(|s| s.ensure_engraved(&raw_abc, &tune, main_w, cell_px, fg).to_vec())
-                            .unwrap_or_default();
-                        let avail = usize::from(main_h.saturating_sub(1));
-                        let mut used = 0usize;
-                        for (idx, sys) in systems.iter().enumerate() {
-                            if idx > 0 && used < avail {
-                                lines.push(Line::default());
-                                used += 1;
-                            }
-                            if used >= avail {
-                                break;
-                            }
-                            if let Some(img) = app.kitty.ensure_svg(
-                                sys.key,
-                                &sys.svg,
-                                main_w,
-                                STAGE_MAX_ROWS_PER_SYSTEM,
-                            ) {
-                                let take = avail.saturating_sub(used);
-                                let pl = placeholder_lines(img.id, img.cols, img.rows);
-                                let added = pl.len().min(take);
-                                lines.extend(pl.into_iter().take(take));
-                                used += added;
-                            }
+    // The newest ABC score, parsed once per mirror version.
+    let score_view = selected_track.as_ref().and_then(|t| {
+        let view = app.views.get(&t.score_context_id)?;
+        Some((t.score_context_id, view.mirror.version(), view.mirror.blocks()))
+    });
+    let abc = match (app.overlay.stage_mut(), score_view) {
+        (Some(stage), Some((ctx, version, blocks))) => {
+            let cache = stage.abc_for(ctx, version, blocks);
+            cache.latest.clone().zip(cache.parsed.clone())
+        }
+        _ => None,
+    };
+
+    let main_pane = match abc.as_ref().map(|(found, parsed)| (&found.0, &found.1, parsed.as_ref())) {
+        Some((title, raw_abc, Ok((_, roll)))) => match view_mode {
+            StageViewMode::PianoRoll => {
+                let mut lines = Vec::with_capacity(usize::from(main_h));
+                lines.push(Line::from(Span::styled(
+                    format!(" ♪ {title} — {} notes · {:.0} beats", roll.notes.len(), roll.total_beats),
+                    palette.score_heading(),
+                )));
+                lines.extend(render_piano_roll(roll, playhead_beat, main_w, main_h.saturating_sub(1), &palette));
+                lines
+            }
+            StageViewMode::Score => {
+                let fg = notation_color(&palette);
+                let mut lines = Vec::new();
+                lines.push(Line::from(Span::styled(
+                    format!(" ♪ {title}  (Tab piano roll · o full score)"),
+                    palette.score_heading(),
+                )));
+                if app.kitty.enabled && main_w >= 20 {
+                    let cell_px = app.kitty.cell_px;
+                    let systems = app.overlay.stage_mut().map_or(&[][..], |s| s.engraved(main_w, cell_px, fg));
+                    let avail = usize::from(main_h.saturating_sub(1));
+                    let mut used = 0usize;
+                    for (idx, sys) in systems.iter().enumerate() {
+                        if idx > 0 && used < avail {
+                            lines.push(Line::default());
+                            used += 1;
                         }
-                    } else {
-                        for raw_line in raw_abc.lines().take(usize::from(main_h.saturating_sub(1))) {
-                            lines.push(Line::from(Span::styled(raw_line.to_string(), palette.score_code())));
+                        if used >= avail {
+                            break;
+                        }
+                        if let Some(img) = app.kitty.ensure_svg(sys.key, &sys.svg, main_w, STAGE_MAX_ROWS_PER_SYSTEM) {
+                            let take = avail.saturating_sub(used);
+                            let pl = placeholder_lines(img.id, img.cols, img.rows);
+                            let added = pl.len().min(take);
+                            lines.extend(pl.into_iter().take(take));
+                            used += added;
                         }
                     }
-                    lines
+                } else {
+                    for raw_line in raw_abc.lines().take(usize::from(main_h.saturating_sub(1))) {
+                        lines.push(Line::from(Span::styled(raw_line.to_string(), palette.score_code())));
+                    }
                 }
-            },
-            Err(err) => vec![Line::from(Span::styled(
-                format!(" ABC parse error in {title}: {err}"),
-                palette.alarm(),
-            ))],
+                lines
+            }
         },
+        Some((title, _, Err(err))) => vec![Line::from(Span::styled(
+            format!(" ABC parse error in {title}: {err}"),
+            palette.alarm(),
+        ))],
         None => {
             let msg = if let Some(t) = &selected_track {
                 if app.views.contains_key(&t.score_context_id) {
@@ -798,10 +823,6 @@ pub fn draw_prepared_stage<B: ratatui::backend::Backend>(
     Ok(())
 }
 
-/// Helper to keep unused import clean when `Rect` is referenced in tests.
-#[allow(dead_code)]
-fn _rect_check(_r: Rect) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -873,5 +894,74 @@ mod tests {
             stage.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tracks, None),
             StageOutcome::SwitchContext(ctx)
         );
+    }
+
+    fn track_for(score: ContextId) -> TrackInfo {
+        TrackInfo {
+            id: "jam".to_string(),
+            score_context_id: score,
+            playing: false,
+            playhead_tick: 0,
+            period_us: 500_000,
+            beats_per_phrase: 16,
+            beat_count: 0,
+            last_epoch_ns: 0,
+            clock_kind: "system".to_string(),
+            attached: vec![score],
+        }
+    }
+
+    /// An app with the stage open on one track whose score context holds
+    /// one ABC block.
+    fn app_with_a_score() -> (App, ContextId) {
+        use kaijutsu_types::{BlockId, ContentType, PrincipalId, Role};
+        let score = ContextId::new();
+        let mut app = App::new("amy");
+        app.track_infos = vec![track_for(score)];
+        app.overlay = crate::app::Overlay::Stage(StageModel::new());
+        let mut block = BlockSnapshot::text(BlockId::new(score, PrincipalId::new(), 1), None, Role::Model, TUNE);
+        block.content_type = ContentType::Abc;
+        let mut mirror = kaijutsu_client::ContextMirror::new(score);
+        mirror.apply_snapshot(vec![block], 1).unwrap();
+        app.views.insert(score, crate::app::ContextView::new(mirror));
+        (app, score)
+    }
+
+    fn text_of(lines: &[Line<'static>]) -> String {
+        lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The stage paints the track's score as a piano roll, and a frame the
+    /// beat drives (no change in the mirror) does not scan or parse again.
+    #[test]
+    fn prepare_stage_draws_the_score_and_parses_it_once_per_version() {
+        let (mut app, score) = app_with_a_score();
+
+        let first = prepare_stage(&mut app, 100, 30, false);
+        let pane = text_of(&first.main_pane);
+        assert!(pane.contains("block #1"), "the roll is headed by the score block: {pane}");
+        assert!(pane.contains("notes"), "{pane}");
+        assert!(text_of(&first.roster).contains("jam"));
+        assert!(text_of(&[first.transport.clone()]).contains("120 BPM"));
+
+        prepare_stage(&mut app, 100, 30, false);
+        prepare_stage(&mut app, 100, 30, false);
+        assert_eq!(app.overlay.stage().unwrap().abc_scans, 1, "two more frames, no new scan");
+
+        // A change in the mirror is a new version: the score is read again.
+        let view = app.views.get_mut(&score).unwrap();
+        view.mirror.apply_snapshot(view.mirror.blocks().to_vec(), 2).unwrap();
+        prepare_stage(&mut app, 100, 30, false);
+        assert_eq!(app.overlay.stage().unwrap().abc_scans, 2);
+    }
+
+    #[test]
+    fn prepare_stage_says_when_the_score_context_is_not_here_yet() {
+        let score = ContextId::new();
+        let mut app = App::new("amy");
+        app.track_infos = vec![track_for(score)];
+        app.overlay = crate::app::Overlay::Stage(StageModel::new());
+        let prepared = prepare_stage(&mut app, 100, 30, false);
+        assert!(text_of(&prepared.main_pane).contains("hydrating score context"));
     }
 }
