@@ -301,6 +301,58 @@ async fn ping_to_a_stopping_turn_says_the_wake_waits() {
     drop(lease);
 }
 
+/// A turn with no open ingress is not ending; it simply did not take the
+/// notice. The ack says what was observed.
+#[tokio::test]
+async fn ping_to_a_turn_with_no_ingress_says_it_did_not_take_the_notice() {
+    let d = test_dispatcher().await;
+    let alice_id = PrincipalId::new();
+    let bob_id = PrincipalId::new();
+    insert_char(&d, alice_id, "noin-alice", false);
+    insert_char(&d, bob_id, "noin-bob", false);
+    let alice = register_live_context(&d, "noin-alice-ctx", None, alice_id);
+    let bob = register_live_context(&d, "noin-bob-ctx", None, bob_id);
+
+    let lease = d.kernel().turns().begin(bob);
+    let caller = caller_with_context(alice).with_actor(alice_id, None);
+    let res = d.dispatch(&[s("ping"), s("noin-bob-ctx")], &caller).await;
+    assert!(res.is_ok(), "{}", res.message());
+    assert!(
+        res.message().contains("did not take the notice") && res.message().contains("waits in its log until its next turn"),
+        "{}",
+        res.message()
+    );
+    assert!(!res.message().contains("is ending"), "the ack claims no more than was observed: {}", res.message());
+    drop(lease);
+}
+
+/// A ping to a busy context writes its notice before it asks for a turn. When
+/// the turn is refused, the error says the notice is in the log.
+#[tokio::test]
+async fn ping_that_cannot_admit_a_turn_says_the_notice_was_written() {
+    let d = test_dispatcher().await;
+    let alice_id = PrincipalId::new();
+    let bob_id = PrincipalId::new();
+    insert_char(&d, alice_id, "full-alice", false);
+    insert_char(&d, bob_id, "full-bob", false);
+    let alice = register_live_context(&d, "full-alice-ctx", None, alice_id);
+    let bob = register_live_context(&d, "full-bob-ctx", None, bob_id);
+
+    let lease = d.kernel().turns().begin(bob);
+    d.kernel().turns().open_ingress(bob, lease.id(), lease.interrupt());
+    assert!(d.kernel().turns().interrupt(bob, false), "precondition: bob's turn is stopping");
+    let _held = d.kernel().fill_runtime_pool_for_test().await;
+
+    let caller = caller_with_context(alice).with_actor(alice_id, None);
+    let res = d.dispatch(&[s("ping"), s("full-bob-ctx")], &caller).await;
+    assert!(!res.is_ok(), "the pool is full: {}", res.message());
+    assert!(res.message().contains("notice was written") && res.message().contains("no turn was admitted"), "{}", res.message());
+    let last = d.block_store().block_snapshots(bob).unwrap().pop().unwrap();
+    assert_eq!(last.content, "Ping from full-alice-ctx (full-alice).", "the notice is durable");
+    d.kernel().turns().close_ingress(bob, lease.id());
+    drop(lease);
+}
+
 #[tokio::test]
 async fn ping_refuses_console_and_self_and_respects_character_no_pings() {
     let d = test_dispatcher().await;
