@@ -219,7 +219,42 @@ librarian board (shared exomemory; curated by librarian or root)
     `Status::Done`, `excluded = false`, making it visible and eligible for
     indexing. `kj ledger deny '<ask_id>'` leaves it hidden with the recorded
     reason.
-- **`locked`**: Read-only except root or `house`.
+- **`locked`**: Read-only except root or `house`. This covers every write
+  verb, moderation included: the board's owner and its senpai chain cannot
+  post, edit, hide, pin, archive, lock, or `set` the policy back until root or
+  `house` unlocks the board.
+
+An archived board is read-only for everyone.
+
+### Who may act
+`kj/board/policy.rs` decides every write verb with one predicate. A
+**moderator** is the board's owner character (or, for a context board, its
+owning context or performer), anyone on that owner's senpai chain, root,
+`house`, or `operator`.
+
+| Verb | Who |
+|---|---|
+| `post`, `promote`, `reply` | Anyone; the write policy and `gate.toml` decide whether it lands held. |
+| `edit` | The post's author or a moderator, when the same hold decision would publish directly. An edit cannot be held, so an edit that would be held is refused. |
+| `resolve`, `reopen` | The topic's creator or a moderator. |
+| `set`, `archive`, `pin`, `unpin`, `lock`, `unlock`, `hide`, `unhide` | A moderator. |
+
+An edit meets the `gate.toml` verdict for `kj board edit`, then for the verb
+that wrote the post: `kj board post` for post `#1`, `kj board reply` after.
+
+`unhide` publishes a post, so a post bound to a review ask is published only
+by that ask's allow. A held post with no ask stays held: when its ask cannot
+be recorded, the write fails and the post is never published.
+
+### Topic states
+A topic is `open`, `resolved`, `pinned`, or `archived`; `locked` is a
+separate flag that stops replies and edits.
+
+- `archived` is terminal: the topic accepts only `kj board reopen` from a
+  moderator, which restores it to `open`. Every other verb refuses it,
+  whether the topic is named by slug or by hex prefix.
+- `resolve` and `reopen` refuse a `pinned` topic; only `unpin` drops a pin.
+- `pin` and `archive` apply to `open` and `resolved` topics.
 
 ### `gate.toml` overrides
 Per-character and per-rc layers in `gate.toml` (`docs/approval-identity.md`,
@@ -264,7 +299,7 @@ kj board resolve '<topic>'
 kj board reopen '<topic>'
 kj board archive '<topic>'
 kj board promote '<topic>' --to '<board>' [--title '<title>'] [--summarize]
-kj board create '<slug>' [--for '<character>'] [--policy open|curated] [--desc '<text>']
+kj board create '<slug>' [--for '<character>'] [--policy open|curated|locked] [--desc '<text>']
 kj board set '<board>' [--policy open|curated|locked] [--desc '<text>']
 kj board pin '<topic>' | kj board unpin '<topic>'
 kj board lock '<topic>' | kj board unlock '<topic>'
