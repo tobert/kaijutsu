@@ -526,6 +526,35 @@ impl Drop for StreamingRegistration {
 }
 
 /// Per-connection state. Lives in each connection's LocalSet.
+/// The connection-level kill switch a background task fires, with the cause
+/// of the first firing kept for the session log.
+#[derive(Clone, Default)]
+pub struct DisconnectToken {
+    token: CancellationToken,
+    reason: Arc<std::sync::OnceLock<String>>,
+}
+
+impl DisconnectToken {
+    /// Take the connection down. The first reason wins.
+    pub fn cancel(&self, reason: impl Into<String>) {
+        let _ = self.reason.set(reason.into());
+        self.token.cancel();
+    }
+
+    pub async fn cancelled(&self) {
+        self.token.cancelled().await
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    /// Why the connection was taken down, once it has been.
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.get().map(String::as_str)
+    }
+}
+
 pub struct ConnectionState {
     pub principal: PrincipalId,
     pub session_id: SessionId,
@@ -550,14 +579,15 @@ pub struct ConnectionState {
     /// The other direction: fired BY a background task to take this whole
     /// connection down. `run_rpc` selects on it alongside the RpcSystem.
     ///
-    /// The one caller today is the block bridge, when its per-subscriber queue
-    /// overflows: the client is cut off rather than handed a stream with a hole
+    /// The callers are subscriber bridges whose per-subscriber queue overflows
+    /// or whose delivery fails in a way that leaves the stream uncertain
+    /// (a released feed does not qualify; it ends only its own feed): the client is cut off rather than handed a stream with a hole
     /// in it (Amy, 2026-08-05: "I'd rather be disconnected"). Dropping the
     /// connection — not just the subscription — is what makes recovery work for
     /// EVERY client, including binaries that predate `onSubscriptionTerminated`:
     /// the actor's existing reconnect-with-full-resync path is already the
     /// tested route back to a consistent view.
-    disconnect: CancellationToken,
+    disconnect: DisconnectToken,
     /// The kernel's MIDI presence store, attached the first time this
     /// connection reports presence (`docs/midi-next.md` "Presence is
     /// sink-fed"). Held so `Drop` can reap what this connection claimed —
@@ -606,7 +636,7 @@ impl ConnectionState {
             output_subscribers: Vec::new(),
             elicitation_subscribers: Vec::new(),
             conn_cancel: CancellationToken::new(),
-            disconnect: CancellationToken::new(),
+            disconnect: DisconnectToken::default(),
             midi_presence: None,
             audio_inventory: None,
             midi_exchange: None,
@@ -676,7 +706,7 @@ impl ConnectionState {
 
     /// Token a background task fires to bring this connection down (see
     /// [`ConnectionState::disconnect`]). `run_rpc` awaits it.
-    pub fn disconnect_token(&self) -> CancellationToken {
+    pub fn disconnect_token(&self) -> DisconnectToken {
         self.disconnect.clone()
     }
 
@@ -3314,7 +3344,7 @@ impl kernel::Server for KernelImpl {
                                         "editor subscriber fell behind — dropping the \
                                          connection so it resyncs"
                                     );
-                                    disconnect.cancel();
+                                    disconnect.cancel("an editor subscriber fell too far behind");
                                     break;
                                 }
                             };
@@ -3434,7 +3464,7 @@ impl kernel::Server for KernelImpl {
                                          the connection so it resyncs rather than \
                                          missing a turn outcome"
                                     );
-                                    disconnect.cancel();
+                                    disconnect.cancel("a turn-events subscriber fell too far behind");
                                     break;
                                 }
                             };
@@ -3499,7 +3529,7 @@ impl kernel::Server for KernelImpl {
                                          the connection so it resyncs rather than \
                                          missing a turn outcome"
                                     );
-                                    disconnect.cancel();
+                                    disconnect.cancel("a turn-events subscriber fell too far behind");
                                     break;
                                 }
                             };
@@ -4722,7 +4752,7 @@ impl kernel::Server for KernelImpl {
                     Err(error) => {
                         tracing::error!(kernel = %kernel_id, %error,
                             "ledger-events could not read changed asks; dropping the connection so it resyncs");
-                        disconnect.cancel();
+                        disconnect.cancel("ledger-events could not read changed asks");
                         break;
                     }
                 };
@@ -4736,7 +4766,7 @@ impl kernel::Server for KernelImpl {
                     if !await_editor_callback(req.send().promise, CALLBACK_TIMEOUT, kernel_id).await {
                         tracing::error!(kernel = %kernel_id, cursor, generation,
                             "ledger push was not delivered; dropping the connection so it resyncs");
-                        disconnect.cancel();
+                        disconnect.cancel("a ledger push was not delivered");
                         break;
                     }
                 }
@@ -4756,7 +4786,7 @@ impl kernel::Server for KernelImpl {
                             "ledger-events subscriber was terminated on a lane documented to never \
                              terminate — bus bug; dropping the connection so it resyncs"
                         );
-                        disconnect.cancel();
+                        disconnect.cancel("the ledger-events subscription was terminated on a lane that never terminates");
                         break;
                     }
                 }
@@ -4777,7 +4807,7 @@ impl kernel::Server for KernelImpl {
                                 "ledger-events subscriber was terminated on a lane documented to never \
                                  terminate — bus bug; dropping the connection so it resyncs"
                             );
-                            disconnect.cancel();
+                            disconnect.cancel("the ledger-events subscription was terminated on a lane that never terminates");
                             break 'outer;
                         }
                     }
@@ -8799,7 +8829,7 @@ async fn run_block_bridge(
     filter: Option<kaijutsu_types::BlockEventFilter>,
     kernel_id: kaijutsu_types::KernelId,
     conn_cancel: CancellationToken,
-    disconnect: CancellationToken,
+    disconnect: DisconnectToken,
     label: &'static str,
 ) {
     use kaijutsu_kernel::flows::FlowRecv;
@@ -8859,7 +8889,7 @@ async fn run_block_bridge(
             Ok(_) => {}
             Err(info) => {
                 kick_slow_subscriber(&callback, &info, kernel_id, label).await;
-                disconnect.cancel();
+                disconnect.cancel("the block bridge subscriber fell too far behind");
                 break;
             }
         }
@@ -8889,7 +8919,7 @@ async fn run_block_bridge(
                 }
                 Woke::Block(FlowRecv::Terminated(info)) => {
                     kick_slow_subscriber(&callback, &info, kernel_id, label).await;
-                    disconnect.cancel();
+                    disconnect.cancel("the block bridge subscriber fell too far behind");
                     break;
                 }
             }
@@ -8897,7 +8927,7 @@ async fn run_block_bridge(
                 Ok(_) => {}
                 Err(info) => {
                     kick_slow_subscriber(&callback, &info, kernel_id, label).await;
-                    disconnect.cancel();
+                    disconnect.cancel("the block bridge subscriber fell too far behind");
                     break;
                 }
             }

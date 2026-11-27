@@ -381,6 +381,65 @@ fn a_feed_carries_only_its_own_context() {
     });
 }
 
+/// Releasing one context's feed ends that feed and nothing else: the session
+/// stays up and a second context's feed keeps delivering.
+#[test]
+fn a_released_feed_does_not_end_the_session_or_other_feeds() {
+    run_local(|| async {
+        let addr = start_server().await;
+        let client = connect_client(addr).await;
+        let (kernel, _) = client.bind_kernel().await.unwrap();
+
+        let released = create_context(&kernel, "feed-released").await.unwrap();
+        let kept = create_context(&kernel, "feed-kept").await.unwrap();
+        kernel.join_context(kept, "feed-test").await.unwrap();
+        let principal = PrincipalId::for_agent_session("feed-author");
+        let released_block = author_empty_block(&kernel, released, principal).await;
+        let kept_block = author_empty_block(&kernel, kept, principal).await;
+
+        let (released_observer, released_rx) = context_feed_channel(256);
+        kernel
+            .subscribe_context(released, released_observer)
+            .await
+            .unwrap();
+        let (kept_observer, mut kept_rx) = context_feed_channel(256);
+        kernel.subscribe_context(kept, kept_observer).await.unwrap();
+        let (blocks, version) = kernel
+            .get_blocks_versioned(kept, &BlockQuery::All)
+            .await
+            .unwrap();
+        let mut mirror = ContextMirror::new(kept);
+        mirror.apply_snapshot(blocks, version).unwrap();
+
+        // The consumer lets go of one feed, then a change lands in it.
+        drop(released_rx);
+        kj(
+            &kernel,
+            released,
+            &["block", "append", &released_block.to_key(), "--text", "unheard"],
+        )
+        .await;
+        // Give the server time to try the delivery and react to the refusal.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        kj(
+            &kernel,
+            kept,
+            &["block", "append", &kept_block.to_key(), "--text", "still here"],
+        )
+        .await;
+        let kv = kernel_version(&kernel, kept).await;
+        drain_until(&mut mirror, &mut kept_rx, kv).await;
+        assert!(
+            mirror
+                .block(&kept_block)
+                .expect("kept block")
+                .content
+                .contains("still here")
+        );
+    });
+}
+
 /// The classification survives the wire: an append arrives as a suffix, not as
 /// a whole-text replace. Asserted on the delivery itself rather than through
 /// the mirror, because the mirror would produce identical text either way —

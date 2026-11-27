@@ -1235,9 +1235,11 @@ impl ActorHandle {
     /// Stop following one context's change feed.
     ///
     /// Call this once a caller is done with a context's feed — releasing it
-    /// from a hot set, for instance. A receiver still held past this call
-    /// simply stops receiving: nothing more will arrive on it, and it is not
-    /// woken or closed, so a caller must drop it too.
+    /// from a hot set, for instance. The actor forgets the feed, so it is not
+    /// re-issued after a reconnect, but the live subscription's pump keeps
+    /// forwarding into a receiver that is still held until that receiver
+    /// drops. Drop the receiver too: the server ends that one feed on its
+    /// next delivery and the session carries on.
     ///
     /// Fire-and-forget and non-async on purpose: it only removes this
     /// context's entry from the actor's own `context_feeds` map, no wire

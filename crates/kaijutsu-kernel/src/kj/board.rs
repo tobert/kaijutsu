@@ -2017,10 +2017,13 @@ impl KjDispatcher {
         if let Err(e) = self.replace_post_text(&topic, &target, text, caller) {
             return KjResult::Err(format!("kj board edit: {e}"));
         }
-        let _ = self
+        if let Err(e) = self
             .kernel_db()
             .lock()
-            .touch_topic_last_post_at(topic.document_id, now_millis() as i64);
+            .touch_topic_last_post_at(topic.document_id, now_millis() as i64)
+        {
+            tracing::error!(topic = %topic.document_id.short(), "post edited but {e}");
+        }
 
         KjResult::ok_with_data(
             format!(
