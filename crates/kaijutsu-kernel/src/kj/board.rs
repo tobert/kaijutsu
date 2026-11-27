@@ -16,9 +16,12 @@ use kaijutsu_types::{
 use regex::Regex;
 
 use super::effect::{Classify, Effect};
-use super::gate_policy::ConfigTierOverride;
 use super::{KjCaller, KjDispatcher, KjResult, clap_help_for};
 use crate::kernel_db::{BoardRow, BoardTopicRow, CharacterRow, KernelDb};
+
+mod policy;
+
+use policy::{Admit, BoardTarget, BoardVerb, PostReview, PostState};
 
 /// Maximum post size in bytes (32 KiB).
 pub(crate) const MAX_POST_BYTES: usize = 32 * 1024;
@@ -369,7 +372,7 @@ enum BoardCommand {
         /// Topic ref to resolve.
         topic: String,
     },
-    /// Reopen a resolved or archived topic.
+    /// Reopen a resolved topic, or restore an archived one (moderators only).
     Reopen {
         /// Topic ref to reopen.
         topic: String,
@@ -538,18 +541,20 @@ impl KjDispatcher {
                 }
             }
             BoardCommand::Resolve { topic } => {
-                self.board_set_topic_status(&topic, TopicStatus::Resolved, "resolve", caller)
+                self.board_set_topic_status(&topic, TopicStatus::Resolved, BoardVerb::Resolve, caller)
             }
             BoardCommand::Reopen { topic } => {
-                self.board_set_topic_status(&topic, TopicStatus::Open, "reopen", caller)
+                self.board_set_topic_status(&topic, TopicStatus::Open, BoardVerb::Reopen, caller)
             }
             BoardCommand::Archive { topic } => {
-                self.board_set_topic_status(&topic, TopicStatus::Archived, "archive", caller)
+                self.board_set_topic_status(&topic, TopicStatus::Archived, BoardVerb::Archive, caller)
             }
             BoardCommand::Pin { topic } => {
-                self.board_set_topic_status(&topic, TopicStatus::Pinned, "pin", caller)
+                self.board_set_topic_status(&topic, TopicStatus::Pinned, BoardVerb::Pin, caller)
             }
-            BoardCommand::Unpin { topic } => self.board_unpin(&topic, caller),
+            BoardCommand::Unpin { topic } => {
+                self.board_set_topic_status(&topic, TopicStatus::Open, BoardVerb::Unpin, caller)
+            }
             BoardCommand::Lock { topic } => self.board_set_topic_locked(&topic, true, caller),
             BoardCommand::Unlock { topic } => self.board_set_topic_locked(&topic, false, caller),
             BoardCommand::Hide { post } => self.board_set_post_hidden(&post, true, caller),
@@ -1278,17 +1283,13 @@ impl KjDispatcher {
             ));
         }
 
-        if owner.principal_id != caller.actor_id {
-            match self.can_moderate_character(owner.principal_id, caller, &db) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return KjResult::Err(format!(
-                        "kj board create: creating a board for '{}' requires senpai, house, or operator authority",
-                        owner.name
-                    ));
-                }
-                Err(e) => return KjResult::Err(format!("kj board create: {e}")),
-            }
+        let actor = match self.can_moderate_character(owner.principal_id, caller, &db) {
+            Ok(moderator) => policy::BoardActor { moderator, ..Default::default() },
+            Err(e) => return KjResult::Err(format!("kj board create: {e}")),
+        };
+        let target = BoardTarget { board: None, topic: None, post: None };
+        if let Err(r) = policy::allows(BoardVerb::Create, &actor, &target) {
+            return KjResult::Err(format!("kj board create: {r} (owner '{}')", owner.name));
         }
 
         let row = BoardRow {
@@ -1349,7 +1350,7 @@ impl KjDispatcher {
             Ok(b) => b,
             Err(e) => return KjResult::Err(format!("kj board set: {e}")),
         };
-        if let Err(e) = self.require_board_moderator(&board, caller, "set", &db) {
+        if let Err(e) = self.authorize_board(BoardVerb::Set, &board, None, None, None, caller, &db) {
             return KjResult::Err(e);
         }
         if let Err(e) = db.update_board(board.board_id, policy, desc) {
@@ -1537,14 +1538,14 @@ impl KjDispatcher {
                 Ok(b) => b,
                 Err(e) => return KjResult::Err(format!("kj board {verb}: {e}")),
             };
-            if board.archived_at.is_some() {
-                return KjResult::Err(format!(
-                    "kj board {verb}: board '{}' is archived and read-only",
-                    format_board_label(&db, board.board_id)
-                ));
-            }
-            let decision = match self.publish_or_hold_post(&board, caller, verb, &gate_config, &db) {
-                Ok(d) => d,
+            let board_verb = if verb == "promote" { BoardVerb::Promote } else { BoardVerb::Post };
+            let gate_key = format!("kj board {verb}");
+            let gate = Some((&gate_config, &[gate_key.as_str()][..]));
+            let decision = match self.authorize_board(board_verb, &board, None, None, gate, caller, &db) {
+                Ok(admit) => match self.write_decision(admit, &board, caller, &db) {
+                    Ok(d) => d,
+                    Err(e) => return KjResult::Err(format!("kj board {verb}: {e}")),
+                },
                 Err(e) => return KjResult::Err(e),
             };
             let slug = if let Some(slug) = exact_slug {
@@ -1646,16 +1647,13 @@ impl KjDispatcher {
             ) {
                 Ok(id) => id,
                 Err(e) => {
-                    if let Err(dismiss) =
-                        self.block_store().settle_held_board_post(doc_id, &block_id, false)
-                    {
-                        tracing::error!(
-                            block = %block_id.to_key(),
-                            "could not dismiss held board post with no ask: {dismiss}"
-                        );
-                    }
+                    // The block stays held: with no ask, nothing can publish it.
+                    tracing::error!(
+                        block = %block_id.to_key(),
+                        "held board post has no review ask: {e}"
+                    );
                     return KjResult::Err(format!(
-                        "kj board {verb}: could not hold post for review: {e}"
+                        "kj board {verb}: could not hold post for review: {e}; the post stays held and unpublished"
                     ));
                 }
             };
@@ -1748,27 +1746,12 @@ impl KjDispatcher {
                 }
                 Err(e) => return KjResult::Err(format!("kj board reply: {e}")),
             };
-            if board.archived_at.is_some() {
-                return KjResult::Err(format!(
-                    "kj board reply: board '{}' is archived and read-only",
-                    format_board_label(&db, board.board_id)
-                ));
-            }
-            if topic.status == TopicStatus::Archived {
-                return KjResult::Err(format!(
-                    "kj board reply: topic '{}' is archived; reopen it first with `kj board reopen '{}'`",
-                    topic.slug,
-                    topic.document_id.short()
-                ));
-            }
-            if topic.locked {
-                return KjResult::Err(format!(
-                    "kj board reply: topic '{}' is locked and accepts no new replies",
-                    topic.slug
-                ));
-            }
-            let decision = match self.publish_or_hold_post(&board, caller, "reply", &gate_config, &db) {
-                Ok(d) => d,
+            let gate = Some((&gate_config, &["kj board reply"][..]));
+            let decision = match self.authorize_board(BoardVerb::Reply, &board, Some(&topic), None, gate, caller, &db) {
+                Ok(admit) => match self.write_decision(admit, &board, caller, &db) {
+                    Ok(d) => d,
+                    Err(e) => return KjResult::Err(format!("kj board reply: {e}")),
+                },
                 Err(e) => return KjResult::Err(e),
             };
             let label = format_board_label(&db, board.board_id);
@@ -1862,17 +1845,13 @@ impl KjDispatcher {
             ) {
                 Ok(id) => id,
                 Err(e) => {
-                    if let Err(dismiss) = self
-                        .block_store()
-                        .settle_held_board_post(topic.document_id, &block_id, false)
-                    {
-                        tracing::error!(
-                            block = %block_id.to_key(),
-                            "could not dismiss held board reply with no ask: {dismiss}"
-                        );
-                    }
+                    // The block stays held: with no ask, nothing can publish it.
+                    tracing::error!(
+                        block = %block_id.to_key(),
+                        "held board reply has no review ask: {e}"
+                    );
                     return KjResult::Err(format!(
-                        "kj board reply: could not hold reply for review: {e}"
+                        "kj board reply: could not hold reply for review: {e}; the reply stays held and unpublished"
                     ));
                 }
             };
@@ -1939,26 +1918,6 @@ impl KjDispatcher {
                 .get_board(topic.board_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("board {} not found", topic.board_id.short()))?;
-            if board.archived_at.is_some() {
-                return Err(format!(
-                    "board '{}' is archived and read-only",
-                    format_board_label(&db, board.board_id)
-                ));
-            }
-            if topic.status == TopicStatus::Archived {
-                return Err(format!(
-                    "topic '{}' is archived; reopen it first with `kj board reopen '{}'`",
-                    topic.slug,
-                    topic.document_id.short()
-                ));
-            }
-            if topic.locked {
-                return Err(format!(
-                    "topic '{}' is locked; unlock it first with `kj board unlock '{}'`",
-                    topic.slug,
-                    topic.document_id.short()
-                ));
-            }
             let label = format_board_label(&db, board.board_id);
             (board, topic, label)
         };
@@ -1975,45 +1934,26 @@ impl KjDispatcher {
             )
         })?;
 
-        if target.status == Status::Pending && target.excluded {
-            return Err(format!(
-                "post #{post_num} in topic '{}' is held pending review and cannot be edited",
-                topic.slug
-            ));
-        }
-
+        // An edit meets the hold decision of the verb that wrote the post.
+        let origin_key = if post_num == 1 { "kj board post" } else { "kj board reply" };
+        let gate_keys = ["kj board edit", origin_key];
+        let post = PostState {
+            number: post_num,
+            held: target.status == Status::Pending && target.excluded,
+            review: PostReview::NoAsk,
+        };
         {
             let db = self.kernel_db().lock();
-            match board.write_policy {
-                BoardWritePolicy::Locked => {
-                    if !self.caller_is_root_or_house(caller, &db).unwrap_or(false) {
-                        return Err(format!(
-                            "board '{board_label}' is locked; only root or house can edit posts"
-                        ));
-                    }
-                }
-                BoardWritePolicy::Curated => {
-                    let is_mod = self.require_board_moderator(&board, caller, "edit", &db).is_ok();
-                    let can_direct_author = target.author() == caller.actor_id
-                        && matches!(
-                            self.publish_or_hold_post(&board, caller, "edit", &gate_config, &db),
-                            Ok(WriteDecision::PublishDirect)
-                        );
-                    if !is_mod && !can_direct_author {
-                        return Err(format!(
-                            "editing posts on curated board '{board_label}' requires board owner, senpai, root, or direct-publish authority"
-                        ));
-                    }
-                }
-                BoardWritePolicy::Open => {
-                    let is_author = target.author() == caller.actor_id;
-                    if !is_author
-                        && let Err(e) = self.require_board_moderator(&board, caller, "edit", &db)
-                    {
-                        return Err(e.trim_start_matches("kj board edit: ").to_string());
-                    }
-                }
-            }
+            self.authorize_board(
+                BoardVerb::Edit,
+                &board,
+                Some(&topic),
+                Some((target.author(), post)),
+                Some((&gate_config, &gate_keys[..])),
+                caller,
+                &db,
+            )
+            .map_err(|e| e.trim_start_matches("kj board edit: ").to_string())?;
         }
 
         Ok((board_label, topic, post_num, target))
@@ -2137,24 +2077,8 @@ impl KjDispatcher {
                 }
                 Err(e) => return KjResult::Err(format!("kj board reply: {e}")),
             };
-            if board.archived_at.is_some() {
-                return KjResult::Err(format!(
-                    "kj board reply: board '{}' is archived and read-only",
-                    format_board_label(&db, board.board_id)
-                ));
-            }
-            if topic.status == TopicStatus::Archived {
-                return KjResult::Err(format!(
-                    "kj board reply: topic '{}' is archived; reopen it first with `kj board reopen '{}'`",
-                    topic.slug,
-                    topic.document_id.short()
-                ));
-            }
-            if topic.locked {
-                return KjResult::Err(format!(
-                    "kj board reply: topic '{}' is locked and accepts no new replies",
-                    topic.slug
-                ));
+            if let Err(e) = self.authorize_board(BoardVerb::Reply, &board, Some(&topic), None, None, caller, &db) {
+                return KjResult::Err(e);
             }
             (format_board_label(&db, board.board_id), topic)
         };
@@ -2221,11 +2145,8 @@ impl KjDispatcher {
             let db = self.kernel_db().lock();
             let board = match self.resolve_board_read(board_ref, caller, &db) {
                 Ok(ReadBoard::Found(b)) => {
-                    if b.archived_at.is_some() {
-                        return KjResult::Err(format!(
-                            "kj board post: board '{}' is archived and read-only",
-                            format_board_label(&db, b.board_id)
-                        ));
+                    if let Err(e) = self.authorize_board(BoardVerb::Post, &b, None, None, None, caller, &db) {
+                        return KjResult::Err(e);
                     }
                     Some(b)
                 }
@@ -2266,58 +2187,40 @@ impl KjDispatcher {
         &self,
         topic_ref: &str,
         new_status: TopicStatus,
-        verb: &str,
+        verb: BoardVerb,
         caller: &KjCaller,
     ) -> KjResult {
+        let verb_str = verb.as_str();
         let db = self.kernel_db().lock();
-        let include_archived = new_status == TopicStatus::Open;
+        let include_archived = verb == BoardVerb::Reopen;
         let topic = match self.resolve_topic_with_archived(topic_ref, include_archived, caller, &db) {
             Ok(t) => t,
-            Err(e) => return KjResult::Err(format!("kj board {verb}: {e}")),
+            Err(e) => return KjResult::Err(format!("kj board {verb_str}: {e}")),
         };
-        let board = match db.get_board(topic.board_id) {
-            Ok(Some(b)) => b,
-            Ok(None) => {
-                return KjResult::Err(format!(
-                    "kj board {verb}: board {} not found",
-                    topic.board_id.short()
-                ));
-            }
-            Err(e) => return KjResult::Err(format!("kj board {verb}: {e}")),
+        let board = match self.topic_board(&topic, verb, &db) {
+            Ok(b) => b,
+            Err(e) => return KjResult::Err(e),
         };
-
-        let requires_mod = matches!(new_status, TopicStatus::Pinned | TopicStatus::Archived);
-        if requires_mod {
-            if let Err(e) = self.require_board_moderator(&board, caller, verb, &db) {
-                return KjResult::Err(e);
-            }
-        } else {
-            // `resolve` / `reopen`: topic creator or board moderator; locked board
-            // still restricts writes to root/house.
-            if board.write_policy == BoardWritePolicy::Locked {
-                if !self.caller_is_root_or_house(caller, &db).unwrap_or(false) {
-                    return KjResult::Err(format!(
-                        "kj board {verb}: board is locked; only root or house can modify topics"
-                    ));
-                }
-            } else if topic.created_by != caller.actor_id
-                && let Err(e) = self.require_board_moderator(&board, caller, verb, &db)
-            {
-                return KjResult::Err(e);
-            }
+        if let Err(e) = self.authorize_board(verb, &board, Some(&topic), None, None, caller, &db) {
+            return KjResult::Err(e);
         }
 
         if let Err(e) = db.set_topic_status(topic.document_id, new_status) {
-            return KjResult::Err(format!("kj board {verb}: {e}"));
+            return KjResult::Err(format!("kj board {verb_str}: {e}"));
         }
 
-        KjResult::ok_with_data(
+        let message = if verb == BoardVerb::Unpin {
+            format!("unpinned topic '{}' ({})", topic.slug, topic.document_id.short())
+        } else {
             format!(
                 "topic '{}' ({}) is now {}",
                 topic.slug,
                 topic.document_id.short(),
                 new_status
-            ),
+            )
+        };
+        KjResult::ok_with_data(
+            message,
             serde_json::json!({
                 "document_id": topic.document_id.to_hex(),
                 "slug": topic.slug,
@@ -2326,66 +2229,23 @@ impl KjDispatcher {
         )
     }
 
-    fn board_unpin(&self, topic_ref: &str, caller: &KjCaller) -> KjResult {
-        let db = self.kernel_db().lock();
-        let topic = match self.resolve_topic(topic_ref, caller, &db) {
-            Ok(t) => t,
-            Err(e) => return KjResult::Err(format!("kj board unpin: {e}")),
-        };
-        let board = match db.get_board(topic.board_id) {
-            Ok(Some(b)) => b,
-            Ok(None) => {
-                return KjResult::Err(format!(
-                    "kj board unpin: board {} not found",
-                    topic.board_id.short()
-                ));
-            }
-            Err(e) => return KjResult::Err(format!("kj board unpin: {e}")),
-        };
-        if let Err(e) = self.require_board_moderator(&board, caller, "unpin", &db) {
-            return KjResult::Err(e);
-        }
-        if topic.status != TopicStatus::Pinned {
-            return KjResult::Err(format!(
-                "kj board unpin: topic '{}' is {}, not pinned",
-                topic.slug, topic.status
-            ));
-        }
-        if let Err(e) = db.set_topic_status(topic.document_id, TopicStatus::Open) {
-            return KjResult::Err(format!("kj board unpin: {e}"));
-        }
-        KjResult::ok_with_data(
-            format!("unpinned topic '{}' ({})", topic.slug, topic.document_id.short()),
-            serde_json::json!({
-                "document_id": topic.document_id.to_hex(),
-                "slug": topic.slug,
-                "status": TopicStatus::Open.as_str(),
-            }),
-        )
-    }
-
     fn board_set_topic_locked(&self, topic_ref: &str, locked: bool, caller: &KjCaller) -> KjResult {
-        let verb = if locked { "lock" } else { "unlock" };
+        let verb = if locked { BoardVerb::Lock } else { BoardVerb::Unlock };
+        let verb_str = verb.as_str();
         let db = self.kernel_db().lock();
         let topic = match self.resolve_topic(topic_ref, caller, &db) {
             Ok(t) => t,
-            Err(e) => return KjResult::Err(format!("kj board {verb}: {e}")),
+            Err(e) => return KjResult::Err(format!("kj board {verb_str}: {e}")),
         };
-        let board = match db.get_board(topic.board_id) {
-            Ok(Some(b)) => b,
-            Ok(None) => {
-                return KjResult::Err(format!(
-                    "kj board {verb}: board {} not found",
-                    topic.board_id.short()
-                ));
-            }
-            Err(e) => return KjResult::Err(format!("kj board {verb}: {e}")),
+        let board = match self.topic_board(&topic, verb, &db) {
+            Ok(b) => b,
+            Err(e) => return KjResult::Err(e),
         };
-        if let Err(e) = self.require_board_moderator(&board, caller, verb, &db) {
+        if let Err(e) = self.authorize_board(verb, &board, Some(&topic), None, None, caller, &db) {
             return KjResult::Err(e);
         }
         if let Err(e) = db.set_topic_locked(topic.document_id, locked) {
-            return KjResult::Err(format!("kj board {verb}: {e}"));
+            return KjResult::Err(format!("kj board {verb_str}: {e}"));
         }
         let state = if locked { "locked" } else { "unlocked" };
         KjResult::ok_with_data(
@@ -2399,89 +2259,62 @@ impl KjDispatcher {
     }
 
     fn board_set_post_hidden(&self, post_ref: &str, hidden: bool, caller: &KjCaller) -> KjResult {
-        let verb = if hidden { "hide" } else { "unhide" };
+        let verb = if hidden { BoardVerb::Hide } else { BoardVerb::Unhide };
+        let verb_str = verb.as_str();
         let (topic_part, post_num) = match parse_post_ref(post_ref) {
             Ok(pair) => pair,
-            Err(e) => return KjResult::Err(format!("kj board {verb}: {e}")),
+            Err(e) => return KjResult::Err(format!("kj board {verb_str}: {e}")),
         };
 
-        let topic = {
+        let (board, topic) = {
             let db = self.kernel_db().lock();
             let topic = match self.resolve_topic(topic_part, caller, &db) {
                 Ok(t) => t,
-                Err(e) => return KjResult::Err(format!("kj board {verb}: {e}")),
+                Err(e) => return KjResult::Err(format!("kj board {verb_str}: {e}")),
             };
-            let board = match db.get_board(topic.board_id) {
-                Ok(Some(b)) => b,
-                Ok(None) => {
-                    return KjResult::Err(format!(
-                        "kj board {verb}: board {} not found",
-                        topic.board_id.short()
-                    ));
-                }
-                Err(e) => return KjResult::Err(format!("kj board {verb}: {e}")),
-            };
-            if let Err(e) = self.require_board_moderator(&board, caller, verb, &db) {
-                return KjResult::Err(e);
+            match self.topic_board(&topic, verb, &db) {
+                Ok(b) => (b, topic),
+                Err(e) => return KjResult::Err(e),
             }
-            topic
         };
 
         let snaps = match self.block_store().non_draft_snapshots(topic.document_id) {
             Ok(s) => s,
-            Err(e) => return KjResult::Err(format!("kj board {verb}: {e}")),
+            Err(e) => return KjResult::Err(format!("kj board {verb_str}: {e}")),
         };
         let Some(target) = snaps.get(post_num - 1) else {
             return KjResult::Err(format!(
-                "kj board {verb}: post #{post_num} does not exist in topic '{}' (has {} posts)",
+                "kj board {verb_str}: post #{post_num} does not exist in topic '{}' (has {} posts)",
                 topic.slug,
                 snaps.len()
             ));
         };
 
-        if !hidden {
-            let ask_state = {
-                let db = self.kernel_db().lock();
-                db.approval_for_board_post(&target.id)
-                    .ok()
-                    .flatten()
-                    .map(|ask_id| {
-                        let status = db.get_approval(&ask_id).ok().flatten().map(|r| r.status);
-                        (ask_id, status)
-                    })
+        {
+            let db = self.kernel_db().lock();
+            let review = match db.approval_for_board_post(&target.id) {
+                Ok(None) => PostReview::NoAsk,
+                Ok(Some(id)) => match db.get_approval(&id) {
+                    Ok(Some(row)) => PostReview::Ask { id, status: row.status },
+                    Ok(None) => PostReview::MissingRecord { id },
+                    Err(e) => return KjResult::Err(format!("kj board {verb_str}: {e}")),
+                },
+                Err(e) => return KjResult::Err(format!("kj board {verb_str}: {e}")),
             };
-            if let Some((ask_id, status)) = ask_state {
-                match status {
-                    Some(s) if s.is_allowed() => {}
-                    Some(s @ (crate::ApprovalStatus::Pending | crate::ApprovalStatus::Claimed)) => {
-                        return KjResult::Err(format!(
-                            "kj board unhide: post #{post_num} in topic '{}' is held pending review (ask '{ask_id}', status {s}); release it with `kj ledger allow '{ask_id}'`",
-                            topic.slug
-                        ));
-                    }
-                    Some(s) => {
-                        return KjResult::Err(format!(
-                            "kj board unhide: post #{post_num} in topic '{}' cannot be unhidden because review ask '{ask_id}' is {s}",
-                            topic.slug
-                        ));
-                    }
-                    None => {
-                        return KjResult::Err(format!(
-                            "kj board unhide: post #{post_num} in topic '{}' is bound to review ask '{ask_id}' whose approval record is missing",
-                            topic.slug
-                        ));
-                    }
-                }
-            } else if target.status == Status::Pending && target.excluded {
-                return KjResult::Err(format!(
-                    "kj board unhide: post #{post_num} in topic '{}' is held pending review; release it through `kj ledger allow`",
-                    topic.slug
-                ));
+            let post = PostState {
+                number: post_num,
+                held: target.status == Status::Pending && target.excluded,
+                review,
+            };
+            if let Err(e) =
+                self.authorize_board(verb, &board, Some(&topic), Some((target.author(), post)), None, caller, &db)
+            {
+                return KjResult::Err(e);
             }
         }
 
         if let Err(e) = self.block_store().set_excluded(topic.document_id, &target.id, hidden) {
-            return KjResult::Err(format!("kj board {verb}: {e}"));
+            return KjResult::Err(format!("kj board {verb_str}: {e}"));
         }
 
         let state = if hidden { "hid" } else { "restored" };
@@ -2494,6 +2327,19 @@ impl KjDispatcher {
                 "excluded": hidden,
             }),
         )
+    }
+
+    /// The board that holds `topic`.
+    fn topic_board(&self, topic: &BoardTopicRow, verb: BoardVerb, db: &KernelDb) -> Result<BoardRow, String> {
+        match db.get_board(topic.board_id) {
+            Ok(Some(b)) => Ok(b),
+            Ok(None) => Err(format!(
+                "kj board {}: board {} not found",
+                verb.as_str(),
+                topic.board_id.short()
+            )),
+            Err(e) => Err(format!("kj board {}: {e}", verb.as_str())),
+        }
     }
 
     // ========================================================================
@@ -2779,110 +2625,6 @@ impl KjDispatcher {
     // Authority & write-policy seam
     // ========================================================================
 
-    /// True if caller is privileged, a live root character, or holds the
-    /// `house` capability.
-    fn caller_is_root_or_house(&self, caller: &KjCaller, db: &KernelDb) -> Result<bool, String> {
-        if caller.privileged {
-            return Ok(true);
-        }
-        if db
-            .get_character(caller.actor_id)
-            .map_err(|e| e.to_string())?
-            .is_some_and(|c| c.is_live_root())
-        {
-            return Ok(true);
-        }
-        let Some(ctx) = caller.context_id else {
-            return Ok(false);
-        };
-        db.get_context_binding(ctx)
-            .map(|b| b.is_some_and(|b| b.allows(&crate::mcp::Capability::House)))
-            .map_err(|e| e.to_string())
-    }
-
-    /// True if caller is root, `house`, or holds the `operator` capability.
-    fn caller_is_root_house_or_operator(
-        &self,
-        caller: &KjCaller,
-        db: &KernelDb,
-    ) -> Result<bool, String> {
-        if self.caller_is_root_or_house(caller, db)? {
-            return Ok(true);
-        }
-        let Some(ctx) = caller.context_id else {
-            return Ok(false);
-        };
-        db.get_context_binding(ctx)
-            .map(|b| b.is_some_and(|b| b.allows(&crate::mcp::Capability::Operator)))
-            .map_err(|e| e.to_string())
-    }
-
-    /// True if caller can moderate a character (is that character, on its
-    /// senpai chain, or root/`house`/`operator`).
-    fn can_moderate_character(
-        &self,
-        target_character: PrincipalId,
-        caller: &KjCaller,
-        db: &KernelDb,
-    ) -> Result<bool, String> {
-        if caller.actor_id == target_character {
-            return Ok(true);
-        }
-        if self.caller_is_root_house_or_operator(caller, db)? {
-            return Ok(true);
-        }
-        db.is_on_senpai_chain_of_character(caller.actor_id, caller.context_id, target_character)
-            .map_err(|e| e.to_string())
-    }
-
-    /// True if caller is board owner, on owner's senpai chain, or
-    /// root/`house`/`operator`.
-    fn can_moderate_board(
-        &self,
-        board: &BoardRow,
-        caller: &KjCaller,
-        db: &KernelDb,
-    ) -> Result<bool, String> {
-        if let Some(owner_char) = board.owner_character {
-            return self.can_moderate_character(owner_char, caller, db);
-        }
-        if self.caller_is_root_house_or_operator(caller, db)? {
-            return Ok(true);
-        }
-        let owners = db
-            .contexts_for_board(board.board_id)
-            .map_err(|e| e.to_string())?;
-        for ctx in &owners {
-            if caller.context_id == Some(ctx.context_id)
-                || ctx.performer == Some(caller.actor_id)
-            {
-                return Ok(true);
-            }
-            if db
-                .is_on_senpai_chain_of_context(caller.actor_id, caller.context_id, ctx.context_id)
-                .map_err(|e| e.to_string())?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    fn require_board_moderator(
-        &self,
-        board: &BoardRow,
-        caller: &KjCaller,
-        verb: &str,
-        db: &KernelDb,
-    ) -> Result<(), String> {
-        if self.can_moderate_board(board, caller, db)? {
-            return Ok(());
-        }
-        Err(format!(
-            "kj board {verb}: requires board owner, senpai, house, or operator authority"
-        ))
-    }
-
     /// Whether a topic has at least one visible (non-excluded) post.
     fn topic_has_visible_posts(&self, document_id: ContextId) -> bool {
         if !self.block_store().contains(document_id) {
@@ -2894,53 +2636,20 @@ impl KjDispatcher {
             .unwrap_or(false)
     }
 
-    /// Write-policy decision for `post`, `reply`, and `promote`.
-    ///
-    /// - `Locked`: refuses unless caller is root or `house`.
-    /// - `Open`: publishes directly unless `gate.toml` explicitly denies/asks
-    ///   for this performer, in which case it enters the held-ask path.
-    /// - `Curated`: publishes directly for board owner, senpai chain,
-    ///   root/`house`/`operator`, or an explicit `gate.toml` `Allow` for this
-    ///   performer; holds other callers for ledger review.
-    fn publish_or_hold_post(
+    /// Turn an admitted write into its landing: direct, or held with the
+    /// reviewer its ask routes to.
+    fn write_decision(
         &self,
+        admit: Admit,
         board: &BoardRow,
         caller: &KjCaller,
-        verb: &str,
-        gate_config: &crate::kj::gate_policy::GateConfig,
         db: &KernelDb,
     ) -> Result<WriteDecision, String> {
-        let performer = crate::kj::gate_policy::performer_for_actor(db, caller.actor_id)?;
-        let candidates = [format!("kj board {verb}"), "kj board".to_string()];
-        let gate_override = gate_config.performer_override(performer.as_ref(), &candidates);
-
-        match board.write_policy {
-            BoardWritePolicy::Locked => {
-                if self.caller_is_root_or_house(caller, db)? {
-                    Ok(WriteDecision::PublishDirect)
-                } else {
-                    Err(format!(
-                        "kj board {verb}: board is locked; only root or house can write to it"
-                    ))
-                }
-            }
-            BoardWritePolicy::Open => match gate_override {
-                Some(ConfigTierOverride::Deny | ConfigTierOverride::Ask) => {
-                    let reviewer = self.resolve_board_reviewer(board, caller, db)?;
-                    Ok(WriteDecision::HoldForReview { reviewer })
-                }
-                _ => Ok(WriteDecision::PublishDirect),
-            },
-            BoardWritePolicy::Curated => {
-                if self.can_moderate_board(board, caller, db)?
-                    || gate_override == Some(ConfigTierOverride::Allow)
-                {
-                    Ok(WriteDecision::PublishDirect)
-                } else {
-                    let reviewer = self.resolve_board_reviewer(board, caller, db)?;
-                    Ok(WriteDecision::HoldForReview { reviewer })
-                }
-            }
+        match admit {
+            Admit::Direct => Ok(WriteDecision::PublishDirect),
+            Admit::Hold => Ok(WriteDecision::HoldForReview {
+                reviewer: self.resolve_board_reviewer(board, caller, db)?,
+            }),
         }
     }
 

@@ -1837,3 +1837,286 @@ async fn track_board_ref_shares_score_context_board_and_keeps_character_refs() {
     let separate = d.dispatch(&[s("board"), s("read"), s("track/band/separate")], &a).await;
     assert!(separate.is_ok(), "{}", separate.message());
 }
+
+fn data_str(res: &KjResult, key: &str) -> String {
+    let KjResult::Ok { data: Some(v), .. } = res else {
+        panic!("expected structured data with '{key}', got {res:?}");
+    };
+    v[key].as_str().unwrap_or_else(|| panic!("no '{key}' in {v}")).to_string()
+}
+
+fn topic_row(d: &KjDispatcher, short: &str) -> BoardTopicRow {
+    d.kernel_db().lock().resolve_topic_prefix(short).expect("topic by prefix")
+}
+
+/// Every write verb on a locked board, for each role: only root (or house)
+/// gets through, and every refusal names the lock.
+#[tokio::test]
+async fn locked_board_refuses_every_write_verb_except_root_or_house() {
+    let d = test_dispatcher().await;
+    let (root_id, root_ctx) = seed_root(&d);
+    let owner_id = create_character(&d, "librarian", false).await;
+    let senpai_id = create_character(&d, "senpai", false).await;
+    let creator_id = create_character(&d, "author", false).await;
+    let unrelated_id = create_character(&d, "stranger", false).await;
+
+    let senpai_ctx = register_bound_context(&d, "senpai-ctx", senpai_id, Some(root_ctx), &worker_binding());
+    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(senpai_ctx), &worker_binding());
+    let creator_ctx = register_bound_context(&d, "author-ctx", creator_id, Some(root_ctx), &worker_binding());
+    let unrelated_ctx = register_bound_context(&d, "out-ctx", unrelated_id, Some(root_ctx), &worker_binding());
+
+    let owner = caller_as(owner_id, Some(owner_ctx));
+    let senpai = caller_as(senpai_id, Some(senpai_ctx));
+    let creator = caller_as(creator_id, Some(creator_ctx));
+    let unrelated = caller_as(unrelated_id, Some(unrelated_ctx));
+    let root = caller_as(root_id, Some(root_ctx));
+
+    let ok = |res: KjResult, what: &str| assert!(res.is_ok(), "{what}: {}", res.message());
+    ok(d.dispatch(&[s("board"), s("create"), s("vault")], &owner).await, "create vault");
+    ok(d.dispatch(&[s("board"), s("create"), s("scratch")], &owner).await, "create scratch");
+    ok(d.dispatch(&[s("board"), s("post"), s("librarian/vault"), s("--title"), s("Shared"), s("one")], &creator).await, "post shared");
+    ok(d.dispatch(&[s("board"), s("reply"), s("librarian/vault/shared"), s("two")], &creator).await, "reply two");
+    ok(d.dispatch(&[s("board"), s("reply"), s("librarian/vault/shared"), s("three")], &creator).await, "reply three");
+    ok(d.dispatch(&[s("board"), s("hide"), s("librarian/vault/shared#3")], &owner).await, "hide three");
+    ok(d.dispatch(&[s("board"), s("post"), s("librarian/vault"), s("--title"), s("Pinned"), s("pin me")], &creator).await, "post pinned");
+    ok(d.dispatch(&[s("board"), s("pin"), s("librarian/vault/pinned")], &owner).await, "pin pinned");
+    ok(d.dispatch(&[s("board"), s("post"), s("librarian/scratch"), s("--title"), s("Source"), s("src")], &creator).await, "post source");
+    ok(d.dispatch(&[s("board"), s("set"), s("librarian/vault"), s("--policy"), s("locked")], &owner).await, "lock vault");
+
+    // In this order every verb is valid on its own terms, so root's row
+    // shows that only the lock refuses the others.
+    let verbs: Vec<(&str, Vec<String>)> = vec![
+        ("post", vec![s("post"), s("librarian/vault"), s("--title"), s("Fresh"), s("body")]),
+        ("promote", vec![s("promote"), s("librarian/scratch/source"), s("--to"), s("librarian/vault")]),
+        ("reply", vec![s("reply"), s("librarian/vault/shared"), s("four")]),
+        ("edit", vec![s("edit"), s("librarian/vault/shared#1"), s("one edited")]),
+        ("hide", vec![s("hide"), s("librarian/vault/shared#2")]),
+        ("unhide", vec![s("unhide"), s("librarian/vault/shared#3")]),
+        ("lock", vec![s("lock"), s("librarian/vault/shared")]),
+        ("unlock", vec![s("unlock"), s("librarian/vault/shared")]),
+        ("resolve", vec![s("resolve"), s("librarian/vault/shared")]),
+        ("reopen", vec![s("reopen"), s("librarian/vault/shared")]),
+        ("pin", vec![s("pin"), s("librarian/vault/shared")]),
+        ("unpin", vec![s("unpin"), s("librarian/vault/pinned")]),
+        ("archive", vec![s("archive"), s("librarian/vault/shared")]),
+        ("set", vec![s("set"), s("librarian/vault"), s("--policy"), s("open")]),
+    ];
+
+    for (role, who) in [("owner", &owner), ("senpai", &senpai), ("creator", &creator), ("unrelated", &unrelated)] {
+        for (verb, args) in &verbs {
+            let mut argv = vec![s("board")];
+            argv.extend(args.iter().cloned());
+            let res = d.dispatch(&argv, who).await;
+            assert!(!res.is_ok(), "{role} must not {verb} on a locked board: {}", res.message());
+            assert!(
+                res.message().contains("locked"),
+                "{role} {verb} refusal must name the board lock: {}",
+                res.message()
+            );
+        }
+    }
+
+    {
+        let db = d.kernel_db().lock();
+        let board = db.get_character_board_by_slug(owner_id, "vault").unwrap().unwrap();
+        assert_eq!(board.write_policy, BoardWritePolicy::Locked, "refused set must leave the board locked");
+        let shared = db.get_topic_by_slug(board.board_id, "shared").unwrap().unwrap();
+        assert_eq!(shared.status, TopicStatus::Open);
+        assert!(!shared.locked);
+        let pinned = db.get_topic_by_slug(board.board_id, "pinned").unwrap().unwrap();
+        assert_eq!(pinned.status, TopicStatus::Pinned);
+    }
+
+    for (verb, args) in &verbs {
+        let mut argv = vec![s("board")];
+        argv.extend(args.iter().cloned());
+        let res = d.dispatch(&argv, &root).await;
+        assert!(res.is_ok(), "root must {verb} on a locked board: {}", res.message());
+    }
+}
+
+/// Archived is terminal except a moderator's explicit `reopen`, through
+/// every ref form; `resolve` and `reopen` never drop a pin.
+#[tokio::test]
+async fn archived_topics_stay_archived_and_pins_survive_resolve() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let owner_id = create_character(&d, "librarian", false).await;
+    let creator_id = create_character(&d, "author", false).await;
+    let unrelated_id = create_character(&d, "stranger", false).await;
+    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(root_ctx), &worker_binding());
+    let creator_ctx = register_bound_context(&d, "author-ctx", creator_id, Some(root_ctx), &worker_binding());
+    let unrelated_ctx = register_bound_context(&d, "out-ctx", unrelated_id, Some(root_ctx), &worker_binding());
+    let owner = caller_as(owner_id, Some(owner_ctx));
+    let creator = caller_as(creator_id, Some(creator_ctx));
+    let unrelated = caller_as(unrelated_id, Some(unrelated_ctx));
+
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &owner).await.is_ok());
+    let posted = d
+        .dispatch(&[s("board"), s("post"), s("librarian/notes"), s("--title"), s("Noise"), s("loud")], &creator)
+        .await;
+    assert!(posted.is_ok(), "{}", posted.message());
+    let hex = data_str(&posted, "short_id");
+    let archived = d.dispatch(&[s("board"), s("archive"), s("librarian/notes/noise")], &owner).await;
+    assert!(archived.is_ok(), "{}", archived.message());
+
+    for (who_name, who, verb, target) in [
+        ("creator", &creator, "reopen", hex.clone()),
+        ("creator", &creator, "resolve", hex.clone()),
+        ("unrelated", &unrelated, "reopen", hex.clone()),
+        ("owner", &owner, "resolve", hex.clone()),
+        ("owner", &owner, "pin", hex.clone()),
+        ("owner", &owner, "lock", hex.clone()),
+        ("owner", &owner, "archive", hex.clone()),
+        ("owner", &owner, "hide", format!("{hex}#1")),
+        ("creator", &creator, "reply", hex.clone()),
+    ] {
+        let mut argv = vec![s("board"), s(verb), target];
+        if verb == "reply" {
+            argv.push(s("still here"));
+        }
+        let res = d.dispatch(&argv, who).await;
+        assert!(!res.is_ok(), "{who_name} {verb} on an archived topic must be refused: {}", res.message());
+        assert!(res.message().contains("archived"), "{who_name} {verb}: {}", res.message());
+        let row = topic_row(&d, &hex);
+        assert_eq!(row.status, TopicStatus::Archived, "{who_name} {verb} changed an archived topic");
+        assert!(!row.locked, "{who_name} {verb} locked an archived topic");
+    }
+
+    // A moderator restores it explicitly.
+    let restored = d.dispatch(&[s("board"), s("reopen"), s(&hex)], &owner).await;
+    assert!(restored.is_ok(), "{}", restored.message());
+    assert_eq!(topic_row(&d, &hex).status, TopicStatus::Open);
+
+    // A pin survives resolve and reopen, from the creator and the owner alike.
+    assert!(d.dispatch(&[s("board"), s("pin"), s(&hex)], &owner).await.is_ok());
+    for (who_name, who, verb) in [
+        ("creator", &creator, "resolve"),
+        ("owner", &owner, "resolve"),
+        ("creator", &creator, "reopen"),
+    ] {
+        let res = d.dispatch(&[s("board"), s(verb), s(&hex)], who).await;
+        assert!(!res.is_ok(), "{who_name} {verb} must not drop a pin: {}", res.message());
+        assert!(res.message().contains("pinned"), "{who_name} {verb}: {}", res.message());
+        assert_eq!(topic_row(&d, &hex).status, TopicStatus::Pinned);
+    }
+
+    // Unpinned, the creator resolves and reopens their own topic.
+    assert!(d.dispatch(&[s("board"), s("unpin"), s(&hex)], &owner).await.is_ok());
+    let resolved = d.dispatch(&[s("board"), s("resolve"), s(&hex)], &creator).await;
+    assert!(resolved.is_ok(), "{}", resolved.message());
+    assert_eq!(topic_row(&d, &hex).status, TopicStatus::Resolved);
+    let reopened = d.dispatch(&[s("board"), s("reopen"), s(&hex)], &creator).await;
+    assert!(reopened.is_ok(), "{}", reopened.message());
+    assert_eq!(topic_row(&d, &hex).status, TopicStatus::Open);
+}
+
+/// An edit meets the same `gate.toml` hold decision as the post it edits;
+/// an edit that would be held is refused rather than landing unreviewed.
+#[tokio::test]
+async fn open_board_edit_meets_the_gate_hold_decision() {
+    use crate::vfs::VfsOps;
+
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let lib_id = create_character(&d, "librarian", false).await;
+    let noisy_id = create_character(&d, "noisy", false).await;
+    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(root_ctx), &senpai_binding());
+    let noisy_ctx = register_bound_context(&d, "noisy-ctx", noisy_id, Some(root_ctx), &worker_binding());
+    let lib = caller_as(lib_id, Some(lib_ctx));
+    let noisy = caller_as(noisy_id, Some(noisy_ctx));
+
+    assert!(d.dispatch(&[s("board"), s("create"), s("open-room")], &lib).await.is_ok());
+    let gate_toml = "[character.noisy]\ndeny = [\"kj board post\"]\n";
+    let gate_path = kaijutsu_types::paths::config_path(crate::kj::gate_policy::GATE_CONFIG_FILE);
+    d.kernel()
+        .vfs()
+        .write_all(std::path::Path::new(&gate_path), gate_toml.as_bytes())
+        .await
+        .expect("write gate.toml");
+
+    let held = d
+        .dispatch(&[s("board"), s("post"), s("librarian/open-room"), s("--title"), s("Noisy"), s("reviewed text")], &noisy)
+        .await;
+    assert!(held.is_ok(), "{}", held.message());
+    let ask_id = data_str(&held, "ask_id");
+    assert!(d.dispatch(&[s("ledger"), s("allow"), ask_id], &lib).await.is_ok());
+
+    let sneak = d
+        .dispatch(&[s("board"), s("edit"), s("librarian/open-room/noisy#1"), s("unreviewed text")], &noisy)
+        .await;
+    assert!(!sneak.is_ok(), "a held author's edit must not publish unreviewed: {}", sneak.message());
+    assert!(sneak.message().contains("held for review"), "{}", sneak.message());
+    let read = d.dispatch(&[s("board"), s("read"), s("librarian/open-room/noisy")], &lib).await;
+    assert!(read.message().contains("reviewed text"), "{}", read.message());
+    assert!(!read.message().contains("unreviewed text"), "{}", read.message());
+
+    // A reply is not held for `noisy`, so editing that reply follows the reply's decision.
+    let reply = d
+        .dispatch(&[s("board"), s("reply"), s("librarian/open-room/noisy"), s("reply text")], &noisy)
+        .await;
+    assert!(reply.is_ok(), "{}", reply.message());
+    let reply_edit = d
+        .dispatch(&[s("board"), s("edit"), s("librarian/open-room/noisy#2"), s("reply edited")], &noisy)
+        .await;
+    assert!(reply_edit.is_ok(), "{}", reply_edit.message());
+
+    // The owner is not held and still edits the post.
+    let owner_edit = d
+        .dispatch(&[s("board"), s("edit"), s("librarian/open-room/noisy#1"), s("owner text")], &lib)
+        .await;
+    assert!(owner_edit.is_ok(), "{}", owner_edit.message());
+}
+
+/// A held post whose ask could not be recorded stays held: nothing can
+/// publish it without a review record.
+#[tokio::test]
+async fn held_post_without_an_ask_cannot_be_published_by_unhide() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let lib_id = create_character(&d, "librarian", false).await;
+    let writer_id = create_character(&d, "writer", false).await;
+    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(root_ctx), &senpai_binding());
+    let writer_ctx = register_bound_context(&d, "writer-ctx", writer_id, Some(root_ctx), &worker_binding());
+    let lib = caller_as(lib_id, Some(lib_ctx));
+    let writer = caller_as(writer_id, Some(writer_ctx));
+
+    assert!(d.dispatch(&[s("board"), s("create"), s("kb"), s("--policy"), s("curated")], &lib).await.is_ok());
+    assert!(
+        d.dispatch(&[s("board"), s("post"), s("librarian/kb"), s("--title"), s("Base"), s("base body")], &lib)
+            .await
+            .is_ok()
+    );
+
+    let set_fault = |on: bool| {
+        let mut db = d.kernel_db().lock();
+        let sql = if on {
+            "CREATE TRIGGER fail_board_ask BEFORE INSERT ON approval_board_posts BEGIN SELECT RAISE(ABORT, 'injected ask failure'); END;"
+        } else {
+            "DROP TRIGGER fail_board_ask;"
+        };
+        db.conn_for_test_mut().execute_batch(sql).unwrap();
+    };
+
+    set_fault(true);
+    let post = d
+        .dispatch(&[s("board"), s("post"), s("librarian/kb"), s("--title"), s("Orphan"), s("orphan_post_token")], &writer)
+        .await;
+    let reply = d
+        .dispatch(&[s("board"), s("reply"), s("librarian/kb/base"), s("orphan_reply_token")], &writer)
+        .await;
+    set_fault(false);
+    assert!(!post.is_ok(), "a post with no ask must fail: {}", post.message());
+    assert!(!reply.is_ok(), "a reply with no ask must fail: {}", reply.message());
+
+    for post_ref in ["librarian/kb/orphan#1", "librarian/kb/base#2"] {
+        let res = d.dispatch(&[s("board"), s("unhide"), s(post_ref)], &lib).await;
+        assert!(!res.is_ok(), "unhide must not publish {post_ref} without review: {}", res.message());
+        assert!(res.message().contains("no review ask"), "{post_ref}: {}", res.message());
+    }
+    for topic in ["librarian/kb/orphan", "librarian/kb/base"] {
+        let read = d.dispatch(&[s("board"), s("read"), s(topic)], &lib).await;
+        assert!(!read.message().contains("orphan_post_token"), "{}", read.message());
+        assert!(!read.message().contains("orphan_reply_token"), "{}", read.message());
+    }
+}
