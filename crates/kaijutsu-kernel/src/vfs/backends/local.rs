@@ -13,6 +13,19 @@ use crate::vfs::error::{VfsError, VfsResult};
 use crate::vfs::ops::{FilePreimage, VfsOps};
 use crate::vfs::types::{DirEntry, FileAttr, FileType, SetAttr, StatFs};
 
+/// Longest file name component the host accepts.
+const NAME_MAX: usize = 255;
+
+/// What identifies a file's contents at one moment: (dev, ino, ctime, len).
+#[derive(Debug, PartialEq, Eq)]
+struct Stamp(u64, u64, i64, i64, u64);
+
+impl Stamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self(meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec(), meta.len())
+    }
+}
+
 // Serialize local VFS mutations to the same resolved name while the
 // replacement samples its preimage and commits. Writers outside the VFS do
 // not share these locks.
@@ -334,7 +347,10 @@ impl LocalBackend {
     /// The blocking body of [`VfsOps::write_all`]; `target` is already
     /// resolved, so a live link has become its target and a link still here
     /// is dangling.
-    fn replace_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
+    ///
+    /// `before_commit` runs once the temporary file is durable, just before
+    /// the rename that makes it the file.
+    fn replace_file(target: &Path, data: &[u8], before_commit: impl FnOnce()) -> std::io::Result<()> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
 
@@ -347,6 +363,7 @@ impl LocalBackend {
             }
             Ok(meta) if !meta.is_file() => {
                 let mut file = std::fs::OpenOptions::new().write(true).open(target)?;
+                before_commit();
                 return file.write_all(data);
             }
             Ok(meta) => Some(meta.permissions().mode() & 0o7777),
@@ -360,11 +377,15 @@ impl LocalBackend {
             ));
         };
         std::fs::create_dir_all(parent)?;
-        let temp = parent.join(format!(
-            ".{}.kj-{}",
-            name.to_string_lossy(),
-            uuid::Uuid::new_v4().simple()
-        ));
+        // The temporary name must stay within NAME_MAX (255 bytes) even when
+        // the target's name is at the limit: ".", ".kj-", and 32 hex digits
+        // take 37 bytes.
+        let lossy = name.to_string_lossy();
+        let mut keep = lossy.len().min(NAME_MAX - 37);
+        while !lossy.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        let temp = parent.join(format!(".{}.kj-{}", &lossy[..keep], uuid::Uuid::new_v4().simple()));
 
         let written = (|| {
             let mut file = std::fs::OpenOptions::new()
@@ -377,14 +398,25 @@ impl LocalBackend {
             }
             file.write_all(data)?;
             file.sync_all()?;
+            before_commit();
             std::fs::rename(&temp, target)
         })();
         if written.is_err() {
             let _ = std::fs::remove_file(&temp);
         }
         written?;
-        // The rename is durable once the directory is synced.
-        std::fs::File::open(parent)?.sync_all()
+        // The file is replaced and visible. A directory sync that fails only
+        // leaves the rename not yet durable, so the write still succeeded.
+        if let Err(e) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+            tracing::warn!(path = %target.display(), error = %e, "directory sync failed after replacing file");
+        }
+        Ok(())
+    }
+
+    /// Identity and content stamp of a file: `None` when absent.
+    fn stamp(target: &Path) -> Option<Stamp> {
+        let meta = std::fs::symlink_metadata(target).ok()?;
+        Some(Stamp::of(&meta))
     }
 
     // Samples the preimage, then commits. A file with one name is replaced
@@ -393,29 +425,46 @@ impl LocalBackend {
     // the update; that rewrite can leave the file truncated if it fails.
     // `target` is already resolved: a live link has become its target and a
     // link still here is dangling, which `replace_file` refuses.
+    //
+    // The returned preimage is `Unavailable` when the file changed between the
+    // sample and the commit, since the sampled text no longer describes what
+    // was replaced. `before_commit` runs after the data is staged, just before
+    // the commit.
     fn write_mounted_file(
-        target: &Path, data: &[u8], capture: Option<usize>,
+        target: &Path, data: &[u8], capture: Option<usize>, before_commit: impl FnOnce(),
     ) -> std::io::Result<FilePreimage> {
         let meta = std::fs::symlink_metadata(target);
-        let before = match (&meta, capture) {
+        let (mut before, sampled) = match (&meta, capture) {
             (Ok(meta), Some(limit)) if meta.is_file() => Self::read_text_preimage(target, meta, limit),
-            (Err(e), Some(_)) if e.kind() == std::io::ErrorKind::NotFound => FilePreimage::Missing,
-            _ => FilePreimage::Unavailable,
+            (Err(e), Some(_)) if e.kind() == std::io::ErrorKind::NotFound => (FilePreimage::Missing, None),
+            _ => (FilePreimage::Unavailable, None),
+        };
+        let mut unchanged = true;
+        let mut commit = || {
+            before_commit();
+            unchanged = Self::stamp(target) == sampled;
         };
         match meta {
             Ok(meta) if meta.is_file() && meta.nlink() > 1 => {
                 use std::io::Write;
                 let mut file = std::fs::OpenOptions::new().write(true).open(target)?;
+                commit();
                 file.set_len(0)?;
                 file.write_all(data)?;
                 file.sync_all()?;
             }
-            _ => Self::replace_file(target, data)?,
+            _ => Self::replace_file(target, data, commit)?,
+        }
+        if !unchanged {
+            before = FilePreimage::Unavailable;
         }
         Ok(before)
     }
 
-    fn read_text_preimage(path: &Path, expected: &std::fs::Metadata, limit: usize) -> FilePreimage {
+    /// The preimage text with the stamp it was read at, or `Unavailable`.
+    fn read_text_preimage(
+        path: &Path, expected: &std::fs::Metadata, limit: usize,
+    ) -> (FilePreimage, Option<Stamp>) {
         use std::io::Read;
         use rustix::fs::{Mode, OFlags, open};
 
@@ -423,7 +472,7 @@ impl LocalBackend {
             path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty(),
         ) {
             Ok(fd) => fd.into(),
-            Err(_) => return FilePreimage::Unavailable,
+            Err(_) => return (FilePreimage::Unavailable, None),
         };
         let read = || {
             let metadata = file.metadata().ok()?;
@@ -441,9 +490,12 @@ impl LocalBackend {
             {
                 return None;
             }
-            String::from_utf8(bytes).ok()
+            Some((String::from_utf8(bytes).ok()?, Stamp::of(&metadata)))
         };
-        read().map_or(FilePreimage::Unavailable, FilePreimage::Text)
+        match read() {
+            Some((text, stamp)) => (FilePreimage::Text(text), Some(stamp)),
+            None => (FilePreimage::Unavailable, None),
+        }
     }
 
     fn metadata_to_attr(meta: &std::fs::Metadata) -> FileAttr {
@@ -606,7 +658,7 @@ impl VfsOps for LocalBackend {
         let data = data.to_vec();
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            Self::replace_file(&full_path, &data)
+            Self::replace_file(&full_path, &data, || {})
         })
         .await
         .map_err(|e| VfsError::other(format!("write_all: blocking task join failed: {e}")))?
@@ -625,7 +677,7 @@ impl VfsOps for LocalBackend {
         let data = data.to_vec();
         tokio::task::spawn_blocking(move || {
             let _guards = (guard, inode);
-            Self::write_mounted_file(&full_path, &data, capture)
+            Self::write_mounted_file(&full_path, &data, capture, || {})
         })
             .await
             .map_err(|e| VfsError::other(format!("write_all: blocking task join failed: {e}")))?
@@ -1727,6 +1779,44 @@ mod workbench_tests {
     /// a reader holding the old file keeps the old bytes, so a write that
     /// fails partway cannot leave a truncated file. Falsified by truncating
     /// and rewriting in place.
+    #[test]
+    fn preimage_is_unavailable_when_the_file_changes_before_the_commit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, "sampled").unwrap();
+
+        let stale = LocalBackend::write_mounted_file(&path, b"new", Some(64), || {
+            std::fs::write(&path, "host edit").unwrap();
+        })
+        .unwrap();
+        assert_eq!(stale, FilePreimage::Unavailable);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+
+        let steady = LocalBackend::write_mounted_file(&path, b"newer", Some(64), || {}).unwrap();
+        assert_eq!(steady, FilePreimage::Text("new".into()));
+    }
+
+    #[test]
+    fn missing_preimage_is_unavailable_when_the_file_appears_before_the_commit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("f.txt");
+        let before = LocalBackend::write_mounted_file(&path, b"new", Some(64), || {
+            std::fs::write(&path, "raced in").unwrap();
+        })
+        .unwrap();
+        assert_eq!(before, FilePreimage::Unavailable);
+    }
+
+    #[test]
+    fn replacing_a_file_with_a_maximum_length_name_succeeds() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("é".repeat(127) + "x");
+        assert_eq!(path.file_name().unwrap().len(), 255);
+        std::fs::write(&path, "old").unwrap();
+        LocalBackend::replace_file(&path, b"new", || {}).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
     #[tokio::test]
     async fn preimage_write_replaces_the_file_instead_of_rewriting_it() {
         use std::io::{Read, Seek};
