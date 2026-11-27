@@ -70,6 +70,12 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - The deferred settlement path's re-attach (`settle_rotation_steps` with
   `detached = true`) has no beat-wired test.
 
+## Client feeds: what the recovery pass leaves open (2026-11-27)
+- `FlowBusStatusReceiver` (`rpc.rs`) rescans every context after an
+  overflow. On a large store the rescan can overflow the subscriber again
+  and repeat. Page the rescan, or coalesce the contexts to refresh before
+  sending them.
+
 ## Context HUD and streaming: what the review pass leaves open (2026-11-27)
 - listContexts runs `last_turn_was_refused`, `performer_of`, `hud_gate_info`,
   and a ledger query per context under the KernelDb mutex

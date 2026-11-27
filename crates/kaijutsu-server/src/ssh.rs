@@ -942,11 +942,11 @@ async fn run_rpc(
         r = rpc_system => r,
         _ = disconnect.cancelled() => {
             log::warn!(
-                "Dropping RPC session for {} session={}: a push subscription \
-                 fell too far behind (see the FlowBus termination above). The \
-                 client reconnects and resyncs — we do not serve a partial view.",
+                "Dropping RPC session for {} session={}: {}. The client \
+                 reconnects and resyncs; we do not serve a partial view.",
                 principal.short(),
                 session_id.short(),
+                disconnect.reason().unwrap_or("no reason recorded"),
             );
             Ok(())
         }
