@@ -1242,17 +1242,23 @@ impl ActorHandle {
     /// Fire-and-forget and non-async on purpose: it only removes this
     /// context's entry from the actor's own `context_feeds` map, no wire
     /// call involved, so a caller on a latency-sensitive path (an event
-    /// loop, say) can call it without awaiting anything. `try_send` mirrors
-    /// `close_tx`'s best-effort sends elsewhere in this module — a full or
-    /// closed channel means the actor is already shutting down, and the
-    /// cleanup this call performs no longer matters.
+    /// loop, say) can call it without awaiting anything.
+    ///
+    /// The command channel is bounded, so under load the command can be
+    /// refused; that is logged. Dropping the receiver is what releases the
+    /// feed for certain: the actor removes every entry whose receiver is gone
+    /// on the next reconnect (`resubscribe_context_feeds`).
     pub fn unsubscribe_context(&self, context_id: ContextId) {
         let (reply, _rx) = oneshot::channel();
         let cmd = ChannelCmd {
             command: RpcCommand::UnsubscribeContext { context_id, reply },
             span: tracing::Span::current(),
         };
-        let _ = self.tx.try_send(cmd);
+        if let Err(e) = self.tx.try_send(cmd) {
+            log::warn!(
+                "unsubscribe_context({context_id}) not delivered ({e}); the feed is released when its receiver is dropped"
+            );
+        }
     }
 
     /// Subscribe to a context's change feed and hydrate a fresh
@@ -2925,8 +2931,10 @@ impl RpcActor {
     }
 
     /// Re-issue every context feed on a new connection, telling each consumer
-    /// to rehydrate first.
-    fn resubscribe_context_feeds(&self) {
+    /// to rehydrate first. A feed whose receiver was dropped has no consumer
+    /// to tell and leaves the table instead.
+    fn resubscribe_context_feeds(&mut self) {
+        self.context_feeds.retain(|_, sender| !sender.is_closed());
         for (context_id, sender) in &self.context_feeds {
             self.issue_context_feed(*context_id, sender.clone(), true);
         }
@@ -4717,6 +4725,28 @@ mod tests {
         // candidate: the loop only ever visits what's left in the map.
         actor.resubscribe_context_feeds();
         assert!(!actor.context_feeds.contains_key(&released));
+    }
+
+    /// A feed whose receiver was dropped (an evicted context, or a dropped
+    /// `unsubscribe_context` command) must not be re-issued on a reconnect.
+    #[test]
+    fn resubscribe_prunes_feeds_whose_receiver_is_gone() {
+        let mut actor = test_actor();
+        let gone = ContextId::new();
+        let held = ContextId::new();
+        let (gone_tx, gone_rx) = mpsc::channel(CONTEXT_FEED_QUEUE);
+        let (held_tx, _held_rx) = mpsc::channel(CONTEXT_FEED_QUEUE);
+        actor.context_feeds.insert(gone, gone_tx);
+        actor.context_feeds.insert(held, held_tx);
+        drop(gone_rx);
+
+        actor.resubscribe_context_feeds();
+
+        assert!(
+            !actor.context_feeds.contains_key(&gone),
+            "a feed nobody reads must leave the reconnect table"
+        );
+        assert!(actor.context_feeds.contains_key(&held), "a live feed stays");
     }
 
     /// Subscribing or unsubscribing a context feed while the actor is

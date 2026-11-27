@@ -1164,16 +1164,64 @@ async fn dispatch_output_events(
 /// Adapter: SharedBlockStore → kaijutsu_index::BlockSource
 pub(crate) use kaijutsu_kernel::runtime::synthesis::BlockStoreSource;
 
+/// The index event a block flow stands for, if it is one the watcher acts on:
+/// a terminal status, a terminal insert, an exclusion change, or a text
+/// replacement. Both the bus-side filter and the receiver read this, so the
+/// queue only ever holds events the receiver returns.
+fn index_event_of(flow: &BlockFlow) -> Option<kaijutsu_index::StatusEvent> {
+    match flow {
+        BlockFlow::StatusChanged {
+            context_id, status, ..
+        } if status.is_terminal() => Some(kaijutsu_index::StatusEvent {
+            context_id: *context_id,
+            status: *status,
+        }),
+        BlockFlow::Inserted {
+            context_id, block, ..
+        } if block.status.is_terminal() => Some(kaijutsu_index::StatusEvent {
+            context_id: *context_id,
+            status: block.status,
+        }),
+        BlockFlow::ExcludedChanged { context_id, .. }
+        | BlockFlow::TextReplaced { context_id, .. } => Some(kaijutsu_index::StatusEvent {
+            context_id: *context_id,
+            status: kaijutsu_types::Status::Done,
+        }),
+        _ => None,
+    }
+}
+
 /// Adapter: FlowBus<BlockFlow> subscription → kaijutsu_index::StatusReceiver
+///
+/// Subscribes with a bus-side filter so streaming text never enters the
+/// subscription's queue. If the queue still overflows, the bus ends the
+/// subscription; the receiver then resubscribes and reports every context
+/// `all_contexts` names as changed, so the watcher rescans what the gap hid
+/// instead of exiting for the life of the process.
 struct FlowBusStatusReceiver {
+    flows: kaijutsu_kernel::flows::SharedBlockFlowBus,
     sub: kaijutsu_kernel::flows::Subscription<BlockFlow>,
+    all_contexts: Box<dyn Fn() -> Vec<ContextId> + Send + Sync>,
+    rescan: std::collections::VecDeque<ContextId>,
 }
 
 impl FlowBusStatusReceiver {
-    fn new(flows: &kaijutsu_kernel::flows::SharedBlockFlowBus) -> Self {
+    fn new(
+        flows: &kaijutsu_kernel::flows::SharedBlockFlowBus,
+        all_contexts: impl Fn() -> Vec<ContextId> + Send + Sync + 'static,
+    ) -> Self {
         Self {
-            sub: flows.subscribe("block.*"),
+            flows: flows.clone(),
+            sub: Self::subscribe(flows),
+            all_contexts: Box::new(all_contexts),
+            rescan: std::collections::VecDeque::new(),
         }
+    }
+
+    fn subscribe(
+        flows: &kaijutsu_kernel::flows::SharedBlockFlowBus,
+    ) -> kaijutsu_kernel::flows::Subscription<BlockFlow> {
+        flows.subscribe_filtered("block.*", |flow| index_event_of(flow).is_some())
     }
 }
 
@@ -1185,29 +1233,29 @@ impl kaijutsu_index::StatusReceiver for FlowBusStatusReceiver {
     > {
         Box::pin(async {
             loop {
-                let msg = self.sub.recv().await?;
-                match msg.payload {
-                    BlockFlow::StatusChanged {
-                        context_id, status, ..
-                    } if status.is_terminal() => {
-                        return Some(kaijutsu_index::StatusEvent { context_id, status });
+                if let Some(context_id) = self.rescan.pop_front() {
+                    return Some(kaijutsu_index::StatusEvent {
+                        context_id,
+                        status: kaijutsu_types::Status::Done,
+                    });
+                }
+                match self.sub.recv_event().await? {
+                    kaijutsu_kernel::flows::FlowRecv::Message(msg) => {
+                        if let Some(event) = index_event_of(&msg.payload) {
+                            return Some(event);
+                        }
                     }
-                    BlockFlow::Inserted {
-                        context_id, block, ..
-                    } if block.status.is_terminal() => {
-                        return Some(kaijutsu_index::StatusEvent {
-                            context_id,
-                            status: block.status,
-                        });
+                    kaijutsu_kernel::flows::FlowRecv::Terminated(info) => {
+                        tracing::error!(
+                            topic = info.topic,
+                            delivered = info.delivered,
+                            capacity = info.capacity,
+                            "semantic index status subscription overflowed; \
+                             resubscribing and rescanning every context"
+                        );
+                        self.sub = Self::subscribe(&self.flows);
+                        self.rescan = (self.all_contexts)().into();
                     }
-                    BlockFlow::ExcludedChanged { context_id, .. }
-                    | BlockFlow::TextReplaced { context_id, .. } => {
-                        return Some(kaijutsu_index::StatusEvent {
-                            context_id,
-                            status: kaijutsu_types::Status::Done,
-                        });
-                    }
-                    _ => {}
                 }
             }
         })
@@ -1590,7 +1638,10 @@ async fn connect_semantic_index(
                     let idx = Arc::new(idx);
                     // Spawn background watcher for re-indexing on block completion
                     let block_source = Arc::new(BlockStoreSource(documents.clone()));
-                    let status_receiver = FlowBusStatusReceiver::new(&flows);
+                    let status_receiver = {
+                        let documents = documents.clone();
+                        FlowBusStatusReceiver::new(&flows, move || documents.list_ids())
+                    };
 
                     // Automatic synthesis is off: `run_synthesis` embeds
                     // every text block in a context on each call, so one
@@ -3000,25 +3051,17 @@ impl kernel::Server for KernelImpl {
             (conn.cancel_token(), conn.disconnect_token())
         };
 
-        // Cap'n Proto callbacks are not Send, so spawn_local.
-        tokio::task::spawn_local(async move {
-            // `block.*` is a superset: the feed's own filter decides which
-            // event kinds it carries, while scoping by `context_id` at the bus
-            // prevents other contexts' traffic from waking or overflowing this
-            // feed.
-            let sub = block_flows.subscribe_filtered("block.*", move |flow| {
-                flow.context_id() == context_id
-            });
-            crate::context_feed::run_context_feed(
-                observer,
-                context_id,
-                sub,
-                kernel_id,
-                conn_cancel,
-                disconnect,
-            )
-            .await;
-        });
+        // Subscribe now, before the reply, so no event published after it is
+        // missed; the feed runs on the local set because Cap'n Proto callbacks
+        // are not Send.
+        tokio::task::spawn_local(crate::context_feed::start_context_feed(
+            observer,
+            context_id,
+            &block_flows,
+            kernel_id,
+            conn_cancel,
+            disconnect,
+        ));
         Promise::ok(())
     }
 
@@ -10737,7 +10780,7 @@ mod semantic_search_tests {
         use kaijutsu_types::{BlockId, BlockSnapshot, Role, Status};
 
         let bus = shared_block_flow_bus(16);
-        let mut rx = FlowBusStatusReceiver::new(&bus);
+        let mut rx = FlowBusStatusReceiver::new(&bus, Vec::new);
 
         let ctx_ins = ContextId::new();
         let ctx_exc = ContextId::new();
@@ -10833,6 +10876,91 @@ mod semantic_search_tests {
                 .is_err(),
             "non-terminal Pending insert must not trigger re-indexing"
         );
+    }
+
+    /// Streaming text from unrelated contexts never enters the receiver's
+    /// queue, so a burst larger than the bus capacity leaves it live.
+    #[tokio::test]
+    async fn flow_bus_status_receiver_ignores_text_traffic_beyond_queue_depth() {
+        use std::time::Duration;
+        use kaijutsu_index::StatusReceiver;
+        use kaijutsu_kernel::flows::OpSource;
+        use kaijutsu_types::{BlockId, Status};
+
+        let bus = shared_block_flow_bus(4);
+        let mut rx = FlowBusStatusReceiver::new(&bus, Vec::new);
+        let streaming = ContextId::new();
+        let author = PrincipalId::new();
+        for i in 0..64u64 {
+            bus.publish(BlockFlow::TextAppended {
+                context_id: streaming,
+                block_id: BlockId::new(streaming, author, 1),
+                suffix: Arc::from("tok"),
+                version: i + 1,
+                source: OpSource::Local,
+            });
+        }
+
+        let done = ContextId::new();
+        bus.publish(BlockFlow::StatusChanged {
+            context_id: done,
+            block_id: BlockId::new(done, author, 1),
+            status: Status::Done,
+            version: 100,
+            source: OpSource::Local,
+        });
+        let ev = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("timed out: text traffic must not wedge the receiver")
+            .expect("receiver ended: text traffic overflowed its queue");
+        assert_eq!(ev.context_id, done);
+    }
+
+    /// A queue overflow ends the bus subscription; the receiver resubscribes
+    /// and reports the known contexts again instead of ending the watcher.
+    #[tokio::test]
+    async fn flow_bus_status_receiver_rescans_after_its_queue_overflows() {
+        use std::time::Duration;
+        use kaijutsu_index::StatusReceiver;
+        use kaijutsu_kernel::flows::OpSource;
+        use kaijutsu_types::{BlockId, Status};
+
+        let bus = shared_block_flow_bus(4);
+        let known = [ContextId::new(), ContextId::new()];
+        let mut rx = FlowBusStatusReceiver::new(&bus, move || known.to_vec());
+        let author = PrincipalId::new();
+        let done = |ctx: ContextId, version: u64| BlockFlow::StatusChanged {
+            context_id: ctx,
+            block_id: BlockId::new(ctx, author, 1),
+            status: Status::Done,
+            version,
+            source: OpSource::Local,
+        };
+        let busy = ContextId::new();
+        for i in 0..32u64 {
+            bus.publish(done(busy, i + 1));
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        while !known.iter().all(|c| seen.contains(c)) {
+            let ev = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("timed out before the rescan reported every known context")
+                .expect("receiver ended on overflow instead of rescanning");
+            seen.insert(ev.context_id);
+        }
+
+        let later = ContextId::new();
+        bus.publish(done(later, 100));
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .expect("timed out: the resubscribed receiver never delivered")
+                .expect("receiver ended after rescanning");
+            if ev.context_id == later {
+                break;
+            }
+        }
     }
 
     #[tokio::test]
