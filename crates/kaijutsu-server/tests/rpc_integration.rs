@@ -1784,3 +1784,37 @@ fn test_local_task_teardown_keeps_the_runtime_entered() {
     });
     assert!(entered.load(std::sync::atomic::Ordering::SeqCst), "task destructors need the runtime during LocalSet teardown");
 }
+
+/// A board topic is a document the board verbs own: `authorBlock` refuses to
+/// add a block to one, so every post passes the board's authorization.
+#[test]
+fn author_block_refuses_a_board_topic_document() {
+    run_local(|| async {
+        let addr = start_server().await;
+        let client = connect_client(addr).await;
+        let (kernel, _) = client.bind_kernel().await.unwrap();
+
+        let context_id = create_context(&kernel, "author-block-topic-probe").await.unwrap();
+        kernel.join_context(context_id, "author-block-topic").await.unwrap();
+        let argv: Vec<String> = ["board", "post", ".", "--title", "probe", "first post"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let posted = kernel.execute_kj_quiet(context_id, &argv).await.unwrap();
+        assert_eq!(posted.exit_code, 0, "{}", posted.stderr);
+        let topic = posted.data.as_ref().unwrap()["document_id"].as_str().unwrap().to_string();
+        let topic = kaijutsu_types::ContextId::parse(&topic).unwrap();
+
+        let principal = kaijutsu_types::PrincipalId::for_agent_session("author-block-topic");
+        let err = kernel
+            .author_block(&kaijutsu_client::AuthorBlock::text(
+                topic,
+                principal,
+                kaijutsu_types::Role::User,
+                "bypass",
+            ))
+            .await
+            .expect_err("authorBlock must refuse a topic document");
+        assert!(err.to_string().contains("kj board"), "{err}");
+    });
+}

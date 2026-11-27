@@ -1345,17 +1345,27 @@ impl KjDispatcher {
             None => None,
         };
 
+        let _change = self.board_fence().write();
         let db = self.kernel_db().lock();
-        let board = match self.resolve_board_write(board_ref, caller, &db) {
-            Ok(b) => b,
-            Err(e) => return KjResult::Err(format!("kj board set: {e}")),
+        // Resolving may create a context board row; a refusal rolls it back.
+        let mut refusal = None;
+        let applied = db.in_transaction(|db| {
+            let mut refuse = |msg: String| {
+                refusal = Some(msg);
+                crate::kernel_db::KernelDbError::Validation("refused".into())
+            };
+            let board = self
+                .resolve_board_write(board_ref, caller, db)
+                .map_err(|e| refuse(format!("kj board set: {e}")))?;
+            self.authorize_board(BoardVerb::Set, &board, None, None, None, caller, db)
+                .map_err(&mut refuse)?;
+            db.update_board(board.board_id, policy, desc)?;
+            Ok(board)
+        });
+        let board = match applied {
+            Ok(board) => board,
+            Err(e) => return KjResult::Err(refusal.unwrap_or_else(|| format!("kj board set: {e}"))),
         };
-        if let Err(e) = self.authorize_board(BoardVerb::Set, &board, None, None, None, caller, &db) {
-            return KjResult::Err(e);
-        }
-        if let Err(e) = db.update_board(board.board_id, policy, desc) {
-            return KjResult::Err(format!("kj board set: {e}"));
-        }
         let updated = db
             .get_board(board.board_id)
             .ok()
@@ -1532,7 +1542,8 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj board {verb}: {e}")),
         };
 
-        let (board, slug, board_label, decision, is_privileged_or_root) = {
+        let _write = self.board_fence().read();
+        let (board, slug, board_label, decision, is_root) = {
             let db = self.kernel_db().lock();
             let board = match self.resolve_board_write(board_ref, caller, &db) {
                 Ok(b) => b,
@@ -1561,19 +1572,17 @@ impl KjDispatcher {
                 }
             };
             let label = format_board_label(&db, board.board_id);
-            let is_priv_or_root = caller.privileged
-                || db
-                    .get_character(caller.actor_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|c| c.is_live_root());
-            (board, slug, label, decision, is_priv_or_root)
+            let is_root = match db.get_character(caller.actor_id) {
+                Ok(c) => c.is_some_and(|c| c.is_live_root()),
+                Err(e) => return KjResult::Err(format!("kj board {verb}: {e}")),
+            };
+            (board, slug, label, decision, is_root)
         };
 
         let now = now_millis() as i64;
         let should_rate_limit = match decision {
             WriteDecision::PublishDirect => board.write_policy == BoardWritePolicy::Open,
-            WriteDecision::HoldForReview { .. } => !is_privileged_or_root,
+            WriteDecision::HoldForReview { .. } => !is_root,
         };
         if should_rate_limit
             && let Err(e) = self
@@ -1729,7 +1738,8 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj board reply: {e}")),
         };
 
-        let (board, topic, board_label, decision, is_privileged_or_root) = {
+        let _write = self.board_fence().read();
+        let (board, topic, board_label, decision, is_root) = {
             let db = self.kernel_db().lock();
             let topic = match self.resolve_topic(topic_ref, caller, &db) {
                 Ok(t) => t,
@@ -1755,13 +1765,11 @@ impl KjDispatcher {
                 Err(e) => return KjResult::Err(e),
             };
             let label = format_board_label(&db, board.board_id);
-            let is_priv_or_root = caller.privileged
-                || db
-                    .get_character(caller.actor_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|c| c.is_live_root());
-            (board, topic, label, decision, is_priv_or_root)
+            let is_root = match db.get_character(caller.actor_id) {
+                Ok(c) => c.is_some_and(|c| c.is_live_root()),
+                Err(e) => return KjResult::Err(format!("kj board reply: {e}")),
+            };
+            (board, topic, label, decision, is_root)
         };
 
         let existing = match self.block_store().non_draft_snapshots(topic.document_id) {
@@ -1790,7 +1798,7 @@ impl KjDispatcher {
         let now = now_millis() as i64;
         let should_rate_limit = match decision {
             WriteDecision::PublishDirect => board.write_policy == BoardWritePolicy::Open,
-            WriteDecision::HoldForReview { .. } => !is_privileged_or_root,
+            WriteDecision::HoldForReview { .. } => !is_root,
         };
         if should_rate_limit
             && let Err(e) = self
@@ -1828,7 +1836,10 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj board reply: {e}")),
         };
 
-        let post_num = existing.len() + 1;
+        let post_num = match self.post_number_of(topic.document_id, &block_id) {
+            Ok(n) => n,
+            Err(e) => return KjResult::Err(format!("kj board reply: {e}")),
+        };
 
         if let WriteDecision::HoldForReview { reviewer } = decision {
             let ask_id = match self.open_board_post_ask(
@@ -1896,6 +1907,17 @@ impl KjDispatcher {
         )
     }
 
+    /// The 1-based number of `block_id` in the topic, read after its insert so
+    /// concurrent replies each report their own number.
+    fn post_number_of(&self, document_id: ContextId, block_id: &BlockId) -> Result<usize, String> {
+        let snaps = self.block_store().non_draft_snapshots(document_id).map_err(|e| e.to_string())?;
+        snaps
+            .iter()
+            .position(|b| b.id == *block_id)
+            .map(|i| i + 1)
+            .ok_or_else(|| format!("inserted post {} is missing from topic {}", block_id.to_key(), document_id.short()))
+    }
+
     /// Resolve a post ref and verify the caller is allowed to edit it.
     /// Returns `(board_label, topic, post_num, target_snapshot)`.
     async fn resolve_editable_post(
@@ -1903,13 +1925,22 @@ impl KjDispatcher {
         post_ref: &str,
         caller: &KjCaller,
     ) -> Result<(String, BoardTopicRow, usize, BlockSnapshot), String> {
-        let (topic_part, post_num) = parse_post_ref(post_ref)?;
         let gate_config = crate::kj::gate_policy::load_config(
             self.kernel().vfs(),
             self.kernel_db(),
         )
         .await
         .map_err(|e| e.to_string())?;
+        self.resolve_editable_post_with(post_ref, &gate_config, caller)
+    }
+
+    fn resolve_editable_post_with(
+        &self,
+        post_ref: &str,
+        gate_config: &crate::kj::gate_policy::GateConfig,
+        caller: &KjCaller,
+    ) -> Result<(String, BoardTopicRow, usize, BlockSnapshot), String> {
+        let (topic_part, post_num) = parse_post_ref(post_ref)?;
 
         let (board, topic, board_label) = {
             let db = self.kernel_db().lock();
@@ -1949,7 +1980,7 @@ impl KjDispatcher {
                 &board,
                 Some(&topic),
                 Some((target.author(), post)),
-                Some((&gate_config, &gate_keys[..])),
+                Some((gate_config, &gate_keys[..])),
                 caller,
                 &db,
             )
@@ -1980,20 +2011,18 @@ impl KjDispatcher {
             ));
         }
 
-        let (board_label, topic, post_num, target) = match self.resolve_editable_post(post_ref, caller).await {
-            Ok(resolved) => resolved,
+        let gate_config = match crate::kj::gate_policy::load_config(self.kernel().vfs(), self.kernel_db()).await {
+            Ok(cfg) => cfg,
             Err(e) => return KjResult::Err(format!("kj board edit: {e}")),
         };
+        let _write = self.board_fence().read();
+        let (board_label, topic, post_num, target) =
+            match self.resolve_editable_post_with(post_ref, &gate_config, caller) {
+                Ok(resolved) => resolved,
+                Err(e) => return KjResult::Err(format!("kj board edit: {e}")),
+            };
 
-        let old_chars = target.content.chars().count();
-        if let Err(e) = self.block_store().edit_text_as(
-            topic.document_id,
-            &target.id,
-            0,
-            text,
-            old_chars,
-            Some(caller.actor_id),
-        ) {
+        if let Err(e) = self.replace_post_text(&topic, &target, text, caller) {
             return KjResult::Err(format!("kj board edit: {e}"));
         }
         let _ = self
@@ -2015,6 +2044,20 @@ impl KjDispatcher {
                 "block_id": target.id.to_key(),
             }),
         )
+    }
+
+    /// Replace the text of `target` with `text` if the post still reads as
+    /// `target` does; a post that changed since the read refuses the edit.
+    fn replace_post_text(
+        &self,
+        topic: &BoardTopicRow,
+        target: &BlockSnapshot,
+        text: &str,
+        caller: &KjCaller,
+    ) -> Result<(), String> {
+        self.block_store()
+            .replace_text_if_unchanged_as(topic.document_id, &target.id, &target.content, text, Some(caller.actor_id))
+            .map_err(|e| e.to_string())
     }
 
     fn editor_opener_for(caller: &KjCaller) -> Option<crate::editor::EditorOpener> {
@@ -2191,6 +2234,7 @@ impl KjDispatcher {
         caller: &KjCaller,
     ) -> KjResult {
         let verb_str = verb.as_str();
+        let _change = self.board_fence().write();
         let db = self.kernel_db().lock();
         let include_archived = verb == BoardVerb::Reopen;
         let topic = match self.resolve_topic_with_archived(topic_ref, include_archived, caller, &db) {
@@ -2232,6 +2276,7 @@ impl KjDispatcher {
     fn board_set_topic_locked(&self, topic_ref: &str, locked: bool, caller: &KjCaller) -> KjResult {
         let verb = if locked { BoardVerb::Lock } else { BoardVerb::Unlock };
         let verb_str = verb.as_str();
+        let _change = self.board_fence().write();
         let db = self.kernel_db().lock();
         let topic = match self.resolve_topic(topic_ref, caller, &db) {
             Ok(t) => t,
@@ -2266,6 +2311,7 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj board {verb_str}: {e}")),
         };
 
+        let _write = self.board_fence().read();
         let (board, topic) = {
             let db = self.kernel_db().lock();
             let topic = match self.resolve_topic(topic_part, caller, &db) {

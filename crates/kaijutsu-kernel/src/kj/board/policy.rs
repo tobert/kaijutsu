@@ -6,13 +6,15 @@
 //! policy" and "Topic states":
 //!
 //! - An archived board is read-only for everyone.
-//! - A `locked` board is read-only except for root or `house`.
+//! - A `locked` board is read-only except for root or `house`; a moderator
+//!   may still `unlock` a topic.
 //! - An archived topic accepts only `reopen`, and only from a moderator.
 //! - Moderation verbs (`set`, `archive`, `pin`, `unpin`, `lock`, `unlock`,
 //!   `hide`, `unhide`) need a moderator: the board owner, its senpai chain,
 //!   root, `house`, or `operator`.
 //! - `resolve` and `reopen` accept the topic creator or a moderator, and
-//!   refuse a pinned topic so a pin is dropped only by `unpin`.
+//!   refuse a pinned topic so a pin is dropped only by `unpin`; `archive`
+//!   refuses a pinned topic the same way.
 //! - `post`, `promote`, `reply`, and `edit` are admitted directly or held
 //!   for review by the board's write policy and the caller's `gate.toml`
 //!   verdict. An edit cannot be held, so an edit that would be held is
@@ -70,7 +72,7 @@ impl BoardVerb {
 /// What the caller is relative to one target.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct BoardActor {
-    /// Privileged, a live root character, or holding `house`.
+    /// A live root character, or holding `house`.
     pub root_or_house: bool,
     /// Board owner, on its senpai chain, root, `house`, or `operator`. For
     /// `create`, the same relation to the owning character.
@@ -171,10 +173,19 @@ pub(super) fn allows(
         return refuse(format!("board '{}' is archived and read-only", board.label));
     }
     if board.policy == BoardWritePolicy::Locked && !actor.root_or_house {
-        return refuse(format!(
-            "board '{}' is locked; only root or house can {verb_str} on it",
-            board.label
-        ));
+        if verb == BoardVerb::Unlock {
+            if !actor.moderator {
+                return refuse(format!(
+                    "board '{}' is locked; only root, house, or a moderator can unlock on it",
+                    board.label
+                ));
+            }
+        } else {
+            return refuse(format!(
+                "board '{}' is locked; only root or house can {verb_str} on it",
+                board.label
+            ));
+        }
     }
 
     if let Some(topic) = &target.topic
@@ -203,8 +214,18 @@ pub(super) fn allows(
 
     match verb {
         BoardVerb::Create => unreachable!("create returned above"),
+        BoardVerb::Archive => {
+            require_moderator()?;
+            let topic = target.topic.as_ref().expect("archive targets a topic");
+            if topic.status == TopicStatus::Pinned {
+                return refuse(format!(
+                    "topic '{}' is pinned; unpin it first with `kj board unpin '{}'`",
+                    topic.slug, topic.short
+                ));
+            }
+            Ok(Admit::Direct)
+        }
         BoardVerb::Set
-        | BoardVerb::Archive
         | BoardVerb::Pin
         | BoardVerb::Lock
         | BoardVerb::Unlock
@@ -322,12 +343,10 @@ fn unhide_review(slug: &str, post: &PostState) -> Result<Admit, Refusal> {
 }
 
 impl KjDispatcher {
-    /// True if caller is privileged, a live root character, or holds the
-    /// `house` capability.
-    fn caller_is_root_or_house(&self, caller: &KjCaller, db: &KernelDb) -> Result<bool, String> {
-        if caller.privileged {
-            return Ok(true);
-        }
+    /// True if caller is a live root character or holds the `house`
+    /// capability. The rc lifecycle's `privileged` flag governs binding
+    /// writes only; it confers no board authority.
+    pub(super) fn caller_is_root_or_house(&self, caller: &KjCaller, db: &KernelDb) -> Result<bool, String> {
         if db
             .get_character(caller.actor_id)
             .map_err(|e| e.to_string())?

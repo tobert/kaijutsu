@@ -378,6 +378,11 @@ impl KjDispatcher {
         }
         let row = self.kernel_db().lock().get_document(ctx_id);
         let kind_str = match row {
+            Ok(Some(row)) if row.doc_kind == kaijutsu_types::DocKind::Topic => {
+                return KjResult::Err(
+                    "board topics are retained; use `kj board archive '<topic>'`".to_string(),
+                );
+            }
             Ok(Some(row)) => row.doc_kind.as_str().to_string(),
             Ok(None) => return KjResult::Err(format!("kj doc delete: doc '{id_str}' not found")),
             Err(e) => return KjResult::Err(format!("kj doc delete: {e}")),

@@ -6500,6 +6500,18 @@ impl kernel::Server for KernelImpl {
 
         let store = &self.kernel.documents;
 
+        // A board topic takes posts only through `kj board`, which authorizes
+        // each one against the board's policy and the caller.
+        let is_topic = store
+            .get(context_id)
+            .is_some_and(|entry| entry.kind == kaijutsu_types::DocKind::Topic);
+        if is_topic {
+            results.get().set_error(
+                "authorBlock: a board topic takes posts only through `kj board`".to_string(),
+            );
+            return Promise::ok(());
+        }
+
         // A ToolCall carries name/input/kind, which `insert_block_as` has no
         // parameters for — routing it there is precisely how `block_create`
         // drops them silently. A ToolResult needs its call's id, which the
