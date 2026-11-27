@@ -161,7 +161,7 @@ impl KjDispatcher {
         if argv.is_empty() {
             return clap_help_for::<CharacterArgs>();
         }
-        let parsed = match CharacterArgs::try_parse_from(argv) {
+        let parsed = match super::try_parse_cached::<CharacterArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
                 if matches!(

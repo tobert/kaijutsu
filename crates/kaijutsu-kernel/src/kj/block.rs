@@ -272,7 +272,7 @@ impl KjDispatcher {
         if argv.is_empty() {
             return clap_help_for::<BlockArgs>();
         }
-        let parsed = match BlockArgs::try_parse_from(argv) {
+        let parsed = match super::try_parse_cached::<BlockArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
                 // `--help` / `-h` requests come through as DisplayHelp errors;

@@ -136,7 +136,7 @@ impl KjDispatcher {
         if argv.is_empty() {
             return clap_help_for::<DiffArgs>();
         }
-        let parsed = match DiffArgs::try_parse_from(argv) {
+        let parsed = match super::try_parse_cached::<DiffArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
                 if matches!(

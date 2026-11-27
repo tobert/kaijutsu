@@ -143,7 +143,7 @@ impl KjDispatcher {
                 command: BindingCommand::Show { ctx: None },
             }
         } else {
-            match BindingArgs::try_parse_from(argv) {
+            match super::try_parse_cached::<BindingArgs, _, _>(argv) {
                 Ok(p) => p,
                 Err(e) => {
                     if matches!(

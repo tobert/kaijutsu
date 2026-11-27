@@ -464,6 +464,54 @@ impl KjDispatcher {
             .lock()
             .kernel_id()
             .expect("KernelDb singleton row must exist");
+        drop(effect::cached_kj_args_command());
+        warm_command::<context::ContextArgs>();
+        warm_command::<alias::AliasArgs>();
+        warm_command::<attach::AttachArgs>();
+        warm_command::<config::ConfigArgs>();
+        warm_command::<kaish::KaishArgs>();
+        warm_command::<price::PriceArgs>();
+        warm_command::<block::BlockArgs>();
+        warm_command::<swap::SwapArgs>();
+        warm_command::<cc::CcArgs>();
+        warm_command::<cas::CasArgs>();
+        warm_command::<backend::BackendArgs>();
+        warm_command::<drive::DriveArgs>();
+        warm_command::<council::CouncilArgs>();
+        warm_command::<db::DbArgs>();
+        warm_command::<cp::CpArgs>();
+        warm_command::<binding::BindingArgs>();
+        warm_command::<policy::PolicyArgs>();
+        warm_command::<diff::DiffArgs>();
+        warm_command::<embedding::EmbeddingArgs>();
+        warm_command::<handoff::HandoffArgs>();
+        warm_command::<cache::CacheArgs>();
+        warm_command::<doc::DocArgs>();
+        warm_command::<character::CharacterArgs>();
+        warm_command::<board::BoardArgs>();
+        warm_command::<roster::RosterArgs>();
+        warm_command::<interrupt::InterruptArgs>();
+        warm_command::<watch::WatchArgs>();
+        warm_command::<midi::MidiArgs>();
+        warm_command::<mcp::McpArgs>();
+        warm_command::<ledger::LedgerArgs>();
+        warm_command::<ping::PingArgs>();
+        warm_command::<drift::DriftArgs>();
+        warm_command::<preset::PresetArgs>();
+        warm_command::<audio::AudioArgs>();
+        warm_command::<rc::RcArgs>();
+        warm_command::<stage::StageArgs>();
+        warm_command::<vi::EditorArgs>();
+        warm_command::<system::SystemArgs>();
+        warm_command::<hook::HookArgs>();
+        warm_command::<search::SearchArgs>();
+        warm_command::<play::PlayArgs>();
+        warm_command::<workspace::WorkspaceArgs>();
+        warm_command::<fork::ForkArgs>();
+        warm_command::<shadow::ShadowArgs>();
+        warm_command::<transport::TransportArgs>();
+        warm_command::<vfs::VfsArgs>();
+        warm_command::<wait::WaitArgs>();
         Self {
             audio_keeps: Arc::new(audio_capture::KeepJobs::default()),
             drift,
@@ -553,10 +601,10 @@ impl KjDispatcher {
 
         let cmd = argv[0].as_str();
 
-        // Handlers whose futures exceed 8 KB are awaited through their own
-        // boxed async block: an unoptimized build gives every awaited
-        // handler future a slot in this frame, and `dispatch` is re-entered
-        // from rc scripts, so the slots would stack up on a 2 MB thread.
+        // Async handlers are awaited through `boxed`: an unoptimized build
+        // gives every awaited handler future a slot in this frame, and
+        // `dispatch` is re-entered from rc scripts, so the slots would stack
+        // up on a 2 MB thread.
         // `dispatch_future_stays_small` pins the sizes.
         // Commands that don't strictly require an active context
         if cmd == "help" || cmd == "--help" || cmd == "-h" {
@@ -602,7 +650,7 @@ impl KjDispatcher {
 
         // Most context/workspace/preset subcommands work without an active context
         if cmd == "context" || cmd == "ctx" {
-            return Box::pin(async { self.dispatch_context(&argv[1..], caller).await }).await;
+            return boxed(|| self.dispatch_context(&argv[1..], caller)).await;
         }
         if cmd == "workspace" || cmd == "ws" {
             return self.dispatch_workspace(&argv[1..], caller);
@@ -615,33 +663,33 @@ impl KjDispatcher {
         // exempt from the active-context gate below (same rationale as
         // `kj config`, which they replaced for this surface).
         if cmd == "backend" {
-            return self.dispatch_backend(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_backend(&argv[1..], caller)).await;
         }
         // Prices address (backend, model) pairs, never a context.
         if cmd == "price" {
-            return self.dispatch_price(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_price(&argv[1..], caller)).await;
         }
         if cmd == "alias" {
-            return self.dispatch_alias(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_alias(&argv[1..], caller)).await;
         }
         // The embedding model is kernel-global, like a backend.
         if cmd == "embedding" {
-            return self.dispatch_embedding(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_embedding(&argv[1..], caller)).await;
         }
         // `kj character` addresses the sheet table by name, never a
         // context — same exemption rationale as `kj backend`.
         if cmd == "character" {
-            return Box::pin(async { self.dispatch_character(&argv[1..], caller).await }).await;
+            return boxed(|| self.dispatch_character(&argv[1..], caller)).await;
         }
         // `kj handoff` addresses a character's log by name, never a
         // context — same exemption rationale as `kj character`.
         if cmd == "handoff" {
-            return self.dispatch_handoff(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_handoff(&argv[1..], caller)).await;
         }
         // `kj board` addresses character boards and topics without requiring
         // an active context; `.` and `.senpai` check `caller.context_id`.
         if cmd == "board" {
-            return Box::pin(async { self.dispatch_board(&argv[1..], caller).await }).await;
+            return boxed(|| self.dispatch_board(&argv[1..], caller)).await;
         }
         if cmd == "cas" {
             return self.dispatch_cas(&argv[1..], caller);
@@ -654,18 +702,18 @@ impl KjDispatcher {
         // `kj audio` operates on a host filesystem path (like `kj play`/
         // `kj cas put`), not a context — same exemption rationale.
         if cmd == "audio" {
-            return self.dispatch_audio(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_audio(&argv[1..], caller)).await;
         }
         // `kj midi` reads the device profile library by name/path, not by
         // context — same exemption rationale as `kj audio`/`kj config`.
         if cmd == "midi" {
-            return self.dispatch_midi(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_midi(&argv[1..], caller)).await;
         }
         // `kj roster` posts/reads the live roster; identity is stamped from
         // `caller`, not from an active context — works with or without one
         // (a human at the shell has no context to require).
         if cmd == "roster" {
-            return self.dispatch_roster(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_roster(&argv[1..], caller)).await;
         }
         // `kj cc` reads Claude Code's own on-disk session registry
         // (~/.claude/sessions/) — a host-filesystem roster, not a kaijutsu
@@ -673,23 +721,23 @@ impl KjDispatcher {
         // `send` additionally blocks on the approval ledger (`kj/gate.rs`),
         // hence the async dispatch.
         if cmd == "cc" {
-            return Box::pin(async { self.dispatch_cc(&argv[1..], caller).await }).await;
+            return boxed(|| self.dispatch_cc(&argv[1..], caller)).await;
         }
         // `kj ledger` answers approval-ledger asks — it reads the kernel
         // DB, not a context, and a human must be able to reach it from a
         // shell with no context joined (that is the point of the gate).
         if cmd == "ledger" {
-            return self.dispatch_ledger(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_ledger(&argv[1..], caller)).await;
         }
         // `kj cp` addresses both ends by VFS path, not by context — same
         // exemption rationale as `kj cas`/`kj vfs`.
         if cmd == "cp" {
-            return self.dispatch_cp(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_cp(&argv[1..], caller)).await;
         }
         // `kj vfs` is a structural read query addressed by VFS path, not by
         // context — same exemption rationale as `kj cas` get/ls/info.
         if cmd == "vfs" {
-            return self.dispatch_vfs(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_vfs(&argv[1..], caller)).await;
         }
         // `kj play` resolves its own target via `--context <ref>` (falling
         // back to the caller's active context, same as `kj transport`), so
@@ -698,27 +746,27 @@ impl KjDispatcher {
             return self.dispatch_play(&argv[1..], caller);
         }
         if cmd == "rc" {
-            return self.dispatch_rc(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_rc(&argv[1..], caller)).await;
         }
         // `kj vi` drives kernel-owned editor sessions by path; the session
         // binds to whatever block owns the path, so no active context is needed
         // (same exemption as `kj rc`).
         if cmd == "vi" {
-            return self.dispatch_vi(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_vi(&argv[1..], caller)).await;
         }
         // `kj swap` addresses a recovered file buffer by path, same as
         // `kj vi`/`kj diff` — no active context needed to look one up.
         if cmd == "swap" {
-            return self.dispatch_swap(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_swap(&argv[1..], caller)).await;
         }
         if cmd == "config" {
-            return self.dispatch_config(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_config(&argv[1..], caller)).await;
         }
         // `kj diff` addresses both sides by VFS path (and, for history, by that
         // path's own oplog), never by context — same exemption rationale as
         // `kj vfs`/`kj cp`.
         if cmd == "diff" {
-            return self.dispatch_diff(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_diff(&argv[1..], caller)).await;
         }
         // `kj block` operates by --context ref when given one, so it can
         // run without an active context.
@@ -728,23 +776,23 @@ impl KjDispatcher {
         // `kj shadow` names its source with `--context` and defaults to the
         // active context, like `kj block`.
         if cmd == "shadow" {
-            return Box::pin(async { self.dispatch_shadow(&argv[1..], caller).await }).await;
+            return boxed(|| self.dispatch_shadow(&argv[1..], caller)).await;
         }
         // `kj binding` / `kj policy` take an optional <ctx>/<instance> arg and
         // default to the active context, so rc scripts (which run with an
         // active context) and external callers both reach them without a
         // mandatory join.
         if cmd == "binding" {
-            return self.dispatch_binding(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_binding(&argv[1..], caller)).await;
         }
         if cmd == "policy" {
-            return self.dispatch_policy(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_policy(&argv[1..], caller)).await;
         }
         // `kj mcp list/reload` is a broker-wide admin surface (external MCP
         // servers from mcp.toml), not scoped to any context — same
         // exemption rationale as `kj policy`/`kj config`.
         if cmd == "mcp" {
-            return Box::pin(async { self.dispatch_mcp(&argv[1..], caller).await }).await;
+            return boxed(|| self.dispatch_mcp(&argv[1..], caller)).await;
         }
         // `kj hook` administers the broker's hook tables directly
         // (`Broker::persist_hook_insert`/`persist_hook_delete` + the
@@ -754,7 +802,7 @@ impl KjDispatcher {
         // `builtin.hooks`' own admin tools. Broker-wide, not scoped to any context — same
         // exemption rationale as `kj mcp`/`kj policy`.
         if cmd == "hook" {
-            return self.dispatch_hook(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_hook(&argv[1..], caller)).await;
         }
         // `kj search` accepts --context ref or --all, no active context
         // required. Same exemption rationale as `kj block`.
@@ -772,17 +820,17 @@ impl KjDispatcher {
         // `kj context switch`, the user need not have an active context
         // to attach to one.
         if cmd == "attach" {
-            return Box::pin(async { self.dispatch_attach(&argv[1..], caller).await }).await;
+            return boxed(|| self.dispatch_attach(&argv[1..], caller)).await;
         }
         // `kj transport <play|pause|stop|tempo|ooda>` controls a context's beat.
         // Exempt from the active-context gate so `--context <ref>` works from a
         // session with no joined context (the beat scheduler is global).
         if cmd == "transport" {
-            return self.dispatch_transport(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_transport(&argv[1..], caller)).await;
         }
         // `kj models` is pure discovery against the LLM registry — no context.
         if cmd == "models" {
-            return self.dispatch_models(&argv[1..]).await;
+            return boxed(|| self.dispatch_models(&argv[1..])).await;
         }
         // `kj kaish primer` composes audience-general kaish guidance
         // (kaish-help) — no context needed, same exemption rationale as
@@ -797,17 +845,17 @@ impl KjDispatcher {
         }
 
         match cmd {
-            "fork" => Box::pin(async { self.dispatch_fork(&argv[1..], caller).await }).await,
-            "drive" => self.dispatch_drive(&argv[1..], caller).await,
-            "ping" => self.dispatch_ping(&argv[1..], caller).await,
-            "system" => self.dispatch_system(&argv[1..], caller).await,
-            "wait" => self.dispatch_wait(&argv[1..], caller).await,
-            "interrupt" => self.dispatch_interrupt(&argv[1..], caller).await,
-            "stage" => self.dispatch_stage(&argv[1..], caller).await,
-            "drift" => Box::pin(async { self.dispatch_drift(&argv[1..], caller).await }).await,
+            "fork" => boxed(|| self.dispatch_fork(&argv[1..], caller)).await,
+            "drive" => boxed(|| self.dispatch_drive(&argv[1..], caller)).await,
+            "ping" => boxed(|| self.dispatch_ping(&argv[1..], caller)).await,
+            "system" => boxed(|| self.dispatch_system(&argv[1..], caller)).await,
+            "wait" => boxed(|| self.dispatch_wait(&argv[1..], caller)).await,
+            "interrupt" => boxed(|| self.dispatch_interrupt(&argv[1..], caller)).await,
+            "stage" => boxed(|| self.dispatch_stage(&argv[1..], caller)).await,
+            "drift" => boxed(|| self.dispatch_drift(&argv[1..], caller)).await,
             "cache" => self.dispatch_cache(&argv[1..], caller),
-            "council" => self.dispatch_council(&argv[1..], caller).await,
-            "watch" => self.dispatch_watch(&argv[1..], caller).await,
+            "council" => boxed(|| self.dispatch_council(&argv[1..], caller)).await,
+            "watch" => boxed(|| self.dispatch_watch(&argv[1..], caller)).await,
             other => KjResult::Err(format!(
                 "kj: unknown command '{}'\n\n{}",
                 other,
@@ -1315,6 +1363,63 @@ fn unbound_denial(verb: &str, ctx: ContextId, state: &str, label: &str) -> KjRes
 pub(crate) fn clap_help_for<T: clap::CommandFactory>() -> KjResult {
     let mut cmd = T::command();
     KjResult::ok_ephemeral(cmd.render_help().to_string(), ContentType::Plain)
+}
+
+/// Box the future `make` returns, building it in this frame rather than the
+/// caller's.
+///
+/// An unoptimized build gives every awaited future its own slot in the
+/// awaiting frame, so a handler with many large arms pays for all of them
+/// at once. Constructing each through here leaves the caller holding only a
+/// pointer; the slot is freed when this returns.
+#[inline(never)]
+pub(crate) fn boxed<'a, F: std::future::Future + Send + 'a>(
+    make: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>> {
+    Box::pin(make())
+}
+
+/// `T::try_parse_from(argv)` over a clap `Command` built once per parser type.
+///
+/// Deriving a large `Command` (`kj context`'s is about half a MiB of stack in
+/// one unoptimized frame) on every parse stacks that frame under every rc nest.
+/// Build it once, clone it per parse; [`warm_command`] builds it ahead of time
+/// from a shallow stack.
+pub(crate) fn try_parse_cached<T, I, A>(argv: I) -> Result<T, clap::Error>
+where
+    T: clap::Parser + 'static,
+    I: IntoIterator<Item = A>,
+    A: Into<std::ffi::OsString> + Clone,
+{
+    let cmd = cached_command::<T>();
+    let mut matches = cmd.clone().try_get_matches_from(argv)?;
+    <T as clap::FromArgMatches>::from_arg_matches_mut(&mut matches).map_err(|err| {
+        let mut cmd = cmd;
+        err.format(&mut cmd)
+    })
+}
+
+fn command_cache() -> &'static std::sync::Mutex<std::collections::HashMap<std::any::TypeId, clap::Command>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::any::TypeId, clap::Command>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn cached_command<T: clap::CommandFactory + 'static>() -> clap::Command {
+    let id = std::any::TypeId::of::<T>();
+    if let Some(cmd) = command_cache().lock().unwrap().get(&id) {
+        return cmd.clone();
+    }
+    let cmd = T::command();
+    command_cache().lock().unwrap().insert(id, cmd.clone());
+    cmd
+}
+
+/// Build the cached `Command` for `T` now, so the first parse does not.
+pub(crate) fn warm_command<T: clap::CommandFactory + 'static>() {
+    if !command_cache().lock().unwrap().contains_key(&std::any::TypeId::of::<T>()) {
+        drop(cached_command::<T>());
+    }
 }
 
 /// Compose the full `kj` clap `Command` tree from every subcommand's derived
@@ -2505,8 +2610,8 @@ mod dispatch_size_tests {
     use super::test_helpers::*;
 
     /// Bound on the `dispatch` future. When this trips, await the new large
-    /// handler through `Box::pin(async { ... })` as `dispatch` does for
-    /// `context` and `fork`, instead of raising the bound.
+    /// handler through `boxed(|| ...)` as `dispatch` does for
+    /// every async verb, instead of raising the bound.
     const DISPATCH_FUTURE_MAX_BYTES: usize = 8 * 1024;
 
     #[tokio::test]
@@ -2519,7 +2624,7 @@ mod dispatch_size_tests {
         assert!(
             size <= DISPATCH_FUTURE_MAX_BYTES,
             "the kj dispatch future is {size} bytes, over {DISPATCH_FUTURE_MAX_BYTES}; \
-             await the new large handler through Box::pin(async {{ ... }}) in dispatch"
+             await the new large handler through boxed(|| ...) in dispatch"
         );
     }
 }

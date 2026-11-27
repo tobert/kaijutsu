@@ -416,7 +416,7 @@ impl KjDispatcher {
     }
 
     pub(crate) async fn dispatch_fork(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        let args = match ForkArgs::try_parse_from(argv) {
+        let args = match super::try_parse_cached::<ForkArgs, _, _>(argv) {
             Ok(a) => a,
             Err(e) => {
                 if matches!(

@@ -556,15 +556,13 @@ kernel through `spawn_kaish_thread`). Remove that pin, and run these tests on
 the default 2 MiB test thread again, when one `kj context rotate` nest fits
 there in a debug build.
 
-A debug-build rotate nest is about 2.1 MiB deep in 99 frames; it is depth,
-not recursion, and it passes at 3 MiB. Kaish is about a quarter of it
-(`execute_stmt_flow_dispatch` is 127 KB a frame). The rest is ours:
-- `ContextCommand::augment_subcommands` (clap derive, `kj/context.rs`) uses
-  526 KB in one frame, and it runs on every `kj context` parse.
-- `KjDispatcher::dispatch`'s instrumented body (`kj/mod.rs`) uses 185 KB a
-  frame, twice per nest.
-- `dispatch_context`, `context_rotate`, `rc::run`, and `rc::run_kai_script`
-  use 54–71 KB each.
+A debug-build rotate nest needed 2.1 MiB. With `kj` parsers cached
+(`kj::try_parse_cached`, warmed in `KjDispatcher::new`) and every async verb
+awaited through `kj::boxed`, it needs about 1.25 MiB, and the kernel lib
+suite passes on 2 MiB threads. Before removing the pin, measure the server
+wire suites on 2 MiB and keep a sensor that fails when a nest outgrows it
+(`dispatch_future_stays_small` covers only `dispatch`). Kaish's
+`execute_stmt_flow_dispatch` is 127 KB a frame, twice per nest.
 
 ---
 

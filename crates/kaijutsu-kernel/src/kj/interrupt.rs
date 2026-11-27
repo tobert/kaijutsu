@@ -46,7 +46,7 @@ pub(crate) struct InterruptArgs {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_interrupt(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        let parsed = match InterruptArgs::try_parse_from(argv) {
+        let parsed = match super::try_parse_cached::<InterruptArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
                 if matches!(
