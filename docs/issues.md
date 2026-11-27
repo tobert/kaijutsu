@@ -36,6 +36,22 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   test; only a multi-thread interleave between `open_listen` returning and
   the insert exposes it.
 
+## Boards: what the review pass leaves open (2026-11-27)
+- A topic and its first post are still two writes. A slug race cleans up
+  its orphan document, but the loser errors. Atomic creation needs a
+  `BlockStore` entry point built on `accept_locked_recorded`. The held path
+  opens the ask after the block is held. A denied topic's only post keeps
+  its slug.
+- Adopt `kaijutsu_present::board` in `kaijutsu-tui/src/boards.rs`
+  (`parse_board_list`, `parse_topic_list`, `parse_post_list`) and
+  `kaijutsu-app/src/view/board_feed.rs` (`decode_topics`, `read_posts`),
+  then delete the scrapers.
+- `board_search_semantic` does not filter hits through
+  `topic_has_visible_posts`; the index drops an emptied topic, so this is a
+  second guard.
+- Split `kj/board.rs` (about 3.5k lines) into read, write, moderation, and
+  settle modules beside `board/policy.rs`.
+
 ## Rotation: what the compensation pass leaves open (2026-11-27)
 - A crash between `--migrate`/`--compact` copying the successor document and
   the row transaction leaves an orphan Conversation document. The error paths

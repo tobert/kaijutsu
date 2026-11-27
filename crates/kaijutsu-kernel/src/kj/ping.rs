@@ -6,12 +6,11 @@
 //! board activity, then wakes the target through the live-input / turn
 //! admission path.
 
-use std::collections::{HashMap, VecDeque};
-
 use clap::Parser;
 use kaijutsu_types::{BlockKind, ContentType, ContextId, ContextState, PrincipalId, Role, Status, now_millis};
 
 use super::effect::{Classify, Effect};
+use super::rate_limit::RateLimiter;
 use super::refs;
 use super::{KjCaller, KjDispatcher, KjResult};
 
@@ -28,65 +27,7 @@ const BOARD_HINT_WINDOW_MS: i64 = 15 * 60 * 1000;
 const MAX_BOARD_HINTS: usize = 5;
 
 /// Per-`(sender, target)` sliding-window rate limiter for `kj ping`.
-pub(crate) struct PingRateLimiter {
-    inner: parking_lot::Mutex<PingRateState>,
-}
-
-struct PingRateState {
-    limit: usize,
-    window_ms: i64,
-    history: HashMap<(PrincipalId, ContextId), VecDeque<i64>>,
-}
-
-impl Default for PingRateLimiter {
-    fn default() -> Self {
-        Self::new(DEFAULT_PING_RATE_LIMIT, DEFAULT_PING_RATE_WINDOW_MS)
-    }
-}
-
-impl PingRateLimiter {
-    pub(crate) fn new(limit: usize, window_ms: i64) -> Self {
-        Self {
-            inner: parking_lot::Mutex::new(PingRateState {
-                limit,
-                window_ms,
-                history: HashMap::new(),
-            }),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn configure(&self, limit: usize, window_ms: i64) {
-        let mut state = self.inner.lock();
-        state.limit = limit;
-        state.window_ms = window_ms;
-        state.history.clear();
-    }
-
-    pub(crate) fn check_and_record(
-        &self,
-        sender: PrincipalId,
-        target: ContextId,
-        now_ms: i64,
-    ) -> Result<(), String> {
-        let mut state = self.inner.lock();
-        let limit = state.limit;
-        let window_ms = state.window_ms;
-        let cutoff = now_ms.saturating_sub(window_ms);
-        let entries = state.history.entry((sender, target)).or_default();
-        while entries.front().is_some_and(|&ts| ts < cutoff) {
-            entries.pop_front();
-        }
-        if entries.len() >= limit {
-            let secs = (window_ms / 1000).max(1);
-            return Err(format!(
-                "rate limit exceeded: at most {limit} pings per {secs}s to the same target"
-            ));
-        }
-        entries.push_back(now_ms);
-        Ok(())
-    }
-}
+pub(crate) type PingRateLimiter = RateLimiter<(PrincipalId, ContextId)>;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -182,9 +123,12 @@ impl KjDispatcher {
 
         if let Err(e) = self
             .ping_rate_limiter()
-            .check_and_record(caller.actor_id, target, now_millis() as i64)
+            .check_and_record((caller.actor_id, target), now_millis() as i64)
         {
-            return KjResult::Err(format!("kj ping: {e}"));
+            return KjResult::Err(format!(
+                "kj ping: rate limit exceeded: at most {} pings per {}s to the same target",
+                e.limit, e.window_secs
+            ));
         }
 
         // Contexts that cannot run turns (archived, concluded, staging, person,

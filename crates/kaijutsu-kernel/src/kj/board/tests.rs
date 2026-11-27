@@ -2355,3 +2355,251 @@ async fn board_writes_and_state_changes_exclude_each_other() {
         assert!(!res.is_ok() && res.message().contains("locked"), "{}", res.message());
     });
 }
+
+fn post_count_of(d: &KjDispatcher, doc: ContextId) -> i64 {
+    d.kernel_db().lock().get_topic(doc).unwrap().unwrap().post_count
+}
+
+/// `post_count` is the number of visible posts, whichever verb changed it.
+#[tokio::test]
+async fn post_count_is_the_visible_post_count_after_every_verb() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let lib_id = create_character(&d, "librarian", false).await;
+    let writer_id = create_character(&d, "writer", false).await;
+    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(root_ctx), &senpai_binding());
+    let writer_ctx = register_bound_context(&d, "writer-ctx", writer_id, Some(root_ctx), &worker_binding());
+    let lib = caller_as(lib_id, Some(lib_ctx));
+    let writer = caller_as(writer_id, Some(writer_ctx));
+
+    assert!(
+        d.dispatch(&[s("board"), s("create"), s("kb"), s("--policy"), s("curated")], &lib)
+            .await
+            .is_ok()
+    );
+
+    // A topic whose only post is held has no visible posts.
+    let held = d
+        .dispatch(
+            &[s("board"), s("post"), s("librarian/kb"), s("--title"), s("Held First"), s("body")],
+            &writer,
+        )
+        .await;
+    let doc = ContextId::parse(&data_str(&held, "document_id")).unwrap();
+    let ask = data_str(&held, "ask_id");
+    assert_eq!(post_count_of(&d, doc), 0, "a held-only topic has no visible posts");
+
+    assert!(d.dispatch(&[s("ledger"), s("allow"), ask], &lib).await.is_ok());
+    assert_eq!(post_count_of(&d, doc), 1, "release publishes the first post");
+
+    let reply = d
+        .dispatch(&[s("board"), s("reply"), s("librarian/kb/held-first"), s("second")], &lib)
+        .await;
+    assert!(reply.is_ok(), "{}", reply.message());
+    assert_eq!(post_count_of(&d, doc), 2);
+
+    let hide = d.dispatch(&[s("board"), s("hide"), s("librarian/kb/held-first#2")], &lib).await;
+    assert!(hide.is_ok(), "{}", hide.message());
+    assert_eq!(post_count_of(&d, doc), 1, "hiding a post removes it from the count");
+    let unhide = d.dispatch(&[s("board"), s("unhide"), s("librarian/kb/held-first#2")], &lib).await;
+    assert!(unhide.is_ok(), "{}", unhide.message());
+    assert_eq!(post_count_of(&d, doc), 2, "unhide restores it");
+
+    // A held reply is invisible until released; a released one counts once.
+    let held_reply = d
+        .dispatch(&[s("board"), s("reply"), s("librarian/kb/held-first"), s("third")], &writer)
+        .await;
+    let reply_ask = data_str(&held_reply, "ask_id");
+    assert_eq!(post_count_of(&d, doc), 2, "a held reply is not counted");
+    assert!(d.dispatch(&[s("ledger"), s("allow"), reply_ask], &lib).await.is_ok());
+    assert_eq!(post_count_of(&d, doc), 3, "release counts the reply exactly once");
+}
+
+/// A topic row that cannot be inserted must not leave its document behind.
+#[tokio::test]
+async fn failed_topic_insert_discards_the_new_document() {
+    let d = test_dispatcher().await;
+    let (root_id, root_ctx) = seed_root(&d);
+    let root = caller_as(root_id, Some(root_ctx));
+    let first = d
+        .dispatch(&[s("board"), s("post"), s("."), s("--title"), s("Dup"), s("one")], &root)
+        .await;
+    assert!(first.is_ok(), "{}", first.message());
+    let existing = topic_row(&d, &data_str(&first, "short_id"));
+
+    let doc = ContextId::new();
+    d.block_store()
+        .create_document_with_block(
+            doc,
+            root_id,
+            DocKind::Topic,
+            None,
+            Role::User,
+            BlockKind::Text,
+            "two".to_string(),
+            Status::Done,
+            ContentType::Markdown,
+        )
+        .unwrap();
+    let row = BoardTopicRow { document_id: doc, ..existing };
+    let err = d.insert_topic_or_discard_document(&row).unwrap_err();
+    assert!(err.contains("UNIQUE") || err.to_lowercase().contains("unique") || err.contains("exists"), "{err}");
+    assert!(!d.block_store().contains(doc), "the orphan document must be removed");
+    assert!(d.kernel_db().lock().get_document(doc).unwrap().is_none());
+}
+
+/// A refused `:wq` keeps the draft: the error names a reopened session that
+/// still holds the text, and a later `:wq` publishes it.
+#[tokio::test]
+async fn failed_board_wq_keeps_the_draft_in_a_reopened_session() {
+    let d = std::sync::Arc::new(test_dispatcher().await);
+    d.kernel().broker().set_kj_dispatcher(&d).await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let alice_id = create_character(&d, "alice", false).await;
+    let mut binding = worker_binding();
+    binding.grant(Capability::Editor);
+    let alice_ctx = register_bound_context(&d, "alice-ctx", alice_id, Some(root_ctx), &binding);
+    let alice = caller_as(alice_id, Some(alice_ctx));
+
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &alice).await.is_ok());
+    assert!(
+        d.dispatch(
+            &[s("board"), s("post"), s("alice/notes"), s("--title"), s("Guide"), s("first")],
+            &alice,
+        )
+        .await
+        .is_ok()
+    );
+    let opened = d
+        .dispatch(&[s("board"), s("reply"), s("alice/notes/guide"), s("--vi")], &alice)
+        .await;
+    let KjResult::Ok { data: Some(open_data), .. } = &opened else {
+        panic!("expected a session, got {opened:?}");
+    };
+    let sid = open_data["session"].as_u64().expect("session id");
+    // The topic locks after the session opened, so the commit is refused.
+    let lock = d.dispatch(&[s("board"), s("lock"), s("alice/notes/guide")], &alice).await;
+    assert!(lock.is_ok(), "{}", lock.message());
+
+    let refused = d
+        .dispatch(&[s("vi"), s("keys"), sid.to_string(), s("iprecious draft<Esc>:wq<CR>")], &alice)
+        .await;
+    let message = refused.message().to_string();
+    assert!(!refused.is_ok(), "the refused commit must be reported: {message}");
+    let (_, tail) = message
+        .split_once("kept open as vi session ")
+        .unwrap_or_else(|| panic!("the error must name the session holding the draft: {message}"));
+    let new_sid: u64 = tail
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .unwrap_or_else(|_| panic!("no session id in: {message}"));
+
+    let unlock = d.dispatch(&[s("board"), s("unlock"), s("alice/notes/guide")], &alice).await;
+    assert!(unlock.is_ok(), "{}", unlock.message());
+    let saved = d
+        .dispatch(&[s("vi"), s("keys"), new_sid.to_string(), s(":wq<CR>")], &alice)
+        .await;
+    assert!(saved.is_ok(), "{}", saved.message());
+    let read = d.dispatch(&[s("board"), s("read"), s("alice/notes/guide")], &alice).await;
+    assert!(read.message().contains("precious draft"), "{}", read.message());
+}
+
+fn data_of(res: &KjResult) -> serde_json::Value {
+    let KjResult::Ok { data: Some(v), .. } = res else {
+        panic!("expected structured data, got {res:?}");
+    };
+    v.clone()
+}
+
+fn sorted_keys(v: &serde_json::Value) -> Vec<String> {
+    let mut keys: Vec<String> = v.as_object().expect("an object").keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+/// The `.data` of `list`, `topics`, `recent` and `read` is what clients decode
+/// (`kaijutsu_present::board`): the exact keys are the contract.
+#[tokio::test]
+async fn board_read_verbs_emit_the_structured_data_clients_decode() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let alice_id = create_character(&d, "alice", false).await;
+    let alice_ctx = register_bound_context(&d, "alice-ctx", alice_id, Some(root_ctx), &worker_binding());
+    let alice = caller_as(alice_id, Some(alice_ctx));
+    assert!(
+        d.dispatch(&[s("board"), s("create"), s("notes"), s("--desc"), s("scratch")], &alice)
+            .await
+            .is_ok()
+    );
+    let posted = d
+        .dispatch(
+            &[s("board"), s("post"), s("alice/notes"), s("--title"), s("Guide [x]"), s("#2 first body\nline two")],
+            &alice,
+        )
+        .await;
+    assert!(posted.is_ok(), "{}", posted.message());
+    let doc = data_str(&posted, "document_id");
+    let reply = d
+        .dispatch(&[s("board"), s("reply"), s("alice/notes/guide-x"), s("--to"), s("1"), s("second")], &alice)
+        .await;
+    assert!(reply.is_ok(), "{}", reply.message());
+
+    let list = data_of(&d.dispatch(&[s("board"), s("list")], &alice).await);
+    let boards = list.as_array().expect("list is an array of objects");
+    let row = boards.iter().find(|b| b["handle"] == "alice/notes").expect("alice/notes listed");
+    assert_eq!(
+        sorted_keys(row),
+        ["board_id", "description", "handle", "owner", "policy"].map(String::from)
+    );
+    assert_eq!(row["owner"], "alice");
+    assert_eq!(row["policy"], "open");
+    assert_eq!(row["description"], "scratch");
+
+    let topic_keys = [
+        "age", "board", "board_id", "document_id", "id", "last_post_at", "locked", "path",
+        "post_count", "slug", "status", "tags", "title",
+    ]
+    .map(String::from);
+    for argv in [
+        vec![s("board"), s("topics"), s("alice/notes")],
+        vec![s("board"), s("recent"), s("--board"), s("alice/notes")],
+    ] {
+        let data = data_of(&d.dispatch(&argv, &alice).await);
+        let rows = data.as_array().expect("an array of objects");
+        assert_eq!(rows.len(), 1, "{argv:?}");
+        assert_eq!(sorted_keys(&rows[0]), topic_keys, "{argv:?}");
+        assert_eq!(rows[0]["document_id"], doc);
+        assert_eq!(rows[0]["path"], "alice/notes/guide-x");
+        assert_eq!(rows[0]["title"], "Guide [x]");
+        assert_eq!(rows[0]["post_count"], 2);
+        assert_eq!(rows[0]["status"], "open");
+        assert_eq!(rows[0]["id"].as_str().unwrap().len(), 8);
+    }
+
+    let read = data_of(&d.dispatch(&[s("board"), s("read"), s("alice/notes/guide-x")], &alice).await);
+    assert_eq!(
+        sorted_keys(&read),
+        [
+            "board_id", "document_id", "locked", "post_count", "posts", "short_id", "slug",
+            "status", "tags", "title"
+        ]
+        .map(String::from)
+    );
+    let posts = read["posts"].as_array().unwrap();
+    assert_eq!(posts.len(), 2);
+    assert_eq!(
+        sorted_keys(&posts[0]),
+        [
+            "author", "author_id", "block_id", "created_at", "excluded", "number",
+            "parent_number", "status", "text"
+        ]
+        .map(String::from)
+    );
+    assert_eq!(posts[0]["text"], "#2 first body\nline two");
+    assert_eq!(posts[0]["author"], "alice");
+    assert_eq!(posts[0]["status"], "done");
+    assert_eq!(posts[1]["number"], 2);
+    assert_eq!(posts[1]["parent_number"], 1);
+}

@@ -322,6 +322,22 @@ kj board lock '<topic>' | kj board unlock '<topic>'
 kj board hide '<topic>#<n>' | kj board unhide '<topic>#<n>'
 ```
 
+### Structured data
+
+The read verbs return structured `.data` (`--json`); clients decode it with
+`kaijutsu_present::board` and never parse the display text. Every key below is
+always present.
+
+| Verb | `.data` |
+|---|---|
+| `list` | Array of boards: `handle`, `board_id`, `policy`, `description`, `owner` (character name, or `null` for a context board). |
+| `topics`, `recent` | Array of topics: `id` (short), `document_id`, `board_id`, `board` (label), `slug`, `path` (`<board label>/<slug>`), `title`, `status`, `locked`, `tags`, `post_count`, `last_post_at` (ms), `age`. |
+| `read` | Object: `document_id`, `short_id`, `board_id`, `slug`, `title`, `status`, `locked`, `tags`, `post_count`, `posts`. Each post: `number`, `block_id`, `author`, `author_id`, `created_at`, `status`, `excluded`, `parent_number`, `text`. |
+
+`post_count` is the number of visible posts (not hidden, not held). Every verb
+that changes visibility (`reply`, `hide`, `unhide`, release of a held post)
+recomputes it the same way; a topic whose only post is held has `post_count` 0.
+
 `notes` reads a performer's track notes, newest first and limited to four posts
 by default. `--before` pages toward older posts. `--after` returns newer posts
 oldest first, with no default limit. The performer defaults to the caller and
@@ -348,6 +364,9 @@ Because each topic is one `BlockStore` document (`document_id`):
 - `extract_context_content` (`crates/kaijutsu-index/src/content.rs`) skips
   blocks where `excluded == true` so held (`Pending`) and hidden posts never
   enter the HNSW index.
+- When a topic has no embeddable block left (every post hidden or held),
+  `SemanticIndex::index_context` removes its index entry, so semantic search
+  stops returning it; unhiding a post embeds it again.
 - Board scoping uses `KernelDb::list_topic_ids` (which resolves live topics on
   one board or across all non-archived boards) paired with
   `SemanticIndex::search_in`, keeping `index_meta.db` schema-free of board

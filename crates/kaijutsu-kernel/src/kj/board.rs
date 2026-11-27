@@ -5,7 +5,7 @@
 //! `.senpai`). Each topic is a `DocKind::Topic` document in `BlockStore` paired
 //! with a `board_topics` row in `KernelDb`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use clap::{Parser, Subcommand};
@@ -16,6 +16,7 @@ use kaijutsu_types::{
 use regex::Regex;
 
 use super::effect::{Classify, Effect};
+use super::rate_limit::{RateExceeded, RateLimiter};
 use super::{KjCaller, KjDispatcher, KjResult, clap_help_for};
 use crate::kernel_db::{BoardRow, BoardTopicRow, CharacterRow, KernelDb};
 
@@ -35,65 +36,35 @@ pub(crate) const DEFAULT_BOARD_RATE_WINDOW_MS: i64 = 60_000;
 /// Maximum preview length (in Unicode scalar values) for backref headers.
 const BACKREF_PREVIEW_CHARS: usize = 60;
 
-/// Per-character sliding-window rate limiter for `open` boards.
-pub(crate) struct BoardRateLimiter {
-    inner: parking_lot::Mutex<BoardRateState>,
+/// Per-character sliding-window rate limiter for `open` boards, keyed by board and character.
+pub(crate) type BoardRateLimiter = RateLimiter<(BoardId, PrincipalId)>;
+
+fn board_rate_message(e: RateExceeded) -> String {
+    format!(
+        "rate limit exceeded: at most {} posts per {}s per character per board",
+        e.limit, e.window_secs
+    )
 }
 
-struct BoardRateState {
-    limit: usize,
-    window_ms: i64,
-    history: HashMap<(BoardId, PrincipalId), VecDeque<i64>>,
-}
-
-impl Default for BoardRateLimiter {
-    fn default() -> Self {
-        Self::new(DEFAULT_BOARD_RATE_LIMIT, DEFAULT_BOARD_RATE_WINDOW_MS)
-    }
-}
-
-impl BoardRateLimiter {
-    pub(crate) fn new(limit: usize, window_ms: i64) -> Self {
-        Self {
-            inner: parking_lot::Mutex::new(BoardRateState {
-                limit,
-                window_ms,
-                history: HashMap::new(),
-            }),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn configure(&self, limit: usize, window_ms: i64) {
-        let mut state = self.inner.lock();
-        state.limit = limit;
-        state.window_ms = window_ms;
-        state.history.clear();
-    }
-
-    pub(crate) fn check_and_record(
-        &self,
-        board_id: BoardId,
-        principal_id: PrincipalId,
-        now_ms: i64,
-    ) -> Result<(), String> {
-        let mut state = self.inner.lock();
-        let limit = state.limit;
-        let window_ms = state.window_ms;
-        let cutoff = now_ms.saturating_sub(window_ms);
-        let entries = state.history.entry((board_id, principal_id)).or_default();
-        while entries.front().is_some_and(|&ts| ts < cutoff) {
-            entries.pop_front();
-        }
-        if entries.len() >= limit {
-            let secs = (window_ms / 1000).max(1);
-            return Err(format!(
-                "rate limit exceeded: at most {limit} posts per {secs}s per character per board"
-            ));
-        }
-        entries.push_back(now_ms);
-        Ok(())
-    }
+/// Set a topic's `post_count` to its visible posts: the one rule every writer
+/// and moderator uses. `last_post_at` advances only when a post became visible.
+pub(crate) fn refresh_topic_post_count(
+    kernel: &crate::Kernel,
+    document_id: ContextId,
+    last_post_at: Option<i64>,
+) -> Result<(), String> {
+    let visible = kernel
+        .blocks()
+        .non_draft_snapshots(document_id)
+        .map_err(|e| format!("could not count visible posts: {e}"))?
+        .iter()
+        .filter(|b| !b.excluded)
+        .count() as i64;
+    kernel
+        .kernel_db()
+        .lock()
+        .set_topic_post_count(document_id, visible, last_post_at)
+        .map_err(|e| format!("could not update topic stats: {e}"))
 }
 
 /// Settle an answered `Origin::Board` ask: an allow releases the held post
@@ -128,19 +99,7 @@ pub(crate) fn settle_board_post_answer(
             .map_err(|e| format!("could not settle the held board post: {e}"))?;
     }
     if allowed {
-        let visible_count = blocks
-            .non_draft_snapshots(post.document_id)
-            .map(|snaps| snaps.iter().filter(|b| !b.excluded).count() as i64)
-            .unwrap_or(1);
-        kernel
-            .kernel_db()
-            .lock()
-            .update_topic_on_post_release(
-                post.document_id,
-                visible_count,
-                now_millis() as i64,
-            )
-            .map_err(|e| format!("could not update topic stats on release: {e}"))?;
+        refresh_topic_post_count(kernel, post.document_id, Some(now_millis() as i64))?;
     }
     kernel
         .kernel_db()
@@ -701,7 +660,7 @@ impl KjDispatcher {
                 board.description.as_str()
             };
             lines.push(format!(".  [{}]  {desc}", board.write_policy));
-            handles.push(serde_json::Value::String(".".to_string()));
+            handles.push(board_json(".", &board, None));
         }
 
         if all {
@@ -717,7 +676,7 @@ impl KjDispatcher {
                 } else {
                     lines.push(format!("{handle}  [{}]  {}", board.write_policy, board.description));
                 }
-                handles.push(serde_json::Value::String(handle));
+                handles.push(board_json(&handle, &board, Some(&char_name)));
             }
             if lines.is_empty() {
                 return KjResult::ok_with_data("(no boards)", serde_json::Value::Array(handles));
@@ -754,7 +713,7 @@ impl KjDispatcher {
                 } else {
                     lines.push(format!("{handle}  [{}]  {}", board.write_policy, board.description));
                 }
-                handles.push(serde_json::Value::String(handle));
+                handles.push(board_json(&handle, &board, Some(&ch.name)));
             }
         } else if lines.is_empty() {
             return KjResult::Err(format!(
@@ -832,11 +791,18 @@ impl KjDispatcher {
             .iter()
             .map(|t| format_topic_line(t, None))
             .collect();
-        let ids: Vec<serde_json::Value> = topics
+        let db = self.kernel_db().lock();
+        let mut board_labels: HashMap<BoardId, String> = HashMap::new();
+        let rows: Vec<serde_json::Value> = topics
             .iter()
-            .map(|t| serde_json::Value::String(t.document_id.short()))
+            .map(|t| {
+                let label = board_labels
+                    .entry(t.board_id)
+                    .or_insert_with(|| format_board_label(&db, t.board_id));
+                topic_json(t, label)
+            })
             .collect();
-        KjResult::ok_with_data(lines.join("\n"), serde_json::Value::Array(ids))
+        KjResult::ok_with_data(lines.join("\n"), serde_json::Value::Array(rows))
     }
 
     fn board_read(
@@ -940,22 +906,23 @@ impl KjDispatcher {
                     out.push('\n');
                 }
 
-                // Metadata only in structured `data` (full markdown body is in
-                // `stdout`) so MCP/shell JSON envelopes do not double payload size.
                 posts_json.push(serde_json::json!({
                     "number": post.number,
                     "block_id": post.snap.id.to_key(),
                     "author": post.author,
                     "author_id": post.snap.author().to_hex(),
                     "created_at": post.snap.created_at,
+                    "status": post.snap.status.as_str(),
                     "excluded": post.snap.excluded,
                     "parent_number": parent_number,
+                    "text": post.snap.content,
                 }));
             }
         }
 
         let data = serde_json::json!({
             "document_id": topic.document_id.to_hex(),
+            "short_id": topic.document_id.short(),
             "board_id": topic.board_id.to_hex(),
             "slug": topic.slug,
             "title": topic.title,
@@ -1036,7 +1003,7 @@ impl KjDispatcher {
                 .entry(t.board_id)
                 .or_insert_with(|| format_board_label(&db, t.board_id));
             lines.push(format_topic_line(t, Some(label.as_str())));
-            ids.push(serde_json::Value::String(t.document_id.short()));
+            ids.push(topic_json(t, label));
         }
         KjResult::ok_with_data(lines.join("\n"), serde_json::Value::Array(ids))
     }
@@ -1587,9 +1554,9 @@ impl KjDispatcher {
         if should_rate_limit
             && let Err(e) = self
                 .board_rate_limiter()
-                .check_and_record(board.board_id, caller.actor_id, now)
+                .check_and_record((board.board_id, caller.actor_id), now)
         {
-            return KjResult::Err(format!("kj board {verb}: {e}"));
+            return KjResult::Err(format!("kj board {verb}: {}", board_rate_message(e)));
         }
 
         let doc_id = ContextId::new();
@@ -1635,9 +1602,12 @@ impl KjDispatcher {
             created_by: caller.actor_id,
             created_at: now,
             last_post_at: now,
-            post_count: 1,
+            post_count: match decision {
+                WriteDecision::PublishDirect => 1,
+                WriteDecision::HoldForReview { .. } => 0,
+            },
         };
-        if let Err(e) = self.kernel_db().lock().insert_topic(&topic_row) {
+        if let Err(e) = self.insert_topic_or_discard_document(&topic_row) {
             return KjResult::Err(format!("kj board {verb}: {e}"));
         }
 
@@ -1704,6 +1674,24 @@ impl KjDispatcher {
                 "promoted_from": promoted_from.map(|id| id.to_hex()),
             }),
         )
+    }
+
+    /// Insert the topic row for an already created topic document. When the
+    /// insert fails (for example a concurrent post took the slug), delete the
+    /// document so no topic document exists without a `board_topics` row.
+    fn insert_topic_or_discard_document(&self, row: &BoardTopicRow) -> Result<(), String> {
+        let inserted = self.kernel_db().lock().insert_topic(row);
+        let Err(e) = inserted else {
+            return Ok(());
+        };
+        if let Err(cleanup) = self.block_store().delete_document(row.document_id) {
+            tracing::error!(
+                document = %row.document_id.short(),
+                "orphan topic document after failed topic insert: {cleanup}"
+            );
+            return Err(format!("{e}; the new document {} could not be removed: {cleanup}", row.document_id.short()));
+        }
+        Err(e.to_string())
     }
 
     pub(crate) async fn board_reply(
@@ -1803,9 +1791,9 @@ impl KjDispatcher {
         if should_rate_limit
             && let Err(e) = self
                 .board_rate_limiter()
-                .check_and_record(board.board_id, caller.actor_id, now)
+                .check_and_record((board.board_id, caller.actor_id), now)
         {
-            return KjResult::Err(format!("kj board reply: {e}"));
+            return KjResult::Err(format!("kj board reply: {}", board_rate_message(e)));
         }
 
         let block_id = match decision {
@@ -1885,8 +1873,11 @@ impl KjDispatcher {
             );
         }
 
-        if let Err(e) = self.kernel_db().lock().bump_topic_post_stats(topic.document_id, now) {
-            return KjResult::Err(format!("kj board reply: {e}"));
+        // The reply is already published: a failed count refresh must not
+        // turn it into an error (a retry would post a duplicate). The next
+        // refresh recomputes the count from the visible posts.
+        if let Err(e) = refresh_topic_post_count(self.kernel(), topic.document_id, Some(now)) {
+            tracing::error!(topic = %topic.document_id.short(), "reply published but {e}");
         }
 
         KjResult::ok_with_data(
@@ -2361,6 +2352,9 @@ impl KjDispatcher {
 
         if let Err(e) = self.block_store().set_excluded(topic.document_id, &target.id, hidden) {
             return KjResult::Err(format!("kj board {verb_str}: {e}"));
+        }
+        if let Err(e) = refresh_topic_post_count(self.kernel(), topic.document_id, None) {
+            tracing::error!(topic = %topic.document_id.short(), "{verb_str} applied but {e}");
         }
 
         let state = if hidden { "hid" } else { "restored" };
@@ -3006,6 +3000,37 @@ fn format_board_label(db: &KernelDb, board_id: BoardId) -> String {
         (Some(owner), Some(slug)) => format!("{}/{slug}", db.name_for(owner)),
         _ => format!("ctx:{}", board.board_id.short()),
     }
+}
+
+/// One `kj board list` row for `.data`.
+fn board_json(handle: &str, board: &BoardRow, owner: Option<&str>) -> serde_json::Value {
+    serde_json::json!({
+        "handle": handle,
+        "board_id": board.board_id.to_hex(),
+        "policy": board.write_policy.to_string(),
+        "description": board.description,
+        "owner": owner,
+    })
+}
+
+/// One `kj board topics|recent` row for `.data`. `board` is the board's label
+/// and `path` is `<board label>/<slug>`.
+fn topic_json(topic: &BoardTopicRow, board_label: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": topic.document_id.short(),
+        "document_id": topic.document_id.to_hex(),
+        "board_id": topic.board_id.to_hex(),
+        "board": board_label,
+        "slug": topic.slug,
+        "path": format!("{board_label}/{}", topic.slug),
+        "title": topic.title,
+        "status": topic.status.as_str(),
+        "locked": topic.locked,
+        "tags": topic.tags,
+        "post_count": topic.post_count,
+        "last_post_at": topic.last_post_at,
+        "age": super::format::format_age_compact(topic.last_post_at),
+    })
 }
 
 fn format_topic_line(topic: &BoardTopicRow, board_prefix: Option<&str>) -> String {

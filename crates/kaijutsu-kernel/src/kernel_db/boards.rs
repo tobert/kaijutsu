@@ -645,41 +645,21 @@ impl KernelDb {
         Ok(())
     }
 
-    /// Increment `post_count` and advance `last_post_at` when a reply lands.
-    pub fn bump_topic_post_stats(
-        &self,
-        document_id: ContextId,
-        now_ms: i64,
-    ) -> KernelDbResult<()> {
-        let updated = self.conn.execute(
-            "UPDATE board_topics
-                SET post_count = post_count + 1,
-                    last_post_at = MAX(last_post_at, ?1)
-             WHERE document_id = ?2",
-            params![now_ms, blob_param(document_id.as_bytes())],
-        )?;
-        if updated == 0 {
-            return Err(KernelDbError::NotFound(format!(
-                "topic {}",
-                document_id.short()
-            )));
-        }
-        Ok(())
-    }
-
-    /// Update `post_count` and advance `last_post_at` when a held post is released.
-    pub fn update_topic_on_post_release(
+    /// Record the topic's visible post count, and advance `last_post_at` when
+    /// `last_post_at` is given. `post_count` is always the number of visible
+    /// posts (non-draft, non-excluded blocks).
+    pub fn set_topic_post_count(
         &self,
         document_id: ContextId,
         visible_post_count: i64,
-        now_ms: i64,
+        last_post_at: Option<i64>,
     ) -> KernelDbResult<()> {
         let updated = self.conn.execute(
             "UPDATE board_topics
-                SET post_count = MAX(?1, 1),
-                    last_post_at = MAX(last_post_at, ?2)
+                SET post_count = ?1,
+                    last_post_at = MAX(last_post_at, COALESCE(?2, last_post_at))
              WHERE document_id = ?3",
-            params![visible_post_count, now_ms, blob_param(document_id.as_bytes())],
+            params![visible_post_count, last_post_at, blob_param(document_id.as_bytes())],
         )?;
         if updated == 0 {
             return Err(KernelDbError::NotFound(format!(
