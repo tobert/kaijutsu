@@ -29,6 +29,20 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - `shutdown`'s bounded `service.cancel()` has no test; a test server that
   never finishes its close would pin it.
 
+## Context HUD and streaming: what the review pass leaves open (2026-11-27)
+- listContexts runs `last_turn_was_refused`, `performer_of`, `hud_gate_info`,
+  and a ledger query per context under the KernelDb mutex
+  (`hud.rs` `build_context_huds`). Batch `held_refusal` like
+  `control_counts` (one grouped query) and compute streaks only for contexts
+  with a council judge. Measure with several hundred contexts.
+- `KernelHudStore.by_context` is never pruned. Add `KernelHudStore::forget`
+  and call it from the kernel-side archive step (`kernel_db/context_ring.rs`
+  `archive_context`, `archive_with_shadows`); decay `last_vibe`, `last_tps`,
+  and `last_entropy` too.
+- `advance_past_non_history_blocks` clones every block snapshot at each
+  Thinking, Text, and Tool start (`llm_stream.rs`). It needs a borrowing
+  `BlockStore` accessor such as `with_blocks_after(anchor, f)`.
+
 ## Approval UX and `gate.toml` ergonomics (2026-11-24)
 
 - **Frequent `'t a'` approvals in interactive use.** Amy is hitting too many manual `'t a'` approvals during normal banto/senpai/kohai work; needs a design discussion on how to reduce approval friction (e.g., broader safe defaults, scoped standing rules, or board/handoff scoping across senpai/kohai) without weakening the turn-identity / auth model (`docs/approval-identity.md`).
