@@ -300,6 +300,29 @@ impl SemanticIndex {
         Ok(())
     }
 
+    /// Drop a context that no longer has embeddable content (every block
+    /// excluded, hidden, or non-text). Removes its metadata row and
+    /// synthesis, and clears its graph slot so searches stop returning it.
+    /// The graph point itself is reclaimed by the next rebuild.
+    async fn remove_context(&self, ctx_id: ContextId) -> Result<(), IndexError> {
+        let metadata = self.metadata.clone();
+        let hnsw_store = self.hnsw.clone();
+        let synthesis_cache = self.synthesis_cache.clone();
+        tokio::task::spawn_blocking(move || {
+            // Lock order: metadata, then hnsw.
+            let mut meta = metadata.lock().unwrap();
+            let Some(slot) = meta.get_slot(ctx_id)? else {
+                return Ok(());
+            };
+            meta.remove(ctx_id)?;
+            hnsw_store.write().unwrap().clear_slot(slot);
+            synthesis_cache.remove(ctx_id);
+            Ok(())
+        })
+        .await
+        .map_err(|e| IndexError::Index(format!("remove from index: {e}")))?
+    }
+
     /// Index a context's blocks. Returns true if content was (re-)embedded.
     ///
     /// Service inference holds no storage locks. An optimistic hash check
@@ -310,7 +333,7 @@ impl SemanticIndex {
         blocks: &[BlockSnapshot],
     ) -> Result<bool, IndexError> {
         let (text, hash) = extract_context_content(blocks, self.config.max_context_bytes);
-        if text.is_empty() { return Ok(false); }
+        if text.is_empty() { return self.remove_context(ctx_id).await.map(|_| false); }
         let metadata = self.metadata.clone();
         let before = tokio::task::spawn_blocking(move || metadata.lock().unwrap().get_content_hash(ctx_id))
             .await.map_err(|e| IndexError::Index(format!("read index metadata: {e}")))??;
@@ -1185,6 +1208,36 @@ mod tests {
         let indexed = idx.index_context(ctx, &[]).await.unwrap();
         assert!(!indexed, "empty blocks should not be indexed");
         assert!(idx.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_content_emptied_removes_entry_and_restores_on_return() {
+        let dir = TempDir::new().unwrap();
+        let config = test_config(dir.path());
+        let idx = SemanticIndex::new(config, Box::new(MockEmbedder { dims: 32 })).unwrap();
+        seed_filler(&idx, 12).await;
+
+        let ctx = ContextId::new();
+        let blocks = make_blocks(ctx, "secret topic text");
+        assert!(idx.index_context(ctx, &blocks).await.unwrap());
+        let allowed: std::collections::HashSet<_> = [ctx].into_iter().collect();
+        assert_eq!(idx.search_in("secret topic text", &allowed, 5).await.unwrap().len(), 1);
+
+        // Every block becomes excluded: nothing remains to embed.
+        let mut hidden = blocks.clone();
+        for b in &mut hidden {
+            b.excluded = true;
+        }
+        assert!(!idx.index_context(ctx, &hidden).await.unwrap());
+        assert!(
+            idx.search_in("secret topic text", &allowed, 5).await.unwrap().is_empty(),
+            "a context with no embeddable content must leave the index"
+        );
+        assert!(idx.search("secret topic text", 20).await.unwrap().iter().all(|r| r.context_id != ctx));
+
+        // Unhide: the same content is embedded again.
+        assert!(idx.index_context(ctx, &blocks).await.unwrap());
+        assert_eq!(idx.search_in("secret topic text", &allowed, 5).await.unwrap().len(), 1);
     }
 
     #[tokio::test]

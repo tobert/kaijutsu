@@ -8,6 +8,7 @@
 //! All commands go through `KjDispatcher`, which holds Arc refs to shared
 //! kernel state and is constructed once per server.
 
+mod rate_limit;
 mod shadow;
 mod slot;
 pub mod alias;
@@ -527,10 +528,16 @@ impl KjDispatcher {
             roster,
             weak_self: parking_lot::RwLock::new(None),
             semantic_index: parking_lot::RwLock::new(None),
-            board_rate_limiter: Arc::new(board::BoardRateLimiter::default()),
+            board_rate_limiter: Arc::new(board::BoardRateLimiter::new(
+                board::DEFAULT_BOARD_RATE_LIMIT,
+                board::DEFAULT_BOARD_RATE_WINDOW_MS,
+            )),
             board_fence: parking_lot::RwLock::new(()),
             notes_write: tokio::sync::Mutex::new(()),
-            ping_rate_limiter: Arc::new(ping::PingRateLimiter::default()),
+            ping_rate_limiter: Arc::new(ping::PingRateLimiter::new(
+                ping::DEFAULT_PING_RATE_LIMIT,
+                ping::DEFAULT_PING_RATE_WINDOW_MS,
+            )),
         }
     }
 
