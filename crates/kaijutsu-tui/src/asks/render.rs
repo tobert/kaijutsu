@@ -4,6 +4,7 @@
 use ratatui::text::{Line, Span};
 
 use crate::present::Palette;
+use crate::width::ellipsize;
 
 use super::fold::context_facts;
 use super::state::{LedgerRow, Offer, RedeemedMark, filtered_rows};
@@ -161,26 +162,26 @@ pub fn render_ledger(
                 "! {:<36} {:>6}  {:<12} {:<10} {:<14} {:<12} {:<12} {}",
                 r.request_id,
                 r.age.as_deref().unwrap_or("—"),
-                clip(&r.context_label, 12),
-                clip(&r.performer, 10),
-                clip(&r.hook, 14),
-                clip(r.asker.as_deref().unwrap_or("—"), 12),
-                clip(r.reviewer.as_deref().unwrap_or("—"), 12),
+                ellipsize(&r.context_label, 12),
+                ellipsize(&r.performer, 10),
+                ellipsize(&r.hook, 14),
+                ellipsize(r.asker.as_deref().unwrap_or("—"), 12),
+                ellipsize(r.reviewer.as_deref().unwrap_or("—"), 12),
                 r.statement,
             ),
             LedgerRow::Answered(r) => format!(
                 "  {:<36} {:>6}  {:<12} {:<14} {:<8} {:<16} {}",
                 r.request_id,
                 r.time.as_deref().unwrap_or("—"),
-                clip(&r.context_label, 12),
-                clip(r.decision.as_deref().unwrap_or("—"), 14),
-                clip(r.principal.as_deref().unwrap_or("—"), 8),
+                ellipsize(&r.context_label, 12),
+                ellipsize(r.decision.as_deref().unwrap_or("—"), 14),
+                ellipsize(r.principal.as_deref().unwrap_or("—"), 8),
                 r.redeemed.text(),
                 r.statement,
             ),
         };
         let style = if idx == selected { palette.warning() } else { palette.status() };
-        lines.push(Line::from(Span::styled(truncate_plain(&text, width_usize), style)));
+        lines.push(Line::from(Span::styled(ellipsize(&text, width_usize), style)));
     }
     if visible.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -233,7 +234,7 @@ fn ledger_hints(selected: Option<&LedgerRow>, width: usize) -> String {
         return full;
     }
     let short = items.iter().map(|(_, short)| short.as_str()).collect::<Vec<_>>().join("  ");
-    truncate_plain(&short, width)
+    ellipsize(&short, width)
 }
 
 /// Extract extra paragraphs from `summary.description` (skipping paragraph 0).
@@ -364,26 +365,6 @@ pub struct AskDetailView<'a> {
     pub publication_abandoned: Option<&'a str>,
 }
 
-/// Cut a string to fit a column, marking the cut with `…`.
-fn clip(s: &str, width: usize) -> String {
-    if s.chars().count() <= width {
-        s.to_string()
-    } else if width == 0 {
-        String::new()
-    } else {
-        let mut out: String = s.chars().take(width.saturating_sub(1)).collect();
-        out.push('…');
-        out
-    }
-}
-
-/// Cut a whole line to `width` columns, marking the cut with `…` — the
-/// table-row analogue of [`clip`], applied after a row's columns are already
-/// joined.
-fn truncate_plain(s: &str, width: usize) -> String {
-    clip(s, width)
-}
-
 /// Greedy word wrap over plain text, one style throughout — the asks/ledger
 /// surfaces render flush-left text, never a model's markdown
 /// (`docs/tui.md`, "Surfaces"), so this needs none of `present.rs`'s
@@ -446,7 +427,7 @@ pub fn active_view_lines(app: &crate::app::App, width: u16) -> Option<Vec<Line<'
         };
         return Some(render_ask_card(&view, width, &app.palette));
     }
-    if let Some(view) = &app.ledger_view {
+    if let Some(view) = app.overlay.ledger() {
         if let Some(detail) = &view.detail {
             let summary = &detail.summary;
             let (context_label, performer) = summary

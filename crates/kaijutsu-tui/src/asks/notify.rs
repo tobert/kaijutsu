@@ -47,7 +47,7 @@ pub fn ask_notification(focused: bool, label: &str) -> Option<String> {
     if focused {
         return None;
     }
-    let label: String = label.chars().filter(|c| !c.is_control()).collect();
+    let label = crate::terminal_safe::terminal_safe(label);
     let body = format!("{label}: ask pending");
     Some(format!("\x1b]777;notify;kaijutsu;{body}\x1b\\\x1b]9;{body}\x1b\\"))
 }

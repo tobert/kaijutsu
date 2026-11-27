@@ -371,9 +371,14 @@ fn apply_delivery(
                 app.apply_collapse_change(context_id, change);
             }
             let mut hydrated = false;
+            let mut rejected = false;
             if let Some(view) = app.views.get_mut(&context_id) {
                 if let Err(e) = view.mirror.receive(delivery) {
-                    tracing::warn!(context = %context_id.short(), error = %e, "mirror rejected a delivery");
+                    // A mirror that rejected a delivery refuses every later
+                    // one until a snapshot lands, so the transcript would
+                    // freeze: ask for the snapshot.
+                    tracing::warn!(context = %context_id.short(), error = %e, "mirror rejected a delivery; rehydrating");
+                    rejected = true;
                 }
                 view.auto_fold();
                 hydrated = view.mirror.is_hydrated();
@@ -390,6 +395,9 @@ fn apply_delivery(
             // reconciles again once the snapshot applies.
             if hydrated {
                 reconcile_draft(app, context_id);
+            }
+            if rejected {
+                return Rehydrate::Needed;
             }
         }
         FeedEvent::Resubscribed => return Rehydrate::Needed,
@@ -811,6 +819,41 @@ pub(super) mod tests {
             app.compose.text(),
             "new",
             "a delivery against a still-buffering mirror must not overwrite the fresh draft"
+        );
+    }
+
+    /// A mirror that rejects a delivery refuses every later one until a
+    /// snapshot lands, so the transcript would freeze. The rejection asks
+    /// for the fresh snapshot, the way a reconnect does.
+    #[test]
+    fn a_mirror_that_rejects_a_delivery_asks_for_a_fresh_snapshot() {
+        let id = ContextId::new();
+        let mut app = App::new("amy");
+        let mut mirror = ContextMirror::new(id);
+        mirror.apply_snapshot(Vec::new(), 1).unwrap();
+        app.views.insert(id, ContextView::new(mirror));
+        let (mut feeds, _hydrated) = feeds_for_test();
+
+        let unknown = BlockId::new(id, PrincipalId::new(), 99);
+        let bad = |version| {
+            FeedEvent::Changed(ContextDelivery {
+                context_id: id,
+                events: vec![VersionedChange {
+                    version,
+                    change: ContextChange::TextAppended { block_id: unknown, suffix: "x".into() },
+                }],
+                version,
+            })
+        };
+        assert_eq!(
+            apply_delivery(&mut app, &mut feeds, id, bad(2)),
+            Rehydrate::Needed,
+            "the delivery the mirror rejected"
+        );
+        assert_eq!(
+            apply_delivery(&mut app, &mut feeds, id, bad(3)),
+            Rehydrate::Needed,
+            "a poisoned mirror refuses the next delivery too"
         );
     }
 

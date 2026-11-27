@@ -180,6 +180,25 @@ pub fn live_context_ids(server: &EphemeralServer, label: &str) -> Vec<kaijutsu_t
     })
 }
 
+/// The blocks the kernel holds across every live context: what a client that
+/// authors nothing leaves unchanged.
+pub fn kernel_block_count(server: &EphemeralServer) -> usize {
+    with_kernel(server, async |kernel| {
+        let mut total = 0;
+        for info in kernel.list_contexts().await.expect("list contexts") {
+            if info.archived {
+                continue;
+            }
+            total += kernel
+                .get_blocks(info.id, &kaijutsu_types::BlockQuery::All)
+                .await
+                .expect("read a context's blocks")
+                .len();
+        }
+        total
+    })
+}
+
 /// Every context's draft as the kernel holds it for `server`'s root
 /// principal: the kernel side of what the client's compose line shows.
 pub fn kernel_drafts(server: &EphemeralServer) -> Vec<String> {
