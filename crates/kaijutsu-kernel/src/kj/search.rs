@@ -65,7 +65,7 @@ impl KjDispatcher {
             let mut cmd = <SearchArgs as clap::CommandFactory>::command();
             return KjResult::ok_ephemeral(cmd.render_help().to_string(), ContentType::Plain);
         }
-        let parsed = match SearchArgs::try_parse_from(argv) {
+        let parsed = match super::try_parse_cached::<SearchArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
                 if matches!(

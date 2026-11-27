@@ -9,7 +9,7 @@ use super::format::{
     ContextBound, format_context_table, format_context_tree, format_fork_lineage,
 };
 use super::refs::{parse_context_ref, resolve_context_ref};
-use super::{clap_help_for, KjCaller, KjDispatcher, KjResult};
+use super::{boxed, clap_help_for, KjCaller, KjDispatcher, KjResult};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -625,7 +625,7 @@ impl KjDispatcher {
         if argv.is_empty() {
             return clap_help_for::<ContextArgs>();
         }
-        let parsed = match ContextArgs::try_parse_from(argv) {
+        let parsed = match super::try_parse_cached::<ContextArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
                 if matches!(
@@ -690,43 +690,43 @@ impl KjDispatcher {
         }
 
         match parsed.command {
-            ContextCommand::List { tree, senpai } => self.context_list(tree, senpai.as_deref(), caller).await,
+            ContextCommand::List { tree, senpai } => boxed(|| self.context_list(tree, senpai.as_deref(), caller)).await,
             ContextCommand::Info { context } => {
-                self.context_info(context.as_deref(), caller).await
+                boxed(|| self.context_info(context.as_deref(), caller)).await
             }
             ContextCommand::Turns { context, limit } => {
                 self.context_turns(context.as_deref(), limit, caller)
             }
             ContextCommand::Prompt { context } => {
-                self.context_prompt(context.as_deref(), caller).await
+                boxed(|| self.context_prompt(context.as_deref(), caller)).await
             }
-            ContextCommand::Current => self.context_current(caller).await,
-            ContextCommand::Switch { context } => self.context_switch(&context, caller).await,
-            ContextCommand::Scratch => self.context_scratch(caller).await,
+            ContextCommand::Current => boxed(|| self.context_current(caller)).await,
+            ContextCommand::Switch { context } => boxed(|| self.context_switch(&context, caller)).await,
+            ContextCommand::Scratch => boxed(|| self.context_scratch(caller)).await,
             ContextCommand::Rebind { context } => {
-                self.context_rebind(context.as_deref(), caller).await
+                boxed(|| self.context_rebind(context.as_deref(), caller)).await
             }
             ContextCommand::Set { context, senpai: Some(senpai), .. } => {
-                self.context_set_senpai(context.as_deref(), &senpai, caller).await
+                boxed(|| self.context_set_senpai(context.as_deref(), &senpai, caller)).await
             }
             ContextCommand::Set { context, egress_allow, egress_deny, senpai: None, config } => {
-                self.context_set(context.as_deref(), &egress_allow, &egress_deny, config.into(), caller).await
+                boxed(|| self.context_set(context.as_deref(), &egress_allow, &egress_deny, config.into(), caller)).await
             }
             ContextCommand::Unset { context, env } => {
                 self.context_unset(context.as_deref(), env.as_deref(), caller)
             }
             ContextCommand::Log { context } => self.context_log(context.as_deref(), caller),
             ContextCommand::Archive { context, children: false, .. } => match context {
-                Some(context) => Box::pin(self.context_archive(&context, caller)).await,
+                Some(context) => boxed(|| self.context_archive(&context, caller)).await,
                 None => KjResult::Err(
                     "kj context archive: name the context to archive, or pass --children".to_string(),
                 ),
             },
             ContextCommand::Archive { context, children: true, performer } => {
-                Box::pin(self.context_archive_children(context.as_deref(), performer.as_deref(), caller)).await
+                boxed(|| self.context_archive_children(context.as_deref(), performer.as_deref(), caller)).await
             }
             ContextCommand::Create { character, name, parent, senpai, cwd_optional, config } => {
-                Box::pin(self.context_create(
+                boxed(|| self.context_create(
                     name.as_deref(),
                     parent.as_deref(),
                     senpai.as_deref(),
@@ -742,7 +742,7 @@ impl KjDispatcher {
                 // Boxed, as create and archive are: the rotation carries the
                 // successor's create lifecycle and its own archive lifecycle,
                 // and every `kj context` dispatch future would hold them.
-                Box::pin(self.context_rotate(
+                boxed(|| self.context_rotate(
                     context.as_deref(),
                     migrate.then_some(drop.as_slice()),
                     compact,
@@ -751,16 +751,16 @@ impl KjDispatcher {
                 ))
                 .await
             }
-            ContextCommand::Conclude { context } => self.context_conclude(&context, caller).await,
-            ContextCommand::Promote { context } => self.context_promote(&context, caller).await,
-            ContextCommand::Demote { context } => self.context_demote(&context, caller).await,
-            ContextCommand::Pause { context } => self.context_pause(&context, caller, true).await,
-            ContextCommand::Resume { context } => self.context_pause(&context, caller, false).await,
+            ContextCommand::Conclude { context } => boxed(|| self.context_conclude(&context, caller)).await,
+            ContextCommand::Promote { context } => boxed(|| self.context_promote(&context, caller)).await,
+            ContextCommand::Demote { context } => boxed(|| self.context_demote(&context, caller)).await,
+            ContextCommand::Pause { context } => boxed(|| self.context_pause(&context, caller, true)).await,
+            ContextCommand::Resume { context } => boxed(|| self.context_pause(&context, caller, false)).await,
             ContextCommand::Rename { name, context } => {
-                self.context_rename(&name, context.as_deref(), caller).await
+                boxed(|| self.context_rename(&name, context.as_deref(), caller)).await
             }
             ContextCommand::Retag { label, context } => {
-                self.context_retag(&label, &context, caller).await
+                boxed(|| self.context_retag(&label, &context, caller)).await
             }
             ContextCommand::Hydrate {
                 context,

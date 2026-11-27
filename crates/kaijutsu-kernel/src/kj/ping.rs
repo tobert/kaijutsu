@@ -108,7 +108,7 @@ impl Classify for PingArgs {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_ping(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        let parsed = match PingArgs::try_parse_from(argv) {
+        let parsed = match super::try_parse_cached::<PingArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
                 if matches!(

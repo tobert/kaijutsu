@@ -98,7 +98,7 @@ impl KjDispatcher {
             let mut cmd = <DocArgs as clap::CommandFactory>::command();
             return KjResult::ok_ephemeral(cmd.render_help().to_string(), ContentType::Plain);
         }
-        let parsed = match DocArgs::try_parse_from(argv) {
+        let parsed = match super::try_parse_cached::<DocArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
                 if matches!(
