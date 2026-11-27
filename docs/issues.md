@@ -57,10 +57,16 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   the row transaction leaves an orphan Conversation document. The error paths
   delete it, but no boot sweep covers the crash window; row-first needs
   `publish_fork` to accept an existing documents row.
-- A deferred rotation whose turn lease drops without settling
-  (`TurnLease::drop`) leaves the predecessor detached from its tracks until
-  the next kernel start abandons the rotation; the lease has no dispatcher to
-  compensate at runtime.
+- A deferred rotation whose turn ends without settling it (`TurnLease::drop`)
+  leaves the successor live and the predecessor off its tracks until that
+  context's next `kj context rotate` or a kernel restart. Give the lease a
+  kernel-owned abandon channel.
+- `BeatScheduler.departed` keeps one `Attachment` per context that left a
+  track until it attaches there again or the track is deleted; an archived
+  context's entry stays for the life of the process.
+- The `rotate` lifecycle runs after the scheduler's horizon detach, so
+  `transport_env` gives the script no `KJ_TRACK`, `KJ_PULSE`, or other
+  transport variables (`beat.rs` `fire_lifecycle`).
 - The deferred settlement path's re-attach (`settle_rotation_steps` with
   `detached = true`) has no beat-wired test.
 
