@@ -91,6 +91,16 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - Lane L6 items not taken today: F6.9, F6.10, F6.13, F6.15, and blank-line
   drift in `run/terminal.rs` and `signals.rs`.
 
+## Overdue splits and duplicate dependencies (2026-11-27)
+- `kj/context.rs` is about 11k lines; the rotation machinery
+  (`context_rotate`, `RotationAttempt`, `settle_rotation_steps`,
+  `abandon_rotation`, detach/attach helpers) belongs in `kj/rotate.rs`.
+- `runtime/llm_stream.rs` is about 11k lines; split the write-point,
+  instruction, and lifetime pieces from the stream loop.
+- The kernel carries OpenTelemetry 0.31 (`kaish-opentelemetry`, for kaish
+  0.19's context bridge) beside the workspace's 0.33. Drop the second copy
+  when kaish moves to 0.33.
+
 ## Context HUD and streaming: what the review pass leaves open (2026-11-27)
 - listContexts runs `last_turn_was_refused`, `performer_of`, `hud_gate_info`,
   and a ledger query per context under the KernelDb mutex
