@@ -29,6 +29,18 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - `shutdown`'s bounded `service.cancel()` has no test; a test server that
   never finishes its close would pin it.
 
+## Rotation: what the compensation pass leaves open (2026-11-27)
+- A crash between `--migrate`/`--compact` copying the successor document and
+  the row transaction leaves an orphan Conversation document. The error paths
+  delete it, but no boot sweep covers the crash window; row-first needs
+  `publish_fork` to accept an existing documents row.
+- A deferred rotation whose turn lease drops without settling
+  (`TurnLease::drop`) leaves the predecessor detached from its tracks until
+  the next kernel start abandons the rotation; the lease has no dispatcher to
+  compensate at runtime.
+- The deferred settlement path's re-attach (`settle_rotation_steps` with
+  `detached = true`) has no beat-wired test.
+
 ## Context HUD and streaming: what the review pass leaves open (2026-11-27)
 - listContexts runs `last_turn_was_refused`, `performer_of`, `hud_gate_info`,
   and a ledger query per context under the KernelDb mutex

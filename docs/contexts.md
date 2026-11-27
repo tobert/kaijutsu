@@ -88,7 +88,12 @@ separate batch before using relative paths in that directory.
   context rotates itself from its running turn, it gets one final model call
   with only `done` available. The archive lifecycle runs after that call ends,
   whether or not the model calls `done`. An idle rotation does not call the
-  model for signoff.
+  model for signoff. A rotation that stops before it commits is abandoned:
+  the successor is archived with its blocks kept, its track attachments are
+  deleted, and the predecessor stays live and is attached to its tracks
+  again. `context_rotations` records each rotation until it commits or is
+  abandoned, and the kernel's start abandons any it still records, with a
+  notice in the predecessor's log.
 - **Archive (`kj context archive <id> --confirm`) and promote
   (`kj context promote <id>`).** Contexts are never deleted. Archiving runs the
   performer's `archive` rc lifecycle, abandons pending asks for that context,

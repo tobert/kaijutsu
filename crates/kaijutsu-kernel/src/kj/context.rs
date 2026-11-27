@@ -2352,10 +2352,11 @@ impl KjDispatcher {
     /// one more transaction archives the predecessor, reparents its live kohai
     /// to the successor, and moves its label, ring seat and `handoff_ctx` and
     /// `root_ctx` pointers, after the predecessor's `archive` rc lifecycle
-    /// runs. Archived kohai keep their historical `senpai_ctx`. Otherwise the
-    /// predecessor stays live and the successor stays unlabeled for
-    /// inspection. The hydration window is not copied: its marker names a
-    /// block in the predecessor.
+    /// runs. Archived kohai keep their historical `senpai_ctx`. A rotation
+    /// that stops before its commit is abandoned ([`RotationAttempt`]): the
+    /// successor is archived with its blocks kept for inspection, and the
+    /// predecessor stays live and back on its tracks. The hydration window
+    /// is not copied: its marker names a block in the predecessor.
     ///
     /// `migrate` carries the predecessor's conversation into the successor
     /// before its create lifecycle runs, leaving out the predecessor's
@@ -2447,12 +2448,6 @@ impl KjDispatcher {
             )),
         };
         let is_handoff_log = matches!(placement, CharacterPlacement::Senpai(_));
-        // The successor of a root console has no senpai until `commit_rotation`
-        // moves `root_ctx` to it, so a rotation that stops before then archives it.
-        let root_console = match self.kernel_db().lock().is_root_console(predecessor.context_id) {
-            Ok(root) => root,
-            Err(e) => return KjResult::Err(format!("kj context rotate: {e}")),
-        };
         // Claim the context after the authority above and before anything
         // moves. The check and the claim are one atomic act, so a second
         // rotation is refused with no successor created and nothing detached,
@@ -2492,19 +2487,26 @@ impl KjDispatcher {
 
         let successor_id = ContextId::new();
         // The carried conversation is copied before the successor's rows,
-        // which accept an existing document.
+        // which accept an existing document. Until the rows exist, a failure
+        // deletes the copy, which no context would own.
         let migrated = match migration {
             None => None,
             Some(drop) => match self.migrate_conversation(predecessor.context_id, successor_id, drop) {
                 Ok(report) => Some(report),
-                Err(e) => return KjResult::Err(format!("kj context rotate: could not carry the conversation: {e}; {name} stays live")),
+                Err(e) => {
+                    let copy = self.discard_unowned_document(successor_id);
+                    return KjResult::Err(format!("kj context rotate: could not carry the conversation: {e}; {copy}{name} stays live"));
+                }
             },
         };
         let compacted = match compact {
             None => None,
             Some(keep) => match self.compact_conversation(&predecessor, character.as_ref().map(|c| c.principal_id), successor_id, keep, caller).await {
                 Ok(carry) => Some(carry),
-                Err(e) => return KjResult::Err(format!("kj context rotate: could not compact the conversation: {e}; {name} stays live")),
+                Err(e) => {
+                    let copy = self.discard_unowned_document(successor_id);
+                    return KjResult::Err(format!("kj context rotate: could not compact the conversation: {e}; {copy}{name} stays live"));
+                }
             },
         };
         let parent = predecessor.forked_from;
@@ -2532,6 +2534,7 @@ impl KjDispatcher {
                 db.copy_context_egress(predecessor.context_id, successor_id)?;
                 db.copy_context_controls(predecessor.context_id, successor_id)?;
                 db.set_context_env(successor_id, "ROTATED_FROM", &predecessor.context_id.to_hex())?;
+                db.record_rotation_start(predecessor.context_id, successor_id)?;
                 // The env copy carries a predecessor's own mark; only a
                 // migration or a compaction sets it.
                 if migrated.is_some() || compacted.is_some() {
@@ -2554,44 +2557,50 @@ impl KjDispatcher {
                 Ok(())
             });
             if let Err(e) = inserted {
-                return KjResult::Err(format!("kj context rotate: {e}"));
+                drop(db);
+                let copy = self.discard_unowned_document(successor_id);
+                return KjResult::Err(format!("kj context rotate: {e}; {copy}{name} stays live"));
             }
             crate::runtime::admission::ContextAdmission::for_inserted(&successor)
         };
+        // From here every stop before the commit abandons the attempt.
+        let mut attempt = RotationAttempt::new(self, predecessor.context_id, successor_id);
         {
             let mut drift = self.drift_router().write();
             if let Err(e) = drift.register(successor_id, None, parent, caller.principal_id) {
                 drop(drift);
-                let successor = self.successor_fate(root_console, successor_id);
-                return KjResult::Err(format!("kj context rotate: {successor}{e}"));
+                let fate = attempt.abandon();
+                return KjResult::Err(format!("kj context rotate: {e}; {fate}{name} stays live"));
             }
         }
 
         if let Some(report) = &migrated
             && let Err(e) = self.note_migration(predecessor.context_id, successor_id, report, &name)
         {
-            let successor = self.successor_fate(root_console, successor_id);
+            let fate = attempt.abandon();
             return KjResult::Err(format!(
-                "kj context rotate: could not note the migration in the successor {successor_id}; {successor}{name} stays live: {e}"
+                "kj context rotate: could not note the migration in the successor {successor_id}; {fate}{name} stays live: {e}"
             ));
         }
 
         if let Some(carry) = &compacted
             && let Err(e) = self.note_compaction(predecessor.context_id, successor_id, carry, &name)
         {
-            let successor = self.successor_fate(root_console, successor_id);
+            let fate = attempt.abandon();
             return KjResult::Err(format!(
-                "kj context rotate: could not note the compaction in the successor {successor_id}; {successor}{name} stays live: {e}"
+                "kj context rotate: could not note the compaction in the successor {successor_id}; {fate}{name} stays live: {e}"
             ));
         }
 
         // Rotation is a gap, not an overlap: the predecessor leaves its tracks
         // before the successor's `create` lifecycle attaches the same performer.
-        // A plain detach keeps the attachment rows the successor copied.
+        // A plain detach keeps the attachment rows the successor copied. A
+        // partial detach counts: the abandon re-attaches every track.
+        attempt.detached = true;
         if let Err(e) = self.detach_from_scheduler(predecessor.context_id).await {
-            let successor = self.successor_fate(root_console, successor_id);
+            let fate = attempt.abandon();
             return KjResult::Err(format!(
-                "kj context rotate: {successor}{name} stays live and the successor {successor_id} ran no lifecycle: {e}"
+                "kj context rotate: the successor {successor_id} ran no lifecycle; {fate}{name} stays live: {e}"
             ));
         }
 
@@ -2602,23 +2611,23 @@ impl KjDispatcher {
         )
         .await;
         if caller.cancel.is_cancelled() {
-            let successor = self.successor_fate(root_console, successor_id);
+            let fate = attempt.abandon();
             return KjResult::Err(format!(
-                "kj context rotate: owner cancelled after creating successor {successor_id}; {successor}{name} stays live"
+                "kj context rotate: owner cancelled after creating successor {successor_id}; {fate}{name} stays live"
             ));
         }
         if let Err(e) = lifecycle {
-            let successor = self.successor_fate(root_console, successor_id);
+            let fate = attempt.abandon();
             return KjResult::Err(format!(
-                "kj context rotate: successor {successor_id} was created, but its rc create lifecycle could not settle; {successor}{name} stays live: {e}"
+                "kj context rotate: successor {successor_id} was created, but its rc create lifecycle could not settle; {fate}{name} stays live: {e}"
             ));
         }
         if let Some(brief) = handoff
             && let Err(e) = self.note_handoff(predecessor.context_id, successor_id, brief, &name, caller.actor_id)
         {
-            let successor = self.successor_fate(root_console, successor_id);
+            let fate = attempt.abandon();
             return KjResult::Err(format!(
-                "kj context rotate: could not write the handoff brief in the successor {successor_id}; {successor}{name} stays live: {e}"
+                "kj context rotate: could not write the handoff brief in the successor {successor_id}; {fate}{name} stays live: {e}"
             ));
         }
         // A handoff log runs no tools, so it has no loadout to check.
@@ -2626,19 +2635,16 @@ impl KjDispatcher {
             match self.has_usable_loadout(successor_id) {
                 Ok(true) => {}
                 Ok(false) => {
-                    let next = if self.successor_fate(root_console, successor_id).is_empty() {
-                        format!("Read the successor's Error blocks, then archive it with `kj context archive {successor_id}`")
-                    } else {
-                        "The successor was archived; read its Error blocks".to_string()
-                    };
+                    let fate = attempt.abandon();
                     return KjResult::Err(format!(
-                        "kj context rotate: the successor {successor_id} has no loadout after its create lifecycle, so {name} stays live. {next}"
+                        "kj context rotate: the successor {successor_id} has no loadout after its create lifecycle, so {name} stays live; \
+                         {fate}its Error blocks say why"
                     ));
                 }
                 Err(e) => {
-                    let successor = self.successor_fate(root_console, successor_id);
+                    let fate = attempt.abandon();
                     return KjResult::Err(format!(
-                        "kj context rotate: could not read the successor's loadout, so {successor}{name} stays live: {e}"
+                        "kj context rotate: could not read the successor's loadout; {fate}{name} stays live: {e}"
                     ));
                 }
             }
@@ -2649,7 +2655,7 @@ impl KjDispatcher {
         // them inline otherwise — the same reason `run_archive_lifecycle` boxes
         // its lifecycle. A test thread's stack is small.
         Box::pin(self.rotate_after_successor(
-            &predecessor, successor_id, &name, root_console, is_handoff_log, caller, reservation,
+            &predecessor, &name, is_handoff_log, caller, reservation, attempt,
         ))
         .await
     }
@@ -2668,23 +2674,25 @@ impl KjDispatcher {
     ///
     /// The reservation claims the predecessor for this rotation. A turn that
     /// takes the signoff owns it until its end; the immediate path keeps it
-    /// through the commit and releases it when this returns.
-    #[allow(clippy::too_many_arguments)]
+    /// through the commit and releases it when this returns. The attempt
+    /// goes with the reservation: a deferred rotation's settlement abandons
+    /// or commits it.
     async fn rotate_after_successor(
         &self,
         predecessor: &ContextRow,
-        successor_id: ContextId,
         name: &str,
-        root_console: bool,
         is_handoff_log: bool,
         caller: &KjCaller,
         reservation: crate::runtime::turn_state::RotationReservation,
+        attempt: RotationAttempt<'_>,
     ) -> KjResult {
         use crate::runtime::turn_state::SignoffAsk;
+        let successor_id = attempt.successor;
         let _reservation = match self.ask_running_turn_to_sign_off(
-            predecessor, successor_id, name, root_console, caller, reservation,
+            predecessor, successor_id, name, caller, reservation,
         ) {
             SignoffAsk::Taken => {
+                attempt.deferred();
                 return self.rotation_under_way_result(predecessor, successor_id, name, is_handoff_log);
             }
             SignoffAsk::Idle(reservation) => reservation,
@@ -2693,40 +2701,34 @@ impl KjDispatcher {
         // The predecessor's archive lifecycle runs while it is still live,
         // as `kj context archive` runs it; the rotation commits after it.
         if let Err(e) = self.run_archive_lifecycle(predecessor.context_id, caller).await {
-            let successor = if self.successor_fate(root_console, successor_id).is_empty() {
-                "is unlabeled".to_string()
-            } else {
-                "was archived".to_string()
-            };
+            let fate = attempt.abandon();
             return KjResult::Err(format!(
-                "kj context rotate: {name} stays live and the successor {successor_id} {successor}: {e}. \
+                "kj context rotate: {e}; {fate}{name} stays live. \
                  Scripts its archive lifecycle already ran keep their effects, and a retry runs it again"
             ));
         }
         if caller.cancel.is_cancelled() {
-            let successor = self.successor_fate(root_console, successor_id);
+            let fate = attempt.abandon();
             return KjResult::Err(format!(
                 "kj context rotate: owner cancelled before committing successor {successor_id}; \
-                 {successor}{name} stays live, and its archive lifecycle already ran"
+                 {fate}{name} stays live, and its archive lifecycle already ran"
             ));
         }
         let moved = match self.hand_over_to_successor(predecessor.context_id, successor_id, predecessor.label.as_deref()) {
-            Ok((moved, None)) => moved,
-            // The row is committed by now; a restart converges the label.
-            Ok((_moved, Some(error))) => {
-                return KjResult::Err(format!(
-                    "kj context rotate: rotated in the database but the live label index failed to update ({error}); a kernel restart will converge"
-                ));
+            Ok((moved, label_error)) => {
+                attempt.committed();
+                match label_error {
+                    None => moved,
+                    // The row is committed by now; a restart converges the label.
+                    Some(error) => return KjResult::Err(format!(
+                        "kj context rotate: rotated in the database but the live label index failed to update ({error}); a kernel restart will converge"
+                    )),
+                }
             }
             Err(e) => {
-                let successor = if self.successor_fate(root_console, successor_id).is_empty() {
-                    "is unlabeled"
-                } else {
-                    "was archived"
-                };
+                let fate = attempt.abandon();
                 return KjResult::Err(format!(
-                    "kj context rotate: {e}; the successor {successor_id} {successor}, and {name}'s \
-                     archive lifecycle already ran"
+                    "kj context rotate: {e}; {fate}{name} stays live, and its archive lifecycle already ran"
                 ));
             }
         };
@@ -2752,25 +2754,70 @@ impl KjDispatcher {
         }))
     }
 
-    /// Settle the successor of a rotation that stopped before its commit. A
-    /// root console's successor has no senpai and no `root_ctx` names it, so it
-    /// is archived and the returned text says so (ending in a space, for the
-    /// caller's message); any other successor stays live and the text is empty.
-    fn successor_fate(&self, root_console: bool, successor: ContextId) -> &'static str {
-        if !root_console {
-            return "";
-        }
-        let archived = self.kernel_db().lock().archive_with_shadows(successor);
-        match archived {
+    /// Give up a rotation that stopped before its commit. The successor is
+    /// archived with its shadows, its track attachments are detached and
+    /// deleted, and its record in `context_rotations` goes in the same
+    /// transaction; its blocks stay for inspection. Its archive lifecycle
+    /// does not run: it never took the predecessor's place. When
+    /// `reattach` is set and the predecessor is still live, the predecessor
+    /// is attached again to every track its rows name, queued after the
+    /// successor's detach. Returns what happened to the successor for the
+    /// caller's message, ending in "; ".
+    pub(crate) fn abandon_rotation(&self, predecessor: ContextId, successor: ContextId, reattach: bool) -> String {
+        let archived = self.kernel_db().lock().abandon_rotation(successor);
+        let fate = match archived {
             Ok(archived) => {
-                self.archived_in_router(std::iter::once(successor).chain(archived.shadows));
-                "archived the successor because a root console's successor has no senpai until the rotation commits; "
+                let gone: Vec<ContextId> = std::iter::once(successor).chain(archived.shadows).collect();
+                self.archived_in_router(gone.iter().copied());
+                self.delete_persisted_attachments(gone);
+                format!("archived the successor {successor}; ")
             }
             Err(e) => {
-                tracing::error!(successor = %successor.short(), "could not archive the abandoned root-console successor: {e}");
-                ""
+                tracing::error!(successor = %successor.short(), "could not archive the successor of an abandoned rotation: {e}");
+                format!("could not archive the successor {successor} ({e}), which stays live; ")
+            }
+        };
+        if reattach {
+            let live = self.kernel_db().lock().get_context(predecessor);
+            match live {
+                Ok(Some(row)) if !row.is_archived() => self.attach_from_rows(predecessor),
+                Ok(_) => {}
+                Err(e) => tracing::error!(
+                    predecessor = %predecessor.short(),
+                    "could not read the predecessor of an abandoned rotation, so it is not attached to its tracks again: {e}"
+                ),
             }
         }
+        fate
+    }
+
+    /// Abandon every rotation `context_rotations` still records: one the
+    /// kernel stopped in the middle of, or a deferred one whose turn ended
+    /// without settling it. The kernel calls this at start, before any
+    /// context is attached to a track, so nothing is attached again. Each
+    /// predecessor gets a notice in its log saying so.
+    pub(crate) fn abandon_unfinished_rotations(&self) -> Result<Vec<ContextId>, String> {
+        let unfinished = self.kernel_db().lock().unfinished_rotations().map_err(|e| e.to_string())?;
+        let mut abandoned = Vec::new();
+        for (predecessor, successor) in unfinished {
+            let fate = self.abandon_rotation(predecessor, successor, false);
+            tracing::warn!(
+                predecessor = %predecessor.short(),
+                successor = %successor.short(),
+                "abandoned a rotation that never committed: {fate}"
+            );
+            if !self.block_store().contains(predecessor)
+                && let Err(e) = self.block_store().load_one_from_db(predecessor)
+            {
+                tracing::error!(predecessor = %predecessor.short(), "could not load the log to note the abandoned rotation: {e}");
+            }
+            self.record_rotation_notice(
+                predecessor,
+                &format!("The rotation to {successor} did not finish before the kernel stopped; {fate}this context stays live."),
+            );
+            abandoned.push(successor);
+        }
+        Ok(abandoned)
     }
 
     /// Ask `predecessor`'s running turn to take a signoff call before the
@@ -2788,7 +2835,6 @@ impl KjDispatcher {
         predecessor: &crate::ContextRow,
         successor: ContextId,
         name: &str,
-        root_console: bool,
         caller: &KjCaller,
         reservation: crate::runtime::turn_state::RotationReservation,
     ) -> crate::runtime::turn_state::SignoffAsk {
@@ -2803,7 +2849,6 @@ impl KjDispatcher {
                 successor,
                 label: predecessor.label.clone(),
                 name: name.to_string(),
-                root_console,
                 principal: caller.principal_id,
                 actor: caller.actor_id,
                 reviewer: caller.reviewer_id,
@@ -2873,7 +2918,7 @@ impl KjDispatcher {
         self.archived_in_router(commit.shadows.iter().copied());
         self.archived_in_router(std::iter::once(predecessor));
         self.delete_persisted_attachments(commit.shadows.iter().copied().chain(std::iter::once(predecessor)));
-        self.attach_successor_to_scheduler(successor);
+        self.attach_from_rows(successor);
         let label_error = label.and_then(|label| {
             let mut drift = self.drift_router().write();
             drift.rename(successor, Some(label)).err().map(|e| e.to_string())
@@ -2898,7 +2943,7 @@ impl KjDispatcher {
     ) -> Result<String, String> {
         use crate::runtime::turn_state::PendingRotation;
         let PendingRotation {
-            predecessor, successor, label, name, root_console, principal, actor, reviewer, session,
+            predecessor, successor, label, name, principal, actor, reviewer, session,
         } = rotation;
         let caller = KjCaller {
             principal_id: principal,
@@ -2911,7 +2956,7 @@ impl KjDispatcher {
             privileged: false,
             cancel: tokio_util::sync::CancellationToken::new(),
         };
-        let settled = self.settle_rotation_steps(&caller, predecessor, successor, label.as_deref(), &name, root_console).await;
+        let settled = self.settle_rotation_steps(&caller, predecessor, successor, label.as_deref(), &name).await;
         match settled {
             Ok(message) => {
                 self.record_rotation_notice(predecessor, &message);
@@ -2933,41 +2978,50 @@ impl KjDispatcher {
         successor: ContextId,
         label: Option<&str>,
         name: &str,
-        root_console: bool,
     ) -> Result<String, String> {
+        // The predecessor left its tracks when the rotation began.
+        let mut attempt = RotationAttempt::new(self, predecessor, successor);
+        attempt.detached = true;
         // Another writer archived the predecessor first. The commit refuses a
         // rotation whose predecessor is gone, so say why before running the
         // lifecycle. The row is read into a binding first: a match scrutinee's
-        // database guard lives across the arms, and `successor_fate` reads the
+        // database guard lives across the arms, and the abandon reads the
         // database again.
         let row = self.kernel_db().lock().get_context(predecessor);
         match row {
             Ok(Some(row)) if row.is_archived() => {
-                let fate = self.successor_fate(root_console, successor);
+                let fate = attempt.abandon();
                 return Err(format!(
                     "{fate}{name} was archived before the rotation could settle, so the successor {successor} takes over nothing"
                 ));
             }
             Ok(Some(_)) => {}
-            Ok(None) => return Err(format!("{name} has no row any more, so the successor {successor} takes over nothing")),
-            Err(e) => return Err(format!("could not read {name}: {e}")),
+            Ok(None) => {
+                let fate = attempt.abandon();
+                return Err(format!("{fate}{name} has no row any more, so the successor {successor} takes over nothing"));
+            }
+            Err(e) => {
+                let fate = attempt.abandon();
+                return Err(format!("{fate}could not read {name}: {e}"));
+            }
         }
         // Skip the predecessor's archive scripts if the successor is already
         // gone. The commit repeats this check inside the transaction in case
         // another writer archives the successor while the scripts run.
         let successor_check = self.kernel_db().lock().require_live_rotation_successor(predecessor, successor);
         if let Err(e) = successor_check {
-            return Err(format!("{e}; {name} stays live and its archive lifecycle did not run"));
+            let fate = attempt.abandon();
+            return Err(format!("{e}; {fate}{name} stays live and its archive lifecycle did not run"));
         }
         if let Err(e) = self.run_archive_lifecycle(predecessor, caller).await {
-            let successor_fate = self.successor_fate(root_console, successor);
+            let fate = attempt.abandon();
             return Err(format!(
-                "{successor_fate}{name} stays live and the successor {successor} is unlabeled: {e}. \
-                 Scripts its archive lifecycle already ran keep their effects"
+                "{e}; {fate}{name} stays live. Scripts its archive lifecycle already ran keep their effects"
             ));
         }
         match self.hand_over_to_successor(predecessor, successor, label) {
             Ok((moved, label_error)) => {
+                attempt.committed();
                 // A turn queued behind this one would start on a context that
                 // is archived now, and spend an inference its tools would
                 // refuse. Stop it before its first call, as the rotation
@@ -2989,9 +3043,9 @@ impl KjDispatcher {
                 Ok(message)
             }
             Err(e) => {
-                let fate = self.successor_fate(root_console, successor);
+                let fate = attempt.abandon();
                 Err(format!(
-                    "{fate}{name}'s rotation could not commit: {e}; its archive lifecycle already ran"
+                    "{name}'s rotation could not commit: {e}; {fate}{name} stays live, and its archive lifecycle already ran"
                 ))
             }
         }
@@ -3542,7 +3596,78 @@ impl KjDispatcher {
     }
 }
 
+/// How long a rotation waits for the beat scheduler to answer one detach.
+/// The scheduler answers a command as it takes it, so a longer wait means
+/// it is stuck.
+const ROTATION_DETACH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A rotation between the insert of its successor and its commit. Every
+/// stop before the commit goes through [`Self::abandon`]
+/// ([`KjDispatcher::abandon_rotation`]). An attempt dropped while open —
+/// its future dropped, or a panic — abandons the rotation too and logs it.
+/// [`Self::committed`] closes it after the commit, and [`Self::deferred`]
+/// when a running turn's end takes the rotation over.
+pub(crate) struct RotationAttempt<'a> {
+    kj: &'a KjDispatcher,
+    predecessor: ContextId,
+    successor: ContextId,
+    /// The predecessor may be off its tracks: the abandon attaches it again.
+    detached: bool,
+    open: bool,
+}
+
+impl<'a> RotationAttempt<'a> {
+    fn new(kj: &'a KjDispatcher, predecessor: ContextId, successor: ContextId) -> Self {
+        Self { kj, predecessor, successor, detached: false, open: true }
+    }
+
+    /// Abandon the rotation; the text is for the caller's message.
+    fn abandon(mut self) -> String {
+        self.open = false;
+        self.kj.abandon_rotation(self.predecessor, self.successor, self.detached)
+    }
+
+    fn committed(mut self) {
+        self.open = false;
+    }
+
+    fn deferred(mut self) {
+        self.open = false;
+    }
+}
+
+impl Drop for RotationAttempt<'_> {
+    fn drop(&mut self) {
+        if self.open {
+            tracing::error!(
+                predecessor = %self.predecessor.short(),
+                successor = %self.successor.short(),
+                "a rotation stopped before its commit without settling; abandoning it"
+            );
+            let fate = self.kj.abandon_rotation(self.predecessor, self.successor, self.detached);
+            tracing::warn!(predecessor = %self.predecessor.short(), "abandoned rotation: {fate}");
+        }
+    }
+}
+
 impl KjDispatcher {
+    /// Delete the copied document of a rotation that stopped before its
+    /// successor's rows were written, so no document is left that no
+    /// context owns. Returns text for the caller's message, ending in "; ",
+    /// when there was a copy.
+    fn discard_unowned_document(&self, successor: ContextId) -> String {
+        if !self.block_store().contains(successor) {
+            return String::new();
+        }
+        match self.block_store().delete_document(successor) {
+            Ok(()) => "deleted the copied conversation; ".to_string(),
+            Err(e) => {
+                tracing::error!(successor = %successor.short(), "could not delete the copied conversation of a rotation that stopped: {e}");
+                format!("could not delete the copied conversation {successor} ({e}); ")
+            }
+        }
+    }
+
     /// Mark `archived` contexts archived in the drift router, so it agrees
     /// with their rows and frees their labels, and detach them from the beat
     /// scheduler, which holds no archived context on a track.
@@ -3567,19 +3692,24 @@ impl KjDispatcher {
     /// Detach `context` from every track it is attached to in the beat
     /// scheduler and wait for each acknowledgement. A detach keeps the
     /// persisted attachment row, which a successor copied. With no scheduler
-    /// wired, nothing is live and nothing is sent. A refused or unanswered
-    /// detach is an error: the caller must not go on to attach a second
-    /// context of the same performer.
+    /// wired, nothing is live and nothing is sent. A refused detach, or one
+    /// unanswered within [`ROTATION_DETACH_TIMEOUT`], is an error: the caller
+    /// must not go on to attach a second context of the same performer.
     async fn detach_from_scheduler(&self, context: ContextId) -> Result<(), String> {
         for track in self.attached_tracks(context)? {
             let track_id = kaijutsu_types::TrackId::new(track.clone())
                 .map_err(|e| format!("track '{track}' of {} is not a valid track id: {e}", context.short()))?;
             let command = crate::hyoushigi::BeatCommand::Detach { track: track_id, context_id: context };
             let Some(reply) = self.kernel().send_beat_request(command) else { return Ok(()) };
-            match reply.await {
-                Ok(Ok(_)) => {}
-                Ok(Err(reason)) => return Err(format!("the beat scheduler refused to detach {} from track '{track}': {reason}", context.short())),
-                Err(_) => return Err(format!("the beat scheduler dropped the detach of {} from track '{track}'", context.short())),
+            match tokio::time::timeout(ROTATION_DETACH_TIMEOUT, reply).await {
+                Ok(Ok(Ok(_))) => {}
+                Ok(Ok(Err(reason))) => return Err(format!("the beat scheduler refused to detach {} from track '{track}': {reason}", context.short())),
+                Ok(Err(_)) => return Err(format!("the beat scheduler dropped the detach of {} from track '{track}'", context.short())),
+                Err(_) => return Err(format!(
+                    "the beat scheduler did not answer the detach of {} from track '{track}' within {} s",
+                    context.short(),
+                    ROTATION_DETACH_TIMEOUT.as_secs()
+                )),
             }
         }
         Ok(())
@@ -3632,18 +3762,20 @@ impl KjDispatcher {
         }
     }
 
-    /// Re-attach a rotation successor to every track it inherited in SQLite.
-    /// Queued on the same beat ingress immediately after the predecessor's
-    /// detach so the scheduler hands the live seat over in FIFO order.
-    fn attach_successor_to_scheduler(&self, successor: ContextId) {
+    /// Attach `context` to every track its persisted attachment rows name,
+    /// with each track's policy, and play a track whose row says it plays.
+    /// A rotation attaches its successor this way after the predecessor's
+    /// detach, and an abandoned rotation its predecessor after the
+    /// successor's detach; the beat ingress keeps them in that order.
+    fn attach_from_rows(&self, context: ContextId) {
         let entries: Vec<_> = {
             let db = self.kernel_db().lock();
-            let rows = match db.list_attachments_for_context(successor) {
+            let rows = match db.list_attachments_for_context(context) {
                 Ok(rows) => rows,
                 Err(e) => {
                     tracing::error!(
-                        context = %successor.short(),
-                        "could not read successor's track attachments for scheduler handoff: {e}"
+                        context = %context.short(),
+                        "could not read the track attachments to attach in the beat scheduler: {e}"
                     );
                     return;
                 }
@@ -3661,9 +3793,9 @@ impl KjDispatcher {
                         Ok(None) => (crate::hyoushigi::BeatPolicy::musician_default(), false),
                         Err(e) => {
                             tracing::warn!(
-                                context = %successor.short(),
+                                context = %context.short(),
                                 track = %row.track_id,
-                                "could not read track policy for successor handoff; using default: {e}"
+                                "could not read the track policy to attach in the beat scheduler; using default: {e}"
                             );
                             (crate::hyoushigi::BeatPolicy::musician_default(), false)
                         }
@@ -3678,7 +3810,7 @@ impl KjDispatcher {
                 Ok(track) => track,
                 Err(e) => {
                     tracing::error!(
-                        context = %successor.short(),
+                        context = %context.short(),
                         track = %row.track_id,
                         "persisted attachment names an invalid track id: {e}"
                     );
@@ -3693,7 +3825,7 @@ impl KjDispatcher {
             };
             self.kernel().send_beat_command(crate::hyoushigi::BeatCommand::Attach {
                 track: track.clone(),
-                context_id: successor,
+                context_id: context,
                 attachment,
                 policy,
             });
@@ -5791,23 +5923,28 @@ mod tests {
         assert_ne!(successor, f.root);
         let row = db.get_context(successor).unwrap().unwrap();
         assert_eq!((row.forked_from, row.label.as_deref(), row.performer), (None, Some("amy"), Some(f.amy)));
-        assert_eq!(db.lineage_root(f.seat).unwrap(), f.amy, "children of the archived root keep their lineage root");
+        assert!(db.get_context(f.root).unwrap().unwrap().is_archived(), "the old root context is archived");
+        assert_eq!(db.senpai_of(f.root).unwrap(), Some(successor), "the archived root answers to its successor");
     }
 
     /// A successor with no loadout does not take over: the predecessor keeps
-    /// its label and seat and stays live, and the error names the successor.
+    /// its label and seat and stays live, the successor is archived, and the
+    /// error names the successor.
     async fn rotate_without_a_successor_loadout_leaves_the_predecessor_live_body() {
         let f = rotation_fixture_persisting_bindings(false).await;
         let refused = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
         assert!(!refused.is_ok() && refused.message().contains("no loadout"), "{}", refused.message());
+        let successor = the_one_successor(&f);
+        assert!(refused.message().contains(&format!("archived the successor {successor}")), "{}", refused.message());
         let db = f.d.kernel_db().lock();
         let seat = db.get_context(f.seat).unwrap().unwrap();
         assert!(seat.archived_at.is_none() && seat.promoted_at.is_some());
         assert_eq!(db.resolve_context("banto").unwrap(), f.seat);
+        assert!(db.get_context(successor).unwrap().unwrap().is_archived(), "the successor is archived");
     }
 
     #[tokio::test]
-    async fn cancelled_rotation_retains_successor_without_replacing_predecessor() {
+    async fn cancelled_rotation_archives_successor_without_replacing_predecessor() {
         let f = rotation_fixture().await;
         let caller = rotation_caller(f.seat, f.banto);
         caller.cancel.cancel();
@@ -5821,14 +5958,11 @@ mod tests {
         let predecessor = db.get_context(f.seat).unwrap().unwrap();
         assert!(predecessor.archived_at.is_none(), "the predecessor remains live");
         assert_eq!(db.resolve_context("banto").unwrap(), f.seat, "the predecessor keeps its label");
+        drop(db);
+        let successor = the_one_successor(&f);
         assert!(
-            db.list_all_contexts().unwrap().iter().any(|row| {
-                row.context_id != f.seat
-                    && row.context_id != f.root
-                    && row.forked_from == Some(f.root)
-                    && row.archived_at.is_none()
-            }),
-            "the committed successor remains available for diagnosis"
+            f.d.kernel_db().lock().get_context(successor).unwrap().unwrap().is_archived(),
+            "the successor row stays for diagnosis, archived"
         );
     }
 
@@ -6118,6 +6252,230 @@ mod tests {
         assert!(attachment.ooda_armed);
         assert_eq!(policy.period, std::time::Duration::from_millis(1000));
         assert_eq!(policy.beats_per_phrase, 32);
+    }
+
+    /// Own the kernel's beat ingress with a stub that forwards each command.
+    /// With `answer` false it keeps every reply open and answers none, as a
+    /// stuck scheduler would.
+    fn wire_beat_stub(f: &RotationFixture, answer: bool) -> tokio::sync::mpsc::UnboundedReceiver<crate::hyoushigi::BeatCommand> {
+        use crate::hyoushigi::{BeatCommand, BeatRequest};
+        let (tx, mut ingress) = tokio::sync::mpsc::unbounded_channel::<BeatRequest>();
+        assert!(f.d.kernel().set_beat_ingress(tx), "test owns the ingress");
+        let (cmd_tx, rx) = tokio::sync::mpsc::unbounded_channel::<BeatCommand>();
+        tokio::spawn(async move {
+            let mut unanswered = Vec::new();
+            while let Some(req) = ingress.recv().await {
+                if let BeatRequest::Command { command, reply } = req {
+                    let _ = cmd_tx.send(command);
+                    match reply {
+                        Some(reply) if answer => { let _ = reply.send(Ok(None)); }
+                        Some(reply) => unanswered.push(reply),
+                        None => {}
+                    }
+                }
+            }
+        });
+        rx
+    }
+
+    /// Put the fixture's seat on track `kaiten`.
+    fn seat_on_kaiten(f: &RotationFixture) {
+        use crate::kernel_db::{PersistedAttachment, PersistedTrack};
+        let db = f.d.kernel_db().lock();
+        db.upsert_track(&PersistedTrack {
+            track_id: s("kaiten"), period_ms: 1000, beats_per_phrase: 32,
+            playhead_tick: None, playing: false, score_context_id: None, clock_kind: s("system"),
+        }).unwrap();
+        db.upsert_attachment(&PersistedAttachment {
+            track_id: s("kaiten"), context_id: f.seat, wakeup_every: 3600,
+            rotate_every_phrases: None, ooda_armed: true,
+        }).unwrap();
+    }
+
+    /// Refuse every insert into `table` until [`allow_every_write`].
+    fn deny_inserts_into(f: &RotationFixture, table: &'static str) {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        f.d.kernel_db().lock().conn_for_test_mut().authorizer(Some(move |auth: AuthContext<'_>| match auth.action {
+            AuthAction::Insert { table_name } if table_name == table => Authorization::Deny,
+            _ => Authorization::Allow,
+        })).unwrap();
+    }
+
+    fn allow_every_write(f: &RotationFixture) {
+        use rusqlite::hooks::{AuthContext, Authorization};
+        f.d.kernel_db().lock().conn_for_test_mut().authorizer(None::<fn(AuthContext<'_>) -> Authorization>).unwrap();
+    }
+
+    /// The beat commands the stub forwarded so far.
+    async fn forwarded(rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::hyoushigi::BeatCommand>) -> Vec<crate::hyoushigi::BeatCommand> {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let mut cmds = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            cmds.push(cmd);
+        }
+        cmds
+    }
+
+    /// The live contexts banto performs other than the seat.
+    fn live_strays(f: &RotationFixture) -> Vec<ContextId> {
+        f.d.kernel_db().lock().list_all_contexts().unwrap().into_iter()
+            .filter(|row| row.performer == Some(f.banto) && row.context_id != f.seat && !row.is_archived())
+            .map(|row| row.context_id)
+            .collect()
+    }
+
+    /// The successor of the fixture's seat a rotation inserted, live or not.
+    fn the_one_successor(f: &RotationFixture) -> ContextId {
+        let rows: Vec<ContextId> = f.d.kernel_db().lock().list_all_contexts().unwrap().into_iter()
+            .filter(|row| row.performer == Some(f.banto) && row.context_id != f.seat)
+            .map(|row| row.context_id)
+            .collect();
+        assert_eq!(rows.len(), 1, "one successor row: {rows:?}");
+        rows[0]
+    }
+
+    /// A rotation whose successor's create lifecycle fails after the
+    /// predecessor left its track puts the predecessor back on it, after
+    /// the detach, and archives the successor.
+    ///
+    /// Falsified by an abandon that does not attach the predecessor again.
+    #[test]
+    fn a_rotation_that_fails_after_the_detach_attaches_the_predecessor_again() {
+        crate::on_rc_thread(a_rotation_that_fails_after_the_detach_attaches_the_predecessor_again_body);
+    }
+
+    async fn a_rotation_that_fails_after_the_detach_attaches_the_predecessor_again_body() {
+        use crate::hyoushigi::BeatCommand;
+        let f = rotation_fixture().await;
+        let mut rx = wire_beat_stub(&f, true);
+        seat_on_kaiten(&f);
+        deny_inserts_into(&f, "rc_runs");
+        let result = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+        allow_every_write(&f);
+        assert!(!result.is_ok(), "{}", result.message());
+        assert!(result.message().contains("archived the successor") && result.message().contains("stays live"), "{}", result.message());
+
+        let cmds = forwarded(&mut rx).await;
+        let seat_cmds: Vec<&BeatCommand> = cmds.iter().filter(|c| matches!(c,
+            BeatCommand::Detach { context_id, .. } | BeatCommand::Attach { context_id, .. } if *context_id == f.seat
+        )).collect();
+        assert!(
+            matches!(seat_cmds[..], [BeatCommand::Detach { .. }, BeatCommand::Attach { track, .. }] if track.as_str() == "kaiten"),
+            "the predecessor leaves kaiten, then joins it again: {cmds:?}"
+        );
+        let db = f.d.kernel_db().lock();
+        assert!(db.get_context(f.seat).unwrap().unwrap().archived_at.is_none(), "the predecessor stays live");
+        assert_eq!(db.list_attachments_for_context(f.seat).unwrap().len(), 1, "the predecessor keeps its attachment row");
+    }
+
+    /// A detach the scheduler never answers stops the rotation within the
+    /// detach timeout, and the abandon attaches the predecessor again.
+    #[test]
+    fn an_unanswered_detach_stops_the_rotation_and_attaches_the_predecessor_again() {
+        crate::on_rc_thread(an_unanswered_detach_stops_the_rotation_and_attaches_the_predecessor_again_body);
+    }
+
+    async fn an_unanswered_detach_stops_the_rotation_and_attaches_the_predecessor_again_body() {
+        use crate::hyoushigi::BeatCommand;
+        let f = rotation_fixture().await;
+        let mut rx = wire_beat_stub(&f, false);
+        seat_on_kaiten(&f);
+        let started = std::time::Instant::now();
+        let result = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+        assert!(started.elapsed() < super::ROTATION_DETACH_TIMEOUT * 4, "the rotation waited {:?}", started.elapsed());
+        assert!(!result.is_ok() && result.message().contains("did not answer the detach"), "{}", result.message());
+        assert!(result.message().contains("ran no lifecycle"), "{}", result.message());
+        let cmds = forwarded(&mut rx).await;
+        assert!(
+            matches!(cmds.last(), Some(BeatCommand::Attach { context_id, .. }) if *context_id == f.seat),
+            "the predecessor is attached again: {cmds:?}"
+        );
+        assert!(live_strays(&f).is_empty(), "no live successor is left");
+    }
+
+    /// A rotation that stops before its commit leaves no live successor:
+    /// the successor is archived with its blocks, its copied watches go
+    /// inert, its copied attachment row is deleted, and nothing records the
+    /// rotation as unfinished.
+    ///
+    /// Falsified by an abandon that leaves the successor live.
+    #[test]
+    fn a_rotation_that_stops_before_its_commit_leaves_no_live_successor() {
+        crate::on_rc_thread(a_rotation_that_stops_before_its_commit_leaves_no_live_successor_body);
+    }
+
+    async fn a_rotation_that_stops_before_its_commit_leaves_no_live_successor_body() {
+        let f = rotation_fixture().await;
+        seat_on_kaiten(&f);
+        {
+            let db = f.d.kernel_db().lock();
+            db.add_path_watch(f.seat, "/w/a", "/h/a", f.banto).unwrap();
+        }
+        deny_inserts_into(&f, "rc_runs");
+        let result = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+        allow_every_write(&f);
+        assert!(!result.is_ok(), "{}", result.message());
+        assert!(live_strays(&f).is_empty(), "the successor is not left live: {}", result.message());
+        let successor = the_one_successor(&f);
+        let db = f.d.kernel_db().lock();
+        db.record_path_event("/h/a", true, 5_000, true).unwrap();
+        assert!(db.pending_watches(successor).unwrap().is_empty(), "the successor's copied watch is inert");
+        assert!(db.list_attachments_for_context(successor).unwrap().is_empty(), "the successor's copied attachment row is gone");
+        assert!(db.unfinished_rotations().unwrap().is_empty(), "the abandon deletes the rotation's record");
+        assert_eq!(db.resolve_context("banto").unwrap(), f.seat);
+    }
+
+    /// A `--migrate` rotation whose rows cannot be written deletes the
+    /// conversation it copied, so no document is left that no context owns.
+    ///
+    /// Falsified by returning from the failed insert without the delete.
+    #[test]
+    fn a_migrate_rotation_whose_rows_fail_leaves_no_document() {
+        crate::on_rc_thread(a_migrate_rotation_whose_rows_fail_leaves_no_document_body);
+    }
+
+    async fn a_migrate_rotation_whose_rows_fail_leaves_no_document_body() {
+        let f = rotation_fixture().await;
+        seed_story(&f, 2);
+        let docs = f.d.kernel_db().lock().list_documents().unwrap().len();
+        let resident = f.d.block_store().list_ids().len();
+        deny_inserts_into(&f, "context_rotations");
+        let result = f.d.dispatch(&[s("context"), s("rotate"), s("--migrate")], &rotation_caller(f.seat, f.banto)).await;
+        allow_every_write(&f);
+        assert!(!result.is_ok() && result.message().contains("stays live"), "{}", result.message());
+        assert!(result.message().contains("deleted the copied conversation"), "{}", result.message());
+        assert_eq!(f.d.kernel_db().lock().list_documents().unwrap().len(), docs, "no stored document is left");
+        assert_eq!(f.d.block_store().list_ids().len(), resident, "no resident document is left");
+    }
+
+    /// A rotation the kernel stopped in the middle of is recorded, and the
+    /// kernel's start abandons it: the successor is archived, and the
+    /// predecessor stays live with a notice in its log.
+    ///
+    /// Falsified by a start that does not read `context_rotations`.
+    #[test]
+    fn the_kernel_start_abandons_a_rotation_that_never_committed() {
+        crate::on_rc_thread(the_kernel_start_abandons_a_rotation_that_never_committed_body);
+    }
+
+    async fn the_kernel_start_abandons_a_rotation_that_never_committed_body() {
+        let f = rotation_fixture().await;
+        let successor = register_context(&f.d, None, Some(f.root), f.amy);
+        {
+            let db = f.d.kernel_db().lock();
+            db.update_performer(successor, Some(f.banto)).unwrap();
+            db.record_rotation_start(f.seat, successor).unwrap();
+        }
+        f.d.ensure_root_contexts(PrincipalId::system()).await.unwrap();
+        let db = f.d.kernel_db().lock();
+        assert!(db.get_context(successor).unwrap().unwrap().is_archived(), "the start archives the successor");
+        assert!(!db.get_context(f.seat).unwrap().unwrap().is_archived(), "the predecessor stays live");
+        assert!(db.unfinished_rotations().unwrap().is_empty());
+        drop(db);
+        let notice = f.d.block_store().block_snapshots(f.seat).unwrap().pop().unwrap();
+        assert!(notice.content.contains("did not finish") && notice.content.contains(&successor.to_string()), "{}", notice.content);
     }
 
     /// Rotation carries the control list to the successor, in order, with
