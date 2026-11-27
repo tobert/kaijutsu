@@ -568,13 +568,15 @@ pub fn sync_performers(
             };
             let gain = dim * trouble_dim * flare * (0.95 + 0.25 * palette.intensity);
 
-            if let Some(mut m) = mats.get_mut(&slot.crystal_mat) {
-                m.base_color = Color::LinearRgba(LinearRgba::rgb(
+            super::set_base_color(
+                &mut mats,
+                &slot.crystal_mat,
+                Color::LinearRgba(LinearRgba::rgb(
                     core_col.red * gain,
                     core_col.green * gain,
                     core_col.blue * gain,
-                ));
-            }
+                )),
+            );
             if let Ok(mut tf) = transforms.get_mut(slot.crystal_entity) {
                 tf.translation = pos;
                 let s = (palette.sizes.performer_radius / 0.30).max(0.4);
@@ -596,14 +598,16 @@ pub fn sync_performers(
             if let Ok(mut vis) = visibilities.get_mut(slot.cage_entity) {
                 *vis = Visibility::Inherited;
             }
-            if let Some(mut m) = mats.get_mut(&slot.cage_mat) {
-                let k = dim * trouble_dim * 1.15;
-                m.base_color = Color::LinearRgba(LinearRgba::rgb(
+            let k = dim * trouble_dim * 1.15;
+            super::set_base_color(
+                &mut mats,
+                &slot.cage_mat,
+                Color::LinearRgba(LinearRgba::rgb(
                     base_col.red * k,
                     base_col.green * k,
                     base_col.blue * k,
-                ));
-            }
+                )),
+            );
             if let Ok(mut tf) = transforms.get_mut(slot.cage_entity) {
                 let rate = if palette.reduced_motion { 0.0 } else { 0.45 };
                 tf.rotation = Quat::from_rotation_y(-now * rate);
@@ -619,14 +623,16 @@ pub fn sync_performers(
                 };
             }
             if retrying {
-                if let Some(mut m) = mats.get_mut(&slot.retry_cage_mat) {
-                    let k = dim * 1.35;
-                    m.base_color = Color::LinearRgba(LinearRgba::rgb(
+                let k = dim * 1.35;
+                super::set_base_color(
+                    &mut mats,
+                    &slot.retry_cage_mat,
+                    Color::LinearRgba(LinearRgba::rgb(
                         base_col.red * k,
                         base_col.green * k,
                         base_col.blue * k,
-                    ));
-                }
+                    )),
+                );
                 if let Ok(mut tf) = transforms.get_mut(slot.retry_cage_entity) {
                     let rate = if palette.reduced_motion { 0.0 } else { 2.4 };
                     tf.rotation = Quat::from_rotation_y(-now * rate)
@@ -647,14 +653,16 @@ pub fn sync_performers(
                 tf.translation = Vec3::new(pos.x, 0.006, slab_center_z);
                 tf.scale = Vec3::new(palette.lane_width * 0.86, 1.0, phrase_len_z.min(18.0));
             }
-            if let Some(mut m) = mats.get_mut(&slot.slab_mat) {
-                m.base_color = Color::LinearRgba(LinearRgba::new(
+            super::set_base_color(
+                &mut mats,
+                &slot.slab_mat,
+                Color::LinearRgba(LinearRgba::new(
                     base_col.red * 0.22 * dim,
                     base_col.green * 0.22 * dim,
                     base_col.blue * 0.22 * dim,
                     0.35 * dim,
-                ));
-            }
+                )),
+            );
 
             // Slack floor strip extending ahead of strike line by banked `slack_beats`.
             let road_len = (palette.road_seconds * palette.units_per_second).max(10.0);
@@ -664,29 +672,27 @@ pub fn sync_performers(
                 tf.translation = Vec3::new(pos.x, 0.011, -slack_len * 0.5);
                 tf.scale = Vec3::new(1.0, 1.0, slack_len);
             }
-            if let Some(mut m) = mats.get_mut(&slot.slack_mat) {
-                let sc = match perf.slack.state {
-                    SlackState::Alarm => LinearRgba::new(
-                        palette.trouble.red * 1.4,
-                        palette.trouble.green * 1.4,
-                        palette.trouble.blue * 1.4,
-                        0.72 * dim,
-                    ),
-                    SlackState::Working => LinearRgba::new(
-                        base_col.red * 0.65,
-                        base_col.green * 0.65,
-                        base_col.blue * 0.65,
-                        0.45 * dim,
-                    ),
-                    SlackState::Idle => LinearRgba::new(
-                        base_col.red * 0.30,
-                        base_col.green * 0.30,
-                        base_col.blue * 0.30,
-                        0.22 * dim,
-                    ),
-                };
-                m.base_color = Color::LinearRgba(sc);
-            }
+            let sc = match perf.slack.state {
+                SlackState::Alarm => LinearRgba::new(
+                    palette.trouble.red * 1.4,
+                    palette.trouble.green * 1.4,
+                    palette.trouble.blue * 1.4,
+                    0.72 * dim,
+                ),
+                SlackState::Working => LinearRgba::new(
+                    base_col.red * 0.65,
+                    base_col.green * 0.65,
+                    base_col.blue * 0.65,
+                    0.45 * dim,
+                ),
+                SlackState::Idle => LinearRgba::new(
+                    base_col.red * 0.30,
+                    base_col.green * 0.30,
+                    base_col.blue * 0.30,
+                    0.22 * dim,
+                ),
+            };
+            super::set_base_color(&mut mats, &slot.slack_mat, Color::LinearRgba(sc));
         }
     }
 }

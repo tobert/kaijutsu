@@ -211,7 +211,7 @@ pub fn sync_road(
 
     // 2. Road glass strips (subdivided along Z for smooth vertex fog).
     if let Ok(mesh_h) = glass_q.single()
-        && let Some(mut mesh) = meshes.get_mut(&mesh_h.0)
+        && meshes.contains(&mesh_h.0)
     {
         let segs = 16usize;
         let mut pos = Vec::new();
@@ -250,16 +250,16 @@ pub fn sync_road(
             }
         }
 
-        *mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        super::write_mesh(&mut meshes, &mesh_h.0, Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, norm)
             .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col)
-            .with_inserted_indices(Indices::U32(idx));
+            .with_inserted_indices(Indices::U32(idx)));
     }
 
     // 3. Rails, beat lines, and phrase lines (continuing onto roadside grid in magenta).
     if let Ok(mesh_h) = lines_q.single()
-        && let Some(mut mesh) = meshes.get_mut(&mesh_h.0)
+        && meshes.contains(&mesh_h.0)
     {
         let mut pos = Vec::new();
         let mut col = Vec::new();
@@ -329,15 +329,15 @@ pub fn sync_road(
         }
 
         let idx: Vec<u32> = (0..pos.len() as u32).collect();
-        *mesh = Mesh::new(PrimitiveTopology::LineList, RenderAssetUsages::default())
+        super::write_mesh(&mut meshes, &mesh_h.0, Mesh::new(PrimitiveTopology::LineList, RenderAssetUsages::default())
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
             .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col)
-            .with_inserted_indices(Indices::U32(idx));
+            .with_inserted_indices(Indices::U32(idx)));
     }
 
     // 4. Round ring approaching the viewer at the end of each round (`docs/newui.md`, "Ring").
     if let Ok(mesh_h) = ring_q.single()
-        && let Some(mut mesh) = meshes.get_mut(&mesh_h.0)
+        && meshes.contains(&mesh_h.0)
     {
         let primary_beat = state.lanes.first().map(|l| l.playhead_beats).unwrap_or(0.0);
         let primary_period = state
@@ -390,16 +390,16 @@ pub fn sync_road(
             }
         }
 
-        *mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        super::write_mesh(&mut meshes, &mesh_h.0, Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, norm)
             .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col)
-            .with_inserted_indices(Indices::U32(idx));
+            .with_inserted_indices(Indices::U32(idx)));
     }
 
     // 5. Falling white instruction markers across lanes.
     if let Ok(mesh_h) = instr_q.single()
-        && let Some(mut mesh) = meshes.get_mut(&mesh_h.0)
+        && meshes.contains(&mesh_h.0)
     {
         let mut pos = Vec::new();
         let mut norm = Vec::new();
@@ -438,10 +438,10 @@ pub fn sync_road(
             }
         }
 
-        *mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        super::write_mesh(&mut meshes, &mesh_h.0, Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, norm)
             .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col)
-            .with_inserted_indices(Indices::U32(idx));
+            .with_inserted_indices(Indices::U32(idx)));
     }
 }
