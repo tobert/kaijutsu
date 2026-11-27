@@ -526,15 +526,11 @@ fn handle_hydration_outcome(
             // them so the model's reply lands at the tail rather than above
             // them. Unsent drafts and held drifts stay unseen and after the
             // write point; eligible blocks must already be seen by the mailbox.
-            if let Some(pos) = blocks.iter().position(|b| b.id == *after_block_id)
-                && let Some(tail) = blocks[pos + 1..].iter().rfind(|b| {
-                    b.status != Status::Draft
-                        && !b.is_held_drift()
-                        && (mailbox.has_seen(&b.id) || !crate::llm::hydrate::is_history_eligible(b))
-                })
-            {
-                *after_block_id = tail.id;
-            }
+            advance_write_point(&blocks, after_block_id, |b| {
+                b.status == Status::Draft
+                    || b.is_held_drift()
+                    || (crate::llm::hydrate::is_history_eligible(b) && !mailbox.has_seen(&b.id))
+            });
             Ok(snapshot)
         }
         Err(e) => {
@@ -1009,27 +1005,37 @@ pub(crate) use crate::llm::hydrate::{InstructionForm, SYSTEM_MESSAGES_TOOL, syst
 /// "Kernel instructions".
 pub(crate) const INSTRUCTION_FORM: InstructionForm = InstructionForm::SystemMessagesTool;
 
-/// Advance `anchor` past any non-history-eligible, non-draft blocks (such as
-/// async RC `Trace` blocks) that landed after it mid-turn, stopping before any
-/// history-eligible block (like live user input) or held drift so `live_tail`
-/// still delivers it. Unsent drafts are skipped without becoming the anchor.
+/// Advance `anchor` over the blocks that follow it, stopping before the first
+/// block for which `stops` is true. A stopped-at block, and everything after
+/// it, stays after the write point so `live_tail` still delivers it.
+fn advance_write_point(
+    blocks: &[kaijutsu_types::BlockSnapshot],
+    anchor: &mut kaijutsu_types::BlockId,
+    stops: impl Fn(&kaijutsu_types::BlockSnapshot) -> bool,
+) {
+    let Some(pos) = blocks.iter().position(|b| b.id == *anchor) else {
+        return;
+    };
+    if let Some(last) = blocks[pos + 1..].iter().take_while(|b| !stops(b)).last() {
+        *anchor = last.id;
+    }
+}
+
+/// Advance `anchor` past any non-history-eligible blocks (such as async RC
+/// `Trace` blocks) that landed after it mid-turn, stopping before the first
+/// unsent draft, held drift, or history-eligible block (like live user input)
+/// so `live_tail` still delivers it.
 fn advance_past_non_history_blocks(
     documents: &SharedBlockStore,
     context_id: ContextId,
     anchor: &mut kaijutsu_types::BlockId,
 ) {
-    if let Ok(blocks) = documents.block_snapshots(context_id)
-        && let Some(pos) = blocks.iter().position(|b| b.id == *anchor)
-    {
-        for block in &blocks[pos + 1..] {
-            if block.status == Status::Draft {
-                continue;
-            }
-            if block.is_held_drift() || crate::llm::hydrate::is_history_eligible(block) {
-                break;
-            }
-            *anchor = block.id;
-        }
+    if let Ok(blocks) = documents.block_snapshots(context_id) {
+        advance_write_point(&blocks, anchor, |b| {
+            b.status == Status::Draft
+                || b.is_held_drift()
+                || crate::llm::hydrate::is_history_eligible(b)
+        });
     }
 }
 
@@ -1696,6 +1702,54 @@ mod hydration_tests {
         );
     }
 
+    /// `[after, Draft, Trace]`: the write point stays before the draft, so a
+    /// reply lands before it and the sent draft is delivered by `live_tail`.
+    #[test]
+    fn hydration_keeps_write_point_before_a_draft_followed_by_a_trace() {
+        let documents = shared_block_store(PrincipalId::new());
+        let context_id = ContextId::new();
+        documents
+            .create_document(context_id, DocumentKind::Conversation, None)
+            .expect("create document");
+        let p = PrincipalId::new();
+        let user_block = documents
+            .insert_block_as(
+                context_id, None, None, Role::User, BlockKind::Text, "hello",
+                Status::Done, ContentType::Plain, Some(p),
+            )
+            .expect("insert user block");
+        let draft = documents
+            .insert_block_as(
+                context_id, None, Some(&user_block), Role::User, BlockKind::Text, "typing",
+                Status::Draft, ContentType::Plain, Some(p),
+            )
+            .expect("insert draft");
+        let _trace = documents
+            .insert_block_as(
+                context_id, None, Some(&draft), Role::System, BlockKind::Trace, " * S10 [ ok ]",
+                Status::Done, ContentType::Plain, Some(PrincipalId::system()),
+            )
+            .expect("insert trace");
+
+        let mut anchor = user_block;
+        let mut mailbox = crate::ConversationMailbox::new();
+        let _ = hydrate_messages(&documents, context_id, &mut anchor, &mut mailbox, None)
+            .expect("hydration succeeds");
+        assert_eq!(anchor, user_block, "a trace after an unsent draft must not move the write point past it");
+
+        // The draft is sent in place; the live tail now delivers it.
+        documents
+            .set_status(context_id, &draft, Status::Done)
+            .expect("send draft");
+        let blocks = documents.block_snapshots(context_id).expect("snapshots");
+        let tail = mailbox.live_tail(&blocks, &anchor).expect("live tail");
+        assert!(
+            tail.delivered.contains(&draft),
+            "sent draft must reach live_tail; delivered: {:?}",
+            tail.delivered
+        );
+    }
+
     /// Mid-turn RC `Trace` blocks that append after the turn's current block
     /// must be skipped past before inserting the next streamed block, without
     /// skipping past unseen live user input or anchoring onto an unsent draft.
@@ -1725,8 +1779,8 @@ mod hydration_tests {
         advance_past_non_history_blocks(&documents, context_id, &mut anchor);
         assert_eq!(anchor, model_block, "never anchor onto an unsent draft");
 
-        // RC trace appends after draft, followed by live user input -> anchor
-        // advances to rc_trace and stops before live_input.
+        // RC trace appends after the draft, followed by live user input -> the
+        // anchor stays before the draft, so the draft is delivered once sent.
         let rc_trace = documents
             .insert_block_as(
                 context_id, None, Some(&draft), Role::System, BlockKind::Trace, " * S10 [ ok ]",
@@ -1741,7 +1795,15 @@ mod hydration_tests {
             .expect("insert live input");
 
         advance_past_non_history_blocks(&documents, context_id, &mut anchor);
-        assert_eq!(anchor, rc_trace, "advance past RC trace, stop before live user input");
+        assert_eq!(
+            anchor, model_block,
+            "a trace after an unsent draft must not carry the anchor past the draft"
+        );
+
+        // Without the draft in the way, traces advance and live input stops.
+        let mut anchor = rc_trace;
+        advance_past_non_history_blocks(&documents, context_id, &mut anchor);
+        assert_eq!(anchor, rc_trace, "stop before live user input");
     }
 }
 

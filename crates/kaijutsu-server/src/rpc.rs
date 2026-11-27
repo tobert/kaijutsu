@@ -3823,7 +3823,9 @@ impl kernel::Server for KernelImpl {
                 // history at all; `resolve_background_wire_fields` treats
                 // that identically to `BackgroundSummary::default()`.
                 let bg_by_ctx = kernel_arc.shell_operations().summary_by_context().map_err(capnp::Error::failed)?;
-                let hud_by_ctx = kaijutsu_kernel::hud::build_context_huds(&kernel_arc, &listed, &bound_by_ctx).await;
+                let hud_by_ctx = kaijutsu_kernel::hud::build_context_huds(&kernel_arc, &listed, &bound_by_ctx)
+                    .await
+                    .map_err(capnp::Error::failed)?;
 
                 let mut ctx_list = results.get().init_contexts(contexts.len() as u32);
 

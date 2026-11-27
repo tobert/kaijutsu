@@ -440,7 +440,7 @@ impl LocalBackend {
             _ => (FilePreimage::Unavailable, None),
         };
         let mut unchanged = true;
-        let mut commit = || {
+        let commit = || {
             before_commit();
             unchanged = Self::stamp(target) == sampled;
         };

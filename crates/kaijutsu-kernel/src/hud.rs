@@ -200,8 +200,11 @@ impl KernelHudStore {
 /// strips `<backend>/` or `<org>/` prefixes and trailing `-YYYYMMDD` dates.
 pub fn short_judge_label(raw: &str) -> String {
     let leaf = raw.rsplit('/').next().unwrap_or(raw);
-    if leaf.len() > 9 {
-        let (stem, tail) = leaf.split_at(leaf.len() - 9);
+    if leaf.len() > 9
+        && let Some(cut) = leaf.len().checked_sub(9)
+        && leaf.is_char_boundary(cut)
+    {
+        let (stem, tail) = leaf.split_at(cut);
         if tail.starts_with('-') && tail[1..].bytes().all(|b| b.is_ascii_digit()) && !stem.is_empty() {
             return stem.to_string();
         }
@@ -247,11 +250,16 @@ pub fn council_divider_stamp(extra: &CouncilUsageExtra) -> Option<String> {
 }
 
 /// Assemble [`ContextHud`] snapshots for `listed` contexts in one batched pass.
+///
+/// A `KernelDb` read failure fails the whole assembly: a HUD that reads a fault
+/// as "not held" or "no controls" would contradict the drive hold. A gate
+/// config that cannot be loaded is a configuration fault, not a database one;
+/// it is logged and the gate labels are left off.
 pub async fn build_context_huds(
     kernel: &crate::Kernel,
     listed: &[ContextId],
     bound_by_ctx: &std::collections::HashMap<ContextId, crate::ContextModelLookup>,
-) -> std::collections::HashMap<ContextId, ContextHud> {
+) -> Result<std::collections::HashMap<ContextId, ContextHud>, String> {
     use std::collections::{HashMap, HashSet};
 
     let council_backends: HashSet<String> = kernel
@@ -263,30 +271,39 @@ pub async fn build_context_huds(
         .filter(|b| b.kind == crate::llm::BackendKind::Council)
         .map(|b| b.name.clone())
         .collect();
-    let gate_config = crate::kj::gate_policy::load_config(kernel.vfs(), kernel.kernel_db()).await.ok();
+    let gate_config = match crate::kj::gate_policy::load_config(kernel.vfs(), kernel.kernel_db()).await {
+        Ok(cfg) => Some(cfg),
+        Err(e) => {
+            tracing::error!(target: "kaijutsu::gate", error = %e, "listContexts: the gate config could not be loaded; gate labels are left off");
+            None
+        }
+    };
 
     let mut out = HashMap::with_capacity(listed.len());
     let now_ms = kaijutsu_types::now_millis() as i64;
     {
         let db = kernel.kernel_db().lock();
-        let control_counts: HashMap<ContextId, u32> = db
-            .conn_for_ledger()
-            .prepare("SELECT context_id, COUNT(*) FROM context_controls GROUP BY context_id")
-            .and_then(|mut stmt| {
-                let rows = stmt.query_map([], |row| {
+        let control_counts: HashMap<ContextId, u32> = {
+            let mut stmt = db
+                .conn_for_ledger()
+                .prepare("SELECT context_id, COUNT(*) FROM context_controls GROUP BY context_id")
+                .map_err(|e| format!("hud: control counts unreadable: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
                     let bytes: Vec<u8> = row.get(0)?;
                     let count: u32 = row.get(1)?;
                     Ok((bytes, count))
-                })?;
-                let mut map = HashMap::new();
-                for r in rows.flatten() {
-                    if let Some(id) = ContextId::try_from_slice(&r.0) {
-                        map.insert(id, r.1);
-                    }
-                }
-                Ok(map)
-            })
-            .unwrap_or_default();
+                })
+                .map_err(|e| format!("hud: control counts unreadable: {e}"))?;
+            let mut map = HashMap::new();
+            for row in rows {
+                let (bytes, count) = row.map_err(|e| format!("hud: control counts unreadable: {e}"))?;
+                let id = ContextId::try_from_slice(&bytes)
+                    .ok_or_else(|| format!("hud: context_controls holds a malformed context id ({} bytes)", bytes.len()))?;
+                map.insert(id, count);
+            }
+            map
+        };
 
         for &id in listed {
             let mut hud = ContextHud::default();
@@ -294,27 +311,31 @@ pub async fn build_context_huds(
                 hud.is_council_backend = council_backends.contains(&m.backend);
                 hud.decide_program = m.tunables.decide.as_deref().and_then(short_decide_program);
             }
-            hud.held_refusal = db.last_turn_was_refused(id).unwrap_or(false);
+            hud.held_refusal = db
+                .last_turn_was_refused(id)
+                .map_err(|e| format!("hud: refusal hold of context {} unreadable: {e}", id.short()))?;
             hud.control_count = control_counts.get(&id).copied().unwrap_or(0);
 
-            if let Some(cfg) = &gate_config
-                && let Ok(performer) = crate::kj::gate_policy::performer_of(&db, Some(id))
-                && let Ok(Some((label, bump_limit, escalate))) =
-                    crate::council::gate::hud_gate_info(&db, cfg, id, performer.as_ref())
-            {
-                hud.gate_label = Some(label);
-                let filter = approval_ledger::council::SubmissionFilter {
-                    context_id: Some(id.as_bytes().to_vec()),
-                    since_ms: escalate.map(|e| now_ms - e.minutes as i64 * 60_000),
-                    limit: 16,
-                };
-                if let Ok(rows) = approval_ledger::council::list_council_submissions(db.conn_for_ledger(), &filter)
-                    && let Some(streak) = approval_ledger::council::bump_streak(&rows)
-                    && streak.count > 0
+            if let Some(cfg) = &gate_config {
+                let performer = crate::kj::gate_policy::performer_of(&db, Some(id))?;
+                if let Some((label, bump_limit, escalate)) =
+                    crate::council::gate::hud_gate_info(&db, cfg, id, performer.as_ref())?
                 {
-                    hud.bump_streak = streak.count as u32;
-                    hud.bump_limit = escalate.map(|e| e.bumps).or(bump_limit).unwrap_or(0) as u32;
-                    hud.last_bump_flavor = streak.flavors.last().cloned();
+                    hud.gate_label = Some(label);
+                    let filter = approval_ledger::council::SubmissionFilter {
+                        context_id: Some(id.as_bytes().to_vec()),
+                        since_ms: escalate.map(|e| now_ms - e.minutes as i64 * 60_000),
+                        limit: 16,
+                    };
+                    let rows = approval_ledger::council::list_council_submissions(db.conn_for_ledger(), &filter)
+                        .map_err(|e| format!("hud: council submissions of context {} unreadable: {e}", id.short()))?;
+                    if let Some(streak) = approval_ledger::council::bump_streak(&rows)
+                        && streak.count > 0
+                    {
+                        hud.bump_streak = streak.count as u32;
+                        hud.bump_limit = escalate.map(|e| e.bumps).or(bump_limit).unwrap_or(0) as u32;
+                        hud.last_bump_flavor = streak.flavors.last().cloned();
+                    }
                 }
             }
             out.insert(id, hud);
@@ -323,7 +344,7 @@ pub async fn build_context_huds(
     for (&id, hud) in &mut out {
         kernel.hud().fill_hud(id, hud);
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -371,5 +392,36 @@ mod tests {
             council_divider_stamp(&extra).as_deref(),
             Some("🌊 · 31.4t/s · H ▂▃▅")
         );
+    }
+
+    #[test]
+    fn short_judge_label_does_not_split_a_multibyte_char() {
+        // Byte len-9 lands inside the 2-byte char.
+        assert_eq!(short_judge_label("éabcdefgh"), "éabcdefgh");
+        assert_eq!(short_judge_label("モデルa-20260917"), "モデルa");
+    }
+
+    async fn hud_kernel() -> crate::Kernel {
+        let db = Arc::new(parking_lot::Mutex::new(crate::kernel_db::KernelDb::temporary().unwrap()));
+        crate::Kernel::new(
+            "hud-test",
+            std::path::Path::new("/tmp"),
+            crate::shared_block_store(kaijutsu_types::PrincipalId::system()),
+            db,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_database_fault_fails_the_hud_instead_of_reading_as_healthy() {
+        for table in ["context_controls", "turns"] {
+            let kernel = hud_kernel().await;
+            let ctx = ContextId::new();
+            kernel.kernel_db().lock().conn_for_ledger().execute_batch(&format!("DROP TABLE {table}")).unwrap();
+            let err = build_context_huds(&kernel, &[ctx], &std::collections::HashMap::new())
+                .await
+                .expect_err("a DB fault must not become a default HUD");
+            assert!(err.contains("hud:"), "dropped {table}: {err}");
+        }
     }
 }
