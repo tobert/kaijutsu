@@ -783,3 +783,19 @@ holds a single shell facade, dropping the duplicate read-only shell from
 `banto` and `person`. Migration `shell-facade-swap-v1` remaps persisted
 bindings and hooks on boot so existing read-only contexts move to
 `facade:shell_readonly` rather than widening to writable.
+
+## The MCP surface learns to listen (November 22–27)
+
+Four MCP plan slices merged to `main` on November 22. The kernel's MCP client
+gained a Unix-socket transport and `subscriptions/listen`. `kaijutsu-mcp`
+gained resource templates and coalesced drift and event subscriptions. Hooks
+remain the fallback, and a live subscription suppresses hook drift injection
+on its context. Elicitation runs through MRTR on 2026-07-28 clients and
+`peer.elicit` on 2025-11-25 clients. Shell tasks use SEP-2663. Antigravity
+(`agy`) got a hook adapter.
+
+Service mode (`--listen-unix`, `--listen-http`, `/hook`) was built in the same
+slice and deleted on November 27 in `28917e7b`. A shared service would proxy
+one kernel connection per agent session, and nothing configured it. Amy's
+word was "ewww". Stdio is the one path. The kernel's MCP client keeps its
+Unix-socket transport.

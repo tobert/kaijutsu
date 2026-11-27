@@ -126,8 +126,9 @@ blocks:
 
 ## Orchestration and peers
 
-- **Driving, pinging, and waiting.** `kj drive <ctx> [prompt]` starts one autonomous turn
-  on a target context. A seat that holds `drive` without `operator` (a kohai)
+- **Driving, pinging, and waiting.** `kj drive '<ctx>' --prompt '<brief>'` starts one
+  autonomous turn on a target context. Without `--prompt`, the turn runs against the
+  context's existing block log. A seat that holds `drive` without `operator` (a kohai)
   may drive only itself and its senpai (`.senpai`); `operator` reaches any
   context. `--if-idle` starts the turn only when the target has none running,
   and a busy target is left alone with nothing written. `kj ping <ctx>` is an
