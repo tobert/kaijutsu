@@ -423,9 +423,7 @@ pub fn sync_environment(
         let x = (x_progress - 0.5) * 70.0;
         let y = 9.5 + glider.idx as f32 * 3.8 + bar_phase * 0.35;
         tf.translation = Vec3::new(x, y, -(palette.sizes.sun_distance - 3.5));
-        if let Some(mut mesh) = meshes.get_mut(&mesh_h.0) {
-            *mesh = glider_wire_mesh(glider.span, bar_phase);
-        }
+        super::write_mesh(&mut meshes, &mesh_h.0, glider_wire_mesh(glider.span, bar_phase));
     }
 }
 

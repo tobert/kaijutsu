@@ -94,6 +94,82 @@ impl Plugin for HeroicPlugin {
     }
 }
 
+/// Assign `new` to the mesh behind `handle` only when its geometry differs.
+/// `Assets::get_mut` flags the asset modified and re-uploads it, so an
+/// unchanged frame must not reach it. Returns whether the asset was written.
+pub(crate) fn write_mesh(meshes: &mut Assets<Mesh>, handle: &Handle<Mesh>, new: Mesh) -> bool {
+    if meshes.get(handle).is_some_and(|old| same_geometry(old, &new)) {
+        return false;
+    }
+    match meshes.get_mut(handle) {
+        Some(mut slot) => {
+            *slot = new;
+            true
+        }
+        None => false,
+    }
+}
+
+fn same_geometry(a: &Mesh, b: &Mesh) -> bool {
+    let (Ok(a_attrs), Ok(b_attrs)) = (a.try_attributes(), b.try_attributes()) else {
+        return false;
+    };
+    let a_attrs: Vec<_> = a_attrs.collect();
+    a.primitive_topology() == b.primitive_topology()
+        && a.indices() == b.indices()
+        && a_attrs.len() == b_attrs.count()
+        && a_attrs
+            .iter()
+            .all(|(attr, values)| b.attribute(attr.id).is_some_and(|other| other == *values))
+}
+
+/// Set a `StandardMaterial` base color only when it differs.
+pub(crate) fn set_base_color(
+    mats: &mut Assets<StandardMaterial>,
+    handle: &Handle<StandardMaterial>,
+    color: Color,
+) -> bool {
+    if mats.get(handle).is_none_or(|m| m.base_color == color) {
+        return false;
+    }
+    if let Some(mut m) = mats.get_mut(handle) {
+        m.base_color = color;
+    }
+    true
+}
+
+/// Set a card material's `border`, `accent` and `dim.x` only where they differ.
+/// `None` leaves that field alone.
+pub(crate) fn set_card(
+    mats: &mut Assets<crate::shaders::WellCardMaterial>,
+    handle: &Handle<crate::shaders::WellCardMaterial>,
+    border: Option<Vec4>,
+    accent: Option<Vec4>,
+    dim_x: Option<f32>,
+) -> bool {
+    let Some(m) = mats.get(handle) else {
+        return false;
+    };
+    let differs = border.is_some_and(|b| m.border != b)
+        || accent.is_some_and(|a| m.accent != a)
+        || dim_x.is_some_and(|d| m.dim.x != d);
+    if !differs {
+        return false;
+    }
+    if let Some(mut m) = mats.get_mut(handle) {
+        if let Some(b) = border {
+            m.border = b;
+        }
+        if let Some(a) = accent {
+            m.accent = a;
+        }
+        if let Some(d) = dim_x {
+            m.dim.x = d;
+        }
+    }
+    true
+}
+
 /// Global `Action::GoToHeroic` handler (`Ctrl+A k`).
 pub fn handle_go_to_heroic(
     mut actions: MessageReader<ActionFired>,
@@ -251,7 +327,6 @@ fn enter_heroic(
 fn exit_heroic(
     mut commands: Commands,
     theme: Res<Theme>,
-    next_screen: Res<NextState<Screen>>,
     screen: Res<State<Screen>>,
     mut state: ResMut<HeroicState>,
     mut saved: ResMut<HeroicSavedCamera>,
@@ -271,7 +346,9 @@ fn exit_heroic(
     *text_state = text::HeroicTextState::default();
     *sel_runtime = selection::HeroicSelectionRuntime::default();
 
-    let going_room = matches!(&*next_screen, NextState::Pending(Screen::Room));
+    // `OnExit` runs after the transition: `State` holds the destination and
+    // `NextState` is already consumed.
+    let going_room = *screen.get() == Screen::Room;
     if let Ok((cam_e, mut cam, mut tf, mut proj)) = cam_q.single_mut() {
         commands.entity(cam_e).remove::<HeroicCamera>();
         cam.clear_color = saved
@@ -368,6 +445,168 @@ mod tests {
             (updated_tf.translation - initial_tf.translation).length() > 0.1,
             "camera did not update after HeroicPalette change"
         );
+    }
+
+    /// Runs `exit_heroic` through a real `State<Screen>` transition toward
+    /// `to` and returns the camera pose afterward.
+    fn exit_heroic_pose(to: Screen) -> (Transform, Transform) {
+        let saved_tf = Transform::from_xyz(3.0, 4.0, 5.0);
+        let mut app = App::new();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .insert_state(Screen::Heroic)
+            .insert_resource(Theme::default())
+            .init_resource::<HeroicState>()
+            .init_resource::<performers::HeroicPerformerPool>()
+            .init_resource::<text::HeroicTextState>()
+            .init_resource::<selection::HeroicSelectionRuntime>()
+            .insert_resource(HeroicSavedCamera {
+                transform: Some(saved_tf),
+                projection: Some(Projection::default()),
+                ..Default::default()
+            })
+            .add_systems(OnExit(Screen::Heroic), exit_heroic);
+        let cam = app
+            .world_mut()
+            .spawn((
+                HeroicCamera,
+                Camera::default(),
+                Transform::from_xyz(9.0, 9.0, 9.0),
+                Projection::default(),
+            ))
+            .id();
+        app.update();
+        app.world_mut().resource_mut::<NextState<Screen>>().set(to);
+        app.update();
+        (*app.world().get::<Transform>(cam).unwrap(), saved_tf)
+    }
+
+    #[test]
+    fn exit_to_room_restores_the_saved_camera_pose() {
+        let (after, saved) = exit_heroic_pose(Screen::Room);
+        assert_eq!(after, saved, "Room must get its saved camera pose back");
+    }
+
+    #[test]
+    fn exit_to_conversation_resets_the_camera_pose() {
+        let (after, _) = exit_heroic_pose(Screen::Conversation);
+        assert_eq!(after, Transform::IDENTITY);
+    }
+
+    #[derive(Resource, Default)]
+    struct MeshWrites(usize);
+
+    fn count_mesh_writes(mut events: MessageReader<AssetEvent<Mesh>>, mut n: ResMut<MeshWrites>) {
+        n.0 += events
+            .read()
+            .filter(|e| matches!(e, AssetEvent::Modified { .. }))
+            .count();
+    }
+
+    fn idle_app() -> App {
+        let mut app = App::new();
+        app.add_plugins(AssetPlugin::default())
+            .init_asset::<Mesh>()
+            .insert_resource(Time::<()>::default())
+            .init_resource::<HeroicPalette>()
+            .init_resource::<HeroicState>()
+            .init_resource::<notes::HeroicNotesRuntime>()
+            .init_resource::<MeshWrites>()
+            .add_systems(Update, count_mesh_writes);
+        app
+    }
+
+    fn placeholder_mesh(app: &mut App) -> Mesh3d {
+        let mesh = Mesh::new(
+            bevy::mesh::PrimitiveTopology::TriangleList,
+            bevy::asset::RenderAssetUsages::default(),
+        );
+        Mesh3d(app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh))
+    }
+
+    /// Runs three frames and returns the mesh writes seen after the settling
+    /// frame and after the idle frame that followed it.
+    fn writes_when_idle(app: &mut App) -> (usize, usize) {
+        app.update();
+        app.update();
+        let settled = app.world().resource::<MeshWrites>().0;
+        app.update();
+        (settled, app.world().resource::<MeshWrites>().0)
+    }
+
+    #[test]
+    fn idle_road_frame_does_not_rewrite_meshes() {
+        let mut app = idle_app();
+        for marker in 0..4 {
+            let mesh = placeholder_mesh(&mut app);
+            let mut e = app.world_mut().spawn(mesh);
+            match marker {
+                0 => e.insert(road::HeroicRoadGlass),
+                1 => e.insert(road::HeroicRoadLines),
+                2 => e.insert(road::HeroicRoundRing),
+                _ => e.insert(road::HeroicInstructionMarkers),
+            };
+        }
+        app.add_systems(Update, road::sync_road);
+        let (settled, after_idle) = writes_when_idle(&mut app);
+        assert!(settled > 0, "the first frame must replace the placeholder meshes");
+        assert_eq!(after_idle, settled, "an unchanged frame rewrote a road mesh");
+    }
+
+    #[test]
+    fn idle_notes_frame_does_not_rewrite_meshes() {
+        let mut app = idle_app();
+        let solid = placeholder_mesh(&mut app);
+        app.world_mut().spawn((solid, notes::HeroicNotesBatch));
+        let wire = placeholder_mesh(&mut app);
+        app.world_mut().spawn((wire, notes::HeroicWireNotesBatch));
+        app.add_systems(Update, notes::sync_notes_and_pads);
+        let (settled, after_idle) = writes_when_idle(&mut app);
+        assert!(settled > 0, "the first frame must replace the placeholder meshes");
+        assert_eq!(after_idle, settled, "an unchanged frame rewrote a notes mesh");
+    }
+
+    #[test]
+    fn idle_environment_frame_does_not_rewrite_glider_meshes() {
+        let mut app = idle_app();
+        app.init_asset::<HeroicSunMaterial>()
+            .init_asset::<HeroicFireMaterial>()
+            .init_asset::<HeroicHillsMaterial>();
+        for idx in 0..2 {
+            let mesh = placeholder_mesh(&mut app);
+            app.world_mut().spawn((
+                mesh,
+                Transform::default(),
+                environment::HeroicGlider { idx, span: 6.0 },
+            ));
+        }
+        app.add_systems(Update, environment::sync_environment);
+        let (settled, after_idle) = writes_when_idle(&mut app);
+        assert!(settled > 0, "the first frame must replace the placeholder meshes");
+        assert_eq!(after_idle, settled, "an unchanged frame rewrote a glider mesh");
+    }
+
+    #[test]
+    fn unchanged_material_values_are_not_marked_modified() {
+        let mut mats = Assets::<StandardMaterial>::default();
+        let h = mats.add(StandardMaterial::default());
+        let color = Color::LinearRgba(LinearRgba::rgb(0.2, 0.4, 0.6));
+        assert!(set_base_color(&mut mats, &h, color), "a new value is written");
+        assert!(!set_base_color(&mut mats, &h, color), "the same value is not");
+        assert_eq!(mats.get(&h).unwrap().base_color, color);
+
+        let mut cards = Assets::<crate::shaders::WellCardMaterial>::default();
+        let card = cards.add(crate::shaders::WellCardMaterial {
+            texture: Handle::default(),
+            accent: Vec4::ZERO,
+            params: Vec4::ZERO,
+            shape: Vec4::ZERO,
+            border: Vec4::ZERO,
+            dim: Vec4::new(1.0, 0.0, 0.0, 0.0),
+        });
+        assert!(set_card(&mut cards, &card, Some(Vec4::ONE), None, Some(0.5)));
+        assert!(!set_card(&mut cards, &card, Some(Vec4::ONE), None, Some(0.5)));
+        let m = cards.get(&card).unwrap();
+        assert_eq!((m.border, m.dim.x), (Vec4::ONE, 0.5));
     }
 
     #[test]

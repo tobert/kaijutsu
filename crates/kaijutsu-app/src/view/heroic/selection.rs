@@ -507,11 +507,14 @@ pub fn sync_selection_ui(
             tf.scale = Vec3::new(panel_w / 1.98, panel_h / 1.48, 1.0);
 
             let perf_col = heroic_identity_color(perf.lane_name());
-            if let Some(mat_h) = &sel.panel_mat
-                && let Some(mut m) = card_mats.get_mut(mat_h)
-            {
-                m.accent = Vec4::new(0.025, 0.022, 0.06, 0.94);
-                m.border = Vec4::new(perf_col.red, perf_col.green, perf_col.blue, 0.9);
+            if let Some(mat_h) = &sel.panel_mat {
+                super::set_card(
+                    &mut card_mats,
+                    mat_h,
+                    Some(Vec4::new(perf_col.red, perf_col.green, perf_col.blue, 0.9)),
+                    Some(Vec4::new(0.025, 0.022, 0.06, 0.94)),
+                    None,
+                );
             }
 
             let text = format_panel_text(&state, li, pi, score.map(|(tick, _)| tick), sel.score_excerpt.as_ref());
@@ -554,19 +557,19 @@ pub fn sync_selection_ui(
                 && let Ok((mesh_h, mut t_vis)) = tether_q.get_mut(te)
             {
                 if let Some(slot) = pool.slots.get(&perf.context_id)
-                    && let Some(mut mesh) = meshes.get_mut(&mesh_h.0)
+                    && meshes.contains(&mesh_h.0)
                 {
                     *t_vis = Visibility::Inherited;
                     let start = panel_pos + Vec3::new(-sign * (panel_w * 0.46), -panel_h * 0.36, 0.0);
                     let end = slot.world_pos;
                     let c = [perf_col.red, perf_col.green, perf_col.blue, 0.9];
-                    *mesh = Mesh::new(PrimitiveTopology::LineList, RenderAssetUsages::default())
+                    super::write_mesh(&mut meshes, &mesh_h.0, Mesh::new(PrimitiveTopology::LineList, RenderAssetUsages::default())
                         .with_inserted_attribute(
                             Mesh::ATTRIBUTE_POSITION,
                             vec![start.to_array(), end.to_array()],
                         )
                         .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, vec![c, c])
-                        .with_inserted_indices(Indices::U32(vec![0, 1]));
+                        .with_inserted_indices(Indices::U32(vec![0, 1])));
                 } else {
                     *t_vis = Visibility::Hidden;
                 }

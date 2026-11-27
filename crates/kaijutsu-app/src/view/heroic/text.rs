@@ -203,11 +203,14 @@ pub fn sync_heroic_text(
         let char_col = performer
             .map(|p| heroic_identity_color(p.lane_name()))
             .unwrap_or(palette.rail);
-        if let Some(mut m) = card_mats.get_mut(&slot.mat) {
-            let border = if focused { 0.85 } else { 0.45 };
-            m.border = Vec4::new(char_col.red, char_col.green, char_col.blue, border);
-            m.dim.x = if focused { 0.85 } else { 0.72 };
-        }
+        let border = if focused { 0.85 } else { 0.45 };
+        super::set_card(
+            &mut card_mats,
+            &slot.mat,
+            Some(Vec4::new(char_col.red, char_col.green, char_col.blue, border)),
+            None,
+            Some(if focused { 0.85 } else { 0.72 }),
+        );
         if let Ok((Some(mut msdf), mut tf, _)) = msdf_q.get_mut(slot.entity) {
             // Lift the plate above the pad rims while keeping it clear of the dock.
             tf.translation = Vec3::new(lane_x, 0.09, 0.293);
@@ -310,9 +313,7 @@ pub fn sync_heroic_text(
                 Some(s) if s != perf.context_id => palette.unselected_opacity,
                 _ => 1.0,
             };
-            if let Some(mut m) = card_mats.get_mut(&rslot.mat) {
-                m.dim.x = 0.82 * dim;
-            }
+            super::set_card(&mut card_mats, &rslot.mat, None, None, Some(0.82 * dim));
             let snippet = perf.tail_lines.last().map(String::as_str).unwrap_or("");
             if let Ok((Some(mut msdf), mut tf, mut vis)) = msdf_q.get_mut(rslot.entity) {
                 if snippet.is_empty() {
@@ -422,9 +423,7 @@ pub fn sync_heroic_text(
                             perf_col.blue * 0.55 * dim,
                         )
                     };
-                    if let Some(mut m) = std_mats.get_mut(bar_mat) {
-                        m.base_color = Color::LinearRgba(col);
-                    }
+                    super::set_base_color(&mut std_mats, bar_mat, Color::LinearRgba(col));
                     if let Ok((_, mut tf, mut vis)) = msdf_q.get_mut(*bar_e) {
                         *vis = Visibility::Inherited;
                         tf.translation = perf_slot.world_pos
