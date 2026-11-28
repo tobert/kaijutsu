@@ -6,25 +6,20 @@ use agent_client_protocol::v1::schema::{SessionId, SessionInfo};
 use kaijutsu_client::ContextInfo;
 use kaijutsu_types::ContextId;
 
-/// The ACP session id for a context: its hex form. Round-trips through
-/// [`context_id_of`], so `session/load` can name any context the list showed.
-pub fn session_id_of(id: ContextId) -> SessionId {
-    SessionId::new(id.to_hex())
-}
-
-/// Parse an ACP session id back into a context id.
-pub fn context_id_of(session: &SessionId) -> Option<ContextId> {
-    ContextId::parse(session.0.as_ref()).ok()
-}
-
-/// Render the ranked contexts as ACP `SessionInfo`, defaulting missing cwds to `fallback_cwd`.
-pub fn ranked_sessions(contexts: &[ContextInfo], fallback_cwd: &Path) -> Vec<SessionInfo> {
+/// Render the ranked contexts the kernel bound to an ACP session (`bound`:
+/// context to session id) as `SessionInfo`, defaulting missing cwds to
+/// `fallback_cwd`. A context no ACP session names is not loadable and is left out.
+pub fn ranked_sessions(
+    contexts: &[ContextInfo],
+    bound: &std::collections::HashMap<ContextId, SessionId>,
+    fallback_cwd: &Path,
+) -> Vec<SessionInfo> {
     let by_id: std::collections::HashMap<ContextId, &ContextInfo> =
         contexts.iter().map(|c| (c.id, c)).collect();
     kaijutsu_client::ranked_context_ids(contexts)
         .into_iter()
         .filter_map(|id| by_id.get(&id).copied())
-        .map(|c| session_info(c, &effective_cwd(c, fallback_cwd)))
+        .filter_map(|c| Some(session_info(bound.get(&c.id)?.clone(), c, &effective_cwd(c, fallback_cwd))))
         .collect()
 }
 
@@ -38,13 +33,13 @@ fn effective_cwd(context: &ContextInfo, fallback: &Path) -> PathBuf {
         .unwrap_or_else(|| fallback.to_path_buf())
 }
 
-fn session_info(c: &ContextInfo, cwd: &Path) -> SessionInfo {
+fn session_info(session: SessionId, c: &ContextInfo, cwd: &Path) -> SessionInfo {
     let title = if c.label.is_empty() {
         c.id.short()
     } else {
         c.label.clone()
     };
-    let mut info = SessionInfo::new(session_id_of(c.id), PathBuf::from(cwd)).title(title);
+    let mut info = SessionInfo::new(session, PathBuf::from(cwd)).title(title);
     if let Some(ts) = c.last_activity_at.or(Some(c.created_at))
         && let Some(stamp) = rfc3339_millis(ts)
     {
@@ -109,15 +104,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn session_ids_round_trip_through_context_ids() {
-        let id = ContextId::new();
-        assert_eq!(context_id_of(&session_id_of(id)), Some(id));
+    /// Every context bound to an ACP session id `s-<label>`.
+    fn bound(contexts: &[&ContextInfo]) -> std::collections::HashMap<ContextId, SessionId> {
+        contexts.iter().map(|c| (c.id, SessionId::new(format!("s-{}", c.label)))).collect()
     }
 
+    /// Falsified by listing every context: one no ACP session names cannot be
+    /// loaded, so the picker must not offer it.
     #[test]
-    fn a_garbage_session_id_does_not_resolve() {
-        assert!(context_id_of(&SessionId::new("not-a-uuid")).is_none());
+    fn a_context_no_acp_session_names_is_not_listed() {
+        let named = ctx("named");
+        let stranger = ctx("stranger");
+        let infos = ranked_sessions(&[named.clone(), stranger], &bound(&[&named]), Path::new("/fallback"));
+        assert_eq!(infos.len(), 1);
+        assert_eq!(infos[0].session_id, SessionId::new("s-named"));
     }
 
     #[test]
@@ -125,9 +125,9 @@ mod tests {
         let mut c = ctx("household-agent");
         c.last_activity_at = Some(1_700_000_000_000);
         c.cwd = Some(PathBuf::from("/tmp/work"));
-        let infos = ranked_sessions(&[c.clone()], Path::new("/fallback"));
+        let infos = ranked_sessions(&[c.clone()], &bound(&[&c]), Path::new("/fallback"));
         assert_eq!(infos.len(), 1);
-        assert_eq!(infos[0].session_id, session_id_of(c.id));
+        assert_eq!(infos[0].session_id, SessionId::new("s-household-agent"));
         assert_eq!(infos[0].title.as_deref(), Some("household-agent"));
         assert_eq!(infos[0].cwd, PathBuf::from("/tmp/work"));
         assert!(infos[0].updated_at.is_some());
@@ -137,7 +137,7 @@ mod tests {
     fn an_unlabelled_context_falls_back_to_its_short_id() {
         let mut c = ctx("");
         c.cwd = Some(PathBuf::from("/tmp"));
-        let infos = ranked_sessions(std::slice::from_ref(&c), Path::new("/fallback"));
+        let infos = ranked_sessions(std::slice::from_ref(&c), &bound(&[&c]), Path::new("/fallback"));
         assert_eq!(infos[0].title.as_deref(), Some(c.id.short().as_str()));
     }
 
@@ -150,7 +150,7 @@ mod tests {
         let c = ctx("legacy");
         assert!(c.cwd.is_none(), "fixture must start with no durable cwd");
         let fallback = Path::new("/home/amy/src/kaijutsu");
-        let infos = ranked_sessions(&[c.clone()], fallback);
+        let infos = ranked_sessions(&[c.clone()], &bound(&[&c]), fallback);
         assert_eq!(infos.len(), 1, "a cwd-less context must still be listed");
         assert_eq!(infos[0].cwd, fallback.to_path_buf());
     }
@@ -169,7 +169,7 @@ mod tests {
         let without_cwd = ctx("no-cwd");
         let contexts = [with_cwd, without_cwd];
         let ranked_count = kaijutsu_client::ranked_context_ids(&contexts).len();
-        let infos = ranked_sessions(&contexts, Path::new("/fallback"));
+        let infos = ranked_sessions(&contexts, &bound(&[&contexts[0], &contexts[1]]), Path::new("/fallback"));
         assert_eq!(infos.len(), ranked_count);
         assert_eq!(infos.len(), 2);
     }
@@ -182,13 +182,13 @@ mod tests {
         let mut b = ctx("beta");
         b.last_activity_at = Some(1_000);
         // beta has no durable cwd — it must get the fallback, not vanish.
-        let infos = ranked_sessions(&[a.clone(), b.clone()], Path::new("/fallback"));
+        let infos = ranked_sessions(&[a.clone(), b.clone()], &bound(&[&a, &b]), Path::new("/fallback"));
         let by_id = infos
             .into_iter()
             .map(|info| (info.session_id, info.cwd))
             .collect::<std::collections::HashMap<_, _>>();
-        assert_eq!(by_id[&session_id_of(a.id)], PathBuf::from("/work/alpha"));
-        assert_eq!(by_id[&session_id_of(b.id)], PathBuf::from("/fallback"));
+        assert_eq!(by_id[&SessionId::new("s-alpha")], PathBuf::from("/work/alpha"));
+        assert_eq!(by_id[&SessionId::new("s-beta")], PathBuf::from("/fallback"));
     }
 
     #[test]

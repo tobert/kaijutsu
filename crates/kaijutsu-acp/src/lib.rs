@@ -36,7 +36,7 @@ use kaijutsu_types::ContextId;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 
-use bridge::{KernelBridge, new_session_label};
+use bridge::KernelBridge;
 use session::{Session, SessionRegistry, TurnOutcome, run_pump, run_turn, settle_command_delivery};
 use update::UpdateMapper;
 
@@ -267,30 +267,14 @@ async fn handle_new_session(
         return responder.respond_with_error(invalid_cwd(&req.cwd, e));
     }
     bridge.note_client_cwd(&req.cwd);
-    let label = new_session_label(&req.cwd);
-    let opened = match bridge.kernel.open_or_create(&label, &req.cwd).await {
+    // The ACP session id is ours to mint; the kernel keys the context by it.
+    let session_id = SessionId::new(uuid::Uuid::new_v4().to_string());
+    let opened = match bridge.kernel.attach_session(session_id.0.as_ref(), &req.cwd).await {
         Ok(o) => o,
-        Err(e) if e.downcast_ref::<bridge::CwdRefused>().is_some() => {
-            return responder.respond_with_error(invalid_cwd(&req.cwd, e));
-        }
-        Err(e) if e.downcast_ref::<bridge::NoPerformer>().is_some() => {
-            return responder.respond_with_error(Error::invalid_params().data(serde_json::json!({
-                "reason": format!("{e}; or load or resume an existing session instead"),
-            })));
-        }
-        Err(e) => return responder.respond_with_error(internal(e)),
+        Err(e) => return responder.respond_with_error(attach_error(&req.cwd, e)),
     };
-    // A fresh context was created in this cwd, which the kernel checked. A
-    // resumed one moves here.
-    if opened.resumed
-        && let Err(e) = bridge.kernel.set_context_cwd(opened.context_id, &req.cwd).await
-    {
-        return responder.respond_with_error(invalid_cwd(&req.cwd, e));
-    }
     if let Err(e) = declare_mcp_servers(&bridge, opened.context_id, mcp_servers).await {
-        if !opened.resumed
-            && let Err(cleanup) = bridge.kernel.archive_context(opened.context_id).await
-        {
+        if let Err(cleanup) = bridge.kernel.archive_context(opened.context_id).await {
             tracing::warn!(
                 context = %opened.context_id.short(),
                 error = %cleanup,
@@ -299,7 +283,6 @@ async fn handle_new_session(
         }
         return responder.respond_with_error(e);
     }
-    let session_id = rank::session_id_of(opened.context_id);
     match start_session(&bridge, &session_id, opened.context_id, opened.label, &cx, false).await {
         Ok(()) => {
             warn_root_cwd(&cx, &session_id, &req.cwd);
@@ -307,6 +290,48 @@ async fn handle_new_session(
         }
         Err(e) => responder.respond_with_error(e),
     }
+}
+
+/// The ACP error for a failed attach: `invalid_cwd` when the kernel refused
+/// the directory, `invalid_params` naming the option when a person has no
+/// character to perform the session, else `internal_error`.
+fn attach_error(cwd: &std::path::Path, e: anyhow::Error) -> Error {
+    if e.downcast_ref::<bridge::CwdRefused>().is_some() {
+        return invalid_cwd(cwd, e);
+    }
+    if let Some(refused) = e.downcast_ref::<bridge::KjRefused>()
+        && refused.0.contains("--character")
+    {
+        return Error::invalid_params().data(serde_json::json!({
+            "reason": format!("{e}; or load or resume an existing session instead"),
+        }));
+    }
+    internal(e)
+}
+
+/// Re-attach a session the kernel already bound (`session/load`,
+/// `session/resume`). A session id the kernel never bound is not found; a
+/// dead context under a bound one is replaced by the kernel, never revived.
+/// Returns the context, its label, and whether the kernel made a fresh one.
+async fn reattach(
+    bridge: &AcpBridge,
+    session_id: &SessionId,
+    cwd: &std::path::Path,
+) -> Result<bridge::AttachedSession, Error> {
+    let bound = bridge.kernel.bound_sessions().await.map_err(internal)?;
+    if !bound.iter().any(|b| b.session_id == session_id.0.as_ref()) {
+        return Err(agent_client_protocol::v1::schema::Error::resource_not_found(Some(format!(
+            "no such session: {session_id} — the kernel never bound it"
+        )))
+        .into());
+    }
+    let attached = bridge.kernel.attach_session(session_id.0.as_ref(), cwd).await.map_err(|e| attach_error(cwd, e))?;
+    if !attached.created
+        && let Err(e) = bridge.kernel.set_context_cwd(attached.context_id, cwd).await
+    {
+        return Err(invalid_cwd(cwd, e));
+    }
+    Ok(attached)
 }
 
 async fn handle_load_session(
@@ -319,31 +344,18 @@ async fn handle_load_session(
         Ok(d) => d,
         Err(reason) => return responder.respond_with_error(invalid_mcp(reason)),
     };
-    let Some(context_id) = rank::context_id_of(&req.session_id) else {
-        return responder.respond_with_error(
-            Error::invalid_params().data(serde_json::json!({
-                "reason": "session id is not a kaijutsu context id",
-                "sessionId": req.session_id.0.as_ref(),
-            })),
-        );
+    let attached = match reattach(&bridge, &req.session_id, &req.cwd).await {
+        Ok(a) => a,
+        Err(e) => return responder.respond_with_error(e),
     };
-    let info = match bridge.kernel.attach(context_id).await {
-        Ok(i) => i,
-        Err(e) => {
-            return responder
-                .respond_with_error(agent_client_protocol::v1::schema::Error::resource_not_found(Some(e.to_string())).into());
-        }
-    };
-    if let Err(e) = bridge.kernel.set_context_cwd(context_id, &req.cwd).await {
-        return responder.respond_with_error(invalid_cwd(&req.cwd, e));
-    }
+    let context_id = attached.context_id;
     bridge.note_client_cwd(&req.cwd);
     if let Err(e) = declare_mcp_servers(&bridge, context_id, mcp_servers).await {
         return responder.respond_with_error(e);
     }
     // Replay the transcript: `session/load` exists so a client can render the
     // conversation it is rejoining.
-    match start_session(&bridge, &req.session_id, context_id, info.label, &cx, true).await {
+    match start_session(&bridge, &req.session_id, context_id, attached.label, &cx, true).await {
         Ok(()) => {
             warn_root_cwd(&cx, &req.session_id, &req.cwd);
             responder.respond(LoadSessionResponse::new())
@@ -362,29 +374,16 @@ async fn handle_resume_session(
         Ok(d) => d,
         Err(reason) => return responder.respond_with_error(invalid_mcp(reason)),
     };
-    let Some(context_id) = rank::context_id_of(&req.session_id) else {
-        return responder.respond_with_error(
-            Error::invalid_params().data(serde_json::json!({
-                "reason": "session id is not a kaijutsu context id",
-                "sessionId": req.session_id.0.as_ref(),
-            })),
-        );
+    let attached = match reattach(&bridge, &req.session_id, &req.cwd).await {
+        Ok(a) => a,
+        Err(e) => return responder.respond_with_error(e),
     };
-    let info = match bridge.kernel.attach(context_id).await {
-        Ok(i) => i,
-        Err(e) => {
-            return responder
-                .respond_with_error(agent_client_protocol::v1::schema::Error::resource_not_found(Some(e.to_string())).into());
-        }
-    };
-    if let Err(e) = bridge.kernel.set_context_cwd(context_id, &req.cwd).await {
-        return responder.respond_with_error(invalid_cwd(&req.cwd, e));
-    }
+    let context_id = attached.context_id;
     bridge.note_client_cwd(&req.cwd);
     if let Err(e) = declare_mcp_servers(&bridge, context_id, mcp_servers).await {
         return responder.respond_with_error(e);
     }
-    match start_session(&bridge, &req.session_id, context_id, info.label, &cx, false).await {
+    match start_session(&bridge, &req.session_id, context_id, attached.label, &cx, false).await {
         Ok(()) => {
             warn_root_cwd(&cx, &req.session_id, &req.cwd);
             responder.respond(ResumeSessionResponse::new())
@@ -573,9 +572,15 @@ async fn handle_list_sessions(
         .clone()
         .or_else(|| bridge.last_client_cwd())
         .unwrap_or_else(|| PathBuf::from("."));
-    match bridge.kernel.list_contexts().await {
-        Ok(contexts) => {
-            let sessions = rank::ranked_sessions(&contexts, &fallback_cwd);
+    let listed = async {
+        let bound = bridge.kernel.bound_sessions().await?;
+        let contexts = bridge.kernel.list_contexts().await?;
+        Ok::<_, anyhow::Error>((bound, contexts))
+    };
+    match listed.await {
+        Ok((bound, contexts)) => {
+            let ids = bound.into_iter().map(|b| (b.context_id, SessionId::new(b.session_id))).collect();
+            let sessions = rank::ranked_sessions(&contexts, &ids, &fallback_cwd);
             responder.respond(ListSessionsResponse::new(sessions))
         }
         Err(e) => responder.respond_with_error(internal(e)),
@@ -590,14 +595,26 @@ async fn handle_delete_session(
     req: DeleteSessionRequest,
     responder: Responder<DeleteSessionResponse>,
 ) -> Result<(), Error> {
-    let Some(context_id) = rank::context_id_of(&req.session_id) else {
+    let bound = match bridge.kernel.bound_sessions().await {
+        Ok(bound) => bound,
+        Err(e) => return responder.respond_with_error(internal(e)),
+    };
+    let Some(binding) = bound.iter().find(|b| b.session_id == req.session_id.0.as_ref()) else {
         return responder.respond_with_error(
-            Error::invalid_params().data(serde_json::json!({
-                "reason": "session id is not a kaijutsu context id",
-                "sessionId": req.session_id.0.as_ref(),
-            })),
+            agent_client_protocol::v1::schema::Error::resource_not_found(Some(format!(
+                "no such session: {} — the kernel never bound it",
+                req.session_id
+            )))
+            .into(),
         );
     };
+    let context_id = binding.context_id;
+    if !binding.live {
+        // An archive runs from the archived context itself for a bound
+        // session, so a retry has nothing left to do.
+        bridge.sessions.unbind(&req.session_id);
+        return responder.respond(DeleteSessionResponse::new());
+    }
     if let Err(e) = declare_mcp_servers(&bridge, context_id, Vec::new()).await {
         return responder.respond_with_error(e);
     }

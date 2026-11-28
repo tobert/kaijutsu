@@ -281,106 +281,92 @@ impl KernelBridge {
             .context("execute addressed kj command")
     }
 
-    /// Resolve-or-create a context for a label, then join it.
-    ///
-    /// Upsert semantics: a live context under
-    /// the label is *attached* (an ACP client reconnecting should land back in
-    /// its conversation), a concluded or archived one is never resurrected —
-    /// we take a fresh suffixed label instead — and an unknown label creates.
-    /// A created context starts in `cwd`, so its create lifecycle runs
-    /// there; an attached one keeps its own cwd until the caller sets it.
-    pub async fn open_or_create(&self, label: &str, cwd: &std::path::Path) -> Result<OpenedContext> {
-        match self.actor.resolve_context_label(label).await? {
-            Some(existing) if existing.concluded_at.is_none() && !existing.archived => {
-                // Loud on purpose: a reused label attaching to a prior
-                // conversation is the stale-id hazard, not a convenience.
-                tracing::warn!(
-                    context = %existing.id.short(),
-                    label,
-                    "attaching to an existing live context"
-                );
-                self.actor.join_context(existing.id).await?;
-                Ok(OpenedContext {
-                    context_id: existing.id,
-                    label: existing.label,
-                    resumed: true,
-                    previous: None,
-                })
-            }
-            Some(stale) => {
-                let fresh = self.free_label(label).await?;
-                tracing::info!(
-                    previous = %stale.id.short(),
-                    label = %fresh,
-                    "prior context is concluded/archived; taking a fresh label"
-                );
-                let id = self.create_context(&fresh, cwd).await?;
-                self.actor.join_context(id).await?;
-                Ok(OpenedContext {
-                    context_id: id,
-                    label: fresh,
-                    resumed: false,
-                    previous: Some(stale.id),
-                })
-            }
-            None => {
-                let id = self.create_context(label, cwd).await?;
-                self.actor.join_context(id).await?;
-                Ok(OpenedContext {
-                    context_id: id,
-                    label: label.to_string(),
-                    resumed: false,
-                    previous: None,
-                })
-            }
-        }
-    }
-
-    /// Create a performer-assigned context through `kj` so the kernel validates
-    /// the character before inserting it and runs the character's rc create
-    /// lifecycle with the correct identity and cwd already on the row. The
-    /// character is `--character`, else this connection's own, which must not
-    /// be a root ([`NoPerformer`] otherwise).
-    async fn create_context(&self, label: &str, cwd: &std::path::Path) -> Result<ContextId> {
+    /// Bind an ACP session to its context with `kj session attach --agent acp
+    /// --session <id>`, then join it. The kernel finds or creates the context
+    /// (keyed by the session id), replaces a dead one, and picks the label.
+    /// A new context starts in `cwd`, so its create lifecycle runs there; a
+    /// context the kernel refuses `cwd` for is archived again and reported as
+    /// [`CwdRefused`].
+    pub async fn attach_session(&self, session_id: &str, cwd: &std::path::Path) -> Result<AttachedSession> {
         let cwd = cwd
             .to_str()
             .with_context(|| format!("ACP cwd is not valid UTF-8: {}", cwd.display()))?;
-        let contexts = self.list_contexts().await?;
-        let parent = kaijutsu_client::choose_parent(self.parent.as_deref(), &contexts)
-            .map_err(|e| anyhow::anyhow!("ACP session/new: {e}"))?;
-        if parent.source == kaijutsu_client::ParentSource::OnlyRoot {
-            tracing::warn!(parent = %parent.label, "no --parent given; creating under the kernel's only root context");
+        let host = hostname::get().ok().and_then(|h| h.into_string().ok());
+        let argv = attach_argv(session_id, self.character.as_deref(), cwd, host.as_deref());
+        let parent = self.parent_context().await?;
+        let data = self.run_kj(parent, argv, "kj session attach").await?;
+        let attached = AttachedSession::from_data(&data)?;
+        if attached.created
+            && let Some(refused) = data.get("cwd_refused").and_then(serde_json::Value::as_str)
+        {
+            if let Err(e) = self.archive_context(attached.context_id).await {
+                tracing::warn!(context = %attached.context_id.short(), error = %e, "could not archive a context created without its cwd");
+            }
+            return Err(anyhow::Error::new(CwdRefused(refused.to_string())));
         }
-        let character = self
-            .actor
-            .performer_for_new_contexts(parent.context_id, self.character.as_deref(), "--character <name>")
-            .await
-            .map_err(|e| match e {
-                kaijutsu_client::CreateContextError::Refused(why) => anyhow::Error::new(NoPerformer(why)),
-                other => anyhow::anyhow!("ACP session/new: {other}"),
-            })?;
-        let character = character.as_str();
+        if let Some(previous) = data.get("previous_context").filter(|v| !v.is_null()) {
+            tracing::info!(context = %attached.context_id.short(), %previous, "the session's earlier context was dead; bound a fresh one");
+        }
         self.actor
-            .create_context_under(parent.context_id, label, character, Some(cwd))
+            .join_context(attached.context_id)
             .await
-            .map_err(|e| {
-                if e.is_cwd_refusal() {
-                    anyhow::Error::new(CwdRefused(e.to_string()))
-                } else {
-                    anyhow::anyhow!("ACP could not create a context for character '{character}': {e}")
-                }
-            })
+            .with_context(|| format!("join context {}", attached.context_id.short()))?;
+        Ok(attached)
     }
 
-    /// Join a context by id (the `session/load` path).
-    pub async fn attach(&self, context_id: ContextId) -> Result<ContextInfo> {
+    /// The top-level `acp` bindings the kernel holds, from `kj session list
+    /// --agent acp`: the sessions a client may load.
+    pub async fn bound_sessions(&self) -> Result<Vec<BoundSession>> {
+        let parent = self.parent_context().await?;
+        let data = self
+            .run_kj(parent, ["session", "list", "--agent", AGENT].map(String::from).to_vec(), "kj session list")
+            .await?;
+        let rows = data.as_array().context("kj session list returned no array")?;
+        rows.iter()
+            .filter(|row| row.get("subagent_id").is_none_or(serde_json::Value::is_null))
+            .map(|row| {
+                let text = |key: &str| {
+                    row.get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .with_context(|| format!("kj session list row has no {key}"))
+                };
+                let id = text("context_id")?;
+                Ok(BoundSession {
+                    session_id: text("session_id")?.to_string(),
+                    context_id: ContextId::parse(id).with_context(|| format!("kj session list context_id '{id}'"))?,
+                    live: row.get("live").and_then(serde_json::Value::as_bool).context("kj session list row has no live")?,
+                })
+            })
+            .collect()
+    }
+
+    /// The context an attach or list runs from: `--parent`, else the
+    /// kernel's only root console.
+    async fn parent_context(&self) -> Result<ContextId> {
         let contexts = self.list_contexts().await?;
-        let Some(info) = contexts.into_iter().find(|c| c.id == context_id) else {
-            bail!("no such context: {}", context_id.short());
+        let parent = kaijutsu_client::choose_parent(self.parent.as_deref(), &contexts)
+            .map_err(|e| anyhow::anyhow!("ACP session: {e}"))?;
+        if parent.source == kaijutsu_client::ParentSource::OnlyRoot {
+            tracing::warn!(parent = %parent.label, "no --parent given; binding under the kernel's only root context");
+        }
+        Ok(parent.context_id)
+    }
+
+    /// Run one `kj` verb from `from` and return its `.data`. A refusal, a
+    /// non-zero exit, and a gate hold (which names its ask) are errors.
+    async fn run_kj(&self, from: ContextId, argv: Vec<String>, what: &str) -> Result<serde_json::Value> {
+        let result = match self.actor.execute_kj_quiet(from, argv).await {
+            Ok(result) => result,
+            Err(kaijutsu_client::CallError::Refused(refusal)) if refusal.ask_id().is_some() => {
+                bail!("{what} is held for approval ({refusal}); ask {}", refusal.ask_id().unwrap_or_default());
+            }
+            Err(e) => bail!("{what} failed: {e}"),
         };
-        ensure_context_attachable(&info)?;
-        self.actor.join_context(context_id).await?;
-        Ok(info)
+        if result.exit_code != 0 {
+            let detail = if result.stderr.trim().is_empty() { &result.stdout } else { &result.stderr };
+            return Err(anyhow::Error::new(KjRefused(format!("{what} refused: {}", detail.trim()))));
+        }
+        result.data.with_context(|| format!("{what} succeeded without data"))
     }
 
     /// Subscribe to a context's change feed and hydrate a fresh
@@ -446,30 +432,24 @@ impl KernelBridge {
             .await
             .context("interrupt context")
     }
-
-    /// Probe `base`, `base-2`, `base-3`, … for a label nothing holds.
-    async fn free_label(&self, base: &str) -> Result<String> {
-        for n in 2..1000 {
-            let candidate = format!("{base}-{n}");
-            if self.actor.resolve_context_label(&candidate).await?.is_none() {
-                return Ok(candidate);
-            }
-        }
-        bail!("no free label under {base} after 1000 tries");
-    }
 }
 
-/// Loading/resuming is an attachment, never a resurrection act. Keep this
-/// check immediately before `join_context` so every ACP attach-by-id path has
-/// the same lifecycle boundary.
-fn ensure_context_attachable(info: &ContextInfo) -> Result<()> {
-    if info.archived {
-        bail!("context {} is archived", info.id.short());
+/// The agent host name ACP sessions are bound under.
+pub const AGENT: &str = "acp";
+
+/// The `kj session attach` argv for an ACP session.
+fn attach_argv(session_id: &str, character: Option<&str>, cwd: &str, host: Option<&str>) -> Vec<String> {
+    let mut argv: Vec<String> = ["session", "attach", "--agent", AGENT, "--session", session_id, "--cwd", cwd]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    if let Some(host) = host.filter(|host| !host.is_empty()) {
+        argv.extend(["--host".to_string(), host.to_string()]);
     }
-    if info.concluded_at.is_some() {
-        bail!("context {} is concluded", info.id.short());
+    if let Some(character) = character {
+        argv.extend(["--character".to_string(), character.to_string()]);
     }
-    Ok(())
+    argv
 }
 
 /// The kernel refused the session cwd for a new context: it is not a
@@ -485,105 +465,74 @@ impl std::fmt::Display for CwdRefused {
 
 impl std::error::Error for CwdRefused {}
 
-/// No character to perform a new session's context: the connection is a
-/// person's and `--character` names none. The message names the option.
+/// The kernel refused a `kj` verb the bridge ran; the message is the kernel's.
 #[derive(Debug)]
-pub struct NoPerformer(pub String);
+pub struct KjRefused(pub String);
 
-impl std::fmt::Display for NoPerformer {
+impl std::fmt::Display for KjRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for NoPerformer {}
+impl std::error::Error for KjRefused {}
 
-/// What `open_or_create` did.
+/// What `kj session attach` answered for an ACP session.
 #[derive(Debug, Clone)]
-pub struct OpenedContext {
+pub struct AttachedSession {
     pub context_id: ContextId,
+    /// The kernel's label for the context.
     pub label: String,
-    /// True when we attached to a context that already existed.
-    pub resumed: bool,
-    /// The concluded/archived context we declined to resurrect, if any.
-    pub previous: Option<ContextId>,
+    /// True when the kernel made a context (a first attach, or the
+    /// replacement of a dead one).
+    pub created: bool,
 }
 
-/// A label for a brand-new ACP session: the client's cwd plus a timestamp, so
-/// two sessions in the same directory do not collide and a human scanning
-/// `kj context list` can tell what a row is.
-pub fn new_session_label(cwd: &std::path::Path) -> String {
-    let leaf = cwd
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("acp");
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("acp-{leaf}-{secs}")
+impl AttachedSession {
+    fn from_data(data: &serde_json::Value) -> Result<Self> {
+        let id = data
+            .get("context_id")
+            .and_then(serde_json::Value::as_str)
+            .context("kj session attach returned no context_id")?;
+        Ok(Self {
+            context_id: ContextId::parse(id).with_context(|| format!("kj session attach context_id '{id}'"))?,
+            label: data.get("label").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+            created: data.get("created").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        })
+    }
+}
+
+/// One `acp` binding: the session id a client holds and its context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundSession {
+    pub session_id: String,
+    pub context_id: ContextId,
+    /// False once the context is archived or concluded; the kernel replaces
+    /// it on the next attach.
+    pub live: bool,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn context_lifecycle(archived: bool, concluded_at: Option<u64>) -> ContextInfo {
-        ContextInfo {
-            id: ContextId::new(),
-            label: "test".into(),
-            forked_from: None,
-            provider: String::new(),
-            model: String::new(),
-            created_at: 0,
-            trace_id: [0; 16],
-            fork_kind: None,
-            archived,
-            concluded_at,
-            keywords: Vec::new(),
-            top_block_preview: None,
-            live_status: kaijutsu_types::Status::Pending,
-            last_activity_at: None,
-            track_id: None,
-            promoted_at: None,
-            demoted_at: None,
-            paused_at: None,
-            context_window: None,
-            context_used_tokens: None,
-            last_call_at: None,
-            cache_read_tokens: None,
-            cache_write_tokens: None,
-            cache_ttl_secs: None,
-            input_tokens: None,
-            cost: None,
-            performer: None,
-            performed_by_person: false,
-            is_root_console: false,
-            is_console: false,
-            is_mcp_session: false,
-            hud: Default::default(),
-            context_used_pct: None,
-            background_running_count: 0,
-            background_oldest_running_started_at: None,
-            background_last_finished_at: None,
-            background_last_finished_status: None,
-            background_last_exit_code: None,
-            origin_host: None,
-            cwd: None,
-        }
+    #[test]
+    fn an_attach_names_the_session_cwd_host_and_character() {
+        assert_eq!(
+            attach_argv("sid-1", Some("coder"), "/work/proj", Some("zorak")),
+            ["session", "attach", "--agent", "acp", "--session", "sid-1", "--cwd", "/work/proj", "--host", "zorak", "--character", "coder"]
+        );
+        assert_eq!(
+            attach_argv("sid-1", None, "/w", None),
+            ["session", "attach", "--agent", "acp", "--session", "sid-1", "--cwd", "/w"]
+        );
     }
 
     #[test]
-    fn session_labels_name_the_directory() {
-        let label = new_session_label(std::path::Path::new("/home/amy/src/kaijutsu"));
-        assert!(label.starts_with("acp-kaijutsu-"), "got {label}");
-    }
-
-    #[test]
-    fn a_rootless_cwd_still_yields_a_label() {
-        let label = new_session_label(std::path::Path::new("/"));
-        assert!(label.starts_with("acp-acp-"), "got {label}");
+    fn an_attach_reply_without_a_context_id_is_an_error() {
+        let ok = serde_json::json!({"context_id": ContextId::new().to_hex(), "label": "acp-x-1234", "created": true});
+        assert!(AttachedSession::from_data(&ok).unwrap().created);
+        assert!(AttachedSession::from_data(&serde_json::json!({"label": "x"})).is_err());
     }
 
     #[test]
@@ -604,15 +553,5 @@ mod tests {
     #[test]
     fn empty_client_name_has_a_safe_fallback() {
         assert_eq!(peer_nick_for_client(" \t/ "), "acp/client");
-    }
-
-    #[test]
-    fn attach_by_id_never_resurrects_archived_or_concluded_contexts() {
-        ensure_context_attachable(&context_lifecycle(false, None)).unwrap();
-        let archived = ensure_context_attachable(&context_lifecycle(true, None)).unwrap_err();
-        assert!(archived.to_string().contains("archived"));
-        let concluded =
-            ensure_context_attachable(&context_lifecycle(false, Some(1))).unwrap_err();
-        assert!(concluded.to_string().contains("concluded"));
     }
 }

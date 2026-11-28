@@ -1,6 +1,6 @@
 //! Sessions: ACP↔kj binding, event pump, and turn wait.
 //!
-//! One ACP session binds one context id (encoded in hex as the session id).
+//! One ACP session binds one context; the kernel keys it by the session id (`kj session attach --agent acp`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -127,6 +127,11 @@ impl SessionRegistry {
     /// Changes on every new binding.
     pub fn subscribe_binds(&self) -> tokio::sync::watch::Receiver<()> {
         self.binds.subscribe()
+    }
+
+    /// The session on this connection that is bound to `context`.
+    pub fn session_id_of_context(&self, context: kaijutsu_types::ContextId) -> Option<SessionId> {
+        self.sessions.lock().iter().find(|(_, s)| s.context_id == context).map(|(id, _)| id.clone())
     }
 
     /// One live ACP session to host a kernel-wide notification when the
