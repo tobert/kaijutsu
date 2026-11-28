@@ -24,7 +24,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   `/clear` (the bridge assumes the ending one, per the hook docs), and
   whether `~/.claude/sessions/<pid>.json` updates its `sessionId` after
   `/clear`. Check both against real payloads once the new bridge runs.
-- **`KernelDb::archive_context` keeps the label in the active set.** Archiving straight through the DB (tests do this) leaves the label taken, so a later `kj session attach` for that session fails with "label already in use"; `kj context archive` frees it. Make the DB call free it too, or keep it test-only.
 
 ## Kernel MCP client: what the hardening pass leaves open (2026-11-27)
 - The client no longer advertises elicitation, because nothing answers it.
@@ -442,7 +441,6 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
 - **No effect metadata for kaish builtins.** kj verbs declare Read and the gate allows them; kaish tools declare nothing, so a read-only allow list is kept by hand (`[rc.sol]` in spaceghost's gate.toml). Proposal: an effect declaration on kaish's tool trait (Read, Write, Exec, Network), reported per command by `plan --json`, so the gate allows statements made only of Read builtins. A kaish change, under its compatibility promises.
 - **`${var#prefix}` fails indirectly.** The gate reported that it could not restore an invalid environment name rather than naming the unsupported expansion.
 - **No git identity in the container.** HOME is a tmpfs, so git has no `user.name`; Sol supplied its own identity per command and the reviewer denied it. Container env does not help: kaish clears the environment for host commands. It does pass `HOME`, so spaceghost's quadlet now mounts an identity-only gitconfig (`~/kj-dev/kaijutsu/gitconfig`, `[user]` and `[init]`) read-only at `~/.gitconfig`. Next: the writable kaish-extras `git` (`commit` feature, `WritableGitConfig::with_identity`) with the author from the lineage root's sheet and the committer from the performer.
-- **Reading a background run's output is awkward.** Sol ran cargo with `run_in_background` and then grepped `kj wait --operation <id>` for `FAILED` and `test result:` lines; it took several asks to find which tests failed. `kj wait --operation` now prints the status, exit code, stdout, and stderr, each cut at `--max-bytes` from the front; a cargo run's verdict is at the end, so a way to tail or page an operation's stdout is still wanted.
 - **A reviewer's piped read asks too.** `kj character show sol | grep …` from the senpai console waited on Amy, while the same command without the pipe ran.
 
 ## Senpai/kohai smoke test and archive work (2026-11-20)
