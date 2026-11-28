@@ -862,7 +862,7 @@ fn usage(view: &InfoView<'_>) -> Result<Option<Section>, String> {
 mod tests {
     use super::*;
     use crate::kj::test_helpers::{
-        caller_with_context, register_context, register_context_with_model, register_context_with_models, register_rooted_context, test_dispatcher,
+        caller_with_context, register_context, register_context_with_model, register_rooted_context, test_dispatcher,
     };
     use crate::kj::{KjDispatcher, KjResult};
     use kaijutsu_types::PrincipalId;

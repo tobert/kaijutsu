@@ -2712,12 +2712,9 @@ mod tests {
         }
     }
 
-    /// The shape of the argv `kaijutsu-mcp` sends to create a session from a
-    /// root console (`kaijutsu_client::context_create_argv_under`): the
-    /// connection's character, a label, the client's cwd, and `--parent`
-    /// naming the root's MCP hub. The client names the hub by id; a label
-    /// names it as well.
-    const MCP_SESSION_ARGV: &str = "kj context create claude --name sess --cwd /app --parent mcp/amy";
+    /// The argv `kaijutsu-mcp` sends to bind a Claude Code session from a
+    /// root console: the agent, its session id, the client's cwd and host.
+    const MCP_SESSION_ARGV: &str = "kj session attach --agent claude-code --session s-0001 --cwd /app --host zorak";
 
     /// The MCP hub of `root`, labeled `mcp/<name>`, with the sheet pointing
     /// at it as `ensure_mcp_hub` leaves it.
@@ -2738,88 +2735,66 @@ mod tests {
         caller
     }
 
+    /// A top-level session attach from the lineage root's console raises no
+    /// ask, with or without a named performer. From a kohai of the console,
+    /// with `--subagent`, with an argument in a variable, or with no hub on
+    /// the root's sheet, the ordinary layers decide and ask.
+    ///
+    /// Falsified by dropping the rule, by skipping the console check, or by
+    /// letting it cover a subagent attach.
     #[tokio::test]
-    async fn an_mcp_session_under_the_lineage_root_s_hub_raises_no_ask() {
+    async fn an_mcp_session_attach_from_the_root_console_raises_no_ask() {
         let d = gate_dispatcher().await;
         let console = crate::kj::test_helpers::register_root_context(&d);
         let amy = crate::kj::test_helpers::test_reviewer_principal();
-        let amy_hub = mcp_hub(&d, amy, "amy");
-        let bob = crate::kj::test_helpers::root_character(&d);
-        mcp_hub(&d, bob, "bob");
+        mcp_hub(&d, amy, "amy");
         let caller = mcp_connection(&d, console);
         let config = gate_config(crate::config_seed::DEFAULT_GATE_CONFIG);
-        let by_id = format!("kj context create claude --name sess6 --cwd /app --parent {}", amy_hub.to_hex());
-        for source in [MCP_SESSION_ARGV, "kj context create claude --name sess2 --parent mcp/amy", by_id.as_str()] {
+        let named = format!("{MCP_SESSION_ARGV} --character claude");
+        for source in [MCP_SESSION_ARGV, named.as_str()] {
             let spec = crate::kj::shell_gate::build_shell_gate_spec(source).unwrap();
             let outcome = run_gate(d.kernel(), &caller, spec, d.kernel.ledger_flows(), &config).await;
             assert_eq!(outcome.verdict, GateVerdict::Allowed, "{source}: {}", outcome.reason);
             assert!(
-                outcome.reason.contains("builtin allows kj context create under mcp/amy, the MCP hub of its lineage root"),
+                outcome.reason.contains("builtin allows kj session attach from the lineage root's console, under mcp/amy"),
                 "{source}: {}",
                 outcome.reason
             );
         }
-        // A kohai of the console shares its lineage root, and so its hub,
-        // but the create sets the kohai itself as the session's senpai, not
-        // the root console, so the ordinary layers decide.
         let lane = crate::kj::test_helpers::register_rooted_context(&d, Some("lane"), kaijutsu_types::PrincipalId::new());
         let in_lane = crate::kj::test_helpers::caller_with_context(lane);
         let spec = crate::kj::shell_gate::build_shell_gate_spec(MCP_SESSION_ARGV).unwrap();
         let outcome = run_gate(d.kernel(), &in_lane, spec, d.kernel.ledger_flows(), &config).await;
-        assert_eq!(outcome.verdict, GateVerdict::Pending, "{}", outcome.reason);
+        assert_eq!(outcome.verdict, GateVerdict::Pending, "from a kohai: {}", outcome.reason);
         for source in [
-            "kj context create claude --name sess3 --parent mcp/bob",
-            "kj context create claude --name sess4",
-            "kj context create claude --name sess5 --parent $HUB",
+            format!("{MCP_SESSION_ARGV} --subagent a-1 --type Explore"),
+            "kj session attach --agent claude-code --session $SID".to_string(),
         ] {
-            let spec = crate::kj::shell_gate::build_shell_gate_spec(source).unwrap();
+            let spec = crate::kj::shell_gate::build_shell_gate_spec(&source).unwrap();
             let outcome = run_gate(d.kernel(), &caller, spec, d.kernel.ledger_flows(), &config).await;
             assert_eq!(outcome.verdict, GateVerdict::Pending, "{source}: {}", outcome.reason);
         }
+        d.kernel_db.lock().set_character_mcp_hub_ctx(amy, None).unwrap();
+        let spec = crate::kj::shell_gate::build_shell_gate_spec(MCP_SESSION_ARGV).unwrap();
+        let outcome = run_gate(d.kernel(), &caller, spec, d.kernel.ledger_flows(), &config).await;
+        assert_eq!(outcome.verdict, GateVerdict::Pending, "no hub: {}", outcome.reason);
     }
 
+    /// A `gate.toml` key on `kj session attach` decides before the MCP
+    /// session rule: `[root]` reaches the root console it runs in, and
+    /// `[global]` reaches every context.
+    ///
+    /// Falsified by checking the rule ahead of the config tables.
     #[tokio::test]
-    async fn an_mcp_session_must_answer_to_the_lineage_root_s_console() {
-        let d = gate_dispatcher().await;
-        let console = crate::kj::test_helpers::register_root_context(&d);
-        mcp_hub(&d, crate::kj::test_helpers::test_reviewer_principal(), "amy");
-        let other = crate::kj::test_helpers::register_rooted_context(&d, Some("other"), kaijutsu_types::PrincipalId::new());
-        let seat = crate::kj::test_helpers::register_rooted_context(&d, Some("seat"), kaijutsu_types::PrincipalId::new());
-        let config = gate_config(crate::config_seed::DEFAULT_GATE_CONFIG);
-        let from_console = mcp_connection(&d, console);
-        let from_seat = crate::kj::test_helpers::caller_with_context(seat);
-        let session = |tail: &str| format!("{MCP_SESSION_ARGV} {tail}");
-        let cases: Vec<(&KjCaller, String, GateVerdict)> = vec![
-            (&from_console, session(""), GateVerdict::Allowed),
-            (&from_console, session("--senpai amy"), GateVerdict::Allowed),
-            (&from_console, session("--senpai ."), GateVerdict::Allowed),
-            (&from_console, session("--senpai other"), GateVerdict::Pending),
-            (&from_console, session("--senpai ''"), GateVerdict::Pending),
-            (&from_console, session("--senpai nowhere-at-all"), GateVerdict::Pending),
-            (&from_seat, session("--senpai ."), GateVerdict::Pending),
-            (&from_seat, session("--senpai seat"), GateVerdict::Pending),
-            (&from_seat, session("--senpai other"), GateVerdict::Pending),
-            (&from_seat, session("--senpai amy"), GateVerdict::Allowed),
-            (&from_seat, session("--senpai .parent"), GateVerdict::Allowed),
-        ];
-        let _ = other;
-        for (caller, source, expected) in cases {
-            let spec = crate::kj::shell_gate::build_shell_gate_spec(&source).unwrap();
-            let outcome = run_gate(d.kernel(), caller, spec, d.kernel.ledger_flows(), &config).await;
-            assert_eq!(outcome.verdict, expected, "{source}: {}", outcome.reason);
-        }
-    }
-
-    #[tokio::test]
-    async fn a_config_key_on_context_create_decides_before_the_mcp_session_rule() {
+    async fn a_config_key_on_session_attach_decides_before_the_mcp_session_rule() {
         let d = gate_dispatcher().await;
         let console = crate::kj::test_helpers::register_root_context(&d);
         mcp_hub(&d, crate::kj::test_helpers::test_reviewer_principal(), "amy");
         let caller = mcp_connection(&d, console);
         for (text, verdict) in [
-            ("[root]\nask = [\"kj context create\"]\n", GateVerdict::Pending),
-            ("[global]\ndeny = [\"kj context create\"]\n", GateVerdict::Denied),
-            ("[rc.coder]\ndeny = [\"kj context create\"]\n", GateVerdict::Allowed),
+            ("[root]\nask = [\"kj session attach\"]\n", GateVerdict::Pending),
+            ("[global]\ndeny = [\"kj session attach\"]\n", GateVerdict::Denied),
+            ("[rc.coder]\ndeny = [\"kj session attach\"]\n", GateVerdict::Allowed),
         ] {
             let spec = crate::kj::shell_gate::build_shell_gate_spec(MCP_SESSION_ARGV).unwrap();
             let outcome = run_gate(d.kernel(), &caller, spec, d.kernel.ledger_flows(), &gate_config(text)).await;

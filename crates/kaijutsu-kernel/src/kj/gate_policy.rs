@@ -1664,7 +1664,7 @@ pub(crate) fn evaluate(
     let edge = |cmd: &PlannedCommand| {
         senpai_edge_drift(db, cmd, &caller, ignore_inert)
             .or_else(|| senpai_edge_archive(db, cmd, &caller, ignore_inert))
-            .or_else(|| mcp_session_create(db, cmd, &caller, ignore_inert))
+            .or_else(|| mcp_session_attach(db, cmd, &caller, ignore_inert))
     };
     let lower = lower_layers_per_gated_statement(spec, layers, &edge);
     // The acts that always ask, per gated statement: decided over every
@@ -2513,48 +2513,42 @@ fn always_asks(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller) -> Opti
     }
 }
 
-/// Allow `kj context create <char> --parent <hub>` under the caller's lineage-root MCP hub
-/// when its senpai is that root's console.
-fn mcp_session_create(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, ignore_inert: bool) -> Option<Decision> {
+/// Whether `cmd` binds an agent session from the caller's lineage root
+/// console, which needs no ask: `kj session attach` without `--subagent`,
+/// run in the root console (`root_ctx`) of the caller's live lineage root,
+/// whose sheet names an MCP hub. The verb, not the arguments, places the
+/// session under that hub and that console, and creating one runs no turn.
+/// Every argument must be a literal word and the command plain (no
+/// redirect, background flag or heredoc). `None` for anything else,
+/// including a subagent attach, which the ordinary layers decide.
+fn mcp_session_attach(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, ignore_inert: bool) -> Option<Decision> {
     if cmd.name != "kj" || !redirects_ok(cmd, ignore_inert) || cmd.background || !cmd.heredocs.is_empty() {
         return None;
     }
     let here = caller.context_id?;
     let mut args = literal_args(cmd)?;
     // After `--` a token such as `--json` is a word, which `strip_flag`
-    // would drop: the parent read here could then differ from the verb's.
+    // would drop: the flags read here could then differ from the verb's.
     if args.iter().any(|a| a == "--") {
         return None;
     }
     super::parse::strip_flag(&mut args, &["--confirm", "--json"]);
     let matches = super::effect::cached_kj_args_command().try_get_matches_from(&args).ok()?;
-    let ("context", context) = matches.subcommand()? else { return None };
-    let ("create", create) = context.subcommand()? else { return None };
-    let parent = create.try_get_one::<String>("parent").ok()??;
-    let parent = super::refs::resolve_context_arg_from(Some(parent.as_str()), Some(here), db).ok()?;
+    let ("session", session) = matches.subcommand()? else { return None };
+    let ("attach", attach) = session.subcommand()? else { return None };
+    if attach.try_get_one::<String>("subagent").ok()?.is_some() {
+        return None;
+    }
     let root = db.live_lineage_root(here).ok()??;
     let sheet = db.get_character(root).ok()??;
+    if sheet.root_ctx != Some(here) {
+        return None;
+    }
     let hub = sheet.mcp_hub_ctx?;
-    if parent != hub {
-        return None;
-    }
-    // The session answers to the person's root console. The senpai the verb
-    // will set is `--senpai` resolved as the verb resolves it (an empty
-    // word is an error there, so it covers nothing here), or the caller's
-    // own context when none is named. Any other senpai takes the ordinary
-    // layers.
-    let senpai = match create.try_get_one::<String>("senpai").ok()? {
-        Some(word) if word.is_empty() => return None,
-        Some(word) => super::refs::resolve_context_ref_from(&super::refs::parse_context_ref(word), Some(here), db).ok()?,
-        None => here,
-    };
-    if Some(senpai) != sheet.root_ctx {
-        return None;
-    }
     let label = db.get_context(hub).ok()??.label.unwrap_or_else(|| hub.short());
     Some(Decision {
         layer: Layer::Builtin,
-        key: format!("kj context create under {label}, the MCP hub of its lineage root"),
+        key: format!("kj session attach from the lineage root's console, under {label}"),
     })
 }
 
@@ -2826,10 +2820,16 @@ mod tests {
         );
     }
 
+    /// The argv alone allows no session attach: the rule reads the caller's
+    /// lineage root and its MCP hub, which needs the database
+    /// ([`mcp_session_attach`]; `kj/gate.rs` tests it through the gate), so
+    /// the planned layers alone leave every attach and create uncovered.
+    ///
+    /// Falsified by an argv-only arm in `builtin_key` for either verb.
     #[test]
-    fn the_planned_layers_allow_no_context_create_by_its_argv() {
+    fn the_planned_layers_allow_no_session_attach_by_its_argv() {
         for source in [
-            "kj context create claude --name sess",
+            "kj session attach --agent claude-code --session s1",
             "kj context create claude --name sess --parent mcp/amy",
             "kj ctx create claude --name sess --cwd /tmp --cwd-optional",
         ] {
