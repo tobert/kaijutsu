@@ -6531,6 +6531,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "hostname",
  "kaijutsu-client",
  "kaijutsu-kernel",
  "kaijutsu-server",
