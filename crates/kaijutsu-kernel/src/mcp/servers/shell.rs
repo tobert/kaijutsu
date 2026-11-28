@@ -476,25 +476,25 @@ mod tests {
     fn descriptions_stay_short_and_carry_the_kaijutsu_facts() {
         let text = &description(false, PreviewLimit::DEFAULT);
         assert!(text.len() < 1800, "{} chars: {text}", text.len());
-        assert!(text.contains("current kernel context") && text.contains("`kj help`"), "{text}");
+        assert!(text.contains("in this context") && text.contains("`kj help`"), "{text}");
         assert!(text.contains("familiar shell syntax with a JSON data model"), "{text}");
-        // Models write the shell they know; kaish refuses a program that does
-        // not parse, before any of it runs. The details live in `help`.
-        assert!(text.contains("Write the shell you know"), "{text}");
-        assert!(text.contains("refused without running"), "{text}");
+        // kaish refuses a program that does not parse, before any of it runs.
+        // The details live in `help`.
+        assert!(text.contains("syntax errors fail without running"), "{text}");
         assert!(text.contains("`help <command>`") && text.contains("script file"), "{text}");
         assert!(text.contains("glob") && text.contains("`--json`"), "{text}");
         let ro_text = &description(true, PreviewLimit::DEFAULT);
         // kaish is described by what it is, never by comparison to another shell.
+        // Naming the `bash -c` wrapper to forbid it is not a comparison.
         for description in [text, ro_text] {
-            let lower = description.to_lowercase();
+            let lower = description.to_lowercase().replace("`bash -c`", "");
             for other in ["bash", "zsh", "posix", "bourne", "fish"] {
                 assert!(!lower.contains(other), "names {other}: {description}");
             }
         }
         assert!(ro_text.len() < 2300, "{} chars: {ro_text}", ro_text.len());
-        assert!(ro_text.contains("cannot mutate shared state") && ro_text.contains("/v/docs"), "{ro_text}");
-        assert!(!ro_text.contains("`shell_write`") && ro_text.contains("`which` finds host programs on PATH"), "{ro_text}");
+        assert!(ro_text.contains("Cannot modify files") && ro_text.contains("/v/docs"), "{ro_text}");
+        assert!(!ro_text.contains("`shell`") && ro_text.contains("`which` locates host programs on PATH"), "{ro_text}");
     }
 
     /// An `Arc<KjDispatcher>` wired into a fresh broker with BOTH the writable
