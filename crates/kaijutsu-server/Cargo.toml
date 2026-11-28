@@ -51,7 +51,6 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 # Hostname detection
-hostname = { workspace = true }
 
 # Backs `AuthDb::temporary()` (auth_db.rs): both the crate's own tests AND
 # the production `--auth-db`-unset fallback in ssh.rs need a real,

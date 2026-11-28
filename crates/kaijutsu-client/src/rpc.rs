@@ -390,7 +390,10 @@ pub struct ContextInfo {
     pub background_last_finished_status: Option<String>,
     /// Exit code for `"exited"` (`-1` sentinel on wire -> `None`).
     pub background_last_exit_code: Option<i32>,
-    /// Advisory hostname self-reported at creation; set once via `setContextOriginHost`.
+    /// Advisory hostname stamped at creation (`ContextRow::origin_host`), or
+    /// `None` when unknown (a creation path with nothing to report, or a
+    /// pre-migration row). `kj session attach --host` sets it; a later
+    /// attach from a different machine never overwrites it.
     pub origin_host: Option<String>,
     /// Durable working directory (`context_shell.cwd`, empty on wire -> `None`).
     pub cwd: Option<std::path::PathBuf>,
@@ -1685,35 +1688,6 @@ impl KernelHandle {
         request.get().set_label(label);
         request.send().promise.await?;
         Ok(())
-    }
-
-    /// Set (or clear on `""`) a context's advisory `origin_host`. Set once after creation.
-    #[tracing::instrument(skip(self), name = "rpc_client.set_context_origin_host")]
-    pub async fn set_context_origin_host(
-        &self,
-        context_id: ContextId,
-        origin_host: &str,
-    ) -> Result<(), RpcError> {
-        let mut request = self.kernel.set_context_origin_host_request();
-        request.get().set_context_id(context_id.as_bytes());
-        request.get().set_origin_host(origin_host);
-        {
-            let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-            let mut trace = request.get().init_trace();
-            trace.set_traceparent(&traceparent);
-            trace.set_tracestate(&tracestate);
-        }
-        let response = request.send().promise.await?;
-        let reader = response.get()?;
-        if reader.get_success() {
-            Ok(())
-        } else {
-            let msg = reader
-                .get_error()?
-                .to_str()
-                .unwrap_or("set_context_origin_host failed");
-            Err(RpcError::ServerError(msg.to_string()))
-        }
     }
 
     /// Author one block over RPC — no separate replication step required.

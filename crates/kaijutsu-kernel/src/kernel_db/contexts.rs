@@ -41,11 +41,10 @@ pub struct ContextRow {
     /// attachment wakeup fire) and rejects turn-starts loudly (seam: kernel
     /// turn-start).
     pub paused_at: Option<i64>,
-    /// Advisory hostname the registering client self-reported (`gethostname`
-    /// on the kaijutsu-mcp side today), or `None` when unknown — an old
-    /// client that never called `setContextOriginHost`, a creation path with
-    /// no client to ask (genesis bootstrap, fork), or a pre-migration row.
-    /// Set ONCE, right after creation, via `KernelDb::set_origin_host` (never
+    /// Advisory hostname the registering client self-reported
+    /// (`kj session attach --host`), or `None` when unknown — a creation
+    /// path with no client to ask (genesis bootstrap, fork), or a
+    /// pre-migration row. Set ONCE, right after creation, via `KernelDb::set_origin_host` (never
     /// baked into `write_context`'s own INSERT) — mirrors `created_by`: an
     /// origin fact, not a "last seen from" one, so a later reconnect from a
     /// different machine does NOT overwrite it. Shared-trust model: this is
@@ -258,7 +257,7 @@ impl KernelDb {
     /// Set (or clear) a context's advisory `origin_host` — the hostname the
     /// registering client self-reported. Deliberately NOT part of
     /// `write_context`'s own INSERT: it is set once, right after creation,
-    /// by the `setContextOriginHost` RPC handler, so creation paths with no
+    /// by `kj session attach --host`, so creation paths with no
     /// client to ask (genesis bootstrap, fork, tests) simply never call this
     /// and the row keeps `origin_host = NULL` ("-" on display). `host =
     /// None` clears an existing value. Unknown context id is a loud

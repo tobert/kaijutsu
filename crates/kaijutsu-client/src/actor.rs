@@ -301,11 +301,9 @@ enum RpcCommand {
         label: String,
         reply: oneshot::Sender<Result<(), CallError>>,
     },
-    SetContextOriginHost {
-        context_id: ContextId,
-        origin_host: String,
-        reply: oneshot::Sender<Result<(), CallError>>,
-    },
+    /// Author one block over RPC — `authorBlock @106`, the path that lets a
+    /// client write blocks without authoring or decoding storage-engine
+    /// operations.
     AuthorBlock {
         req: Box<crate::rpc::AuthorBlock>,
         reply: oneshot::Sender<Result<BlockId, CallError>>,
@@ -685,7 +683,6 @@ impl RpcCommand {
             Self::VfsSnapshot { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::SubscribeVfsActivity { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::RenameContext { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::SetContextOriginHost { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::AuthorBlock { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::CompleteBlock { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::SearchSimilar { reply, .. } => { let _ = reply.send(Err(err)); }
@@ -973,22 +970,9 @@ impl ActorHandle {
         self.send(|reply| RpcCommand::RenameContext { context_id, label, reply }).await
     }
 
-    /// Set (or clear on `""`) a context's advisory `origin_host`.
-    #[tracing::instrument(skip(self))]
-    pub async fn set_context_origin_host(
-        &self,
-        context_id: ContextId,
-        origin_host: &str,
-    ) -> Result<(), CallError> {
-        self.send(|reply| RpcCommand::SetContextOriginHost {
-            context_id,
-            origin_host: origin_host.to_string(),
-            reply,
-        })
-        .await
-    }
-
-    /// Author one block over RPC.
+    /// Author one block over RPC. See `crate::rpc::AuthorBlock` for the
+    /// field meanings and `docs/change-feed.md`, "The feed is read-only, and
+    /// that is the whole client contract", for why this exists.
     pub async fn author_block(
         &self,
         req: crate::rpc::AuthorBlock,
@@ -3383,15 +3367,6 @@ async fn dispatch_kernel_command(
                 close_tx,
                 k,
                 k.complete_block(context_id, &block_id, status, is_error, exit_code)
-            );
-        }
-        RpcCommand::SetContextOriginHost { context_id, origin_host, reply } => {
-            dispatch!(
-                kernel,
-                reply,
-                close_tx,
-                k,
-                k.set_context_origin_host(context_id, &origin_host)
             );
         }
         RpcCommand::SearchSimilar { query, k: topk, reply } => {

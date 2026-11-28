@@ -1350,11 +1350,10 @@ struct ContextHandleInfo {
   # own slots, and no cast exists to name.
   castLabel @28 :Text;
 
-  # Advisory hostname the registering client self-reported (`gethostname` on
-  # the kaijutsu-mcp side today) — set ONCE at creation via
-  # `setContextOriginHost`, never overwritten on a later resume/attach from a
-  # different machine (mirrors `createdAt`/`createdBy`: an origin fact, not a
-  # "last seen from" one). Empty = unknown: an old client, a creation path
+  # Advisory hostname the registering client self-reported (`kj session
+  # attach --host`) — set ONCE at creation, never overwritten on a later
+  # resume/attach from a different machine (mirrors `createdAt`/`createdBy`:
+  # an origin fact, not a "last seen from" one). Empty = unknown: a creation path
   # with no client to ask (genesis bootstrap, fork), or a pre-migration row.
   # Shared-trust model — this is observability, not auth; the server trusts
   # the client's self-report (docs/issues.md "cc-* hook re-registration
@@ -2285,24 +2284,17 @@ interface Kernel {
   # filters `archived_at IS NULL`), so it stays durable (KernelDb row +
   # BlockStore document both survive) but invisible to listContexts until
   # something re-registers it (see joinContext's registry-heal). More to the
-  # point for registerSession's upsert/attach decision: even WITHOUT any
-  # restart, a label a live context already holds needs resolving here rather
-  # than through listContexts, because the decision (attach vs. suffix vs.
-  # create) has to be made before creating anything — reusing listContexts
-  # would mean scanning + label-matching every context in the kernel on every
-  # register_session call instead of one indexed lookup. `found = false`
-  # means no context currently holds this label.
+  # point for callers that must decide attach vs. suffix vs. create (the tui,
+  # acp, cli and audio runtime): even WITHOUT any restart, a label a live
+  # context already holds needs resolving here rather than through
+  # listContexts, which would mean scanning + label-matching every context in
+  # the kernel instead of one indexed lookup. `found = false` means no
+  # context currently holds this label.
   resolveContextLabel @92 (label :Text, trace :TraceContext) -> (found :Bool, info :ContextHandleInfo);
 
-  # Set (or clear, on empty `originHost`) a context's advisory `originHost` —
-  # see `ContextHandleInfo.originHost`'s doc comment. Called once, right
-  # after context creation, by a client that knows its own hostname
-  # (`register_session` on the kaijutsu-mcp side); every other creation path
-  # (root context bootstrap, fork, `kj context create`) never sets it. Shared-trust
-  # model: advisory metadata, not auth — the server trusts the client's
-  # self-report, and a failed call here is non-fatal to the caller's own
-  # registration (log-and-continue, never a hard failure over a hostname).
-  setContextOriginHost @94 (contextId :Data, originHost :Text, trace :TraceContext) -> (success :Bool, error :Text);
+  # Retired: a context's `originHost` is stamped at creation by `kj session
+  # attach --host`; clients read it back through `ContextHandleInfo.originHost`.
+  retired94 @94 ();
 
   # ── Time-well ring placement (docs/timewell.md) ──
 
@@ -2442,7 +2434,7 @@ interface Kernel {
   # tool needs it, is that tool's choice rather than a property baked in here.
 
   # Author one block. `principalId` is supplied by the caller: shared-trust
-  # model, same as `setContextOriginHost`'s self-reported hostname, and the
+  # model, same as the self-reported origin host, and the
   # kernel-side `insert_block_as` this lands on already takes an explicit
   # principal. Callers pass their agent-session principal
   # (`PrincipalId::for_agent_session`) so a block names the agent that caused

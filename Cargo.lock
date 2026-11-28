@@ -6957,7 +6957,6 @@ dependencies = [
  "dashmap",
  "futures",
  "gogi-fake",
- "hostname",
  "kaijutsu-abc",
  "kaijutsu-ansi",
  "kaijutsu-audio",
