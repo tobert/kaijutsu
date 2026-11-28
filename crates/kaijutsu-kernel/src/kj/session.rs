@@ -76,9 +76,10 @@ enum SessionCommand {
         #[arg(long)]
         agent: Option<String>,
     },
-    /// Show one binding, by the agent's session id or by its context.
+    /// Show one binding, by the agent's session id, its key, or its context.
     Show {
-        /// A session id, or a context (label, id, or `.`)
+        /// A session id, a key as `list` prints it (`agent/session[/subagent]`),
+        /// or a context (label, id, or `.`)
         target: String,
     },
 }
@@ -337,6 +338,16 @@ impl KjDispatcher {
             Ok(rows) => rows,
             Err(e) => return KjResult::Err(format!("kj session show: {e}")),
         };
+        // `agent/session[/subagent]`, the key `kj session list` prints.
+        if let Some((agent, rest)) = target.split_once('/') {
+            let (session, subagent) = rest.split_once('/').unwrap_or((rest, ""));
+            if let Some(row) = rows.iter().find(|r| r.agent == agent && r.session_id == session && r.subagent_id == subagent) {
+                return self.render_binding(&db, &rows, row.clone());
+            }
+            if !rows.iter().any(|r| r.session_id == target) && refs::resolve_context_arg(Some(target), caller, &db).is_err() {
+                return KjResult::Err(format!("kj session show: no binding for '{target}'"));
+            }
+        }
         let by_id: Vec<&AgentSessionRow> = rows.iter().filter(|r| r.session_id == target && r.is_top_level()).collect();
         let row = match by_id.as_slice() {
             [one] => (*one).clone(),
@@ -358,11 +369,16 @@ impl KjDispatcher {
                 ));
             }
         };
-        let (mut info, mut text) = binding_info(&db, &row);
+        self.render_binding(&db, &rows, row)
+    }
+
+    /// A binding with, for a top-level session, its subagents' bindings.
+    fn render_binding(&self, db: &KernelDb, rows: &[AgentSessionRow], row: AgentSessionRow) -> KjResult {
+        let (mut info, mut text) = binding_info(db, &row);
         if row.is_top_level() {
             let mut subagents = Vec::new();
             for child in rows.iter().filter(|r| !r.is_top_level() && r.agent == row.agent && r.session_id == row.session_id) {
-                let (child_info, line) = binding_info(&db, child);
+                let (child_info, line) = binding_info(db, child);
                 text.push_str(&format!("\n  {line}"));
                 subagents.push(child_info);
             }
@@ -898,6 +914,14 @@ mod tests {
         assert_eq!(data(&none), serde_json::json!([]));
 
         let by_session = data(&d.dispatch(&argv(&["session", "show", "sess-0001-abcd"]), &amy).await);
+        // The keys `list` prints are accepted as they are.
+        let by_key = data(&d.dispatch(&argv(&["session", "show", "claude-code/sess-0001-abcd"]), &amy).await);
+        assert_eq!(by_key["context_id"], session["context_id"]);
+        let child_key = d.dispatch(&argv(&["session", "show", "claude-code/sess-0001-abcd/agent-1"]), &amy).await;
+        assert!(child_key.is_ok(), "{}", child_key.message());
+        assert_eq!(data(&child_key)["context_id"], child["context_id"]);
+        let unknown = d.dispatch(&argv(&["session", "show", "claude-code/sess-0001-abcd/agent-nope"]), &amy).await;
+        assert!(unknown.message().contains("no binding"), "{}", unknown.message());
         assert_eq!(by_session["context_id"], session["context_id"]);
         assert_eq!(by_session["subagents"].as_array().unwrap().len(), 1);
         let by_context = data(&d.dispatch(&argv(&["session", "show", &id(&child["context_id"]).to_hex()]), &amy).await);

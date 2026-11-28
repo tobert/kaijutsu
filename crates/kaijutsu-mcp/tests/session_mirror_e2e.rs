@@ -161,6 +161,11 @@ fn clear_archives_the_ended_sessions_context_and_the_next_session_gets_a_new_one
         // The connection acts in the new session now.
         let whoami: serde_json::Value = serde_json::from_str(&mcp.whoami().await).unwrap();
         assert_eq!(whoami["bound_context"]["context_id"], second.context_id.to_hex(), "{whoami}");
+
+        // The peer registration follows: one per process, now the new session's nick.
+        let nicks: Vec<String> = remote(&mcp).actor.list_peers().await.unwrap().into_iter()
+            .map(|p| p.nick).filter(|n| n.starts_with("mcp/")).collect();
+        assert_eq!(nicks, [format!("mcp/{}", second.label)], "the old nick does not linger");
     });
 }
 
@@ -447,5 +452,35 @@ fn a_prompt_after_the_bound_context_is_archived_lands_in_a_fresh_context() {
         let texts = |m: Vec<(Role, String)>| m.into_iter().map(|(_, t)| t).collect::<Vec<_>>();
         assert!(texts(mirrored(&mcp, second, author).await).iter().any(|t| t == "second turn"));
         assert!(!texts(mirrored(&mcp, first, author).await).iter().any(|t| t == "second turn"));
+    });
+}
+
+/// A bridge whose cache lost the session's subagents (a reconnect, here a
+/// second bridge that only saw the session resume) still archives every
+/// child on `/clear`: the kernel's bindings decide, not the cache.
+/// Falsified by archiving only what this connection cached.
+#[test]
+fn clear_after_losing_the_cache_still_archives_the_sessions_children() {
+    run_local(async {
+        let server = start_server().await;
+        let first = connect_mcp(&server, None);
+        let first_listener = listener_for(&first);
+        wait_connected(&first).await;
+        assert_mirrored(&first_listener.handle_event(prompt(SID, "before")).await);
+        assert_mirrored(&first_listener.handle_event(subagent_start(SID, "agent-lost0001", "Explore")).await);
+        let parent = remote(&first).bound("claude-code", SID).await.unwrap().context_id;
+        let child = kaijutsu_types::ContextId::parse(
+            subagent_bindings(&first, SID).await[0]["context_id"].as_str().unwrap(),
+        )
+        .unwrap();
+
+        let second = connect_mcp(&server, None);
+        let second_listener = listener_for(&second);
+        wait_connected(&second).await;
+        assert_mirrored(&second_listener.handle_event(session_start(SID, "resume")).await);
+        assert_mirrored(&second_listener.handle_event(session_end(SID, "clear")).await);
+
+        assert!(is_archived(&second, child).await, "the child the cache never saw is archived");
+        assert!(is_archived(&second, parent).await, "and so is the session's context");
     });
 }
