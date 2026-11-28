@@ -1327,6 +1327,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_board_topics_slug
 CREATE INDEX IF NOT EXISTS idx_board_topics_board_recent
     ON board_topics(board_id, last_post_at DESC);
 
+-- ── Agent sessions ───────────────────────────────────────────────
+-- The binding between an external agent session (a Claude Code session, a
+-- subagent of one) and the context that mirrors it. `subagent_id` is '' for
+-- the top-level session. `kj session attach` is the only writer; a context
+-- belongs to at most one binding.
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    agent         TEXT NOT NULL CHECK (agent != ''),
+    session_id    TEXT NOT NULL CHECK (session_id != ''),
+    subagent_id   TEXT NOT NULL DEFAULT '',
+    subagent_type TEXT,
+    context_id    BLOB NOT NULL UNIQUE REFERENCES contexts(context_id) ON DELETE CASCADE,
+    created_at    INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
+    PRIMARY KEY (agent, session_id, subagent_id)
+);
+
 -- A retired table is dropped, not left behind. Child before parent: this
 -- foreign-keys onto `gate_actions`, so it must go first.
 DROP TABLE IF EXISTS gate_action_argv;

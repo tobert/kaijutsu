@@ -40,6 +40,13 @@ pub(crate) struct ContextConfigArgs {
     env: Vec<String>,
 }
 
+impl ContextConfigArgs {
+    /// Config that sets only the working directory.
+    pub(crate) fn with_cwd(cwd: Option<String>) -> Self {
+        Self { cwd, ..Self::default() }
+    }
+}
+
 impl From<ContextConfigArgs> for ContextConfig {
     fn from(a: ContextConfigArgs) -> Self {
         ContextConfig {
@@ -9688,8 +9695,9 @@ mod tests {
         assert_eq!(model_of(later), "claude-haiku-4-5", "a context made after the edit copies the new model");
     }
 
-    /// An MCP session (parent is an MCP hub) brings its own model, so create
-    /// and info omit the missing-model notice; contexts under other parents show it.
+    /// An MCP session (a context bound to an agent session) brings its own
+    /// model, so create and info omit the missing-model notice; contexts
+    /// under other parents show it.
     #[tokio::test]
     async fn an_mcp_session_with_no_model_prints_no_notice() {
         let d = test_dispatcher().await;
@@ -9705,11 +9713,13 @@ mod tests {
             .dispatch(&[s("context"), s("create"), s(&performer), s("--name"), s("session")], &c)
             .await;
         assert!(create.is_ok(), "{}", create.message());
-        assert!(!create.message().contains("has no model"), "{}", create.message());
-        let KjResult::Ok { data: Some(data), .. } = &create else { panic!("{create:?}") };
-        assert!(data["no_model"].is_null(), "{data}");
         let ctx = d.kernel_db().lock().find_context_by_label("session").unwrap().unwrap().context_id;
         assert_eq!(d.kernel_db().lock().get_context(ctx).unwrap().unwrap().forked_from, Some(hub));
+        let unbound = d.dispatch(&[s("context"), s("info")], &caller_with_context(ctx)).await;
+        assert!(unbound.message().contains("has no model"), "a child of the hub that no binding names: {}", unbound.message());
+        d.kernel_db().lock().upsert_agent_session(&crate::kernel_db::AgentSessionRow {
+            agent: s("claude-code"), session_id: s("sess"), subagent_id: s(""), subagent_type: None, context_id: ctx, created_at: 0,
+        }).unwrap();
         let info = d.dispatch(&[s("context"), s("info")], &caller_with_context(ctx)).await;
         assert!(!info.message().contains("has no model"), "{}", info.message());
 

@@ -38,6 +38,7 @@ pub mod doc;
 pub mod drift;
 pub mod drive;
 pub mod ping;
+pub mod session;
 pub mod env_snapshot;
 pub mod fork;
 pub mod format;
@@ -371,6 +372,9 @@ pub struct KjDispatcher {
     /// document guard and the `KernelDb` guard; never held across an await.
     board_fence: parking_lot::RwLock<()>,
     notes_write: tokio::sync::Mutex<()>,
+    /// Serializes `kj session attach`: the create it may run spans an rc
+    /// lifecycle, which no database lock can.
+    session_attach: tokio::sync::Mutex<()>,
     ping_rate_limiter: Arc<ping::PingRateLimiter>,
 }
 
@@ -431,6 +435,7 @@ impl KjDispatcher {
         warm_command::<mcp::McpArgs>();
         warm_command::<ledger::LedgerArgs>();
         warm_command::<ping::PingArgs>();
+        warm_command::<session::SessionArgs>();
         warm_command::<drift::DriftArgs>();
         warm_command::<preset::PresetArgs>();
         warm_command::<audio::AudioArgs>();
@@ -463,6 +468,7 @@ impl KjDispatcher {
             )),
             board_fence: parking_lot::RwLock::new(()),
             notes_write: tokio::sync::Mutex::new(()),
+            session_attach: tokio::sync::Mutex::new(()),
             ping_rate_limiter: Arc::new(ping::PingRateLimiter::new(
                 ping::DEFAULT_PING_RATE_LIMIT,
                 ping::DEFAULT_PING_RATE_WINDOW_MS,
@@ -478,6 +484,10 @@ impl KjDispatcher {
     /// The fence that orders board writes against board state changes.
     pub(crate) fn board_fence(&self) -> &parking_lot::RwLock<()> {
         &self.board_fence
+    }
+
+    pub(crate) fn session_attach_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.session_attach
     }
 
     /// Sliding-window rate limiter for `kj ping`.
@@ -721,6 +731,7 @@ impl KjDispatcher {
             "fork" => boxed(|| self.dispatch_fork(&argv[1..], caller)).await,
             "drive" => boxed(|| self.dispatch_drive(&argv[1..], caller)).await,
             "ping" => boxed(|| self.dispatch_ping(&argv[1..], caller)).await,
+            "session" => boxed(|| self.dispatch_session(&argv[1..], caller)).await,
             "system" => boxed(|| self.dispatch_system(&argv[1..], caller)).await,
             "wait" => boxed(|| self.dispatch_wait(&argv[1..], caller)).await,
             "interrupt" => boxed(|| self.dispatch_interrupt(&argv[1..], caller)).await,

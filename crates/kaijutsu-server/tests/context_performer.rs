@@ -151,7 +151,7 @@ fn create_context_refuses_a_characterless_principal() {
 /// `listContexts` and `resolveContextLabel` carry the facts the kernel
 /// computes from performers and pointers: the root console is the person's
 /// and is performed by a person, the console is the one the person's sheet
-/// names, an MCP session's parent is the person's hub, and the hub has no
+/// names, a bound agent session is an MCP session, and the hub has no
 /// performer. Falsified by leaving the facts at their wire defaults.
 #[test]
 fn context_listings_carry_the_person_console_and_session_facts() {
@@ -172,7 +172,7 @@ fn context_listings_carry_the_person_console_and_session_facts() {
         let words = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
         run(words(&format!("context create {PERFORMER} --name facts-console"))).await;
         run(words(&format!("character set {person} --console facts-console"))).await;
-        run(words(&format!("context create {PERFORMER} --name facts-session --parent mcp/{person}"))).await;
+        run(words(&format!("session attach --agent claude-code --session facts-0001 --character {PERFORMER}"))).await;
 
         let listed = kj.list_contexts().await.unwrap();
         let find = |label: &str| listed.iter().find(|c| c.label == label).unwrap_or_else(|| panic!("{label} is listed")).clone();
@@ -183,7 +183,7 @@ fn context_listings_carry_the_person_console_and_session_facts() {
         let console = find("facts-console");
         assert!(console.is_console && !console.performed_by_person && !console.is_root_console, "{console:?}");
         assert_eq!(console.performer.as_deref(), Some(PERFORMER));
-        let session = find("facts-session");
+        let session = find("cc-session-facts-00");
         assert!(session.is_mcp_session && !session.is_console, "{session:?}");
         let hub = find(&format!("mcp/{person}"));
         assert_eq!(hub.performer, None, "the hub has no performer: {hub:?}");
@@ -191,7 +191,7 @@ fn context_listings_carry_the_person_console_and_session_facts() {
 
         let resolved = kj.resolve_context_label("facts-console").await.unwrap().expect("the console resolves");
         assert!(resolved.is_console && resolved.performer.as_deref() == Some(PERFORMER), "{resolved:?}");
-        let resolved = kj.resolve_context_label("facts-session").await.unwrap().expect("the session resolves");
+        let resolved = kj.resolve_context_label("cc-session-facts-00").await.unwrap().expect("the session resolves");
         assert!(resolved.is_mcp_session, "{resolved:?}");
     });
 }

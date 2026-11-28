@@ -21,7 +21,7 @@ pub(crate) const HOUSE_VERBS: &[&str] = &[
 /// `house` seats (and `drive` is also reachable by a worker holding `drive`,
 /// such as a kohai waking `.senpai`).
 pub(crate) const SENPAI_VERBS: &[&str] = &[
-    "character", "drive", "interrupt", "ledger",
+    "character", "drive", "interrupt", "ledger", "session",
 ];
 
 /// Top-level verbs a worker context keeps. Read by the classification test,

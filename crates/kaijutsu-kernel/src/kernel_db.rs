@@ -67,6 +67,7 @@ mod review;
 mod contexts;
 mod context_ring;
 mod boards;
+mod agent_sessions;
 mod shadows;
 #[cfg(any(test, feature = "test-util"))]
 mod fixtures;
@@ -109,6 +110,7 @@ pub(crate) use approvals::{HeldAskEnd, record_approval_tool_call, record_approva
 pub use review::{ReviewFrom, GovernedAct, Authority, ReviewQuery, EffectiveReviewer};
 pub use contexts::ContextRow;
 pub use boards::{BoardRow, BoardTopicRow};
+pub use agent_sessions::AgentSessionRow;
 pub use shadows::{IndexKey, Rendition, DESCRIBE as DESCRIBE_SHADOW, JUDGE as JUDGE_SHADOW};
 pub use editor_recovery::{CorruptRecovery, RecoveryEntry, RecoveryFile, RecoveryId, RecoverySession};
 pub use context_ring::{ACTIVE_RING_CAPACITY, Archived, DemoteOutcome, Demotion, PromoteOutcome, Retirement, RotationCommit};

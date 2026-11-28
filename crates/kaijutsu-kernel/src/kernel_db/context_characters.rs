@@ -42,8 +42,8 @@ pub struct ContextFacts {
     pub is_root_console: bool,
     /// Some character's `console_ctx` names the context.
     pub is_console: bool,
-    /// The context's parent (`forked_from`) is the MCP hub some character's
-    /// `mcp_hub_ctx` names.
+    /// The context mirrors an agent session or one of its subagents: it has
+    /// a row in `agent_sessions`.
     pub is_mcp_session: bool,
 }
 
@@ -61,7 +61,7 @@ pub struct StraySweep {
 const CONTEXT_FACTS_SELECT: &str = "SELECT c.context_id, p.name, COALESCE(p.root, 0),
         EXISTS(SELECT 1 FROM characters r WHERE r.root_ctx = c.context_id),
         EXISTS(SELECT 1 FROM characters k WHERE k.console_ctx = c.context_id),
-        EXISTS(SELECT 1 FROM characters h WHERE h.mcp_hub_ctx = c.forked_from)
+        EXISTS(SELECT 1 FROM agent_sessions a WHERE a.context_id = c.context_id)
      FROM contexts c LEFT JOIN characters p ON p.principal_id = c.performer";
 
 fn read_context_facts(r: &rusqlite::Row<'_>) -> SqliteResult<(ContextId, ContextFacts)> {
@@ -718,12 +718,11 @@ impl KernelDb {
         )?)
     }
 
-    /// Whether `context` is an MCP session: its parent (`forked_from`) is
-    /// the MCP hub some character's `mcp_hub_ctx` names.
+    /// Whether `context` mirrors an agent session or one of its subagents:
+    /// it has a row in `agent_sessions`.
     pub fn is_mcp_session(&self, context: ContextId) -> KernelDbResult<bool> {
         Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM contexts x JOIN characters c ON c.mcp_hub_ctx = x.forked_from
-                           WHERE x.context_id = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE context_id = ?1)",
             params![blob_param(context.as_bytes())],
             |r| r.get(0),
         )?)
