@@ -15,12 +15,12 @@
 //! - `helpers`: Parsing and utility functions
 //! - `tree`: DAG visualization as ASCII tree
 
-pub mod elicitation;
 mod helpers;
 pub mod hook_listener;
 pub mod hook_adapter;
 pub mod hook_types;
 mod models;
+pub mod session_binding;
 pub mod subscriptions;
 mod tree;
 
@@ -53,7 +53,6 @@ use rmcp::{
         CompleteResult,
         CompletionInfo,
         CreateTaskResult,
-        ElicitationSchema,
         // Prompt types
         GetPromptResult,
         GetTaskParams,
@@ -69,7 +68,6 @@ use rmcp::{
         ReadResourceResponse,
         ReadResourceResult,
         RequestId,
-        RequestStateCodec,
         Resource,
         ResourceContents,
         ResourceTemplate,
@@ -100,7 +98,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
 use kaijutsu_client::{
-    ActorHandle, CallError, ConnectionStatus, KeySource, PeerConfig, PeerInvocation, ServerEvent,
+    ActorHandle, CallError, KeySource, ServerEvent,
     SshConfig, TurnCompletedStopReason, spawn_actor,
 };
 use kaijutsu_types::{BlockId, BlockKind, BlockSnapshot, ContextId, ConversationDAG, PrincipalId};
@@ -337,9 +335,9 @@ fn shell_output_schema() -> std::sync::Arc<rmcp::model::JsonObject> {
 /// The `ActorHandle` is `Send+Sync` and wraps the `!Send` Cap'n Proto
 /// types in a `spawn_local` task with auto-reconnect.
 ///
-/// Context joining is deferred — `connect()` spawns the actor, which
-/// connects in the background, but does not join a context. Call
-/// `register_session` to create and join a context, which populates the store.
+/// No context is joined at connect. The first event or tool call that names
+/// a session binds it (`RemoteState::ensure_bound`), and the session's own
+/// context becomes the joined one.
 #[derive(Clone)]
 pub struct RemoteState {
     /// Send+Sync actor handle for RPC operations
@@ -352,29 +350,28 @@ pub struct RemoteState {
     /// lost. Purely a hint — every reader treats a bump as "look again", never
     /// as evidence of what changed; see `spawn_pulse_task`.
     pub change: watch::Sender<u64>,
-    /// Joined context state (None until register_session is called)
+    /// The context this connection acts in: the newest top-level session's.
     pub joined: Arc<tokio::sync::RwLock<Option<JoinedContext>>>,
-    /// Shared context_id for hook listener (updated by register_session)
-    pub shared_context_id: Arc<Mutex<Option<kaijutsu_types::ContextId>>>,
-    /// Held for a whole `register_session`, so a model's call and startup
-    /// registration cannot both create and join a context. Label
-    /// stabilization does not take it.
-    pub registering: Arc<tokio::sync::Mutex<()>>,
+    /// Sessions bound on this connection; held for a whole bind so two
+    /// callers cannot attach the same session twice.
+    pub(crate) bindings: Arc<tokio::sync::Mutex<session_binding::SessionBindings>>,
+    /// The context new sessions are attached from, by label or id. `None`
+    /// chooses the kernel's only live root (`kaijutsu_client::choose_parent`).
+    pub parent: Option<String>,
+    /// The character that performs the contexts a bind creates. `None` is
+    /// this connection's own character, which must not be a root: a person's
+    /// context runs no model.
+    pub character: Option<String>,
     /// Coalesced resource subscription hub fed by `spawn_pulse_task`.
     pub subscriptions: SubscriptionHub,
 }
 
-/// State for a joined context — created by `register_session`.
+/// The context the connection acts in, published by `finish_join`.
 #[derive(Clone)]
 pub struct JoinedContext {
     /// Context ID we joined
     pub context_id: kaijutsu_types::ContextId,
-    /// The label this context was joined under. Not a second copy of
-    /// identity — `context_id` names the context, this names the slot it
-    /// currently fills — but it lets `register_session`'s already-joined
-    /// fast path re-check that slot's liveness (`resolve_context_label`)
-    /// before trusting a bound context that another player may have
-    /// archived out from under this process.
+    /// The kernel's label for it.
     pub label: String,
     /// Abort handle for the pulse task (see `spawn_pulse_task`) — the sole
     /// remaining consumer of the actor's event broadcast in this process.
@@ -393,43 +390,6 @@ impl JoinedContext {
     pub fn debug_kill_event_listener(&self) {
         self._pulse_task.0.abort();
     }
-}
-
-/// Outcome of resolving a label to a context and (re)joining it — the
-/// `success` reply shape shared by `register_session` and, via
-/// `stabilize_context_label`, the hook listener's post-hoc label fixup.
-/// Where `register_session` creates a new context, and who performs it.
-struct SessionCreate {
-    parent: kaijutsu_client::ParentChoice,
-    performer: String,
-    /// This process's working directory, the host agent's project. The
-    /// kernel may run on another host and refuse it.
-    cwd: Option<String>,
-    /// The MCP hub the new context is `forked_from`, named by id. Set for a
-    /// session created from a root console; the root console stays its
-    /// senpai.
-    hub: Option<String>,
-}
-
-/// This process's working directory as a `--cwd` value. `None` when it is
-/// unreadable or not UTF-8.
-fn client_cwd() -> Option<String> {
-    match std::env::current_dir() {
-        Ok(dir) => dir.into_os_string().into_string().map_err(|dir| {
-            tracing::warn!(?dir, "register_session: the working directory is not UTF-8; creating without --cwd");
-        }).ok(),
-        Err(error) => {
-            tracing::warn!(%error, "register_session: the working directory is unreadable; creating without --cwd");
-            None
-        }
-    }
-}
-
-pub(crate) struct JoinOutcome {
-    pub context_id: ContextId,
-    pub label: String,
-    pub resumed: bool,
-    pub previous_context: Option<serde_json::Value>,
 }
 
 /// Spawn the pulse task consuming the actor's event broadcast.
@@ -464,33 +424,12 @@ fn spawn_pulse_task(
     })
 }
 
-/// The tail of joining a context, shared by every caller that has already
-/// resolved (or created) a `context_id` to join: spawn the pulse task and
-/// publish the result via `remote.joined` / `remote.shared_context_id`.
-///
-/// There is no server snapshot fetched or document built here anymore —
-/// that was solely to seed the now-deleted `RemoteState.synced` mirror.
-/// Every reader (cold prompts/resources/completions, and the shell
-/// completion poll) reads the server directly, so joining needs nothing
-/// from the server beyond the pulse task's live subscription.
-///
-/// Writing a fresh `JoinedContext` into `remote.joined` drops whatever was
-/// there before, and `JoinedContext`'s field is `AbortOnDrop` — so calling
-/// this a second time within the same process (as `stabilize_context_label`
-/// does when a hook event reveals this process should really be attached to
-/// an EARLIER process's context) safely tears down the first join's pulse
-/// task as a side effect of the overwrite. No separate cancellation dance
-/// needed.
-async fn finish_join(
-    remote: &RemoteState,
-    context_id: ContextId,
-    label: String,
-    resumed: bool,
-    previous_context: Option<serde_json::Value>,
-) -> JoinOutcome {
-    // 1. Spawn the pulse task — bumps `remote.change` on every server event
-    // for this context, so the shell completion poll can wake early instead
-    // of relying purely on its floor cadence. See `spawn_pulse_task`.
+/// Publish `context_id` as the joined context: spawn the pulse task and
+/// record it in `remote.joined`. Writing a fresh `JoinedContext` drops the
+/// previous one, and its `AbortOnDrop` tears down the old pulse task.
+pub(crate) async fn finish_join(remote: &RemoteState, context_id: ContextId, label: String) {
+    // Bumps `remote.change` on every server event, so the shell completion
+    // poll can wake early instead of relying purely on its floor cadence.
     let pulse_join = spawn_pulse_task(
         remote.actor.clone(),
         remote.change.clone(),
@@ -498,11 +437,8 @@ async fn finish_join(
     );
     let pulse_abort = pulse_join.abort_handle();
 
-    // Supervise: not fatal if it exits or panics (the shell poll just falls
-    // back to its own floor cadence with no early-wake hint), but surface it
-    // loudly instead of a silent degradation. Self-terminating: no separate
-    // cancellation needed, it resolves (including on teardown abort) and the
-    // supervisor just logs.
+    // Not fatal if it exits or panics (the shell poll falls back to its own
+    // floor cadence), but surface it loudly instead of degrading silently.
     let sup_ctx = context_id;
     tokio::spawn(async move {
         match pulse_join.await {
@@ -523,155 +459,12 @@ async fn finish_join(
         }
     });
 
-    // 2. Write JoinedContext — dropping whatever was joined before (see
-    // this function's doc comment).
-    {
-        let mut guard = remote.joined.write().await;
-        *guard = Some(JoinedContext {
-            context_id,
-            label: label.clone(),
-            _pulse_task: Arc::new(AbortOnDrop(pulse_abort)),
-        });
-    }
-
-    // 3. Update shared context_id for hook listener
-    if let Ok(mut ctx) = remote.shared_context_id.lock() {
-        *ctx = Some(context_id);
-    }
-
-    tracing::info!(
-        context_id = %context_id,
-        label = %label,
-        resumed,
-        "Session registered"
-    );
-
-    JoinOutcome { context_id, label, resumed, previous_context }
-}
-
-/// Stabilize this process's auto-registered context onto a label that's
-/// stable for the whole Claude Code session, once a hook event reveals the
-/// true session id (unknown at `register_session_auto` time — see
-/// `auto_register_label`'s doc comment in `main.rs`).
-///
-/// `current_context_id` is whatever this process is joined to right now
-/// (the placeholder, timestamp-labeled context from startup). `stable_label`
-/// is `{base}-{sid8}`, deterministic across every MCP process for the same
-/// Claude Code session. Three outcomes, mirroring `register_session`'s
-/// upsert semantics but starting from an EXISTING join instead of none:
-///
-/// - No context named `stable_label` yet → rename the current context onto
-///   it in place. First time this session id has been seen; today's
-///   behavior, content preserved.
-/// - `stable_label` already names a DIFFERENT live context → an earlier MCP
-///   process for this same Claude Code session already stabilized under it
-///   (a relaunch, e.g. `/mcp reconnect` or a kernel restart that killed the
-///   process). Switch this process's join to THAT context via `finish_join`
-///   — true reattachment, not a cosmetic rename. The placeholder this
-///   process created moments ago at startup is abandoned (at most a few
-///   hook-authored blocks) rather than migrated; no attempt to merge it.
-/// - `stable_label` names a concluded/archived context → never resurrect
-///   (mirrors `register_session`'s own rule); derive a fresh suffixed label
-///   and rename the current context onto that instead.
-pub(crate) async fn stabilize_context_label(
-    remote: &RemoteState,
-    current_context_id: ContextId,
-    stable_label: String,
-) -> Result<JoinOutcome, String> {
-    let existing = remote
-        .actor
-        .resolve_context_label(&stable_label)
-        .await
-        .map_err(|e| format!("Error resolving label '{stable_label}': {e}"))?;
-
-    match existing {
-        Some(ctx)
-            if ctx.concluded_at.is_none() && !ctx.archived && ctx.id != current_context_id =>
-        {
-            tracing::warn!(
-                context_id = %ctx.id,
-                placeholder_context_id = %current_context_id,
-                label = %stable_label,
-                created_at = ctx.created_at,
-                last_activity_at = ?ctx.last_activity_at,
-                "stabilize_context_label: label already names a live context from an \
-                 earlier MCP process for this session — reattaching instead of renaming \
-                 the placeholder (relaunch/reconnect upsert)",
-            );
-            // The connection moves first. `finish_join` only records the
-            // context on the MCP side; the kernel keeps this connection's
-            // shell state and gate seat on the context it last joined, and
-            // `whoami` answers from there — the two must name one context.
-            remote
-                .actor
-                .join_context(ctx.id)
-                .await
-                .map_err(|e| format!("Error joining context {}: {e}", ctx.id.short()))?;
-            Ok(finish_join(remote, ctx.id, stable_label, true, None).await)
-        }
-        Some(ctx) if ctx.id == current_context_id => {
-            // Already stable — defensive no-op (shouldn't happen: this runs
-            // at most once per process, right after the placeholder join).
-            Ok(JoinOutcome {
-                context_id: ctx.id,
-                label: stable_label,
-                resumed: false,
-                previous_context: None,
-            })
-        }
-        Some(ctx) => {
-            // Concluded/archived at that label — never resurrect. Derive a
-            // fresh suffixed label and rename the CURRENT (already-joined)
-            // context onto it instead of abandoning it.
-            let fresh_label =
-                KaijutsuMcp::find_available_suffixed_label(&remote.actor, &stable_label)
-                    .await
-                    .map_err(|e| format!("Error deriving fresh label from '{stable_label}': {e}"))?;
-            remote
-                .actor
-                .rename_context(current_context_id, &fresh_label)
-                .await
-                .map_err(|e| format!("Error renaming context: {e}"))?;
-            relabel_joined(remote, current_context_id, &fresh_label).await;
-            Ok(JoinOutcome {
-                context_id: current_context_id,
-                label: fresh_label,
-                resumed: false,
-                previous_context: Some(serde_json::json!({
-                    "context_id": ctx.id.to_hex(),
-                    "context_short": ctx.id.short(),
-                    "label": stable_label,
-                    "concluded_at": ctx.concluded_at,
-                    "archived": ctx.archived,
-                })),
-            })
-        }
-        None => {
-            remote
-                .actor
-                .rename_context(current_context_id, &stable_label)
-                .await
-                .map_err(|e| format!("Error renaming context: {e}"))?;
-            relabel_joined(remote, current_context_id, &stable_label).await;
-            Ok(JoinOutcome {
-                context_id: current_context_id,
-                label: stable_label,
-                resumed: false,
-                previous_context: None,
-            })
-        }
-    }
-}
-
-/// Record a renamed context's new label in `remote.joined`. The
-/// already-joined check in `register_session` resolves that label, and a
-/// stale one reads as a dead context.
-async fn relabel_joined(remote: &RemoteState, context_id: ContextId, label: &str) {
-    if let Some(joined) = remote.joined.write().await.as_mut()
-        && joined.context_id == context_id
-    {
-        joined.label = label.to_string();
-    }
+    *remote.joined.write().await = Some(JoinedContext {
+        context_id,
+        label: label.clone(),
+        _pulse_task: Arc::new(AbortOnDrop(pulse_abort)),
+    });
+    tracing::info!(context_id = %context_id, label = %label, "Joined session context");
 }
 
 // KaijutsuMcp Server
@@ -702,131 +495,6 @@ impl Default for McpServerState {
     }
 }
 
-/// Holds tool calls while startup work that runs behind the MCP handshake
-/// (session registration) is still in flight.
-///
-/// The server answers MCP from its first message; a tool call that arrives
-/// before registration settles waits here, up to [`STARTUP_WAIT`], then runs
-/// against whatever state startup reached and reports its own error.
-#[derive(Clone)]
-pub struct StartupGate(Arc<watch::Sender<bool>>);
-
-/// How long a tool call waits for [`StartupGate`] before running anyway.
-/// Handshake tier: startup is one registration round trip when the kernel
-/// is up, and a call should not hang for long when it is down.
-pub const STARTUP_WAIT: std::time::Duration = kaijutsu_types::timeout::tiers::HANDSHAKE;
-
-/// `register_session`'s reply without a kernel connection.
-const REQUIRES_CONNECT: &str = "Error: register_session requires --connect to kaijutsu-server";
-
-impl StartupGate {
-    /// A gate that is already open.
-    pub fn open() -> Self {
-        Self(Arc::new(watch::channel(true).0))
-    }
-
-    /// A gate that holds calls until [`Self::settle`].
-    pub fn pending() -> Self {
-        Self(Arc::new(watch::channel(false).0))
-    }
-
-    /// Release every waiting and future call.
-    pub fn settle(&self) {
-        self.0.send_replace(true);
-    }
-
-    /// Wait for [`Self::settle`], up to `limit`. Returns whether it settled.
-    pub async fn settled_within(&self, limit: std::time::Duration) -> bool {
-        let mut rx = self.0.subscribe();
-        tokio::time::timeout(limit, rx.wait_for(|settled| *settled)).await.is_ok()
-    }
-}
-
-/// How a startup registration ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AutoRegistration {
-    /// This call joined a context.
-    Joined,
-    /// Another caller had already joined a context, such as a model's
-    /// `register_session`. Its label is that caller's choice.
-    AlreadyJoined,
-    /// The kernel answered no; the reply says why.
-    Refused(String),
-    /// No answer: the kernel was unreachable, a call timed out, or it
-    /// failed without a verdict. The reply is the last error.
-    NoAnswer(String),
-}
-
-/// A registration that ended joined.
-enum Registered {
-    /// This call joined; the reply describes the join.
-    Joined(serde_json::Value),
-    /// A context was already joined before this call.
-    AlreadyJoined(serde_json::Value),
-}
-
-/// Why a registration did not join (`Verdict` = kernel refusal, do not retry;
-/// `Fault` = transport/timeout/untyped error, retryable).
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum RegisterFailure {
-    Verdict(String),
-    Fault(String),
-}
-
-impl RegisterFailure {
-    /// A failed call, reported as `message`. Only a typed refusal is a
-    /// verdict, and a gate that never reached one is not. An untyped kernel
-    /// error arrives as a string, so it counts as a fault.
-    fn call(message: String, error: &CallError) -> Self {
-        match error {
-            CallError::Refused(refusal) if refusal.kind == kaijutsu_types::RefusalKind::GateUnavailable => {
-                Self::Fault(message)
-            }
-            CallError::Refused(_) | CallError::Vfs { .. } => Self::Verdict(message),
-            _ => Self::Fault(message),
-        }
-    }
-
-    /// A failed `kj context create`, reported as `message`. A held create
-    /// also says how to join once the reviewer allows it.
-    fn create(message: String, error: &kaijutsu_client::CreateContextError) -> Self {
-        match error {
-            kaijutsu_client::CreateContextError::Refused(_) => Self::Verdict(message),
-            kaijutsu_client::CreateContextError::Unread(_) => Self::Fault(message),
-            kaijutsu_client::CreateContextError::Held { .. } => Self::Verdict(format!(
-                "{message}\nThis session is not joined. When the reviewer allows the create, \
-                 the kernel creates the context; then call register_session again with the \
-                 same label to join it. If the kernel cannot use this agent's directory when \
-                 the create runs, the context starts without it; after joining, set one with \
-                 `kj context set . --cwd DIR`."
-            )),
-            kaijutsu_client::CreateContextError::Call(e) => Self::call(message, e),
-        }
-    }
-
-    /// The same failure, its message prefixed with what registration was doing.
-    fn doing(self, what: &str) -> Self {
-        match self {
-            Self::Verdict(message) => Self::Verdict(format!("{what}: {message}")),
-            Self::Fault(message) => Self::Fault(format!("{what}: {message}")),
-        }
-    }
-
-    fn into_message(self) -> String {
-        match self {
-            Self::Verdict(message) | Self::Fault(message) => message,
-        }
-    }
-}
-
-impl std::fmt::Display for RegisterFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Verdict(message) | Self::Fault(message) => f.write_str(message),
-        }
-    }
-}
-
 /// MCP server exposing the kaijutsu kernel.
 #[derive(Clone)]
 pub struct KaijutsuMcp {
@@ -847,36 +515,12 @@ pub struct KaijutsuMcp {
     /// Hosting agent name. Shared with the hook listener because a lifecycle
     /// event may identify the host when startup detection could not.
     agent_name: Arc<Mutex<Option<String>>>,
-    /// The context `register_session` creates its context under, by label or
-    /// id. `None` chooses the kernel's only live root context
-    /// (`kaijutsu_client::choose_parent`).
-    parent: Option<String>,
-    /// The character that performs the contexts `register_session` creates.
-    /// `None` is this connection's own character, which must not be a root:
-    /// a person's context runs no model.
-    character: Option<String>,
-    /// Holds tool calls until startup registration settles.
-    startup: StartupGate,
     /// Coalesced resource subscription hub shared with pulse and listen tasks.
     subscriptions: SubscriptionHub,
-    /// Per-instance HMAC codec for MRTR `requestState` tokens.
-    request_state_codec: RequestStateCodec,
     /// Server-side task runtime for MCP Tasks (`io.modelcontextprotocol/tasks`).
     tasks: TaskManager,
     /// In-flight request cancellation tokens keyed by JSON-RPC `RequestId`.
     inflight: Arc<Mutex<HashMap<RequestId, CancellationToken>>>,
-}
-
-/// Associated data binding MRTR `requestState` tokens to `register_session`.
-const REGISTER_SESSION_STATE_AD: &[u8] = b"kaijutsu-mcp:tools/call:register_session";
-
-/// Input request key for session label elicitation.
-const SESSION_LABEL_ELICIT_KEY: &str = "session_label";
-
-/// Payload sealed into `requestState` during `register_session` elicitation.
-#[derive(Debug, Serialize, Deserialize)]
-struct RegisterSessionElicitState {
-    tool: String,
 }
 
 /// Removes an in-flight `RequestId` entry when a tool call finishes.
@@ -918,11 +562,7 @@ impl KaijutsuMcp {
             session_id: Arc::new(Mutex::new(None)),
             context_name: "local".to_string(),
             agent_name: Arc::new(Mutex::new(None)),
-            parent: None,
-            character: None,
-            startup: StartupGate::open(),
             subscriptions: SubscriptionHub::new(),
-            request_state_codec: elicitation::random_request_state_codec(),
             tasks: TaskManager::new(),
             inflight: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -949,8 +589,8 @@ impl KaijutsuMcp {
     ///
     /// Touches no network: the actor connects in the background on its first
     /// command and reconnects on its own, so the MCP server answers whether
-    /// or not the kernel is up. Does NOT join a context — call
-    /// `register_session` for that.
+    /// or not the kernel is up. Does NOT join a context: the first hook event
+    /// or tool call binds the session.
     pub fn connect(
         host: &str,
         port: u16,
@@ -995,19 +635,19 @@ impl KaijutsuMcp {
 
         tracing::info!(context_label = %context_name, "RPC actor spawned; it connects on first use");
 
-        let shared_context_id = Arc::new(Mutex::new(None));
         let subscriptions = SubscriptionHub::new();
 
         Self {
             backend: Backend::Remote(RemoteState {
                 actor,
                 // `change` wakes the shell completion poll early on each
-                // server event for the joined context (once register_session
-                // spawns the pulse task — see `spawn_pulse_task`).
+                // server event for the joined context (once a bind spawns
+                // the pulse task — see `spawn_pulse_task`).
                 change: watch::channel(0u64).0,
                 joined: Arc::new(tokio::sync::RwLock::new(None)),
-                shared_context_id,
-                registering: Arc::new(tokio::sync::Mutex::new(())),
+                bindings: Arc::default(),
+                parent: None,
+                character: None,
                 subscriptions: subscriptions.clone(),
             }),
             tool_router: Self::tool_router(),
@@ -1019,11 +659,7 @@ impl KaijutsuMcp {
             agent_name: Arc::new(Mutex::new(
                 cc_session_id.map(|_| "claude-code".to_string()),
             )),
-            parent: None,
-            character: None,
-            startup: StartupGate::open(),
             subscriptions,
-            request_state_codec: elicitation::random_request_state_codec(),
             tasks: TaskManager::new(),
             inflight: Arc::new(Mutex::new(HashMap::new())),
         }
@@ -1069,22 +705,20 @@ impl KaijutsuMcp {
         }
     }
 
-    /// Hold tool calls on `gate` until the caller settles it.
-    pub fn with_startup_gate(mut self, gate: StartupGate) -> Self {
-        self.startup = gate;
-        self
-    }
-
-    /// Name the context `register_session` creates its context under.
+    /// Name the context new sessions are attached from.
     pub fn with_parent(mut self, parent: Option<String>) -> Self {
-        self.parent = parent;
+        if let Backend::Remote(ref mut remote) = self.backend {
+            remote.parent = parent;
+        }
         self
     }
 
-    /// Name the character that performs the contexts `register_session`
-    /// creates. Needed when this connection's own character is a root.
+    /// Name the character that performs the contexts a bind creates. Needed
+    /// when this connection's own character is a root.
     pub fn with_character(mut self, character: Option<String>) -> Self {
-        self.character = character;
+        if let Backend::Remote(ref mut remote) = self.backend {
+            remote.character = character;
+        }
         self
     }
 
@@ -1230,21 +864,33 @@ impl KaijutsuMcp {
         }
     }
 
-    /// Get the joined context's context_id and sync state.
-    /// Returns an error string if no context has been joined (register_session not called).
-    async fn require_joined(&self) -> Result<(ContextId, &ActorHandle), String> {
-        match &self.backend {
-            Backend::Local(_) => Err("Error: not connected to server".to_string()),
-            Backend::Remote(remote) => {
-                let guard = remote.joined.read().await;
-                match guard.as_ref() {
-                    Some(joined) => Ok((joined.context_id, &remote.actor)),
-                    None => {
-                        Err("Error: no active context — call register_session first".to_string())
-                    }
-                }
-            }
+    /// The host agent and session id this process serves: the session a hook
+    /// event named, else the one in Claude Code's descriptor for this
+    /// process's parent. No other source: a transcript names a past session.
+    fn session_identity(&self) -> Result<(String, String), String> {
+        let agent = self.agent_name.lock().ok().and_then(|g| g.clone());
+        if let Some(session_id) = self.session_id.lock().ok().and_then(|g| g.clone()) {
+            let agent = agent.ok_or("Error: no host agent is known for this session")?;
+            return Ok((agent, session_id));
         }
+        let dir = claude_code_peer::default_sessions_dir()
+            .ok_or("Error: no session id: HOME is unset, so Claude Code's session registry cannot be read")?;
+        let session_id = session_binding::host_session_id(&dir, std::os::unix::process::parent_id())
+            .map_err(|e| format!("Error: no session id yet (no hook event has named one): {e}"))?;
+        Ok((agent.unwrap_or_else(|| "claude-code".to_string()), session_id))
+    }
+
+    /// Bind this process's own session to its context, attaching it on the
+    /// first call. The error is the tool's reply.
+    pub async fn bind_own_session(&self) -> Result<session_binding::Bound, String> {
+        let Some(remote) = self.remote() else {
+            return Err("Error: not connected to server".to_string());
+        };
+        let (agent, session_id) = self.session_identity()?;
+        remote
+            .ensure_bound(&agent, &session_id, None, false)
+            .await
+            .map_err(|e| format!("Error binding session {session_id}: {e}"))
     }
 
     /// Get the actor handle for direct RPC operations.
@@ -1371,10 +1017,6 @@ impl KaijutsuMcp {
         // client had to string-match to notice. A command that runs and exits
         // non-zero is NOT this case and stays a success envelope (see
         // `to_tool_result`).
-        let (ctx_id, actor) = match self.require_joined().await {
-            Ok(v) => v,
-            Err(e) => return CallToolResult::error(vec![ContentBlock::text(e)]),
-        };
         let remote = match self.remote() {
             Some(r) => r,
             None => {
@@ -1383,6 +1025,11 @@ impl KaijutsuMcp {
                 )]);
             }
         };
+        let ctx_id = match self.bind_own_session().await {
+            Ok(bound) => bound.context_id,
+            Err(e) => return CallToolResult::error(vec![ContentBlock::text(e)]),
+        };
+        let actor = &remote.actor;
 
         // Live progress narration, only when the caller opted in by sending
         // a progressToken (MCP's own opt-in, not a `shell` parameter — the
@@ -1900,7 +1547,7 @@ impl KaijutsuMcp {
     }
 
     #[tool(
-        description = "Run a kaish command (including pipes, variables, and `kj` verbs) in your joined context. Waits by default; pass `run_in_background=true` for an operation receipt, then collect with `kj wait --operation <id>` (or `--ask <id>` if awaiting approval). Wait timeouts do not cancel work. Blocking calls preserve durable cwd/env. Requires `--connect` and `register_session`.",
+        description = "Run a kaish command (including pipes, variables, and `kj` verbs) in your joined context. Waits by default; pass `run_in_background=true` for an operation receipt, then collect with `kj wait --operation <id>` (or `--ask <id>` if awaiting approval). Wait timeouts do not cancel work. Blocking calls preserve durable cwd/env. Requires `--connect`; your session's context binds on first use.",
         annotations(open_world_hint = true),
         output_schema = shell_output_schema()
     )]
@@ -1918,589 +1565,6 @@ impl KaijutsuMcp {
         // takes the resolved `(peer, token)` pair directly.
         let progress = meta.get_progress_token().map(|token| (peer, token));
         self.shell_impl(req, progress).await
-    }
-
-    // ========================================================================
-    // Session Registration
-    // ========================================================================
-
-    #[tool(
-        description = "Register this agent session and join a context (required before `shell`). Upserts by label (default: session id): attaches if a live context matches (`resumed: true`), or creates a fresh suffixed context if the label is archived/concluded (`previous_context`). New contexts inherit this agent's cwd when visible to the kernel (otherwise `cwd_refused` explains why). If creation requires approval, retry with the same label once allowed.",
-        annotations(
-            destructive_hint = false,
-            idempotent_hint = false,
-            open_world_hint = false
-        )
-    )]
-    #[tracing::instrument(skip(self, req), name = "mcp.register_session")]
-    pub async fn register_session(
-        &self,
-        Parameters(req): Parameters<RegisterSessionRequest>,
-    ) -> String {
-        self.register_session_auto(req.label).await
-    }
-
-    /// Core of `register_session`, callable without the MCP tool call
-    /// machinery — `run_serve` uses this to auto-register a session at
-    /// startup so hook events land somewhere without requiring a model to
-    /// call the tool first. Same idempotency (`already_registered`), upsert/
-    /// attach behavior (`resumed`/`previous_context`), and wire shape as the
-    /// tool.
-    pub async fn register_session_auto(&self, label: Option<String>) -> String {
-        let req = RegisterSessionRequest { label };
-        self.register_session_impl(req).await
-    }
-
-    /// Register at startup, once after each of `delays`. The actor dials in
-    /// the background, so early attempts can meet "not ready: connecting".
-    /// A verdict ends the window; faults leave it `NoAnswer`.
-    pub async fn auto_register(
-        &self,
-        label: &str,
-        delays: &[std::time::Duration],
-    ) -> AutoRegistration {
-        let mut last_fault = String::new();
-        for delay in delays {
-            if !delay.is_zero() {
-                tokio::time::sleep(*delay).await;
-            }
-            match self.register(Self::startup_request(label)).await {
-                Ok(Registered::Joined(_)) => return AutoRegistration::Joined,
-                Ok(Registered::AlreadyJoined(_)) => return AutoRegistration::AlreadyJoined,
-                Err(RegisterFailure::Verdict(message)) => return AutoRegistration::Refused(message),
-                Err(RegisterFailure::Fault(message)) => last_fault = message,
-            }
-        }
-        AutoRegistration::NoAnswer(last_fault)
-    }
-
-    /// Keep registering after a startup window that got no answer. Each try
-    /// waits for a live connection, and waiting spends no delay. A fault
-    /// sleeps the next of `fault_delays` and tries again. A verdict, a fault
-    /// after the last delay, or an actor that fails permanently ends the wait.
-    pub async fn register_when_connected(
-        &self,
-        label: &str,
-        fault_delays: &[std::time::Duration],
-    ) -> AutoRegistration {
-        let Some(remote) = self.remote() else {
-            return AutoRegistration::Refused(REQUIRES_CONNECT.to_string());
-        };
-        let mut status = remote.actor.watch_status();
-        let mut delays = fault_delays.iter();
-        loop {
-            let stopped = match status
-                .wait_for(|s| {
-                    matches!(s, ConnectionStatus::Connected { .. } | ConnectionStatus::Terminal { .. })
-                })
-                .await
-            {
-                Ok(s) => match &*s {
-                    ConnectionStatus::Terminal { reason } => Some(reason.clone()),
-                    _ => None,
-                },
-                Err(_) => Some("the RPC actor stopped".to_string()),
-            };
-            if let Some(reason) = stopped {
-                return AutoRegistration::NoAnswer(reason);
-            }
-            match self.register(Self::startup_request(label)).await {
-                Ok(Registered::Joined(_)) => return AutoRegistration::Joined,
-                Ok(Registered::AlreadyJoined(_)) => return AutoRegistration::AlreadyJoined,
-                Err(RegisterFailure::Verdict(message)) => return AutoRegistration::Refused(message),
-                Err(RegisterFailure::Fault(message)) => {
-                    let Some(delay) = delays.next() else {
-                        return AutoRegistration::NoAnswer(message);
-                    };
-                    tracing::warn!(
-                        response = %message,
-                        retry_in = ?delay,
-                        "Deferred auto-register got no answer; trying again",
-                    );
-                    tokio::time::sleep(*delay).await;
-                }
-            }
-        }
-    }
-
-    fn startup_request(label: &str) -> RegisterSessionRequest {
-        RegisterSessionRequest { label: Some(label.to_string()) }
-    }
-
-    /// Find a free label derived from `base` by trying `base-2`, `base-3`, …
-    /// against the durable KernelDb (via `resolve_context_label`, not the
-    /// registry). Used when `base` itself names a concluded/archived context
-    /// — we must not resurrect it, and KernelDb's label-uniqueness index
-    /// keeps the label attached to that row even after conclude/archive, so
-    /// `base` itself is never a candidate. Bounded: fails loudly rather than
-    /// looping forever if 1000 suffixes are somehow all taken.
-    ///
-    /// TOCTOU note: `resolve_context_label` returning `Ok(None)` here is a
-    /// snapshot, not a reservation — see
-    /// `create_context_with_fresh_label`'s doc for the race this opens and
-    /// how the caller handles it.
-    async fn find_available_suffixed_label(
-        actor: &ActorHandle,
-        base: &str,
-    ) -> Result<String, RegisterFailure> {
-        const MAX_SUFFIX: u32 = 1000;
-        for n in 2..=MAX_SUFFIX {
-            let candidate = format!("{base}-{n}");
-            match actor.resolve_context_label(&candidate).await {
-                Ok(None) => return Ok(candidate),
-                Ok(Some(_)) => continue,
-                Err(e) => return Err(RegisterFailure::call(e.to_string(), &e)),
-            }
-        }
-        Err(RegisterFailure::Verdict(format!(
-            "exhausted {MAX_SUFFIX} suffixed candidates derived from '{base}' — all taken"
-        )))
-    }
-
-    /// Whether a create failed only because a concurrent register claimed the
-    /// label, the one failure `create_context_with_fresh_label` retries. A
-    /// transport failure never retries, whatever its text
-    /// (`CreateContextError::is_label_conflict`).
-    fn is_retryable_label_conflict(err: &kaijutsu_client::CreateContextError) -> bool {
-        err.is_label_conflict()
-    }
-
-    /// Find a free suffixed label and create a context under it, retrying on
-    /// the TOCTOU race between `find_available_suffixed_label`'s resolve and
-    /// the create call: two `register_session` calls racing the same
-    /// concluded/archived base label can both resolve the SAME candidate as
-    /// free, then both try to create it — one wins (KernelDb's
-    /// label-uniqueness index arbitrates; no corruption), and the loser used
-    /// to surface a raw DB constraint error to its caller instead of a clean
-    /// retry. Re-resolving after a conflict sees the winner's just-created
-    /// row and picks the next free candidate.
-    ///
-    /// Bounded at `MAX_RETRIES` — a caller should never exhaust this in
-    /// practice; it would mean sustained heavy concurrent churn creating
-    /// contexts under the exact same base label.
-    async fn create_context_with_fresh_label(
-        actor: &ActorHandle,
-        base_label: &str,
-        create: &SessionCreate,
-    ) -> Result<(kaijutsu_client::CreatedContext, String), RegisterFailure> {
-        const MAX_RETRIES: u32 = 5;
-        let mut last_conflict: Option<String> = None;
-        for attempt in 1..=MAX_RETRIES {
-            let candidate = Self::find_available_suffixed_label(actor, base_label).await?;
-            match actor
-                .create_context_in_client_cwd_under(
-                    create.parent.context_id, &candidate, &create.performer, create.cwd.as_deref(),
-                    create.hub.as_deref(),
-                )
-                .await
-            {
-                Ok(created) => return Ok((created, candidate)),
-                Err(e) if Self::is_retryable_label_conflict(&e) => {
-                    tracing::warn!(
-                        base_label = %base_label,
-                        candidate = %candidate,
-                        attempt,
-                        max_retries = MAX_RETRIES,
-                        "register_session: candidate label claimed by a concurrent \
-                         register between resolve and create — retrying with a \
-                         fresh candidate",
-                    );
-                    last_conflict = Some(e.to_string());
-                    continue;
-                }
-                Err(e) => return Err(RegisterFailure::create(e.to_string(), &e)),
-            }
-        }
-        Err(RegisterFailure::Fault(format!(
-            "gave up after {MAX_RETRIES} attempts deriving a free label from \
-             '{base_label}' — concurrent registers kept winning the race \
-             (last conflict: {})",
-            last_conflict.unwrap_or_else(|| "<none>".to_string())
-        )))
-    }
-
-    /// Choose the parent for a new session context and the performer to
-    /// record. The performer is this connection's character, or the one
-    /// `--character` names; a person's context runs no model, so a person's
-    /// connection with no `--character` refuses. A session created from a
-    /// root console lands under the MCP hub the person's sheet names, so
-    /// its parent is that hub and its senpai the root console.
-    async fn prepare_session_create(&self, actor: &ActorHandle) -> Result<SessionCreate, RegisterFailure> {
-        let contexts = actor
-            .list_contexts()
-            .await
-            .map_err(|e| RegisterFailure::call(format!("could not list contexts: {e}"), &e))?;
-        let parent = kaijutsu_client::choose_parent(self.parent.as_deref(), &contexts)
-            .map_err(RegisterFailure::Verdict)?;
-        if parent.source == kaijutsu_client::ParentSource::OnlyRoot {
-            tracing::warn!(
-                parent = %parent.label,
-                "register_session: no parent named; creating under the kernel's only root context",
-            );
-        }
-        let performer = actor
-            .performer_for_new_contexts(
-                parent.context_id,
-                self.character.as_deref(),
-                "--character <name> (or KAIJUTSU_CHARACTER)",
-            )
-            .await
-            .map_err(|e| RegisterFailure::create(e.to_string(), &e))?;
-        let hub = actor
-            .mcp_hub_of(parent.context_id, &contexts)
-            .await
-            .map_err(|e| RegisterFailure::create(e.to_string(), &e))?
-            .map(|hub| hub.to_hex());
-        Ok(SessionCreate { parent, performer, cwd: client_cwd(), hub })
-    }
-
-    async fn register_session_impl(&self, req: RegisterSessionRequest) -> String {
-        match self.register(req).await {
-            Ok(Registered::Joined(reply) | Registered::AlreadyJoined(reply)) => reply.to_string(),
-            Err(failure) => failure.into_message(),
-        }
-    }
-
-    /// Join a context for this session: attach to the one its label names,
-    /// or create one. Holds `RemoteState::registering` throughout.
-    async fn register(&self, req: RegisterSessionRequest) -> Result<Registered, RegisterFailure> {
-        let Some(remote) = self.remote() else {
-            return Err(RegisterFailure::Verdict(REQUIRES_CONNECT.to_string()));
-        };
-        let _registering = remote.registering.lock().await;
-
-        // Check if already joined — but trust that fast path only while the
-        // bound context is confirmed still live. A context this process is
-        // bound to can be archived by another player (`kj context archive`)
-        // or by this process's own deferred session-end archive at shutdown
-        // (`HookListener::archive_if_session_ended`) without this call ever
-        // hearing about it — `already_registered` answering with a now-dead
-        // context id used to trap the session there permanently (`shell`
-        // refused, no way back short of `/mcp`; docs/issues.md, "A
-        // `session.end` hook archived a live session's context"). Falling
-        // through instead of returning re-runs the normal label-resolution
-        // flow below, which mints a fresh context: under a suffixed label
-        // when the bound label still names a CONCLUDED row (KernelDb keeps
-        // that label reserved), or under the SAME label when it names an
-        // ARCHIVED one — `idx_contexts_label` only covers live rows, so an
-        // archived context's label is free for reuse by design
-        // (`kernel_db.rs`'s schema comment on `idx_contexts_label`).
-        //
-        // `resolve_context_label` (`find_context_by_label`) excludes
-        // archived rows from that same index, so it cannot tell us what the
-        // bound context WAS — only that it's gone. `previous_bound` recovers
-        // that detail from the in-memory registry (`list_contexts`, which
-        // does retain archived entries) so the reply still carries
-        // `previous_context`, matching `register_session`'s documented
-        // promise, even though the label-resolution flow below won't
-        // populate it for this case on its own.
-        let bound = remote
-            .joined
-            .read()
-            .await
-            .as_ref()
-            .map(|j| (j.context_id, j.label.clone()));
-        let mut previous_bound: Option<serde_json::Value> = None;
-        if let Some((bound_id, bound_label)) = bound {
-            match remote.actor.resolve_context_label(&bound_label).await {
-                Ok(Some(ctx))
-                    if ctx.id == bound_id && ctx.concluded_at.is_none() && !ctx.archived =>
-                {
-                    return Ok(Registered::AlreadyJoined(serde_json::json!({
-                        "already_registered": true,
-                        "context_id": bound_id.to_hex(),
-                        "context_short": bound_id.short(),
-                    })));
-                }
-                Ok(_) => {
-                    tracing::warn!(
-                        context_id = %bound_id,
-                        label = %bound_label,
-                        "register_session: the bound context is archived, concluded, \
-                         or no longer resolves at its label — rebinding to a fresh \
-                         context instead of trapping this session on a dead one",
-                    );
-                    previous_bound = remote
-                        .actor
-                        .list_contexts()
-                        .await
-                        .ok()
-                        .and_then(|contexts| contexts.into_iter().find(|c| c.id == bound_id))
-                        .map(|ctx| {
-                            serde_json::json!({
-                                "context_id": ctx.id.to_hex(),
-                                "context_short": ctx.id.short(),
-                                "label": bound_label,
-                                "concluded_at": ctx.concluded_at,
-                                "archived": ctx.archived,
-                            })
-                        });
-                }
-                Err(e) => {
-                    // Can't confirm liveness — stay on the known-working
-                    // fast path rather than mint an extra context over a
-                    // transient RPC hiccup.
-                    tracing::warn!(
-                        context_id = %bound_id,
-                        "register_session: could not confirm the bound context's \
-                         liveness ({e}); keeping the existing binding",
-                    );
-                    return Ok(Registered::AlreadyJoined(serde_json::json!({
-                        "already_registered": true,
-                        "context_id": bound_id.to_hex(),
-                        "context_short": bound_id.short(),
-                    })));
-                }
-            }
-        }
-
-        // Generate label
-        let requested_label = req.label.unwrap_or_else(|| {
-            let session = self.session_id.lock().ok().and_then(|g| g.clone());
-            session.unwrap_or_else(|| format!("mcp-{}", &ContextId::new().short()))
-        });
-
-        // 0. Resolve the label against the durable KernelDb — NOT the
-        // in-memory DriftRouter `list_contexts` reads (see
-        // `resolveContextLabel`'s capnp doc comment). The label defaults to
-        // the harness's agent-session id, so a reconnect after a dropped MCP
-        // session (or a kernel restart) would otherwise reuse the exact same
-        // label and hit KernelDb's label-uniqueness constraint as a fatal
-        // "insert_context failed ... label conflict". Upsert instead:
-        // attach to a still-live context, or create fresh under a suffixed
-        // label if the prior one concluded/archived.
-        let existing = match remote.actor.resolve_context_label(&requested_label).await {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(RegisterFailure::call(format!("Error resolving label '{requested_label}': {e}"), &e));
-            }
-        };
-
-        let mut resumed = false;
-        let mut previous_context: Option<serde_json::Value> = None;
-        let mut parent: Option<kaijutsu_client::ParentChoice> = None;
-        // The kernel's refusal of this process's directory as the new
-        // context's cwd; the context was created without it.
-        let mut cwd_refused: Option<String> = None;
-        let (context_id, label) = match existing {
-            Some(ctx) if ctx.concluded_at.is_none() && !ctx.archived => {
-                // Attach: the label already names a live context, as it does
-                // when a relaunch within the same session registers again.
-                tracing::info!(
-                    context_id = %ctx.id,
-                    label = %requested_label,
-                    created_at = ctx.created_at,
-                    last_activity_at = ?ctx.last_activity_at,
-                    "register_session: label already names a live context — \
-                     attaching instead of creating (reconnect/restart upsert)",
-                );
-                // Ordinarily a same-process reconnect (the label just
-                // survived because nothing ever unregisters a context from
-                // the server's in-memory registry), so join_context finds it
-                // registered already. If the kernel itself also restarted in
-                // between, boot recovery re-registers every non-archived
-                // context anyway — join_context's registry-heal (see its doc
-                // comment server-side) exists for defense-in-depth, not
-                // because this call path is expected to need it.
-                if let Err(e) = remote.actor.join_context(ctx.id).await {
-                    let message = format!("Error joining existing context {}: {e}", ctx.id.short());
-                    return Err(RegisterFailure::call(message, &e));
-                }
-                resumed = true;
-                (ctx.id, requested_label.clone())
-            }
-            Some(ctx) => {
-                let create = match self.prepare_session_create(&remote.actor).await {
-                    Ok(create) => create,
-                    Err(e) => return Err(e.doing("Error choosing where to create the session context")),
-                };
-                // Concluded or archived — never silently resurrect. Create a
-                // fresh context under a deterministic suffixed label and tell
-                // the caller what happened to the old one. Retries internally
-                // on the resolve→create TOCTOU race — see
-                // `create_context_with_fresh_label`'s doc.
-                let (created, fresh_label) = match Self::create_context_with_fresh_label(
-                    &remote.actor,
-                    &requested_label,
-                    &create,
-                )
-                .await
-                {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        return Err(e.doing(&format!(
-                            "Error creating a fresh context derived from '{requested_label}'"
-                        )));
-                    }
-                };
-                tracing::info!(
-                    previous_context_id = %ctx.id,
-                    previous_label = %requested_label,
-                    fresh_label = %fresh_label,
-                    concluded_at = ?ctx.concluded_at,
-                    archived = ctx.archived,
-                    "register_session: label names a concluded/archived context — \
-                     creating a fresh context under a suffixed label",
-                );
-                let new_id = created.id;
-                cwd_refused = created.cwd_refused;
-                if let Err(e) = remote.actor.join_context(new_id).await {
-                    return Err(RegisterFailure::call(format!("Error joining context: {e}"), &e));
-                }
-                parent = Some(create.parent);
-                previous_context = Some(serde_json::json!({
-                    "context_id": ctx.id.to_hex(),
-                    "context_short": ctx.id.short(),
-                    "label": requested_label,
-                    "concluded_at": ctx.concluded_at,
-                    "archived": ctx.archived,
-                }));
-                (new_id, fresh_label)
-            }
-            None => {
-                let create = match self.prepare_session_create(&remote.actor).await {
-                    Ok(create) => create,
-                    Err(e) => return Err(e.doing("Error choosing where to create the session context")),
-                };
-                let new_id = match remote
-                    .actor
-                    .create_context_in_client_cwd_under(
-                        create.parent.context_id,
-                        &requested_label,
-                        &create.performer,
-                        create.cwd.as_deref(),
-                        create.hub.as_deref(),
-                    )
-                    .await
-                {
-                    Ok(created) => {
-                        cwd_refused = created.cwd_refused;
-                        created.id
-                    }
-                    Err(e) => return Err(RegisterFailure::create(format!("Error creating context: {e}"), &e)),
-                };
-                if let Err(e) = remote.actor.join_context(new_id).await {
-                    return Err(RegisterFailure::call(format!("Error joining context: {e}"), &e));
-                }
-                parent = Some(create.parent);
-                (new_id, requested_label.clone())
-            }
-        };
-
-        // Advisory: record the registering machine's hostname on a FRESH
-        // context only (`!resumed` — the "concluded/archived, mint a
-        // suffixed label" branch above also counts as fresh: `resumed` is
-        // never set there). Mirrors `created_by`/`created_at`: an origin
-        // fact, set once, never overwritten by a later attach from a
-        // different machine — an operator reading the fleet board must see
-        // the context's real origin, not whichever host most recently
-        // reattached. The stabilization path is covered too: a
-        // rename-in-place keeps this row (and stamp); a reattach switches
-        // to a context an earlier process stamped at its own creation.
-        // Best-effort: a failure here is logged and swallowed rather than
-        // failing the whole registration over a piece of observability
-        // metadata — see `setContextOriginHost`'s capnp doc comment on the
-        // shared-trust/advisory framing.
-        if !resumed {
-            let origin_host = hostname::get()
-                .ok()
-                .and_then(|h| h.into_string().ok())
-                .unwrap_or_default();
-            if !origin_host.is_empty()
-                && let Err(e) = remote.actor.set_context_origin_host(context_id, &origin_host).await
-            {
-                tracing::warn!(
-                    context_id = %context_id,
-                    error = %e,
-                    "register_session: failed to record origin_host (non-fatal)",
-                );
-            }
-        }
-
-        // Spawn the pulse task, then publish JoinedContext /
-        // shared_context_id — shared with `stabilize_context_label`'s reattach
-        // case (see `finish_join`). No replica is built and no doc task runs:
-        // reads are authoritative queries, and the pulse only supplies an
-        // early-wake hint.
-        //
-        // `previous_context.or(previous_bound)`: the label-resolution flow
-        // above only populates `previous_context` for a CONCLUDED label
-        // (still indexed); `previous_bound` fills the same field for the
-        // archived-bound-context case that flow can't see (see the
-        // already-joined check's doc comment above).
-        let outcome =
-            finish_join(remote, context_id, label, resumed, previous_context.or(previous_bound)).await;
-
-        // 9. Attach as a peer so the kernel's peer registry — and anything
-        // rendering "who's at the table" (docs/instrument-design.md, "Many
-        // hands, one trust boundary") — sees this MCP session. Best-effort:
-        // peer presence is ambient, never load-bearing, so a failure here
-        // must NOT fail registration.
-        //
-        // Re-attach safety: `PeerRegistry::attach` (kaijutsu-kernel/src/
-        // peers.rs) upserts on the (nick, instance) key — re-attaching with
-        // the same pair drops the previous invoke channel and replaces the
-        // registration in place rather than erroring or duplicating, so
-        // calling this every time `register_session_impl` reaches here
-        // Attach as peer (outside `finish_join` because `stabilize_context_label`
-        // re-joins under a new label, and `(nick, instance)` is the upsert key).
-        {
-            let nick = peer_nick_for_label(&outcome.label);
-            let (peer_tx, peer_rx) = std::sync::mpsc::channel::<PeerInvocation>();
-            // Drain on a detached OS thread rather than `spawn_blocking` so a
-            // `current_thread` runtime shutdown does not wedge waiting on teardown.
-            std::thread::spawn(move || {
-                while let Ok(invocation) = peer_rx.recv() {
-                    let _ = invocation.reply.send(Err(format!(
-                        "mcp peer does not implement action '{}' yet",
-                        invocation.action
-                    )));
-                }
-            });
-            let peer_config = PeerConfig {
-                nick: nick.clone(),
-                instance: mcp_peer_instance().to_string(),
-            };
-            match remote.actor.attach_peer(peer_config, peer_tx).await {
-                Ok(info) => {
-                    tracing::info!(nick = %info.nick, "MCP session attached as peer");
-                }
-                Err(e) => {
-                    tracing::warn!(nick = %nick, "peer attach failed (non-fatal): {e}");
-                }
-            }
-        }
-
-        if let Some(refused) = &cwd_refused {
-            tracing::warn!(
-                context_id = %outcome.context_id,
-                refused = %refused,
-                "register_session: the kernel refused this directory as the context's cwd; \
-                 created without it",
-            );
-        }
-        let cwd_note = cwd_refused.map(|refused| format!(
-            "The kernel refused this agent's directory as the context's cwd: {refused}. \
-             The kernel may run on another host. Set one with `kj context set . --cwd DIR`."
-        ));
-
-        Ok(Registered::Joined(serde_json::json!({
-            "success": true,
-            "cwd_refused": cwd_note,
-            "context_id": outcome.context_id.to_hex(),
-            "context_short": outcome.context_id.short(),
-            "label": outcome.label,
-            "resumed": outcome.resumed,
-            "previous_context": outcome.previous_context,
-            "parent": parent.map(|parent| serde_json::json!({
-                "context_id": parent.context_id.to_hex(),
-                "label": parent.label,
-                "source": match parent.source {
-                    kaijutsu_client::ParentSource::Explicit => "explicit",
-                    kaijutsu_client::ParentSource::OnlyRoot => "only_root",
-                },
-            })),
-        })))
     }
 
     // Context Identity
@@ -2528,6 +1592,11 @@ impl KaijutsuMcp {
             }
         };
 
+        let bound = match self.bind_own_session().await {
+            Ok(bound) => bound,
+            Err(e) => return e,
+        };
+
         let identity = match actor.whoami().await {
             Ok(id) => id,
             Err(e) => return format!("Error getting identity: {e}"),
@@ -2543,6 +1612,7 @@ impl KaijutsuMcp {
             "display_name": identity.display_name,
             "context_id": context_id.short(),
             "context_label": ctx_label,
+            "bound_context": {"context_id": bound.context_id.to_hex(), "label": bound.label},
             "context_name": self.context_name,
             "session_id": session_id,
             "agent_name": agent_name,
@@ -2885,105 +1955,16 @@ impl KaijutsuMcp {
 #[tool_handler]
 #[prompt_handler]
 impl ServerHandler for KaijutsuMcp {
-    /// Every tool call waits for startup registration (`StartupGate`), tracks
-    /// cancellation by `RequestId`, handles protocol-aware elicitation on
-    /// `register_session` and task materialization on `shell`, then dispatches
-    /// remaining calls through the tool router.
+    /// Every tool call tracks cancellation by `RequestId`; `shell` is
+    /// materialized as a task for clients that support them; the rest
+    /// dispatch through the tool router.
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
-        if !self.startup.settled_within(STARTUP_WAIT).await {
-            tracing::warn!(tool = %request.name, "startup has not settled; running the call anyway");
-        }
-
         let cancel_token = context.ct.child_token();
         let _inflight_guard = self.register_inflight(context.id.clone(), cancel_token.clone());
-
-        if request.name == "register_session" {
-            if let Some(ref sealed_state) = request.request_state {
-                let state: RegisterSessionElicitState = elicitation::open_request_state(
-                    &self.request_state_codec,
-                    sealed_state,
-                    REGISTER_SESSION_STATE_AD,
-                )?;
-                if state.tool != "register_session" {
-                    return Err(McpError::invalid_params(
-                        "invalid or expired requestState",
-                        None,
-                    ));
-                }
-                let elicit_result = elicitation::extract_form_response(
-                    request.input_responses.as_ref(),
-                    SESSION_LABEL_ELICIT_KEY,
-                )?;
-                let label = elicit_result
-                    .as_ref()
-                    .and_then(|res| elicitation::accepted_string_field(res, "label"));
-                let reply = self.register_session_auto(label).await;
-                return Ok(CallToolResponse::Complete(CallToolResult::success(vec![
-                    ContentBlock::text(reply),
-                ])));
-            }
-
-            let parsed_req = serde_json::from_value::<RegisterSessionRequest>(
-                serde_json::Value::Object(request.arguments.clone().unwrap_or_default()),
-            );
-            if let Ok(req) = parsed_req {
-                let has_session_id = self
-                    .session_id
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .is_some();
-                let already_joined = match self.remote() {
-                    Some(remote) => remote.joined.read().await.is_some(),
-                    None => false,
-                };
-                if req.label.is_none() && !has_session_id && !already_joined {
-                    let schema = ElicitationSchema::builder()
-                        .required_string_property("label", |s| {
-                            s.description("Human-readable label for the context")
-                        })
-                        .build()
-                        .map_err(|e| {
-                            McpError::internal_error(
-                                format!("failed to build elicitation schema: {e}"),
-                                None,
-                            )
-                        })?;
-                    let state = RegisterSessionElicitState {
-                        tool: "register_session".to_string(),
-                    };
-                    match elicitation::elicit_form(
-                        &self.request_state_codec,
-                        &context,
-                        SESSION_LABEL_ELICIT_KEY,
-                        "Enter a label for this Kaijutsu session context (decline to auto-generate).",
-                        schema,
-                        &state,
-                        REGISTER_SESSION_STATE_AD,
-                        Some(elicitation::DEFAULT_REQUEST_STATE_TTL),
-                    )
-                    .await?
-                    {
-                        elicitation::ElicitationOutcome::InputRequired(result) => {
-                            return Ok(CallToolResponse::InputRequired(result));
-                        }
-                        elicitation::ElicitationOutcome::Inline(elicit_result) => {
-                            let label =
-                                elicitation::accepted_string_field(&elicit_result, "label");
-                            let reply = self.register_session_auto(label).await;
-                            return Ok(CallToolResponse::Complete(CallToolResult::success(vec![
-                                ContentBlock::text(reply),
-                            ])));
-                        }
-                        elicitation::ElicitationOutcome::Unsupported => {}
-                    }
-                }
-            }
-        }
 
         if request.name == "shell"
             && context
@@ -3081,7 +2062,7 @@ impl ServerHandler for KaijutsuMcp {
         // a client two steps, past a version we fully support. Bump deliberately
         // when rmcp learns a newer version.
         .with_protocol_version(ProtocolVersion::V_2026_07_28)
-        .with_instructions("Kaijutsu kernel MCP server. Call `register_session` first to bind your context, then use `shell` to run kaish and `kj` commands (`kj help` lists them).")
+        .with_instructions("Kaijutsu kernel MCP server. Your session's context binds itself; use `shell` to run kaish and `kj` commands (`kj help` lists them).")
     }
 
     // Resources
@@ -3733,55 +2714,7 @@ mod tests {
 
     use super::*;
 
-    /// Registration retries a call that got no answer, including an untyped
-    /// kernel error or a gate that never decided, and stops on a typed
-    /// refusal or a refused create.
-    #[test]
-    fn register_failures_split_verdicts_from_faults() {
-        let fault = |error: CallError| RegisterFailure::call("m".into(), &error);
-        assert_eq!(fault(CallError::Timeout(std::time::Duration::from_secs(30))), RegisterFailure::Fault("m".into()));
-        assert_eq!(fault(CallError::Rpc("Cap'n Proto error: Failed".into())), RegisterFailure::Fault("m".into()));
-        assert_eq!(fault(CallError::NotReady(kaijutsu_client::NotReadyReason::Idle)), RegisterFailure::Fault("m".into()));
-        assert_eq!(
-            fault(CallError::Vfs { kind: kaijutsu_types::VfsErrorKind::NotFound, path: "/x".into() }),
-            RegisterFailure::Verdict("m".into())
-        );
-        let refusal = |kind| kaijutsu_types::Refusal {
-            kind,
-            reason: "no".into(),
-            subject: String::new(),
-            ask: None,
-            remedy: None,
-        };
-        assert_eq!(fault(CallError::Refused(refusal(kaijutsu_types::RefusalKind::Denied))), RegisterFailure::Verdict("m".into()));
-        assert_eq!(
-            fault(CallError::Refused(refusal(kaijutsu_types::RefusalKind::CapabilityDenied))),
-            RegisterFailure::Verdict("m".into())
-        );
-        assert_eq!(
-            fault(CallError::Refused(refusal(kaijutsu_types::RefusalKind::GateUnavailable))),
-            RegisterFailure::Fault("m".into())
-        );
-        let refused = kaijutsu_client::CreateContextError::Refused("label conflict".into());
-        assert_eq!(RegisterFailure::create("m".into(), &refused), RegisterFailure::Verdict("m".into()));
-        let timed_out = kaijutsu_client::CreateContextError::Call(CallError::Timeout(std::time::Duration::from_secs(1)));
-        assert_eq!(RegisterFailure::create("m".into(), &timed_out), RegisterFailure::Fault("m".into()));
-        let unread = kaijutsu_client::CreateContextError::Unread("character 'x' has no sheet".into());
-        assert_eq!(RegisterFailure::create("m".into(), &unread), RegisterFailure::Fault("m".into()));
-        let held = kaijutsu_client::CreateContextError::Held {
-            refusal: refusal(kaijutsu_types::RefusalKind::Pending),
-        };
-        let RegisterFailure::Verdict(message) = RegisterFailure::create("m".into(), &held) else {
-            panic!("a held create is the kernel's answer, not a fault");
-        };
-        assert!(message.contains("register_session again"), "{message}");
-        assert_eq!(
-            RegisterFailure::Verdict("no parent".into()).doing("Error choosing"),
-            RegisterFailure::Verdict("Error choosing: no parent".into())
-        );
-    }
-
-    /// `register_session`'s peer nick follows the `<kind>/<name>` convention
+    /// The peer nick follows the `<kind>/<name>` convention
     /// (docs/instrument-design.md): a session labeled "toad" attaches as
     /// "mcp/toad", not the bare label or the app's legacy bare nick.
     #[test]
@@ -3843,17 +2776,6 @@ mod tests {
         assert_eq!(mcp.read_block(ctx, &draft).await.unwrap().unwrap().content, "unfinished");
         assert_eq!(mcp.context_blocks(ctx).await.unwrap().unwrap().len(), 1);
     }
-
-    // =========================================================================
-    // register_session TOCTOU retry classification
-    // =========================================================================
-    //
-    // Two concurrent `register_session` calls racing the same
-    // concluded/archived base label
-    // can both resolve the same suffixed candidate as free, then race
-    // `kj context create`. The loser retries only on a kernel refusal naming
-    // a label conflict; `kaijutsu_client::CreateContextError` pins that
-    // classification with its own tests.
 
     // ========================================================================
     // ShellCompletion JSON envelope

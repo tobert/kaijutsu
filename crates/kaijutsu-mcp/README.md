@@ -68,17 +68,24 @@ transport.
 
 | Tool | Does |
 |---|---|
-| `shell` | Submit a kaish command in the current kernel context. Waits for completion by default (default timeout 300s, max 600s); set `run_in_background: true` to get an operation receipt for long-running work. Requires `--connect` and a registered session. |
-| `register_session` | Register this agent session and join a context. Must run before `shell`. Takes an optional `label`. Upserts on the session's label: attaches to an existing live context of that label, or creates a fresh one if the label names a concluded or archived context. A new context is performed by this connection's character, or the one `--character` (`KAIJUTSU_CHARACTER`) names, and runs that character's rc directory; from a root console it lands under the person's MCP hub. |
+| `shell` | Submit a kaish command in the current kernel context. Waits for completion by default (default timeout 300s, max 600s); set `run_in_background: true` to get an operation receipt for long-running work. Requires `--connect`; the session's context binds on first use. |
 | `whoami` | This connection's identity: authenticated user, joined context id and label, agent session info. |
 | `list_kernel_tools` | List broker tools visible to the joined context (name, description, category, input schema). Requires `--connect`. |
 | `invoke_peer` | Call an action on another named RPC peer attached to the kernel (for example `kaijutsu-app`'s `switch_context`), for drift navigation. Requires `--connect`. |
 
-`--connect` mode auto-registers a session context at startup so hook events
-land somewhere without a model calling `register_session` first; calling it
-manually still works and upserts on the same label. Tool calls wait up to
-about 8 s for startup registration. When the kernel has not answered by
-then, registration continues once it does and stops on a refusal.
+In `--connect` mode a session gets its context when the first hook event
+or tool call names it: the process runs `kj session attach` (the kernel owns
+the binding, and answers with the same context after a reconnect or a
+restart). The session id comes from the hook event, else from Claude Code's
+`~/.claude/sessions/<pid>.json` descriptor; with neither, a tool call fails
+and says so. A new context is performed by this connection's character, or the
+one `--character` (`KAIJUTSU_CHARACTER`) names; from a root console it lands
+under the person's MCP hub. A bind the gate holds for approval fails loudly
+and is retried on the next event; the hook reply names the ask.
+
+The hook listener mirrors the session: the user's prompts and the model's
+replies, no thinking and no tool calls. `/clear` archives the old session's
+context and the next session id binds a new one; a subagent is a child context.
 
 Example — running a `kj` verb through `shell`:
 

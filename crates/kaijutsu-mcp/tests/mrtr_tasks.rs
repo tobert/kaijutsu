@@ -1,23 +1,21 @@
-//! Integration tests for server-side MCP MRTR elicitation, Tasks, and
-//! `notifications/cancelled` tracking on `KaijutsuMcp`.
+//! Integration tests for server-side MCP Tasks and `notifications/cancelled`
+//! tracking on `KaijutsuMcp`.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use kaijutsu_client::{KeySource, SshConfig};
 use kaijutsu_mcp::KaijutsuMcp;
 use kaijutsu_server::{SshServer, SshServerConfig};
-use rmcp::handler::client::ClientHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CancelTaskParams, CancelledNotificationParam,
-    ClientCapabilities, ClientConfig, ContentBlock, ElicitRequestParams, ElicitResult,
-    ElicitationAction, ErrorCode, GetTaskParams, Implementation, ProtocolVersion, RequestId,
+    ClientCapabilities, ClientConfig, GetTaskParams, Implementation, ProtocolVersion, RequestId,
     TaskPayload, TaskStatus,
 };
-use rmcp::service::{ClientLifecycleMode, ClientServiceExt, RequestContext, RoleClient, ServiceError};
-use rmcp::{ErrorData as McpError, ServiceExt};
+use rmcp::service::{ClientLifecycleMode, ClientServiceExt};
+use rmcp::ServiceExt;
 use tokio::net::TcpListener;
 use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
@@ -95,8 +93,7 @@ async fn connect_mcp(addr: SocketAddr) -> KaijutsuMcp {
         key_source,
         insecure: true,
     };
-    // Pass `None` for session_id so `register_session` with no label triggers elicitation.
-    KaijutsuMcp::connect_with_config(config, "mrtr-test", None)
+    KaijutsuMcp::connect_with_config(config, "mrtr-test", Some("tasks-test-session"))
         .with_character(Some(MCP_CHARACTER.to_string()))
 }
 
@@ -106,202 +103,16 @@ fn discover_2026() -> ClientLifecycleMode {
     }
 }
 
-fn extract_text(result: &rmcp::model::CallToolResult) -> String {
-    result
-        .content
-        .first()
-        .and_then(|c| match c {
-            ContentBlock::Text(t) => Some(t.text.clone()),
-            _ => None,
-        })
-        .unwrap_or_default()
-}
-
-/// Test client handler that accepts form elicitation with a fixed label.
-#[derive(Clone)]
-struct ElicitingClient {
-    config: ClientConfig,
-    label: String,
-    elicited_count: Arc<Mutex<usize>>,
-}
-
-impl ElicitingClient {
-    fn new(protocol_version: ProtocolVersion, label: impl Into<String>) -> Self {
-        let caps = ClientCapabilities::builder().enable_elicitation().build();
-        let config = ClientConfig::new(caps, Implementation::new("mrtr-test-client", "0.1.0"))
-            .with_protocol_version(protocol_version);
-        Self {
-            config,
-            label: label.into(),
-            elicited_count: Arc::new(Mutex::new(0)),
-        }
-    }
-}
-
-impl ClientHandler for ElicitingClient {
-    fn get_info(&self) -> ClientConfig {
-        self.config.clone()
-    }
-
-    async fn create_elicitation(
-        &self,
-        request: ElicitRequestParams,
-        _context: RequestContext<RoleClient>,
-    ) -> Result<ElicitResult, McpError> {
-        match request {
-            ElicitRequestParams::FormElicitationParams { .. } => {
-                *self.elicited_count.lock().unwrap() += 1;
-                Ok(ElicitResult::new(ElicitationAction::Accept)
-                    .with_content(serde_json::json!({ "label": self.label })))
-            }
-            _ => Ok(ElicitResult::new(ElicitationAction::Decline)),
-        }
-    }
-}
-
-#[test]
-fn mrtr_elicitation_round_trip_and_tampered_state_rejection() {
-    run_local(async {
-        let addr = start_server().await;
-        let mcp = connect_mcp(addr).await;
-
-        // Wait briefly for the SSH actor to connect so register_session succeeds on first try.
-        if let kaijutsu_mcp::Backend::Remote(remote) = mcp.backend() {
-            let mut status = remote.actor.watch_status();
-            let _ = tokio::time::timeout(
-                Duration::from_secs(5),
-                status.wait_for(|s| matches!(s, kaijutsu_client::ConnectionStatus::Connected { .. })),
-            )
-            .await;
-            // Trigger actor dial if still idle by calling list_contexts once.
-            for _ in 0..50 {
-                if remote.actor.list_contexts().await.is_ok() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
-
-        let (server_io, client_io) = tokio::io::duplex(16384);
-        let server_task = tokio::task::spawn_local(async move {
-            let running = mcp.serve(server_io).await.unwrap();
-            let _ = running.waiting().await;
-        });
-
-        let handler = ElicitingClient::new(ProtocolVersion::V_2026_07_28, "elicited-session");
-        let elicited_count = handler.elicited_count.clone();
-        let client = handler
-            .serve_with_lifecycle(client_io, discover_2026())
-            .await
-            .unwrap();
-
-        // 1. Tampered requestState must be rejected with INVALID_PARAMS.
-        let tampered_params = CallToolRequestParams::new("register_session")
-            .with_arguments(serde_json::Map::new())
-            .with_request_state("rs1.tampered.invalidtag");
-        let err = client
-            .peer()
-            .call_tool_once(tampered_params)
-            .await
-            .expect_err("tampered requestState must be rejected");
-        match err {
-            ServiceError::McpError(mcp_err) => {
-                assert_eq!(
-                    mcp_err.code,
-                    ErrorCode::INVALID_PARAMS,
-                    "expected INVALID_PARAMS for tampered requestState, got {mcp_err:?}"
-                );
-            }
-            other => panic!("expected ServiceError::McpError, got {other:?}"),
-        }
-
-        // 2. High-level call_tool automatically drives the MRTR elicitation round-trip.
-        let result = client
-            .call_tool(
-                CallToolRequestParams::new("register_session")
-                    .with_arguments(serde_json::Map::new()),
-            )
-            .await
-            .expect("MRTR register_session should succeed");
-
-        assert_eq!(
-            *elicited_count.lock().unwrap(),
-            1,
-            "client elicitation handler should be invoked once"
-        );
-        let text = extract_text(&result);
-        let parsed: serde_json::Value =
-            serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid json `{text}`: {e}"));
-        assert_eq!(parsed["success"], true, "register_session reply: {parsed}");
-        assert_eq!(parsed["label"], "elicited-session");
-
-        client.cancel().await.unwrap();
-        server_task.await.unwrap();
-    });
-}
-
-#[test]
-fn legacy_2025_11_25_inline_elicitation_round_trip() {
-    run_local(async {
-        let addr = start_server().await;
-        let mcp = connect_mcp(addr).await;
-
-        if let kaijutsu_mcp::Backend::Remote(remote) = mcp.backend() {
-            for _ in 0..50 {
-                if remote.actor.list_contexts().await.is_ok() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
-
-        let (server_io, client_io) = tokio::io::duplex(16384);
-        let server_task = tokio::task::spawn_local(async move {
-            let running = mcp.serve(server_io).await.unwrap();
-            let _ = running.waiting().await;
-        });
-
-        let handler = ElicitingClient::new(ProtocolVersion::V_2025_11_25, "legacy-elicited");
-        let elicited_count = handler.elicited_count.clone();
-        let client = handler
-            .serve_with_lifecycle(client_io, ClientLifecycleMode::Initialize)
-            .await
-            .unwrap();
-
-        let result = client
-            .call_tool(
-                CallToolRequestParams::new("register_session")
-                    .with_arguments(serde_json::Map::new()),
-            )
-            .await
-            .expect("legacy inline elicitation register_session should succeed");
-
-        assert_eq!(*elicited_count.lock().unwrap(), 1);
-        let text = extract_text(&result);
-        let parsed: serde_json::Value =
-            serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid json `{text}`: {e}"));
-        assert_eq!(parsed["success"], true, "register_session reply: {parsed}");
-        assert_eq!(parsed["label"], "legacy-elicited");
-
-        client.cancel().await.unwrap();
-        server_task.await.unwrap();
-    });
-}
-
 #[test]
 fn sep2663_shell_task_round_trip_and_non_task_client_sync() {
     run_local(async {
         let addr = start_server().await;
         let mcp = connect_mcp(addr).await;
 
-        // Pre-register a session so `shell` can execute commands.
+        // Bind the session up front so `shell` runs without waiting on the
+        // freshly-spawned actor to connect.
         for _ in 0..100 {
-            let reply = mcp
-                .register_session_auto(Some("tasks-test-session".to_string()))
-                .await;
-            if serde_json::from_str::<serde_json::Value>(&reply)
-                .is_ok_and(|v| v["success"] == true)
-            {
+            if mcp.bind_own_session().await.is_ok() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;

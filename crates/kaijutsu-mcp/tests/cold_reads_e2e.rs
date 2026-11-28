@@ -74,27 +74,22 @@ async fn connect_mcp(addr: SocketAddr) -> KaijutsuMcp {
         key_source,
         insecure: true,
     };
-    KaijutsuMcp::connect_with_config(config, "cold-reads-e2e-test", None).with_character(Some(SshServerConfig::EPHEMERAL_PERFORMER.to_string()))
+    KaijutsuMcp::connect_with_config(config, "cold-reads-e2e-test", Some("cold-reads-session")).with_character(Some(SshServerConfig::EPHEMERAL_PERFORMER.to_string()))
 }
 
-/// Auto-register with retry — the freshly-spawned actor needs a moment to
-/// finish connecting before RPCs succeed.
-async fn auto_register_with_retry(mcp: &KaijutsuMcp, label: &str) -> serde_json::Value {
+/// Bind the session, retrying while the freshly-spawned actor finishes connecting.
+async fn bind_with_retry(mcp: &KaijutsuMcp) -> kaijutsu_mcp::session_binding::Bound {
     let mut last = String::new();
     for _ in 0..100 {
-        let raw = mcp
-            .register_session_auto(Some(label.to_string()))
-            .await;
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-            return v;
+        match mcp.bind_own_session().await {
+            Ok(bound) => return bound,
+            Err(e) => last = e,
         }
-        last = raw;
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // Carry the last response into the failure: a bare "never became ready"
-    // hides whether the actor was slow, refused, or errored — and this test
-    // spends five seconds proving nothing if it cannot say which.
-    panic!("register_session_auto never became ready; last response: {last}");
+    // Carry the last error into the failure: a bare "never bound" hides
+    // whether the actor was slow, refused, or errored.
+    panic!("the session never bound; last error: {last}");
 }
 
 /// Kill `mcp`'s event listener (the pulse task) and return its joined
@@ -110,7 +105,7 @@ async fn kill_event_listener_and_get_context(mcp: &KaijutsuMcp) -> kaijutsu_type
         panic!("expected Remote backend");
     };
     let guard = remote.joined.read().await;
-    let joined = guard.as_ref().expect("register_session must have joined a context");
+    let joined = guard.as_ref().expect("binding the session must have joined a context");
     joined.debug_kill_event_listener();
     joined.context_id
 }
@@ -137,11 +132,7 @@ fn search_context_reads_the_server_with_the_event_listener_dead() {
     run_local(async {
         let addr = start_server().await;
         let mcp = connect_mcp(addr).await;
-        let reg = auto_register_with_retry(&mcp, "cold-read-search-e2e").await;
-        assert!(
-            reg.get("success").and_then(|v| v.as_bool()).unwrap_or(false),
-            "register_session_auto failed: {reg}"
-        );
+        bind_with_retry(&mcp).await;
 
         let context_id = kill_event_listener_and_get_context(&mcp).await;
 
@@ -189,11 +180,7 @@ fn analyze_document_reads_the_server_with_the_event_listener_dead() {
     run_local(async {
         let addr = start_server().await;
         let mcp = connect_mcp(addr).await;
-        let reg = auto_register_with_retry(&mcp, "cold-read-analyze-e2e").await;
-        assert!(
-            reg.get("success").and_then(|v| v.as_bool()).unwrap_or(false),
-            "register_session_auto failed: {reg}"
-        );
+        bind_with_retry(&mcp).await;
 
         let context_id = kill_event_listener_and_get_context(&mcp).await;
 

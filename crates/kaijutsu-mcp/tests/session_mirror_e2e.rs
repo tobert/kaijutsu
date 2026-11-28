@@ -1,0 +1,375 @@
+//! A Claude Code session mirrored into its kaijutsu context, end to end: a
+//! real ephemeral SSH server, a `KaijutsuMcp` connected to it, and a
+//! `HookListener` fed the normalized events Claude Code's payloads adapt to.
+//!
+//! The mirror records the user's prompts and the model's replies and nothing
+//! else. A session gets a context when its first event names it, a cleared
+//! session's context is archived, and a subagent is a child context.
+
+mod common;
+use common::*;
+
+use std::time::Duration;
+
+use kaijutsu_mcp::ShellRequest;
+use kaijutsu_types::{BlockKind, PrincipalId, Role};
+
+const SID: &str = "5e55a11c-0000-4000-8000-00000000a001";
+const OTHER_SID: &str = "5e55a11c-0000-4000-8000-00000000b002";
+
+async fn shell(mcp: &kaijutsu_mcp::KaijutsuMcp, command: &str) -> rmcp::model::CallToolResult {
+    mcp.shell_impl(ShellRequest { command: command.to_string(), run_in_background: false, timeout_secs: Some(30) }, None).await
+}
+
+fn user_and_model(mirrored: &[(Role, String)]) -> Vec<(Role, String)> {
+    mirrored.iter().filter(|(role, _)| matches!(role, Role::User | Role::Model)).cloned().collect()
+}
+
+async fn is_archived(mcp: &kaijutsu_mcp::KaijutsuMcp, id: kaijutsu_types::ContextId) -> bool {
+    remote(mcp).actor.list_contexts().await.unwrap().iter().find(|c| c.id == id).expect("the context exists").archived
+}
+
+/// Falsified by binding at startup (a session exists before the event), by
+/// mirroring tool calls, or by dropping the Stop reply.
+#[test]
+fn the_first_prompt_binds_the_session_and_the_mirror_keeps_prompts_and_replies_only() {
+    run_local(async {
+        let server = start_server().await;
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        assert_eq!(bound_sessions(&mcp).await, serde_json::json!([]), "no context exists before an event names a session");
+
+        let author = PrincipalId::for_agent_session(SID);
+        assert_mirrored(&listener.handle_event(prompt(SID, "refactor the hook adapter")).await);
+        let bound = remote(&mcp).bound("claude-code", SID).await.expect("the first prompt binds the session");
+        let sessions = bound_sessions(&mcp).await;
+        assert_eq!(sessions.as_array().unwrap().len(), 1, "{sessions}");
+        assert_eq!(sessions[0]["session_id"], SID);
+        assert_eq!(sessions[0]["context_id"], bound.context_id.to_hex());
+
+        // Tool traffic writes nothing; the reply is the model's block.
+        for event in [bash_before(SID), bash_after(SID)] {
+            assert_mirrored(&listener.handle_event(event).await);
+        }
+        assert_mirrored(&listener.handle_event(stop(SID, "The adapter now maps the reply.")).await);
+
+        // Exactly the prompt and the reply: no System note stands in for a tool call.
+        let mirrored = mirrored(&mcp, bound.context_id, author).await;
+        assert_eq!(
+            mirrored,
+            [
+                (Role::User, "refactor the hook adapter".to_string()),
+                (Role::Model, "The adapter now maps the reply.".to_string()),
+            ],
+            "{mirrored:?}"
+        );
+        let all = blocks(&mcp, bound.context_id).await;
+        assert!(
+            !all.iter().any(|b| matches!(b.kind, BlockKind::ToolCall | BlockKind::ToolResult | BlockKind::Thinking)),
+            "a tool call or thinking block was mirrored: {all:#?}"
+        );
+    });
+}
+
+/// Falsified by reading the session id from a transcript (there is none
+/// here) or by letting a call run on an unbound connection.
+#[test]
+fn a_tool_call_with_no_session_id_fails_with_a_clear_message() {
+    run_local(async {
+        let server = start_server().await;
+        let mcp = connect_mcp(&server, None);
+        wait_connected(&mcp).await;
+
+        let result = shell(&mcp, "echo hi").await;
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        let text = format!("{:?}", result.content);
+        assert!(text.contains("no session id"), "{text}");
+        let whoami = mcp.whoami().await;
+        assert!(whoami.contains("no session id"), "{whoami}");
+        assert_eq!(bound_sessions(&mcp).await, serde_json::json!([]), "a failed call binds nothing");
+    });
+}
+
+/// `shell` and `whoami` act in the context the first event bound.
+#[test]
+fn shell_and_whoami_act_in_the_bound_context() {
+    run_local(async {
+        let server = start_server().await;
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        assert_mirrored(&listener.handle_event(prompt(SID, "hello")).await);
+        let bound = remote(&mcp).bound("claude-code", SID).await.expect("bound");
+
+        let out = shell(&mcp, "echo from-the-session").await;
+        let env = out.structured_content.expect("shell envelope");
+        assert_eq!(env["status"], "done", "{env}");
+        assert_eq!(env["stdout"], "from-the-session\n", "{env}");
+        assert!(
+            blocks(&mcp, bound.context_id).await.iter().any(|b| b.content.contains("echo from-the-session")),
+            "the command ran in the session's context"
+        );
+
+        let whoami: serde_json::Value = serde_json::from_str(&mcp.whoami().await).expect("whoami is JSON");
+        assert_eq!(whoami["bound_context"]["context_id"], bound.context_id.to_hex(), "{whoami}");
+        assert_eq!(whoami["bound_context"]["label"], bound.label, "{whoami}");
+        assert_eq!(whoami["session_id"], SID, "{whoami}");
+        assert_eq!(whoami["context_id"], bound.context_id.short(), "the connection joined it: {whoami}");
+    });
+}
+
+/// `/clear` ends the session (`session.end`, reason `clear`, the old id) and
+/// starts another (`session.start`, source `clear`, the new id). Falsified
+/// by archiving "whatever is joined" instead of the ended session's context,
+/// by archiving on any other reason, or by reusing the old context.
+#[test]
+fn clear_archives_the_ended_sessions_context_and_the_next_session_gets_a_new_one() {
+    run_local(async {
+        let server = start_server().await;
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+
+        assert_mirrored(&listener.handle_event(prompt(SID, "first session")).await);
+        let first = remote(&mcp).bound("claude-code", SID).await.unwrap();
+        assert_mirrored(&listener.handle_event(subagent_start(SID, "a-explore-1", "Explore")).await);
+        let child = remote(&mcp).ensure_bound("claude-code", SID, Some(kaijutsu_mcp::session_binding::Subagent { id: "a-explore-1", kind: None }), false)
+            .await
+            .expect("the subagent is bound")
+            .context_id;
+
+        // Another reason records the end; the process exiting archives it.
+        assert_mirrored(&listener.handle_event(session_end(SID, "other")).await);
+        assert!(!is_archived(&mcp, first.context_id).await, "only /clear archives at the event");
+        assert_mirrored(&listener.handle_event(prompt(SID, "still here")).await);
+
+        assert_mirrored(&listener.handle_event(session_end(SID, "clear")).await);
+        assert!(is_archived(&mcp, first.context_id).await, "a cleared session's context is archived at once");
+        assert!(is_archived(&mcp, child).await, "and so are its subagents' contexts, not stranded live");
+        assert!(remote(&mcp).bound("claude-code", SID).await.is_none(), "and its binding is dropped");
+
+        assert_mirrored(&listener.handle_event(session_start(OTHER_SID, "clear")).await);
+        assert_mirrored(&listener.handle_event(prompt(OTHER_SID, "second session")).await);
+        let second = remote(&mcp).bound("claude-code", OTHER_SID).await.expect("the new session id binds");
+        assert_ne!(second.context_id, first.context_id, "a new context");
+        let author = PrincipalId::for_agent_session(OTHER_SID);
+        let mirrored = mirrored(&mcp, second.context_id, author).await;
+        assert_eq!(user_and_model(&mirrored), [(Role::User, "second session".to_string())], "{mirrored:?}");
+        assert!(!is_archived(&mcp, second.context_id).await);
+
+        // The connection acts in the new session now.
+        let whoami: serde_json::Value = serde_json::from_str(&mcp.whoami().await).unwrap();
+        assert_eq!(whoami["bound_context"]["context_id"], second.context_id.to_hex(), "{whoami}");
+    });
+}
+
+/// A `session.end` for another reason archives only when the process really
+/// exits, and any later event proves the session lives on.
+#[test]
+fn a_session_end_archives_only_when_the_process_exits() {
+    run_local(async {
+        let server = start_server().await;
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+
+        assert_mirrored(&listener.handle_event(prompt(SID, "work")).await);
+        let bound = remote(&mcp).bound("claude-code", SID).await.unwrap();
+
+        assert_mirrored(&listener.handle_event(session_end(SID, "other")).await);
+        assert_mirrored(&listener.handle_event(prompt(SID, "more work")).await);
+        listener.archive_if_session_ended().await;
+        assert!(!is_archived(&mcp, bound.context_id).await, "a later event cleared the pending archive");
+
+        assert_mirrored(&listener.handle_event(session_end(SID, "other")).await);
+        assert!(!is_archived(&mcp, bound.context_id).await, "the event alone never archives");
+        listener.archive_if_session_ended().await;
+        assert!(is_archived(&mcp, bound.context_id).await, "stdio closing does");
+    });
+}
+
+/// A subagent is a child context whose senpai is the session's context.
+/// Falsified by writing the subagent's turns into the parent, or by
+/// mirroring its prompt as a tool block.
+#[test]
+fn a_subagent_is_a_child_context_with_its_prompt_and_reply() {
+    run_local(async {
+        let server = start_server().await;
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        assert_mirrored(&listener.handle_event(prompt(SID, "survey the repo")).await);
+        let parent = remote(&mcp).bound("claude-code", SID).await.unwrap();
+
+        assert_mirrored(&listener.handle_event(subagent_start(SID, "agent-7f2654d6", "Explore")).await);
+        assert_mirrored(&listener.handle_event(subagent_stop(SID, "agent-7f2654d6", "Explore", "Found three call sites.")).await);
+        assert_mirrored(&listener.handle_event(agent_tool_after(SID, "list the call sites", "agent-7f2654d6")).await);
+
+        let sessions = bound_sessions(&mcp).await;
+        let child = sessions
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["subagent_id"] == "agent-7f2654d6")
+            .unwrap_or_else(|| panic!("the subagent is bound: {sessions}"));
+        assert_eq!(child["subagent_type"], "Explore");
+        let child_ctx = kaijutsu_types::ContextId::parse(child["context_id"].as_str().unwrap()).unwrap();
+        assert_ne!(child_ctx, parent.context_id);
+
+        // The kernel places the child under the session's context.
+        let again = remote(&mcp)
+            .actor
+            .execute_kj_quiet(
+                parent.context_id,
+                ["session", "attach", "--agent", "claude-code", "--session", SID, "--subagent", "agent-7f2654d6"]
+                    .map(String::from)
+                    .to_vec(),
+            )
+            .await
+            .unwrap();
+        let data = again.data.expect("attach data");
+        assert_eq!(data["created"], false, "{data}");
+        assert_eq!(data["senpai"], parent.context_id.to_hex(), "the session's context is the child's senpai: {data}");
+
+        let author = PrincipalId::for_agent_session(SID);
+        let in_child = mirrored(&mcp, child_ctx, author).await;
+        assert_eq!(
+            user_and_model(&in_child),
+            [
+                (Role::Model, "Found three call sites.".to_string()),
+                (Role::User, "list the call sites".to_string()),
+            ],
+            "the prompt lands after the reply: {in_child:?}"
+        );
+        let in_parent = mirrored(&mcp, parent.context_id, author).await;
+        assert_eq!(user_and_model(&in_parent), [(Role::User, "survey the repo".to_string())], "{in_parent:?}");
+        let note = in_parent
+            .iter()
+            .find(|(role, text)| *role == Role::System && text.starts_with("Subagent started"))
+            .expect("a note in the parent");
+        assert!(note.1.contains(child["label"].as_str().unwrap()), "the note names the child: {note:?}");
+        assert!(
+            !blocks(&mcp, child_ctx).await.iter().any(|b| matches!(b.kind, BlockKind::ToolCall | BlockKind::ToolResult)),
+            "the prompt is a User block, not a tool block"
+        );
+    });
+}
+
+/// A kernel restart drops the connection; the next event attaches again and
+/// the kernel answers with the same context. Falsified by caching a binding
+/// across a reconnect when the kernel forgot it, or by caching a failure.
+#[test]
+fn after_a_kernel_restart_the_next_event_reattaches_to_the_same_context() {
+    run_local(async {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let config = kaijutsu_server::SshServerConfig::ephemeral(addr.port());
+        seed_mcp_character(&config);
+        let key = kaijutsu_client::KeySource::InMemory(config.root_key());
+        let first_server = spawn_server(socket, config.clone());
+        tokio::task::yield_now().await;
+
+        let mcp = connect_with(addr, key, None, Some(MCP_CHARACTER));
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        assert_mirrored(&listener.handle_event(prompt(SID, "before the restart")).await);
+        let before = remote(&mcp).bound("claude-code", SID).await.unwrap();
+
+        let epoch_before = remote(&mcp).actor.connection_epoch();
+        first_server.abort();
+        let _ = first_server.await;
+        let rebound = tokio::net::TcpListener::bind(addr).await.expect("rebind the kernel's port");
+        let _second_server = spawn_server(rebound, config.clone());
+
+        // The actor reconnects on its own; the binding made on the old
+        // connection is not trusted on the new one.
+        let mut reconnected = false;
+        for _ in 0..600 {
+            if remote(&mcp).actor.connection_epoch() != epoch_before && remote(&mcp).actor.list_contexts().await.is_ok() {
+                reconnected = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(reconnected, "the actor never reconnected");
+        assert!(
+            remote(&mcp).bound("claude-code", SID).await.is_none(),
+            "a reconnect drops the cached binding so the next event attaches again"
+        );
+
+        // An event that meets the outage fails loudly and writes nothing, so
+        // retry until one is mirrored.
+        let mut last_note = String::new();
+        let mut mirrored_after = false;
+        for _ in 0..600 {
+            let response = listener.handle_event(stop(SID, "after the restart")).await;
+            last_note = note(&response);
+            if !last_note.contains("mirror error") {
+                mirrored_after = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(mirrored_after, "the session never re-attached after the restart; last note: {last_note}");
+
+        let after = remote(&mcp).bound("claude-code", SID).await.expect("re-attached");
+        assert_eq!(after.context_id, before.context_id, "the kernel answers with the same context");
+        let author = PrincipalId::for_agent_session(SID);
+        assert_eq!(
+            user_and_model(&mirrored(&mcp, after.context_id, author).await),
+            [(Role::User, "before the restart".to_string()), (Role::Model, "after the restart".to_string())]
+        );
+        let sessions = bound_sessions(&mcp).await;
+        assert_eq!(sessions.as_array().unwrap().len(), 1, "one binding, no second context: {sessions}");
+    });
+}
+
+/// The context is created from this process's cwd on this machine's host.
+#[test]
+fn a_new_context_records_this_hosts_name_and_directory() {
+    run_local(async {
+        let server = start_server().await;
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        assert_mirrored(&listener.handle_event(prompt(SID, "where am I")).await);
+        let bound = remote(&mcp).bound("claude-code", SID).await.unwrap();
+
+        let contexts = remote(&mcp).actor.list_contexts().await.unwrap();
+        let info = contexts.iter().find(|c| c.id == bound.context_id).unwrap();
+        let host = hostname::get().unwrap().into_string().unwrap();
+        assert_eq!(info.origin_host.as_deref(), Some(host.as_str()));
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(info.cwd.as_deref().map(std::path::Path::new), Some(cwd.as_path()), "{info:?}");
+        assert!(info.is_mcp_session, "the kernel reads the bound context as a session");
+        assert!(bound.label.starts_with("cc-"), "the kernel chose the label: {}", bound.label);
+    });
+}
+
+/// A context archived out from under a live session (`kj context archive`
+/// by another player) is not written to again: the next prompt re-checks
+/// the binding and the kernel gives the session a fresh context. Falsified
+/// by trusting the connection's cache on a prompt.
+#[test]
+fn a_prompt_after_the_bound_context_is_archived_lands_in_a_fresh_context() {
+    run_local(async {
+        let server = start_server().await;
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        let author = PrincipalId::for_agent_session(SID);
+
+        assert_mirrored(&listener.handle_event(prompt(SID, "first turn")).await);
+        let first = remote(&mcp).bound("claude-code", SID).await.expect("bound").context_id;
+        remote(&mcp).actor.archive_context_from_parent(first).await.expect("archive the bound context");
+        assert!(is_archived(&mcp, first).await);
+
+        assert_mirrored(&listener.handle_event(prompt(SID, "second turn")).await);
+        let second = remote(&mcp).bound("claude-code", SID).await.expect("still bound").context_id;
+        assert_ne!(second, first, "the archived context is replaced");
+        let texts = |m: Vec<(Role, String)>| m.into_iter().map(|(_, t)| t).collect::<Vec<_>>();
+        assert!(texts(mirrored(&mcp, second, author).await).iter().any(|t| t == "second turn"));
+        assert!(!texts(mirrored(&mcp, first, author).await).iter().any(|t| t == "second turn"));
+    });
+}

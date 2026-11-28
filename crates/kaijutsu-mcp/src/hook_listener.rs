@@ -4,9 +4,11 @@
 //! scripts (or `kaijutsu-mcp hook`) connect, send one JSON line, receive
 //! one JSON response, and disconnect.
 //!
-//! On each event the listener:
+//! The listener mirrors a session into its kaijutsu context: the user's
+//! prompts and the model's replies, nothing else. On each event it:
 //! 1. Refuses an event that names another session
-//! 2. Authors blocks: into the local store, or through the kernel over RPC
+//! 2. Binds the session (or subagent) to its context on first use, then
+//!    authors blocks: into the local store, or through the kernel over RPC
 //! 3. Checks for pending drift and injects it into the response
 
 use std::path::{Path, PathBuf};
@@ -16,17 +18,15 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 
-use kaijutsu_types::{BlockKind, ContentType, ContextId, PrincipalId, Role, Status, ToolKind};
+use kaijutsu_types::{BlockKind, ContentType, ContextId, PrincipalId, Role, Status};
 use kaijutsu_types::timeout::tiers;
 use kaijutsu_kernel::SharedBlockStore;
 
-use kaijutsu_client::{ActorHandle, AuthorBlock};
+use kaijutsu_client::AuthorBlock;
 
 use crate::RemoteState;
-use crate::hook_types::{
-    HookEvent, HookResponse, KAIJUTSU_MCP_TOOLS, PingResponse, normalize_tool_name,
-    short_session_suffix,
-};
+use crate::hook_types::{HookEvent, HookResponse, PingResponse};
+use crate::session_binding::{BindError, Subagent};
 
 /// Connect timeout for stale-socket sweep at startup.
 const SWEEP_CONNECT_TIMEOUT: Duration = tiers::PROBE;
@@ -86,56 +86,14 @@ where
     }
 }
 
-/// Ensures a reserved `ToolCall` reaches `Status::Error` if the authoring task
-/// is cancelled (e.g. dropped by `tokio::time::timeout` in [`with_hook_budget`]).
-///
-/// Call [`Self::disarm`] after explicit completion succeeds.
-struct CallReservation {
-    actor: ActorHandle,
-    context_id: ContextId,
-    call_id: kaijutsu_types::BlockId,
-    armed: bool,
-}
-
-impl CallReservation {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for CallReservation {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let actor = self.actor.clone();
-        let context_id = self.context_id;
-        let call_id = self.call_id;
-        tracing::error!(
-            %call_id,
-            "hook tool authoring was cancelled or failed mid-sequence — completing the \
-             reserved ToolCall at Error so it does not sit at Running forever"
-        );
-        tokio::spawn(async move {
-            if let Err(e) = actor
-                .complete_block(context_id, call_id, Status::Error, true, None)
-                .await
-            {
-                tracing::error!(%call_id, "detached completeBlock also failed: {e}");
-            }
-        });
-    }
-}
-
 /// Hook listener — receives events over a Unix socket and writes kernel blocks.
 pub struct HookListener {
     /// Local-mode block store (`None` in remote mode, which authors over RPC).
     local_store: Option<SharedBlockStore>,
-    /// Shared context ID — updated by register_session (None until then).
-    shared_context_id: Arc<Mutex<Option<ContextId>>>,
-    /// Fixed context ID for local mode (not shared).
+    /// Fixed context ID for local mode.
     local_context_id: Option<ContextId>,
-    /// Remote state for doc-task authoring + drift (None in local mode).
+    /// Remote state: binds sessions and authors through the kernel (None in
+    /// local mode).
     remote: Option<RemoteState>,
     /// Max content size per block.
     max_block_size: usize,
@@ -144,17 +102,13 @@ pub struct HookListener {
     /// Shared hosting-agent name — bootstrapped from hook event `source` when
     /// startup detection could not identify the MCP host.
     agent_name: Arc<Mutex<Option<String>>>,
-    /// Remote-only: auto-register label prefix consumed on the first hook event
-    /// carrying a `session_id` to stabilize `{base}-{sid8}`. Not gated to
-    /// `session.start` because `/mcp reconnect` does not re-emit `session.start`.
-    pending_label_base: Mutex<Option<String>>,
-    /// A `session.end` recorded for this listener's own session
+    /// The session whose `session.end` was recorded
     /// ([`should_record_session_end`]), not yet confirmed by process exit.
     /// Cleared by ANY later hook event (proof the session kept going) or
     /// consumed by [`Self::archive_if_session_ended`] at real shutdown. See
     /// that method's doc comment for why `session.end` alone must not
     /// archive.
-    session_end_recorded: Mutex<bool>,
+    session_end_recorded: Mutex<Option<String>>,
     /// Resource subscription hub used to suppress hook drift injection when an
     /// active MCP `subscriptions/listen` stream already covers drift for the
     /// context.
@@ -200,26 +154,83 @@ pub fn is_foreign_session(stored: Option<&str>, event_session_id: Option<&str>) 
 }
 
 impl HookListener {
-    /// Get the current context ID (from shared or local).
-    fn context_id(&self) -> Option<ContextId> {
+    /// The host agent's name: the shared name, else the event's `source`.
+    fn agent_name_for(&self, event: &HookEvent) -> String {
+        self.agent_name
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| event.source.clone())
+    }
+
+    /// The session an event belongs to. An event with no session id and none
+    /// stored cannot be bound, and says so.
+    fn session_for(&self, event: &HookEvent) -> Result<String, BindError> {
+        event
+            .session_id
+            .clone()
+            .filter(|sid| !sid.trim().is_empty())
+            .or_else(|| self.session_id.lock().ok().and_then(|g| g.clone()))
+            .ok_or_else(|| BindError {
+                message: format!("{} event carries no session id and none is known", event.event),
+                ask_id: None,
+            })
+    }
+
+    /// The context mirroring the event's session, bound on first use.
+    /// Local mode has one fixed context.
+    async fn bind_session(&self, event: &HookEvent) -> Result<ContextId, BindError> {
+        if let Some(id) = self.local_context_id {
+            return Ok(id);
+        }
+        let remote = self.remote.as_ref().expect("a listener is local or remote");
+        let session_id = self.session_for(event)?;
+        let recheck = event.event == "prompt.submit";
+        let bound = remote.ensure_bound(&self.agent_name_for(event), &session_id, None, recheck).await?;
+        Ok(bound.context_id)
+    }
+
+    /// The context mirroring a subagent of the event's session, bound on
+    /// first use. Local mode has no children and writes to its one context.
+    async fn bind_subagent(
+        &self,
+        event: &HookEvent,
+        id: &str,
+        kind: Option<&str>,
+    ) -> Result<(ContextId, String), BindError> {
+        if let Some(local) = self.local_context_id {
+            return Ok((local, id.to_string()));
+        }
+        let remote = self.remote.as_ref().expect("a listener is local or remote");
+        let session_id = self.session_for(event)?;
+        let bound = remote
+            .ensure_bound(&self.agent_name_for(event), &session_id, Some(Subagent { id, kind }), false)
+            .await?;
+        Ok((bound.context_id, bound.label))
+    }
+
+    /// The top-level context already bound for the stored session, without
+    /// binding one.
+    async fn current_context(&self) -> Option<ContextId> {
         if let Some(id) = self.local_context_id {
             return Some(id);
         }
-        self.shared_context_id.lock().ok().and_then(|g| *g)
+        let remote = self.remote.as_ref()?;
+        let session_id = self.session_id.lock().ok().and_then(|g| g.clone())?;
+        let agent = self.agent_name.lock().ok().and_then(|g| g.clone())?;
+        remote.bound(&agent, &session_id).await.map(|bound| bound.context_id)
     }
 
     /// Create a listener backed by a local-only store.
     pub fn local(store: SharedBlockStore, context_id: ContextId) -> Self {
         Self {
             local_store: Some(store),
-            shared_context_id: Arc::new(Mutex::new(None)),
             local_context_id: Some(context_id),
             remote: None,
             max_block_size: DEFAULT_MAX_BLOCK_SIZE,
             session_id: Arc::new(Mutex::new(None)),
             agent_name: Arc::new(Mutex::new(None)),
-            pending_label_base: Mutex::new(None),
-            session_end_recorded: Mutex::new(false),
+            session_end_recorded: Mutex::new(None),
             subscriptions: crate::subscriptions::SubscriptionHub::new(),
         }
     }
@@ -233,59 +244,24 @@ impl HookListener {
         self
     }
 
-    /// Create a listener backed by a remote connection.
-    ///
-    /// `shared_context_id` is updated by `register_session` when a context is joined.
-    ///
-    /// `pending_label_base`: `Some(base)` when the caller auto-registered
-    /// with a placeholder label lacking a session-id suffix (session id
-    /// unknown at register time) — the first hook event carrying a session
-    /// id stabilizes the context onto `{base}-{first 8 chars}`
-    /// (`maybe_stabilize_label`). Pass `None` when the label already
-    /// carries a session id, or wasn't auto-generated.
+    /// Create a listener backed by a remote connection, sharing session and
+    /// host-agent identity with the MCP tool surface.
     pub fn remote(
         remote: RemoteState,
-        shared_context_id: Arc<Mutex<Option<ContextId>>>,
-        session_id: Arc<Mutex<Option<String>>>,
-        pending_label_base: Option<String>,
-    ) -> Self {
-        Self::remote_with_agent(
-            remote,
-            shared_context_id,
-            session_id,
-            Arc::new(Mutex::new(None)),
-            pending_label_base,
-        )
-    }
-
-    /// Create a remote listener sharing both session and host-agent identity
-    /// with the MCP tool surface.
-    pub fn remote_with_agent(
-        remote: RemoteState,
-        shared_context_id: Arc<Mutex<Option<ContextId>>>,
         session_id: Arc<Mutex<Option<String>>>,
         agent_name: Arc<Mutex<Option<String>>>,
-        pending_label_base: Option<String>,
     ) -> Self {
         let subscriptions = remote.subscriptions.clone();
         Self {
             local_store: None,
-            shared_context_id,
             local_context_id: None,
             remote: Some(remote),
             max_block_size: DEFAULT_MAX_BLOCK_SIZE,
             session_id,
             agent_name,
-            pending_label_base: Mutex::new(pending_label_base),
-            session_end_recorded: Mutex::new(false),
+            session_end_recorded: Mutex::new(None),
             subscriptions,
         }
-    }
-
-    /// Arm label stabilization for a placeholder label joined after this
-    /// listener started. See `pending_label_base`.
-    pub fn arm_label_stabilization(&self, base: String) {
-        *self.pending_label_base.lock().unwrap_or_else(|e| e.into_inner()) = Some(base);
     }
 
     /// Bind and start listening on a Unix socket, then serve forever.
@@ -412,21 +388,22 @@ impl HookListener {
     pub async fn handle_ping(&self) -> PingResponse {
         let pending = self.pending_drift_count().await;
         let session_id = self.session_id.lock().ok().and_then(|g| g.clone());
+        let context = self.current_context().await;
         PingResponse {
             status: "ok".to_string(),
             pid: std::process::id(),
             cwd: std::env::current_dir()
                 .ok()
                 .map(|p| p.display().to_string()),
-            context_name: self.context_id().map(|id| id.short()),
-            document_id: self.context_id().map(|id| id.to_hex()),
+            context_name: context.map(|id| id.short()),
+            document_id: context.map(|id| id.to_hex()),
             session_id,
             pending_drifts: pending,
         }
     }
 
-    /// Process one parsed [`HookEvent`] with session checks, label
-    /// stabilization, and the hook path budget.
+    /// Process one parsed [`HookEvent`] with session checks and the hook
+    /// path budget.
     pub async fn handle_event(&self, event: HookEvent) -> HookResponse {
         // Capture session_id from hook events: the first id fills a void,
         // and `session.start` renames (`/clear` starts a new session id in
@@ -466,14 +443,7 @@ impl HookListener {
             *guard = Some(event.source.clone());
         }
 
-        let hook_work = async {
-            if let Some(sid) = self.session_id.lock().ok().and_then(|g| g.clone()) {
-                self.maybe_stabilize_label(&sid).await;
-            }
-            self.process_event(&event).await
-        };
-
-        with_hook_budget(tiers::HOOK_PATH, &event.event, hook_work).await
+        with_hook_budget(tiers::HOOK_PATH, &event.event, self.process_event(&event)).await
     }
 
     /// Handle a single connection: read one JSON line, process, respond, close.
@@ -539,24 +509,17 @@ impl HookListener {
         Ok(())
     }
 
-    /// Process a hook event: create blocks, check drift.
+    /// Process a hook event: bind the session, author its blocks, check drift.
     ///
-    /// In remote mode, block authoring is now direct RPC (`authorBlock` /
-    /// `completeBlock`) awaited before this returns — the kernel is the
-    /// writer, and this process no longer replicates. `author_error`
-    /// accumulates the first authoring failure across the event (there's at
-    /// most one insertion per event today, but this stays correct if that
-    /// changes): on failure we still return ALLOW — recording what happened
-    /// must not block the user's action — but make it visible by folding an
-    /// error note into the response's `context` field alongside (or instead
-    /// of) any drift.
+    /// Remote authoring is direct RPC (`authorBlock`) awaited before this
+    /// returns. The first failure of the event (a bind or an author) is
+    /// reported but never blocks the user's action: the reply is still
+    /// ALLOW, with an error note folded into `context` alongside any drift.
     async fn process_event(&self, event: &HookEvent) -> HookResponse {
-        // 0. Any event other than `session.end` proves this session is still
+        // Any event other than `session.end` proves this session is still
         // alive: clear a previously recorded pending archive rather than let
         // a later real shutdown archive a context that kept working in
         // between (`should_record_session_end`, `archive_if_session_ended`).
-        // Checked before the self-referential-tool filter below — that
-        // filter still means a genuine event reached this listener.
         if event.event != "session.end"
             && std::mem::take(
                 &mut *self
@@ -564,6 +527,7 @@ impl HookListener {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()),
             )
+            .is_some()
         {
             tracing::info!(
                 event = %event.event,
@@ -572,22 +536,11 @@ impl HookListener {
             );
         }
 
-        // 1. Filter self-referential kaijutsu MCP tools. Adapters normalize
-        // source-specific tool names before they reach this listener.
-        if let Some(ref tool) = event.tool {
-            let normalized = normalize_tool_name(&tool.name);
-            if KAIJUTSU_MCP_TOOLS
-                .iter()
-                .any(|t| normalized.eq_ignore_ascii_case(t))
-            {
-                // MCP server already recorded this — just check drift
-                return self.maybe_inject_drift().await;
-            }
-        }
-
         let mut author_error: Option<String> = None;
+        let mut note = |error: String| {
+            author_error.get_or_insert(error);
+        };
 
-        // 2. Create blocks based on event type
         match event.event.as_str() {
             "session.start" => {
                 let model_info = event.model.as_deref().unwrap_or("unknown");
@@ -596,171 +549,85 @@ impl HookListener {
                     "Session started: {}, model: {}, session: {}",
                     event.source, model_info, sid
                 );
-                if let Err(e) = self.insert_text_block(Role::System, &content).await {
-                    author_error = Some(e);
+                if let Err(e) = self.write_top(event, Role::System, &content).await {
+                    note(e);
                 }
             }
 
             "session.end" => {
-                let content = match event.reason.as_deref() {
-                    Some(reason) => format!("Session ended: {reason}"),
-                    None => "Session ended".to_string(),
-                };
-                if let Err(e) = self.insert_text_block(Role::System, &content).await {
-                    author_error.get_or_insert(e);
-                }
-
-                // Record the end without archiving yet: `session.end` can fire
-                // while the host keeps running (e.g. `/clear`). Actual archive
-                // runs in `archive_if_session_ended` on stdio close if no later
-                // hook event cleared `session_end_recorded`. Keeping the label
-                // intact preserves indexing while freeing the active name.
-                if self.remote.is_some()
-                    && let Some(ctx_id) = self.context_id()
-                {
-                    let stored = self.session_id.lock().ok().and_then(|g| g.clone());
-                    if should_record_session_end(stored.as_deref(), event.session_id.as_deref()) {
-                        // Recover a poisoned lock rather than `.ok()`-skip —
-                        // losing track of "a session.end was recorded" under
-                        // poisoning is the wrong failure mode.
-                        *self
-                            .session_end_recorded
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = true;
-                        tracing::info!(
-                            context = %ctx_id.short(),
-                            "recorded session.end — archiving deferred until the \
-                             process actually exits (archive_if_session_ended)"
-                        );
-                    } else {
-                        // Loud, not silent: a `session.end` this listener
-                        // cannot attribute to its own session must never
-                        // archive its context.
-                        tracing::warn!(
-                            context = %ctx_id.short(),
-                            stored_session_id = ?stored,
-                            event_session_id = ?event.session_id,
-                            "session.end did not match this listener's owned session — \
-                             not recording it for archive"
-                        );
-                    }
+                if let Err(e) = self.session_ended(event).await {
+                    note(e);
                 }
             }
 
             "prompt.submit" => {
                 if let Some(ref prompt) = event.prompt {
                     let truncated = truncate(prompt, self.max_block_size);
-                    if let Err(e) = self.insert_text_block(Role::User, &truncated).await {
-                        author_error.get_or_insert(e);
+                    if let Err(e) = self.write_top(event, Role::User, &truncated).await {
+                        note(e);
                     }
                 }
             }
 
-            "tool.after" => {
-                if let Some(ref tool) = event.tool
-                    && let Err(e) = self.insert_tool_blocks(tool, false).await
-                {
-                    author_error.get_or_insert(e);
-                }
-            }
-
-            "tool.error" => {
-                if let Some(ref tool) = event.tool
-                    && let Err(e) = self.insert_tool_blocks(tool, true).await
-                {
-                    author_error.get_or_insert(e);
-                }
-            }
-
-            "agent.stop" => {
-                // Claude Code's Stop hook payload carries no response text —
-                // only a transcript path. Fall back to the last assistant
-                // message in the JSONL transcript when `response` is absent.
-                let text = match event.response.as_deref() {
-                    Some(r) => Some(r.to_string()),
-                    None => match event.transcript_path.as_deref() {
-                        Some(path) => match tokio::fs::read_to_string(path).await {
-                            Ok(jsonl) => last_assistant_text(&jsonl),
-                            Err(e) => {
-                                tracing::debug!(
-                                    path,
-                                    "Failed to read transcript for agent.stop: {e}"
-                                );
-                                None
-                            }
-                        },
-                        None => None,
-                    },
-                };
-                if let Some(text) = text {
-                    let truncated = truncate(&text, self.max_block_size);
-                    if let Err(e) = self.insert_text_block(Role::Model, &truncated).await {
-                        author_error.get_or_insert(e);
+            "agent.stop" => match event.response.as_deref().filter(|r| !r.trim().is_empty()) {
+                Some(text) => {
+                    let truncated = truncate(text, self.max_block_size);
+                    if let Err(e) = self.write_top(event, Role::Model, &truncated).await {
+                        note(e);
                     }
                 }
-            }
+                None => tracing::warn!(
+                    session_id = ?event.session_id,
+                    "Stop carried no last_assistant_message; nothing to mirror"
+                ),
+            },
 
             "agent.compact" => {
                 let content = match event.trigger.as_deref() {
                     Some(trigger) => format!("Context compaction ({trigger})"),
                     None => "Context compaction".to_string(),
                 };
-                if let Err(e) = self.insert_text_block(Role::System, &content).await {
-                    author_error.get_or_insert(e);
+                if let Err(e) = self.write_top(event, Role::System, &content).await {
+                    note(e);
                 }
             }
 
-            "file.edit" => {
-                if let Some(ref file) = event.file {
-                    let edit_count = file.edits.as_ref().map(|e| e.len()).unwrap_or(0);
-                    let content = if edit_count > 0 {
-                        format!(
-                            "File edited: {} ({} edit{})",
-                            file.path,
-                            edit_count,
-                            if edit_count == 1 { "" } else { "s" }
-                        )
-                    } else {
-                        format!("File edited: {}", file.path)
-                    };
-                    if let Err(e) = self.insert_text_block(Role::Tool, &content).await {
-                        author_error.get_or_insert(e);
+            "subagent.start" => match event.principal_id.as_deref() {
+                Some(id) => {
+                    let kind = event.agent_type.as_deref();
+                    if let Err(e) = self.subagent_started(event, id, kind).await {
+                        note(e);
                     }
                 }
-            }
+                None => note("subagent.start carries no agent id".to_string()),
+            },
 
-            "subagent.start" => {
-                let agent = event.principal_id.as_deref().unwrap_or("unknown");
-                let kind = event.agent_type.as_deref().unwrap_or("subagent");
-                if let Err(e) = self
-                    .insert_text_block(Role::System, &format!("Subagent started: {agent} ({kind})"))
-                    .await
-                {
-                    author_error.get_or_insert(e);
+            "subagent.stop" => match event.principal_id.as_deref() {
+                Some(id) => {
+                    if let Err(e) = self.subagent_stopped(event, id).await {
+                        note(e);
+                    }
+                }
+                None => note("subagent.stop carries no agent id".to_string()),
+            },
+
+            // The prompt a subagent was given arrives with the tool call that
+            // started it, once the subagent has finished.
+            "tool.after" => {
+                if let Err(e) = self.subagent_prompt(event).await {
+                    note(e);
                 }
             }
 
-            "subagent.stop" => {
-                let agent = event.principal_id.as_deref().unwrap_or("unknown");
-                if let Err(e) = self
-                    .insert_text_block(Role::System, &format!("Subagent stopped: {agent}"))
-                    .await
-                {
-                    author_error.get_or_insert(e);
-                }
-            }
-
-            // No block: the pair is authored on `tool.after`, which carries
-            // the output too. The reply can still carry pending drift.
-            "tool.before" => {}
+            // Tool calls are not mirrored. `tool.before` still carries pending
+            // drift back in the reply below.
+            "tool.before" | "tool.error" | "file.edit" => {}
 
             _ => {}
         }
 
-        // 3. Check for pending drift, then fold in any authoring failure —
-        // LOUD (the caller already `tracing::error!`'d it) and visible
-        // however the hook reply protocol permits: the `context` field,
-        // alongside any real drift.
+        // Fold any failure into the reply's `context`, beside real drift: the
+        // caller already logged it at error level.
         let response = self.maybe_inject_drift().await;
         match author_error {
             Some(err) => {
@@ -775,38 +642,140 @@ impl HookListener {
         }
     }
 
-    // -- Block insertion helpers --
+    /// A bind failure as the reply's note, with the ask that holds it.
+    fn bind_failure(error: BindError) -> String {
+        tracing::error!(ask_id = ?error.ask_id, "could not bind the session to a context: {error}");
+        match error.ask_id {
+            Some(ask) => format!("{} (ask {ask})", error.message),
+            None => error.message,
+        }
+    }
+
+    /// Author `content` into the event's session context, binding it first.
+    async fn write_top(&self, event: &HookEvent, role: Role, content: &str) -> Result<(), String> {
+        let ctx = self.bind_session(event).await.map_err(Self::bind_failure)?;
+        self.insert_text_block(ctx, role, content).await
+    }
+
+    /// `subagent.start`: bind the child and name it in the parent.
+    async fn subagent_started(&self, event: &HookEvent, id: &str, kind: Option<&str>) -> Result<(), String> {
+        let (_, label) = self.bind_subagent(event, id, kind).await.map_err(Self::bind_failure)?;
+        let content = format!("Subagent started: {label} ({})", kind.unwrap_or("subagent"));
+        self.write_top(event, Role::System, &content).await
+    }
+
+    /// `subagent.stop`: the subagent's last reply, in its own context.
+    async fn subagent_stopped(&self, event: &HookEvent, id: &str) -> Result<(), String> {
+        let Some(text) = event.response.as_deref().filter(|r| !r.trim().is_empty()) else {
+            tracing::warn!(subagent = id, "SubagentStop carried no last_assistant_message; nothing to mirror");
+            return Ok(());
+        };
+        let (ctx, _) = self
+            .bind_subagent(event, id, event.agent_type.as_deref())
+            .await
+            .map_err(Self::bind_failure)?;
+        self.insert_text_block(ctx, Role::Model, &truncate(text, self.max_block_size)).await
+    }
+
+    /// `tool.after` for the subagent-launching tool (`Agent`, once called
+    /// `Task`): its `prompt` input becomes the child's first User block. Any
+    /// other tool, or a response naming no agent, writes nothing.
+    async fn subagent_prompt(&self, event: &HookEvent) -> Result<(), String> {
+        let Some(tool) = event.tool.as_ref().filter(|tool| matches!(tool.name.as_str(), "Agent" | "Task")) else {
+            return Ok(());
+        };
+        let Some(prompt) = tool.input.get("prompt").and_then(|p| p.as_str()) else {
+            return Ok(());
+        };
+        let agent_id = tool
+            .output
+            .as_deref()
+            .and_then(|output| serde_json::from_str::<serde_json::Value>(output).ok())
+            .and_then(|response| {
+                response
+                    .get("agentId")
+                    .or_else(|| response.get("agent_id"))
+                    .and_then(|id| id.as_str().map(str::to_owned))
+            });
+        let Some(agent_id) = agent_id else {
+            tracing::debug!("{} tool response names no agent id; its prompt is not mirrored", tool.name);
+            return Ok(());
+        };
+        let kind = tool.input.get("subagent_type").and_then(|k| k.as_str());
+        let (ctx, _) = self.bind_subagent(event, &agent_id, kind).await.map_err(Self::bind_failure)?;
+        self.insert_text_block(ctx, Role::User, &truncate(prompt, self.max_block_size)).await
+    }
+
+    /// `session.end`, by the id the event carries. `/clear` ends the session
+    /// for good: the context is archived now and its binding dropped, so the
+    /// next session id binds a new one. Any other reason records the end and
+    /// leaves the archive to the process actually exiting
+    /// ([`Self::archive_if_session_ended`]), since the host can deliver
+    /// `SessionEnd` and keep running. A session that was never bound has
+    /// nothing to note or archive.
+    async fn session_ended(&self, event: &HookEvent) -> Result<(), String> {
+        let stored = self.session_id.lock().ok().and_then(|g| g.clone());
+        if !should_record_session_end(stored.as_deref(), event.session_id.as_deref()) {
+            // Loud, not silent: a `session.end` this listener cannot attribute
+            // to its own session must never archive anything.
+            tracing::warn!(
+                stored_session_id = ?stored,
+                event_session_id = ?event.session_id,
+                "session.end did not match this listener's session — ignoring it"
+            );
+            return Ok(());
+        }
+        let session_id = event.session_id.clone().expect("a recorded end carries its session id");
+        let content = match event.reason.as_deref() {
+            Some(reason) => format!("Session ended: {reason}"),
+            None => "Session ended".to_string(),
+        };
+        let is_clear = event.reason.as_deref() == Some("clear");
+
+        let Some(remote) = &self.remote else {
+            // Local mode: one fixed context, written whatever the reason.
+            return self.write_top(event, Role::System, &content).await;
+        };
+        let agent = self.agent_name_for(event);
+        let Some(bound) = remote.bound(&agent, &session_id).await else {
+            tracing::info!(session_id, "session.end for a session that was never bound; nothing to mirror");
+            return Ok(());
+        };
+        let wrote = self.insert_text_block(bound.context_id, Role::System, &content).await;
+
+        if is_clear {
+            remote
+                .archive_session(&agent, &session_id, ARCHIVE_ON_SHUTDOWN_TIMEOUT)
+                .await
+                .map_err(|e| format!("could not archive the cleared session: {e}"))?;
+        } else {
+            *self.session_end_recorded.lock().unwrap_or_else(|e| e.into_inner()) = Some(session_id);
+            tracing::info!(
+                context = %bound.context_id.short(),
+                "recorded session.end — archiving deferred until the process \
+                 actually exits (archive_if_session_ended)"
+            );
+        }
+        wrote
+    }
+
+    // -- Block insertion --
     //
-    // Remote mode authors over RPC (`authorBlock` / `completeBlock`) — the
-    // kernel is the writer, and every reader here reads the kernel back
-    // directly (there is no local mirror). On failure: still LOUD
-    // (`tracing::error!`, not `warn!`; the caller folds the returned message
-    // into the hook's `context` field) but never fails the hook call itself —
-    // recording an event must not block the user's actual action. Local mode
-    // is unchanged (no RPC there; it writes the in-process `SharedBlockStore`
-    // directly, as before).
+    // Remote mode authors over RPC (`authorBlock`); the kernel is the writer.
+    // A failure is loud (`tracing::error!`, folded into the hook reply's
+    // `context`) but never fails the hook call itself: recording an event
+    // must not block the user's action. Local mode writes the in-process
+    // `SharedBlockStore` directly.
 
     /// The principal hook-authored blocks belong to: the **agent session**,
-    /// derived deterministically from the Claude Code session id.
+    /// derived deterministically from the host's session id, so a block says
+    /// which agent caused it and one session keeps one author across
+    /// reconnects.
     ///
-    /// This is the one identity question the hook path has to answer, and it
-    /// used to have two wrong answers. Local mode stamped
-    /// `PrincipalId::system()`, which claims the kernel wrote the block and
-    /// erases the agent. Remote mode carried a `PrincipalId::new()` minted
-    /// once per MCP *process*, so one Claude Code session authored under a
-    /// different principal after every `/mcp reconnect` and a single context
-    /// filled up with blocks from N anonymous principals that were in fact
-    /// the same agent. Same family as the drift/rc identity smear fixed in
-    /// `b356fc45`: a block whose author does not answer "who did this".
-    ///
-    /// Safe to call at authoring time because `handle_connection` captures
-    /// the session id from the event **before** dispatching to
-    /// `process_event` — the same ordering that lets `maybe_stabilize_label`
-    /// run before this event's own block is authored.
-    ///
-    /// The fallback is `system()` and it is a real (if rare) loss of
-    /// attribution — an event carrying no session id at all, before any
-    /// event has carried one — so it warns rather than passing silently.
+    /// Safe to call at authoring time because `handle_event` captures the
+    /// session id from the event before dispatching. The fallback is
+    /// `system()` and warns: an event carrying no session id before any
+    /// event has carried one loses attribution.
     fn author_principal(&self) -> PrincipalId {
         match self.session_id.lock().ok().and_then(|g| g.clone()) {
             Some(sid) => PrincipalId::for_agent_session(&sid),
@@ -820,11 +789,7 @@ impl HookListener {
         }
     }
 
-    async fn insert_text_block(&self, role: Role, content: &str) -> Result<(), String> {
-        let Some(ctx_id) = self.context_id() else {
-            tracing::debug!("Hook insert_text_block: no context yet (register_session not called)");
-            return Ok(());
-        };
+    async fn insert_text_block(&self, ctx_id: ContextId, role: Role, content: &str) -> Result<(), String> {
         if let Some(store) = &self.local_store {
             if let Err(e) = store.insert_block_as(
                 ctx_id,
@@ -862,176 +827,19 @@ impl HookListener {
         }
     }
 
-    async fn insert_tool_blocks(
-        &self,
-        tool: &crate::hook_types::ToolInfo,
-        is_error: bool,
-    ) -> Result<(), String> {
-        let Some(ctx_id) = self.context_id() else {
-            tracing::debug!(
-                "Hook insert_tool_blocks: no context yet (register_session not called)"
-            );
-            return Ok(());
-        };
-        let input = tool.input.clone();
-        let content = if is_error {
-            tool.error.as_deref().unwrap_or("(error)")
-        } else {
-            tool.output.as_deref().unwrap_or("(no output)")
-        };
-        let truncated = truncate(content, self.max_block_size);
-
-        if let Some(store) = &self.local_store {
-            // Insert tool call block
-            let call_id = match store.insert_tool_call_as(
-                ctx_id,
-                None,
-                None,
-                &tool.name,
-                input,
-                Some(ToolKind::Mcp),
-                Some(self.author_principal()),
-                None,
-                None,
-            ) {
-                Ok(id) => id,
-                Err(e) => {
-                    tracing::warn!("Hook insert_tool_call error: {e}");
-                    return Ok(());
-                }
-            };
-            if let Err(e) = store.insert_tool_result_as(
-                ctx_id,
-                &call_id,
-                None,
-                &truncated,
-                if is_error { Status::Error } else { Status::Done },
-                None,
-                Some(ToolKind::Mcp),
-                Some(self.author_principal()),
-                None,
-            ) {
-                tracing::warn!("Hook insert_tool_result error: {e}");
-            }
-            // The call block is inserted Status::Running (see
-            // kaijutsu_types::block_store::BlockStore::insert_tool_call) and
-            // only the LLM streaming path transitioned it to Done/Error —
-            // hook-authored calls never did, so they stayed "running"
-            // forever in the UI. Mirror the LLM path: complete the call once
-            // its result has landed.
-            let final_status = if is_error { Status::Error } else { Status::Done };
-            if let Err(e) = store.set_status(ctx_id, &call_id, final_status) {
-                tracing::warn!("Hook set_status (tool call) error: {e}");
-            }
-            return Ok(());
-        }
-        let Some(remote) = &self.remote else {
-            return Ok(());
-        };
-        let principal = self.author_principal();
-
-        // Reserve at Running, attach result, then complete so live readers
-        // never see a Done ToolCall with no result yet.
-        let call_id = match remote
-            .actor
-            .author_block(AuthorBlock::tool_call(
-                ctx_id,
-                principal,
-                &tool.name,
-                input,
-                Some(ToolKind::Mcp),
-            ))
-            .await
-        {
-            Ok(id) => id,
-            Err(e) => {
-                tracing::error!("Hook insert_tool_blocks: authorBlock(call) failed: {e}");
-                return Err(format!("failed to author tool call: {e}"));
-            }
-        };
-
-        // From here on the reservation exists and MUST reach a terminal
-        // state, including if this task is cancelled mid-flight — see
-        // `CallReservation`.
-        let mut reservation = CallReservation {
-            actor: remote.actor.clone(),
-            context_id: ctx_id,
-            call_id,
-            armed: true,
-        };
-
-        let result_err = remote
-            .actor
-            .author_block(AuthorBlock::tool_result(
-                ctx_id,
-                principal,
-                call_id,
-                truncated,
-                is_error,
-                Some(ToolKind::Mcp),
-            ))
-            .await
-            .err();
-
-        // Complete the call either way. If the RESULT failed to author, the
-        // reservation is out there at Running with nothing coming for it.
-        // Landing it at Error is the truth we actually have: the call
-        // happened, and its result did not reach the kernel.
-        let errored = is_error || result_err.is_some();
-        let final_status = if errored { Status::Error } else { Status::Done };
-        if let Some(ref e) = result_err {
-            tracing::error!("Hook insert_tool_blocks: authorBlock(result) failed: {e}");
-        }
-
-        // `is_error` must agree with `final_status` — the server refuses the
-        // pair when they contradict. Deriving both from `errored` is what
-        // keeps them in step; passing the raw `is_error` here was a real bug
-        // (a tool that SUCCEEDED but whose result failed to author sends
-        // status=Error with is_error=false, which the server rejects).
-        match remote
-            .actor
-            .complete_block(ctx_id, call_id, final_status, errored, None)
-            .await
-        {
-            // Only now is the guard unnecessary: the block is terminal.
-            Ok(()) => reservation.disarm(),
-            Err(e) => {
-                // Leave it armed — the drop guard gets one more detached
-                // attempt, which is strictly better than returning here and
-                // leaving the call at Running.
-                tracing::error!("Hook insert_tool_blocks: completeBlock failed: {e}");
-                // Report BOTH failures when both happened; returning only
-                // "left pending" would hide that the result never landed
-                // either, which is the more consequential of the two.
-                return Err(match result_err {
-                    Some(re) => format!("tool result failed to author ({re}) AND the call \
-                                         could not be completed ({e})"),
-                    None => format!("tool call left pending: {e}"),
-                });
-            }
-        }
-
-        match result_err {
-            None => Ok(()),
-            Some(e) => Err(format!("failed to author tool result: {e}")),
-        }
-    }
-
-    /// Archive this listener's joined context if a `session.end` was
-    /// recorded ([`should_record_session_end`]) and no later hook event
-    /// cleared it (see the top of [`Self::process_event`]). The archive is
-    /// `kj context archive <id> --confirm`, run from the context it was
-    /// created from, so its archive rc lifecycle runs.
+    /// Archive the context of the session whose `session.end` was recorded
+    /// ([`should_record_session_end`]) and not cleared by a later hook event
+    /// (see the top of [`Self::process_event`]). The archive is `kj context
+    /// archive <id> --confirm`, run from the context it was created from, so
+    /// its archive rc lifecycle runs.
     ///
     /// Call exactly once, from the stdio server's own shutdown path (the
     /// hosting process's stdin/stdout actually closing) — never from the
     /// `session.end` hook event itself. The event alone is not proof the
     /// session ended: Claude Code can deliver `SessionEnd` while its process
-    /// keeps running (observed live, `docs/issues.md`, "A `session.end` hook
-    /// archived a live session's context"), and archiving on that event
-    /// trapped the still-running session on a dead context (`shell` refused,
-    /// `register_session` stuck on `already_registered`). Stdio actually
-    /// closing is the one signal that is never a false positive.
+    /// keeps running, and archiving on that event trapped the still-running
+    /// session on a dead context. Stdio closing is the one signal that is
+    /// never a false positive.
     ///
     /// Bounded by [`ARCHIVE_ON_SHUTDOWN_TIMEOUT`] so a wedged kernel
     /// connection cannot hang process exit; a failure or timeout is logged
@@ -1043,86 +851,18 @@ impl HookListener {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         );
-        if !recorded {
-            return;
-        }
+        let Some(session_id) = recorded else { return };
         let Some(ref remote) = self.remote else { return };
-        let Some(ctx_id) = self.context_id() else { return };
-        match tokio::time::timeout(
-            ARCHIVE_ON_SHUTDOWN_TIMEOUT,
-            remote.actor.archive_context_from_parent(ctx_id),
-        )
-        .await
-        {
-            Ok(Ok(())) => tracing::info!(
-                context = %ctx_id.short(),
+        let Some(agent) = self.agent_name.lock().ok().and_then(|g| g.clone()) else { return };
+        match remote.archive_session(&agent, &session_id, ARCHIVE_ON_SHUTDOWN_TIMEOUT).await {
+            Ok(Some(bound)) => tracing::info!(
+                context = %bound.context_id.short(),
                 "archived context: the session actually ended (stdio closed)"
             ),
-            // Loud, not swallowed: a failure here means the label keeps
-            // competing for drift resolution, which is the whole problem
-            // archiving exists to close.
-            Ok(Err(e)) => tracing::warn!(
-                context = %ctx_id.short(),
-                "failed to archive context on session end, its label stays \
-                 in the active set: {e}"
-            ),
-            Err(_) => tracing::warn!(
-                context = %ctx_id.short(),
-                timeout = ?ARCHIVE_ON_SHUTDOWN_TIMEOUT,
-                "archiving on session end timed out at process shutdown, \
-                 its label stays in the active set"
-            ),
-        }
-    }
-
-    /// Stabilize the auto-registered placeholder context onto a label that's
-    /// stable for the whole Claude Code session, once a hook event reveals
-    /// the true session id. See `pending_label_base`'s doc comment for why
-    /// this isn't gated to `session.start`.
-    ///
-    /// Delegates the actual label resolution (rename in place vs. switch to
-    /// a prior process's context) to `crate::stabilize_context_label` — the
-    /// same upsert machinery `register_session` uses, so a relaunch that
-    /// lands here re-attaches to the SAME context an earlier process in
-    /// this session already stabilized, instead of minting another
-    /// placeholder.
-    async fn maybe_stabilize_label(&self, session_id: &str) {
-        let Some(ref remote) = self.remote else { return };
-
-        // One-shot: `Mutex::take` leaves `None` behind, so every later call
-        // (from later events) is a no-op regardless of outcome below.
-        let base = {
-            let mut guard =
-                self.pending_label_base.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
-        };
-        let Some(base) = base else { return };
-
-        let Some(current_context_id) = self.context_id() else {
-            // Shouldn't happen — the base is armed only after a context is
-            // joined. Put the base back rather than lose it silently; the
-            // next event with a session id retries.
-            let mut guard =
-                self.pending_label_base.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(base);
-            return;
-        };
-
-        let suffix = short_session_suffix(session_id);
-        let stable_label = format!("{base}-{suffix}");
-        match crate::stabilize_context_label(remote, current_context_id, stable_label.clone())
-            .await
-        {
-            Ok(outcome) => tracing::info!(
-                label = %outcome.label,
-                context_id = %outcome.context_id,
-                switched = outcome.context_id != current_context_id,
-                "Stabilized auto-registered context onto session-derived label",
-            ),
-            Err(e) => tracing::warn!(
-                label = %stable_label,
-                "Failed to stabilize context label: {e}"
-            ),
+            Ok(None) => {}
+            // Loud, not swallowed (logged per context in `archive_session`):
+            // a label left live keeps competing for drift resolution.
+            Err(e) => tracing::warn!("failed to archive an ended session at shutdown: {e}"),
         }
     }
 
@@ -1132,7 +872,7 @@ impl HookListener {
         let Some(ref remote) = self.remote else {
             return 0;
         };
-        let Some(ctx_id) = self.context_id() else {
+        let Some(ctx_id) = self.current_context().await else {
             return 0;
         };
         match remote.actor.drift_queue().await {
@@ -1142,7 +882,7 @@ impl HookListener {
     }
 
     async fn maybe_inject_drift(&self) -> HookResponse {
-        let Some(ctx_id) = self.context_id() else {
+        let Some(ctx_id) = self.current_context().await else {
             return HookResponse::allow();
         };
 
@@ -1431,44 +1171,6 @@ where
     }
 }
 
-/// Extract the last assistant message's text from a Claude Code transcript
-/// (JSONL, one JSON object per line).
-///
-/// Assistant entries look like `{"type":"assistant","message":{"content":
-/// [{"type":"text","text":"..."}, ...]}}`; other line types (`user`,
-/// `system`, `summary`, tool results nested in `user` entries) and
-/// malformed lines are skipped. An assistant entry with only `tool_use`
-/// content (no `text` parts) doesn't count as "the last one" — we want the
-/// last assistant entry that actually said something. Multiple text parts
-/// in one entry are concatenated in order.
-fn last_assistant_text(jsonl: &str) -> Option<String> {
-    let mut last: Option<String> = None;
-    for line in jsonl.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if value.get("type").and_then(|v| v.as_str()) != Some("assistant") {
-            continue;
-        }
-        let Some(content) = value.pointer("/message/content").and_then(|v| v.as_array()) else {
-            continue;
-        };
-        let text: String = content
-            .iter()
-            .filter(|c| c.get("type").and_then(|t| t.as_str()) == Some("text"))
-            .filter_map(|c| c.get("text").and_then(|t| t.as_str()))
-            .collect();
-        if !text.is_empty() {
-            last = Some(text);
-        }
-    }
-    last
-}
-
 /// Connect to a hook socket, send an event, and return the response.
 ///
 /// This is the client side — used by `kaijutsu-mcp hook` subcommand.
@@ -1582,12 +1284,12 @@ mod tests {
         socket_path
     }
 
-    fn bash_after_json(session_id: &str) -> String {
+    fn prompt_json(session_id: &str) -> String {
         serde_json::json!({
-            "event": "tool.after",
+            "event": "prompt.submit",
             "source": "claude-code",
             "session_id": session_id,
-            "tool": {"name": "Bash", "input": {"command": "ls"}, "output": "total 0"},
+            "prompt": "ls",
         })
         .to_string()
     }
@@ -1600,19 +1302,19 @@ mod tests {
         *listener.session_id.lock().unwrap() = Some("70b2c659-this".to_string());
         let socket_path = serve_on_temp_socket(listener, "foreign-event").await;
 
-        send_hook_event(&socket_path, &bash_after_json("baefd2dd-other")).await.unwrap();
-        let tool_calls = |store: &SharedBlockStore| {
+        send_hook_event(&socket_path, &prompt_json("baefd2dd-other")).await.unwrap();
+        let prompts = |store: &SharedBlockStore| {
             store
                 .block_snapshots(ctx_id)
                 .unwrap()
                 .iter()
-                .filter(|b| b.kind == BlockKind::ToolCall)
+                .filter(|b| b.role == Role::User)
                 .count()
         };
-        assert_eq!(tool_calls(&store), 0, "another session's event must not be recorded");
+        assert_eq!(prompts(&store), 0, "another session's event must not be recorded");
 
-        send_hook_event(&socket_path, &bash_after_json("70b2c659-this")).await.unwrap();
-        assert_eq!(tool_calls(&store), 1, "this session's own event is recorded");
+        send_hook_event(&socket_path, &prompt_json("70b2c659-this")).await.unwrap();
+        assert_eq!(prompts(&store), 1, "this session's own event is recorded");
     }
 
     /// The session id the host handed this process is a fact, and ping
@@ -1809,54 +1511,26 @@ mod tests {
         (listener, store, ctx_id)
     }
 
-    // -- item 8: hook-authored tool_call must complete, not stay Running --
+    // -- tool calls are not mirrored --
 
     #[tokio::test]
-    async fn tool_after_completes_the_call_block() {
+    async fn tool_events_write_nothing() {
         let (listener, store, ctx_id) = local_listener_with_context();
-        let mut event = empty_hook_event("tool.after");
-        event.tool = Some(ToolInfo {
-            name: "Bash".to_string(),
-            input: serde_json::json!({"command": "ls"}),
-            output: Some("total 0".to_string()),
-            error: None,
-            duration_ms: Some(12),
-        });
-
-        listener.process_event(&event).await;
-
-        let snapshots = store.block_snapshots(ctx_id).unwrap();
-        let call = snapshots
-            .iter()
-            .find(|b| b.kind == BlockKind::ToolCall)
-            .expect("tool call block inserted");
-        assert_eq!(
-            call.status,
-            Status::Done,
-            "hook-authored tool call must complete, not stay Running"
+        for name in ["tool.before", "tool.after", "tool.error", "file.edit"] {
+            let mut event = empty_hook_event(name);
+            event.tool = Some(ToolInfo {
+                name: "Bash".to_string(),
+                input: serde_json::json!({"command": "ls"}),
+                output: Some("total 0".to_string()),
+                error: Some("exit 1".to_string()),
+                duration_ms: Some(12),
+            });
+            listener.process_event(&event).await;
+        }
+        assert!(
+            store.block_snapshots(ctx_id).unwrap().is_empty(),
+            "a tool event must write no block"
         );
-    }
-
-    #[tokio::test]
-    async fn tool_error_completes_the_call_block_as_error() {
-        let (listener, store, ctx_id) = local_listener_with_context();
-        let mut event = empty_hook_event("tool.error");
-        event.tool = Some(ToolInfo {
-            name: "Bash".to_string(),
-            input: serde_json::json!({"command": "false"}),
-            output: None,
-            error: Some("exit 1".to_string()),
-            duration_ms: Some(3),
-        });
-
-        listener.process_event(&event).await;
-
-        let snapshots = store.block_snapshots(ctx_id).unwrap();
-        let call = snapshots
-            .iter()
-            .find(|b| b.kind == BlockKind::ToolCall)
-            .expect("tool call block inserted");
-        assert_eq!(call.status, Status::Error);
     }
 
     // -- item 9: agent.compact --
@@ -1892,101 +1566,40 @@ mod tests {
         assert_eq!(block.content, "Context compaction");
     }
 
-    // -- item 7: agent.stop transcript fallback --
-
-    #[test]
-    fn last_assistant_text_finds_the_final_assistant_message() {
-        let jsonl = concat!(
-            r#"{"type":"system","message":"init"}"#, "\n",
-            r#"{"type":"user","message":{"content":[{"type":"text","text":"do the thing"}]}}"#, "\n",
-            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Sure, "},{"type":"text","text":"let me look."}]}}"#, "\n",
-            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"1","name":"Bash","input":{}}]}}"#, "\n",
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"1","content":"ok"}]}}"#, "\n",
-            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Done!"}]}}"#, "\n",
-            r#"{"type":"summary","summary":"conversation summary"}"#, "\n",
-        );
-        assert_eq!(last_assistant_text(jsonl).as_deref(), Some("Done!"));
-    }
-
-    #[test]
-    fn last_assistant_text_concatenates_multiple_text_parts() {
-        let jsonl = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Sure, "},{"type":"text","text":"let me look."}]}}"#;
-        assert_eq!(last_assistant_text(jsonl).as_deref(), Some("Sure, let me look."));
-    }
-
-    #[test]
-    fn last_assistant_text_skips_trailing_tool_use_only_entry() {
-        // The transcript ENDS on an assistant entry that has no text parts
-        // (just a tool_use) — the last *text-bearing* assistant entry should
-        // still win, not `None`.
-        let jsonl = concat!(
-            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"earlier answer"}]}}"#, "\n",
-            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"2","name":"Bash","input":{}}]}}"#, "\n",
-        );
-        assert_eq!(last_assistant_text(jsonl).as_deref(), Some("earlier answer"));
-    }
-
-    #[test]
-    fn last_assistant_text_skips_malformed_lines() {
-        let jsonl = "not json\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n{{{broken\n";
-        assert_eq!(last_assistant_text(jsonl).as_deref(), Some("ok"));
-    }
-
-    #[test]
-    fn last_assistant_text_returns_none_when_no_assistant_entries() {
-        let jsonl = r#"{"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}"#;
-        assert_eq!(last_assistant_text(jsonl), None);
-    }
-
-    #[test]
-    fn last_assistant_text_handles_empty_input() {
-        assert_eq!(last_assistant_text(""), None);
-    }
+    // -- agent.stop mirrors the reply the hook carries, never a transcript --
 
     #[tokio::test]
-    async fn agent_stop_reads_last_assistant_text_from_transcript_file() {
+    async fn agent_stop_writes_the_reply_as_a_model_block() {
+        let (listener, store, ctx_id) = local_listener_with_context();
+        let mut event = empty_hook_event("agent.stop");
+        event.response = Some("direct response".to_string());
+
+        listener.process_event(&event).await;
+
+        let snapshots = store.block_snapshots(ctx_id).unwrap();
+        let block = snapshots.iter().find(|b| b.role == Role::Model).expect("model block inserted");
+        assert_eq!(block.content, "direct response");
+    }
+
+    /// A Stop with no reply writes nothing even when a transcript is named:
+    /// the transcript is not a source.
+    #[tokio::test]
+    async fn agent_stop_without_a_reply_writes_nothing_and_ignores_the_transcript() {
         let dir = unique_temp_dir("transcript");
         let transcript_path = dir.join("transcript.jsonl");
         tokio::fs::write(
             &transcript_path,
-            concat!(
-                r#"{"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}"#, "\n",
-                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hello back"}]}}"#, "\n",
-            ),
+            concat!(r#"{"type":"assistant","message":{"content":[{"type":"text","text":"hello back"}]}}"#, "\n"),
         )
         .await
         .unwrap();
-
         let (listener, store, ctx_id) = local_listener_with_context();
         let mut event = empty_hook_event("agent.stop");
         event.transcript_path = Some(transcript_path.display().to_string());
-        // response absent — this is the real Claude Code Stop payload shape.
 
         listener.process_event(&event).await;
 
-        let snapshots = store.block_snapshots(ctx_id).unwrap();
-        let block = snapshots
-            .iter()
-            .find(|b| b.role == Role::Model)
-            .expect("model block inserted from transcript fallback");
-        assert_eq!(block.content, "hello back");
-    }
-
-    #[tokio::test]
-    async fn agent_stop_prefers_response_field_over_transcript() {
-        let (listener, store, ctx_id) = local_listener_with_context();
-        let mut event = empty_hook_event("agent.stop");
-        event.response = Some("direct response".to_string());
-        event.transcript_path = Some("/nonexistent/transcript.jsonl".to_string());
-
-        listener.process_event(&event).await;
-
-        let snapshots = store.block_snapshots(ctx_id).unwrap();
-        let block = snapshots
-            .iter()
-            .find(|b| b.role == Role::Model)
-            .expect("model block inserted");
-        assert_eq!(block.content, "direct response");
+        assert!(store.block_snapshots(ctx_id).unwrap().is_empty());
     }
 
     // -- hook client routing: its own host's listener or nothing --
@@ -2032,7 +1645,7 @@ mod tests {
         });
 
         let own = hook_socket_in(&runtime_dir, host_pid_for_hook(Some("222"), 333).unwrap());
-        let delivered = send_hook_event(&own, &bash_after_json("83768815-this")).await.unwrap();
+        let delivered = send_hook_event(&own, &prompt_json("83768815-this")).await.unwrap();
         assert!(delivered.is_none(), "no listener of our own: the event is dropped");
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(heard.load(std::sync::atomic::Ordering::SeqCst), 0);

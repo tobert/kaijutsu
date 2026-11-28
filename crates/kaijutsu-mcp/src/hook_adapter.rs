@@ -49,9 +49,8 @@ impl HookSource {
                 object.get("file").and_then(|v| serde_json::from_value::<FileInfo>(v.clone()).ok())
             } else { None },
             prompt: owned_string(object, "prompt"),
-            response: if self == Self::Codex {
-                owned_string(object, "last_assistant_message").or_else(|| owned_string(object, "response"))
-            } else { owned_string(object, "response") },
+            // Stop and SubagentStop carry the reply as `last_assistant_message`.
+            response: owned_string(object, "last_assistant_message").or_else(|| owned_string(object, "response")),
             reason: owned_string(object, "reason"),
             principal_id: match self {
                 Self::Claude => owned_string(object, "agent_id"),

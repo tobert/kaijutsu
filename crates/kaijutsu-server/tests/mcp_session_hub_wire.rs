@@ -1,5 +1,5 @@
-//! An MCP client's session registers under its root's MCP hub with no ask,
-//! and ends by archiving itself (`docs/senpai-kohai.md`, "MCP sessions").
+//! An MCP client's session binds under its root's MCP hub with no ask,
+//! and ends by archiving itself (`docs/contexts.md`, "Agent sessions").
 
 mod common;
 
@@ -29,23 +29,22 @@ async fn connect(addr: std::net::SocketAddr, name: &str, key: Arc<PrivateKey>) -
     actor
 }
 
-/// Register `label` the way `register_session` does: from the kernel's only
-/// root console, `forked_from` the hub amy's sheet names. Returns the new
-/// context's id.
-async fn register(actor: &ActorHandle, label: &str, performer: &str) -> kaijutsu_types::ContextId {
+/// Bind `session` the way kaijutsu-mcp does: `kj session attach` from the
+/// kernel's only root console. Returns the bound context's id.
+async fn register(actor: &ActorHandle, session: &str) -> kaijutsu_types::ContextId {
     let contexts = actor.list_contexts().await.unwrap();
     let parent = kaijutsu_client::choose_parent(None, &contexts).unwrap();
-    let hub = actor.mcp_hub_of(parent.context_id, &contexts).await.unwrap().expect("a root console has a hub");
-    let hub_label = contexts.iter().find(|c| c.id == hub).map(|c| c.label.as_str());
-    assert_eq!(hub_label, Some("mcp/amy"));
-    actor
-        .create_context_in_client_cwd_under(parent.context_id, label, performer, None, Some(&hub.to_hex()))
+    let argv = ["session", "attach", "--agent", "claude-code", "--session", session].map(String::from).to_vec();
+    let result = actor
+        .execute_kj_quiet(parent.context_id, argv)
         .await
-        .unwrap_or_else(|error| panic!("an mcp registration raises no ask and is not refused: {error}"))
-        .id
+        .unwrap_or_else(|error| panic!("an mcp session attach raises no ask and is not refused: {error}"));
+    assert_eq!(result.exit_code, 0, "{}", result.stderr);
+    let id = result.data.as_ref().and_then(|data| data["context_id"].as_str()).expect("attach names its context");
+    kaijutsu_types::ContextId::parse(id).unwrap()
 }
 
-/// Two non-root characters, `claude` and `bob`, register under amy's hub with
+/// Two non-root characters, `claude` and `bob`, bind sessions under amy's hub with
 /// no ask; each ends its own session with no ask, and neither archives the
 /// other's.
 #[test]
@@ -80,8 +79,8 @@ fn a_non_root_registration_lands_under_the_hub_and_archives_itself_with_no_ask()
         let claude = connect(addr, "claude", keys[0].2.clone()).await;
         let bob = connect(addr, "bob", keys[1].2.clone()).await;
 
-        let claude_session = register(&claude, "claude-session", "claude").await;
-        let bob_session = register(&bob, "bob-session", "bob").await;
+        let claude_session = register(&claude, "claude-session").await;
+        let bob_session = register(&bob, "bob-session").await;
 
         {
             let db = kernel.kernel_db.lock();
