@@ -228,18 +228,34 @@ impl RemoteState {
 
     /// Archive an ended session's context and its subagents' contexts, the
     /// children first so none is left live under an archived senpai, and
-    /// drop the bindings. Each archive is bounded by `timeout`. `Ok(None)`
-    /// when this connection never bound the session. The first failure is
-    /// returned after every archive has been tried.
+    /// drop the bindings. The kernel's bindings decide what is archived, so
+    /// children this connection never cached (after a reconnect) are not
+    /// stranded; the cache is the fallback only when the kernel cannot be
+    /// asked. Each archive is bounded by `timeout`. `Ok(None)` when the
+    /// session has no binding. The first failure is returned after every
+    /// archive has been tried.
     pub async fn archive_session(
         &self,
         agent: &str,
         session_id: &str,
         timeout: std::time::Duration,
     ) -> Result<Option<Bound>, String> {
-        let Some((top, subagents)) = self.forget(agent, session_id).await else { return Ok(None) };
+        let cached = self.forget(agent, session_id).await;
+        let read = match tokio::time::timeout(timeout, self.kernel_bindings(agent, session_id)).await {
+            Ok(read) => read,
+            Err(_) => Err("reading the session's bindings timed out".to_string()),
+        };
+        let (top, subagents) = match (read, cached.clone()) {
+            (Ok(Some(bindings)), _) => bindings,
+            (Ok(None), _) => return Ok(None),
+            (Err(e), Some((top, children))) => {
+                tracing::error!("{e}; archiving only what this connection cached");
+                (Some(top), children)
+            }
+            (Err(e), None) => return Err(format!("could not read the session's bindings: {e}")),
+        };
         let mut first_error = None;
-        for bound in subagents.iter().chain(std::iter::once(&top)) {
+        for bound in subagents.iter().chain(top.iter()) {
             let outcome = match tokio::time::timeout(timeout, self.actor.archive_context_from_parent(bound.context_id)).await {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(e)) => Err(format!("could not archive {} ({}): {e}", bound.label, bound.context_id.short())),
@@ -255,8 +271,38 @@ impl RemoteState {
         }
         match first_error {
             Some(e) => Err(e),
-            None => Ok(Some(top)),
+            None => Ok(top.or_else(|| cached.map(|(top, _)| top))),
         }
+    }
+
+    /// The session's live bindings as the kernel holds them: its top-level
+    /// context when live, and its live subagents'. `None` when the kernel
+    /// has no binding for the session.
+    async fn kernel_bindings(&self, agent: &str, session_id: &str) -> Result<Option<(Option<Bound>, Vec<Bound>)>, String> {
+        let contexts = self.actor.list_contexts().await.map_err(|e| format!("could not list contexts: {e}"))?;
+        let from = kaijutsu_client::choose_parent(self.parent.as_deref(), &contexts)?;
+        let argv = vec!["session".to_string(), "show".to_string(), format!("{agent}/{session_id}")];
+        let result = self.actor.execute_kj_quiet(from.context_id, argv).await.map_err(|e| format!("kj session show failed: {e}"))?;
+        if result.exit_code != 0 {
+            let detail = if result.stderr.trim().is_empty() { &result.stdout } else { &result.stderr };
+            if detail.contains("no binding") {
+                return Ok(None);
+            }
+            return Err(format!("kj session show refused: {}", detail.trim()));
+        }
+        let data = result.data.ok_or("kj session show succeeded without data")?;
+        let live = |v: &serde_json::Value| -> Result<Option<Bound>, String> {
+            if v.get("live").and_then(serde_json::Value::as_bool) != Some(true) {
+                return Ok(None);
+            }
+            Self::bound_from(v).map(Some).map_err(|e| e.message)
+        };
+        let top = live(&data)?;
+        let mut children = Vec::new();
+        for child in data.get("subagents").and_then(serde_json::Value::as_array).into_iter().flatten() {
+            children.extend(live(child)?);
+        }
+        Ok(Some((top, children)))
     }
 
     /// Run `kj session attach` for a top-level session from the parent
