@@ -70,3 +70,40 @@ fn a_session_attaches_to_one_context_across_calls_and_a_restart() {
         assert_eq!(contexts.iter().filter(|c| c.id == id(&first["context_id"])).count(), 1);
     });
 }
+
+/// `--host` stamps the origin host at creation, and both wire surfaces
+/// (`resolveContextLabel`, `listContexts`) carry it, durably. Falsified by
+/// dropping the stamp, a surface that omits the field, or in-memory storage.
+#[test]
+fn attach_host_is_read_back_on_the_wire_and_survives_a_restart() {
+    run_local(|| async {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().to_path_buf();
+        let server = start_state_dir_server(state_dir.clone()).await;
+
+        let (context_id, label) = {
+            let client = connect_client(server.addr).await;
+            let (kernel, _) = client.bind_kernel().await.unwrap();
+            let hosted = attach(&kernel, "wire-host-0001", &["--cwd", "/no/such/dir/proj", "--host", "zorak"]).await;
+            let unhosted = attach(&kernel, "wire-host-0002", &["--cwd", "/no/such/dir/proj"]).await;
+
+            let contexts = kernel.list_contexts().await.unwrap();
+            let listed = contexts.iter().find(|c| c.id == id(&hosted["context_id"])).expect("hosted context is listed");
+            assert_eq!(listed.origin_host.as_deref(), Some("zorak"));
+            let resolved = kernel.resolve_context_label(&listed.label).await.unwrap().expect("label resolves");
+            assert_eq!(resolved.origin_host.as_deref(), Some("zorak"));
+
+            let other = contexts.iter().find(|c| c.id == id(&unhosted["context_id"])).expect("unhosted context is listed");
+            assert_eq!(other.origin_host, None, "no --host means honest absence");
+            (listed.id, listed.label.clone())
+        };
+
+        server.stop().await;
+        let addr = start_server_with_state_dir(state_dir).await;
+        let client = connect_client(addr).await;
+        let (kernel, _) = client.bind_kernel().await.unwrap();
+        let resolved = kernel.resolve_context_label(&label).await.unwrap().expect("row survives the restart");
+        assert_eq!(resolved.id, context_id);
+        assert_eq!(resolved.origin_host.as_deref(), Some("zorak"));
+    });
+}

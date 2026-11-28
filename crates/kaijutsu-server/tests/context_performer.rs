@@ -1,11 +1,9 @@
 //! `contexts.performer` at creation (`docs/character.md`, "A context is
-//! played by a character" + slice 4's "`register_session` sets `performer`").
+//! played by a character" + slice 4's "`kj session attach` sets `performer`").
 //!
-//! `register_session` (kaijutsu-mcp) always reaches a fresh context through
-//! `createContext`, the same RPC every wire client uses — there is no
+//! Wire clients reach a fresh context through `createContext`; there is no
 //! MCP-specific creation path. These tests exercise `create_context_inner`
-//! (the RPC's shared recipe, `rpc.rs`) directly over the wire, the way
-//! `context_origin_host.rs` proves `setContextOriginHost` without an MCP
+//! (the RPC's shared recipe, `rpc.rs`) directly over the wire, without an MCP
 //! process in the loop.
 //!
 //! `performer` never rides the wire yet (no capnp field), so assertions read

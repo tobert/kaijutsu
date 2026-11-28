@@ -283,7 +283,7 @@ impl KernelBridge {
 
     /// Resolve-or-create a context for a label, then join it.
     ///
-    /// Upsert semantics lifted from `register_session`: a live context under
+    /// Upsert semantics: a live context under
     /// the label is *attached* (an ACP client reconnecting should land back in
     /// its conversation), a concluded or archived one is never resurrected —
     /// we take a fresh suffixed label instead — and an unknown label creates.

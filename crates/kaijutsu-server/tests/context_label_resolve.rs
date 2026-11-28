@@ -1,6 +1,6 @@
 //! `resolveContextLabel` (DB-driven label lookup) and the `joinContext`
 //! registry-heal it exists to support — server-side halves of the
-//! `register_session` upsert/attach fix.
+//! label upsert/attach decision its callers (tui, acp, cli, audio runtime) make.
 //!
 //! `join_context_heals_registry_for_an_archived_context_after_restart` below
 //! also narrows an earlier claim that an MCP-created context goes invisible
@@ -21,8 +21,7 @@ use common::*;
 
 /// `resolveContextLabel` must find a context by label straight from
 /// `KernelDb`, independent of whatever `listContexts`' registry currently
-/// holds — this is the lookup `register_session`'s upsert decision is built
-/// on.
+/// holds — this is the lookup an upsert/attach decision is built on.
 #[test]
 fn resolve_context_label_is_db_driven_not_registry_driven() {
     run_local(|| async {
@@ -69,7 +68,7 @@ fn resolve_context_label_reports_concluded_state() {
         assert_eq!(row.id, context_id);
         assert!(
             row.concluded_at.is_some(),
-            "resolve_context_label must surface concluded_at so register_session \
+            "resolve_context_label must surface concluded_at so a caller \
              knows not to attach"
         );
     });
@@ -263,5 +262,74 @@ fn join_context_heals_an_archived_context_whose_label_a_live_context_holds() {
             "the healed archived context must be visible to listContexts"
         );
         assert!(listed.iter().any(|c| c.id == live_id), "the live holder must stay listed");
+    });
+}
+
+/// `ContextHandleInfo.cwd` must round-trip through
+/// BOTH surfaces:
+/// `resolveContextLabel` (DB-driven, `write_context_row_to_handle_info`) and
+/// `listContexts` (registry-driven, the per-row loop in `list_contexts`).
+/// This is the regression guard for the ACP `session/list` fix
+/// (`crates/kaijutsu-acp`): `listContexts` used to carry no cwd at all,
+/// forcing a per-context `getContextCwd` RPC loop — one round trip per
+/// context.
+#[test]
+fn context_cwd_round_trips_through_resolve_context_label_and_list_contexts() {
+    run_local(|| async {
+        let addr = start_server().await;
+        let client = connect_client(addr).await;
+        let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
+
+        let context_id = create_context(&kernel, "cwd-wire-test").await.unwrap();
+
+        // Unset: honest absence on both surfaces.
+        let before = kernel
+            .resolve_context_label("cwd-wire-test")
+            .await
+            .unwrap()
+            .expect("just-created label must resolve");
+        assert_eq!(
+            before.cwd, None,
+            "a context nobody has run a shell command against yet must resolve with cwd = None"
+        );
+        let before_list = kernel.list_contexts().await.unwrap();
+        let before_found = before_list
+            .iter()
+            .find(|c| c.id == context_id)
+            .expect("just-created context must appear in listContexts");
+        assert_eq!(before_found.cwd, None);
+
+        // setContextCwd validates against the real filesystem, so this
+        // needs a directory that genuinely exists.
+        let tmp = tempfile::tempdir().unwrap();
+        let real_dir = tmp.path().canonicalize().unwrap();
+        kernel
+            .set_context_cwd(context_id, real_dir.to_str().unwrap())
+            .await
+            .unwrap();
+
+        let after = kernel
+            .resolve_context_label("cwd-wire-test")
+            .await
+            .unwrap()
+            .expect("label still resolves after the cwd is set");
+        assert_eq!(
+            after.cwd,
+            Some(real_dir.clone()),
+            "setContextCwd must be visible on the very next DB-driven read"
+        );
+
+        let after_list = kernel.list_contexts().await.unwrap();
+        let after_found = after_list
+            .iter()
+            .find(|c| c.id == context_id)
+            .expect("context must still appear in listContexts");
+        assert_eq!(
+            after_found.cwd,
+            Some(real_dir),
+            "listContexts must carry the same cwd resolveContextLabel does — \
+             a caller must never have to loop getContextCwd per context to \
+             learn what listContexts itself could have told it"
+        );
     });
 }

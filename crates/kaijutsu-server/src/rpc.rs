@@ -1966,8 +1966,7 @@ fn set_context_hud(mut info: context_handle_info::Builder<'_>, hud: &kaijutsu_ty
 /// fix, joining it after a restart was a hard failure here despite the
 /// context plainly existing. Healing
 /// here — the one place every attach/reconnect funnels through (the
-/// `joinContext` RPC handler, and via that RPC,
-/// `register_session`'s attach path) — fixes it generally: the join succeeds
+/// `joinContext` RPC handler) — fixes it generally: the join succeeds
 /// AND the now-re-registered context reappears in `listContexts` for
 /// everyone else.
 ///
@@ -5494,46 +5493,8 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
-    /// Set (or clear, on empty `originHost`) a context's advisory `origin_host`.
-    fn set_context_origin_host(
-        self: Rc<Self>,
-        params: kernel::SetContextOriginHostParams,
-        mut results: kernel::SetContextOriginHostResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let _trace_guard =
-            extract_rpc_trace(p.get_trace(), "set_context_origin_host").entered();
-        let context_id_bytes = pry!(p.get_context_id());
-        let context_id = pry!(
-            ContextId::try_from_slice(context_id_bytes)
-                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
-        );
-        let origin_host_raw = pry!(pry!(p.get_origin_host()).to_str()).to_owned();
-        let origin_host = if origin_host_raw.is_empty() {
-            None
-        } else {
-            Some(origin_host_raw.as_str())
-        };
-
-        let db = self.kernel.kernel_db.lock();
-        match db.set_origin_host(context_id, origin_host) {
-            Ok(()) => {
-                log::info!(
-                    "set_context_origin_host: context={} host={:?}",
-                    context_id.short(),
-                    origin_host
-                );
-                results.get().set_success(true);
-            }
-            Err(e) => {
-                results.get().set_success(false);
-                results.get().set_error(e.to_string());
-            }
-        }
-        Promise::ok(())
-    }
-
-    /// Reserve/author one block on behalf of a client (kernel sequences all blocks).
+    /// Author one block on behalf of a client that never sequences blocks
+    /// itself — the kernel is the sole sequencer.
     ///
     /// ToolCall blocks authored here start at the requested status (usually `running`)
     /// until [`Self::complete_block`] moves them to a terminal state. `principalId`

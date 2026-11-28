@@ -348,7 +348,7 @@ pub async fn start_state_dir_server(state_dir: std::path::PathBuf) -> StateDirSe
 
     // Unlike the other start_server* helpers, `state_dir` is caller-supplied
     // and may already carry state from an earlier boot (the restart
-    // simulation in `context_label_resolve.rs` and `context_origin_host.rs`
+    // simulation in `context_label_resolve.rs` and `agent_session_wire.rs`
     // calls this twice against the same directory). So the root character
     // and key are seeded directly into IT, not into the throwaway tempdir
     // `SshServerConfig::ephemeral` would otherwise create and discard.
