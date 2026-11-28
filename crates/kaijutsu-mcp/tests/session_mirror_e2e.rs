@@ -513,3 +513,41 @@ fn a_subagent_that_stops_without_a_message_still_closes() {
         );
     });
 }
+
+/// A plain `kj drift push` into the session's context reaches the agent in
+/// the next hook reply, once. It is written straight into the log, not
+/// queued, so the bridge reads it from its context's block events.
+/// Falsified by injecting only staged drifts, or by injecting one twice.
+#[test]
+fn an_immediate_drift_into_the_session_reaches_the_next_hook_reply_once() {
+    run_local(async {
+        let server = start_server().await;
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        assert_mirrored(&listener.handle_event(prompt(SID, "listening")).await);
+        let session = remote(&mcp).bound("claude-code", SID).await.unwrap();
+
+        let contexts = remote(&mcp).actor.list_contexts().await.unwrap();
+        let root = kaijutsu_client::choose_parent(None, &contexts).unwrap();
+        let pushed = remote(&mcp)
+            .actor
+            .execute_kj_quiet(root.context_id, ["drift", "push", &session.label, "look at the beat"].map(String::from).to_vec())
+            .await
+            .unwrap();
+        assert_eq!(pushed.exit_code, 0, "drift push: {} {}", pushed.stdout, pushed.stderr);
+
+        let mut delivered = String::new();
+        for _ in 0..100 {
+            delivered = note(&listener.handle_event(bash_after(SID)).await);
+            if delivered.contains("look at the beat") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(delivered.contains("look at the beat"), "the drift reaches the hook reply: {delivered:?}");
+        assert!(delivered.contains("[Drift from"), "named as a drift: {delivered:?}");
+        let again = note(&listener.handle_event(bash_after(SID)).await);
+        assert!(!again.contains("look at the beat"), "delivered once: {again:?}");
+    });
+}

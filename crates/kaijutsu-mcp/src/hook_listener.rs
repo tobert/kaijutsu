@@ -999,56 +999,42 @@ impl HookListener {
             return HookResponse::allow();
         }
 
-        let Some(ref remote) = self.remote else {
-            let local_drifts = self.subscriptions.drain_local_drifts(ctx_id);
-            if local_drifts.is_empty() {
-                return HookResponse::allow();
+        // Drift blocks written into the context (a plain `kj drift push`),
+        // collected from its block events.
+        let mut lines: Vec<String> = self
+            .subscriptions
+            .drain_local_drifts(ctx_id)
+            .iter()
+            .map(|d| {
+                let src = ContextId::parse(&d.source_ctx)
+                    .map(|id| id.short())
+                    .unwrap_or_else(|_| d.source_ctx.clone());
+                format!("[Drift from {src}]: {}", d.content)
+            })
+            .collect();
+
+        // Staged drifts (`kj drift push --stage`) still in the queue. Each is
+        // cancelled once taken, rather than a global flush that would deliver
+        // other contexts' drifts without notifying them.
+        if let Some(ref remote) = self.remote {
+            match remote.actor.drift_queue().await {
+                Ok(queue) => {
+                    for drift in queue.iter().filter(|d| d.target_ctx == ctx_id) {
+                        lines.push(format!("[Drift from {}]: {}", drift.source_ctx.short(), drift.content));
+                        if let Err(e) = remote.actor.drift_cancel(drift.id).await {
+                            tracing::warn!(drift_id = drift.id, "Failed to cancel consumed drift: {e}");
+                        }
+                    }
+                }
+                Err(e) => tracing::warn!("could not read the staged drift queue: {e}"),
             }
-            let context: String = local_drifts
-                .iter()
-                .map(|d| {
-                    let src = ContextId::parse(&d.source_ctx)
-                        .map(|id| id.short())
-                        .unwrap_or_else(|_| d.source_ctx.clone());
-                    format!("[Drift from {src}]: {}", d.content)
-                })
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            return HookResponse::allow_with_context(context);
-        };
+        }
 
-        // Check for drifts targeted at our context
-        let queue = match remote.actor.drift_queue().await {
-            Ok(q) => q,
-            Err(_) => return HookResponse::allow(),
-        };
-
-        let our_drifts: Vec<_> = queue.iter().filter(|d| d.target_ctx == ctx_id).collect();
-
-        if our_drifts.is_empty() {
+        if lines.is_empty() {
             return HookResponse::allow();
         }
-
-        // Build context string from drifts targeted at us
-        let context: String = our_drifts
-            .iter()
-            .map(|d| format!("[Drift from {}]: {}", d.source_ctx.short(), d.content))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-
-        // Cancel individual drifts we've consumed — avoids global flush which
-        // would silently deliver other contexts' drifts without notifying them.
-        for drift in &our_drifts {
-            if let Err(e) = remote.actor.drift_cancel(drift.id).await {
-                tracing::warn!(drift_id = drift.id, "Failed to cancel consumed drift: {e}");
-            }
-        }
-
-        tracing::info!(
-            count = our_drifts.len(),
-            "Injected drift context via hook response"
-        );
-
+        tracing::info!(count = lines.len(), "Injected drift context via hook response");
+        let context = lines.join("\n\n");
         HookResponse::allow_with_context(context)
     }
 }
