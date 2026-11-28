@@ -1,15 +1,7 @@
-//! Per-track beat phasors — the beat made visible.
+//! Per-track beat phasors driven by low-rate kernel beat references.
 //!
-//! Stance: *distribute tempo, not pulses* (`docs/midi.md`). The kernel ships
-//! low-rate beat references keyed by a track's **score context**; each becomes
-//! a local phasor here, and the pulse a client draws is derived from that
-//! phasor every frame. Nothing streams per-beat over the wire.
-//!
-//! [`WellBeats`] holds one phasor per rolling track and answers three
-//! questions a renderer asks: the beat envelope for one track
-//! ([`WellBeats::envelope`]), the raw beat position for scroll math that must
-//! freeze exactly when a track stops ([`WellBeats::beat_position`]), and the
-//! loudest envelope across every track ([`WellBeats::global_envelope`]).
+//! [`WellBeats`] holds one local phasor per rolling track's score context and
+//! provides the per-frame beat envelope, raw beat position, and global envelope.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -17,9 +9,7 @@ use std::time::{Duration, Instant};
 use kaijutsu_audio::{BeatRef, LocalBeat, Slew};
 use kaijutsu_types::ContextId;
 
-/// Beat-envelope decay: `exp(-DECAY × beat_fraction)` — 1.0 on the beat,
-/// ~0.08 by the half-beat. Sharp enough to read as a pulse, soft enough not
-/// to strobe. **Amy-tunable.**
+/// Beat-envelope decay: `exp(-DECAY × beat_fraction)` (1.0 on beat, ~0.08 at half-beat).
 const BEAT_ENVELOPE_DECAY: f64 = 5.0;
 
 /// Drop a phasor that hasn't seen a reference for this long. References
@@ -52,22 +42,11 @@ pub fn beat_envelope_at(frac: f64) -> f32 {
 impl WellBeats {
     /// Fold a wire reference into the phasor for `ctx` (anchoring on first).
     ///
-    /// `at` is the reference's own back-dated emission instant
-    /// (`BeatRef::backdated_at`) — what the phasor folds against, so a flood
-    /// of buffered refs settles at the newest ref's true position instead of
-    /// walking several beats at one shared receipt `now`. `received` is the
-    /// *actual* receipt instant, separate from `at`: it is what `last_ref`
-    /// (the [`Self::prune_stale`] liveness clock) stamps. These differ on
-    /// purpose — folding at a back-dated `at` can leave `at` seconds behind
-    /// `received` on a delivery flood, and stamping liveness from the
-    /// (older) `at` instead of the (fresher) `received` would let
-    /// `prune_stale` kill a phasor that is, in wall-clock reality, still
-    /// live (a sustained backlog of old-but-not-stale refs proves the track
-    /// is alive even while every individual ref reads a bit behind).
-    /// Returns the [`Slew`] report on an ongoing correction (the Slice 4
-    /// telemetry rider records it, `consumer=time_well`); `None` on the
-    /// anchoring first observe for this context (no prior phasor state to
-    /// report a slew against).
+    /// `at` is the back-dated emission instant (`BeatRef::backdated_at`) used
+    /// for phase alignment, while `received` is the wall-clock receipt instant
+    /// used for [`Self::prune_stale`] liveness (so a backlog of valid refs does
+    /// not get reaped as stale). Returns `Some(Slew)` on updates, `None` on
+    /// the initial anchor.
     pub fn observe(
         &mut self,
         ctx: ContextId,

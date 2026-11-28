@@ -1,30 +1,19 @@
 //! Shared enumerations for kernel persistence and context management.
-//!
-//! These are pure data types with no kernel dependencies — they live here
-//! so both the persistence layer (`KernelDb`) and the runtime (`DriftRouter`,
-//! `Kernel`) can use them without circular deps.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use strum::EnumString;
 
-// ============================================================================
-// ForkKind — how a context was forked from its parent
-// ============================================================================
-
 /// How a context was forked from its parent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default, EnumString)]
 #[serde(rename_all = "lowercase")]
 #[strum(ascii_case_insensitive)]
 pub enum ForkKind {
-    /// Deep copy of the parent's blocks, except unsent drafts, which stay
-    /// with the parent.
+    /// Deep copy of the parent's blocks, except unsent drafts.
     #[default]
     Full,
-    /// Selection-driven fork — a subset of the parent's blocks chosen by an
-    /// interval selection (`window` / `spawn` presets, or ad-hoc
-    /// `--include`/`--exclude` ranges). See `docs/fork-filters.md`.
+    /// Selection-driven fork (subset of parent's blocks via presets or include/exclude ranges).
     Filtered,
     /// Fork from a compaction boundary.
     Compact,
@@ -46,16 +35,10 @@ impl fmt::Display for ForkKind {
     }
 }
 
-// ============================================================================
-// ContextState — lifecycle phase of a context
-// ============================================================================
-
 /// Lifecycle phase of a context.
 ///
-/// Controls what operations are permitted. `Staging` contexts allow block
-/// curation (toggling `excluded`) but block LLM invocation. `Live` contexts
-/// are the normal operating mode. `Archived` is reserved for future use
-/// (the `archived_at` timestamp on `ContextRow` remains authoritative).
+/// `Staging` allows block curation (`excluded`) while blocking LLM calls.
+/// `Archived` is reserved (`archived_at` on `ContextRow` is authoritative).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default, EnumString)]
 #[serde(rename_all = "lowercase")]
 #[strum(ascii_case_insensitive)]
@@ -89,21 +72,9 @@ impl fmt::Display for ContextState {
     }
 }
 
-// ============================================================================
-// ToolFilter — retired in Phase 5 (D-54).
-// `ContextToolBinding` + `McpHookPhase::ListTools` subsume allow/deny semantics
-// at the instance+tool granularity operators actually care about. See
-// `docs/tool-system-redesign.md` §8 Phase 5 for the replacement.
-// ============================================================================
-
-// ============================================================================
-// DocKind — type of document content
-// ============================================================================
-
 /// Type of document content.
 ///
-/// Role distinctions (User/Model/System) stay at the block level via `Role` enum.
-/// This enum categorizes the document itself.
+/// Role distinctions (User/Model/System) stay at the block level via `Role`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default, EnumString)]
 #[serde(rename_all = "lowercase")]
 #[strum(ascii_case_insensitive)]
@@ -131,12 +102,7 @@ pub enum DocKind {
     )]
     #[serde(alias = "code", alias = "text", alias = "markdown", alias = "config")]
     File,
-    /// Symbolic link. Git-style: the single block's content *is* the link
-    /// target path; this kind is the authoritative "mode bit" that tells a
-    /// reader to follow rather than treat the content as a file body. No
-    /// backend creates one today — config/rc are ordinary host directories
-    /// (`docs/config-namespace.md`) — but the kind is a persisted enum and
-    /// stays for any document-backed mount that wants it.
+    /// Symbolic link (content is the link target path; persisted enum variant).
     #[strum(serialize = "symlink")]
     Symlink,
     /// Board topic document — flat chronological discussion inside a board
@@ -161,10 +127,6 @@ impl fmt::Display for DocKind {
         f.write_str(self.as_str())
     }
 }
-
-// ============================================================================
-// BoardWritePolicy — write/moderation policy for a board
-// ============================================================================
 
 /// Default write policy for a board (`docs/board.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default, EnumString)]
@@ -195,10 +157,6 @@ impl fmt::Display for BoardWritePolicy {
         f.write_str(self.as_str())
     }
 }
-
-// ============================================================================
-// TopicStatus — lifecycle status of a board topic
-// ============================================================================
 
 /// Lifecycle status of a board topic (`docs/board.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default, EnumString)]
@@ -232,10 +190,6 @@ impl fmt::Display for TopicStatus {
         f.write_str(self.as_str())
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {

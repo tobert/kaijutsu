@@ -56,9 +56,7 @@ mod shell_request_tests {
     }
 }
 
-// ============================================================================
 // Session Registration
-// ============================================================================
 
 /// Register this agent session and create a context.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -90,9 +88,7 @@ mod register_session_request_tests {
     }
 }
 
-// ============================================================================
 // Peer Coordination
-// ============================================================================
 
 /// Invoke a peer through the kernel.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

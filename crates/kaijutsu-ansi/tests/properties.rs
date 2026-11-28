@@ -1,9 +1,4 @@
-//! Properties of the `ansi-strip` projection.
-//!
-//! The chunk-boundary property is the one that catches *our* bugs: kaish output
-//! arrives in flushes and escape sequences straddle them, so "split anywhere ≡
-//! one shot" is the contract the kernel's background-exec hook leans on
-//! (`docs/ansi-and-beyond.md`, "Test ladder").
+//! Chunk-boundary equivalence and projection property tests for `kaijutsu-ansi`.
 
 use kaijutsu_ansi::{StripParser, strip};
 use kaijutsu_types::StyleSpan;

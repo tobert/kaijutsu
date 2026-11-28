@@ -316,15 +316,9 @@ fn a_manual_register_racing_startup_registration_joins_once() {
     });
 }
 
-/// A non-root character's session registers with no ask and lands under its
-/// root's hub with the root console as senpai. When Amy's gate layers ask
-/// before a create, the next session waits for her approval: the reply says
-/// the session is not joined and how to join, and once Amy allows the
-/// create, registering again with the same label joins the context the
-/// approved create made.
-///
-/// Falsified by dropping the gate's rule that a create under the MCP hub of
-/// the caller's lineage root needs no ask.
+/// A non-root session creates under its root's MCP hub without an ask; when
+/// root's gate layers ask on create, registration reports unjoined until
+/// approved and joins on retry.
 #[test]
 fn an_mcp_session_raises_no_ask_and_a_held_create_joins_after_approval() {
     run_local(async {

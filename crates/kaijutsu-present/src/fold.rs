@@ -1,15 +1,7 @@
-//! Which blocks fold, when, and what a folded block says.
+//! Block fold policy shared across clients (fold state is client-local).
 //!
-//! A fold is the viewer's own: each client keeps its fold state per block
-//! and never writes it to the kernel. This module is the rule both clients
-//! apply, so a conversation reads the same in a terminal and in the app
-//! (`docs/tui.md`, "Folds").
-//!
-//! A block that [`folds_when_followed`] renders whole while it is the
-//! newest thing in its context — reasoning is read as it streams — and
-//! folds to one line when the next block arrives. [`AutoFold`] makes that
-//! decision once per block; after it, only the viewer's toggle moves the
-//! fold.
+//! Blocks that [`folds_when_followed`] stay open while newest and fold once a
+//! later block arrives; [`AutoFold`] makes that decision once per block.
 
 use std::collections::HashSet;
 

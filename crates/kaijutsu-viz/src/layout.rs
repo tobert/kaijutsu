@@ -1,90 +1,26 @@
 //! Explicit ring-seat placement for the time-well context browser.
 //!
-//! # Architecture
+//! [`assign_ring_seats`] seats contexts across two rings of [`RING_SLOTS`]
+//! (10) seats plus an unseated `horizon` list:
+//! - [`Band::Active`] (ring 0): `promoted_at` set, ordered ascending.
+//! - [`Band::Recent`] (ring 1): up to 10 most-recently-active open contexts.
+//! - `horizon`: `demoted_at`, concluded, and overflow contexts.
 //!
-//! Ring membership is **explicit placement**, not derived idle-age banding.
-//! The idle-age scheme (`HOT_NOW_MILLIS`/`THIS_WEEK_MILLIS`/`THIRTY_DAYS_MILLIS`,
-//! the `running` override, and the conclude-demotes-one-band rule) lasted two
-//! days in live use and is superseded — see `docs/timewell.md`, "Ring
-//! membership becomes explicit." [`assign_ring_seats`] is the pure core: given
-//! every context's lifecycle stamps, it seats up to [`RING_SLOTS`] (10) ids
-//! per ring and returns everything left over as an unseated `horizon` list.
-//!
-//! **Two rings and a floor** (2026-08-01). The scheme was four rings until the
-//! well's rings were laid parallel to the room floor and funnel depth started
-//! mapping 1:1 onto world height: the two deepest rings landed *below* the
-//! floor, and the fix wasn't to lift them but to admit they were never worth
-//! the space. Demoted, concluded and overflow contexts are all the same thing
-//! to the eye — work you have pushed away — so they now share one destination:
-//! past the horizon.
-//!
-//! - **[`Band::Active`]** (ring 0, explicit) — `promoted_at` set. Ordered
-//!   `promoted_at` ascending (append order, so a seat holds its position for
-//!   as long as it's occupied — "stable seats"). The kernel enforces the
-//!   10-seat cap (`ACTIVE_RING_CAPACITY` in `kernel_db.rs`); this fn degrades
-//!   sanely if that invariant is ever violated (rule 2 below).
-//! - **[`Band::Recent`]** (ring 1, automatic) — the 10 most-recently-active
-//!   **non-concluded** contexts of the remaining ("auto") pool.
-//! - **event horizon** — everyone else: every `demoted_at` context, every
-//!   concluded one, and the auto pool's overflow past `Recent`'s ten seats.
-//!   No card entity, just an unseated id the caller renders as a "+N" count
-//!   on the horizon disc.
-//!
-//! This is presentation only. The kernel's placement verbs (`p`/`d`/`z`/`a`/
-//! `c`) and its stored `promoted_at`/`demoted_at`/`concluded_at` stamps are
-//! unchanged — `demoted_at` still means "explicitly pushed away," it simply
-//! no longer earns a ring of its own.
-//!
-//! There is no `now` parameter and no age math anywhere in this module —
-//! placement depends only on each context's own stamps and its rank among
-//! the others.
-//!
-//! This module previously also carried `CompactingBandLayout`, a pure polar
-//! layout engine built on `RadialBands` — deleted 2026-07-03 (no consumer
-//! since the 7.8 spiral superseded the ring layout; see `docs/timewell.md`,
-//! "Where we are" / "Dead code"). `RadialBands` (`crate::scales`) stays for
-//! now, unused by this module (the terracing in `kaijutsu-app`'s `card.rs`
-//! divides its own radius/depth envelope directly rather than going through
-//! it).
-//!
-//! # Fail-loud stance
-//!
-//! No silent clamping. Two invariants the kernel is expected to hold are
-//! checked with `debug_assert!` (compiled out in release, where the well
-//! degrades sanely instead of crashing live):
-//!
-//! 1. A context should never carry both `promoted_at` and `demoted_at` — the
-//!    kernel clears one when it sets the other. If it ever happens anyway,
-//!    demoted wins (rule 1 below is checked first, unconditionally) — which
-//!    now means the context goes to the horizon rather than taking a seat.
-//! 2. Ring 0 should never receive more than [`RING_SLOTS`] promotions (the
-//!    kernel enforces `ACTIVE_RING_CAPACITY`) — an overflow spills to the
-//!    horizon rather than silently dropping ids or growing the ring past its
-//!    10 seats.
-
-// ─── Band ────────────────────────────────────────────────────────────────────
+//! `debug_assert!` flags a context having both `promoted_at` and `demoted_at`
+//! (demoted wins in release) or >[`RING_SLOTS`] promotions (overflow spills
+//! to horizon in release).
 
 /// Which ring a context is seated on.
-///
-/// Declared top→down so the derived [`Ord`] (used nowhere load-bearing
-/// today, kept for free) agrees with [`Band::index`]. There is no band for
-/// the event horizon: a horizoned context has no seat and no card entity at
-/// all, so it is carried as [`WellPlacement::horizon`] rather than as a
-/// fourth-wall `Band` variant nothing could render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Band {
-    /// Ring 0, explicit: `promoted_at` set. The top ring (index 0).
+    /// Ring 0, explicit (`promoted_at` set).
     Active,
-    /// Ring 1, automatic: the most-recently-active non-concluded contexts.
-    /// The lower ring (index 1), just above the tabletop.
+    /// Ring 1, automatic (most-recently-active open contexts).
     Recent,
 }
 
 impl Band {
-    /// Numeric band index, top→down: `Active` = 0 (highest) … `Recent` = 1
-    /// (lowest ring that still seats cards). The single source `card.rs`'s
-    /// terracing and slot-order code key off — see `docs/timewell.md`, "The
-    /// bowl, revisited".
+    /// Numeric band index (`Active` = 0, `Recent` = 1).
     pub fn index(self) -> usize {
         match self {
             Band::Active => 0,
@@ -93,87 +29,41 @@ impl Band {
     }
 }
 
-/// Both bands, top→down. The single source for "walk every band in order"
-/// call sites (`card.rs`'s ring-seat/geometry code).
+/// Both bands, top-down, matching [`Band::index`].
 pub const ALL_BANDS: [Band; 2] = [Band::Active, Band::Recent];
 
-// ─── assign_ring_seats ──────────────────────────────────────────────────────
-
-/// Seats per ring. Ring 0's cap is **also** enforced kernel-side
-/// (`ACTIVE_RING_CAPACITY` in `kernel_db.rs`). The canonical value is
-/// `kaijutsu_types::RING_SLOTS` — this crate is deliberately zero-dep, so it
-/// carries its own literal; a unit test in `kaijutsu-app` (which sees both
-/// crates) pins the equality.
+/// Seats per ring (kept equal to `kaijutsu_types::RING_SLOTS`).
 pub const RING_SLOTS: usize = 10;
 
 /// Context descriptor used by [`assign_ring_seats`].
-///
-/// `Id` needs `Clone` (seat vectors own their ids), `Ord` (recency/timestamp
-/// tie-breaks — seating ranks contexts against each other, unlike the old
-/// per-context-only `assign_idle_band`), and `Debug` (fail-loud diagnostics).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextLifecycle<Id> {
-    /// Stable context identifier.
     pub id: Id,
-    /// Unix-millisecond creation time. Informational only — not read by
-    /// [`assign_ring_seats`]; kept so a caller that coalesces
-    /// `last_activity_at` to `created_at` for a never-touched context has
-    /// somewhere to carry it (see `card.rs::effective_activity`).
+    /// Unix-ms creation time (not read by `assign_ring_seats`; carried for callers).
     pub created_at: i64,
-    /// Unix-millisecond conclusion time, or `None` if still open. A concluded
-    /// context never competes for a seat at all — it goes straight past the
-    /// horizon (rule 3 on [`assign_ring_seats`]).
+    /// Unix-ms conclusion time; concluded contexts go to the horizon.
     pub concluded_at: Option<i64>,
-    /// Unix-millisecond timestamp of the most recent block activity — the
-    /// recency key for the auto pool (rule 3).
+    /// Unix-ms timestamp of most recent block activity (recency key for `Recent`).
     pub last_activity_at: i64,
-    /// Unix-millisecond explicit ring-0 promote, or `None`. Mutually
-    /// exclusive with `demoted_at` (see the module's fail-loud stance); ranks
-    /// [`Band::Active`] ascending (append order).
+    /// Unix-ms explicit ring-0 promote (ascending seat order).
     pub promoted_at: Option<i64>,
-    /// Unix-millisecond explicit push away from the rings, or `None`. Set →
-    /// straight past the horizon (rule 1 on [`assign_ring_seats`]); the
-    /// timestamp itself no longer orders anything, since the horizon is a
-    /// count, not a ring.
+    /// Unix-ms explicit push to the horizon (takes precedence over `promoted_at`).
     pub demoted_at: Option<i64>,
 }
 
-/// One ring per band ([`Band::index`]) plus everything past the horizon.
+/// One ring per band ([`Band::index`]) plus unseated horizon ids.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WellPlacement<Id> {
-    /// Each ring's seated ids, in seat order (seat 0 first), indexed by
-    /// [`Band::index`]. Never longer than [`RING_SLOTS`].
     pub rings: [Vec<Id>; 2],
-    /// Ids that take no seat — the event horizon: demoted, concluded, and
-    /// the auto pool's overflow. No order is promised; render as a "+N"
-    /// count on the horizon disc, never as cards.
     pub horizon: Vec<Id>,
 }
 
-/// Assign every context a ring seat (or the horizon), purely from each
-/// context's own lifecycle stamps and its rank among the others.
+/// Assign each context a ring seat or the horizon from its lifecycle stamps.
 ///
-/// Rules, in order:
-/// 1. **Demoted**: `demoted_at.is_some()` → straight past the horizon. No
-///    ring, no card, no ordering — an explicit push-away is a push *out of
-///    the rings*, and the horizon is a count.
-/// 2. **Active**: of what's left, `promoted_at.is_some()` → [`Band::Active`]
-///    candidates, ranked `promoted_at` ascending (id tiebreak) — append
-///    order, so a seat holds its position as long as it's occupied. The
-///    kernel caps this at [`RING_SLOTS`] (`ACTIVE_RING_CAPACITY`); if more
-///    somehow arrive, this fn still seats only the first [`RING_SLOTS`] and
-///    spills the rest to the horizon, `debug_assert`ing loud in dev (a kernel
-///    bug) while degrading sanely live.
-/// 3. **Auto pool** (the remainder — neither promoted nor demoted): ranked
-///    `last_activity_at` descending (id tiebreak). Non-concluded contexts
-///    compete for [`Band::Recent`]'s [`RING_SLOTS`] seats; everyone left over
-///    — every concluded context, plus any non-concluded overflow once those
-///    ten seats are full — goes past the horizon.
-///
-/// A context should never carry both `promoted_at` and `demoted_at` — the
-/// kernel clears one when it sets the other. `debug_assert`ed (fail loud in
-/// dev); if it ever happens anyway, demoted wins (rule 1 is checked first,
-/// unconditionally), so the row lands on the horizon rather than in ring 0.
+/// Precedence: `demoted_at` → horizon; `promoted_at` → [`Band::Active`]
+/// (ascending `promoted_at`, `id` tiebreak, capped at [`RING_SLOTS`]);
+/// remaining open contexts → [`Band::Recent`] (descending `last_activity_at`,
+/// `id` tiebreak, capped at [`RING_SLOTS`]); concluded and overflow → horizon.
 pub fn assign_ring_seats<Id>(contexts: &[ContextLifecycle<Id>]) -> WellPlacement<Id>
 where
     Id: Clone + std::fmt::Debug + Eq + Ord,
@@ -390,14 +280,6 @@ mod tests {
         assert_eq!(a, c, "seat order survives an arbitrary input shuffle");
     }
 
-    /// `#[should_panic]` documents the "fail loud in dev" half of rule 2: in a
-    /// debug build (which `cargo test` is), an active-ring overflow the kernel
-    /// should have prevented trips the `debug_assert` rather than silently
-    /// seating 11+ contexts. (In release, `debug_assert!` compiles out and the
-    /// fn instead seats the first `RING_SLOTS` and spills the rest — see
-    /// `active_orders_append_order_ascending_promoted_at` for the ordering
-    /// this degrade path reuses.) Gated to debug: under `--release` there is
-    /// no assert to trip, so the expected panic never fires.
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "ACTIVE_RING_CAPACITY")]
@@ -407,11 +289,6 @@ mod tests {
         assign_ring_seats(&contexts);
     }
 
-    /// The other documented invariant: a context should never carry both
-    /// stamps. `#[should_panic]` for the same "fail loud in dev" reason as
-    /// above; debug-gated for the same reason too. The release half —
-    /// demoted-wins with seat conservation — is
-    /// `props::both_stamps_degrades_to_demoted_wins_with_conservation`.
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "has both promoted_at and demoted_at set")]

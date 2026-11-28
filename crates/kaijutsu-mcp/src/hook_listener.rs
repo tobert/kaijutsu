@@ -28,17 +28,10 @@ use crate::hook_types::{
     short_session_suffix,
 };
 
-/// Connect timeout for the stale-socket sweep at serve startup
-/// (`sweep_stale_sockets`). A listening socket accepts near-instantly; this
-/// only bounds the worst case (e.g. a socket whose listener is wedged).
-/// **Probe tier**, same reasoning.
+/// Connect timeout for stale-socket sweep at startup.
 const SWEEP_CONNECT_TIMEOUT: Duration = tiers::PROBE;
 
-/// How long [`HookListener::bind_socket`] will wait for a `Live`/`Unknown`
-/// socket path to clear before giving up. Successive `kaijutsu-mcp`
-/// processes under one hosting-process PID compute the same socket path, so
-/// a predecessor still finishing its own shutdown reads as `Live` for a
-/// moment — a clean shutdown finishes well under this window.
+/// How long [`HookListener::bind_socket`] waits for a `Live`/`Unknown` socket path to clear.
 const BIND_RETRY_WINDOW: Duration = Duration::from_secs(10);
 
 /// Poll interval while `bind_socket` waits out a `Live`/`Unknown` path.
@@ -47,24 +40,11 @@ const BIND_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 /// Maximum size of a block's content created from hook events.
 const DEFAULT_MAX_BLOCK_SIZE: usize = 4096;
 
-/// Bound on the `kj context archive` [`HookListener::archive_if_session_ended`] runs
-/// at process shutdown. Not on the hook critical path — the hosting process
-/// is already exiting — but still bounded so a wedged kernel connection
-/// cannot hang that exit indefinitely. [`tiers::REQUEST`]: "a single call
-/// that may do real work."
+/// Timeout for `kj context archive` at process shutdown so a wedged kernel cannot hang exit.
 const ARCHIVE_ON_SHUTDOWN_TIMEOUT: Duration = tiers::REQUEST;
 
-/// Run the hook's work under `budget`, degrading to a permissive response if
-/// it overruns.
-///
-/// Extracted from `handle_connection` so the *degraded* branch is reachable
-/// from a test — it is the branch that only fires when something is already
-/// wrong, which is exactly the kind that rots untested.
-///
-/// On overrun the caller is told, in `context`, that the event may not have
-/// been recorded. Saying so beats both alternatives: going silent would let a
-/// missing block look like a normal turn, and denying would block the user's
-/// action over an ambient mirror.
+/// Run hook work under `budget`, returning a permissive response with a
+/// warning in `context` on overrun so the user's action is not blocked.
 async fn with_hook_budget<F>(budget: Duration, event_name: &str, work: F) -> HookResponse
 where
     F: std::future::Future<Output = HookResponse>,
@@ -87,25 +67,10 @@ where
     }
 }
 
-/// Guarantees a reserved `ToolCall` reaches a terminal state even if the task
-/// authoring it is **cancelled** partway through.
+/// Ensures a reserved `ToolCall` reaches `Status::Error` if the authoring task
+/// is cancelled (e.g. dropped by `tokio::time::timeout` in [`with_hook_budget`]).
 ///
-/// Reserve-then-flow leaves a liveness residue: between `authorBlock(call)`
-/// and `completeBlock`, the call sits at `Running` with its completion still
-/// in the future. `insert_tool_blocks` handles the *error* form of that
-/// (a failed result still completes the call at `Error`), but not the
-/// *cancellation* form — and cancellation is not hypothetical here.
-/// [`with_hook_budget`] is `tokio::time::timeout`, which DROPS the future
-/// when the budget expires. A drop landing between those two RPCs means the
-/// completion code simply never runs, and the block stays `Running` forever.
-/// That is precisely the state slice 3 argued was legitimate *because it is
-/// transient*; a leaked one is a lie in the log.
-///
-/// So the completion is attached to the reservation's lifetime rather than to
-/// the code path. Dropping while armed spawns a detached `completeBlock` at
-/// `Error`, which outlives the cancelled task. `disarm` is called only after
-/// an explicit completion has actually succeeded — if it failed, the guard
-/// stays armed and gets one more best-effort attempt on the way out.
+/// Call [`Self::disarm`] after explicit completion succeeds.
 struct CallReservation {
     actor: ActorHandle,
     context_id: ContextId,
@@ -145,10 +110,7 @@ impl Drop for CallReservation {
 
 /// Hook listener — receives events over a Unix socket and writes kernel blocks.
 pub struct HookListener {
-    /// Local-mode block store (in-process). `None` in remote mode, where blocks
-    /// are authored by RPC through `RemoteState`'s actor — this process holds
-    /// no replica of anything. (It once pushed into a local `SyncedDocument`;
-    /// that path is gone, and so is the RPC it pushed through.)
+    /// Local-mode block store (`None` in remote mode, which authors over RPC).
     local_store: Option<SharedBlockStore>,
     /// Shared context ID — updated by register_session (None until then).
     shared_context_id: Arc<Mutex<Option<ContextId>>>,
@@ -158,25 +120,14 @@ pub struct HookListener {
     remote: Option<RemoteState>,
     /// Max content size per block.
     max_block_size: usize,
-    /// The session this listener serves: set at startup from the host's
-    /// environment when it supplies one, otherwise by the first hook event
-    /// that names it. See [`should_adopt_session_id`].
+    /// The session this listener serves (from startup env or first hook event).
     session_id: Arc<Mutex<Option<String>>>,
     /// Shared hosting-agent name — bootstrapped from hook event `source` when
     /// startup detection could not identify the MCP host.
     agent_name: Arc<Mutex<Option<String>>>,
-    /// Remote-only: the auto-register label's stable prefix
-    /// (`auto_register_base` in `main.rs` — repo name, no launch
-    /// timestamp), present only when the initial join used a placeholder
-    /// label (session id wasn't known at register time). The first hook
-    /// event that carries a `session_id` consumes it via `Mutex::take` and
-    /// stabilizes onto `{base}-{sid8}` (`maybe_stabilize_label`) — `Some`
-    /// means stabilization is still pending, `None` means it already
-    /// happened or was never needed (manual `register_session`, local
-    /// mode). Deliberately NOT gated to `session.start`: that event never
-    /// fires again on a same-session MCP relaunch (`/mcp reconnect`, a
-    /// kernel restart that killed the process) — exactly the case this
-    /// exists to fix.
+    /// Remote-only: auto-register label prefix consumed on the first hook event
+    /// carrying a `session_id` to stabilize `{base}-{sid8}`. Not gated to
+    /// `session.start` because `/mcp reconnect` does not re-emit `session.start`.
     pending_label_base: Mutex<Option<String>>,
     /// A `session.end` recorded for this listener's own session
     /// ([`should_record_session_end`]), not yet confirmed by process exit.
@@ -638,45 +589,11 @@ impl HookListener {
                     author_error.get_or_insert(e);
                 }
 
-                // Record the end — but do NOT archive yet, and only when this
-                // event really belongs to the session we serve. A
-                // `session.end` hook event can fire while the hosting
-                // process keeps right on running (observed live:
-                // `docs/issues.md`, "A `session.end` hook archived a live
-                // session's context"); archiving on the event alone trapped
-                // that still-running session on a dead context —
-                // `register_session` answered `already_registered` with the
-                // archived id, `shell` was refused, and only `/mcp` (a fresh
-                // process) recovered. `archive_if_session_ended`, called once
-                // stdio actually closes, performs the real archive; any later
-                // hook event clears this recording (see the top of this
-                // function). `should_record_session_end` also requires the
-                // event's session id to match the one this listener serves.
-                // Ordering matters: the "Session ended" block above is
-                // written first so the record is complete before archiving
-                // can ever freeze it.
-                //
-                // Archiving — not concluding. `list_active_contexts` filters on
-                // `archived_at IS NULL` only, and `conclude_context` never
-                // touches `archived_at`, so concluding would leave the label
-                // still competing for resolution and fix nothing. Archive is
-                // also not "trash": archived contexts are retained work, kept
-                // for referential integrity, later search, and research. It
-                // frees the *name*, not the content.
-                //
-                // The name is deliberately left as-is (no rename, no suffix) —
-                // the label leaves the active set intact so it stays meaningful
-                // to the indexing work this is feeding.
-                //
-                // Why this matters: without it, `cc-*` contexts accumulate
-                // forever and drift addressing degrades without bound. Drift
-                // resolves label *prefixes*, so once many contexts share
-                // `cc-<project>`, that prefix resolves to nothing usable.
-                //
-                // A session that keeps going after this (e.g. `/clear`
-                // re-keying a live process) is safe: `register_session` never
-                // resurrects an archived context, it mints a fresh
-                // suffixed-label one.
+                // Record the end without archiving yet: `session.end` can fire
+                // while the host keeps running (e.g. `/clear`). Actual archive
+                // runs in `archive_if_session_ended` on stdio close if no later
+                // hook event cleared `session_end_recorded`. Keeping the label
+                // intact preserves indexing while freeing the active name.
                 if self.remote.is_some()
                     && let Some(ctx_id) = self.context_id()
                 {
@@ -992,17 +909,8 @@ impl HookListener {
         };
         let principal = self.author_principal();
 
-        // Reserve, then flow. Three RPCs rather than one, deliberately: the
-        // call is reserved at Running, the result arrives parented to it,
-        // and only then does the call move to its terminal state.
-        //
-        // A `tool.after` hook already knows the outcome, so we could author
-        // the call straight to Done and save a round trip on a path that
-        // answers inside `tiers::HOOK_PATH`. We don't, because of what a
-        // reader sees BETWEEN the two writes: a Done ToolCall with no result
-        // yet looks like the result was lost, while a Running one reads as
-        // exactly what it is. Both intermediate states are transient; only
-        // one of them is honest.
+        // Reserve at Running, attach result, then complete so live readers
+        // never see a Done ToolCall with no result yet.
         let call_id = match remote
             .actor
             .author_block(AuthorBlock::tool_call(
@@ -1740,10 +1648,7 @@ mod tests {
 
     use crate::hook_types::ToolInfo;
 
-    /// The hook must answer before Claude Code gives up. When the work
-    /// overruns, the response is permissive and *says so* — a silently
-    /// missing block would look like an ordinary turn, and denying would
-    /// block the user's action over a mirror that is ambient by design.
+    /// Budget overrun returns a permissive response with a visible warning.
     #[tokio::test]
     async fn hook_budget_degrades_to_a_permissive_response_and_explains() {
         let never = std::future::pending::<HookResponse>();

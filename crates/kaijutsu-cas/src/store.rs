@@ -298,10 +298,8 @@ impl FileStore {
         Ok(())
     }
 
-    /// Open a streaming writer: incremental BLAKE3 hashing while chunks land
-    /// in `staging/`, atomic rename into `objects/` at
-    /// [`StreamingWriter::finalize`] — never a buffered re-hash pass. The
-    /// pump's `cas put` sink (`docs/slash-r.md` slice 0).
+    /// Open a streaming writer with incremental BLAKE3 hashing into `staging/`
+    /// and atomic rename into `objects/` on [`StreamingWriter::finalize`].
     pub fn create_streaming_writer(
         &self,
         mime_type: impl Into<String>,
@@ -843,10 +841,7 @@ mod tests {
         files
     }
 
-    // ========================================================================
-    // StreamingWriter — incremental hashing, atomic finalize, active
-    // drop-cleanup (`docs/slash-r.md` slice 0).
-    // ========================================================================
+    // StreamingWriter: incremental hashing, atomic finalize, drop cleanup.
 
     #[test]
     fn streaming_writer_matches_oneshot_hash_and_leaves_no_residue() {

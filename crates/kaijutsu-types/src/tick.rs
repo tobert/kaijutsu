@@ -1,18 +1,9 @@
 //! Logical timeline coordinates: [`Tick`] (position) and [`TickDelta`] (duration).
 //!
-//! This is the point-vs-vector (affine) distinction — the same one `std::time`
-//! draws between `Instant` and `Duration` — applied to logical timeline
-//! positions. [`Tick`] is an absolute position; [`TickDelta`] is a signed offset
-//! between two positions. Adding two positions (`Tick + Tick`) is a *compile
-//! error* by design: there is no `Add<Tick> for Tick` impl, exactly as
-//! `Instant + Instant` is rejected.
-//!
-//! The coordinate carries **no wall-clock**. Mapping `Tick ↔ wall-clock` is a
-//! separate domain bound at the driver/PPQ boundary (PPQ + tempo + epoch) — see
-//! `docs/hyoushigi.md`. Both newtypes wrap `i64`: [`Tick`] is monotone and
-//! ordered (the write barrier asks "is this behind the commit point?"), while
-//! [`TickDelta`] is signed because an emitted cell may append to the *past*, so
-//! `earlier − later` is legitimately negative.
+//! Affine point-vs-vector distinction (`Instant` vs `Duration`): [`Tick`] is
+//! a monotone absolute position (`Tick + Tick` is absent at compile time), and
+//! [`TickDelta`] is a signed offset. Carries no wall-clock; mapping `Tick ↔ wall-clock`
+//! happens at the driver/PPQ boundary.
 
 use serde::{Deserialize, Serialize};
 use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
@@ -84,8 +75,7 @@ impl TickDelta {
 //   TickDelta × i64       → TickDelta   (and i64 × TickDelta)
 //   −TickDelta            → TickDelta
 //
-// Deliberately *absent*: `Add<Tick> for Tick` and any `i64`-on-`Tick` op.
-// Adding two positions is meaningless; the compile-fail tests pin that.
+// Absent: `Add<Tick> for Tick` and any `i64`-on-`Tick` op (pinned by compile-fail tests).
 
 impl Add<TickDelta> for Tick {
     type Output = Tick;

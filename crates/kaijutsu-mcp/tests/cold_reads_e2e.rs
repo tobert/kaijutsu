@@ -1,30 +1,6 @@
-//! The cold readers (prompts, resources, completions) moved off
-//! `RemoteState.synced` (the event-fed mirror that existed at the time)
-//! onto authoritative server RPCs. This
-//! suite was written to prove it the only way that actually distinguishes
-//! "reads the server" from "reads a cache that usually agrees with the
-//! server": kill this process's event listener FIRST (so a mirror, if one
-//! existed, could never observe what comes next), author a block straight
-//! to the server over a *second*, independent connection, then call the
-//! real prompt handlers and assert they see it anyway. It was verified to
-//! fail against the pre-migration code (which read `with_doc`/
-//! `remote.synced` at both these sites) before that migration landed.
-//!
-//! **The mirror itself is gone now** (slice 4 of the same doc deleted
-//! `RemoteState.synced` entirely — there is no client-side replica left in
-//! this crate to regress to). So these tests can no longer catch "silently
-//! fell back to the mirror" — that failure mode no longer has a mechanism to
-//! fail through. What they guard today: the end-to-end read surface
-//! (`search_context`, `analyze_document`) against a real server over a real
-//! SSH connection, which this crate otherwise has no coverage for, and —
-//! because the event listener is killed before the read — that reading still
-//! works with the listener dead, so nobody can reintroduce a client-side
-//! cache and have these tests stay green while it silently disagrees with
-//! the server.
-//!
-//! Mirrors the ephemeral-SSH-server harness in `tests/hook_remote_e2e.rs`
-//! and `tests/e2e_shell.rs` (each file duplicates it rather than sharing —
-//! existing convention in this crate, see those files' own harness blocks).
+//! End-to-end tests for cold reads (`search_context`, `analyze_document`)
+//! over SSH: kills the event listener first, authors blocks via a second
+//! connection, and verifies cold readers query the server directly.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -188,13 +164,8 @@ fn search_context_reads_the_server_with_the_event_listener_dead() {
             .await
             .expect("search_context must succeed");
         let text = prompt_text(&result);
-        // NOT `text.contains(marker)` — the "# Search Results for: `<query>`"
-        // header echoes the query verbatim regardless of whether anything
-        // matched, which would make that check pass even on zero results
-        // (caught by deliberately breaking `context_blocks` during this
-        // test's own development — see this file's module doc). Assert on
-        // the rendered match line instead, which only appears for an actual
-        // hit, and rule out the "no matches" branch explicitly.
+        // Assert on the rendered match line (`>>> ... <<<`), not bare
+        // `text.contains(marker)`, because the header echoes `<query>` verbatim.
         assert!(
             !text.contains("No matches found"),
             "search_context found no matches at all — got:\n{text}"
@@ -230,13 +201,7 @@ fn analyze_document_reads_the_server_with_the_event_listener_dead() {
             panic!("expected Remote backend");
         };
 
-        // Baseline version, straight from the server, before the mutations
-        // this process's dead event listener will never see. Read via both
-        // RPCs the projected `get_context_version` is meant to agree with.
-        // `get_context_sync` (the storage-engine-oplog RPC this cross-check used
-        // to read against) was deleted in the 2026-08-15 wire flag day
-        // (docs/change-feed.md); `get_blocks_versioned` reads the same
-        // single-guard version, without an oplog decode anywhere.
+        // Baseline version via both `get_blocks_versioned` and `get_context_version`.
         let (_, before_sync_version) = remote
             .actor
             .get_blocks_versioned(context_id, BlockQuery::All)

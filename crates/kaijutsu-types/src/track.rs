@@ -1,9 +1,4 @@
-//! [`TrackId`] — stable lane identity on a timeline (DAW sense).
-//!
-//! A **track** is where a clip lives, not who recorded it. The track persists
-//! while players come and go; `BlockId.principal_id` separately records who
-//! played. "Voice" is reserved for ABC `V:`; "lane" is reserved for in-track
-//! automation. See `docs/chameleon.md` and the FORK 1 design.
+//! [`TrackId`] — stable lane identity on a timeline (orthogonal to `BlockId.principal_id`).
 
 use serde::{Deserialize, Serialize};
 

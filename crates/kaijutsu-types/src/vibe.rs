@@ -1,6 +1,6 @@
-//! Operational weather glyphs and live HUD telemetry types (`docs/tui.md`).
+//! Operational weather glyphs and live HUD telemetry types.
 //!
-//! Maps the `vibe` choice options (`/config/kernel/council/vibe.json`) to
+//! Maps `vibe` choice options (`/config/kernel/council/vibe.json`) to
 //! two-cell emoji glyphs with `Emoji_Presentation` (no `U+FE0F` variation
 //! selectors, so terminal and `unicode-width` cell counts agree) and formats
 //! probability distributions and token entropies for the TUI HUD.
@@ -75,7 +75,7 @@ pub fn format_entropy_spark(entropies: &[f32], max_bars: usize) -> Option<String
     Some(out)
 }
 
-/// Live HUD telemetry and posture for one context (`docs/tui.md`).
+/// Live HUD telemetry and posture for one context.
 ///
 /// Carried on `ContextHandleInfo` so the TUI's separator strip and status row
 /// render council telemetry, gate activity, refusal holds, and posture without

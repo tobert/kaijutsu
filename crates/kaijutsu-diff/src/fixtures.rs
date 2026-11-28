@@ -1,18 +1,6 @@
-//! Paths to the golden fixtures — the shared dialect authority.
-//!
-//! The fixture files live in this crate (`crates/kaijutsu-diff/fixtures/`) so
-//! that kernel and app tests reference the *same* bytes this crate's parser is
-//! tested against. Two sides inventing divergent dialects is the failure mode
-//! this module exists to prevent; add a dev-dependency on `kaijutsu-diff` and
-//! read them through [`path`] rather than copying text into a test.
-//!
-//! Three directories:
-//!
-//! - `canonical/` — exactly what [`crate::format`] emits. `format(parse(t)) == t`.
-//! - `external/` — valid input in the accepted dialect that is *not* canonical
-//!   (git `index` lines, `diff -u` timestamps, `,1` counts spelled out).
-//!   Canonicalization is idempotent on these, not identity.
-//! - `invalid/` — must produce a [`crate::DiffError`]. Never a partial model.
+//! Paths to the golden fixtures (`crates/kaijutsu-diff/fixtures/`):
+//! `canonical/` (exact formatter output), `external/` (valid non-canonical
+//! input), and `invalid/` (must return [`crate::DiffError`]).
 
 use std::path::{Path, PathBuf};
 

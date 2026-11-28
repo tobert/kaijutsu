@@ -1,35 +1,12 @@
-//! Hunk-aware projection: fitting a diff into a budget without lying about it.
+//! Whole-hunk truncation for byte and line budgets.
 //!
-//! # The contract
-//!
-//! 1. **Cuts land on whole-hunk boundaries.** Never mid-hunk, never mid-line.
-//!    A hunk cut in half still carries a plausible `@@` header with a line
-//!    count that no longer matches its body — a patch that looks real and
-//!    applies wrong.
-//! 2. **The result is marked incomplete.** [`crate::DiffModel::truncated`] is
-//!    set, and [`crate::format`] writes the
-//!    [`crate::TRUNCATION_MARKER_PREFIX`] line ahead of everything else.
-//! 3. **A file whose hunks were all dropped is dropped entirely.** A bare file
-//!    header with no hunks means "renamed, contents identical" in this dialect;
-//!    emitting one for a file we simply ran out of room for would be a lie of a
-//!    different kind.
-//! 4. **Truncating an already-truncated model accumulates the counts.** The
-//!    marker always reports the total distance from the complete diff.
-//!
-//! The budget itself is the caller's: [`crate::limits`] names the render and
-//! hydration ceilings, but only the caller knows which one applies.
+//! Cuts land on whole-hunk boundaries, drops files that lose all hunks, sets
+//! [`DiffModel::truncated`], and accumulates counts across repeated truncations.
 
 use crate::format::{format, format_file, format_hunk};
 use crate::model::{DiffModel, FileDiff, Hunk, Truncation};
 
-/// Bytes the truncation marker for `model` can possibly need, including its
-/// newline.
-///
-/// Computed, not estimated. The omitted counts can never exceed what the model
-/// actually holds (plus whatever a previous truncation already dropped), so
-/// formatting the marker at those maxima gives a true upper bound — and a
-/// bound is what the "never exceeds its budget" guarantee needs. A fixed
-/// constant would have been a guess that large counts could quietly outgrow.
+/// Exact upper bound on the bytes needed for `model`'s truncation marker (including newline).
 fn marker_reserve_bytes(model: &DiffModel) -> usize {
     let prior = model.truncated.unwrap_or_default();
     let worst = Truncation {
@@ -43,18 +20,10 @@ fn marker_reserve_bytes(model: &DiffModel) -> usize {
 
 /// Project `model` down to at most `budget` bytes of formatted output.
 ///
-/// Returns `model` unchanged (clone) when it already fits.
-///
-/// # The one budget that cannot be honored
-///
-/// A budget smaller than the truncation marker itself has no honest answer:
-/// the marker is the floor, because output that omits it would claim to be a
-/// complete patch. Such a budget returns just the marker and therefore exceeds
-/// the number asked for. Every budget at or above
-/// [`crate::limits::MAX_HYDRATION_BYTES`] is far past that floor.
+/// Note: if `budget` is smaller than the truncation marker itself, the returned
+/// model still carries the marker and exceeds `budget`.
 pub fn truncate_to_bytes(model: &DiffModel, budget: usize) -> DiffModel {
-    // Checked against the *real* formatted size, so a model that fits exactly
-    // is never truncated merely to make room for a marker it will not need.
+    // Check formatted size first so an exact fit does not reserve marker bytes.
     if format(model).len() <= budget {
         return model.clone();
     }
@@ -78,11 +47,7 @@ pub fn truncate_to_bytes(model: &DiffModel, budget: usize) -> DiffModel {
     )
 }
 
-/// Project `model` down to at most `budget` diff body lines.
-///
-/// File headers are free in this accounting — the budget is about how much a
-/// reader (or a viewport) has to take in, and headers are the part that makes
-/// the rest legible.
+/// Project `model` down to at most `budget` diff body lines (file headers are free).
 pub fn truncate_to_lines(model: &DiffModel, budget: usize) -> DiffModel {
     if model.line_count() <= budget {
         return model.clone();

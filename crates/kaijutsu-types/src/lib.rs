@@ -85,52 +85,19 @@ pub const SSH_RPC_SUBSYSTEM: &str = "kaijutsu-rpc";
 /// Standard SSH name so off-the-shelf clients (`sftp`, `sshfs`) work too.
 pub const SSH_SFTP_SUBSYSTEM: &str = "sftp";
 
-/// SSH subsystem name for a client-offered share session — the **reverse**
-/// of [`SSH_SFTP_SUBSYSTEM`] (`docs/slash-r.md`). SSH subsystem requests only
-/// travel client→server, so the client must still open the channel — but
-/// once open, the **roles swap**: the client speaks the SFTP *server* role
-/// (serving its local directories) and the kernel speaks the *client* role,
-/// reading them. Kept as its own name (not reusing `"sftp"`) because that
-/// name is already taken with the opposite meaning by the kernel's forward
-/// adapter (`kaijutsu-server/src/sftp.rs`) on the same dispatch scaffold.
+/// SSH subsystem name for a client-offered share session (reverse SFTP: client
+/// opens the channel, then serves local directories while the kernel acts as client).
 pub const SSH_SHARE_SUBSYSTEM: &str = "kaijutsu-share";
 
-/// Wire protocol version, exchanged in `bindKernel` (`kaijutsu.capnp`) — the
-/// handshake seam every client hits before anything else. Client and kernel
-/// must agree exactly; a mismatch is refused loudly rather than tolerated.
+/// Wire protocol version exchanged in `bindKernel` (`kaijutsu.capnp`).
 ///
-/// **Bump this on any change an older client cannot correctly ignore**:
-/// retiring a method, changing a method's meaning, or changing the semantics
-/// of an existing field. Appending a new field or a new method is additive
-/// and does NOT require a bump — capnp already handles that compatibly.
-///
-/// Concrete receipt for why this exists: retiring `subscribePermissionEvents
-/// @93` (→ `retired93 @93 ()`) was exactly the kind of change that needed a
-/// bump. It shipped without one — a stale `target/debug/kaijutsu-acp` build
-/// artifact kept running against a rebuilt kernel, silently missing the
-/// permission-approval feature instead of failing, and cost a morning to
-/// diagnose.
-///
-/// Version 4: `AskDetail.toolCallBlockId @5` went unset and
-/// `AskSummary.toolCallBlockId @12` carries the call; a version 3 client
-/// would read every ask as raised by no tool call, and an ACP client would
-/// attach no permission prompt to its call.
-///
-/// Starts at 1. 0 is reserved as the "old client that predates this field"
-/// sentinel (capnp's struct default for an unset `UInt32`) and must never be
-/// a real version.
+/// Bump on any breaking change (retiring a method, changing method/field
+/// semantics). Additive fields/methods do not require a bump. `0` is reserved
+/// for pre-versioned clients.
 pub const WIRE_VERSION: u32 = 4;
 
-/// Build the human-facing diagnosis for a `bindKernel` [`WIRE_VERSION`]
-/// mismatch — names both sides and points the remedy at whichever one is
-/// actually stale (the lower version), never the side that's already
-/// correct. Shared by the kernel's refusal (`kaijutsu-server::rpc::bind_kernel`)
-/// and the client's symmetric check (`kaijutsu-client::rpc::RpcClient::bind_kernel`)
-/// so both directions of mismatch use identical wording and neither call
-/// site can independently drift into blaming the wrong side.
-///
-/// Callers must only invoke this when `client_version != kernel_version`;
-/// equal versions are not a mismatch and have nothing to diagnose.
+/// Human-facing diagnosis for a `bindKernel` [`WIRE_VERSION`] mismatch
+/// (caller must ensure `client_version != kernel_version`).
 pub fn wire_version_mismatch_message(client_version: u32, kernel_version: u32) -> String {
     debug_assert_ne!(
         client_version, kernel_version,

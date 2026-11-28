@@ -1,5 +1,4 @@
-//! Editor-session values shared by the vi engine, the kernel, the wire, and
-//! the renderers. See `docs/vi.md`, "Selection rects".
+//! Editor-session values shared by the vi engine, kernel, wire, and renderers.
 
 use std::ops::Range;
 
@@ -39,9 +38,7 @@ impl EditorSelection {
     }
 }
 
-/// How a register's text puts: `p` puts charwise text inside a line,
-/// linewise text on its own lines below the cursor, and blockwise text as a
-/// column. Vim's register type; see `docs/vi.md`, "Registers".
+/// Vim register shape for `p` placement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RegisterShape {
@@ -72,10 +69,7 @@ pub enum RegisterWriteKind {
     Named(char),
 }
 
-/// One write an editor made to its text registers. Another store applies it
-/// with the same put, so two stores that apply the same writes in the same
-/// order hold the same text registers. See `docs/vi.md`, "A kernel-owned
-/// register store".
+/// One write an editor made to its text registers, replayed by other stores to stay in sync.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterWrite {
     pub kind: RegisterWriteKind,
@@ -105,10 +99,7 @@ pub struct RegisterText {
     pub shape: RegisterShape,
 }
 
-/// The status-line label for the current file's place in an editor session's
-/// argument list: `"(2 of 5)"` for the second of five files, from a 0-based
-/// `index`. `None` when the list holds one file: a single file shows no
-/// position. See `docs/vi.md`, "The argument list".
+/// Status-line label for the current file in an arg list (`"(2 of 5)"`), or `None` for single-file lists.
 pub fn arg_position_label(index: usize, count: usize) -> Option<String> {
     (count > 1).then(|| format!("({} of {count})", index + 1))
 }

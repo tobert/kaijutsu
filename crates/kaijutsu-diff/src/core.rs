@@ -1,70 +1,14 @@
-//! `DiffCore` — a pure, **read-only** vi motion engine over a [`DiffModel`].
+//! `DiffCore` — read-only vi motion engine over a [`DiffModel`].
 //!
-//! The sibling of `kaijutsu-editor`'s `EditorCore`, and deliberately not its
-//! relative: an editor's intents carry write semantics, a diff viewer's never
-//! do. Nothing here can mutate diff content. Keys go in, a cursor, a selection
-//! and a short list of [`DiffIntent`]s come out — no Bevy, no kernel, no RPC,
-//! no clipboard. That is what makes the whole viewer headless-testable and what
-//! would let a future TUI client reuse it unchanged.
+//! Consumes modalkit [`TerminalKey`]s, maintains a cursor/selection on an
+//! [`EditBuffer`] holding the model's canonical unified text, and emits
+//! [`DiffIntent`]s without mutating diff content.
 //!
-//! # The client-neutral seam is `TerminalKey`
-//!
-//! [`DiffCore::apply_keys`] consumes modalkit [`TerminalKey`]s, exactly like
-//! `EditorCore`. modalkit already *is* the shared key vocabulary: a Bevy client
-//! converts through `kaijutsu-app`'s `input::vim::keyconv`, and a future
-//! `modalkit-ratatui` client gets `TerminalKey` from crossterm natively. There
-//! is deliberately no third key-notation crate or data file between them —
-//! inventing one would add a translation nobody needs and a version to keep in
-//! sync with modalkit's own.
-//!
-//! [`DiffCore::apply_notation`] parses vim notation (`"Vjy"`, `"]c"`,
-//! `"<Esc>"`) into those keys; it exists for tests and for callers that already
-//! hold notation.
-//!
-//! # Read-only by construction
-//!
-//! The cursor rides a modalkit [`EditBuffer`] holding the model's **canonical
-//! unified text** ([`crate::format`]), so motions, counts, `gg`/`G`, visual
-//! mode and registers are real vim rather than a hand-rolled subset. Actions
-//! that would *change* the buffer are dropped at [`is_read_only`]: only
-//! [`EditAction::Motion`] and [`EditAction::Yank`] are ever executed, alongside
-//! cursor/selection/mark bookkeeping. A viewer that could edit its buffer would
-//! silently diverge from the block it was frozen from.
-//!
-//! # Rows are the unit
-//!
-//! [`DiffRow`] maps every line of the canonical text back to what it *is*
-//! (file header, hunk header, a body line of a given [`LineKind`]) and where it
-//! came from (file/hunk/line indices). Because the text is the canonical text,
-//! a yank of rows `a..=b` is *exactly* the canonical unified text of those
-//! lines, prefixes included — no re-derivation, no header scraping.
-//!
-//! # Two yank semantics, chosen by shape
-//!
-//! A diff viewer is read for two different reasons, and [`YankKind`] is the
-//! answer to both without either one lying:
-//!
-//! - **Whole lines are a patch.** `V`/`yy`/`VGy` yank canonical unified text,
-//!   prefixes included, and re-parse as the same model.
-//! - **Characters are plain text.** `v` selects characters and its yank drops
-//!   every line's prefix column — you are grabbing an identifier, not a
-//!   change to one.
-//!
-//! What stays banned is the middle: an operator-motion yank (`yw`, `y$`,
-//! `yiw`) hands back a ragged fragment that still carries a `+` — text that
-//! *looks* like a patch and is not one, and that the reader never saw
-//! highlighted before it hit the clipboard.
-//!
-//! # Folds are a projection, never a rewrite
-//!
-//! [`DiffCore::rows`] always describes **every** line and [`DiffCore::text`] is
-//! always the whole canonical patch — folding must never move the ground a
-//! yank stands on. What folding produces is a second, derived list:
-//! [`DiffCore::visible_rows`], the row indices a renderer should draw, with a
-//! folded hunk's body absent and its header kept as the indicator. The cursor
-//! is kept out of hidden rows ([`DiffCore::snap_out_of_folds`]) for the same
-//! reason column motions were dropped in slice 5: a cursor somewhere the
-//! reader cannot see is state that lies.
+//! Yank semantics depend on shape ([`YankKind`]): whole-line yanks (`V`, `yy`,
+//! `VGy`) return canonical patch text; character-wise `v` selections return
+//! prefix-stripped plain text; operator-motion fragments (`yw`, `y$`, `yiw`)
+//! and visual block are ignored. Folds update [`DiffCore::visible_rows`]
+//! without altering the underlying canonical text.
 
 use editor_types::application::{ApplicationAction, ApplicationInfo, EmptyInfo};
 use editor_types::context::{EditContext, Resolve};
@@ -133,73 +77,43 @@ pub struct DiffRow {
     pub line: Option<usize>,
 }
 
-/// What a yank *means*, and therefore what its text is.
-///
-/// **The shape decides the semantics** (`docs/diff.md` slice 6 phase B). There
-/// is no third option and no ambiguity: a yank of whole lines is a patch
-/// fragment, a yank of characters is plain text with no diff prefixes
-/// anywhere in it. The one thing the viewer must never produce is the middle
-/// case — a ragged fragment that still carries a `+` and therefore *looks*
-/// like a patch.
+/// What a yank means, and therefore what text it produces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum YankKind {
-    /// The exact canonical unified text of whole lines, prefixes included —
-    /// a patch fragment, which is what makes `VGy` re-parse as the same
-    /// model. Every line-wise yank.
+    /// Exact canonical unified text of whole lines, prefixes included.
     Patch,
-    /// The selected characters with every line's ` `/`+`/`-` prefix column
-    /// removed: plain source text, explicitly **not** a patch. Only a
-    /// character-wise visual selection produces this — the reader asked for
-    /// characters, in a mode that draws exactly what they will get.
+    /// Selected characters with every line's ` `/`+`/`-` prefix column removed.
     PlainText,
 }
 
-/// A character-wise range over rows, in the same coordinates as the row index
-/// it names.
-///
-/// `end_col` is **inclusive** — vim's `v` selects the character under the
-/// cursor, and a renderer drawing an exclusive end would leave the last
-/// selected glyph unhighlighted.
+/// Inclusive character-wise range over rows (`end_col` is inclusive, matching vim `v`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CharSpan {
     /// First row of the selection.
     pub start_row: usize,
-    /// First selected column on `start_row`, counted in **chars**.
+    /// First selected column on `start_row`, counted in chars.
     pub start_col: usize,
     /// Last row of the selection.
     pub end_row: usize,
-    /// Last selected column on `end_row`, inclusive, counted in **chars**.
+    /// Last selected column on `end_row`, inclusive, counted in chars.
     pub end_col: usize,
 }
 
 /// Something the viewer must act on that [`DiffCore`] cannot do itself.
-///
-/// Deliberately **not** shared with `EditorCore`'s intents: those carry write
-/// semantics (checkpoint, discard, substitute) and a common trait would couple
-/// two surfaces whose whole point is that one of them cannot write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffIntent {
-    /// `y` — copy `text` to the system clipboard. Never emitted empty.
+    /// Copy non-empty `text` to the system clipboard.
     Yank {
-        /// The text to copy. What it *is* depends on `kind`: canonical
-        /// unified text (newline-terminated) for [`YankKind::Patch`], prefix
-        /// -stripped plain text for [`YankKind::PlainText`].
         text: String,
-        /// Which of the viewer's two yank semantics produced `text`.
         kind: YankKind,
     },
     /// `q` / `ZQ` / `ZZ` / `:q` — leave the viewer.
     Close,
-    /// `R` / `:e` — the reader asked to rebind to the block's current content.
-    ///
-    /// Freeze-on-open means the viewer never rebinds on its own; this is the
-    /// explicit half of that contract, the action a stale banner offers.
+    /// `R` / `:e` — rebind to the block's current content.
     Refresh,
 }
 
-/// The viewer verbs vim has no binding for, routed through modalkit's
-/// application-action channel so they inherit counts and mode awareness
-/// instead of being sniffed off the key stream.
+/// Viewer verbs routed through modalkit's application-action channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewerAction {
     /// `]c` — next hunk.
@@ -208,20 +122,15 @@ pub enum ViewerAction {
     PrevHunk,
     /// `zo` — unfold the hunk under the cursor.
     FoldOpen,
-    /// `zc` — fold it.
+    /// `zc` — fold the hunk under the cursor.
     FoldClose,
-    /// `za` — toggle it.
+    /// `za` — toggle fold under the cursor.
     FoldToggle,
-    /// `q` — close the viewer (vim's macro-record binding is not useful here).
+    /// `q` — close the viewer.
     Close,
-    /// `R` — re-read the block (see [`DiffIntent::Refresh`]).
+    /// `R` — re-read the block.
     Refresh,
-    /// `<C-v>`/`<C-q>` — deliberately nothing. Visual **block**'s yank is a
-    /// *rectangle*: it cuts through the prefix column, so the text is neither
-    /// a patch nor a coherent run of source. Character-wise `v` has a
-    /// semantics ([`YankKind::PlainText`]); a rectangle of a diff does not,
-    /// and it stays out until something asks for it with one attached
-    /// (`docs/diff.md` slice 6 phase B).
+    /// `<C-v>`/`<C-q>` — visual block is disabled (cutting through the prefix column produces neither a patch nor coherent source).
     Nop,
 }
 
@@ -438,9 +347,6 @@ impl DiffCore {
     }
 
     /// What the hunk owning `row` is hiding, or `None` if it is not folded.
-    ///
-    /// Only ever `Some` for a [`RowKind::HunkHeader`] row, because that is the
-    /// only row of a folded hunk that is still drawn.
     pub fn fold_summary(&self, row: usize) -> Option<FoldSummary> {
         let r = self.rows.get(row)?;
         if r.kind != RowKind::HunkHeader {
@@ -464,33 +370,19 @@ impl DiffCore {
         self.cursor_row
     }
 
-    /// The cursor's column on its row, counted in **chars** (modalkit's own
-    /// unit — its buffer is a char-indexed rope).
-    ///
-    /// Real again as of slice 6: word-level rendering is what makes a column
-    /// visible, and a cursor drawn where it actually is can be trusted. Slice
-    /// 5 pinned it to 0 precisely because it could not be drawn.
+    /// The cursor's column on its row, counted in chars (modalkit's buffer unit).
     pub fn cursor_col(&self) -> usize {
         self.cursor_col
     }
 
-    /// The cursor's position in [`visible_rows`](Self::visible_rows) — what a
-    /// renderer laying out only the visible rows needs.
-    ///
-    /// The cursor is never on a hidden row (see
-    /// [`snap_out_of_folds`](Self::snap_out_of_folds)), so this is an exact
-    /// lookup rather than a nearest-match.
+    /// The cursor's position in [`visible_rows`](Self::visible_rows).
     pub fn cursor_visible_row(&self) -> usize {
         self.visible_index_of(self.cursor_row).unwrap_or(0)
     }
 
-    /// The visual-line selection as an inclusive range of
-    /// [`visible_rows`](Self::visible_rows) indices.
+    /// Visual-line selection as an inclusive range of [`visible_rows`](Self::visible_rows) indices.
     ///
-    /// A selection *spanning* a folded hunk keeps every hidden row selected —
-    /// the yank is unaffected by folding — and draws as the rows that remain,
-    /// which is why the ends are clamped inward to visible rows rather than
-    /// mapped exactly.
+    /// Ends are clamped inward to visible rows when a selection spans a fold.
     pub fn selection_visible_rows(&self) -> Option<(usize, usize)> {
         let (a, b) = self.selection?;
         let first = self.visible.partition_point(|&r| r < a);
@@ -502,25 +394,12 @@ impl DiffCore {
         Some((first, last - 1))
     }
 
-    /// How many times a fold has changed. A renderer caching a laid-out
-    /// window includes it in the cache key — see the field's own comment.
+    /// Sequence counter bumped on every fold change, for renderer layout caches.
     pub fn fold_seq(&self) -> u64 {
         self.fold_seq
     }
 
-    /// The whole diff compressed into `buckets` slots — the minimap.
-    ///
-    /// Built from [`visible_rows`](Self::visible_rows), **not** from the
-    /// model. The seam guidance put minimap extents on `DiffModel`, and this
-    /// is the one place the build deviates from it, for a reason: a minimap
-    /// that disagreed with what is on screen would be worse than none, and
-    /// what is on screen is the fold projection. Folds are therefore reflected
-    /// for free — a folded hunk contributes its one header row to the strip
-    /// exactly as it contributes one row to the page.
-    ///
-    /// O(drawn rows), so a caller caches it against something coarse
-    /// (content + [`fold_seq`](Self::fold_seq) + bucket count) rather than
-    /// rebuilding it per keystroke.
+    /// Compress [`visible_rows`](Self::visible_rows) into `buckets` minimap slots.
     pub fn minimap(&self, buckets: usize) -> Vec<MinimapBucket> {
         minimap_buckets(
             self.visible
@@ -530,38 +409,23 @@ impl DiffCore {
         )
     }
 
-    /// Where `row` sits in [`visible_rows`](Self::visible_rows), if it is
-    /// drawn at all.
+    /// Where `row` sits in [`visible_rows`](Self::visible_rows), if visible.
     pub fn visible_index_of(&self, row: usize) -> Option<usize> {
         let i = self.visible.partition_point(|&r| r < row);
         (self.visible.get(i) == Some(&row)).then_some(i)
     }
 
-    /// The inclusive **row** range covered by the visual selection, whatever
-    /// its shape. A character-wise selection covers whole rows here too — the
-    /// rows it touches — which is what a coarse consumer (the window, the
-    /// status counter) wants.
+    /// Inclusive row range covered by the visual selection.
     pub fn selection_rows(&self) -> Option<(usize, usize)> {
         self.selection
     }
 
-    /// The selection's exact character extent, in canonical row coordinates —
-    /// `None` unless it is character-wise.
-    ///
-    /// This is the half of a `v` selection a line-band renderer cannot draw,
-    /// and the reason character-wise visual waited for the multi-rect
-    /// material.
+    /// Character-wise selection extent in canonical row coordinates, if active.
     pub fn char_selection(&self) -> Option<CharSpan> {
         self.char_selection
     }
 
-    /// [`char_selection`](Self::char_selection) in **visible** row
-    /// coordinates, clamped to drawn rows the way
-    /// [`selection_visible_rows`](Self::selection_visible_rows) is.
-    ///
-    /// A clamped end loses its column with its row: an end row that is folded
-    /// away becomes "to the end of the last drawn row", because the alternative
-    /// is drawing a column that belongs to a line nobody can see.
+    /// [`char_selection`](Self::char_selection) clamped into [`visible_rows`](Self::visible_rows) coordinates.
     pub fn char_selection_visible(&self) -> Option<CharSpan> {
         let span = self.char_selection?;
         let (first, last) = self.selection_visible_rows()?;
@@ -582,17 +446,7 @@ impl DiffCore {
         })
     }
 
-    /// Move the cursor off a folded-away row, in the direction it was going.
-    ///
-    /// Vim's own fold behavior, and for the reason the whole viewer is built
-    /// on: the cursor must be where the reader can see it. Coming *down* into
-    /// a fold, the cursor lands past it — the fold behaves as one line, so `j`
-    /// steps over it. Any other way in (moving up, jumping, or folding the
-    /// hunk the cursor is already inside) parks it on the header, which is the
-    /// one row of the fold still drawn.
-    ///
-    /// `previous` is where the cursor was before this action, which is the
-    /// only thing that distinguishes "walking down into it" from the rest.
+    /// Move the cursor off a folded-away row (step over when walking down, else park on header).
     fn snap_out_of_folds(&mut self, previous: usize) {
         if self.visible.is_empty() {
             return;
@@ -630,16 +484,7 @@ impl DiffCore {
             .unwrap_or(0)
     }
 
-    /// The last column a cursor may occupy on `row` — the bound a renderer
-    /// can actually draw on.
-    ///
-    /// **A count is not a column.** `row_char_len` is a count, so the last
-    /// valid index is one less: vim's normal mode puts the cursor *on* the
-    /// last character, never past it (that is an insert-mode position, and
-    /// this surface has no insert mode). Reporting the count let `$` then `j`
-    /// onto a shorter line hand the renderer a column whose byte offset is the
-    /// line's newline — which Parley resolves onto the following visual row,
-    /// drawing the cursor one line low.
+    /// Last valid cursor column on `row` (0-based, since normal mode has no position past the last char).
     fn last_col(&self, row: usize) -> usize {
         self.row_char_len(row).saturating_sub(1)
     }
@@ -650,15 +495,10 @@ impl DiffCore {
         self.fold_seq = self.fold_seq.wrapping_add(1);
     }
 
-    /// Re-read the cursor and selection out of modalkit into the cache.
+    /// Refresh cached cursor and selection state from modalkit.
     ///
-    /// `self.cursor_row` is deliberately read here **before** it is written:
-    /// the fold snap needs where the cursor *was* to tell "walking down into a
-    /// fold" from every other way in, and this runs once per popped action
-    /// inside [`apply_keys`](Self::apply_keys)'s loop, so the stale value is
-    /// exactly one action old — the previous position. Reordering the two
-    /// statements, or hoisting this out of the pop loop to run once per batch,
-    /// silently breaks the direction test.
+    /// Reads `self.cursor_row` before updating it so `snap_out_of_folds` knows
+    /// whether the cursor moved down into a fold; must run per popped action.
     fn sync_cursor(&mut self) {
         self.snap_out_of_folds(self.cursor_row);
         let last = self.rows.len().saturating_sub(1);
@@ -833,31 +673,11 @@ impl DiffCore {
         }
     }
 
-    /// What this yank *means* — or `None` if it means nothing the viewer is
-    /// willing to put on the clipboard.
+    /// What this yank means, or `None` if it is an unsupported fragment/block yank.
     ///
-    /// **The shape decides** (`docs/diff.md` slice 6 phase B). Three answers:
-    ///
-    /// - Whole lines → [`YankKind::Patch`]. Canonical unified text, prefixes
-    ///   included, so a yanked hunk really is a patch.
-    /// - A character-wise **visual selection** → [`YankKind::PlainText`]. The
-    ///   reader is looking at exactly the characters they asked for, and what
-    ///   they want is the *code* — an identifier, an expression — not a diff
-    ///   of it. Stripping the prefix column makes that explicitly-not-a-patch,
-    ///   so it can never be mistaken for one.
-    /// - Anything else → `None`, unchanged from phase A. `yw`, `y$`, `yiw`,
-    ///   `` y`a ``, `y^` and vim's `yvj` shape override all resolve to a
-    ///   ragged fragment that the reader never *saw* as a selection. A
-    ///   fragment nobody looked at is an accident of a motion; the same
-    ///   characters under `v` are a decision. That is the whole difference,
-    ///   and it is why enabling `v` does not loosen the operator guard by one
-    ///   inch.
-    ///
-    /// The selection branch reproduces modalkit's own rule for
-    /// `EditTarget::Selection` — `ctx.get_target_shape()` if the keybinding
-    /// forced one, else the cursor state's shape (`editing/buffer/mod.rs`).
-    /// Asking the *context* alone would miss a plain `v` selection, which
-    /// carries no forced shape at all.
+    /// Reproduces modalkit's rule for `EditTarget::Selection`: use
+    /// `ctx.get_target_shape()` if forced, otherwise fall back to the cursor's
+    /// selection shape.
     fn yank_semantics(&self, ea: &EditorAction, ctx: &EditContext) -> Option<YankKind> {
         use editor_types::prelude::EditTarget;
         if let EditorAction::Edit(_, EditTarget::Selection) = ea {
@@ -876,22 +696,7 @@ impl DiffCore {
         is_line_wise_yank(ea, ctx).then_some(YankKind::Patch)
     }
 
-    /// The plain text of a character-wise selection: the selected characters
-    /// of each row, **without** the diff prefix column.
-    ///
-    /// Pure given the frozen text and rows, and the whole of what
-    /// [`YankKind::PlainText`] means. Three rules, each with a reason:
-    ///
-    /// - **A body row's prefix is never included**, even when the selection
-    ///   starts at column 0. The prefix is not part of the line's text — it is
-    ///   the diff's annotation of it — and letting it through is precisely how
-    ///   a fragment starts looking like a patch.
-    /// - **A header row contributes its whole text** (clipped to the
-    ///   selection). `@@ -1,3 +1,4 @@` has no prefix column to strip, and it
-    ///   cannot be confused for a patch on its own.
-    /// - **Row structure survives**: one output line per selected row,
-    ///   including empty ones. Vim's character-wise register has no trailing
-    ///   newline and neither does this.
+    /// Plain text of a character-wise selection with diff prefixes stripped.
     fn charwise_plain_text(&self, span: CharSpan) -> String {
         let mut out = String::new();
         for r in span.start_row..=span.end_row.min(self.rows.len().saturating_sub(1)) {
@@ -942,17 +747,11 @@ impl DiffCore {
         }
     }
 
-    /// Move the cursor `n` hunk headers forward (negative: backward), clamping
-    /// at the first and last hunk rather than wrapping — a diff is a bounded
-    /// document and wrapping past the end loses the reader's place.
+    /// Move the cursor `n` hunk headers forward (negative: backward), clamping at ends.
     ///
-    /// ⚠ **This walks canonical rows, not [`visible_rows`](Self::visible_rows).**
-    /// It is correct only because a folded hunk *keeps its header row* — every
-    /// jump target is drawn. If a future fold level ever hides a hunk or file
-    /// header (file-level collapse is the obvious one), `]c` would land the
-    /// cursor on a row nobody draws: the exact invisible-state failure
-    /// `snap_out_of_folds` exists to prevent. Move it to visible space at the
-    /// same time, not afterwards.
+    /// Walks canonical rows rather than [`visible_rows`](Self::visible_rows),
+    /// assuming folded hunks keep their header row. If file-level folding ever
+    /// hides hunk headers, this must walk visible rows instead.
     fn jump_hunk(&mut self, n: isize) {
         if n == 0 {
             return;
@@ -1076,30 +875,7 @@ fn is_read_only(ea: &EditorAction, ctx: &EditContext) -> bool {
     }
 }
 
-/// Is this **yank's** target line-wise — the only granularity the viewer
-/// yanks?
-///
-/// Slice 5 applied this to every editor action, because the cursor was drawn
-/// at column 0 and a column motion would have moved modalkit's real column
-/// with nothing on screen to show for it. Slice 6 draws the cursor at its real
-/// column, so the motions are honest again and the rule narrows to what it was
-/// always really about: **what comes out of a yank**.
-///
-/// Yank stays line-wise (`docs/diff.md` slice 5, unchanged): a yank is "the
-/// exact canonical unified text of the selected lines, prefixes included", and
-/// that is the property that makes `VGy` re-parse as the same model and makes
-/// a hunk pasteable into feedback. A `yw` or `y$` would produce a fragment
-/// with a `+` prefix and no line — text that looks like a patch and is not
-/// one. Partial-line yank is not blocked by rendering; it is blocked by
-/// meaning, so it stays out until something asks for it with a semantics
-/// attached.
-///
-/// The list is **positive**: a `MoveType` we have not classified is rejected,
-/// because "yanks something that isn't whole lines" is the failure worth
-/// defaulting against.
-///
-/// Text-object targets are held to the same rule: `yiw` would yank a word out
-/// of the middle of a line, quietly breaking the same contract.
+/// Whether a yank targets whole lines (only whole-line yanks emit `YankKind::Patch`).
 fn is_line_wise_yank(ea: &EditorAction, ctx: &EditContext) -> bool {
     use editor_types::prelude::{EditTarget, MoveType, RangeType, SearchType, TargetShape};
 
@@ -1342,10 +1118,7 @@ impl RowKindAt {
     }
 }
 
-/// Parse vim key notation into `TerminalKey`s: literal chars map to
-/// themselves, `<…>` is a named or chorded key. Unknown `<…>` tokens are
-/// skipped. (A near-twin of `EditorCore`'s; the two crates share no code by
-/// design, and this one is a dozen lines.)
+/// Parse vim key notation into `TerminalKey`s; unknown `<…>` tokens are skipped.
 fn parse_keys(s: &str) -> Vec<TerminalKey> {
     let mut keys = Vec::new();
     let mut chars = s.chars().peekable();
@@ -1593,8 +1366,6 @@ mod tests {
         assert_eq!(c.cursor_row(), headers[0]);
     }
 
-    /// Column motions are real again (slice 6): word-level rendering draws the
-    /// cursor at its actual column, so a motion that moves it is visible.
     #[test]
     fn column_motions_move_the_cursor_along_its_row() {
         let wide = {
@@ -1675,11 +1446,8 @@ mod tests {
         }
     }
 
-    /// **A count is not a column.** `$` on a long line then `j` onto a short
-    /// one must report a column that row actually *has a character at* —
-    /// reporting the char count instead pointed the renderer at the line's
-    /// newline byte, which Parley resolves onto the next visual row: the
-    /// cursor drew a line low. (deepseek post-ship review, phase A.)
+    /// `$` on a long line then `j` onto a short one clamps column to the last character,
+    /// not the newline byte.
     #[test]
     fn a_goal_column_never_reports_past_the_last_character() {
         let mut c = core();
@@ -1793,9 +1561,6 @@ mod tests {
         assert_eq!(c.selection_rows(), None);
     }
 
-    /// Character-wise `v` is real as of slice 6 phase B: the multi-rect
-    /// material can draw the selection, and its yank has a semantics of its
-    /// own ([`YankKind::PlainText`]).
     #[test]
     fn lowercase_v_selects_character_wise() {
         let mut c = core();
@@ -1936,9 +1701,7 @@ mod tests {
             .expect("an insertion row")
     }
 
-    /// **The headline contract of phase B**: a character-wise yank hands back
-    /// the *code*, never the diff's annotation of it. `v$y` on `+THREE` is
-    /// `THREE`, with no `+` anywhere.
+    /// Character-wise yank returns source text without the diff prefix.
     #[test]
     fn a_character_wise_yank_drops_the_diff_prefix() {
         let mut c = core();
@@ -2054,9 +1817,6 @@ mod tests {
         );
     }
 
-    /// **Enabling `v` must not loosen the operator guard by one inch.** The
-    /// phase-A battery of fragment yanks is still refused: a fragment nobody
-    /// saw highlighted is an accident of a motion, not a decision.
     #[test]
     fn enabling_v_did_not_reopen_the_operator_fragment_yanks() {
         for keys in [
@@ -2430,8 +2190,7 @@ mod tests {
         }
     }
 
-    /// Esc belongs to the vi surface: it leaves visual mode and never closes
-    /// the viewer (`docs/input.md` Esc doctrine, `docs/diff.md` slice 5).
+    /// Esc belongs to the vi surface: it leaves visual mode and never closes (`docs/input.md`).
     #[test]
     fn escape_never_closes() {
         let mut c = core();

@@ -1,50 +1,11 @@
-//! Differential SGR attribution: for each golden corpus fixture, compare
-//! *our* span attribution against an independent terminal emulator's
-//! (`vt100`, a second implementation of "what does this escape sequence
-//! mean") reading of the same bytes.
+//! Differential SGR attribution: compare our span attribution against `vt100`
+//! on comparable golden corpus fixtures.
 //!
-//! # Scope — read this before trusting a failure
-//!
-//! `vt100` is grid-based (rows × fixed columns, a cursor that can move
-//! backward, wrap, and overwrite); `ansi-strip` is stream-based (one
-//! forward pass, no cursor, no overwrite). Those models only agree at all
-//! for byte streams where nothing exploits the difference:
-//!
-//! - **No `\r`.** A lone `\r` in our output means "the byte is preserved,
-//!   unrendered" (`docs/ansi-and-beyond.md`, "Open questions"); in a real
-//!   terminal it returns the cursor to column 0 and overwrites. A fixture
-//!   containing `\r` is skipped for this test wholesale.
-//! - **`\n` does not reset the column.** None of these fixtures were
-//!   captured through a pty (they're redirected straight to a file), so
-//!   there is no ONLCR translation inserting a `\r` before each `\n` the
-//!   way a live terminal session would see. `vt100::Screen::lf` (what a
-//!   bare `0x0A` triggers) is ECMA-48 IND — row+1, column *unchanged* — not
-//!   NEL. The cursor walk below does the same (row+1 only) to stay aligned
-//!   with vt100's real position; this was found the hard way, as a very
-//!   reproducible 8-column-off failure starting on the second fixture line.
-//! - **No wrapping.** The `vt100::Parser` screen is sized far wider (4096
-//!   cols) than any fixture line, so no line auto-wraps into the next row.
-//! - **No other control bytes we drop but vt100 interprets** (BEL,
-//!   backspace, form feed, vertical tab, NUL) — any of these would move
-//!   vt100's cursor in a way our text-driven walk can't reconstruct, since
-//!   the byte never appears in our stripped text at all to be counted.
-//! - **ASCII only, for the whole fixture.** `vt100::Cell` positions
-//!   double-width (wide) characters as one cell plus a continuation cell;
-//!   reproducing that column accounting here — without vendoring a
-//!   `unicode-width` table — is exactly the kind of ad-hoc parser surface
-//!   `docs/ansi-and-beyond.md` says to avoid. Given the no-CR-on-`\n` point
-//!   above, column position *carries across lines* (nothing resets it to
-//!   0), so a single wide character anywhere would desync every character
-//!   walked afterward in the whole fixture, not just that line — so the
-//!   gate is fixture-wide, not line-by-line. `git_log_kaijutsu.raw` (an
-//!   em dash) and `sgr_torture.raw` (CJK + emoji) are skipped by this rule;
-//!   see [`skip_reason`].
-//!
-//! Within that scope: for every character, our fg color class, bg color
-//! class, and bold flag must agree with vt100's cell at the position our
-//! own cursor-tracking says it landed on. A disagreement here is a
-//! **finding to report**, not something to loosen the comparison to hide —
-//! see this crate's `docs/issues.md` if one turns up.
+//! Only applies to ASCII fixtures without `\r` or cursor-moving controls
+//! (BEL/BS/VT/FF/NUL), since `vt100` is grid-based while `ansi-strip` is
+//! single-pass stream-based (`\n` without `\r` is treated as row+1 without
+//! column reset, matching `vt100`). Fixtures violating those preconditions are
+//! skipped by [`skip_reason`].
 
 mod support;
 

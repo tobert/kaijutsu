@@ -223,20 +223,9 @@ impl<R: Clone + PartialEq> ScaleThreshold<R> {
 
 // ─── RadialBands ─────────────────────────────────────────────────────────────
 
-/// Equal-width radial annuli for the time-well's idle-age bands.
+/// Equal-width radial annuli (`band_index = 0` at core, `n_bands - 1` at rim).
 ///
-/// Each band receives the same *radial width* regardless of how much time it
-/// spans — the "history grows denser, not bigger" rule (`docs/timewell.md`,
-/// substrate-notes appendix). The innermost band (index 0) maps to the core; the
-/// outermost (index `n_bands - 1`) to the rim.
-///
-/// Given `(band_index, fraction)` where `fraction ∈ [0.0, 1.0]` is the
-/// position within the band (0 = inner edge, 1 = outer edge), [`RadialBands::radius`]
-/// returns the corresponding radius.
-///
-/// # Panics
-///
-/// `radius` panics if `band_index >= n_bands`.
+/// Panics in [`RadialBands::radius`] if `band_index >= n_bands`.
 #[derive(Debug, Clone)]
 pub struct RadialBands {
     total_radius: f64,

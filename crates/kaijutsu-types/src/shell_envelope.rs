@@ -532,7 +532,7 @@ mod tests {
         );
     }
 
-    /// Amy's rule, 2026-09-04: a nonzero exit is an error on both builders.
+    /// Nonzero exit is an error on both builders.
     #[test]
     fn nonzero_exit_is_an_error_and_zero_is_not() {
         assert_eq!(ShellEnvelope::status_for_exit(0), ShellStatus::Done);

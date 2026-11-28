@@ -492,18 +492,8 @@ fn hook_authored_blocks_belong_to_the_agent_session() {
 ///
 /// This is the surface that replaces client-side replication, so it is
 /// tested against the *server's* view: everything asserted below is read
-/// back with `get_all_blocks`, never from a local mirror.
-///
-/// What it pins is exactly what the tempting shortcut drops. Routing tool
-/// blocks through the existing `block_create` tool would lose `tool_name`
-/// and `tool_input` — that verb parses a `metadata` argument and never reads
-/// it — and would hardcode status and ordering, all without erroring. Every
-/// assertion here is one of those silent losses made loud.
-///
-/// It also exercises reserve-then-flow as its own shape: the call is
-/// authored `Running` and *stays* pending across a separate round trip
-/// before `completeBlock` moves it, which is the model Amy asked for — a
-/// quick reservation, then a result that flows when it is ready.
+/// Reserve-then-flow: `authorBlock` reserves `Running` with tool fields intact,
+/// and `completeBlock` settles it independently.
 #[test]
 fn rpc_authoring_carries_tool_fields_and_completes_independently() {
     run_local(async {

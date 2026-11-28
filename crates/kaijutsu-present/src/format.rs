@@ -69,9 +69,7 @@ impl BlockTone {
 ///   when it failed
 pub fn block_tone(block: &BlockSnapshot) -> BlockTone {
     match block.kind {
-        // Task rendering deliberately trails this slice (docs/tasks.md) —
-        // role-based coloring is the same honest placeholder Text/File get,
-        // not a dedicated task palette.
+        // Task blocks currently share role-based coloring with Text/File.
         BlockKind::Text | BlockKind::File | BlockKind::Task => match block.role {
             Role::User => BlockTone::User,
             Role::Model => BlockTone::Assistant,
@@ -287,13 +285,8 @@ fn format_error_stub(provenance: &str, summary: &str, detail: Option<&str>) -> S
     out
 }
 
-/// Resolve "what did this error belong to" for the stub/expanded header —
-/// Amy, looking at the live screen: *"I have no idea what these tool errors
-/// and stream errors should be connected to."* Every `Error` block's
-/// `parent_id` points at the block that failed; this walks that edge (and,
-/// for tool errors, one more hop from the ToolResult to its ToolCall) to
-/// name it. An unresolvable parent is reported as `orphan` rather than
-/// omitted — that absence is itself information worth surfacing.
+/// Resolve provenance for an `Error` block's stub/expanded header by walking
+/// `parent_id` (and for tool errors, one more hop from ToolResult to ToolCall).
 fn error_provenance_line(block: &BlockSnapshot, resolve_parent: BlockLookup) -> String {
     let category = block.error.as_ref().map(|p| p.category);
     let prefix = match category {
@@ -981,9 +974,7 @@ fn format_block_inner(
             }
         }
         BlockKind::Trace => block.content.clone(),
-        // Placeholder — a real task view (status glyph, subtask indent,
-        // groom actions) is deferred (docs/tasks.md); this just shows the
-        // status and title so a Task block isn't invisible in the meantime.
+        // Minimal task representation until a dedicated task view exists.
         BlockKind::Task => format!("[{}] {}", block.task_status.as_str(), block.content),
     }
 }

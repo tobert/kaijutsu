@@ -51,9 +51,7 @@ impl Default for AnsiColorsData {
     }
 }
 
-/// Cyan, deliberately absent from the rest of the border palette (magenta
-/// tool calls, violet results, red errors, lavender thinking, purple drift)
-/// so the focus ring can't be mistaken for block-kind styling.
+/// Cyan, distinct from the other block-border colors so the focus ring stands out.
 fn default_block_border_focus() -> String {
     "#00f0ffcc".into()
 }
@@ -553,10 +551,6 @@ pub struct ScenePostData {
 
 impl Default for ScenePostData {
     fn default() -> Self {
-        // ACES + raised bloom won the 2026-07-12 live A/B against the
-        // synthwave target (vs TonyMcMapface = the pre-pass muted look,
-        // BlenderFilmic = halfway): deep ground, saturated neon, confident
-        // glow. TonyMcMapface remains one theme-edit away.
         Self {
             bloom_intensity: 0.22,
             bloom_low_frequency_boost: 0.25,

@@ -1,60 +1,34 @@
-//! The diff model: files → hunks → lines, with intra-line word spans.
-//!
-//! One model, many projections. Unified rendering ships first and side-by-side
-//! comes later, but both are *views* of the same [`Hunk::lines`] sequence: a
-//! unified view walks it in order, a side-by-side view walks it twice filtering
-//! on [`LineKind`]. Nothing here is unified-specific except the line numbers,
-//! which both projections need anyway.
+//! The diff model: files → hunks → lines, with derived intra-line word spans.
 
 use crate::stat::DiffStat;
 
-/// What happened to a file between the two sides of the diff.
-///
-/// This is **supplied by the caller**, never inferred from empty content — an
-/// empty file that stays empty is not a deletion, and guessing would be exactly
-/// the kind of silent fallback that corrupts a patch.
+/// What happened to a file between the two sides of the diff (supplied by caller, not inferred).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FileChange {
-    /// Content changed; the path did not.
     #[default]
     Modified,
-    /// The file did not exist before. Formats as `--- /dev/null`.
+    /// File did not exist before (`--- /dev/null`).
     Added,
-    /// The file does not exist after. Formats as `+++ /dev/null`.
+    /// File does not exist after (`+++ /dev/null`).
     Deleted,
-    /// The path changed. Content may also have changed.
-    ///
-    /// Renames are **represented, not detected**: the parser reads git's
-    /// `rename from` / `rename to` headers and the formatter writes them back,
-    /// but nothing in this crate performs similarity detection. That arrives
-    /// with the git-backed sources (`gix-diff`'s rename tracking).
+    /// Path changed (`rename from` / `rename to`); represented, not detected.
     Renamed,
 }
 
 /// One line of one hunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffLine {
-    /// Context, insertion, or deletion.
     pub kind: LineKind,
-    /// Line content **without** the `+`/`-`/space prefix and **without** its
-    /// trailing newline. Never contains `\r` — CRLF is normalized on ingest.
+    /// Line content without `+`/`-`/space prefix or trailing newline (CRLF normalized to LF).
     pub text: String,
-    /// True when this line is the last of its file and that file has no final
-    /// newline. Formats as a following `\ No newline at end of file`.
+    /// True when this is the final line of a file lacking a trailing newline.
     pub no_newline: bool,
-    /// Byte ranges within [`text`](Self::text) that differ from the paired
-    /// line on the other side — the word-level refinement.
-    ///
-    /// Empty on context lines, on unrefined regions (see
-    /// [`crate::limits::MAX_REFINE_REGION_BYTES`]), and on pure
-    /// insertions/deletions that have no counterpart to compare against.
-    /// Spans are **derived**, not serialized: they are recomputed by
-    /// [`crate::parse`], which is what makes the format/parse roundtrip an
-    /// identity on models.
+    /// Byte ranges within `text` differing from the paired line on the other side.
+    /// Recomputed by [`crate::parse`].
     pub words: Vec<WordSpan>,
-    /// 1-based line number on the pre-image side. `None` on insertions.
+    /// 1-based pre-image line number (`None` on insertions).
     pub old_lineno: Option<u32>,
-    /// 1-based line number on the post-image side. `None` on deletions.
+    /// 1-based post-image line number (`None` on deletions).
     pub new_lineno: Option<u32>,
 }
 

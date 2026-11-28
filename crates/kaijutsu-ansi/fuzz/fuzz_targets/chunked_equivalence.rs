@@ -1,8 +1,5 @@
-//! Chunking fuzz target: however `strip`'s input bytes are split into
-//! `StripParser::feed` calls, the result must equal one-shot `strip`. This
-//! is the crate's core streaming claim (`docs/ansi-and-beyond.md`,
-//! "Chunking") — a chunk boundary may fall mid escape sequence, mid SGR
-//! parameter, or mid UTF-8 codepoint, and the result must not change.
+//! Chunking fuzz target: verify `StripParser::feed` produces the same result
+//! as one-shot `strip` across arbitrary byte splits.
 
 #![no_main]
 

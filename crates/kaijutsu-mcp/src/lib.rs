@@ -130,18 +130,12 @@ fn mcp_peer_instance() -> &'static str {
     INSTANCE.get_or_init(|| format!("kaijutsu-mcp-{}", uuid::Uuid::new_v4()))
 }
 
-/// Peer nick for an MCP session registered under `label` — `"mcp/<label>"`,
-/// the `<kind>/<name>` convention for new peer-registry clients
-/// (docs/instrument-design.md, "Many hands, one trust boundary"; the app
-/// predates the convention and keeps its bare `"kaijutsu-app"` nick). Pure
-/// so the derivation is unit-testable without a live kernel.
+/// Peer nick for an MCP session (`"mcp/<label>"`, per `docs/instrument-design.md`).
 fn peer_nick_for_label(label: &str) -> String {
     format!("mcp/{label}")
 }
 
-// ============================================================================
 // Prompt Argument Types
-// ============================================================================
 
 /// Arguments for the `analyze_document` prompt.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -173,9 +167,7 @@ pub struct EditingAssistantArgs {
     pub edit_type: Option<String>,
 }
 
-// ============================================================================
 // Backend Abstraction
-// ============================================================================
 
 /// Backend for block operations - either local or remote via RPC.
 ///
@@ -267,12 +259,7 @@ impl ShellCompletion {
                 snapshot,
                 elapsed_ms,
             } => {
-                // exit_code: surface the real persisted value, or `null` when
-                // it genuinely hasn't replicated. We deliberately do NOT fall
-                // back to a status-derived 0/1 here — a false `0` reads as
-                // success and masks a replication gap. `null` is self-
-                // announcing; callers detect failure via a non-zero code OR a
-                // status of "error"/"timeout"/"stream_closed".
+                // Keep `null` when exit_code hasn't replicated rather than fabricating 0/1.
                 let exit_code = snapshot.exit_code.map(i64::from);
                 // The exit code decides the status when there is one, so the
                 // status and the exit code can never disagree. Without a code
@@ -688,9 +675,7 @@ async fn relabel_joined(remote: &RemoteState, context_id: ContextId, label: &str
     }
 }
 
-// ============================================================================
 // KaijutsuMcp Server
-// ============================================================================
 
 /// Shared state for server-side MCP features.
 // `LoggingLevel` is deprecated by SEP-2577 — see the import-site comment
@@ -781,9 +766,8 @@ enum Registered {
     AlreadyJoined(serde_json::Value),
 }
 
-/// Why a registration did not join. As in `docs/error-chain.md`, a verdict
-/// is the kernel's answer and must not be retried; a fault means no answer
-/// arrived, and a retry is reasonable.
+/// Why a registration did not join (`Verdict` = kernel refusal, do not retry;
+/// `Fault` = transport/timeout/untyped error, retryable).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RegisterFailure {
     Verdict(String),
@@ -1006,11 +990,8 @@ impl KaijutsuMcp {
     ) -> Self {
         tracing::debug!(?config, "Spawning RPC actor");
 
-        // Spawn actor with no context — it will join via register_session.
-        // scope_blocks_to_context = true: the MCP is single-context, and its
-        // single-threaded RPC LocalSet is starved by kernel-wide foreign-context
-        // event volume (the 2026-06-17 shell-timeout stall). Scoping the block
-        // subscription to the joined context cuts that volume to zero.
+        // scope_blocks_to_context = true: MCP is single-context; scoping avoids
+        // starving the single-threaded RPC LocalSet with foreign-context events.
         let actor = spawn_actor(config, None, mcp_peer_instance().to_string(), true);
 
         tracing::info!(context_label = %context_name, "RPC actor spawned; it connects on first use");
@@ -1131,25 +1112,9 @@ impl KaijutsuMcp {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Cold readers — prompts/resources/completions. Remote answers every
-    // one of them with an authoritative RPC. There is no local mirror left
-    // to touch: `RemoteState.synced` (the event-fed replica) is gone —
-    // every reader, cold and hot alike (`execute_and_poll_shell`'s
-    // completion poll included), reads the server directly now. Local is
-    // unchanged: same in-process `BlockStore` lookups as always.
-    // ------------------------------------------------------------------
+    // Cold readers — prompts/resources/completions query the server directly via RPC.
 
-    /// Resident context ids. Local lists the multi-context kernel store.
-    /// Remote returns the single joined context id from `RemoteState.joined`
-    /// — session state set once by `register_session`'s RPC join (and
-    /// stable until a re-join), not fed by the block-event stream the
-    /// mirror depends on. This has to move off the mirror too, even though
-    /// it isn't one of the numbered sites: `search_context`/`list_resources`/
-    /// `read_resource` all enumerate contexts via this before reading their
-    /// blocks, so leaving it mirror-backed would have them silently iterate
-    /// zero contexts whenever the mirror lagged — defeating the point of
-    /// moving their per-context reads off it.
+    /// Resident context IDs (local store IDs, or the joined context ID in remote mode).
     async fn context_ids(&self) -> Vec<ContextId> {
         match &self.backend {
             Backend::Local(store) => store.list_ids(),
@@ -1163,19 +1128,7 @@ impl KaijutsuMcp {
         }
     }
 
-    /// Whether `ctx` is known. `Ok(false)`/`Ok(true)` are real answers;
-    /// `Err` means the check itself failed and must not be papered over as
-    /// "not found".
-    ///
-    /// Local: resident in this backend's in-memory store — unchanged
-    /// semantics. Remote: membership in `actor.list_contexts()`, the
-    /// server's own list. This is a deliberate semantics widening from "the
-    /// mirror happens to hold this context" to "the server knows this
-    /// context exists" — the two could previously diverge (mirror not yet
-    /// populated, or simply never having synced a context this process
-    /// never joined). The server answer is the more correct one for an
-    /// existence check; the only caller (`search_context`, validating a
-    /// user-supplied document_id) wants exactly that.
+    /// Whether `ctx` is known (`Err` means the check itself failed).
     async fn contains_context(&self, ctx: ContextId) -> Result<bool, String> {
         match &self.backend {
             Backend::Local(store) => Ok(store.get(ctx).is_some()),
@@ -1190,12 +1143,7 @@ impl KaijutsuMcp {
         }
     }
 
-    /// Read one block snapshot. `Ok(None)` means the block genuinely
-    /// doesn't exist (or, Remote-only, the context doesn't); `Err` means the
-    /// read itself failed. Local: unchanged in-process lookup, so a missing
-    /// context stays a quiet `None` there. Remote: `actor.get_block`, one
-    /// RPC — a nonexistent context surfaces as `Err` from the server rather
-    /// than `None`, the same existence-check widening as `contains_context`.
+    /// Read one block snapshot (`Ok(None)` = missing; `Err` = RPC failure or missing remote context).
     async fn read_block(
         &self,
         ctx: ContextId,
@@ -1212,13 +1160,7 @@ impl KaijutsuMcp {
         Ok(block.filter(|b| b.status != kaijutsu_types::Status::Draft))
     }
 
-    /// Parse a block-id string and read its snapshot in one pass, returning
-    /// `(ContextId, BlockId, BlockSnapshot)`. Previously this called
-    /// `read_block` only to check existence and threw the result away, then
-    /// every caller called `read_block` again for the value it had just
-    /// discarded — a redundant read that was free against the local mirror
-    /// but is a real extra RPC round trip once `read_block` hits the server.
-    /// Collapsed to a single read.
+    /// Parse a block-id string and read its snapshot in one pass.
     async fn locate_block(
         &self,
         block_id_str: &str,
@@ -1231,12 +1173,7 @@ impl KaijutsuMcp {
         Ok(snapshot.map(|s| (ctx, block_id, s)))
     }
 
-    /// All blocks in a context, document order. `Ok(None)` if Local doesn't
-    /// have the context resident (unchanged quiet-miss semantics). Remote:
-    /// `actor.get_all_blocks`, one RPC — the server returns blocks in
-    /// document order (verified against `BlockQuery::All`'s handler), so no
-    /// client-side reordering is needed. A context that genuinely doesn't
-    /// exist server-side surfaces as `Err`, same widening as `read_block`.
+    /// All blocks in a context in document order.
     async fn context_blocks(
         &self,
         ctx: ContextId,
@@ -2497,40 +2434,13 @@ impl KaijutsuMcp {
         // the same pair drops the previous invoke channel and replaces the
         // registration in place rather than erroring or duplicating, so
         // calling this every time `register_session_impl` reaches here
-        // (including the `resumed` branch above, which re-runs this with an
-        // unchanged label/instance) is safe. In practice this block only
-        // runs once per process: the `already_registered` short-circuit at
-        // the top of this function returns before reaching here on any
-        // later call in the same session. Reconnect-triggered re-attach
-        // (network blip, not a fresh `register_session` call) is handled
-        // separately and automatically by `ActorHandle`'s own replay of
-        // `peer_registration` (actor.rs) — this call just seeds that state.
-        //
-        // Deliberately NOT inside `finish_join`: the other caller,
-        // `stabilize_context_label`, re-joins under a DIFFERENT label, and
-        // (nick, instance) is the upsert key — attaching there would leave
-        // two registrations for one process (placeholder nick + stable
-        // nick) rather than replacing one. The cost is a peer nick that
-        // keeps the placeholder label after stabilization.
+        // Attach as peer (outside `finish_join` because `stabilize_context_label`
+        // re-joins under a new label, and `(nick, instance)` is the upsert key).
         {
             let nick = peer_nick_for_label(&outcome.label);
             let (peer_tx, peer_rx) = std::sync::mpsc::channel::<PeerInvocation>();
-            // Lightweight drain: no peer actions are implemented yet, so
-            // every invocation gets a graceful "unsupported" error reply
-            // instead of the callback hanging until the kernel-side timeout.
-            //
-            // A plain OS thread, NOT `tokio::task::spawn_blocking`: this loop
-            // never returns on its own (it exits only once every `peer_tx`
-            // clone is dropped, i.e. connection teardown), and a
-            // `spawn_blocking` task that never completes wedges a `current_
-            // thread` runtime's blocking pool on drop — confirmed live: with
-            // `spawn_blocking` here, `cargo test -p kaijutsu-mcp --test
-            // e2e_shell` (each test builds its own `current_thread` runtime,
-            // see `run_local` there) reliably corrupted the reactor for
-            // later async I/O in the SAME test ("there is no reactor
-            // running", a russh channel-IO panic, well after this block had
-            // already returned). A detached `std::thread` has no such tie to
-            // the runtime's shutdown bookkeeping.
+            // Drain on a detached OS thread rather than `spawn_blocking` so a
+            // `current_thread` runtime shutdown does not wedge waiting on teardown.
             std::thread::spawn(move || {
                 while let Ok(invocation) = peer_rx.recv() {
                     let _ = invocation.reply.send(Err(format!(
@@ -2585,9 +2495,7 @@ impl KaijutsuMcp {
         })))
     }
 
-    // ========================================================================
     // Context Identity
-    // ========================================================================
 
     #[tool(
         description = "Get this MCP server's identity: context short ID, context name, authenticated user, agent session info. Useful for understanding your position in the drift network.",
@@ -2634,9 +2542,7 @@ impl KaijutsuMcp {
         .to_string()
     }
 
-    // ========================================================================
     // Peer Invocation (drift navigation)
-    // ========================================================================
 
     #[tool(
         description = "Invoke a peer through the kernel. Peers are named RPC participants attached to the kernel (e.g., kaijutsu-app registers as a peer and exposes actions like 'switch_context' and 'active_context' for drift navigation). Params and result are JSON. Requires --connect.",
@@ -2665,9 +2571,7 @@ impl KaijutsuMcp {
 
 }
 
-// ============================================================================
 // Prompt Router
-// ============================================================================
 
 #[prompt_router]
 impl KaijutsuMcp {
@@ -3180,9 +3084,7 @@ impl ServerHandler for KaijutsuMcp {
         .with_instructions("Kaijutsu kernel MCP server. Call `register_session` first to bind your context, then use `shell` to run kaish and `kj` commands (`kj help` lists them).")
     }
 
-    // ========================================================================
     // Resources
-    // ========================================================================
 
     /// List parameterized resource templates.
     async fn list_resource_templates(
