@@ -134,6 +134,29 @@ fn subagent_stop_carries_principal_id() {
 }
 
 #[test]
+fn subagent_stop_carries_the_last_assistant_message() {
+    let ev = map_claude("subagent_stop.json", "subagent.stop");
+    assert_eq!(ev.response.as_deref(), Some("Found three call sites."));
+}
+
+#[test]
+fn stop_carries_the_last_assistant_message_as_the_response() {
+    let ev = map_claude("stop.json", "agent.stop");
+    assert_eq!(
+        ev.response.as_deref(),
+        Some("The adapter now maps the reply."),
+        "Stop's last_assistant_message dropped — the mirror would write no Model block"
+    );
+}
+
+#[test]
+fn session_end_carries_its_reason_and_its_own_session_id() {
+    let ev = map_claude("session_end_clear.json", "session.end");
+    assert_eq!(ev.reason.as_deref(), Some("clear"));
+    assert_eq!(ev.session_id.as_deref(), Some("a1b2c3d4-0000-0000-0000-000000000007"));
+}
+
+#[test]
 fn user_prompt_submit_carries_prompt() {
     let ev = map_claude("user_prompt_submit.json", "prompt.submit");
     assert_eq!(ev.prompt.as_deref(), Some("refactor the hook adapter"));

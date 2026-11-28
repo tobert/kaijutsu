@@ -22,7 +22,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -30,8 +29,7 @@ use rmcp::{ServiceExt, transport::stdio};
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 use kaijutsu_client::{KeyArgs, KeySource};
-use kaijutsu_mcp::{AutoRegistration, KaijutsuMcp, StartupGate};
-use kaijutsu_mcp::hook_types::short_session_suffix;
+use kaijutsu_mcp::KaijutsuMcp;
 use kaijutsu_mcp::hook_listener::{
     HookListener, default_socket_path, hook_client_socket_path, send_hook_event,
     sweep_stale_sockets,
@@ -102,7 +100,7 @@ struct ServeArgs {
     /// The context, by label or id, that new session contexts are created
     /// under. Falls back to `KAIJUTSU_PARENT`; a flag wins over its
     /// variable. Default: the kernel's only live root context. With several
-    /// root contexts and no parent named, registration fails and lists them.
+    /// root contexts and no parent named, binding a session fails and lists them.
     /// Under a root context, a session lands in that root's MCP hub
     /// (`mcp/<root name>`), and the root context is its senpai.
     #[arg(long)]
@@ -112,7 +110,7 @@ struct ServeArgs {
     /// back to `KAIJUTSU_CHARACTER`; a flag wins over its variable. Default:
     /// this connection's own character. A root character performs only its
     /// root console, so a root connection must set this; without it
-    /// registration refuses.
+    /// binding a session refuses.
     #[arg(long)]
     character: Option<String>,
 }
@@ -172,28 +170,19 @@ async fn main() -> Result<()> {
 async fn run_serve(args: ServeArgs) -> Result<()> {
     let key_source = args.key.key_source()?;
 
-    // Detect hosting agent (Claude Code, etc.)
+    // Detect the hosting agent (Claude Code, etc.). Its session id is not
+    // read here: it comes from a hook event or Claude Code's descriptor,
+    // both of which follow `/clear`.
     let agent = kaijutsu_agent_tools::detect();
-    if let Some(ref a) = agent {
-        tracing::info!(
-            agent = a.agent_name(),
-            session_id = a.session_id(),
-            version = a.version(),
-            "Detected hosting agent"
-        );
-    }
-
-    // Extract session ID from agent detection (if any)
-    let detected_session_id = agent
-        .as_ref()
-        .and_then(|a| a.session_id().map(String::from));
     let detected_agent_name = agent.as_ref().map(|a| a.agent_name());
-    let agent_label = agent_label_prefix(detected_agent_name);
+    if let Some(name) = detected_agent_name {
+        tracing::info!(agent = name, "Detected hosting agent");
+    }
 
     // Cap'n Proto RPC requires LocalSet for !Send types
     let local_set = tokio::task::LocalSet::new();
     local_set.run_until(async {
-        let (mcp, gate) = if args.connect {
+        let mcp = if args.connect {
             let ssh_dir = dirs::home_dir().map(|home| home.join(".ssh"));
             if let Some(warning) = personal_key_warning(&key_source, ssh_dir.as_deref()) {
                 tracing::warn!("{warning}");
@@ -205,12 +194,11 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
                 kernel = %args.kernel,
                 "Connecting via SSH"
             );
-            let gate = StartupGate::pending();
-            let mcp = KaijutsuMcp::connect(
+            KaijutsuMcp::connect(
                 &args.host,
                 args.port,
                 &args.context_name,
-                detected_session_id.as_deref(),
+                None,
                 detected_agent_name,
                 key_source.clone(),
                 args.insecure,
@@ -221,11 +209,9 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
             .with_character(args.character.clone().or_else(|| {
                 std::env::var("KAIJUTSU_CHARACTER").ok().filter(|value| !value.trim().is_empty())
             }))
-            .with_startup_gate(gate.clone());
-            (mcp, Some(gate))
         } else {
             tracing::info!("Starting with in-memory store");
-            (KaijutsuMcp::new(), None)
+            KaijutsuMcp::new()
         };
 
         let socket_path = args.hook_socket.clone().or_else(default_socket_path);
@@ -236,14 +222,11 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         // until then (and stays `None` if the hook socket is disabled).
         let hook_listener: Arc<Mutex<Option<Arc<HookListener>>>> = Arc::new(Mutex::new(None));
 
-        // Registration and the hook socket run behind the MCP handshake, never
-        // before it: a host gives a stdio server a short window to answer its
-        // first message, and neither a kernel that is down nor a hook socket
-        // a predecessor still holds may spend it. Tool calls wait on `gate`.
-        let startup = tokio::task::spawn_local(start_behind_handshake(
+        // The hook socket starts behind the MCP handshake, never before it: a
+        // host gives a stdio server a short window to answer its first
+        // message, and a hook socket a predecessor still holds may not spend it.
+        let startup = tokio::task::spawn_local(start_hook_socket(
             mcp.clone(),
-            gate,
-            agent_label,
             socket_path.clone(),
             Arc::clone(&owns_socket),
             Arc::clone(&hook_listener),
@@ -287,122 +270,17 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     }).await
 }
 
-/// When startup registration tries, each delay measured from the previous
-/// attempt. Tool calls wait on the startup gate through this window.
-const STARTUP_REGISTER_DELAYS: [Duration; 6] = [
-    Duration::ZERO,
-    Duration::from_millis(250),
-    Duration::from_millis(500),
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-];
-
-/// After the startup window, how long a registration that faulted on a live
-/// connection sleeps before each retry. Waiting for a connection spends none
-/// of it. One try remains after the last delay; then registration stops.
-const DEFERRED_FAULT_DELAYS: [Duration; 6] = [
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-    Duration::from_secs(8),
-    Duration::from_secs(16),
-    Duration::from_secs(30),
-];
-
-/// Startup work that runs after the MCP server is already answering: session
-/// auto-registration (remote only), then the hook socket. Settles `gate` when
-/// the registration window ends. A kernel that answers after the window still
-/// gets the registration, on the actor's next connection.
-async fn start_behind_handshake(
+/// Bind the hook socket and serve it. `None` when the socket is disabled or
+/// another live listener owns its path.
+async fn start_hook_socket(
     mcp: KaijutsuMcp,
-    gate: Option<StartupGate>,
-    agent_label: &'static str,
     socket_path: Option<PathBuf>,
     owns_socket: Arc<AtomicBool>,
     hook_listener_slot: Arc<Mutex<Option<Arc<HookListener>>>>,
 ) {
-    // `Some(base)` only when registration joins *and* the host supplied no
-    // session id — the one case where the label needs stabilizing once a
-    // hook event names the session (HookListener::remote,
-    // `stabilize_context_label`).
-    let mut pending_label_base: Option<String> = None;
-    // The label and base to register once the kernel answers.
-    let mut deferred: Option<(String, Option<String>)> = None;
-
-    if let Some(gate) = gate {
-        // Auto-register a session context so hook events land somewhere
-        // without requiring a model to call register_session first.
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let unix_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let session_id = mcp.session_id_arc().lock().ok().and_then(|g| g.clone());
-        let (label, label_base) =
-            startup_label(&cwd, unix_secs, agent_label, session_id.as_deref());
-        match mcp.auto_register(&label, &STARTUP_REGISTER_DELAYS).await {
-            AutoRegistration::Joined => {
-                pending_label_base = label_base;
-                tracing::info!(label = %label, "Auto-registered MCP session");
-            }
-            AutoRegistration::AlreadyJoined => {
-                tracing::info!("Auto-register found a context already joined");
-            }
-            AutoRegistration::Refused(reply) => tracing::warn!(
-                response = %reply,
-                "Auto-register refused — continuing without a joined context; \
-                 register_session can still be called manually",
-            ),
-            AutoRegistration::NoAnswer(reply) => {
-                tracing::warn!(
-                    response = %reply,
-                    "Auto-register got no answer — registering when the kernel answers",
-                );
-                deferred = Some((label, label_base));
-            }
-        }
-        gate.settle();
-    }
-
-    let listener =
-        start_hook_socket(&mcp, socket_path, owns_socket, hook_listener_slot, pending_label_base)
-            .await;
-
-    if let Some((label, label_base)) = deferred {
-        match mcp.register_when_connected(&label, &DEFERRED_FAULT_DELAYS).await {
-            AutoRegistration::Joined => {
-                if let (Some(listener), Some(base)) = (&listener, label_base) {
-                    listener.arm_label_stabilization(base);
-                }
-                tracing::info!(label = %label, "Auto-registered MCP session once the kernel answered");
-            }
-            AutoRegistration::AlreadyJoined => {
-                tracing::info!("Deferred auto-register found a context already joined; leaving its label");
-            }
-            AutoRegistration::Refused(reply) | AutoRegistration::NoAnswer(reply) => {
-                tracing::warn!(
-                    response = %reply,
-                    "Deferred auto-register failed — continuing without a joined context; \
-                     register_session can still be called manually",
-                )
-            }
-        }
-    }
-}
-
-/// Bind the hook socket and serve it. `None` when the socket is disabled or
-/// another live listener owns its path.
-async fn start_hook_socket(
-    mcp: &KaijutsuMcp,
-    socket_path: Option<PathBuf>,
-    owns_socket: Arc<AtomicBool>,
-    hook_listener_slot: Arc<Mutex<Option<Arc<HookListener>>>>,
-    pending_label_base: Option<String>,
-) -> Option<Arc<HookListener>> {
     let Some(socket_path) = socket_path else {
         tracing::warn!("$XDG_RUNTIME_DIR not set — hook socket disabled. Set --hook-socket explicitly to enable.");
-        return None;
+        return;
     };
 
     // Sweep other processes' abandoned sockets before binding ours —
@@ -424,7 +302,7 @@ async fn start_hook_socket(
                 "Failed to bind hook socket: {e} — continuing without a hook socket \
                  rather than share another listener's endpoint"
             );
-            return None;
+            return;
         }
     };
     owns_socket.store(true, Ordering::SeqCst);
@@ -441,16 +319,11 @@ async fn start_hook_socket(
                     .with_subscriptions(mcp.subscriptions().clone()),
             )
         }
-        kaijutsu_mcp::Backend::Remote(remote) => {
-            // shared_context_id is updated by register_session when a context is joined
-            Arc::new(HookListener::remote_with_agent(
-                remote.clone(),
-                Arc::clone(&remote.shared_context_id),
-                Arc::clone(mcp.session_id_arc()),
-                Arc::clone(mcp.agent_name_arc()),
-                pending_label_base,
-            ))
-        }
+        kaijutsu_mcp::Backend::Remote(remote) => Arc::new(HookListener::remote(
+            remote.clone(),
+            Arc::clone(mcp.session_id_arc()),
+            Arc::clone(mcp.agent_name_arc()),
+        )),
     };
 
     // Publish before spawning `serve` — `run_serve` reads this slot only
@@ -468,7 +341,6 @@ async fn start_hook_socket(
     });
 
     tracing::info!(socket = %socket_path.display(), "Hook socket started");
-    Some(listener)
 }
 
 /// One-shot hook client: reads stdin, sends to socket, prints response.
@@ -644,87 +516,6 @@ fn personal_key_warning(key_source: &KeySource, ssh_dir: Option<&Path>) -> Optio
     }
 }
 
-/// The placeholder label for a process that starts without a session id:
-/// `{agent}-{cwd basename}-{MMDD-HHMM}` (UTC). Once a hook event names the
-/// session, `stabilize_context_label` moves the context onto
-/// `auto_register_base`'s prefix plus `-{first 8 chars}`, the label a
-/// relaunch within the same session also reaches.
-fn auto_register_label(cwd: &Path, unix_secs: u64, agent: &str) -> String {
-    format!("{}-{}", auto_register_base(cwd, agent), format_stamp(unix_secs))
-}
-
-/// The label startup registration joins, and the base still waiting for a
-/// session id. A host-supplied session id gives the stable label
-/// `{base}-{sid8}` at once, so a relaunch within the same session attaches
-/// to the same context. Without one, a timestamped placeholder waits for
-/// the first hook event to name the session (`stabilize_context_label`).
-fn startup_label(
-    cwd: &Path,
-    unix_secs: u64,
-    agent: &str,
-    session_id: Option<&str>,
-) -> (String, Option<String>) {
-    let base = auto_register_base(cwd, agent);
-    match session_id {
-        Some(sid) => (format!("{base}-{}", short_session_suffix(sid)), None),
-        None => (auto_register_label(cwd, unix_secs, agent), Some(base)),
-    }
-}
-
-/// The label prefix stable for a whole agent session: `{agent}-{cwd
-/// basename}`, with no launch timestamp. `auto_register_label`'s prefix
-/// before the timestamp suffix — `stabilize_context_label` appends
-/// `-{sid8}` to THIS (not to the timestamped label) once the true session
-/// id is known, so relaunches of the same session converge on the same
-/// stable label instead of minting a fresh one per process.
-fn auto_register_base(cwd: &Path, agent: &str) -> String {
-    let dirname = cwd
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("kaijutsu");
-    format!("{agent}-{dirname}")
-}
-
-/// Short, stable label namespace for the detected MCP host.
-fn agent_label_prefix(agent: Option<&str>) -> &'static str {
-    match agent {
-        Some("claude-code") => "cc",
-        Some("codex") => "codex",
-        Some("antigravity") => "agy",
-        _ => "mcp",
-    }
-}
-
-/// Format a Unix timestamp (seconds) as `MMDD-HHMM`, UTC.
-///
-/// UTC rather than local time — a once-at-startup label stamp doesn't
-/// justify pulling in a timezone-database dependency.
-fn format_stamp(unix_secs: u64) -> String {
-    let days = (unix_secs / 86400) as i64;
-    let secs_of_day = unix_secs % 86400;
-    let (_year, month, day) = civil_from_days(days);
-    let hour = secs_of_day / 3600;
-    let minute = (secs_of_day % 3600) / 60;
-    format!("{month:02}{day:02}-{hour:02}{minute:02}")
-}
-
-/// Civil (year, month, day) date from days-since-Unix-epoch. Howard
-/// Hinnant's `civil_from_days` algorithm (proleptic Gregorian) — avoids
-/// pulling in a full date/time crate for a once-at-startup label stamp.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,77 +561,6 @@ mod tests {
     fn known_hosts_verification_is_on_unless_asked_otherwise() {
         let cli = Cli::try_parse_from(["kaijutsu-mcp", "--connect"]).expect("bare --connect parses");
         assert!(!cli.serve.insecure, "skipping verification must be opt-in");
-    }
-
-    // -- format_stamp / civil_from_days (item 4) --
-
-    #[test]
-    fn format_stamp_matches_known_epochs() {
-        // Ground truth via `date -u -d @<secs> +%m%d-%H%M`.
-        assert_eq!(format_stamp(0), "0101-0000");
-        assert_eq!(format_stamp(1_700_000_000), "1114-2213");
-        assert_eq!(format_stamp(1_234_567_890), "0213-2331");
-    }
-
-    // -- startup labels --
-
-    #[test]
-    fn a_host_session_id_gives_the_stable_label_at_once() {
-        let (label, pending) = startup_label(
-            Path::new("/home/amy/src/kaijutsu"),
-            0,
-            "cc",
-            Some("70b2c659-f80b-43ad-9f85-53196913838f"),
-        );
-        assert_eq!(label, "cc-kaijutsu-70b2c659");
-        assert_eq!(pending, None);
-    }
-
-    #[test]
-    fn without_a_session_id_a_placeholder_waits_for_stabilizing() {
-        let (label, pending) = startup_label(Path::new("/home/amy/src/kaijutsu"), 0, "cc", None);
-        assert_eq!(label, "cc-kaijutsu-0101-0000");
-        assert_eq!(pending.as_deref(), Some("cc-kaijutsu"));
-    }
-
-    #[test]
-    fn auto_register_label_falls_back_when_cwd_has_no_basename() {
-        // "/" has no file_name() component — must not panic.
-        let label = auto_register_label(Path::new("/"), 0, "cc");
-        assert_eq!(label, "cc-kaijutsu-0101-0000");
-    }
-
-    // -- auto_register_base (stable label prefix) --
-
-    #[test]
-    fn auto_register_base_has_no_timestamp() {
-        // The stable prefix `stabilize_context_label` appends `-{sid8}` to —
-        // it must be identical across two calls at different times, unlike
-        // `auto_register_label`'s timestamped output.
-        assert_eq!(
-            auto_register_base(Path::new("/home/amy/src/kaijutsu"), "cc"),
-            "cc-kaijutsu"
-        );
-    }
-
-    #[test]
-    fn auto_register_label_is_base_plus_stamp() {
-        // auto_register_label must derive from auto_register_base, not
-        // duplicate its own dirname logic — otherwise the two could drift
-        // and a relaunch's stable label would silently stop matching an
-        // earlier process's.
-        let cwd = Path::new("/home/amy/src/candle");
-        let base = auto_register_base(cwd, "cc");
-        let label = auto_register_label(cwd, 1_700_000_000, "cc");
-        assert_eq!(label, format!("{base}-{}", format_stamp(1_700_000_000)));
-    }
-
-    #[test]
-    fn agent_label_prefix_distinguishes_codex_and_claude() {
-        assert_eq!(agent_label_prefix(Some("claude-code")), "cc");
-        assert_eq!(agent_label_prefix(Some("codex")), "codex");
-        assert_eq!(agent_label_prefix(None), "mcp");
-        assert_eq!(agent_label_prefix(Some("future-agent")), "mcp");
     }
 
     // -- is_default_personal_key_path / personal_key_warning --

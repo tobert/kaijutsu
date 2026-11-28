@@ -6904,6 +6904,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "clap",
+ "claude-code-peer",
  "dirs",
  "futures",
  "hostname",

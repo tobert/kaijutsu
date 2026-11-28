@@ -5,9 +5,8 @@
 //! and, unless `--parent` names another, its `forked_from`, so every context
 //! has a root above it (`docs/character.md`, "Bootstrap: the person creates
 //! themself"). The kernel never chooses that context; a client that has no
-//! context yet chooses one with [`choose_parent`]. An MCP session created
-//! from a root console takes the MCP hub its person's sheet names as
-//! `forked_from` ([`ActorHandle::mcp_hub_of`]).
+//! context yet chooses one with [`choose_parent`]. An agent session is bound
+//! by `kj session attach` instead, which places it under the person's MCP hub.
 //!
 //! A client decides from the wire facts on [`ContextInfo`] (`performer`,
 //! `is_root_console`, `is_mcp_session`), never from a label.
@@ -83,47 +82,10 @@ pub fn choose_parent(explicit: Option<&str>, contexts: &[ContextInfo]) -> Result
     }
 }
 
-/// The MCP hub a session created from `parent` lands under: `Some` when
-/// `parent` is a root console (the hub is the new context's `forked_from`,
-/// the root console its senpai), `None` for any other parent. `hub` is the
-/// `mcp_hub_ctx` of the person's sheet. A root console whose sheet names no
-/// hub, or a hub that is not live in `contexts`, is an error.
-pub fn live_mcp_hub(parent: &ContextInfo, hub: Option<ContextId>, contexts: &[ContextInfo]) -> Result<Option<ContextId>, String> {
-    if !is_root_context(parent) {
-        return Ok(None);
-    }
-    let person = parent.performer.as_deref().unwrap_or(&parent.label);
-    let why = match hub {
-        None => "its sheet names none".to_string(),
-        Some(hub) => match contexts.iter().find(|context| context.id == hub) {
-            Some(context) if is_live(context) => return Ok(Some(hub)),
-            Some(_) => format!("its hub {} is archived or concluded", hub.short()),
-            None => format!("its hub {} is not in the kernel's listing", hub.short()),
-        },
-    };
-    Err(format!(
-        "root console '{}' of {person} has no live MCP hub ({why}): the kernel makes one at start and at \
-         `kj character create --root`; restart the kernel, or name a parent with --parent <label>",
-        parent.label
-    ))
-}
-
 /// The `kj` argv that creates `label`, performed by the live character
 /// `performer`, with its shell in `cwd` when one is given. The create
 /// lifecycle (the performer's rc directory) runs in that cwd.
 pub fn context_create_argv(label: &str, performer: &str, cwd: Option<&str>) -> Vec<String> {
-    context_create_argv_under(label, performer, cwd, None)
-}
-
-/// [`context_create_argv`] with `--parent <forked_from>` when one is given:
-/// the new context's `forked_from`, which is not its senpai (the context the
-/// create runs from). `forked_from` may be a label containing `/`.
-pub fn context_create_argv_under(
-    label: &str,
-    performer: &str,
-    cwd: Option<&str>,
-    forked_from: Option<&str>,
-) -> Vec<String> {
     let mut argv = vec![
         "context".to_string(), "create".to_string(),
         performer.to_string(),
@@ -133,10 +95,6 @@ pub fn context_create_argv_under(
     if let Some(cwd) = cwd {
         argv.push("--cwd".to_string());
         argv.push(cwd.to_string());
-    }
-    if let Some(forked_from) = forked_from {
-        argv.push("--parent".to_string());
-        argv.push(forked_from.to_string());
     }
     argv
 }
@@ -310,22 +268,7 @@ impl ActorHandle {
         performer: &str,
         cwd: Option<&str>,
     ) -> Result<CreatedContext, CreateContextError> {
-        self.create_context_in_client_cwd_under(parent, label, performer, cwd, None).await
-    }
-
-    /// [`Self::create_context_in_client_cwd`] with `--parent <forked_from>`
-    /// when one is given, as [`context_create_argv_under`] states it. A
-    /// session under a root console names the root's MCP hub
-    /// ([`Self::mcp_hub_of`]).
-    pub async fn create_context_in_client_cwd_under(
-        &self,
-        parent: ContextId,
-        label: &str,
-        performer: &str,
-        cwd: Option<&str>,
-        forked_from: Option<&str>,
-    ) -> Result<CreatedContext, CreateContextError> {
-        let mut argv = context_create_argv_under(label, performer, cwd, forked_from);
+        let mut argv = context_create_argv(label, performer, cwd);
         if cwd.is_some() {
             argv.push("--cwd-optional".to_string());
         }
@@ -344,36 +287,6 @@ impl ActorHandle {
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
         Ok(CreatedContext { id, cwd_refused })
-    }
-
-    /// The MCP hub a session created from `parent` lands under, read from
-    /// the person's sheet (`kj character show <person>`, its `mcp_hub_ctx`)
-    /// when `parent` is a root console; `None` for any other parent. The
-    /// rule is [`live_mcp_hub`].
-    pub async fn mcp_hub_of(&self, parent: ContextId, contexts: &[ContextInfo]) -> Result<Option<ContextId>, CreateContextError> {
-        let Some(info) = contexts.iter().find(|context| context.id == parent) else {
-            return Err(CreateContextError::Refused(format!("no such context: {}", parent.short())));
-        };
-        if !is_root_context(info) {
-            return Ok(None);
-        }
-        let Some(person) = info.performer.as_deref() else {
-            return Err(CreateContextError::Unread(format!("root console '{}' has no performer", info.label)));
-        };
-        let sheet = self
-            .execute_kj_quiet(parent, vec!["character".into(), "show".into(), person.to_string()])
-            .await
-            .map_err(CreateContextError::Call)?;
-        let data = sheet.data.as_ref().ok_or_else(|| {
-            CreateContextError::Unread(format!("character '{person}' has no sheet: {}", sheet.stderr.trim()))
-        })?;
-        let hub = match data.get("mcp_hub_ctx").and_then(serde_json::Value::as_str) {
-            None => None,
-            Some(hex) => Some(ContextId::parse(hex).map_err(|e| {
-                CreateContextError::Unread(format!("character '{person}' names an invalid MCP hub '{hex}': {e}"))
-            })?),
-        };
-        live_mcp_hub(info, hub, contexts).map_err(CreateContextError::Refused)
     }
 
     /// Archive `context_id` with `kj context archive <id> --confirm`, run
@@ -536,46 +449,6 @@ mod tests {
     /// person's sheet names; from any other context it lands under no hub,
     /// whatever the sheet says.
     ///
-    /// Falsified by returning the hub for a parent that is not a root
-    /// console, or by finding the hub by its label.
-    #[test]
-    fn a_root_console_parent_names_its_mcp_hub() {
-        let amy = root("amy");
-        let mut hub = ctx("not-the-label-mcp/amy", None);
-        hub.performer = None;
-        let banto = ctx("banto", Some(amy.id));
-        let labeled = ctx("mcp/amy", None);
-        let contexts = [amy.clone(), hub.clone(), banto.clone(), labeled];
-        assert_eq!(live_mcp_hub(&amy, Some(hub.id), &contexts), Ok(Some(hub.id)));
-        assert_eq!(live_mcp_hub(&banto, Some(hub.id), &contexts), Ok(None), "a named non-root parent behaves as before");
-    }
-
-    #[test]
-    fn a_root_console_with_no_live_hub_refuses_and_says_why() {
-        let amy = root("amy");
-        let mut archived = ctx("mcp/amy", None);
-        archived.archived = true;
-        let gone = ContextId::new();
-        let labeled = ctx("mcp/amy", None);
-        for (hub, contexts) in [
-            (None, vec![amy.clone(), labeled]),
-            (Some(archived.id), vec![amy.clone(), archived.clone()]),
-            (Some(gone), vec![amy.clone()]),
-        ] {
-            let error = live_mcp_hub(&amy, hub, &contexts).unwrap_err();
-            assert!(error.contains("MCP hub") && error.contains("amy"), "{error}");
-        }
-    }
-
-    #[test]
-    fn argv_names_the_forked_from_context_only_when_given() {
-        assert_eq!(
-            context_create_argv_under("s", "claude", Some("/app"), Some("mcp/amy")),
-            ["context", "create", "claude", "--name", "s", "--cwd", "/app", "--parent", "mcp/amy"]
-        );
-        assert_eq!(context_create_argv_under("s", "claude", None, None), context_create_argv("s", "claude", None));
-    }
-
     /// An MCP session runs its own archive, by the wire fact; its hub may
     /// hold no loadout.
     ///

@@ -1,0 +1,442 @@
+//! Binding a host agent session to the kaijutsu context that mirrors it.
+//!
+//! The kernel owns the binding (`kj session attach`, table `agent_sessions`).
+//! This module is the client side: it runs the verb lazily, the first time an
+//! event or tool call names a session, and caches the answer for this
+//! connection. The cache dies with the connection: after a reconnect (a
+//! kernel restart) the next call attaches again, and the kernel answers with
+//! the same context.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use kaijutsu_client::{CallError, ParentSource, PeerConfig, PeerInvocation};
+use kaijutsu_types::ContextId;
+
+use crate::RemoteState;
+
+/// A subagent of a bound session, as the host names it.
+#[derive(Debug, Clone, Copy)]
+pub struct Subagent<'a> {
+    pub id: &'a str,
+    pub kind: Option<&'a str>,
+}
+
+/// A context bound to a session or subagent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bound {
+    pub context_id: ContextId,
+    pub label: String,
+}
+
+/// Why a session could not be bound. A binding the gate holds carries the
+/// ask that releases it; the next call tries again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindError {
+    pub message: String,
+    pub ask_id: Option<String>,
+}
+
+impl BindError {
+    fn new(message: impl Into<String>) -> Self {
+        Self { message: message.into(), ask_id: None }
+    }
+}
+
+impl std::fmt::Display for BindError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BindError {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Key {
+    agent: String,
+    session_id: String,
+    subagent_id: Option<String>,
+}
+
+/// The bindings this connection has made, valid for one connection epoch.
+#[derive(Default)]
+pub struct SessionBindings {
+    epoch: u64,
+    bound: HashMap<Key, Bound>,
+}
+
+impl SessionBindings {
+    /// Forget every binding made on an earlier connection.
+    fn sync_epoch(&mut self, epoch: u64) {
+        if self.epoch != epoch {
+            self.bound.clear();
+            self.epoch = epoch;
+        }
+    }
+}
+
+/// The attach argv for a top-level session (`subagent` is `None`) or one of
+/// its subagents. A subagent inherits cwd and host from its session, so only
+/// a top-level attach carries them.
+fn attach_argv(
+    agent: &str,
+    session_id: &str,
+    subagent: Option<Subagent<'_>>,
+    character: Option<&str>,
+    cwd: Option<&str>,
+    host: Option<&str>,
+) -> Vec<String> {
+    let mut argv: Vec<String> = ["session", "attach", "--agent", agent, "--session", session_id]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let mut flag = |name: &str, value: &str| {
+        argv.push(name.to_string());
+        argv.push(value.to_string());
+    };
+    match subagent {
+        Some(subagent) => {
+            flag("--subagent", subagent.id);
+            if let Some(kind) = subagent.kind.filter(|kind| !kind.is_empty()) {
+                flag("--type", kind);
+            }
+        }
+        None => {
+            if let Some(cwd) = cwd {
+                flag("--cwd", cwd);
+            }
+            if let Some(host) = host.filter(|host| !host.is_empty()) {
+                flag("--host", host);
+            }
+        }
+    }
+    if let Some(character) = character {
+        flag("--character", character);
+    }
+    argv
+}
+
+/// This process's working directory as a `--cwd` value. `None` when it is
+/// unreadable or not UTF-8, which is logged: the kernel then picks the cwd.
+pub(crate) fn client_cwd() -> Option<String> {
+    match std::env::current_dir() {
+        Ok(dir) => dir.into_os_string().into_string().map_err(|dir| {
+            tracing::warn!(?dir, "the working directory is not UTF-8; binding without --cwd");
+        }).ok(),
+        Err(error) => {
+            tracing::warn!(%error, "the working directory is unreadable; binding without --cwd");
+            None
+        }
+    }
+}
+
+impl RemoteState {
+    /// The context bound to `session_id` (or to its `subagent`), attaching it
+    /// first when this connection has not. A top-level session is also
+    /// joined and attached as a peer, since `shell` and `whoami` act as it.
+    /// `recheck` asks the kernel again even on a cache hit, so a context
+    /// archived under a live session is replaced; a prompt does this once a
+    /// turn.
+    pub async fn ensure_bound(
+        &self,
+        agent: &str,
+        session_id: &str,
+        subagent: Option<Subagent<'_>>,
+        recheck: bool,
+    ) -> Result<Bound, BindError> {
+        if session_id.trim().is_empty() {
+            return Err(BindError::new("no session id to bind"));
+        }
+        let mut state = self.bindings.lock().await;
+        state.sync_epoch(self.actor.connection_epoch());
+
+        let top_key = Key { agent: agent.into(), session_id: session_id.into(), subagent_id: None };
+        let top = match state.bound.get(&top_key) {
+            Some(bound) if !recheck => bound.clone(),
+            cached => {
+                let cached = cached.map(|bound| bound.context_id);
+                let bound = self.attach_session(agent, session_id).await?;
+                if cached.is_some_and(|old| old != bound.context_id) {
+                    // A replaced session context takes its subagents' bindings with it.
+                    state.bound.retain(|key, _| !(key.agent == agent && key.session_id == session_id));
+                }
+                state.bound.insert(top_key, bound.clone());
+                bound
+            }
+        };
+        // The connection follows the newest top-level session: after `/clear`
+        // the old binding stays cached but `shell` must act in the new one.
+        self.activate(&top).await?;
+
+        let Some(subagent) = subagent else { return Ok(top) };
+        let key = Key { agent: agent.into(), session_id: session_id.into(), subagent_id: Some(subagent.id.into()) };
+        if let Some(bound) = state.bound.get(&key) {
+            return Ok(bound.clone());
+        }
+        let argv = attach_argv(agent, session_id, Some(subagent), self.character.as_deref(), None, None);
+        let data = self.run_attach(top.context_id, argv).await?;
+        let bound = Self::bound_from(&data)?;
+        state.bound.insert(key, bound.clone());
+        Ok(bound)
+    }
+
+    /// The cached binding for a top-level session, without attaching.
+    pub async fn bound(&self, agent: &str, session_id: &str) -> Option<Bound> {
+        let mut state = self.bindings.lock().await;
+        state.sync_epoch(self.actor.connection_epoch());
+        state.bound.get(&Key { agent: agent.into(), session_id: session_id.into(), subagent_id: None }).cloned()
+    }
+
+    /// Drop a session's bindings. Returns the top-level one and its
+    /// subagents'.
+    async fn forget(&self, agent: &str, session_id: &str) -> Option<(Bound, Vec<Bound>)> {
+        let mut state = self.bindings.lock().await;
+        state.sync_epoch(self.actor.connection_epoch());
+        let mut subagents = Vec::new();
+        state.bound.retain(|key, bound| {
+            let child = key.agent == agent && key.session_id == session_id && key.subagent_id.is_some();
+            if child {
+                subagents.push(bound.clone());
+            }
+            !child
+        });
+        let top = state.bound.remove(&Key { agent: agent.into(), session_id: session_id.into(), subagent_id: None })?;
+        Some((top, subagents))
+    }
+
+    /// Archive an ended session's context and its subagents' contexts, the
+    /// children first so none is left live under an archived senpai, and
+    /// drop the bindings. Each archive is bounded by `timeout`. `Ok(None)`
+    /// when this connection never bound the session. The first failure is
+    /// returned after every archive has been tried.
+    pub async fn archive_session(
+        &self,
+        agent: &str,
+        session_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Option<Bound>, String> {
+        let Some((top, subagents)) = self.forget(agent, session_id).await else { return Ok(None) };
+        let mut first_error = None;
+        for bound in subagents.iter().chain(std::iter::once(&top)) {
+            let outcome = match tokio::time::timeout(timeout, self.actor.archive_context_from_parent(bound.context_id)).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(format!("could not archive {} ({}): {e}", bound.label, bound.context_id.short())),
+                Err(_) => Err(format!("archiving {} ({}) timed out", bound.label, bound.context_id.short())),
+            };
+            match outcome {
+                Ok(()) => tracing::info!(context = %bound.context_id.short(), label = %bound.label, "archived an ended session's context"),
+                Err(e) => {
+                    tracing::error!("{e}; its label stays in the active set");
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(Some(top)),
+        }
+    }
+
+    /// Run `kj session attach` for a top-level session from the parent
+    /// `--parent`/`KAIJUTSU_PARENT` names, or the kernel's only root console.
+    async fn attach_session(&self, agent: &str, session_id: &str) -> Result<Bound, BindError> {
+        let contexts = self
+            .actor
+            .list_contexts()
+            .await
+            .map_err(|e| BindError::new(format!("could not list contexts: {e}")))?;
+        let parent = kaijutsu_client::choose_parent(self.parent.as_deref(), &contexts).map_err(BindError::new)?;
+        if parent.source == ParentSource::OnlyRoot {
+            tracing::warn!(parent = %parent.label, "no parent named; binding under the kernel's only root context");
+        }
+        let host = hostname::get().ok().and_then(|h| h.into_string().ok());
+        let argv = attach_argv(agent, session_id, None, self.character.as_deref(), client_cwd().as_deref(), host.as_deref());
+        let data = self.run_attach(parent.context_id, argv).await?;
+        let bound = Self::bound_from(&data)?;
+        if let Some(refused) = data.get("cwd_refused").and_then(serde_json::Value::as_str) {
+            tracing::warn!(
+                context_id = %bound.context_id,
+                refused,
+                "the kernel refused this directory as the context's cwd; set one with `kj context set . --cwd DIR`",
+            );
+        }
+        if let Some(previous) = data.get("previous_context").filter(|v| !v.is_null()) {
+            tracing::info!(context_id = %bound.context_id, %previous, "the session's earlier context was dead; bound a fresh one");
+        }
+        tracing::info!(context_id = %bound.context_id, label = %bound.label, session_id, "bound session");
+        Ok(bound)
+    }
+
+    /// Run one attach verb from `from` and return its `.data`. A gate hold
+    /// is an error naming the ask, never a retry here.
+    async fn run_attach(&self, from: ContextId, argv: Vec<String>) -> Result<serde_json::Value, BindError> {
+        let result = match self.actor.execute_kj_quiet(from, argv).await {
+            Ok(result) => result,
+            Err(CallError::Refused(refusal)) if refusal.ask_id().is_some() => {
+                let ask_id = refusal.ask_id().map(str::to_owned);
+                let message = format!(
+                    "kj session attach is held for approval ({refusal}); it runs again on the next event once allowed"
+                );
+                tracing::error!(?ask_id, "{message}");
+                return Err(BindError { message, ask_id });
+            }
+            Err(e) => return Err(BindError::new(format!("kj session attach failed: {e}"))),
+        };
+        if result.exit_code != 0 {
+            let detail = if result.stderr.trim().is_empty() { &result.stdout } else { &result.stderr };
+            return Err(BindError::new(format!("kj session attach refused: {}", detail.trim())));
+        }
+        result.data.ok_or_else(|| BindError::new("kj session attach succeeded without data"))
+    }
+
+    fn bound_from(data: &serde_json::Value) -> Result<Bound, BindError> {
+        let id = data
+            .get("context_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| BindError::new("kj session attach returned no context_id"))?;
+        let context_id = ContextId::parse(id)
+            .map_err(|e| BindError::new(format!("kj session attach returned an invalid context_id '{id}': {e}")))?;
+        let label = data.get("label").and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+        Ok(Bound { context_id, label })
+    }
+
+    /// Make `top` the context this connection acts in: join it, publish it
+    /// as the joined context, and attach as the peer `mcp/<label>`. A no-op
+    /// when it already is.
+    async fn activate(&self, top: &Bound) -> Result<(), BindError> {
+        if self.joined.read().await.as_ref().is_some_and(|joined| joined.context_id == top.context_id) {
+            return Ok(());
+        }
+        self.actor
+            .join_context(top.context_id)
+            .await
+            .map_err(|e| BindError::new(format!("could not join context {}: {e}", top.context_id.short())))?;
+        crate::finish_join(self, top.context_id, top.label.clone()).await;
+        self.attach_peer(&top.label).await;
+        Ok(())
+    }
+
+    /// Attach as a peer so the kernel's peer registry, and anything rendering
+    /// who is at the table, sees this session. Ambient, never load-bearing: a
+    /// failure is logged. Re-attaching with the same `(nick, instance)`
+    /// replaces the registration in place.
+    async fn attach_peer(&self, label: &str) {
+        let nick = crate::peer_nick_for_label(label);
+        let (peer_tx, peer_rx) = std::sync::mpsc::channel::<PeerInvocation>();
+        // A detached OS thread rather than `spawn_blocking`, so a
+        // `current_thread` runtime shutdown does not wait on it.
+        std::thread::spawn(move || {
+            while let Ok(invocation) = peer_rx.recv() {
+                let _ = invocation.reply.send(Err(format!(
+                    "mcp peer does not implement action '{}' yet",
+                    invocation.action
+                )));
+            }
+        });
+        let config = PeerConfig { nick: nick.clone(), instance: crate::mcp_peer_instance().to_string() };
+        match self.actor.attach_peer(config, peer_tx).await {
+            Ok(info) => tracing::info!(nick = %info.nick, "MCP session attached as peer"),
+            Err(e) => tracing::warn!(nick = %nick, "peer attach failed (non-fatal): {e}"),
+        }
+    }
+}
+
+/// The session id Claude Code recorded for its process `host_pid`, from
+/// `<sessions_dir>/<host_pid>.json`. Refused unless the pid still belongs to
+/// the process that wrote the descriptor, since a reused pid would name
+/// another session.
+pub fn host_session_id(sessions_dir: &Path, host_pid: u32) -> Result<String, String> {
+    let scan = claude_code_peer::scan_sessions_dir(sessions_dir)
+        .map_err(|e| format!("could not read Claude Code's session registry: {e}"))?;
+    let session = scan
+        .sessions
+        .iter()
+        .find(|session| session.descriptor.pid == host_pid)
+        .ok_or_else(|| {
+            format!("no Claude Code session descriptor for pid {host_pid} in {}", sessions_dir.display())
+        })?;
+    if session.reachable != claude_code_peer::Reachable::Alive {
+        return Err(format!(
+            "Claude Code's descriptor for pid {host_pid} is {}; refusing to trust its session id",
+            session.reachable.label()
+        ));
+    }
+    Ok(session.descriptor.session_id.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_top_level_attach_carries_cwd_host_and_character() {
+        let argv = attach_argv("claude-code", "sid-1", None, Some("claude"), Some("/work/proj"), Some("zorak"));
+        assert_eq!(
+            argv,
+            [
+                "session", "attach", "--agent", "claude-code", "--session", "sid-1",
+                "--cwd", "/work/proj", "--host", "zorak", "--character", "claude",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_subagent_attach_names_the_subagent_and_leaves_cwd_to_its_session() {
+        let subagent = Subagent { id: "a1", kind: Some("Explore") };
+        let argv = attach_argv("claude-code", "sid-1", Some(subagent), None, Some("/work/proj"), Some("zorak"));
+        assert_eq!(
+            argv,
+            ["session", "attach", "--agent", "claude-code", "--session", "sid-1", "--subagent", "a1", "--type", "Explore"]
+        );
+    }
+
+    #[test]
+    fn bindings_made_on_an_earlier_connection_are_forgotten() {
+        let mut state = SessionBindings::default();
+        let key = Key { agent: "claude-code".into(), session_id: "s".into(), subagent_id: None };
+        state.sync_epoch(1);
+        state.bound.insert(key.clone(), Bound { context_id: ContextId::new(), label: "l".into() });
+        state.sync_epoch(1);
+        assert!(state.bound.contains_key(&key), "the same connection keeps its bindings");
+        state.sync_epoch(2);
+        assert!(state.bound.is_empty(), "a reconnect drops them so the next call attaches again");
+    }
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("kj-mcp-sessions-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Field 22 of `/proc/<pid>/stat`, which Claude Code records as `procStart`.
+    fn proc_start(pid: u32) -> String {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let after_comm = &stat[stat.rfind(')').unwrap() + 2..];
+        after_comm.split(' ').nth(19).unwrap().to_string()
+    }
+
+    fn descriptor(pid: u32, proc_start: &str, session_id: &str) -> String {
+        format!(
+            r#"{{"pid":{pid},"sessionId":"{session_id}","cwd":"/work","procStart":"{proc_start}","version":"2.1.233","peerProtocol":1,"messagingSocketPath":"/run/user/1000/cc-socks/{pid}.sock","status":"idle"}}"#
+        )
+    }
+
+    /// Falsified by dropping the liveness check: a reused pid would answer
+    /// with a dead session's id.
+    #[test]
+    fn the_descriptor_names_the_session_only_while_its_process_lives() {
+        let pid = std::process::id();
+        let dir = scratch_dir("descriptor");
+        std::fs::write(dir.join(format!("{pid}.json")), descriptor(pid, &proc_start(pid), "sid-live")).unwrap();
+        assert_eq!(host_session_id(&dir, pid).unwrap(), "sid-live");
+
+        std::fs::write(dir.join(format!("{pid}.json")), descriptor(pid, "1", "sid-reused")).unwrap();
+        let refused = host_session_id(&dir, pid).unwrap_err();
+        assert!(refused.contains("refusing"), "{refused}");
+
+        let missing = host_session_id(&dir, pid + 1).unwrap_err();
+        assert!(missing.contains("no Claude Code session descriptor"), "{missing}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

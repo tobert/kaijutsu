@@ -5,5 +5,6 @@
   "hook_event_name": "SubagentStop",
   "agent_id": "agent-7f2654d6",
   "agent_type": "Explore",
-  "agent_name": "explore-the-codebase"
+  "agent_name": "explore-the-codebase",
+  "last_assistant_message": "Found three call sites."
 }

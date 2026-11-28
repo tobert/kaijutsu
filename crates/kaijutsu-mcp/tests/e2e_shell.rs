@@ -2,7 +2,7 @@
 //!
 //! These stand up a real ephemeral SSH server (the full SSH + Cap'n Proto
 //! stack) and drive `KaijutsuMcp` exactly as a connected agent would:
-//! `connect_with_config` → `register_session` → `shell`. This is the
+//! `connect_with_config` → bind → `shell`. This is the
 //! layer that had no coverage — the in-`src` unit tests only exercise the
 //! local (no-server) input path, and the server-side integration tests use the
 //! raw `kernel.subscribe_output()` channel rather than the MCP's
@@ -20,12 +20,11 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Mutex, OnceLock};
 
-use rmcp::handler::server::wrapper::Parameters;
 use tokio::net::TcpListener;
 use tokio::task::LocalSet;
 
 use kaijutsu_client::{KeySource, SshConfig};
-use kaijutsu_mcp::{KaijutsuMcp, RegisterSessionRequest, ShellRequest};
+use kaijutsu_mcp::{KaijutsuMcp, ShellRequest};
 use kaijutsu_server::{SshServer, SshServerConfig};
 
 /// capnp-rpc requires a current-thread runtime with a LocalSet.
@@ -99,24 +98,19 @@ async fn connect_mcp(addr: SocketAddr) -> KaijutsuMcp {
     KaijutsuMcp::connect_with_config(config, "e2e-test", Some("e2e-session")).with_character(Some(MCP_CHARACTER.to_string()))
 }
 
-/// Register a session, retrying while the freshly-spawned actor is still
-/// connecting (`not ready: idle`). Mirrors how a real agent calls
-/// `register_session` only once the connection has settled. Returns the parsed
-/// success envelope, or panics on timeout.
-async fn register_with_retry(mcp: &KaijutsuMcp, label: &str) -> serde_json::Value {
+/// Bind the session, retrying while the freshly-spawned actor is still
+/// connecting (`not ready: idle`). The first tool call binds on its own; this
+/// binds up front so a test can reach the joined context before running one.
+async fn bind_with_retry(mcp: &KaijutsuMcp) -> kaijutsu_mcp::session_binding::Bound {
+    let mut last = String::new();
     for _ in 0..100 {
-        let raw = mcp
-            .register_session(Parameters(RegisterSessionRequest {
-                label: Some(label.to_string()),
-            }))
-            .await;
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-            return v;
+        match mcp.bind_own_session().await {
+            Ok(bound) => return bound,
+            Err(e) => last = e,
         }
-        // Non-JSON means an error string (e.g. "not ready: idle") — back off.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    panic!("register_session never became ready");
+    panic!("the session never bound; last error: {last}");
 }
 
 /// The core regression guard: a command's stdout must survive the trip through
@@ -127,11 +121,7 @@ fn shell_returns_stdout() {
         let addr = start_server().await;
         let mcp = connect_mcp(addr).await;
 
-        let reg = register_with_retry(&mcp, "e2e").await;
-        assert!(
-            reg.get("success").and_then(|v| v.as_bool()).unwrap_or(false),
-            "register_session did not succeed: {reg}"
-        );
+        bind_with_retry(&mcp).await;
 
         let out = mcp
             .shell_impl(ShellRequest {
@@ -172,7 +162,7 @@ fn shell_omitted_run_in_background_waits_for_completion() {
     run_local(async {
         let addr = start_server().await;
         let mcp = connect_mcp(addr).await;
-        register_with_retry(&mcp, "omitted-run-in-background").await;
+        bind_with_retry(&mcp).await;
 
         let request: ShellRequest = serde_json::from_value(serde_json::json!({
             "command": "echo hello",
@@ -193,7 +183,7 @@ fn shell_explicit_background_returns_a_receipt_and_wait_observes_completion() {
     run_local(async {
         let addr = start_server().await;
         let mcp = connect_mcp(addr).await;
-        register_with_retry(&mcp, "async-receipt").await;
+        bind_with_retry(&mcp).await;
         let request = serde_json::from_value(serde_json::json!({
             "command": "sleep 3; echo async-finished",
             "run_in_background": true,
@@ -223,7 +213,7 @@ fn shell_survives_dead_event_feed() {
         let addr = start_server().await;
         let mcp = connect_mcp(addr).await;
 
-        register_with_retry(&mcp, "e2e-dead-feed").await;
+        bind_with_retry(&mcp).await;
 
         // Kill the client's own event listener — `remote.change` now never
         // advances again, exactly as if the server had reaped our FlowBus
@@ -235,7 +225,7 @@ fn shell_survives_dead_event_feed() {
             let guard = remote.joined.read().await;
             guard
                 .as_ref()
-                .expect("register_session must have joined a context")
+                .expect("binding the session must have joined a context")
                 .debug_kill_event_listener();
         }
 
@@ -290,7 +280,7 @@ fn shell_returns_full_nontrivial_stdout() {
         let addr = start_server().await;
         let mcp = connect_mcp(addr).await;
 
-        register_with_retry(&mcp, "e2e-long-stdout").await;
+        bind_with_retry(&mcp).await;
 
         // `head -c N /dev/zero` writes exactly N bytes then exits cleanly
         // (EOF, not a broken pipe); `tr` reads that to its own EOF and exits
@@ -340,7 +330,7 @@ fn shell_returns_nonzero_exit_code() {
         let addr = start_server().await;
         let mcp = connect_mcp(addr).await;
 
-        register_with_retry(&mcp, "e2e-exit-code").await;
+        bind_with_retry(&mcp).await;
 
         let out = mcp
             .shell_impl(ShellRequest {
@@ -376,7 +366,7 @@ fn shell_sequential_commands() {
         let addr = start_server().await;
         let mcp = connect_mcp(addr).await;
 
-        register_with_retry(&mcp, "e2e-seq").await;
+        bind_with_retry(&mcp).await;
 
         for n in 1..=3 {
             let out = mcp
@@ -410,8 +400,7 @@ fn published_shell_retains_broker_output() {
     run_local(async {
         let addr = start_server().await;
         let mcp = connect_mcp(addr).await;
-        let registration = register_with_retry(&mcp, "broker-shell").await;
-        assert_eq!(registration["success"], true, "{registration}");
+        bind_with_retry(&mcp).await;
         let (server_io, client_io) = tokio::io::duplex(16384);
         let server = tokio::task::spawn_local(async move {
             mcp.serve(server_io).await.unwrap().waiting().await.unwrap();
@@ -454,7 +443,7 @@ fn shell_at_the_root_warns_on_every_call() {
     run_local(async {
         let addr = start_server().await;
         let mcp = connect_mcp(addr).await;
-        register_with_retry(&mcp, "root-cwd").await;
+        bind_with_retry(&mcp).await;
         let run = |command: &str| {
             let request = ShellRequest { command: command.to_string(), run_in_background: false, timeout_secs: Some(30) };
             let mcp = &mcp;

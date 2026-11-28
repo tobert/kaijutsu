@@ -18,14 +18,16 @@ kaijutsu-kernel.workspace = true
 kaijutsu-types.workspace = true
 kaijutsu-client = { workspace = true, features = ["cli"] }
 kaijutsu-agent-tools.workspace = true
+# Claude Code's session descriptor, the session id source before any hook event.
+claude-code-peer.workspace = true
 kaijutsu-telemetry.workspace = true
 tokio.workspace = true
 futures.workspace = true
 anyhow.workspace = true
 whoami.workspace = true
 clap.workspace = true
-# Registering client's own hostname, sent to the kernel as advisory
-# `origin_host` metadata (register_session). Same crate + idiom as
+# This machine's hostname, sent to the kernel as advisory `origin_host`
+# metadata when a session binds. Same crate + idiom as
 # kaijutsu-app's `sink_host()` (midi_presence.rs) — one convention for
 # "which machine" across the workspace.
 hostname.workspace = true
