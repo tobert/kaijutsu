@@ -19,6 +19,27 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   `drain_local_drifts` locally). Decide whether a read is idempotent; if so,
   move consumption to an explicit acknowledgment.
 
+## Agent session mirror: what the rewrite leaves open (2026-11-28)
+- **Unverified live.** Which session id Claude Code's `SessionEnd` carries on
+  `/clear` (the bridge assumes the ending one, per the hook docs), and
+  whether `~/.claude/sessions/<pid>.json` updates its `sessionId` after
+  `/clear`. Check both against real payloads once the new bridge runs.
+- **Archive after a reconnect.** A `/clear` or a stdio-close archive that
+  follows a reconnect finds no cached binding (`RemoteState::bound`) and
+  archives nothing. Look the context up with `kj session show <sid>` instead.
+- **A cleared session's peer stays registered.** Each top-level session
+  attaches peer `mcp/<label>` under the process's instance; after `/clear`
+  the old nick remains until the process exits.
+- **No backfill.** Session contexts made before `c5b7e83e` have no
+  `agent_sessions` row and read `is_mcp_session = false`; a live session
+  gets a fresh context the first time the new bridge binds it.
+- **`kaijutsu-acp` keeps its own label upsert** (`bridge.rs`, the path
+  lifted from the old `register_session`). Move it to
+  `kj session attach --agent acp`.
+- **`mcp-kaijutsu-1121-1956`** is a dead session context left live because
+  it still holds the music kohai `bass`, `pads`, and `drums`. Decide whether
+  to archive them with it.
+
 ## Kernel MCP client: what the hardening pass leaves open (2026-11-27)
 - The client no longer advertises elicitation, because nothing answers it.
   Advertise it again when a responder routes the request to a person or the
@@ -493,7 +514,6 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
 
 - **Root performer privileges.** A root character cast as a model performer carries the human root's placement privilege into that model's `kj` calls; authority rules need strict context checks.
 - **Console approval & shell children.** Drift asks take no `--remember`; shell child grants need alignment with admin capabilities.
-- **Session cleanup.** Archived label reuse and MCP session lifecycle synchronization require robust checks.
 
 ## Music refresh: live run findings
 
