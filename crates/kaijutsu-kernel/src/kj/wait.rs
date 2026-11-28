@@ -158,8 +158,9 @@ fn truncate_at_bytes(s: &str, max: usize) -> (&str, bool) {
 }
 
 /// A finished operation's outcome for the text of `kj wait --operation`:
-/// ` (<status>, exit <code>)` and then each nonempty stream, cut at
-/// `max_bytes`. The full envelope stays in the structured data.
+/// ` (<status>, exit <code>)` and then each nonempty stream, keeping its last
+/// `max_bytes`, where a run's verdict and final error are. The full envelope
+/// stays in the structured data.
 fn operation_outcome(envelope: &kaijutsu_types::shell_envelope::ShellEnvelope, max_bytes: usize) -> String {
     let status = envelope.status.as_str();
     let exit = envelope.exit_code.map_or_else(|| "no exit code".to_string(), |c| format!("exit {c}"));
@@ -168,13 +169,24 @@ fn operation_outcome(envelope: &kaijutsu_types::shell_envelope::ShellEnvelope, m
         if text.is_empty() {
             continue;
         }
-        let (kept, truncated) = truncate_at_bytes(text, max_bytes);
-        out.push_str(&format!("\n{name}:\n{}", kept.trim_end_matches('\n')));
+        let (kept, truncated) = last_bytes(text, max_bytes);
+        out.push_str(&format!("\n{name}:"));
         if truncated {
-            out.push_str(&format!("\n[{name} truncated at {max_bytes} of {} bytes; the full text is in data.state.envelope]", text.len()));
+            out.push_str(&format!("\n[the last {} of {} bytes; the full text is in data.state.envelope]", kept.len(), text.len()));
         }
+        out.push_str(&format!("\n{}", kept.trim_end_matches('\n')));
     }
     out
+}
+
+/// The suffix of `s` at most `max` bytes long, starting on a UTF-8
+/// character boundary, and whether anything was dropped.
+fn last_bytes(s: &str, max: usize) -> (&str, bool) {
+    if s.len() <= max {
+        return (s, false);
+    }
+    let start = (s.len() - max..=s.len()).find(|&i| s.is_char_boundary(i)).unwrap_or(s.len());
+    (&s[start..], true)
 }
 
 /// One rendered tail entry.
@@ -1226,6 +1238,12 @@ mod tests {
         assert_eq!(second["state"], first["state"], "wait reads a durable result; it must not consume it");
     }
 
+    #[test]
+    fn last_bytes_starts_on_a_character_boundary() {
+        assert_eq!(super::last_bytes("ab日本", 4), ("本", true));
+        assert_eq!(super::last_bytes("ab", 4), ("ab", false));
+    }
+
     /// The text a model reads carries the command's outcome and output, not
     /// just "done": the waiter is usually a model polling a background run.
     /// Falsified by rendering only `operation <id>: done`.
@@ -1238,7 +1256,7 @@ mod tests {
         let mut envelope = kaijutsu_types::shell_envelope::ShellEnvelope::new(
             kaijutsu_types::shell_envelope::ShellStatus::Error,
         );
-        envelope.stdout = format!("probe-out\n{}", "x".repeat(100));
+        envelope.stdout = format!("{}\nverdict: 3 failed", "x".repeat(100));
         envelope.stderr = "probe-err\n".into();
         envelope.exit_code = Some(3);
         d.kernel().shell_operations().complete(&receipt.operation_id, envelope).unwrap();
@@ -1249,10 +1267,10 @@ mod tests {
         ], &caller_with_context(context)).await;
         let text = result.message();
         assert!(text.contains("error, exit 3"), "names the outcome: {text}");
-        assert!(text.contains("probe-out"), "carries stdout: {text}");
+        assert!(text.contains("verdict: 3 failed"), "keeps the end of stdout, where a run's verdict is: {text}");
         assert!(text.contains("probe-err"), "carries stderr: {text}");
         assert!(!text.contains(&"x".repeat(30)), "truncates at --max-bytes: {text}");
-        assert!(text.contains("truncated"), "says it truncated: {text}");
+        assert!(text.contains("the last 20 of"), "says it truncated: {text}");
         assert_eq!(data_of(&result)["status"], "done", "the wait itself settled");
     }
 
