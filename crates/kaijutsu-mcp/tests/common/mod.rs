@@ -89,7 +89,7 @@ pub fn connect_with(addr: SocketAddr, key_source: KeySource, session_id: Option<
         key_source,
         insecure: true,
     };
-    KaijutsuMcp::connect_with_config(config, "e2e-test", session_id).with_character(character.map(String::from))
+    KaijutsuMcp::connect_with_config(config, session_id).with_character(character.map(String::from))
 }
 
 pub fn remote(mcp: &KaijutsuMcp) -> &RemoteState {

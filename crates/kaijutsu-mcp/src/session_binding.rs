@@ -51,6 +51,9 @@ impl std::fmt::Display for BindError {
 
 impl std::error::Error for BindError {}
 
+/// How long a bind waits for the kernel connection to come up.
+const CONNECT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Key {
     agent: String,
@@ -133,7 +136,7 @@ pub(crate) fn client_cwd() -> Option<String> {
 impl RemoteState {
     /// The context bound to `session_id` (or to its `subagent`), attaching it
     /// first when this connection has not. A top-level session is also
-    /// joined and attached as a peer, since `shell` and `whoami` act as it.
+    /// joined and attached as a peer, since `shell` acts as it.
     /// `recheck` asks the kernel again even on a cache hit, so a context
     /// archived under a live session is replaced; a prompt does this once a
     /// turn.
@@ -147,6 +150,7 @@ impl RemoteState {
         if session_id.trim().is_empty() {
             return Err(BindError::new("no session id to bind"));
         }
+        self.await_connected().await;
         let mut state = self.bindings.lock().await;
         state.sync_epoch(self.actor.connection_epoch());
 
@@ -178,6 +182,33 @@ impl RemoteState {
         let bound = Self::bound_from(&data)?;
         state.bound.insert(key, bound.clone());
         Ok(bound)
+    }
+
+    /// Wait, bounded by [`CONNECT_WAIT`], for the actor's first connection,
+    /// so a call made right after startup binds instead of failing on
+    /// "connecting". Only before the first handshake: during a later outage
+    /// a hook must answer at once, and the call fails with its own error.
+    async fn await_connected(&self) {
+        use kaijutsu_client::ConnectionStatus;
+        if self.actor.connection_epoch() != 0 {
+            return;
+        }
+        let mut status = self.actor.watch_status();
+        if matches!(*status.borrow(), ConnectionStatus::Connected { .. }) {
+            return;
+        }
+        // A fresh actor stays idle until a command reaches it.
+        if matches!(*status.borrow(), ConnectionStatus::Idle) {
+            let _ = self.actor.whoami().await;
+        }
+        let settled = tokio::time::timeout(
+            CONNECT_WAIT,
+            status.wait_for(|s| matches!(s, ConnectionStatus::Connected { .. } | ConnectionStatus::Terminal { .. })),
+        )
+        .await;
+        if settled.is_err() {
+            tracing::warn!("the kernel connection is not up after {CONNECT_WAIT:?}; the call goes ahead and reports its own error");
+        }
     }
 
     /// The cached binding for a top-level session, without attaching.

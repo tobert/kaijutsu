@@ -21,6 +21,14 @@ async fn shell(mcp: &kaijutsu_mcp::KaijutsuMcp, command: &str) -> rmcp::model::C
     mcp.shell_impl(ShellRequest { command: command.to_string(), run_in_background: false, timeout_secs: Some(30) }, None).await
 }
 
+/// `kj whoami`'s data, run through `shell`.
+async fn kj_whoami(mcp: &kaijutsu_mcp::KaijutsuMcp) -> serde_json::Value {
+    let out = shell(mcp, "kj whoami").await;
+    let env = out.structured_content.expect("shell envelope");
+    assert_eq!(env["status"], "done", "{env}");
+    env["data"].clone()
+}
+
 fn user_and_model(mirrored: &[(Role, String)]) -> Vec<(Role, String)> {
     mirrored.iter().filter(|(role, _)| matches!(role, Role::User | Role::Model)).cloned().collect()
 }
@@ -85,13 +93,11 @@ fn a_tool_call_with_no_session_id_fails_with_a_clear_message() {
         assert_eq!(result.is_error, Some(true), "{result:?}");
         let text = format!("{:?}", result.content);
         assert!(text.contains("no session id"), "{text}");
-        let whoami = mcp.whoami().await;
-        assert!(whoami.contains("no session id"), "{whoami}");
         assert_eq!(bound_sessions(&mcp).await, serde_json::json!([]), "a failed call binds nothing");
     });
 }
 
-/// `shell` and `whoami` act in the context the first event bound.
+/// `shell`, and so `kj whoami`, act in the context the first event bound.
 #[test]
 fn shell_and_whoami_act_in_the_bound_context() {
     run_local(async {
@@ -111,11 +117,10 @@ fn shell_and_whoami_act_in_the_bound_context() {
             "the command ran in the session's context"
         );
 
-        let whoami: serde_json::Value = serde_json::from_str(&mcp.whoami().await).expect("whoami is JSON");
-        assert_eq!(whoami["bound_context"]["context_id"], bound.context_id.to_hex(), "{whoami}");
-        assert_eq!(whoami["bound_context"]["label"], bound.label, "{whoami}");
-        assert_eq!(whoami["session_id"], SID, "{whoami}");
-        assert_eq!(whoami["context_id"], bound.context_id.short(), "the connection joined it: {whoami}");
+        let whoami = kj_whoami(&mcp).await;
+        assert_eq!(whoami["context"]["context_id"], bound.context_id.to_hex(), "{whoami}");
+        assert_eq!(whoami["context"]["label"], bound.label, "{whoami}");
+        assert_eq!(whoami["agent_session"]["key"], format!("claude-code/{SID}"), "{whoami}");
     });
 }
 
@@ -159,8 +164,8 @@ fn clear_archives_the_ended_sessions_context_and_the_next_session_gets_a_new_one
         assert!(!is_archived(&mcp, second.context_id).await);
 
         // The connection acts in the new session now.
-        let whoami: serde_json::Value = serde_json::from_str(&mcp.whoami().await).unwrap();
-        assert_eq!(whoami["bound_context"]["context_id"], second.context_id.to_hex(), "{whoami}");
+        let whoami = kj_whoami(&mcp).await;
+        assert_eq!(whoami["context"]["context_id"], second.context_id.to_hex(), "{whoami}");
 
         // The peer registration follows: one per process, now the new session's nick.
         let nicks: Vec<String> = remote(&mcp).actor.list_peers().await.unwrap().into_iter()

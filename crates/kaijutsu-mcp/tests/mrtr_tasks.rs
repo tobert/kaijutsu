@@ -92,7 +92,7 @@ async fn connect_mcp(addr: SocketAddr) -> KaijutsuMcp {
         key_source,
         insecure: true,
     };
-    KaijutsuMcp::connect_with_config(config, "mrtr-test", Some("tasks-test-session"))
+    KaijutsuMcp::connect_with_config(config, Some("tasks-test-session"))
         .with_character(Some(MCP_CHARACTER.to_string()))
 }
 

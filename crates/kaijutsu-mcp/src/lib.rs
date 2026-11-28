@@ -216,13 +216,7 @@ impl ShellCompletion {
     /// failed) reads the field rather than the flag.
     #[cfg(test)]
     fn to_tool_result(&self) -> CallToolResult {
-        let env = self.to_envelope();
-        let value = env.to_value();
-        if env.is_error() {
-            CallToolResult::structured_error(value)
-        } else {
-            CallToolResult::structured(value)
-        }
+        shell_tool_result(&self.to_envelope())
     }
 
     /// The envelope as a real `serde_json::Value`.
@@ -315,6 +309,83 @@ impl ShellCompletion {
 /// The schema and the envelope are one definition in `kaijutsu-types`, which
 /// is what keeps this tool's declared shape in step with what it actually
 /// returns — and with what the in-kernel `shell` tool returns.
+/// A `shell` call's tool result: [`shell_text`] as `content`, the model's
+/// reading, and the whole envelope as `structuredContent`, for programs.
+/// A nonzero exit sets `isError`, matching the in-kernel `shell` tool.
+fn shell_tool_result(envelope: &ShellEnvelope) -> CallToolResult {
+    let mut result = if envelope.is_error() {
+        CallToolResult::structured_error(envelope.to_value())
+    } else {
+        CallToolResult::structured(envelope.to_value())
+    };
+    result.content = vec![ContentBlock::text(shell_text(envelope))];
+    result
+}
+
+/// What a model reads from a `shell` call: the command's structured `data`
+/// as JSON when it has some, otherwise its stdout (and `[stderr]` and
+/// stderr), then one bracketed line for anything the caller must act on: a
+/// status other than done, an operation or ask to collect, a warning, an
+/// error, truncated output, a changed cwd. Data that is only stdout split
+/// into lines is text, and a background receipt's data is not output.
+fn shell_text(envelope: &ShellEnvelope) -> String {
+    let pending = matches!(envelope.status, ShellStatus::Running | ShellStatus::Waiting);
+    let data = envelope.data.as_ref().filter(|data| !pending && !is_text_lines(data));
+    let body = match data {
+        Some(data) => data.to_string(),
+        None => envelope.stdout.clone(),
+    };
+    let mut out = kaijutsu_types::shell_envelope::join_streams(&body, &envelope.stderr);
+
+    let mut notes = Vec::new();
+    if envelope.status != ShellStatus::Done {
+        notes.push(match envelope.exit_code {
+            Some(code) => format!("{}, exit {code}", envelope.status.as_str()),
+            None => envelope.status.as_str().to_string(),
+        });
+    }
+    if let Some(ask) = &envelope.ask_id {
+        notes.push(format!("waiting on ask {ask}"));
+    }
+    if pending && let Some(op) = &envelope.operation_id {
+        notes.push(format!("collect with `kj wait --operation {op}`"));
+    }
+    if let Some(error) = &envelope.error {
+        notes.push(error.clone());
+    }
+    if let Some(warning) = &envelope.warning {
+        notes.push(format!("warning: {warning}"));
+    }
+    if envelope.did_spill == Some(true) {
+        notes.push("output truncated".to_string());
+    }
+    if let Some(cwd) = &envelope.cwd {
+        notes.push(format!("cwd {cwd}"));
+    }
+    if !notes.is_empty() {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("[{}]", notes.join("; ")));
+    }
+    if out.is_empty() {
+        out.push_str("(no output)");
+    }
+    out
+}
+
+/// Whether `data` is only text lines (`[{"TEXT": ...}, ...]`), which says
+/// nothing stdout does not.
+fn is_text_lines(data: &serde_json::Value) -> bool {
+    match data {
+        serde_json::Value::Null => true,
+        serde_json::Value::Array(items) => items.iter().all(|item| {
+            item.as_object().is_some_and(|o| o.len() == 1 && o.get("TEXT").is_some_and(serde_json::Value::is_string))
+        }),
+        _ => false,
+    }
+}
+
 fn shell_output_schema() -> std::sync::Arc<rmcp::model::JsonObject> {
     let obj = match ShellEnvelope::output_schema() {
         serde_json::Value::Object(m) => m,
@@ -503,8 +574,6 @@ pub struct KaijutsuMcp {
     _bg_task: Option<Arc<AbortOnDrop>>,
     /// Agent session ID (e.g., a Codex thread ID or Claude Code session UUID).
     session_id: Arc<Mutex<Option<String>>>,
-    /// Context label used at connection time.
-    context_name: String,
     /// Hosting agent name. Shared with the hook listener because a lifecycle
     /// event may identify the host when startup detection could not.
     agent_name: Arc<Mutex<Option<String>>>,
@@ -551,7 +620,6 @@ impl KaijutsuMcp {
             server_state: McpServerState::default(),
             _bg_task: None,
             session_id: Arc::new(Mutex::new(None)),
-            context_name: "local".to_string(),
             agent_name: Arc::new(Mutex::new(None)),
             subscriptions: SubscriptionHub::new(),
             inflight: Arc::new(Mutex::new(HashMap::new())),
@@ -584,7 +652,6 @@ impl KaijutsuMcp {
     pub fn connect(
         host: &str,
         port: u16,
-        context_name: &str,
         session_id: Option<&str>,
         agent_name: Option<&str>,
         key_source: KeySource,
@@ -598,7 +665,7 @@ impl KaijutsuMcp {
             insecure,
             ..SshConfig::default()
         };
-        let mut server = Self::connect_with_config(config, context_name, session_id);
+        let mut server = Self::connect_with_config(config, session_id);
         server.agent_name = Arc::new(Mutex::new(agent_name.map(String::from)));
         server
     }
@@ -614,7 +681,6 @@ impl KaijutsuMcp {
     /// and does NOT join a context.
     pub fn connect_with_config(
         config: SshConfig,
-        context_name: &str,
         cc_session_id: Option<&str>,
     ) -> Self {
         tracing::debug!(?config, "Spawning RPC actor");
@@ -623,7 +689,7 @@ impl KaijutsuMcp {
         // starving the single-threaded RPC LocalSet with foreign-context events.
         let actor = spawn_actor(config, None, mcp_peer_instance().to_string(), true);
 
-        tracing::info!(context_label = %context_name, "RPC actor spawned; it connects on first use");
+        tracing::info!("RPC actor spawned; it connects on first use");
 
         let subscriptions = SubscriptionHub::new();
 
@@ -645,7 +711,6 @@ impl KaijutsuMcp {
             server_state: McpServerState::default(),
             _bg_task: None,
             session_id: Arc::new(Mutex::new(cc_session_id.map(String::from))),
-            context_name: context_name.to_string(),
             agent_name: Arc::new(Mutex::new(
                 cc_session_id.map(|_| "claude-code".to_string()),
             )),
@@ -1064,7 +1129,7 @@ impl KaijutsuMcp {
             envelope.data = Some(serde_json::json!({
                 "command_block_id": cmd_block_id.to_key(), "context_id": ctx_id,
             }));
-            return CallToolResult::structured(envelope.to_value());
+            return shell_tool_result(&envelope);
         }
 
         tracing::info!(
@@ -1099,11 +1164,7 @@ impl KaijutsuMcp {
                 Err(e) => tracing::warn!("Shell command: reading the context cwd for the root warning failed: {e}"),
             }
         }
-        if envelope.is_error() {
-            CallToolResult::structured_error(envelope.to_value())
-        } else {
-            CallToolResult::structured(envelope.to_value())
-        }
+        shell_tool_result(&envelope)
     }
 }
 
@@ -1554,59 +1615,6 @@ impl KaijutsuMcp {
         // takes the resolved `(peer, token)` pair directly.
         let progress = meta.get_progress_token().map(|token| (peer, token));
         self.shell_impl(req, progress).await
-    }
-
-    // Context Identity
-
-    #[tool(
-        description = "Get this MCP server's identity: context short ID, context name, authenticated user, agent session info. Useful for understanding your position in the drift network.",
-        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
-    )]
-    #[tracing::instrument(skip(self), name = "mcp.whoami")]
-    pub async fn whoami(&self) -> String {
-        let session_id = self.session_id.lock().ok().and_then(|g| g.clone());
-        let agent_name = self.agent_name.lock().ok().and_then(|g| g.clone());
-
-        let actor = match self.actor() {
-            Some(a) => a,
-            None => {
-                // Local mode — return what we have
-                return serde_json::json!({
-                    "mode": "local",
-                    "context_name": self.context_name,
-                    "session_id": session_id,
-                    "agent_name": agent_name,
-                })
-                .to_string();
-            }
-        };
-
-        let bound = match self.bind_own_session().await {
-            Ok(bound) => bound,
-            Err(e) => return e,
-        };
-
-        let identity = match actor.whoami().await {
-            Ok(id) => id,
-            Err(e) => return format!("Error getting identity: {e}"),
-        };
-
-        let (context_id, ctx_label) = match actor.get_context_id().await {
-            Ok(pair) => pair,
-            Err(e) => return format!("Error getting context: {e}"),
-        };
-
-        serde_json::json!({
-            "username": identity.username,
-            "display_name": identity.display_name,
-            "context_id": context_id.short(),
-            "context_label": ctx_label,
-            "bound_context": {"context_id": bound.context_id.to_hex(), "label": bound.label},
-            "context_name": self.context_name,
-            "session_id": session_id,
-            "agent_name": agent_name,
-        })
-        .to_string()
     }
 
     // Peer Invocation (drift navigation)
@@ -2773,38 +2781,85 @@ mod tests {
         assert_eq!(json["elapsed_ms"], 42);
     }
 
-    /// The envelope must ride as BOTH `content` text and `structuredContent`:
-    /// a client that reads only the text half still gets the whole result.
+    fn content_text(result: &CallToolResult) -> String {
+        match result.content.as_slice() {
+            [ContentBlock::Text(t)] => t.text.clone(),
+            other => panic!("expected one text content block, got {other:?}"),
+        }
+    }
+
+    /// The model reads the output, not the envelope: plain stdout in
+    /// `content`, the whole envelope in `structuredContent` for programs.
+    /// Falsified by serializing the envelope into `content`.
     #[test]
-    fn tool_result_carries_the_envelope_as_text_and_structured() {
-        let snap = make_result_snapshot("hello\n", Some(0));
-        let completion = ShellCompletion::Done {
-            snapshot: Box::new(snap),
-            elapsed_ms: 7,
-        };
+    fn content_is_the_output_and_structured_content_the_envelope() {
+        let completion = ShellCompletion::Done { snapshot: Box::new(make_result_snapshot("hello\n", Some(0))), elapsed_ms: 7 };
         let value = completion.to_value();
         let result = completion.to_tool_result();
+        assert_eq!(result.structured_content.as_ref(), Some(&value), "structuredContent is the envelope");
+        assert_eq!(content_text(&result), "hello\n");
+        assert_eq!(result.is_error, Some(false));
+    }
 
-        let structured = result
-            .structured_content
-            .as_ref()
-            .expect("structuredContent must be present");
-        assert_eq!(structured, &value, "structuredContent must be the envelope");
+    fn envelope(status: ShellStatus) -> ShellEnvelope {
+        ShellEnvelope::new(status)
+    }
 
-        let text = match result.content.first().expect("a content block") {
-            ContentBlock::Text(t) => t.text.clone(),
-            other => panic!("expected a text content block, got {other:?}"),
-        };
-        assert_eq!(
-            text,
-            value.to_string(),
-            "content text must remain the serialized envelope — older clients read this"
-        );
-        assert_eq!(
-            result.is_error,
-            Some(false),
-            "this command exited 0 — see nonzero_exit_is_a_tool_error for the other half"
-        );
+    /// Structured data is what a command meant: shown as JSON in place of
+    /// its text. Data that is only stdout split into lines is not.
+    #[test]
+    fn content_shows_structured_data_as_json_and_text_lines_as_text() {
+        let mut env = envelope(ShellStatus::Done);
+        env.exit_code = Some(0);
+        env.stdout = "a  live\n".into();
+        env.data = Some(serde_json::json!([{"id": "01a2", "live": true}]));
+        assert_eq!(shell_text(&env), r#"[{"id":"01a2","live":true}]"#);
+
+        env.data = Some(serde_json::json!([{"TEXT": "a  live"}]));
+        assert_eq!(shell_text(&env), "a  live\n", "text lines fall back to the text");
+        env.data = None;
+        assert_eq!(shell_text(&env), "a  live\n");
+    }
+
+    /// A failure says so after the output, with stderr marked.
+    #[test]
+    fn content_names_a_failure_after_the_output() {
+        let mut env = envelope(ShellStatus::Error);
+        env.exit_code = Some(3);
+        env.stdout = "partial".into();
+        env.stderr = "boom\n".into();
+        assert_eq!(shell_text(&env), "partial\n[stderr]\nboom\n[error, exit 3]");
+    }
+
+    /// A background or held call names what to collect it with.
+    #[test]
+    fn content_names_the_receipt_for_background_and_held_calls() {
+        let mut env = envelope(ShellStatus::Running);
+        env.operation_id = Some("op-1".into());
+        env.data = Some(serde_json::json!({"command_block_id": "x", "context_id": "y"}));
+        let text = shell_text(&env);
+        assert!(text.contains("kj wait --operation op-1"), "{text}");
+        assert!(!text.contains("command_block_id"), "a receipt's data is not output: {text}");
+
+        env.status = ShellStatus::Waiting;
+        env.ask_id = Some("ask-9".into());
+        let text = shell_text(&env);
+        assert!(text.contains("ask ask-9") && text.contains("kj wait --operation op-1"), "{text}");
+    }
+
+    /// Silence is said, not sent as an empty string; warnings and errors
+    /// always show.
+    #[test]
+    fn content_says_no_output_and_keeps_warnings_and_errors() {
+        let mut env = envelope(ShellStatus::Done);
+        env.exit_code = Some(0);
+        assert_eq!(shell_text(&env), "(no output)");
+        env.warning = Some("cwd is /".into());
+        env.did_spill = Some(true);
+        assert_eq!(shell_text(&env), "[warning: cwd is /; output truncated]");
+        let mut env = envelope(ShellStatus::Timeout);
+        env.error = Some("Timeout after 30s".into());
+        assert_eq!(shell_text(&env), "[timeout; Timeout after 30s]");
     }
 
     /// A nonzero exit sets `isError`, matching the in-kernel `shell` tool.

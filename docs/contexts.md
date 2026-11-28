@@ -171,7 +171,11 @@ the app. The kernel owns the binding: table `agent_sessions` keys
 lazily: the first hook event or tool call that names a session runs
 `kj session attach`, and no context exists before that. The session id comes
 from the hook payload, or for a tool call before any hook, from Claude Code's
-descriptor `~/.claude/sessions/<parent pid>.json`. The bridge caches the
+descriptor `~/.claude/sessions/<parent pid>.json`. A script with no agent host
+names its own: `kaijutsu-mcp --connect --session <name>` binds as agent
+`script`, and the same name binds the same context on the next run
+(`contrib/kjmcp.py`). `kj whoami` names the context and the session it
+mirrors. The bridge caches the
 binding for its connection; a reconnect after a kernel restart attaches again
 and gets the same context, and each prompt asks again so a context archived
 under a live session is replaced.
