@@ -2296,7 +2296,10 @@ impl Classify for SignalCommand {
 /// The character a "mine" or "others" filter judges by. A scheduled rc shell
 /// acts as the system principal for the context it serves, so the filter
 /// follows that context's performer; every other caller is its own actor.
-/// `privileged` grants nothing here.
+/// The shell sees what its performer sees, including a root performer's wider
+/// view; that is intended. An archived context's shell is not judged as its
+/// performer: it keeps the system principal's narrow view. `privileged` grants
+/// nothing here.
 pub(crate) fn filter_subject(db: &crate::kernel_db::KernelDb, caller: &KjCaller) -> kaijutsu_types::PrincipalId {
     if caller.actor_id != kaijutsu_types::PrincipalId::system() {
         return caller.actor_id;
@@ -2304,6 +2307,7 @@ pub(crate) fn filter_subject(db: &crate::kernel_db::KernelDb, caller: &KjCaller)
     caller
         .context_id
         .and_then(|ctx| db.get_context(ctx).ok().flatten())
+        .filter(|row| row.archived_at.is_none())
         .and_then(|row| row.performer)
         .unwrap_or(caller.actor_id)
 }
@@ -4119,6 +4123,23 @@ mod tests {
         let text = result.message();
         assert!(text.contains("no active rules"), "{text}");
         assert!(text.contains("kj handoff note") && text.contains("global config"), "{text}");
+    }
+
+    /// A scheduled rc shell is judged as its context's performer, and an
+    /// archived context's shell as the system principal.
+    ///
+    /// Falsified by dropping the archived check in `filter_subject`.
+    #[tokio::test]
+    async fn filter_subject_follows_a_live_performer_and_not_an_archived_one() {
+        let d = test_dispatcher().await;
+        let c = registered_caller(&d);
+        let ctx = c.context_id.unwrap();
+        crate::kj::test_helpers::perform_with_rc_dir(&d, ctx, "coder");
+        let performer = d.kernel_db.lock().get_context(ctx).unwrap().unwrap().performer.unwrap();
+        let shell = KjCaller { actor_id: kaijutsu_types::PrincipalId::system(), principal_id: kaijutsu_types::PrincipalId::system(), ..c.clone() };
+        assert_eq!(filter_subject(&d.kernel_db.lock(), &shell), performer);
+        d.kernel_db.lock().archive_context(ctx).unwrap();
+        assert_eq!(filter_subject(&d.kernel_db.lock(), &shell), kaijutsu_types::PrincipalId::system());
     }
 
     /// `kj ledger rules` names the caller's performer, its rc directory and
