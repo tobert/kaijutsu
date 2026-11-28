@@ -39,6 +39,7 @@ pub mod drift;
 pub mod drive;
 pub mod ping;
 pub mod session;
+pub mod whoami;
 pub mod env_snapshot;
 pub mod fork;
 pub mod format;
@@ -436,6 +437,7 @@ impl KjDispatcher {
         warm_command::<ledger::LedgerArgs>();
         warm_command::<ping::PingArgs>();
         warm_command::<session::SessionArgs>();
+        warm_command::<whoami::WhoamiArgs>();
         warm_command::<drift::DriftArgs>();
         warm_command::<preset::PresetArgs>();
         warm_command::<audio::AudioArgs>();
@@ -720,6 +722,10 @@ impl KjDispatcher {
         }
         if cmd == "kaish" {
             return self.dispatch_kaish(&argv[1..]);
+        }
+        // `kj whoami` answers with no context too: it says so.
+        if cmd == "whoami" {
+            return self.dispatch_whoami(&argv[1..], caller);
         }
 
         // Everything else requires an active context
