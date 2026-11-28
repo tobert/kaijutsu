@@ -701,14 +701,16 @@ impl HookListener {
     }
 
     /// `subagent.stop`: the subagent's last reply, in its own context (a
-    /// helper's in the shared `misc` child).
+    /// helper's in the shared `misc` child). A stop with no final message
+    /// still ends a typed subagent, noted in its context.
     async fn subagent_stopped(&self, event: &HookEvent, id: &str) -> Result<(), String> {
-        let Some(text) = event.response.as_deref().filter(|r| !r.trim().is_empty()) else {
-            tracing::warn!(subagent = id, "SubagentStop carried no last_assistant_message; nothing to mirror");
-            return Ok(());
-        };
-        let text = truncate(text, self.max_block_size);
+        let reply = event.response.as_deref().filter(|r| !r.trim().is_empty());
         if is_helper(event) {
+            let Some(text) = reply else {
+                tracing::warn!(subagent = id, "a helper's SubagentStop carried no last_assistant_message; nothing to mirror");
+                return Ok(());
+            };
+            let text = truncate(text, self.max_block_size);
             let (ctx, _) = self
                 .bind_subagent(event, MISC_SUBAGENT, Some(MISC_SUBAGENT))
                 .await
@@ -722,7 +724,10 @@ impl HookListener {
             .bind_subagent(event, id, event.agent_type.as_deref())
             .await
             .map_err(Self::bind_failure)?;
-        self.insert_text_block(ctx, Role::Model, &text).await?;
+        match reply {
+            Some(text) => self.insert_text_block(ctx, Role::Model, &truncate(text, self.max_block_size)).await?,
+            None => self.insert_text_block(ctx, Role::System, "Subagent ended with no final message.").await?,
+        }
         self.subagent_recorded(event, id, ctx, false).await
     }
 

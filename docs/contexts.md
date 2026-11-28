@@ -188,7 +188,8 @@ calls, file edits, transcripts, or thinking.
 - **A subagent** gets its child context at `SubagentStart`. The `Agent` tool's
   prompt becomes the child's User block and `SubagentStop`'s reply its Model
   block; the prompt may land after the reply. Once both are in, in either
-  order, the child is archived, and later events for it are dropped.
+  order, the child is archived, and later events for it are dropped. A
+  `SubagentStop` with no final message still ends it, with a System note.
 - **Host helpers**, the subagent events that carry no agent type (Claude
   Code's recaps and prompt suggestions), share one child per session,
   `<session label>-misc`. Their replies are Model blocks there, and the

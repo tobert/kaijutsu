@@ -484,3 +484,32 @@ fn clear_after_losing_the_cache_still_archives_the_sessions_children() {
         assert!(is_archived(&second, parent).await, "and so is the session's context");
     });
 }
+
+/// A subagent that ends without a final message (one that handed its
+/// report back through a tool call) still closes: `SubagentStop` is the end,
+/// with or without text. Falsified by waiting for a reply that never comes.
+#[test]
+fn a_subagent_that_stops_without_a_message_still_closes() {
+    run_local(async {
+        let server = start_server().await;
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        assert_mirrored(&listener.handle_event(prompt(SID, "delegate")).await);
+        assert_mirrored(&listener.handle_event(subagent_start(SID, "agent-quiet001", "general-purpose")).await);
+        assert_mirrored(&listener.handle_event(agent_tool_after(SID, "do the lane", "agent-quiet001")).await);
+        let child = kaijutsu_types::ContextId::parse(
+            subagent_bindings(&mcp, SID).await[0]["context_id"].as_str().unwrap(),
+        )
+        .unwrap();
+
+        assert_mirrored(&listener.handle_event(subagent_stop(SID, "agent-quiet001", "general-purpose", "")).await);
+        assert!(is_archived(&mcp, child).await, "the stop closes it");
+        let author = PrincipalId::for_agent_session(SID);
+        let in_child = mirrored(&mcp, child, author).await;
+        assert!(
+            in_child.iter().any(|(role, text)| *role == Role::System && text.contains("no final message")),
+            "the child says how it ended: {in_child:?}"
+        );
+    });
+}
