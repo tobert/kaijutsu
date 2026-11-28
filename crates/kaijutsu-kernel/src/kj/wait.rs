@@ -157,6 +157,26 @@ fn truncate_at_bytes(s: &str, max: usize) -> (&str, bool) {
     (&s[..end], true)
 }
 
+/// A finished operation's outcome for the text of `kj wait --operation`:
+/// ` (<status>, exit <code>)` and then each nonempty stream, cut at
+/// `max_bytes`. The full envelope stays in the structured data.
+fn operation_outcome(envelope: &kaijutsu_types::shell_envelope::ShellEnvelope, max_bytes: usize) -> String {
+    let status = envelope.status.as_str();
+    let exit = envelope.exit_code.map_or_else(|| "no exit code".to_string(), |c| format!("exit {c}"));
+    let mut out = format!(" ({status}, {exit})");
+    for (name, text) in [("stdout", &envelope.stdout), ("stderr", &envelope.stderr)] {
+        if text.is_empty() {
+            continue;
+        }
+        let (kept, truncated) = truncate_at_bytes(text, max_bytes);
+        out.push_str(&format!("\n{name}:\n{}", kept.trim_end_matches('\n')));
+        if truncated {
+            out.push_str(&format!("\n[{name} truncated at {max_bytes} of {} bytes; the full text is in data.state.envelope]", text.len()));
+        }
+    }
+    out
+}
+
 /// One rendered tail entry.
 fn tail_entry(b: &BlockSnapshot, max_bytes: usize) -> serde_json::Value {
     let body = if b.content.is_empty() {
@@ -365,6 +385,7 @@ impl KjDispatcher {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(args.timeout);
         let mut ledger = self.kernel().ledger_flows().subscribe("ledger.changed");
         loop {
+            let mut outcome = None;
             let (kind, id, settled, state) = if let Some(id) = &args.ask {
                 let row = match self.kernel_db().lock().get_approval(id) {
                     Ok(Some(row)) if row.context_id == context_id.as_bytes() => row,
@@ -386,6 +407,7 @@ impl KjDispatcher {
                 value["notifications"] = serde_json::json!(notifications);
                 value["retention_error"] = serde_json::json!(self.kernel().shell_operations().retention_error(
                     &crate::shell_operations::RetentionKey::Operation(id.clone())));
+                outcome = state.envelope.as_ref().map(|e| operation_outcome(e, args.max_bytes));
                 ("operation", id.clone(), state.completed_at.is_some(), value)
             } else {
                 let id = kaish_kernel::scheduler::JobId(args.job.expect("one work selector"));
@@ -402,8 +424,12 @@ impl KjDispatcher {
             let timed_out = !settled && tokio::time::Instant::now() >= deadline;
             if settled || timed_out {
                 let status = if settled { "done" } else { "running" };
+                let mut message = format!("{kind} {id}: {status}");
+                if settled && let Some(outcome) = outcome {
+                    message.push_str(&outcome);
+                }
                 return KjResult::ok_with_data(
-                    format!("{kind} {id}: {status}"),
+                    message,
                     serde_json::json!({
                         "kind": kind, "id": id, "context_id": context_id,
                         "status": status, "timed_out": timed_out, "state": state,
@@ -1198,6 +1224,36 @@ mod tests {
         assert_eq!(second["status"], "done");
         assert_eq!(first["state"]["envelope"]["stdout"], "complete");
         assert_eq!(second["state"], first["state"], "wait reads a durable result; it must not consume it");
+    }
+
+    /// The text a model reads carries the command's outcome and output, not
+    /// just "done": the waiter is usually a model polling a background run.
+    /// Falsified by rendering only `operation <id>: done`.
+    #[tokio::test]
+    async fn a_finished_operation_wait_reports_its_exit_and_output() {
+        let d = test_dispatcher().await;
+        let principal = PrincipalId::new();
+        let context = register_context(&d, Some("wait-output"), None, principal);
+        let receipt = register_operation(&d, context, principal, "probe; exit 3");
+        let mut envelope = kaijutsu_types::shell_envelope::ShellEnvelope::new(
+            kaijutsu_types::shell_envelope::ShellStatus::Error,
+        );
+        envelope.stdout = format!("probe-out\n{}", "x".repeat(100));
+        envelope.stderr = "probe-err\n".into();
+        envelope.exit_code = Some(3);
+        d.kernel().shell_operations().complete(&receipt.operation_id, envelope).unwrap();
+
+        let result = d.dispatch(&[
+            s("wait"), s("--operation"), receipt.operation_id.clone(), s("--timeout"), s("0"),
+            s("--max-bytes"), s("20"),
+        ], &caller_with_context(context)).await;
+        let text = result.message();
+        assert!(text.contains("error, exit 3"), "names the outcome: {text}");
+        assert!(text.contains("probe-out"), "carries stdout: {text}");
+        assert!(text.contains("probe-err"), "carries stderr: {text}");
+        assert!(!text.contains(&"x".repeat(30)), "truncates at --max-bytes: {text}");
+        assert!(text.contains("truncated"), "says it truncated: {text}");
+        assert_eq!(data_of(&result)["status"], "done", "the wait itself settled");
     }
 
     #[tokio::test]
