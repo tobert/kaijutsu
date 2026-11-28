@@ -1,8 +1,7 @@
-//! The council v2 calls (gogi's `docs/council-api.md`).
+//! Council v2 API calls.
 //!
-//! The request and response types are `gogi_proto`'s. Each call checks its
-//! request with `gogi_proto`'s rules before sending it, so a request the
-//! contract refuses is [`CouncilError::Request`] and never reaches the server.
+//! Uses `gogi_proto` request/response types and validates requests locally
+//! before sending, returning [`CouncilError::Request`] on contract violations.
 
 use std::time::Duration;
 
@@ -22,10 +21,8 @@ use reqwest::Method;
 use crate::client::{decode, excerpt, map_reqwest, to_body, CouncilClient, CouncilError};
 use crate::sse::{EventStream, Frame, StreamItem};
 
-/// One event of a streamed generation. A `ping`, the `output`, `progress`
-/// and `preview` events of a reply this client never asks to write objects
-/// or preview, and an event the contract does not name, are skipped; an
-/// `error` event is [`CouncilError::Stream`].
+/// One event of a streamed generation. `ping`, `output`, `progress`,
+/// `preview`, and unknown events are skipped; an `error` event yields [`CouncilError::Stream`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum GenerationEvent {
     Token(TokenEvent),

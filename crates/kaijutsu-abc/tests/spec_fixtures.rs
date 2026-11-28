@@ -10,8 +10,7 @@
 //!
 //! Fixtures consumed here are reproduced verbatim from the **ABC v2.1
 //! music standard** by Chris Walshaw, published at
-//! <https://abcnotation.com/wiki/abc:standard:v2.1> and cached locally at
-//! `crates/kaijutsu-abc/docs/abc-spec-cache.md`. That content is licensed
+//! <https://abcnotation.com/wiki/abc:standard:v2.1>. That content is licensed
 //! under CC BY-NC-SA 3.0; see `tests/fixtures/spec/README.md` for full
 //! provenance and license details. This test runner itself is not
 //! derivative of the spec.
@@ -21,43 +20,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Regression baseline. Ratchets *down* as parser gaps are filled — never
-/// up. If a change drives a bound below the baseline, lower the baseline
-/// in the same commit so it stays honest.
-///
-/// History:
-///   3001 — initial extraction after ParseMode split
-///   1946 — fixture curation (24 non-ABC pseudo-syntax fixtures pruned)
-///    650 — w:/W: lyric line recognition (§5)
-///    637 — s: symbol line recognition (§4.15)
-///    417 — +: continuation lines folded into preceding field (§3.3)
-///    358 — broken rhythm < and > operators per §4.4
-///    354 — voice overlay & marker per §7.4
-///    351 — alternate decoration syntax +f+ per §4.14
-///    359 — trailing-\ line continuation per §6.1.1 (NET +8: removes
-///          the \-as-unknown warnings but exposes mid-music content on
-///          the continued physical line that the parser doesn't yet
-///          recognise — a more spec-correct surface, not a regression)
-///    152 — multi-tune files: parse() returns Vec<Tune>, X:N markers
-///          delimit tunes per §2.2; file-level header content folds
-///          into the first tune (no inheritance yet)
-///    109 — mid-body inline info fields per §3.2 (M:, K:, P:, N: at
-///          body line-start emit Element::InlineField)
-///    105 — backtick beam-break per §4.7 silently consumed
-///    132 — NthEnding bracket form `[1`, `[1-3` per §4.10 (NET +27:
-///          header parser fix — `|:` was previously misparsed as a
-///          `|`-letter info field, silently swallowing content;
-///          fixing it surfaces real body content that hits gaps,
-///          plus a handful of orphan `+:` warnings. Surfacing > masking.)
-///    107 — \-continuation no longer disables line-start handlers
-///    107 — file-header inheritance per §2.2 (no net change in count
-///          but eliminates the phantom-tune-0 from pre-X content)
-///     59 — fixture curation: §4-9/04 (pseudo-syntax), §5-1/04 prose
-///     49 — spec-conformance round: `A//`/`///` durations parse (§4.3),
-///          `|2`/`:|N` variant-ending bars labelled (§4.9-4.10) — both
-///          previously hit the unknown-character fallback and warned
-///     44 — short-form letter decorations H/T/u/v parse before their note
-///          (§4.14) instead of hitting the unknown-character fallback
+/// Regression baseline; ratchets down as parser gaps are filled.
 const MAX_TOTAL_WARNINGS: usize = 44;
 const MAX_TOTAL_ERRORS: usize = 0;
 

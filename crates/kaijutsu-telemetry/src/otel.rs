@@ -167,9 +167,7 @@ fn build_exporters() -> (SpanExporter, MetricExporter, LogExporter) {
     (span, metric, log)
 }
 
-// ============================================================================
 // W3C Trace Context propagation
-// ============================================================================
 
 /// Inject the current span's trace context as W3C `traceparent` + `tracestate`.
 pub(crate) fn inject_trace_context_impl() -> (String, String) {
@@ -213,9 +211,7 @@ pub(crate) fn extract_trace_context_impl(traceparent: &str, tracestate: &str) ->
     span
 }
 
-// ============================================================================
 // Per-context long-running trace
-// ============================================================================
 
 /// Create a span under a context's long-running trace.
 ///
@@ -245,9 +241,7 @@ pub(crate) fn context_root_span_impl(trace_id: &[u8; 16], name: &'static str) ->
     span
 }
 
-// ============================================================================
 // KaijutsuSampler — differentiated sampling by span category
-// ============================================================================
 
 /// Custom sampler with differentiated rates by span name prefix.
 ///
@@ -315,13 +309,9 @@ impl ShouldSample for KaijutsuSampler {
 
 /// Sampling rate for a span, selected by its name.
 ///
-/// The high-value namespaces are **dot-qualified** (`drift.`, `engine.`, …) so
-/// that RPC/actor method spans never collide with them. The actor layer
-/// auto-names spans from the method (`drift_queue`, `drift_push`, …); without
-/// the dot, `starts_with("drift")` swept those into the 100% bucket and the
-/// app's 5s idle drift poll was fully sampled — ~10x its sibling
-/// `list_contexts`. The `rpc` family stays a bare prefix on purpose so it
-/// covers `rpc`, `rpc.request`, and `rpc_client.*` alike.
+/// High-value namespaces are dot-qualified (`drift.`, `engine.`, …) so RPC
+/// method spans (`drift_queue`, `drift_push`, …) do not collide with them.
+/// Bare `rpc` covers `rpc`, `rpc.request`, and `rpc_client.*`.
 fn sampling_rate(name: &str) -> f64 {
     if name == "sftp.read" || name == "sftp.write" || name == "sftp.readdir" {
         0.1 // 10% — the per-block data / per-chunk listing path can be high-volume
@@ -385,14 +375,7 @@ mod tests {
         assert_eq!(sampling_rate("list_contexts"), 0.1);
     }
 
-    /// The `sync.*` 1% bucket was for the client-facing `pushOps` RPC,
-    /// which no longer exists (CLAUDE.md "Clients read over the wire and
-    /// write through kaish" — `pushOps` was the only client-editing RPC and
-    /// it is deleted). Nothing in the workspace emits a `sync`-prefixed
-    /// span any more, so that bucket was removed 2026-08-17; a
-    /// `sync.`-named span now falls through to the 10% default like any
-    /// other unclassified span. Kept as a regression guard against the
-    /// bucket quietly coming back with stale semantics.
+    /// `sync.*` has no special sampling bucket; it falls through to the 10% default.
     #[test]
     fn sync_prefixed_spans_use_the_default_rate_not_a_dead_bucket() {
         assert_eq!(sampling_rate("sync.push_ops"), 0.1);

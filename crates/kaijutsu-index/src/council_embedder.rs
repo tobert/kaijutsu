@@ -1,6 +1,5 @@
-//! Embedder for a council server's `POST /council/v2/embeddings` route
-//! (gogi's `docs/council-api.md`, "Embeddings"). The server renders each
-//! task's prompt, so this client sends plain text and the task name.
+//! Embedder for a council server's `POST /council/v2/embeddings` route.
+//! The server renders each task's prompt, so this client sends plain text and the task name.
 use std::time::Duration;
 
 use async_trait::async_trait;

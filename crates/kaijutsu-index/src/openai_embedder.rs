@@ -1,7 +1,5 @@
-//! Embedder for any OpenAI-compatible `POST {base_url}/embeddings` endpoint:
-//! OpenRouter, OpenAI, Google's Gemini API through its OpenAI-compatible
-//! base URL, or a local server that speaks the same request. See
-//! `docs/synthesis.md`, "Embedding service".
+//! Embedder for OpenAI-compatible `POST {base_url}/embeddings` endpoints
+//! (OpenRouter, OpenAI, Gemini OpenAI-compatible API, or local servers).
 use std::borrow::Cow;
 use std::str::FromStr;
 use std::time::Duration;

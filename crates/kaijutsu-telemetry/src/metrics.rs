@@ -8,8 +8,8 @@
 //! Naming follows the OpenTelemetry GenAI semantic conventions
 //! (`gen_ai.client.*`, attributes `gen_ai.system` / `gen_ai.request.model`)
 //! so the metrics line up with standard dashboards and the collector's
-//! spanmetrics output. Note this is intentionally distinct from the kaijutsu
-//! `llm.*` span fields — spans and metrics use different namespaces.
+//! spanmetrics output. Spans and metrics use separate namespaces (`llm.*` vs
+//! `gen_ai.client.*`).
 
 use std::sync::LazyLock;
 
@@ -136,25 +136,21 @@ pub fn record_cwd_restore_failed() {
     CONTEXT_SHELL_METRICS.record_cwd_restore_failed();
 }
 
-/// Beat-timing instruments (phase-align, `docs/tracks.md`/`docs/midi.md`) —
-/// the empirical tuning loop for the grid/deadband/fold-window knobs
-/// (`beat.rs::GRID_RESEED_AFTER_PERIODS`, `timebase.rs::DEFAULT_PHASE_DEADBAND`,
-/// `timebase.rs::REF_FOLD_MAX`): if the click and the render still wander,
-/// this is where to look before moving a knob blind. Lazily bound to the
-/// global meter provider, same shape as [`ContextShellMetrics`].
+/// Beat-timing instruments (`docs/time.md`, `docs/audio-io.md`) for tuning
+/// the grid/deadband/fold-window knobs (`beat.rs::GRID_RESEED_AFTER_PERIODS`,
+/// `timebase.rs::DEFAULT_PHASE_DEADBAND`, `timebase.rs::REF_FOLD_MAX`).
+/// Lazily bound to the global meter provider.
 pub struct BeatMetrics {
     /// `kaijutsu.beat.fired` — beats fired, by `track` (the server-side
     /// scheduler's `fire_due`/`process_track`).
     beats_fired: Counter<u64>,
     /// `kaijutsu.beat.grid_reseed` — grid re-seeds, by `track`: `fire_due` gave
     /// up on bounded catch-up and re-anchored the grid at the actual wakeup
-    /// instead (missed beats are missed). Should read ~0 on a healthy
-    /// scheduler; sustained nonzero says the beat thread is falling behind.
+    /// instead. Sustained nonzero means the beat thread is falling behind.
     grid_reseeds: Counter<u64>,
     /// `kaijutsu.beat.failure_feedback_lost`, by `track`: resolver-failure
     /// feedback that could not reach its producer within the pulse budget and
-    /// moved to lost+found. Should read 0; nonzero means a producer missed its
-    /// own failure report.
+    /// moved to lost+found.
     failure_feedback_lost: Counter<u64>,
     /// `kaijutsu.beat.sync_published` — `BeatSync` references published
     /// (server-side, low-rate — see `BEAT_SYNC_EVERY`).
@@ -164,29 +160,19 @@ pub struct BeatMetrics {
     metronome_clicks: Counter<u64>,
     /// `kaijutsu.phasor.slew_beats` — the phasor's per-observe raw phase
     /// error magnitude, by `consumer` (`metronome` | `time_well`) and
-    /// `outcome` (`stepped` | `deadband`). The tuning signal for
-    /// `DEFAULT_PHASE_DEADBAND`: if `outcome=deadband` isn't dominant once a
-    /// track is locked, the deadband is too tight for what the wire actually
-    /// delivers.
+    /// `outcome` (`stepped` | `deadband`).
     phasor_slew: Histogram<f64>,
     /// `kaijutsu.render_cue.stale_dropped` — render cues rejected outright by
-    /// `midi.rs::backdate_events` as too stale to salvage even partially.
+    /// `midi.rs::backdate_events` as too stale to salvage.
     stale_cues_dropped: Counter<u64>,
     /// `kaijutsu.dj.clock_transition` — DJ-thread `ClockMode` transitions
     /// (`dj::core::DjCore`), by `to` (`wallclock`|`beat_grid`) and `reason`
-    /// (`fold`|`stale`|`flush`|`disconnect`). The health signal for the
-    /// whole DJ clock path (`docs/midi.md` "The clock is modal") — same
-    /// stance as the phasor's slew histogram: watch the transition rate and
-    /// reasons before touching a knob blind.
+    /// (`fold`|`stale`|`flush`|`disconnect`).
     dj_clock_transitions: Counter<u64>,
     /// `kaijutsu.dj.cue_dropped` — beat-grid-buffered `RenderCue`s dropped
-    /// (never rescued onto the wallclock ladder) when a clock fallback
-    /// orphaned them before their onset beat arrived, by `reason` (mirrors
-    /// `dj_clock_transitions`' own `reason` values —
-    /// `stale`|`flush`|`disconnect`|`free_run_cap`; confirmed with Amy,
-    /// `docs/midi.md` "The DJ thread": dropped silently, telemetry-counted,
-    /// never resurrected). `count` (the add value, not always 1) is however
-    /// many cues one fallback dropped at once.
+    /// when a clock fallback orphaned them before their onset beat arrived, by
+    /// `reason` (`stale`|`flush`|`disconnect`|`free_run_cap`). `count` is the
+    /// number of cues dropped in that fallback.
     dj_cue_dropped: Counter<u64>,
 }
 
@@ -385,8 +371,7 @@ pub fn record_dj_cue_dropped(reason: &str, count: usize) {
     BEAT_METRICS.record_dj_cue_dropped(reason, count);
 }
 
-/// A node's model of the kernel clock, and the skew it exposes
-/// (`docs/midi.md` "The one timebase").
+/// A node's model of the kernel clock and exposed skew (`docs/time.md`).
 pub struct ClockMetrics {
     /// `kaijutsu.clock.offset_ms` — the applied kernel−local offset this node
     /// stamps and ages with. Zero on a node whose clock already agrees with
@@ -470,10 +455,7 @@ pub fn record_llm_usage(provider: &str, model: &str, tokens: TokenCounts) {
 }
 
 /// The live roster's transition counter (`kaijutsu-kernel/src/roster.rs`).
-/// History is otel, not a table — the design record's ruling ("current only,
-/// we have otel traces & logs for history") means every presence
-/// appeared/gone and every status/availability change is recorded HERE
-/// instead of accumulating rows in `kernel.db`.
+/// Transitions are recorded in OTel rather than accumulating rows in `kernel.db`.
 pub struct RosterMetrics {
     /// `kaijutsu.roster.transition` — one add per observed transition, by
     /// `kind` (`appeared` | `gone` | `status_changed` | `availability_changed`)
@@ -607,9 +589,7 @@ mod tests {
         assert_eq!(token_sum(&rm, "reasoning"), 40, "reasoning tokens");
     }
 
-    // ========================================================================
-    // BeatMetrics (phase-align Slice 4)
-    // ========================================================================
+    // BeatMetrics tests
 
     /// Sum of a `u64` counter's data points whose `attr_key` attribute equals
     /// `attr_val`, across all exported metrics named `metric`.

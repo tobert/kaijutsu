@@ -8,10 +8,6 @@ use std::sync::RwLock;
 
 use kaijutsu_types::ContextId;
 
-// ============================================================================
-// Pure math primitives
-// ============================================================================
-
 /// Cosine similarity between two vectors. Returns 0.0 for zero-norm inputs.
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
@@ -136,10 +132,6 @@ pub fn best_sentence(sentence_embeds: &[&[f32]], centroid: &[f32]) -> Option<usi
     best.map(|(i, _)| i)
 }
 
-// ============================================================================
-// Synthesis result + cache
-// ============================================================================
-
 /// Result of synthesis for a single context.
 #[derive(Debug, Clone)]
 pub struct SynthesisResult {
@@ -205,10 +197,6 @@ impl Default for SynthesisCache {
         Self::new()
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {

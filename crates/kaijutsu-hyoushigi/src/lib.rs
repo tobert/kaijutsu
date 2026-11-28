@@ -1,21 +1,14 @@
 //! # 拍子木 Hyoushigi — kaijutsu's heart of time
 //!
-//! Hyoushigi is kaijutsu's timing substrate: the engine that gives every context
-//! a sense of *when*, a memory of *what already happened*, and a machine for
-//! *staging what comes next*. It is the same engine whether a context is writing
-//! code, composing MIDI, or rendering audio — those differ only in how fast their
-//! clock ticks and whether that clock is allowed to wait.
+//! Hyoushigi is kaijutsu's timing substrate (`docs/time.md`): the engine that
+//! gives every context a sense of *when*, a memory of *what already happened*,
+//! and a machine for *staging what comes next*.
 //!
-//! See `docs/hyoushigi.md` for the full design. The core contract:
+//! Core contract:
 //!
-//! - A [`Cell`] is exactly three things: a **position** ([`Span`]), a way to
-//!   **produce content** ([`Body`] — [`ContentRef`] or [`Recipe`]), and a
-//!   **state** ([`CellState`]).
-//! - The one capability is the [`Resolver`] trait. Everything content-specific is
-//!   a resolver; the scheduler never sees anything narrower.
-//! - Content *type* lives inside [`ContentRef`] (`hash + open-string mime`), opaque
-//!   to the core — a new modality is a downstream `impl Resolver`, zero substrate
-//!   change.
+//! - A [`Cell`] is a position ([`Span`]), content ([`Body`]), and state ([`CellState`]).
+//! - [`Resolver`] is the single capability trait; the scheduler is content-agnostic.
+//! - Content type lives inside [`ContentRef`] (`hash + open-string mime`).
 
 pub mod cell;
 pub mod content;

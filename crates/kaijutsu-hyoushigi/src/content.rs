@@ -5,13 +5,9 @@ use serde::{Deserialize, Serialize};
 
 /// A reference to a cell's content: a CAS hash plus an open-string MIME.
 ///
-/// This is the *cell-body contract* — hash + mime, nothing else. The hash is a
-/// real [`ContentHash`], so a malformed hash crashes at construction, not deep
-/// in a lookup. The MIME is an **open** label, opaque to the substrate (which
-/// never switches on it); the closed `ContentType` render hint is *derived* from
-/// it at materialization (`ContentType::from_mime`), unknown → `Plain`. The
-/// content store and the memoization key are the same thing: identical inputs →
-/// identical hash → no recompute.
+/// The MIME is an open label, opaque to the substrate; `ContentType::from_mime`
+/// derives the closed render hint at materialization (unknown -> `Plain`).
+/// Identical inputs yield identical hashes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContentRef {
     pub hash: ContentHash,

@@ -38,10 +38,6 @@ use kaijutsu_types::{BlockSnapshot, ContextId, Status};
 use std::sync::Mutex;
 use std::sync::RwLock;
 
-// ============================================================================
-// Error Types
-// ============================================================================
-
 /// Errors from the semantic index subsystem.
 #[derive(Debug, thiserror::Error)]
 pub enum IndexError {
@@ -67,10 +63,6 @@ pub enum IndexError {
     Io(#[from] std::io::Error),
 }
 
-// ============================================================================
-// Trait Boundaries
-// ============================================================================
-
 /// Source of block data for a context.
 ///
 /// The server crate implements this on SharedBlockStore.
@@ -90,10 +82,6 @@ pub struct StatusEvent {
 pub trait StatusReceiver: Send {
     fn recv(&mut self) -> Pin<Box<dyn Future<Output = Option<StatusEvent>> + Send + '_>>;
 }
-
-// ============================================================================
-// Search Results
-// ============================================================================
 
 /// A context returned by semantic search.
 #[derive(Debug, Clone)]
@@ -177,10 +165,6 @@ fn pick_cluster_label<'a>(
         })
         .map(|(term, _)| term.to_string())
 }
-
-// ============================================================================
-// SemanticIndex
-// ============================================================================
 
 /// Main entry point for semantic indexing.
 ///
@@ -413,14 +397,10 @@ impl SemanticIndex {
     /// rows but leaves orphaned vectors in the graph. Call this periodically
     /// (e.g. on server startup or via `kj synth rebuild`) to compact the index.
     ///
-    /// Slot numbers are **never renumbered**: the fresh graph re-inserts each
-    /// live slot at its existing number, so a normal rebuild never writes to
-    /// metadata — the graph is simply swapped for a smaller one holding the
-    /// same slots. This makes crash-consistency trivial: if the process dies
-    /// mid-rebuild, metadata and the old (still-present, still valid)
-    /// `index.hnsw.*` files never disagree. The only metadata write is orphan
-    /// repair (see below), which is itself limited to deleting rows that were
-    /// already unusable.
+    /// Slot numbers are preserved (not renumbered): the fresh graph re-inserts
+    /// each live slot at its existing number, so a normal rebuild does not
+    /// write to metadata (except orphan repair). If the process dies
+    /// mid-rebuild, metadata and the old `index.hnsw.*` files remain consistent.
     ///
     /// Blocking — call from `spawn_blocking`.
     pub fn rebuild(&self) -> Result<RebuildStats, IndexError> {
@@ -692,13 +672,10 @@ impl SemanticIndex {
 
     /// Persist a synthesis result and update the in-memory cache.
     ///
-    /// DB-first: writes to `index_meta.db` before touching the memory cache,
-    /// so a persistence failure returns `Err` without the cache and the DB
-    /// disagreeing (see the "observable write failures" convention — no
-    /// swallowed warn on a write-through failure). The metadata lock is held
-    /// only for the DB write, then dropped before the memory-cache insert —
-    /// `SynthesisCache` has its own internal lock and is deliberately outside
-    /// the struct's hnsw/metadata lock order.
+    /// DB-first: writes to `index_meta.db` before touching the memory cache so a
+    /// persistence failure returns `Err` without cache/DB divergence. The
+    /// metadata lock is dropped before inserting into `SynthesisCache`, which
+    /// has its own internal lock outside the `hnsw`/`metadata` lock order.
     pub fn store_synthesis(
         &self,
         ctx: ContextId,
@@ -712,10 +689,6 @@ impl SemanticIndex {
         Ok(())
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -1546,9 +1519,8 @@ mod tests {
         assert_eq!(idx.len(), 1, "index should work after the wipe");
     }
 
-    /// Eviction must clear the in-memory synthesis cache alongside the SQLite
-    /// rows — otherwise get_any() serves an evicted context's gist/keywords
-    /// until the next restart (deepseek review finding, 2026-07-12).
+    /// Eviction clears the in-memory synthesis cache alongside the SQLite rows
+    /// so `get_any()` does not serve stale gist/keywords until restart.
     #[tokio::test]
     async fn test_eviction_clears_synthesis_cache_in_memory() {
         let dir = TempDir::new().unwrap();

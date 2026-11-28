@@ -1,8 +1,6 @@
-//! Server-sent event streams: the decoder and the stream of decoded events
-//! a streamed council v2 reply is read through.
+//! Server-sent event decoder for streamed council v2 replies.
 //!
-//! A streamed reply is its events, then one last event. Anything else that
-//! ends a stream is an error, never a short reply.
+//! A stream must terminate with its final event; any other termination is an error.
 
 use std::collections::VecDeque;
 use std::time::Duration;

@@ -1,7 +1,6 @@
-//! Round 2 reliability tests: the parser/MIDI/round-trip pipeline must never
-//! panic, must emit structurally-valid SMF, and must not leave hung notes —
-//! regardless of how malformed or adversarial the input is. These guard the
-//! "completely reliable" bar before we touch rendering.
+//! Reliability tests: the parser/MIDI/round-trip pipeline must not panic,
+//! must emit structurally valid SMF, and must not leave hung notes on malformed
+//! or adversarial input.
 
 use kaijutsu_abc::midi::events;
 use kaijutsu_abc::{parse, parse_with_mode, to_abc, to_midi, MidiParams, ParseMode};

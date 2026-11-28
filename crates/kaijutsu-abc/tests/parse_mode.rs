@@ -4,7 +4,7 @@
 //! "harder errors for completely broken inputs" stays honest:
 //!
 //! - **Strict**  — missing X:/K:, body-before-K:, unrecognized syntax → errors
-//! - **Generous** — historical lenient behavior (warnings, never errors)
+//! - **Generous** — lenient behavior (warnings, not errors)
 //! - **Fragment** — missing-header silent, unrecognized syntax still warns
 //!
 //! Reserved characters from ABC v2.1 §8.1 (`# * ; ? @`) are always
