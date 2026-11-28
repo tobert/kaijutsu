@@ -1,4 +1,4 @@
-//! Integration tests for server-side MCP Tasks and `notifications/cancelled`
+//! Integration tests for synchronous `shell` and `notifications/cancelled`
 //! tracking on `KaijutsuMcp`.
 
 use std::collections::HashMap;
@@ -10,9 +10,8 @@ use kaijutsu_client::{KeySource, SshConfig};
 use kaijutsu_mcp::KaijutsuMcp;
 use kaijutsu_server::{SshServer, SshServerConfig};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CancelTaskParams, CancelledNotificationParam,
-    ClientCapabilities, ClientConfig, GetTaskParams, Implementation, ProtocolVersion, RequestId,
-    TaskPayload, TaskStatus,
+    CallToolRequestParams, CallToolResponse, CancelledNotificationParam, ClientCapabilities,
+    ClientConfig, Implementation, ProtocolVersion, RequestId,
 };
 use rmcp::service::{ClientLifecycleMode, ClientServiceExt};
 use rmcp::ServiceExt;
@@ -103,14 +102,18 @@ fn discover_2026() -> ClientLifecycleMode {
     }
 }
 
+/// `shell` answers in the call even for a client that supports MCP Tasks:
+/// Claude Code moves a task to the background and later injects its result
+/// as a user message, so a task-shaped `shell` turns every call into an
+/// async round trip. Long work goes through `run_in_background` and
+/// `kj wait --operation` instead.
+/// Falsified by materializing `shell` as a task for a task-capable client.
 #[test]
-fn sep2663_shell_task_round_trip_and_non_task_client_sync() {
+fn shell_answers_in_the_call_for_a_client_that_supports_tasks() {
     run_local(async {
         let addr = start_server().await;
         let mcp = connect_mcp(addr).await;
 
-        // Bind the session up front so `shell` runs without waiting on the
-        // freshly-spawned actor to connect.
         for _ in 0..100 {
             if mcp.bind_own_session().await.is_ok() {
                 break;
@@ -118,11 +121,9 @@ fn sep2663_shell_task_round_trip_and_non_task_client_sync() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        // --- Client 1: declares tasks capability ---
-        let mcp_for_tasks = mcp.clone();
         let (server_io, client_io) = tokio::io::duplex(16384);
         let server_task = tokio::task::spawn_local(async move {
-            let running = mcp_for_tasks.serve(server_io).await.unwrap();
+            let running = mcp.serve(server_io).await.unwrap();
             let _ = running.waiting().await;
         });
 
@@ -132,109 +133,17 @@ fn sep2663_shell_task_round_trip_and_non_task_client_sync() {
             .await
             .unwrap();
 
+        let info = client.peer_info().expect("the server answered initialize");
+        assert!(!info.capabilities.supports_tasks(), "the server advertises no MCP Tasks: {:?}", info.capabilities.extensions);
+
         let mut args = serde_json::Map::new();
-        args.insert("command".to_string(), serde_json::json!("echo hello-task"));
+        args.insert("command".to_string(), serde_json::json!("echo hello-sync"));
         let response = client
             .peer()
             .call_tool_once(CallToolRequestParams::new("shell").with_arguments(args))
             .await
             .expect("call_tool_once for shell");
-
-        let task_id = match response {
-            CallToolResponse::Task(create_task) => {
-                assert_eq!(create_task.task.status, TaskStatus::Working);
-                create_task.task.task_id
-            }
-            other => panic!("expected CallToolResponse::Task, got {other:?}"),
-        };
-
-        // Poll tasks/get until Completed.
-        let mut completed_result = None;
-        for _ in 0..100 {
-            let got = client
-                .peer()
-                .get_task(GetTaskParams::new(task_id.clone()))
-                .await
-                .expect("tasks/get");
-            if got.task.status().is_terminal() {
-                match got.task.payload {
-                    TaskPayload::Completed { result } => {
-                        completed_result = Some(result);
-                        break;
-                    }
-                    other => panic!("expected Completed payload, got {other:?}"),
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        let completed = completed_result.expect("task should reach Completed");
-        let stdout = completed
-            .get("structuredContent")
-            .and_then(|s| s.get("stdout"))
-            .and_then(|s| s.as_str())
-            .unwrap_or("");
-        assert!(
-            stdout.contains("hello-task"),
-            "expected stdout to contain 'hello-task', got {completed:?}"
-        );
-
-        // Cooperative cancel on a long-running sleep task.
-        let mut sleep_args = serde_json::Map::new();
-        sleep_args.insert("command".to_string(), serde_json::json!("sleep 30"));
-        let sleep_resp = client
-            .peer()
-            .call_tool_once(CallToolRequestParams::new("shell").with_arguments(sleep_args))
-            .await
-            .expect("call_tool_once for sleep");
-        let sleep_task_id = match sleep_resp {
-            CallToolResponse::Task(ct) => ct.task.task_id,
-            other => panic!("expected Task for sleep, got {other:?}"),
-        };
-        client
-            .peer()
-            .cancel_task(CancelTaskParams::new(sleep_task_id.clone()))
-            .await
-            .expect("tasks/cancel");
-
-        let mut cancelled = false;
-        for _ in 0..100 {
-            let got = client
-                .peer()
-                .get_task(GetTaskParams::new(sleep_task_id.clone()))
-                .await
-                .expect("tasks/get after cancel");
-            if got.task.status().is_terminal() {
-                assert_eq!(got.task.status(), TaskStatus::Cancelled);
-                cancelled = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(cancelled, "sleep task should settle to Cancelled");
-
-        client.cancel().await.unwrap();
-        server_task.await.unwrap();
-
-        // --- Client 2: does NOT declare tasks capability ---
-        let (server_io2, client_io2) = tokio::io::duplex(16384);
-        let server_task2 = tokio::task::spawn_local(async move {
-            let running = mcp.serve(server_io2).await.unwrap();
-            let _ = running.waiting().await;
-        });
-
-        let sync_client = ClientConfig::default()
-            .serve_with_lifecycle(client_io2, discover_2026())
-            .await
-            .unwrap();
-
-        let mut sync_args = serde_json::Map::new();
-        sync_args.insert("command".to_string(), serde_json::json!("echo sync-shell"));
-        let sync_resp = sync_client
-            .peer()
-            .call_tool_once(CallToolRequestParams::new("shell").with_arguments(sync_args))
-            .await
-            .expect("sync call_tool_once for shell");
-        match sync_resp {
+        match response {
             CallToolResponse::Complete(res) => {
                 let stdout = res
                     .structured_content
@@ -242,13 +151,13 @@ fn sep2663_shell_task_round_trip_and_non_task_client_sync() {
                     .and_then(|s| s.get("stdout"))
                     .and_then(|s| s.as_str())
                     .unwrap_or("");
-                assert!(stdout.contains("sync-shell"), "got {res:?}");
+                assert!(stdout.contains("hello-sync"), "got {res:?}");
             }
-            other => panic!("expected CallToolResponse::Complete for non-task client, got {other:?}"),
+            other => panic!("expected CallToolResponse::Complete, got {other:?}"),
         }
 
-        sync_client.cancel().await.unwrap();
-        server_task2.await.unwrap();
+        client.cancel().await.unwrap();
+        server_task.await.unwrap();
     });
 }
 
