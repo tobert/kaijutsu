@@ -166,6 +166,30 @@ pub fn subagent_stop(sid: &str, agent_id: &str, kind: &str, reply: &str) -> Hook
     }))
 }
 
+/// A Claude Code helper (a recap, a prompt suggestion): a subagent event
+/// with no `agent_type`.
+pub fn helper_start(sid: &str, agent_id: &str) -> HookEvent {
+    adapt(serde_json::json!({"session_id": sid, "hook_event_name": "SubagentStart", "agent_id": agent_id, "agent_type": ""}))
+}
+
+pub fn helper_stop(sid: &str, agent_id: &str, reply: &str) -> HookEvent {
+    adapt(serde_json::json!({
+        "session_id": sid, "hook_event_name": "SubagentStop", "agent_id": agent_id, "last_assistant_message": reply,
+    }))
+}
+
+/// The bindings `kj session list` reports for `sid`'s subagents.
+pub async fn subagent_bindings(mcp: &KaijutsuMcp, sid: &str) -> Vec<serde_json::Value> {
+    bound_sessions(mcp)
+        .await
+        .as_array()
+        .expect("session list data is an array")
+        .iter()
+        .filter(|s| s["session_id"] == sid && s["subagent_id"].as_str().is_some_and(|id| !id.is_empty()))
+        .cloned()
+        .collect()
+}
+
 pub fn agent_tool_after(sid: &str, prompt: &str, agent_id: &str) -> HookEvent {
     adapt(serde_json::json!({
         "session_id": sid, "hook_event_name": "PostToolUse", "tool_name": "Agent",

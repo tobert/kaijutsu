@@ -120,9 +120,14 @@ fn session_label(agent: &str, session: &str, cwd: Option<&str>) -> String {
     format!("{}-{base}-{}", label_prefix(agent), first8(session))
 }
 
-/// `{session label}-{type, else "agent"}-{first 8 of the subagent id}`.
+/// `{session label}-{type, else "agent"}-{first 8 of the subagent id}`, or
+/// `{session label}-{id}` when the id is the type.
 fn subagent_label(session_label: &str, subagent_type: Option<&str>, subagent: &str) -> String {
-    format!("{session_label}-{}-{}", subagent_type.filter(|t| !t.is_empty()).unwrap_or("agent"), first8(subagent))
+    let kind = subagent_type.filter(|t| !t.is_empty()).unwrap_or("agent");
+    if kind == subagent {
+        return format!("{session_label}-{subagent}");
+    }
+    format!("{session_label}-{kind}-{}", first8(subagent))
 }
 
 /// Where a new context goes and who performs it.
@@ -907,6 +912,8 @@ mod tests {
         assert_eq!(session_label("codex", "ab", None), "codex-session-ab");
         assert_eq!(subagent_label("cc-proj-1", Some("Explore"), "zzzzzzzzzz"), "cc-proj-1-Explore-zzzzzzzz");
         assert_eq!(subagent_label("cc-proj-1", None, "z"), "cc-proj-1-agent-z");
+        // A child whose id is its type (the bridge's one `misc` child) is not named twice.
+        assert_eq!(subagent_label("cc-proj-1", Some("misc"), "misc"), "cc-proj-1-misc");
     }
 
     #[test]

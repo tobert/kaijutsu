@@ -187,6 +187,28 @@ impl RemoteState {
         state.bound.get(&Key { agent: agent.into(), session_id: session_id.into(), subagent_id: None }).cloned()
     }
 
+    /// Archive one subagent's context and drop its binding, bounded by
+    /// `timeout`.
+    pub async fn archive_subagent(
+        &self,
+        agent: &str,
+        session_id: &str,
+        subagent_id: &str,
+        context_id: ContextId,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
+        {
+            let mut state = self.bindings.lock().await;
+            state.sync_epoch(self.actor.connection_epoch());
+            state.bound.remove(&Key { agent: agent.into(), session_id: session_id.into(), subagent_id: Some(subagent_id.into()) });
+        }
+        match tokio::time::timeout(timeout, self.actor.archive_context_from_parent(context_id)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(format!("could not archive subagent context {}: {e}", context_id.short())),
+            Err(_) => Err(format!("archiving subagent context {} timed out", context_id.short())),
+        }
+    }
+
     /// Drop a session's bindings. Returns the top-level one and its
     /// subagents'.
     async fn forget(&self, agent: &str, session_id: &str) -> Option<(Bound, Vec<Bound>)> {
