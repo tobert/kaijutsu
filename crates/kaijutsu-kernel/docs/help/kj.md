@@ -33,7 +33,7 @@ preset          fork presets: what a child copies from its parent
 ```
 drift           send text to another context, or distill one into another
 wait            wait for a turn, a shell operation, an ask, or a kaish job
-watch           watch files; changes go with the next prompt as a notice
+watch           watch files; changes join the next prompt
 drive           start one autonomous turn on a context
 ping            wake another context for a turn soon
 interrupt       stop a turn without auto-resume
@@ -41,6 +41,7 @@ handoff         character handoff log: leave and read notes
 board           shared topic boards: list, read, post, reply, search
 roster          post your status; list who is around
 cc              list live Claude Code sessions; send one a message
+session         bind an agent session to its context
 ```
 
 ### Blocks and files
@@ -49,9 +50,9 @@ cc              list live Claude Code sessions; send one a message
 block           read, append to, and edit the blocks of a context
 shadow          describe an image block; list shadows
 search          regex search across blocks
-diff            unified diff of a kernel file against disk, another file, or history
+diff            diff a kernel file against disk, a file, or history
 vi              kernel-owned vi editor sessions for agents and scripts
-vfs             VFS snapshot listings and per-directory activity totals
+vfs             VFS snapshot listings and directory activity totals
 cas             content-addressed storage: put, get, list, remove
 cache           Claude prompt-cache breakpoints on the current context
 cp              copy a file between VFS paths
