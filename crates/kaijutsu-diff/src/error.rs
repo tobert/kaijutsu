@@ -1,19 +1,11 @@
 //! Typed errors for diff generation and unified-diff parsing.
-//!
-//! Every rejection path in this crate lands here. There is deliberately no
-//! "lenient" mode and no variant that means "skipped something": a construct we
-//! do not model is an error, because a diff that silently drops a file section
-//! is worse than no diff at all — it reads as a complete, smaller change.
 
 use thiserror::Error;
 
 /// Everything that can go wrong producing or reading a diff.
 ///
-/// Line numbers are 1-based positions in the input text **as normalized** (see
-/// [`crate::normalize_newlines`]). For `\r\n` and `\n` input that is the same
-/// as the raw position; input containing a bare `\r` gains a line break there,
-/// so the two can differ — normalized positions are the useful ones, since
-/// they match what the model holds.
+/// Line numbers are 1-based positions in the input text after newline
+/// normalization ([`crate::normalize_newlines`]).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DiffError {
     /// Top-level input did not start a file section where one was required.

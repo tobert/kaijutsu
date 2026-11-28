@@ -1,11 +1,5 @@
-//! The reader's block: the one block an act on the conversation applies to.
-//!
-//! Each client knows where its reader is — the terminal client by the line
-//! the scrolled view rests on, the app by its focused block — and names it
-//! as a block id, or as `None` when the reader is on the live tail. Every
-//! act that needs a block (toggle a fold, open a diff) asks [`target`] for
-//! it, so the same key lands on the same block in both clients
-//! (`docs/tui.md`, "The reader's block"; `docs/input.md`).
+//! Resolve the reader's target block (`None` = live tail) to the nearest
+//! matching block at or above it (`docs/input.md`).
 
 use kaijutsu_types::{BlockId, BlockSnapshot, Status};
 

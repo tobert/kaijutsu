@@ -1,85 +1,29 @@
-//! Canonical VFS path constants, builders, and predicates for kaijutsu's
-//! well-known mount points (`/config/rc`, `/config/kernel`, `/config/client`,
-//! `/v/*`).
-//!
-//! This is the **one source of truth** for these strings. Every mount, gate,
-//! `format!`, and regex that addresses one of these trees builds its path (or
-//! tests its boundary) through here rather than re-hardcoding the prefix.
-//! `kaijutsu-types` has no internal kaijutsu dependencies, so this module is
-//! reachable from every crate that needs to speak these paths (kernel,
-//! server, client, app).
-//!
-//! # Reserved names
-//!
-//! `/v` is a shared namespace: kaish claims some names under it for its own
-//! builtins (e.g. `/v/bin`, `/v/jobs`) that are NOT kaijutsu VFS mounts. Do
-//! not introduce a kaijutsu mount at a name kaish already owns — see
-//! `crates/kaijutsu-kernel/src/runtime/embedded_kaish.rs` for the full `/v`
-//! layout this module's `/v/*` consts slot into.
-//!
-//! # Boundary semantics
-//!
-//! Every predicate here is **component-boundary correct**: `/config/rc`
-//! matches itself and any real path-component child (`/config/rc/foo`), never
-//! a string that merely shares the prefix (`/config/rcfoo`). Half a dozen call sites used
-//! to reimplement this check by hand (correctly, as it happens); now there is
-//! one implementation, so a future site can't get it wrong.
+//! Canonical VFS path constants, builders, and component-boundary predicates
+//! for `/config/*`, `/run/*`, `/v/*`, and `/r`.
 
-/// Parent of every configuration tree. **Has no backend of its own** — the
-/// mount table lists it from the mount points beneath it, so `ls /config`
-/// shows `rc`, `kernel`, `client` and `midi` with nothing serving `/config`
-/// itself.
-///
-/// Each child is a well-known *name* whose host directory is a mount
-/// declaration, not a compiled-in constant. `docs/config-namespace.md` is
-/// canonical.
-///
-/// The four children are siblings rather than a base plus subtrees on
-/// purpose: [`is_or_under`]-style predicates are component-correct but not
-/// sibling-aware, so a root that contained the others would make
-/// `is_config_path("/config/rc/x")` true.
+/// Parent of configuration trees (no backend of its own; `/config/rc`,
+/// `/config/kernel`, `/config/client`, `/config/midi` are siblings).
 pub const CONFIG_NAMESPACE_ROOT: &str = "/config";
 
-/// Root of the rc lifecycle-script tree
-/// (`/config/rc/<rc_dir>/<verb>/SXX-name.{kai,md}`). An ordinary host
-/// directory reached through `LocalBackend` — see `docs/rc-on-disk.md`.
+/// Root of the rc lifecycle-script tree (`/config/rc/<rc_dir>/<verb>/SXX-name.{kai,md}`).
 pub const RC_ROOT: &str = "/config/rc";
 
-/// The rc directory a root character runs unless it names another
-/// (`docs/character.md`, "rc").
+/// Default rc directory for a root character (`docs/character.md`).
 pub const PERSON_RC_DIR: &str = "person";
 
-/// Root of the kernel-global config tree. A flat namespace:
-/// `/config/kernel/<name>` (e.g. `theme.toml`, `mcp.toml`, `gate.toml`) —
-/// the kernel's own settings, as opposed to a client's or a device's.
+/// Root of the kernel-global config tree (`/config/kernel/<name>`).
 pub const CONFIG_ROOT: &str = "/config/kernel";
 
-/// Root of the per-client config tree. Hierarchical:
-/// `/config/client/default/<name>` is the shared default,
-/// `/config/client/<client_id>/<name>` is one client's override. The
-/// `default/` level exists so a segment is never ambiguously a filename or a
-/// client id — see [`client_config_path`].
+/// Root of the per-client config tree (`/config/client/default/<name>` or `<client_id>/<name>`).
 pub const CLIENT_ROOT: &str = "/config/client";
 
-/// Root of the MIDI device profile tree (`docs/midi-next.md` "Storage and
-/// identity"), with optional embedded seeds for gear we ship knowledge of.
-/// Devices live under `/config/midi/devices/<name>` — today a single `.md`
-/// per device, but the tree is an ordinary directory, so a device can grow
-/// into an rc-style bucket of `SXX-*.{md,kai}` files later without a storage
-/// migration.
+/// Root of the MIDI device profile tree (`/config/midi/devices/<name>`).
 pub const MIDI_ROOT: &str = "/config/midi";
 
-/// Every configuration tree, in mount-declaration order. The one list a
-/// caller iterates to answer "what does `/config` contain" — a fifth tree is
-/// added here and nowhere else.
+/// All configuration trees in mount-declaration order.
 pub const CONFIG_TREES: [&str; 4] = [RC_ROOT, CONFIG_ROOT, CLIENT_ROOT, MIDI_ROOT];
 
-/// The single path component naming a config tree: `/config/rc` → `rc`. This
-/// is also its default directory name under the config root, which is what
-/// makes "declare nothing and every tree is an ordinary subdirectory" true
-/// without a second table mapping one to the other.
-///
-/// `None` for any path that is not one of [`CONFIG_TREES`].
+/// Single path component naming a config tree (`/config/rc` → `rc`), or `None`.
 pub fn config_tree_name(tree_root: &str) -> Option<&'static str> {
     CONFIG_TREES
         .into_iter()
@@ -87,73 +31,34 @@ pub fn config_tree_name(tree_root: &str) -> Option<&'static str> {
         .and_then(|t| t.strip_prefix(&format!("{CONFIG_NAMESPACE_ROOT}/")))
 }
 
-/// Root of the kernel's **ephemeral runtime state** tree. Nothing under `/run`
-/// is kernel-owned, nothing is a host file, and nothing survives a kernel
-/// restart: each tenant is a read-only view synthesized from in-memory state,
-/// so a kernel that just booted with no sinks connected truthfully knows
-/// nothing. The unix `/run` convention, kept deliberately (it is what
-/// `docs/midi-next.md` names) rather than folded into `/v` (kaish-shared
-/// virtual filesystems) or `/r` (live *client* roots).
+/// Root of the kernel's ephemeral runtime state tree (not persisted across restarts).
 pub const RUN_ROOT: &str = "/run";
 
-/// Root of the sink-fed MIDI presence store (`docs/midi-next.md` "Presence is
-/// sink-fed"). `/run/midi/<device>` renders one profile-matched device's
-/// provenance-tagged presence facts (`{value, source, at}`) as JSON, written
-/// only by app→kernel presence reports and readable by kai/kaish/`kj midi`.
-/// Ephemeral by construction — see [`RUN_ROOT`].
+/// Root of the sink-fed MIDI presence store (`/run/midi/<device>`).
 pub const MIDI_RUN_ROOT: &str = "/run/midi";
 
-/// Root of the sink-fed audio inventory store (`docs/audio-daemon.md` "One
-/// inventory owner"). `/run/audio/<node-dir>/inventory.json` renders one
-/// audio daemon's accepted inventory report — every observed ALSA endpoint
-/// and wire, plus the daemon's own plumbing client ids — written only by
-/// app→kernel `reportAudioInventory` calls. Ephemeral by construction — see
-/// [`RUN_ROOT`].
+/// Root of the sink-fed audio inventory store (`/run/audio/<node-dir>/inventory.json`).
 pub const AUDIO_RUN_ROOT: &str = "/run/audio";
 
-/// Root of the live roster view (`crates/kaijutsu-kernel/src/roster.rs`) —
-/// who's around right now, agents and humans alike. `/run/roster/index` is a
-/// generation-stamped TSV of every current row; `/run/roster/<entity_kind>-
-/// <entity_id>/` holds one fact-per-file for that entity. A materialized
-/// view over `kernel.db`, but still ephemeral in the `/run` sense: liveness
-/// itself is never trusted as a stored fact across a restart (see the module
-/// doc), so this is exactly as much "current runtime state, not truth that
-/// survives unquestioned" as `/run/midi`.
+/// Root of the ephemeral live roster view (`/run/roster/index`).
 pub const ROSTER_RUN_ROOT: &str = "/run/roster";
 
-/// Root of the read-only content-addressed object pool
-/// (`/v/cas/<shard>/<hash>`).
+/// Root of the read-only content-addressed object pool (`/v/cas/<shard>/<hash>`).
 pub const CAS_ROOT: &str = "/v/cas";
 
-/// Root of the conversation-document view mount (kaish / file-tool read
-/// surface over conversation documents).
+/// Root of the conversation-document view mount.
 pub const DOCS_ROOT: &str = "/v/docs";
 
-/// Root of the read-only dirty-file-buffer ("swap") view mount
-/// (docs/file-buffers.md). Mirrors each unsaved buffer's real path under
-/// `/v/swap/<kernel_id>/...` — the kernel-id segment (`KernelId::to_hex()`)
-/// says whose disk a swap belongs to, so a swap stays findable in a backup,
-/// a copied data dir, or a view spanning more than one kernel.
+/// Root of the read-only dirty-file-buffer swap mount (`/v/swap/<kernel_id>/...`).
 pub const SWAP_ROOT: &str = "/v/swap";
 
-/// Root of the client-shares namespace (`docs/slash-r.md`) — the reverse of
-/// `/v`: a sibling top-level tree (not under `/v`) because it names remote
-/// *clients*, not kernel-local virtual filesystems. Layout:
-/// `/r/<client-id>/<share-name>/...`, plus a synthesized `/r/index` registry
-/// TSV. One `ShareFs` backend mounts here; per-client mounts are impossible
-/// (the mount table freezes after bootstrap).
+/// Root of the client-shares namespace (`/r/<client-id>/<share-name>/...` plus `/r/index`).
 pub const R_ROOT: &str = "/r";
 
-/// The trees the kernel serves itself: configuration, runtime state, `/v`,
-/// client shares, and devices. An operator's read-write mount may not land
-/// at or under one, and a recursive walk does not enter one unless the walk
-/// names it (`docs/mounts.md`, "Where a walk stops"). `/v` and `/dev` have
-/// no constant of their own because kaish mounts trees there too.
+/// Top-level trees served by the kernel (excluded from user read-write mounts and recursive walks).
 pub const KERNEL_ROOTS: [&str; 5] = [CONFIG_NAMESPACE_ROOT, RUN_ROOT, "/v", R_ROOT, "/dev"];
 
-// ---------------------------------------------------------------------
-// Builders — replace scattered `format!` calls at mount/write sites.
-// ---------------------------------------------------------------------
+// Builders
 
 /// The directory an rc directory's scripts for `verb` live in:
 /// `/config/rc/<dir>/<verb>`.
@@ -225,13 +130,9 @@ pub fn r_share_path(client_id: &str, share: &str) -> String {
     format!("{R_ROOT}/{client_id}/{share}")
 }
 
-// ---------------------------------------------------------------------
-// Predicates — component-boundary-correct tree membership tests.
-// ---------------------------------------------------------------------
+// Predicates
 
-/// True if `path` is `root` itself or a real path-component child of it
-/// (`root` followed by `/`) — never merely a string that shares the prefix
-/// (`/config/rc` vs `/config/rcfoo`).
+/// True if `path` is `root` itself or a component child (`root/`).
 fn is_or_under(path: &str, root: &str) -> bool {
     path == root || (path.starts_with(root) && path.as_bytes().get(root.len()) == Some(&b'/'))
 }
@@ -241,48 +142,33 @@ pub fn kernel_root_of(path: &str) -> Option<&'static str> {
     KERNEL_ROOTS.into_iter().find(|root| is_or_under(path, root))
 }
 
-/// True if `path` is under the rc tree (`/config/rc` or `/config/rc/...`).
+/// True if `path` is under the rc tree (`/config/rc`).
 pub fn is_rc_path(path: &str) -> bool {
     is_or_under(path, RC_ROOT)
 }
 
-/// True if `path` is under the kernel-global config tree (`/config/kernel`
-/// or `/config/kernel/...`). Does not include the per-client tree — see
-/// [`is_client_path`].
+/// True if `path` is under the kernel-global config tree (`/config/kernel`).
 pub fn is_config_path(path: &str) -> bool {
     is_or_under(path, CONFIG_ROOT)
 }
 
-/// True if `path` is under the per-client config tree (`/config/client` or
-/// `/config/client/...`).
+/// True if `path` is under the per-client config tree (`/config/client`).
 pub fn is_client_path(path: &str) -> bool {
     is_or_under(path, CLIENT_ROOT)
 }
 
-/// True if `path` is under the MIDI device profile tree (`/config/midi` or
-/// `/config/midi/...`).
+/// True if `path` is under the MIDI device profile tree (`/config/midi`).
 pub fn is_midi_path(path: &str) -> bool {
     is_or_under(path, MIDI_ROOT)
 }
 
-/// True if `path` is under one of the four `/config` trees — rc,
-/// kernel-global config, per-client config, MIDI device profiles. Each keeps
-/// a `FileDocumentCache` shadow behind the kaish `cat`/file-tool read path,
-/// so a writer that changes one of these paths must invalidate that shadow or
-/// the next read serves stale text.
-///
-/// All four are `LocalBackend` mounts over host directories
-/// (`docs/config-namespace.md`); this predicate exists for call chains that
-/// cannot reach the mount table (no async, or no mount table in scope), and a
-/// fifth such tree needs a fifth arm here. See `docs/file-buffers.md`.
+/// True if `path` is under one of the four `/config/*` `LocalBackend` trees
+/// (which carry a `FileDocumentCache` shadow that writers must invalidate).
 pub fn is_config_doc_root(path: &str) -> bool {
     is_rc_path(path) || is_config_path(path) || is_client_path(path) || is_midi_path(path)
 }
 
-/// True if `path` is under the ephemeral MIDI presence store (`/run/midi` or
-/// `/run/midi/...`). Disjoint from [`is_midi_path`]: the durable profile and
-/// the ephemeral presence record for one device live in different trees on
-/// purpose (a restart drops the latter and keeps the former).
+/// True if `path` is under `/run/midi` (ephemeral; disjoint from [`is_midi_path`]).
 pub fn is_midi_run_path(path: &str) -> bool {
     is_or_under(path, MIDI_RUN_ROOT)
 }
@@ -429,10 +315,7 @@ mod tests {
         assert!(!is_config_path(MIDI_ROOT));
     }
 
-    /// `is_config_doc_root` must enumerate exactly the four `/config` trees that
-    /// keep a `FileDocumentCache` shadow — one list, one place. A fifth tree
-    /// added to one side and not the other is exactly the drift that reverted
-    /// an edit under this predicate's predecessor (`docs/file-buffers.md`).
+    /// `is_config_doc_root` enumerates the four `/config/*` trees with `FileDocumentCache` shadows.
     #[test]
     fn is_config_doc_root_covers_exactly_the_four_config_trees() {
         for root in [RC_ROOT, CONFIG_ROOT, CLIENT_ROOT, MIDI_ROOT] {

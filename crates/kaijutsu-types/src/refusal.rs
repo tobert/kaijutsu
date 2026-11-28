@@ -1,15 +1,7 @@
-//! A refusal about the caller's standing.
+//! Refusal about the caller's standing (gate and capability denials).
 //!
-//! One shape, shared by the gate and capability families: *this principal,
-//! in this context, may not do this right now — and here is the thing to
-//! present or change so it can.*
-//!
-//! A refusal is a **result**, never a transport fault. The machinery worked
-//! and produced a considered answer, so the caller learns something true and
-//! must not retry blindly. `docs/error-chain.md` carries the rule and the
-//! boundary test for what must not be folded in here: a duplicate label is
-//! about the name, not the caller; a read-only mount is a property of the
-//! mount; a peer's verdict belongs to the peer.
+//! A refusal is a considered result, not a transport fault — callers should
+//! present or resolve it rather than retry blindly.
 
 use serde::{Deserialize, Serialize};
 

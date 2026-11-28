@@ -1,30 +1,9 @@
-//! Recursive refinement: re-diff each changed line region at word granularity.
+//! Word-level refinement inside changed line regions (`color-words` style).
 //!
-//! This is jj's `color-words` design. The line diff answers *which lines*
-//! changed; a second diff over the same engine — different tokenizer — answers
-//! *which words within them*. The two-pass shape matters: diffing the whole
-//! file at word granularity would produce beautiful nonsense, because the line
-//! structure is what makes a diff readable in the first place.
-//!
-//! # Regions
-//!
-//! A region is a run of deletions immediately followed by a run of insertions.
-//! Both sides are joined with `\n`, word-diffed as a unit (so a word that moves
-//! between two adjacent changed lines is still recognised), and the resulting
-//! ranges are mapped back onto individual lines. A run with nothing on the
-//! other side — a pure insertion or pure deletion — gets no spans, because
-//! there is nothing to contrast it with.
-//!
-//! # Semantic cleanup
-//!
-//! Raw word-diff output fragments: `foo_bar` → `foo_baz` marks only `r`/`z` if
-//! the tokenizer splits identifiers, and even with identifier-shaped tokens a
-//! rewritten expression comes back as a shower of one-character highlights
-//! around shared punctuation. Cleanup merges changed ranges separated by a
-//! short or whitespace-only gap (never across a line boundary) and trims
-//! whitespace off the edges of mixed ranges, so highlights stay word-shaped.
-//! Ranges that are *entirely* whitespace survive untrimmed — an indentation
-//! change is a real change worth seeing.
+//! Each contiguous run of deletions followed by insertions is word-diffed as
+//! a unit and mapped back to per-line byte spans, with semantic cleanup to
+//! merge short/whitespace gaps so highlights stay word-shaped. Pure insertions
+//! or deletions get no spans.
 
 use std::ops::Range;
 
@@ -34,12 +13,7 @@ use crate::limits::SEMANTIC_MERGE_GAP_BYTES;
 use crate::model::{DiffLine, Hunk, LineKind, WordSpan};
 use crate::tokenize::Words;
 
-/// Recompute the word spans of every line in `hunk`.
-///
-/// Idempotent: existing spans are discarded first. `max_region_bytes` caps the
-/// combined size of a single region (see
-/// [`crate::limits::MAX_REFINE_REGION_BYTES`]); oversized regions keep line
-/// granularity and empty spans.
+/// Recompute word spans for every line in `hunk` (discards existing spans first).
 pub fn refine_hunk(hunk: &mut Hunk, max_region_bytes: usize) {
     for line in &mut hunk.lines {
         line.words.clear();

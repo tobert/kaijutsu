@@ -215,23 +215,8 @@ fn shell_explicit_background_returns_a_receipt_and_wait_observes_completion() {
     });
 }
 
-/// Regression guard for the 2026-07-17 "MCP shell calls time out ~50% of the
-/// time" bug: if the client's event-delivery path goes dead mid-command (a
-/// reaped FlowBus bridge server-side, or — as simulated here — the client's
-/// own background listener dying), `execute_and_poll_shell` must not block
-/// the full request timeout waiting on a `change` channel that will never
-/// fire again. Its stall fallback should notice within a few seconds, pull
-/// an authoritative snapshot directly, and return promptly once the command
-/// actually completes server-side.
-///
-/// Caveat: this kills the CLIENT's listener task, not the SERVER's FlowBus
-/// bridge (there's no seam in this harness to force the server to reap a
-/// live subscription on demand). From `execute_and_poll_shell`'s point of
-/// view the two are indistinguishable — both manifest as "the `change` watch
-/// channel never advances again while a command is pending" — so this still
-/// exercises the exact client-side code path the bug lives in. It does NOT
-/// exercise the server's `SubscriberHealth` reap logic; that has its own
-/// dedicated unit tests in `kaijutsu-server/src/rpc.rs`.
+/// Verify `execute_and_poll_shell` recovers via stall fallback if the event
+/// feed dies mid-command rather than hanging for the full request timeout.
 #[test]
 fn shell_survives_dead_event_feed() {
     run_local(async {
@@ -258,17 +243,7 @@ fn shell_survives_dead_event_feed() {
         let out = mcp
             .shell_impl(ShellRequest {
                 run_in_background: false,
-                // MUST be slow enough that the first completion poll misses.
-                // This test was `echo still-alive` and went VACUOUS the moment
-                // the poll started querying the server instead of the local
-                // mirror: an echo finishes server-side before the first query,
-                // so the loop found it immediately and never reached the wait
-                // at all — it proved "one query works", not "the loop survives
-                // a dead feed". Under the old design the mirror *couldn't*
-                // hold the answer with the bridge dead, which is the only
-                // reason the fast command exercised anything.
-                // Verified: with a sleep here, deleting the poll floor hangs
-                // this test; with `echo`, deleting it changes nothing.
+                // Slow enough that the first completion poll misses, forcing the stall fallback.
                 command: "sleep 2; echo still-alive".to_string(),
                 // Generous request timeout — the assertion below is what
                 // actually proves the stall fallback fired; a bare pass
@@ -308,17 +283,7 @@ fn shell_survives_dead_event_feed() {
     });
 }
 
-/// Guards `execute_and_poll_shell`'s deleted "Phase 2" read: the terminal
-/// snapshot returned once the poll observes Done/Error must already carry
-/// full content, not a truncated or empty placeholder that a since-removed
-/// second authoritative read used to paper over. 4 KiB is comfortably bigger
-/// than a single text-op chunk or any accidental off-by-a-line truncation,
-/// while staying under kaish's own 8 KB `OutputProfile::Agent` head+tail cap
-/// (`kaish-kernel`'s `DEFAULT_AGENT_LIMIT`) — that cap is real, working
-/// as designed, and applied before content ever reaches the BlockStore, so
-/// this test deliberately stays below it rather than conflating "did the
-/// terminal snapshot lose content" with "did the unrelated, pre-existing
-/// output cap fire".
+/// Verify terminal snapshots carry full stdout (below kaish's 8 KB agent cap).
 #[test]
 fn shell_returns_full_nontrivial_stdout() {
     run_local(async {
@@ -368,9 +333,7 @@ fn shell_returns_full_nontrivial_stdout() {
     });
 }
 
-/// A non-zero exit code must survive to the returned snapshot — the same
-/// "Phase 2 used to protect this" property as the stdout test above, but for
-/// `exit_code` rather than `content`.
+/// Non-zero exit codes must survive to the returned terminal snapshot.
 #[test]
 fn shell_returns_nonzero_exit_code() {
     run_local(async {

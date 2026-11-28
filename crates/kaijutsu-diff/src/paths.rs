@@ -1,18 +1,7 @@
 //! Git-style C-quoting for paths in diff headers.
 //!
-//! # Why we quote more than git does
-//!
-//! Git does not quote a path merely because it contains a space, which makes
-//! its own `diff --git a/x y b/x y` line formally ambiguous — you cannot tell
-//! where the pre-image path ends. Git gets away with it because `git apply`
-//! reads the `---`/`+++` headers instead. We take the same escape hatch (see
-//! [`crate::parse`]: the `diff --git` paths are *advisory*, the `---`/`+++`
-//! headers are authoritative) **and** additionally quote on space, so our own
-//! canonical output has no ambiguous line in it at all.
-//!
-//! We do *not* quote non-ASCII. Git's `core.quotePath` default escapes UTF-8
-//! into octal, which is unreadable and unnecessary here: kaijutsu paths are
-//! UTF-8 `String`s end to end, and 日本語 filenames should look like 日本語.
+//! Quotes paths with spaces (unlike git's `diff --git` line) so emitted
+//! headers are unambiguous; leaves non-ASCII UTF-8 unescaped on emit.
 
 use crate::error::DiffError;
 

@@ -1,74 +1,16 @@
-//! `ansi-strip` — the first Kaijutsu ingest transform.
+//! `ansi-strip` ingest transform: strips ANSI escape sequences into clean
+//! text plus semantic [`StyleSpan`]s.
 //!
-//! Escape bytes are the terminal world's storage-engine ops, and Kaijutsu
-//! doctrine says players consume *projected facts, not encodings*. So terminal
-//! output is stripped at ingestion: the escape sequences become a semantic
-//! [`StyleSpan`] map, the clean text becomes block content, and the byte-exact
-//! original is kept as provenance by the kernel. Design:
-//! `docs/ansi-and-beyond.md`.
-//!
-//! ```
-//! use kaijutsu_ansi::strip;
-//!
-//! let (text, spans) = strip(b"plain \x1b[1;31mred bold\x1b[0m tail");
-//! assert_eq!(text, "plain red bold tail");
-//! assert_eq!(spans.len(), 1);
-//! assert_eq!((spans[0].start, spans[0].end), (6, 14));
-//! ```
-//!
-//! # What this is not
-//!
-//! It is not a terminal. The parser is alacritty's [`vte`] — the canonical DEC
-//! state machine with no execution semantics — and everything on top of it is
-//! SGR arithmetic plus span assembly. Three invariants are *stated*, not merely
-//! tested (`docs/ansi-and-beyond.md`, "Standing safety invariants"):
-//!
-//! 1. **We never respond.** DSR / DA answerback injection is dead by
-//!    construction: there is no output channel here at all.
-//! 2. **We never execute OSC.** OSC 52 (clipboard write) and OSC 8 (hyperlink)
-//!    are consumed inert — their payloads reach neither the text nor a span.
-//! 3. **Cursor and screen control produce nothing.** No cursor motion means no
-//!    overwrite, so what a model reads and what a human sees cannot be made to
-//!    diverge by hidden-text games.
-//!
-//! Losslessness is deliberately *not* a goal — round-trip duty belongs to the
-//! provenance bytes, which is why the span map is allowed to be 80/20 and
-//! re-derivable ([`PARSER_VERSION`] tags which parser produced a given map).
-//!
-//! # Totality
-//!
-//! [`strip`] and [`StripParser::feed`] accept arbitrary bytes — truncated
-//! sequences, invalid UTF-8, adversarial parameter floods — without panicking,
-//! in memory proportional to the input.
-//!
-//! # Chunking
-//!
-//! [`StripParser`] is the streaming form, for callers whose bytes arrive in
-//! flushes (kaish output, background process drains). A chunk boundary may fall
-//! *anywhere*: mid escape sequence, mid SGR parameter, mid UTF-8 codepoint.
-//! `vte` carries both kinds of partial state across `feed` calls, so splitting
-//! the input changes nothing about the result — never pre-convert bytes to a
-//! `String` before feeding, since a lossy conversion would corrupt a codepoint
-//! split across the boundary.
-//!
-//! ```
-//! use kaijutsu_ansi::{strip, StripParser};
-//!
-//! let input = "\x1b[32mgrün\x1b[0m".as_bytes();
-//! let mut parser = StripParser::new();
-//! for i in 0..input.len() {
-//!     parser.feed(&input[i..i + 1]);
-//! }
-//! assert_eq!(parser.finish(), strip(input));
-//! ```
+//! Uses alacritty's [`vte`] state machine without terminal execution: DSR/DA
+//! queries are never answered, OSC payloads (OSC 8/52) are consumed inert, and
+//! cursor/erase controls produce nothing. Accepts arbitrary bytes without
+//! panicking (`StripParser` supports incremental chunked feeding; do not
+//! pre-convert bytes to `String` before feeding).
 
 mod sgr;
 
 use sgr::SgrState;
 
-// Re-exported so a caller can name the whole vocabulary of this transform's
-// output from one crate. These are kaijutsu-types' definitions, not ours —
-// spans are durable block state, not a parser detail.
 pub use kaijutsu_types::{ProvenanceTag, StyleAttrs, StyleColor, StyleSpan};
 
 /// Version of this transform, recorded on every block it projects.
@@ -224,14 +166,8 @@ impl vte::Perform for Sink {
         self.push_char(c);
     }
 
-    /// C0/C1 control functions.
-    ///
-    /// Newline and tab are structure a reader needs; carriage return is kept
-    /// verbatim under "preserve, don't render" — collapsing `\r`-overwrite
-    /// progress bars is a downstream decision, not this transform's
-    /// (`docs/ansi-and-beyond.md`, "Open questions"). Every other C0 — BEL,
-    /// backspace, form feed, vertical tab, the C1 block — is dropped: none of
-    /// them mean anything in a projection with no cursor.
+    /// Keep `\n`, `\t`, and `\r` (carriage return is preserved verbatim for
+    /// downstream handling); drop other C0/C1 controls.
     fn execute(&mut self, byte: u8) {
         match byte {
             b'\n' | b'\t' | b'\r' => self.push_char(char::from(byte)),

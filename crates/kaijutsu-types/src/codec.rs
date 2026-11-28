@@ -78,27 +78,11 @@ mod tests {
         assert_eq!(encoded[0], 1);
     }
 
-    // ── T16 (design §8 Phase 5): BlockSnapshot track CBOR evolution ──────────
-    //
-    // The additive-evolution contract for `BlockSnapshot.track`. ciborium +
-    // serde derive encodes structs as CBOR maps keyed by field NAME, and there
-    // is no `deny_unknown_fields` anywhere in this crate, so:
-    //   (a) an OLD payload (no `track` key) decodes with `track = None`
-    //       (`#[serde(default)]`), and
-    //   (b) a NEW payload (with `track`) decodes under an OLD-shape reader that
-    //       simply ignores the unknown key.
-    // This is the permanent CI net the issues.md fixture ask wants.
+    // BlockSnapshot track CBOR backward/forward compatibility
 
     use crate::{BlockKind, BlockSnapshot, BlockSnapshotBuilder, ContextId, PrincipalId, TrackId};
 
-    /// An old-shape mimic of `BlockSnapshot` — the SAME field names ciborium keys
-    /// on, but deliberately WITHOUT `track`. Encoding this and decoding it as the
-    /// real (track-bearing) `BlockSnapshot` proves the old→new direction; decoding
-    /// a real snapshot as this proves the new→old (unknown-key-tolerance) direction.
-    /// The required (no-`serde(default)`) fields of `BlockSnapshot` plus `tick`,
-    /// in declaration order — a genuine minimal old-shape payload. The full
-    /// `BlockSnapshot` fills every other field (incl. `track`) from its
-    /// `#[serde(default)]`s on decode.
+    /// Minimal pre-track `BlockSnapshot` shape without `track` or later `#[serde(default)]` fields.
     #[derive(serde::Serialize, serde::Deserialize)]
     struct OldBlockSnapshotMimic {
         id: crate::BlockId,
@@ -184,16 +168,9 @@ mod tests {
         assert_eq!(old.tick, Some(crate::Tick::new(42)));
     }
 
-    // ── style_spans/provenance CBOR evolution (2026-08-19) ──────────────────
-    //
-    // Same additive contract as T16, for the ANSI-ingest fields
-    // (docs/ansi-and-beyond.md). The frozen pre-track blob above genuinely
-    // predates these fields too, so it doubles as the pre-spans fixture — no
-    // second literal to maintain.
+    // style_spans/provenance CBOR compatibility (reuses FROZEN_PRE_TRACK_SNAPSHOT).
 
-    /// A pre-spans payload decodes with `style_spans` empty and
-    /// `provenance == None` (the `#[serde(default)]`s). Permanent net against
-    /// the task_status-style boot flood (block.rs T15 regression story).
+    /// A pre-spans payload decodes with empty `style_spans` and `provenance == None`.
     #[test]
     fn frozen_pre_spans_snapshot_decodes_with_defaults() {
         let snap: BlockSnapshot =
@@ -256,17 +233,9 @@ mod tests {
         assert_eq!(back, snap);
     }
 
-    // ── Compacted-flag removal (2026-08-02) ─────────────────────────────────
-    //
-    // The same additive-evolution contract, for fields that came OUT rather
-    // than in. A long-lived kernel holds oplog and snapshot rows encoded while
-    // `compacted`/`compacted_at` were real fields; the current `BlockSnapshot`
-    // has neither. Decoding must tolerate and drop them. If anyone ever adds
-    // `deny_unknown_fields` to this crate, THIS test fails instead of a real
-    // conversation history silently failing to load.
+    // Retired `compacted`/`compacted_at` CBOR compatibility
 
-    /// Old-shape mimic carrying the retired `compacted`/`compacted_at` keys
-    /// alongside the still-live required fields.
+    /// Old-shape mimic carrying the retired `compacted`/`compacted_at` keys.
     #[derive(serde::Serialize, serde::Deserialize)]
     struct CompactedEraSnapshotMimic {
         id: crate::BlockId,
@@ -280,10 +249,7 @@ mod tests {
         compacted_at: u64,
     }
 
-    /// FROZEN compacted-era CBOR: a snapshot encoded while `compacted`
-    /// (true) and `compacted_at` (99) were real fields. Captured once from
-    /// `encode(&CompactedEraSnapshotMimic{..})` on 2026-08-02, the day the
-    /// fields were removed. It must keep decoding forever.
+    /// Frozen compacted-era CBOR (`compacted = true`, `compacted_at = 99`); must continue to decode.
     const FROZEN_COMPACTED_ERA_SNAPSHOT: &[u8] = &[
         1, 169, 98, 105, 100, 163, 106, 99, 111, 110, 116, 101, 120, 116, 95, 105, 100, 80, 7, 7,
         7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 108, 112, 114, 105, 110, 99, 105, 112, 97, 108,

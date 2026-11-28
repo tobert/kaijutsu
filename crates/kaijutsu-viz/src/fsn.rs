@@ -1,103 +1,16 @@
-//! FSN landscape: cell addressing + relaxed-Voronoi terrain layout (slice 0).
+//! FSN landscape: S2-style cell addressing (`CellId`) and relaxed-Voronoi
+//! terrain layout (`layout_field`).
 //!
-//! Pure math for the VFS-as-terrain scene (`docs/scenes/vfs.md`, "fsn"). This
-//! module renders nothing — it hands a Bevy-side renderer (Lane C) a
-//! [`FsnField`] of cell polygons in unit-face `[0, 1]²` space, plus a
-//! [`CellId`] address scheme that lets a path be resolved to a cell without
-//! walking the whole tree. Three layers, in dependency order:
-//!
-//! 1. **[`CellId`]** — an S2-style quadtree address: face + quadrant path.
-//!    Slice 0 renders one flat face, but the id is cube-sphere-ready (claim 2
-//!    of the design doc: *path = cell-ID prefix*).
-//! 2. **[`seed_point`]** — a deterministic per-child point inside a cell's
-//!    rect, hashed from the child's name (FNV-1a 64, no `std` hasher — see
-//!    "Determinism" below).
-//! 3. **[`layout_field`]** — the basalt: a Voronoi diagram of sibling seed
-//!    points, clipped to the parent rect, relaxed by a **fixed** number of
-//!    Lloyd iterations. Fixed-k relaxation is the whole point: it bounds how
-//!    far one new sibling's arrival can perturb its neighbors' shapes (the
-//!    design doc's "blast radius" promise) — iterating to convergence instead
-//!    would let one insertion ripple across the whole field.
-//!
-//! # Voronoi dependency — bake-off
-//!
-//! Two candidates, per project convention (bring ≥2 concrete options to a
-//! design decision):
-//!
-//! - **`spade`** — already resolves in `Cargo.lock` (transitively, via
-//!   `parry2d`/`bevy_rapier`), robust exact-arithmetic Delaunay
-//!   triangulation. But it only gives the triangulation: turning that into
-//!   *clipped-to-rect Voronoi cell polygons* means extracting the dual graph
-//!   from circumcenters, walking each site's incident triangles in order,
-//!   and clipping the result against the rect (Sutherland-Hodgman or
-//!   similar) — real engineering surface this slice doesn't need to own.
-//! - **`voronator`** (chosen) — a delaunator port whose `VoronoiDiagram`
-//!   does exactly what this module needs out of the box:
-//!   `VoronoiDiagram::from_tuple(min, max, points)` triangulates, adds four
-//!   far-away helper points at the bounding box's extremes (so the hull
-//!   sites always have well-formed cells), computes circumcenters, and
-//!   Sutherland-Hodgman-clips every cell polygon to the rect. `.cells()`
-//!   returns the clipped polygons directly (helper cells stripped); `.neighbors`
-//!   gives the Voronoi adjacency graph the blast-radius test walks. Depends
-//!   on `delaunator`'s robust-ish (not exact) predicates — acceptable for a
-//!   terrain layout, not a CAD kernel.
-//!
-//! `spade` not already being in the lock file for *this crate* didn't decide
-//! it either way; what decided it is that `voronator` hands back the exact
-//! shape (clipped polygons + adjacency) this module needs, and `spade` would
-//! require hand-rolling that machinery for no accuracy benefit at this
-//! scale. Added to `kaijutsu-viz/Cargo.toml` with `default-features = false`
-//! (the default `rayon` feature would let cell computation run in parallel,
-//! which is fine for throughput but risks floating-point summation order
-//! varying run-to-run — determinism over speed for slice 0).
-//!
-//! # Determinism
-//!
-//! Every guarantee in this module composes into one property: **the field is
-//! a pure function of the (rect, sorted-by-name children) pair.** No
-//! `std::collections::HashMap` iteration, no `DefaultHasher` (unstable across
-//! Rust releases — this module hand-rolls FNV-1a instead, matching the idiom
-//! `kaijutsu-app`'s `accent_color`/`ray_angle` already use for the same
-//! reason), no thread parallelism (`voronator`'s `rayon` feature disabled).
-//! [`layout_field`] always processes children in name-sorted order, so two
-//! callers with the same children in different array order get
-//! byte-identical output.
-//!
-//! Scope that claim honestly: the guarantee is **per compiled binary** —
-//! every instance of the same binary produces byte-identical fields — not
-//! "every client, on every platform, forever." `voronator`/`delaunator` use
-//! plain-`f64` orientation predicates (no Shewchuk-style adaptive exact
-//! arithmetic), so compiler FMA contraction or a different
-//! platform/compiler can flip a near-degenerate orientation test and yield
-//! a combinatorially different (still valid) diagram. If cross-binary
-//! bit-stability ever becomes load-bearing (e.g. clients independently
-//! recomputing the same field and diffing it), that's a predicate-hardening
-//! pass, not a tweak.
-//!
-//! # Fail-loud stance
-//!
-//! [`CellId::root`] and [`CellId::child`] return `Err(CellIdError)` rather
-//! than panicking on an invalid face or max-depth overflow: a VFS walker
-//! that hits `CELL_MAX_DEPTH` on a deeply-nested tree is a normal boundary
-//! condition a caller should get to handle (e.g. fall back to flat
-//! clustering beyond the max), not a crash. This is still "fail loud, not
-//! silent" — `Result` forces the caller to look at it, unlike a wrapping or
-//! clamping fallback would.
-//!
-//! [`layout_field`], by contrast, **panics** on a degenerate rect or a
-//! Voronoi construction failure: those are always upstream programming
-//! errors in a pure function (bad rect math, NaN seeds), never runtime
-//! conditions a renderer should handle per-frame — see the comments at the
-//! panic sites.
+//! Pure math producing [`FsnField`] polygons in unit-face `[0, 1]²` space.
+//! Children are sorted by name and hashed deterministically via FNV-1a 64 (no
+//! `DefaultHasher` or rayon parallelism in `voronator`, so every instance of
+//! the same binary produces identical output; `voronator` uses plain `f64`
+//! predicates rather than adaptive exact arithmetic). Fixed-`k` Lloyd
+//! relaxation (`LLOYD_ITERATIONS`) bounds how far a new child perturbs neighbors.
 
 use std::fmt;
 
-// ─── Vec2 / Rect ────────────────────────────────────────────────────────────
-
-/// A 2D point/vector. `f64` to match this crate's existing float convention
-/// (`scales::ScaleLinear` et al. are all `f64`) and `voronator`'s native
-/// `delaunator::Point`; the app converts to `f32`/`glam` at the render
-/// boundary, same as it already does for scale outputs.
+/// A 2D point/vector (`f64` to match `scales` and `voronator`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Vec2 {
     pub x: f64,
@@ -170,15 +83,7 @@ impl Rect {
     }
 }
 
-// ─── FNV-1a 64 ──────────────────────────────────────────────────────────────
-
-/// FNV-1a, 64-bit. Hand-rolled (not `std::hash::DefaultHasher`, which is
-/// explicitly *not* stable across Rust releases — this module's whole
-/// contract is "same input, same output, forever, on every client"). Same
-/// recipe family as `kaijutsu-app`'s `accent_color`/`ray_angle` (those use
-/// the 32-bit variant; this module uses 64-bit so [`seed_point`] can split
-/// one hash into two independent-enough halves for x and y without hashing
-/// twice).
+/// FNV-1a 64-bit hash (stable across Rust releases, unlike `DefaultHasher`).
 fn fnv1a64(bytes: &[u8]) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -190,23 +95,10 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-// ─── seed_point ─────────────────────────────────────────────────────────────
-
-/// Inset a seed into the middle 90% of its rect — the design doc's slack:
-/// "sized with slack so growth lands in gaps." A child's seed is never
-/// planted flush against a cell edge, leaving room for a sibling to bloom in
-/// nearby without immediately butting the boundary.
+/// Inset seeds into the middle 90% of their rect so siblings have room near edges.
 const SEED_INSET: f64 = 0.05;
 
-/// A deterministic point for `name` inside `rect`, hashed from the name
-/// alone (not position in any list, not sibling count) — the "pure function
-/// of the namespace" rule. Splits one [`fnv1a64`] hash into low/high 32-bit
-/// halves for the x/y fractions; inset into the middle `1 - 2*SEED_INSET`
-/// (90%) of the rect per [`SEED_INSET`].
-///
-/// Two different names can hash to nearly-identical points (a near-collision
-/// in the low bits) — `layout_field`'s Voronoi step must not panic on that;
-/// see the `near_collision_seeds_do_not_panic` test.
+/// Deterministic point for `name` inside `rect` (hashed from `name` alone, inset by [`SEED_INSET`]).
 pub fn seed_point(rect: Rect, name: &str) -> Vec2 {
     let h = fnv1a64(name.as_bytes());
     let hx = (h & 0xFFFF_FFFF) as u32;
@@ -219,19 +111,10 @@ pub fn seed_point(rect: Rect, name: &str) -> Vec2 {
     Vec2::new(rect.x0 + tx * rect.width(), rect.y0 + ty * rect.height())
 }
 
-// ─── CellId ─────────────────────────────────────────────────────────────────
-
-/// Number of cube faces a [`CellId`] can address (`0..NUM_FACES`). Slice 0
-/// only ever uses face 0 (a single flat face); the field exists so the
-/// encoding is cube-sphere-ready without a breaking change later.
+/// Number of cube faces a [`CellId`] can address (`0..NUM_FACES`).
 pub const NUM_FACES: u8 = 6;
 
-/// Max quadtree depth a [`CellId`] can reach. Fixed by the bit budget below
-/// (3 face bits + 5 level bits + 2 bits/level × 28 levels = 64), not an
-/// arbitrary round number — S2 itself uses ~30; 28 is what a clean 64-bit
-/// pack yields with an explicit level-count field (see the module doc's
-/// encoding note below). No VFS tree is anywhere near 28 directories deep in
-/// practice.
+/// Max quadtree depth (`3 face + 5 level + 2*28 path = 64` bits).
 pub const CELL_MAX_DEPTH: u8 = 28;
 
 const FACE_BITS: u32 = 3;
@@ -243,38 +126,13 @@ const PATH_MASK: u64 = (1u64 << PATH_BITS) - 1;
 const LEVEL_MASK: u64 = (1u64 << LEVEL_BITS) - 1;
 const FACE_MASK: u64 = (1u64 << FACE_BITS) - 1;
 
-/// An S2-style quadtree cell address: `face` (3 bits) + `level` (5 bits,
-/// explicit count) + `path` (2 bits per level, MSB-first, zero-padded on the
-/// right below `level`).
+/// S2-style quadtree cell address: `face` (3 bits) + `level` (5 bits) + `path` (2 bits/level, MSB-first).
 ///
-/// # Encoding choice
-///
-/// S2 itself packs face + path into a single field with a trailing sentinel
-/// `1` bit marking "end of path," so the level is *implicit* (found from the
-/// position of the lowest set bit) — that trick is what lets S2 cell ids
-/// sort along a contiguous space-filling curve, which this module has no
-/// need for yet (slice 0 does no range queries over ids). This encoding uses
-/// an **explicit level field** instead: three fixed regions (face, level,
-/// path), no bit-scanning to find the level, easier to get right and to
-/// verify in tests. The tradeoff is one wasted bit's worth of packing
-/// efficiency (28 levels instead of a theoretical 30) and ids that don't
-/// sort as a space-filling curve — acceptable for a slice-0 module with no
-/// consumer that needs curve locality yet. [`CellId::contains`] (prefix
-/// containment) works identically either way: mask both ids down to the
-/// ancestor's `level * 2` path bits and compare.
-///
-/// # Quadrant numbering
-///
-/// A quadrant is a 2-bit value: bit 0 selects the x-half (`0` = left, `1` =
-/// right), bit 1 selects the y-half (`0` = bottom, `1` = top). So `0` =
-/// (left, bottom), `1` = (right, bottom), `2` = (left, top), `3` = (right,
-/// top). [`CellId::quad_rect`] and [`CellId::child`] agree on this.
+/// Quadrant bits: bit 0 = x-half (`0` left, `1` right), bit 1 = y-half (`0` bottom, `1` top).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CellId(u64);
 
-/// Error type for [`CellId`] construction/navigation. A pure math crate, so
-/// this implements `Error` by hand rather than pulling in `thiserror` for
-/// four variants.
+/// Error type for [`CellId`] construction and navigation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CellIdError {
     /// `face >= NUM_FACES`.
@@ -431,22 +289,11 @@ where
     Ok(cell)
 }
 
-/// **Placeholder** quadrant-assignment policy: `hash(name) % 4`. This is
-/// Open Question 2 in `docs/scenes/vfs.md` — "the slack math needs its own
-/// design pass" — not a real policy. Hash collisions mean two siblings can
-/// land in the *same* quadrant; that's acceptable for slice 0 *only*
-/// because subdirs bloom as clusters inside their PARENT's Voronoi field
-/// (via [`layout_field`]'s own seed hashing) rather than needing a disjoint
-/// sub-cell of their own. Do not build anything load-bearing on quadrant
-/// uniqueness until Open Question 2 is resolved.
+/// Placeholder quadrant-assignment policy (`hash(name) % 4`); hash collisions can place siblings in the same quadrant.
 pub fn placeholder_quadrant(_parent: CellId, name: &str) -> u8 {
     (fnv1a64(name.as_bytes()) % 4) as u8
 }
 
-// ─── The basalt: relaxed-Voronoi field ─────────────────────────────────────
-
-/// What a child is, for rendering purposes (platforms vs slabs vs ghost
-/// slabs — `docs/scenes/vfs.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NodeKind {
     File,
@@ -454,9 +301,7 @@ pub enum NodeKind {
     Symlink,
 }
 
-/// One child of the directory being laid out. `height` is an **input** —
-/// mapping real VFS data (block count, recency, ...) to it is Open Question
-/// 1 in `docs/scenes/vfs.md`, deliberately unmapped at this layer.
+/// One child of a directory being laid out (`height` is caller-supplied).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChildSpec {
     pub name: String,
@@ -469,84 +314,34 @@ pub struct ChildSpec {
 pub struct FsnCell {
     pub name: String,
     pub kind: NodeKind,
-    /// The seed's final position after Lloyd relaxation.
+    /// Seed position after Lloyd relaxation.
     pub seed: Vec2,
-    /// CCW polygon vertices, **not** repeated (open — first vertex isn't
-    /// duplicated at the end), in the same unit-face space as the input
-    /// `rect`. Matches `voronator`'s own cell representation and
-    /// [`Rect::corners_ccw`].
+    /// Open CCW polygon vertices in the same coordinate space as `rect`.
     pub polygon: Vec<Vec2>,
     pub height: f32,
 }
 
 impl FsnCell {
-    /// Every polygon edge as a `(from, to)` pair, **including the closing
-    /// edge** (last vertex → first vertex). The polygon itself is stored
-    /// open (no repeated vertex), which makes "forgot the closing segment"
-    /// a one-character bug waiting for any line-list mesh builder — iterate
-    /// this instead of zipping `polygon.windows(2)` by hand. Yields exactly
-    /// `polygon.len()` edges; empty for a degenerate polygon with fewer
-    /// than 2 vertices (a 1-vertex "polygon" has no edge, not a
-    /// self-loop).
+    /// Every polygon edge as `(from, to)`, including the closing edge (`last -> first`).
     pub fn edges(&self) -> impl Iterator<Item = (Vec2, Vec2)> + '_ {
         let n = self.polygon.len();
         (0..if n < 2 { 0 } else { n }).map(move |i| (self.polygon[i], self.polygon[(i + 1) % n]))
     }
 }
 
-/// The laid-out field for one directory's children. `cells` is always in
-/// name-sorted order — part of the determinism contract, not an
-/// implementation accident callers should re-sort away.
-///
-/// Voronoi adjacency (which cells share an edge) is computed internally by
-/// `voronator` during layout and then **discarded** — nothing in slice 0
-/// consumes it. TODO: a future renderer that wants shared-edge dedup (draw
-/// each basalt seam once, not twice) should export adjacency *here*, from
-/// the same diagram that produced the polygons, rather than recomputing it
-/// from polygon geometry after the fact.
+/// Laid-out field for one directory's children, sorted by `name`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct FsnField {
     pub cells: Vec<FsnCell>,
 }
 
-/// Fixed Lloyd-relaxation iteration count. **Fixed, not "until converged"**
-/// — this bounds the blast radius: with `k` iterations, only cells within
-/// `k` Voronoi-adjacency hops of a newly-inserted (or moved) seed can have
-/// their centroid, and therefore their polygon, change. Iterating to
-/// convergence would let one new sibling ripple across the whole field,
-/// exactly the instability `docs/scenes/vfs.md` calls out ("k = 2–3,
-/// fixed").
+/// Fixed Lloyd-relaxation iteration count (bounds perturbation radius on insertion).
 pub const LLOYD_ITERATIONS: usize = 2;
 
-/// Lay out `children` inside `rect`: seed each from its name
-/// ([`seed_point`]), build a Voronoi diagram of the seeds clipped to `rect`,
-/// then relax it for [`LLOYD_ITERATIONS`] fixed iterations (each iteration:
-/// move every seed to its clipped cell's area centroid, recompute the
-/// diagram). Children are always processed in name-sorted order, so the
-/// result does not depend on `children`'s input order.
+/// Lay out `children` inside `rect` in name-sorted order using [`LLOYD_ITERATIONS`]
+/// fixed steps of Lloyd-relaxed Voronoi tessellation.
 ///
-/// Degenerate **child counts** never panic: 0 children → an empty field; 1
-/// child → the whole rect as its cell (no Voronoi machinery needed — a
-/// single site's clipped cell *is* the rect); 2+ children (including
-/// collinear seeds) go through the normal path — `voronator` appends four
-/// helper points at the rect's extremes before triangulating, which keeps
-/// the point set non-degenerate even when every real seed is collinear.
-///
-/// A degenerate **rect** (zero/negative width or height, or NaN extents),
-/// by contrast, panics loudly at entry — see the assert below. An earlier
-/// draft fell back to handing every child the full rect when `voronator`
-/// returned `None`: overlapping polygons, a disjointness lie the renderer
-/// would draw as garbage. Silent fallbacks are a mistake; crashing beats
-/// corruption.
-///
-/// # Separation of concerns: no [`CellId`]s here
-///
-/// `layout_field` deliberately neither takes nor returns [`CellId`]s: cell
-/// *addressing* (where a directory's rect sits on the face — claim 2's
-/// path-is-prefix math) and field *layout* (how that directory's children
-/// partition the rect) are separate concerns joined only by the rect. A
-/// renderer that needs both resolves the address via [`path_to_cell`] +
-/// [`CellId::quad_rect`], then feeds the resulting rect here.
+/// Panics if `rect` has non-positive width/height or NaN extents.
 pub fn layout_field(rect: Rect, children: &[ChildSpec]) -> FsnField {
     // Fail loud, not fallback: a degenerate rect can only be an upstream
     // programming error in a pure function like this — never a runtime
@@ -610,36 +405,16 @@ pub fn layout_field(rect: Rect, children: &[ChildSpec]) -> FsnField {
     FsnField { cells }
 }
 
-/// Run [`LLOYD_ITERATIONS`] fixed Lloyd-relaxation steps starting from
-/// `initial_points` (in the caller's chosen order — the caller, i.e.
-/// [`layout_field`], is responsible for that order being name-sorted), each
-/// step moving every point to its clipped Voronoi cell's area centroid.
-/// Returns only the final positions; `layout_field` doesn't need the
-/// intermediate steps, but the blast-radius test does (via
-/// [`lloyd_relax_trajectory`]) — kept as a separate, smaller function so the
-/// common case stays a plain `Vec` return, not a `Vec<Vec<_>>` nobody but
-/// the test wants.
+/// Run [`LLOYD_ITERATIONS`] Lloyd-relaxation steps on `initial_points` (name-sorted).
 fn lloyd_relax(rect: Rect, initial_points: &[(f64, f64)]) -> Vec<(f64, f64)> {
     lloyd_relax_trajectory(rect, initial_points).pop().expect("trajectory always has at least the initial point set")
 }
 
-/// Same relaxation as [`lloyd_relax`], but returns every intermediate point
-/// set: index `0` is `initial_points` unchanged, index `t` is the result
-/// after `t` Lloyd iterations, index [`LLOYD_ITERATIONS`] is what
-/// [`lloyd_relax`] returns. Private: only the blast-radius test (via
-/// `use super::*`) needs the intermediate steps, to compare two runs'
-/// trajectories exactly rather than reconstructing adjacency after the
-/// fact.
+/// Same as [`lloyd_relax`], returning intermediate point sets (`0..=LLOYD_ITERATIONS`).
 fn lloyd_relax_trajectory(rect: Rect, initial_points: &[(f64, f64)]) -> Vec<Vec<(f64, f64)>> {
     let mut trajectory = vec![initial_points.to_vec()];
     for iteration in 0..LLOYD_ITERATIONS {
         let mut points = trajectory.last().expect("trajectory is never empty").clone();
-        // Same fail-loud rationale as layout_field's final build: an earlier
-        // draft silently `break`-ed here, which handed layout_field
-        // *unrelaxed* points and compounded into its (also silent, also
-        // deleted) full-rect fallback. A failure here is an upstream
-        // programming error (degenerate rect, NaN seeds), not a condition
-        // to relax around.
         let diagram = build_voronoi(rect, &points).unwrap_or_else(|| {
             panic!(
                 "voronator failed to build a Voronoi diagram of {} seeds in {rect:?} at Lloyd \
@@ -1347,38 +1122,7 @@ mod tests {
             .collect()
     }
 
-    /// The blast-radius guarantee `docs/scenes/vfs.md` calls out: inserting
-    /// one new child must only perturb cells near the insertion, not the
-    /// whole field. `k`-fixed Lloyd relaxation is what bounds this: each
-    /// relaxation step can only move a site whose Voronoi cell shape
-    /// differs from what it would've been without the new site, and that
-    /// can only be true of sites within a shrinking neighborhood of the
-    /// insertion at each step.
-    ///
-    /// Rather than *predicting* a hop count and asserting against it (a
-    /// single before/after Voronoi-adjacency snapshot is only an
-    /// approximation of the graph that actually drives each relaxation
-    /// step, and was flaky here in practice), this test computes the
-    /// **exact** trajectories for the 40-child and 41-child cases via
-    /// [`lloyd_relax_trajectory`] and compares them position-by-position, so
-    /// there's no guessing about which cells "should" be affected:
-    ///
-    /// 1. At `t = 0` (raw, pre-relaxation seeds), every original name's
-    ///    point must be *exactly* identical between the two runs —
-    ///    [`seed_point`] depends only on `(rect, name)`, never on siblings.
-    /// 2. The set of original names whose point ever differs across the
-    ///    trajectory (`t = 0..=LLOYD_ITERATIONS`) must be a small minority
-    ///    of the field, not the whole thing — this is what "fixed-k, not
-    ///    iterate-to-convergence" buys: an unbounded ripple (e.g. a bug
-    ///    that iterates until stable) would make most or all of the 40
-    ///    sites move by the final step.
-    /// 3. Every cell whose **final polygon** differs must be explained by
-    ///    that moved set: either its own seed moved, or one of its
-    ///    neighbors *in the actual final diagram* (checked in both the
-    ///    40-site and 41-site final diagrams, since a cell's neighbor set
-    ///    can itself differ by one insertion) has a seed that moved. A
-    ///    polygon change with no such explanation would mean influence
-    ///    leaked further than the relaxation graph allows — a real bug.
+    /// Verify fixed-`k` Lloyd relaxation only perturbs a bounded neighborhood on insertion.
     #[test]
     fn inserting_one_child_only_perturbs_a_bounded_neighborhood() {
         let rect = Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 };

@@ -1,38 +1,11 @@
-//! Keyed data-join reconciler — the two-cadence primitive for data-driven views.
+//! Keyed data-join reconciler separating layout-cadence (`reconcile`) from
+//! data-cadence (`touch`) updates.
 //!
-//! # Concept
-//!
-//! A [`Join<K, V>`] holds a keyed snapshot of the current dataset. Callers drive
-//! it through two distinct operations that correspond to two cost-asymmetric kernel
-//! surfaces:
-//!
-//! - **Layout cadence** — [`Join::reconcile`]: diff a whole new snapshot against
-//!   the current state and return a [`JoinDiff`] that may contain `enter`, `update`,
-//!   and/or `exit` events. This is the only operation that can change the key set.
-//!   [`JoinDiff::needs_relayout`] is `true` iff the key set changed.
-//!
-//! - **Data cadence** — [`Join::touch`]: update a single *existing* key's value.
-//!   Guaranteed not to change the key set; returns [`Touched::Absent`] (without
-//!   inserting) if the key is unknown. Used for high-frequency live-status updates
-//!   that must never trigger a relayout.
-//!
-//! # Structural two-cadence distinction
-//!
-//! The design doc requires the distinction be encoded in the type, not left to
-//! caller convention:
-//! - `enter` / `exit` → key set changes → `needs_relayout() == true`
-//! - `update` / no change → key set unchanged → `needs_relayout() == false`
-//! - `touch` cannot enter/exit by construction
-//!
-//! # Fail-loud stance
-//!
-//! Duplicate keys in a `reconcile` snapshot panic — a duplicate context id is
-//! corruption, and the project stance is "crash over silent data corruption."
-//!
-//! # Determinism
-//!
-//! The internal state and all diff vecs are [`BTreeMap`]-ordered by key, so
-//! downstream consumers and tests see stable ordering.
+//! [`Join::reconcile`] diffs a full snapshot against current state (`enter`,
+//! `update`, `exit`) and panics on duplicate keys; [`JoinDiff::needs_relayout`]
+//! is true iff keys entered or exited. [`Join::touch`] updates an existing
+//! key without altering the key set. Entries are [`BTreeMap`]-ordered for
+//! deterministic iteration.
 //!
 //! [`BTreeMap`]: std::collections::BTreeMap
 
@@ -93,10 +66,6 @@ pub struct JoinDiff<K, V> {
 
 impl<K, V> JoinDiff<K, V> {
     /// Returns `true` iff the key set changed (any `enter` or `exit` events).
-    ///
-    /// This is the structural encoding of the "layout cadence vs. data cadence"
-    /// distinction (`docs/timewell.md`, substrate-notes appendix): a status-only update must never
-    /// trigger a relayout; only a context being created or archived should.
     pub fn needs_relayout(&self) -> bool {
         !self.enter.is_empty() || !self.exit.is_empty()
     }
@@ -138,19 +107,7 @@ impl<K: Ord + Clone, V: Clone + PartialEq> Join<K, V> {
         Self { state: BTreeMap::new() }
     }
 
-    /// **Layout-cadence operation.** Diff `snapshot` against the current state
-    /// and return a [`JoinDiff`].
-    ///
-    /// After this call `self` reflects the snapshot exactly.
-    ///
-    /// # Duplicate keys
-    ///
-    /// Panics if `snapshot` contains duplicate keys — duplicate context ids are
-    /// data corruption. The project stance is "crash over silent data corruption."
-    ///
-    /// # Complexity
-    ///
-    /// O(S log S + N log N) where S = snapshot size and N = current state size.
+    /// Diff `snapshot` against the current state (O(S log S + N log N)); panics on duplicate keys.
     pub fn reconcile(&mut self, snapshot: impl IntoIterator<Item = (K, V)>) -> JoinDiff<K, V>
     where
         K: std::fmt::Debug,

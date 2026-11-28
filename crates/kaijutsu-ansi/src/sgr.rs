@@ -1,11 +1,6 @@
 //! SGR (Select Graphic Rendition) parameters → semantic style state.
 //!
-//! This is the only place that knows what an SGR integer *means*. It holds no
-//! text and no offsets: `SgrState` is the running style, and the span assembly
-//! in [`crate::strip`] reads it whenever it emits a character.
-//!
-//! Colors stay **semantic** — `Indexed(n)` is a palette slot, never resolved
-//! RGB — so a retheme changes terminal output without reprojecting anything.
+//! Colors remain semantic (`Indexed(n)` palette slots, not resolved RGB).
 
 use kaijutsu_types::{StyleAttrs, StyleColor};
 use vte::{Params, ParamsIter};
@@ -93,16 +88,8 @@ impl SgrState {
                 49 => self.bg = None,
                 90..=97 => self.fg = Some(StyleColor::Indexed((param - 90 + 8) as u8)),
                 100..=107 => self.bg = Some(StyleColor::Indexed((param - 100 + 8) as u8)),
-                // Everything else — 10-20 fonts, 26 proportional spacing,
-                // 51-55 frame/encircle/overline, 58-59 underline color, 73-75
-                // super/subscript — is outside the 80/20 scope in
-                // docs/ansi-and-beyond.md. Consumed, not modelled.
-                //
-                // 8 (conceal) and 28 (reveal) are deliberately in that bucket:
-                // modelling conceal would let output hide text from the human
-                // that the model still reads, which is exactly the divergence
-                // stripping exists to prevent. Concealed text is projected
-                // plainly, visible to everyone.
+                // Unsupported SGR codes (fonts, overline, underline color, conceal 8/28, etc.)
+                // are consumed inert so concealed text remains visible in projections.
                 _ => {}
             }
         }

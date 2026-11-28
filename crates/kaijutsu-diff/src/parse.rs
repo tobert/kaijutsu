@@ -1,56 +1,14 @@
 //! Unified-diff text → [`DiffModel`].
 //!
-//! # The accepted dialect
+//! Strict parser: unknown constructs return [`DiffError`] rather than being
+//! skipped. Accepts git `diff --git` sections and plain `diff -u` output;
+//! interprets and drops git `index`/mode/similarity lines on canonicalization;
+//! preserves `rename from`/`rename to` and `@@` section headings; rejects
+//! binary patches and `copy from`/`copy to`.
 //!
-//! Strict by construction: anything the grammar below does not name is a
-//! [`DiffError`], never a skipped line. A parser that silently drops a file
-//! section produces a smaller diff that still *looks* complete, which is the
-//! worst possible failure for something a human reads to decide whether a
-//! change is correct.
-//!
-//! ```text
-//! diff        := truncation-marker? file*
-//! file        := ("diff --git " path path extended*)? headers? hunk*
-//! headers     := "--- " path "+++ " path
-//! extended    := "index " … | "old mode " … | "new mode " …
-//!              | "new file mode " … | "deleted file mode " …
-//!              | "similarity index " … | "dissimilarity index " …
-//!              | "rename from " path | "rename to " path
-//! hunk        := "@@ -" range " +" range " @@" section? body
-//! body        := (" " text | "-" text | "+" text | "\" marker)*
-//! ```
-//!
-//! Accepted and *interpreted*, then dropped by canonicalization: `index`,
-//! `old mode`, `new mode`, `new file mode`, `deleted file mode`,
-//! `similarity index`, `dissimilarity index`. Modes and blob ids are not part
-//! of this crate's model; re-formatting a parsed git diff therefore loses them.
-//! This is documented lossy canonicalization, not silence — and it is exactly
-//! what the "external text canonicalizes" roundtrip property asserts.
-//!
-//! Accepted and *preserved*: `rename from` / `rename to`, and the `@@` section
-//! heading.
-//!
-//! **Rejected loudly**: `GIT binary patch`, `Binary files … differ`,
-//! `copy from` / `copy to` (copies are not modelled), and every unrecognised
-//! line.
-//!
-//! # Path authority
-//!
-//! The paths on a `diff --git` line are **advisory**. Git does not quote a path
-//! for a space there, so `diff --git a/x y b/x y` cannot be split reliably.
-//! Authority runs `---`/`+++` first, then `rename from`/`rename to`; a section
-//! with neither is [`DiffError::MissingPaths`]. One leading `a/` or `b/` is
-//! stripped when present, so a file genuinely named `a/foo` round-trips. A tab
-//! and everything after it on a `---`/`+++` line is a `diff -u` timestamp and
-//! is dropped.
-//!
-//! # Leniencies (deliberate, and short)
-//!
-//! - A completely empty line inside a hunk body counts as an empty context
-//!   line. Mail transports and editors strip the trailing space; the hunk's
-//!   declared counts make the reading unambiguous.
-//! - `--- old.txt` with no `a/` prefix (plain `diff -u` output) is accepted.
-//! - `@@ -1 +1 @@` and `@@ -1,1 +1,1 @@` both parse; only the former is emitted.
+//! Path authority: `---`/`+++` headers take precedence over `rename from`/`to`,
+//! which take precedence over advisory `diff --git` paths (because git omits
+//! quoting there). Empty hunk body lines are treated as empty context lines.
 
 use crate::engine::DiffOptions;
 use crate::error::DiffError;

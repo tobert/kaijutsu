@@ -1,19 +1,8 @@
-//! Block types and identifiers with typed IDs.
+//! DAG-native block model with typed IDs, parent/child relationships, roles, and status.
 //!
-//! DAG-native block model with parent/child relationships, role tracking, and
-//! status management. This module provides the *target* types that replace
-//! string-based identifiers in the current `kaijutsu_kernel::blocks::block_store`.
-//!
-//! ## Design: BlockKind + ToolKind + DriftKind
-//!
-//! `BlockKind` is deliberately small — 5 variants covering what a block *is*.
-//! Mechanism metadata lives in companion enums:
-//!
-//! - `ToolKind` on ToolCall/ToolResult: which execution engine (Shell, Mcp, Builtin)
-//! - `DriftKind` on Drift: how content transferred (Push, Pull, Merge, Distill, Commit)
-//!
-//! Shell commands are tool calls where `tool_kind = Shell`. The principal on the
-//! block tells you who initiated it (user typed `ls` vs model requested shell exec).
+//! Companion enums carry mechanism metadata (`ToolKind` on ToolCall/ToolResult,
+//! `DriftKind` on Drift, `ErrorPayload` on Error, `NotificationPayload` on
+//! Notification, `ResourcePayload` on Resource).
 
 use std::str::FromStr;
 
@@ -139,16 +128,8 @@ pub struct BlockHeader {
     pub status: Status,
     /// Whether this block is collapsed (mutable).
     pub collapsed: bool,
-    /// Ephemeral blocks are displayed but excluded from LLM hydration.
-    ///
-    /// Also blesses machine-record use: timeline-materialized score blocks
-    /// (notation + derived siblings) ride this flag. They are a durable record
-    /// of the shared score, not turns in the conversation — without the skip,
-    /// every materialized phrase (including fallback repeats) would flood the
-    /// LLM as assistant text. `ephemeral` is the honest skip that exists today;
-    /// the hydration-marker machinery that would express "born past the marker"
-    /// semantically is batch 2, at which point score blocks migrate to it and
-    /// this flag reverts to its narrow human-only meaning.
+    /// Ephemeral blocks are displayed but excluded from LLM hydration
+    /// (also used by timeline-materialized score blocks).
     pub ephemeral: bool,
     /// User-curated exclusion — block is omitted from hydration.
     /// Unlike `ephemeral` (system-managed), this is toggled by the user
@@ -167,17 +148,10 @@ pub struct BlockHeader {
     pub is_error: bool,
     /// Content type for rendering.
     pub content_type: ContentType,
-    /// Lifecycle status for `BlockKind::Task` blocks. Meaningful only when
-    /// `kind == BlockKind::Task`; defaults to `TaskStatus::Open` on every
-    /// other kind (unused, never read). See [`TaskStatus`] for why this is
-    /// a dedicated field rather than a reuse of `status`.
+    /// Lifecycle status for `BlockKind::Task` blocks (unused on other kinds).
     ///
-    /// `#[serde(default)]` is LOAD-BEARING, not style: `BlockHeader` rides
-    /// the at-rest oplog CBOR (inside `BlockContent`), so a new field
-    /// without a default makes every pre-existing document undecodable —
-    /// exactly the 2026-08-05 boot flood of "missing field `task_status`"
-    /// that skipped rc scripts and locked out every capability binding.
-    /// Any field added to this struct must carry it.
+    /// Note: `#[serde(default)]` is required on new `BlockHeader` fields because
+    /// it rides the at-rest oplog CBOR; omitting it breaks decoding of existing documents.
     #[serde(default)]
     pub task_status: TaskStatus,
 }
@@ -251,17 +225,10 @@ pub enum Role {
 }
 
 impl Role {
-    /// Parse from string (case-insensitive).
+    /// Parse from string (case-insensitive; aliases: `human`, `assistant`, `agent`).
     ///
-    /// Supports aliases: "human" -> User, "assistant"/"agent" -> Model.
-    ///
-    /// Deliberate inherent `from_str` alongside the real `FromStr` impl this
-    /// delegates to: an `Option`-returning sibling for call sites (kj arg
-    /// parsing, iteration-friendly `for x in $(kj …)` handles) that want
-    /// Some/None, not an error type to match on. Same convention repeats on
-    /// every enum in this file with a `FromStr` impl (`Status`, `BlockKind`,
-    /// `ToolKind`, `DriftKind`, `TaskStatus`) — this is the one comment for
-    /// all of them.
+    /// Inherent `Option`-returning sibling of `FromStr` (convention shared by
+    /// `Status`, `BlockKind`, `ToolKind`, `DriftKind`, `TaskStatus`).
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         <Self as FromStr>::from_str(s).ok()
@@ -312,8 +279,7 @@ pub enum ContentType {
     Svg,
     /// text/vnd.abc
     Abc,
-    /// text/x-diff — a unified diff (`docs/diff.md`). Content is standard
-    /// unified-diff text; old clients degrade to plain text.
+    /// `text/x-diff` — unified diff (old clients degrade to plain text).
     Diff,
     /// A media object (raster image, audio, or video) stored in CAS by hash.
     /// Stored blocks written as `image` still decode.
@@ -322,30 +288,11 @@ pub enum ContentType {
 }
 
 impl ContentType {
-    /// Rank authority for `ContentType`.
+    /// Richness rank used by `Ord`: `Plain < Markdown < Svg < Abc < Diff < Media`.
     ///
-    /// `Ord` for `ContentType` is defined entirely in terms of this rank (see
-    /// the manual `impl Ord` below), never the enum's declaration order. This
-    /// is the *same pattern* `Status` uses (`Error > Done > Running >
-    /// Pending`), but pulled into an explicit method: adding a new variant to
-    /// the enum can't silently reorder existing ranks the way inserting a
-    /// line into a derived-`Ord` enum could. Not consumed by conflict
-    /// resolution today — concurrent merge into kernel documents is
-    /// structurally impossible (CLAUDE.md "Durable state and the wire"),
-    /// which retired the LWW tiebreak this rank used to serve — but the rank
-    /// table itself is still a meaningful, pinned ordering (see
-    /// `content_type_richness_order_is_pinned` below) and stays available
-    /// for any future consumer that wants a "how structured is this content"
-    /// comparison.
-    ///
-    /// Higher rank = "richer". Current order:
-    /// `Plain < Markdown < Svg < Abc < Diff < Media`. `Diff`'s placement is
-    /// `docs/diff.md` Decision 7 (Amy, 2026-08-01): a deliberate diff typing
-    /// is highly structured and beats almost any competing claim in a tie;
-    /// it ranks just under `Media` because a diff may someday *contain*
-    /// image diffing. When adding a variant, choose its rank deliberately
-    /// and update `content_type_richness_order_is_pinned` below — that test
-    /// exists so a future insertion can't reorder this silently.
+    /// Defined explicitly rather than derived from declaration order so adding
+    /// a variant cannot silently reorder existing ranks (pinned by
+    /// `content_type_richness_order_is_pinned`).
     pub const fn richness(&self) -> u8 {
         match self {
             ContentType::Plain => 0,
@@ -411,19 +358,9 @@ impl std::fmt::Display for ContentType {
     }
 }
 
-// ============================================================================
 // Error Payload Types
-// ============================================================================
 
-/// Why a VFS operation refused.
-///
-/// POSIX semantics with a platform-independent encoding. A raw errno cannot
-/// cross the wire — the numbers differ by platform (`ENOTEMPTY` is 39 on
-/// Linux and 66 on macOS) and a macOS client talks to a Linux kernel — so
-/// each side maps this to its own numbers instead.
-///
-/// A refusal here is a result, not a transport fault: a read-only mount is
-/// the filesystem answering. `docs/error-chain.md` has the rule.
+/// Why a VFS operation refused (platform-independent POSIX semantics).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VfsErrorKind {
@@ -450,8 +387,7 @@ pub enum VfsErrorKind {
     TooManySymlinks,
     /// `ENAMETOOLONG`.
     NameTooLong,
-    /// `ENOTCONN` — a `/r` client share's session is gone
-    /// (`docs/slash-r.md`). The mount itself vanished.
+    /// `ENOTCONN` — a `/r` client share's session is gone.
     Disconnected,
     /// `ETIMEDOUT` — the share may still live; this operation did not
     /// answer in time.
@@ -913,10 +849,8 @@ pub const TOOL_CONTENT_HYDRATION_BUDGET: usize = 4096;
 /// ```
 /// Body is truncated to `TOOL_CONTENT_HYDRATION_BUDGET` chars.
 ///
-/// Content types whose truncation must respect internal structure supply their
-/// own body and call [`format_tool_content_envelope`] directly — a diff, for
-/// one, cannot be cut by character count without leaving a plausible-looking
-/// partial patch (`docs/diff.md`).
+/// Content types whose truncation must respect internal structure (such as
+/// unified diffs) format their own body and call [`format_tool_content_envelope`].
 pub fn format_tool_content_for_llm(block: &BlockSnapshot) -> String {
     let body = if block.content.chars().count() > TOOL_CONTENT_HYDRATION_BUDGET {
         let truncated: String = block
@@ -946,20 +880,13 @@ pub fn format_tool_content_envelope(block: &BlockSnapshot, body: &str) -> String
     )
 }
 
-// ============================================================================
-// Resource Payload Types (Phase 3 — D-42)
-// ============================================================================
+// Resource Payload Types
 
 /// Structured resource payload attached to `BlockKind::Resource` blocks.
 ///
-/// Mirrors rmcp's `ResourceContents` split: exactly one of `text` or
-/// `blob_base64` is populated per read (a resource is either text or bytes).
-/// Binary bodies stay base64-encoded end-to-end to avoid encode/decode forks
-/// between the block store, RPC, and LLM hydration paths.
-///
-/// `parent_resource_block_id` is `None` for the initial read and `Some(parent)`
-/// for subscription-update children emitted by the broker when
-/// `ServerNotification::ResourceUpdated` flushes (D-43).
+/// Exactly one of `text` or `blob_base64` is populated per read; binary bodies
+/// stay base64-encoded end-to-end. `parent_resource_block_id` is `None` for the
+/// initial read and `Some(parent)` for subscription-update children.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourcePayload {
     /// MCP instance id that owns the resource (`builtin.<name>` or external
@@ -1052,30 +979,10 @@ pub fn format_resource_for_llm(block: &BlockSnapshot) -> String {
     format!("<resource {}>\n{}\n</resource>", attrs, body)
 }
 
-/// Format a Task block for inclusion in LLM context.
+/// Format a Task block for LLM context (`<task id="..." status="..." parent="...">`).
 ///
-/// Produces an XML-ish envelope carrying the block's CURRENT `task_status`
-/// and content at the moment of hydration:
-/// ```text
-/// <task id="..." status="open" parent="...">
-/// Buy groceries
-/// </task>
-/// ```
-/// `parent` is present only for subtasks (`parent_id` is `Some`).
-///
-/// See `docs/tasks.md` "Hydration" for why this is a one-time appended
-/// message, never mutated in place: `HydrationState`/`ConversationMailbox`
-/// translate a given `BlockId` at most once (mirrors `BlockKind::Notification`
-/// — D-34), so a later status/text edit on the SAME task block does not
-/// retroactively rewrite an already-hydrated message. That's what keeps a
-/// task update from invalidating the LLM prompt cache prefix: the edit never
-/// touches bytes that were already sent. A boundary re-hydrate (fork, new
-/// context, cold start, attach) re-derives this envelope from the block's
-/// then-current LWW-merged fields, so the *next* full hydration always shows
-/// the truth — only the *live, already-cached* conversation is stale until
-/// that next boundary (or a fresh companion event, e.g. a `Notification`
-/// block announcing the change — not implemented by this slice; see
-/// `docs/tasks.md`).
+/// Hydrated once when first seen (preserving prompt-cache prefixes across later
+/// task edits); boundary re-hydrations reflect the current `task_status`.
 pub fn format_task_for_llm(block: &BlockSnapshot) -> String {
     let parent_attr = block
         .parent_id
@@ -1105,14 +1012,7 @@ pub const ROLE_NAMES: &str = "user|model|system|tool|asset";
 /// See [`KIND_NAMES`].
 pub const STATUS_NAMES: &str = "pending|running|waiting|done|error|draft";
 
-/// Execution status for blocks.
-///
-/// Discriminant order (`Error > Done > Waiting > Running > Pending`) is a
-/// deliberate rank, not declaration convenience — the same convention `ContentType`
-/// documents on `richness()`. Not consumed by conflict resolution today:
-/// concurrent merge into kernel documents is structurally impossible
-/// (CLAUDE.md "Durable state and the wire"), so nothing races two writes to
-/// the same status.
+/// Execution status for blocks (`Error > Done > Waiting > Running > Pending`).
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default, EnumString,
 )]
@@ -1126,37 +1026,16 @@ pub enum Status {
     /// In progress (streaming, executing).
     #[strum(serialize = "running", serialize = "active")]
     Running,
-    /// Started, then stopped, and cannot advance without a decision from
-    /// someone else. Contrast `Pending`, which never started at all.
+    /// Started, then stopped awaiting an external decision (e.g. a gate ask).
     ///
-    /// The one producer today is the gate: a call that left a durable ask
-    /// and ran nothing settles here instead of `Error`, because a question
-    /// nobody has answered is not a refusal (`docs/gate-resume.md`).
-    ///
-    /// Not terminal, but nothing in the kernel moves it either — an answered
-    /// ask authorizes a retry, which authors a new block. It is the state a
-    /// resumed call would resume *from* once that path exists.
-    ///
-    /// Live work without being active work: a context holding one is not
-    /// idle, but nothing is executing in it. Never a source of turn
-    /// liveness — `turnInFlight` is the only answer to that question.
+    /// Live work (not idle) without executing (`turnInFlight` tracks turn liveness).
     Waiting,
     /// Completed successfully.
     #[strum(serialize = "done", serialize = "complete", serialize = "completed")]
     Done,
     /// Failed with error.
     Error,
-    /// An unsubmitted compose draft — the block a player is typing into.
-    ///
-    /// A draft is a real block in the context (docs/change-feed.md): it rides
-    /// the change feed, it belongs to one principal, and **submitting it is a
-    /// status transition, not a copy**. The block you type into IS the message
-    /// you send, which is why submit cannot lose your text — there is no
-    /// intermediate step to lose it in.
-    ///
-    /// Never hydrated into a conversation (`ephemeral` is set alongside, and
-    /// hydration skips this status outright), and never counted as a context's
-    /// live work.
+    /// Unsubmitted compose draft — promoted in place on submit, skipped by hydration.
     Draft,
 }
 
@@ -1212,14 +1091,7 @@ impl std::fmt::Display for Status {
     }
 }
 
-/// What a block *is* (content type).
-///
-/// Deliberately small. Mechanism metadata lives in companion enums:
-/// - `ToolKind` on ToolCall/ToolResult — which execution engine
-/// - `DriftKind` on Drift — how content transferred
-/// - `ErrorPayload` on Error — category, severity, diagnostics
-/// - `NotificationPayload` on Notification — broker-emitted tool/log events
-/// - `ResourcePayload` on Resource — MCP resource contents
+/// What a block *is* (companion types carry mechanism metadata).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default, EnumString)]
 #[serde(rename_all = "lowercase")]
 #[strum(ascii_case_insensitive)]
@@ -1279,15 +1151,8 @@ pub enum BlockKind {
     #[serde(rename = "trace")]
     #[strum(serialize = "trace")]
     Trace,
-    /// A groomable task/plan item — household-agent grooming (create,
-    /// update, complete, cancel, list). `content` carries the title/
-    /// description; `task_status` (a dedicated field, see
-    /// [`TaskStatus`]) carries the lifecycle state. Subtasks reuse the
-    /// ordinary DAG `parent_id` edge — no bespoke hierarchy. Unlike
-    /// `Notification`/`Resource`/`Error`, a Task's `role` follows normal
-    /// content-authorship (whoever/whatever created it), not a forced
-    /// `System` — see `BlockSnapshotBuilder::task`. See `docs/tasks.md`
-    /// for the full design, hydration reasoning especially.
+    /// A groomable task/plan item (`task_status` carries lifecycle state;
+    /// subtasks use `parent_id`).
     #[serde(rename = "task")]
     #[strum(serialize = "task")]
     Task,
@@ -1328,14 +1193,8 @@ impl BlockKind {
         }
     }
 
-    /// Whether a block of this kind narrates a turn — what the turn said,
-    /// what it did, and what broke. One source for live progress narration
-    /// and for `kj wait`'s tail, so what streams while a turn runs and what
-    /// the tail reports afterward describe the same turn.
-    ///
-    /// `Thinking` and `Trace` are excluded deliberately: neither is the
-    /// turn's account of itself. The match is exhaustive so a new kind has
-    /// to decide, rather than defaulting to silence.
+    /// Whether this kind narrates a turn (live progress and `kj wait` tail).
+    /// Excludes `Thinking` and `Trace`.
     pub fn narrates_turn(&self) -> bool {
         match self {
             BlockKind::Text
@@ -1491,20 +1350,7 @@ impl std::fmt::Display for DriftKind {
     }
 }
 
-/// Lifecycle status for `BlockKind::Task` blocks.
-///
-/// A dedicated enum, not a reuse of [`Status`]. `Status` (Pending/Running/
-/// Done/Error) is tool-execution shaped: `Error` means "the tool crashed."
-/// Neither that nor its rank order fits a task: a task doesn't "error," and
-/// there's no honest way to fold `Cancelled` — an intentional groom
-/// decision, not a failure — into `Status` without mislabeling it.
-/// `TaskStatus` says what actually happened; see `BlockHeader::task_status`.
-///
-/// The derived (declaration-order) `Ord`, `Open < InProgress < Done <
-/// Cancelled`, is a deliberate rank rather than incidental — same convention
-/// as `Status` and `ContentType::richness` — not consumed by conflict
-/// resolution today (concurrent merge into kernel documents is structurally
-/// impossible, CLAUDE.md "Durable state and the wire").
+/// Lifecycle status for `BlockKind::Task` blocks (`Open < InProgress < Done < Cancelled`).
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default, EnumString,
 )]
@@ -1520,8 +1366,7 @@ pub enum TaskStatus {
     /// Completed.
     #[strum(serialize = "done", serialize = "complete", serialize = "completed")]
     Done,
-    /// Deliberately abandoned — distinct from `Done`, never conflated with
-    /// `Status::Error`.
+    /// Abandoned (distinct from `Done` and `Status::Error`).
     #[strum(serialize = "cancelled", serialize = "canceled")]
     Cancelled,
 }
@@ -1558,18 +1403,11 @@ impl std::fmt::Display for TaskStatus {
     }
 }
 
-// ============================================================================
-// Styled spans + ingest provenance (docs/ansi-and-beyond.md)
-// ============================================================================
+// Styled spans and ingest provenance
 
-/// A semantic text color for a [`StyleSpan`] — deliberately *unresolved*.
+/// Semantic text color for a [`StyleSpan`] (palette index or truecolor RGB).
 ///
-/// `Indexed(n)` is a terminal palette slot (0–15 themed via the app's
-/// `AnsiColors`, 16–231 the 6×6×6 cube, 232–255 the grayscale ramp), resolved
-/// to RGB at draw time so themes apply to terminal output. `Rgb` is a
-/// truecolor SGR (38;2 / 48;2) carried verbatim. Integer-only on purpose:
-/// `BlockSnapshot` derives `Eq`, and resolved float colors would also freeze
-/// the theme into durable state.
+/// Kept integer-only and unresolved so themes apply at draw time and `BlockSnapshot` derives `Eq`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StyleColor {
     /// Terminal palette index (SGR 30–37/90–97 map to 0–15; 38;5;n is n).
@@ -1621,15 +1459,10 @@ impl std::ops::BitOr for StyleAttrs {
     }
 }
 
-/// One styled range over a block's **stripped** content, produced by an
-/// ingest transform (today: `ansi-strip`). Offsets are **bytes** into
-/// `BlockSnapshot::content`, always on UTF-8 char boundaries.
+/// Styled byte range over `BlockSnapshot::content` (UTF-8 char boundaries).
 ///
-/// Spans carry no round-trip duty — the byte-exact original lives in the
-/// kernel's `block_provenance` table and spans are a re-derivable projection
-/// (`kj block reproject`). An edit to a spanned block *drops* its spans
-/// (offsets past the edit would lie); content stays correct, styling goes,
-/// reprojection can restore it. See docs/ansi-and-beyond.md.
+/// Re-derivable projection from `block_provenance` (`kj block reproject`);
+/// dropped if content is edited.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StyleSpan {
     /// Byte offset of span start in `content`.
@@ -1704,16 +1537,8 @@ pub struct BlockSnapshot {
     /// Whether this block is collapsed (only meaningful for Thinking).
     #[serde(default)]
     pub collapsed: bool,
-    /// Ephemeral blocks are displayed but excluded from LLM hydration.
-    /// Use for human-only output (help text, status info) that wastes model context.
-    ///
-    /// Also blesses machine-record use: timeline-materialized score blocks
-    /// (notation + derived siblings) ride this flag — a durable record of the
-    /// shared score, not conversation turns. Without the skip, every
-    /// materialized phrase (fallback repeats included) would flood the LLM as
-    /// assistant text. This is the honest skip that exists today; batch 2's
-    /// hydration-marker machinery subsumes it (score blocks migrate to the
-    /// marker, ephemeral reverts to its narrow human-only meaning).
+    /// Ephemeral blocks are displayed but excluded from LLM hydration
+    /// (also used by timeline-materialized score blocks).
     #[serde(default)]
     pub ephemeral: bool,
     /// User-curated exclusion — block is omitted from hydration.
@@ -1721,12 +1546,7 @@ pub struct BlockSnapshot {
     /// during staging to shape the conversation before LLM invocation.
     #[serde(default)]
     pub excluded: bool,
-    /// A turn-scoped instruction: a `(System, Notification)` block that
-    /// serves only the turn it precedes, such as a per-turn reminder. Set at
-    /// creation (`kj block create --turn-scoped`). On a model that takes it,
-    /// the next user message clears it; elsewhere it stays like any
-    /// instruction. See `docs/conversation-session.md`, "Turn-scoped
-    /// instructions".
+    /// Turn-scoped `(System, Notification)` reminder; cleared on the next user message where supported.
     #[serde(default)]
     pub turn_scoped: bool,
     /// Timestamp when block was created (Unix millis).
@@ -1845,29 +1665,12 @@ pub struct BlockSnapshot {
     #[serde(default)]
     pub order_key: Option<String>,
 
-    /// Semantic timeline coordinate (hyoushigi `Tick`) — a *shared position*, not
-    /// a row id: several blocks landing on the same beat carry the same tick
-    /// (coalesced events in one beat window). Uniqueness is `BlockId`'s job; the
-    /// `(order_key, BlockId)` sort in `block_ids_ordered` breaks within-beat ties
-    /// deterministically. The block store stamps every block (a coder's playhead
-    /// advances ~one per turn; a musician's is beat-driven), so this is `Some`
-    /// for live blocks and `None` only for legacy/older-wire blocks. Distinct from
-    /// `order_key` (the sibling index, derived from the tick on appends) and from
-    /// DAG parentage (an orthogonal cross-context axis). See `docs/hyoushigi.md`.
+    /// Semantic timeline coordinate (`Tick`). Distinct from `order_key` and DAG parentage.
     #[serde(default)]
     pub tick: Option<Tick>,
 
-    /// Stable lane identity (hyoushigi `TrackId`, DAW sense). `Some` ONLY on a
-    /// block materialized from a committed timeline cell — `track.is_some()` is
-    /// the clean "this block came off the timeline" discriminator. Write-once at
-    /// creation (like `tool_name`), never LWW-merged, travels only in `new_blocks`
-    /// snapshots.
-    ///
-    /// LANE IDENTITY ONLY. `track` is the *only* lane key; `id.principal_id` (the
-    /// player) is **never** a lane key — one track's blocks span multiple
-    /// principals (the player plus `PrincipalId::beat()` for fallback repeats and
-    /// literals). `track == None` matches NO track: a legacy/untracked block can
-    /// never satisfy another track's `UseLastGood` or a future `$HEARD` query.
+    /// Stable lane identity (`TrackId`, DAW sense) on timeline-materialized blocks.
+    /// `track.is_some()` marks timeline blocks; orthogonal to `id.principal_id`.
     #[serde(default)]
     pub track: Option<TrackId>,
 
@@ -1876,11 +1679,7 @@ pub struct BlockSnapshot {
     #[serde(default)]
     pub updated_at: u64,
 
-    // Styled spans + ingest provenance (docs/ansi-and-beyond.md)
-    /// Styled ranges over `content`, byte-addressed, produced at ingestion
-    /// (ANSI strip) or reprojection. Empty for ordinary blocks. Travels in
-    /// snapshots (`new_blocks`/`updated_snapshots`), never on `BlockHeader`;
-    /// late updates ride `BlockFlow::SpansChanged`. Invisible to hydration.
+    /// Styled byte ranges over `content`, invisible to hydration.
     #[serde(default)]
     pub style_spans: Vec<StyleSpan>,
     /// Set when this block was produced by an ingest transform: the kernel
@@ -2798,21 +2597,9 @@ impl BlockSnapshot {
             && self.task_status == other.task_status
             && self.order_key == other.order_key
             && self.track == other.track
-        // style_spans, provenance, and edited_since_ingest deliberately do
-        // NOT participate: content identity stays text-only. A spans-only
-        // change is signaled explicitly by `BlockFlow::SpansChanged` and
-        // must not make two otherwise-identical blocks read as different
-        // content (docs/ansi-and-beyond.md; decided 2026-08-19).
-        //
-        // `summary` is excluded for the same reason: it is a kernel-derived
-        // display cache over `content`, not authored content itself.
-        //
-        // `edge_block`/`edge_shown` are excluded too: they record where the
-        // submitting client's view stood, not what the block says.
-        //
-        // `model_content` and `shell_envelope` are excluded: they record what
-        // a model was sent and the result behind it, derived when the result
-        // settled.
+        // Exclude non-content/derived fields (`style_spans`, `provenance`,
+        // `edited_since_ingest`, `summary`, `edge_block`, `edge_shown`,
+        // `model_content`, `shell_envelope`) so content identity stays text-only.
     }
 }
 
@@ -3063,12 +2850,7 @@ impl BlockSnapshotBuilder {
         self
     }
 
-    /// Set `kind = Task` with the given lifecycle status. Deliberately does
-    /// NOT force `role = System` the way `notification_payload`/
-    /// `resource_payload`/`error_payload` do: those are broker-emitted
-    /// events, but a task is ordinary authored content (a user, a model, or
-    /// a tool creates it) — `role` follows whatever `.role(...)` set (or the
-    /// builder's `Role::User` default). See `BlockKind::Task`.
+    /// Set `kind = Task` with `status`, keeping existing/builder `role` (unlike payload setters).
     pub fn task(mut self, status: TaskStatus) -> Self {
         self.snap.task_status = status;
         self.snap.kind = BlockKind::Task;
@@ -3232,7 +3014,7 @@ pub enum BlockQuery {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BlockFlowKind {
     Inserted,
-    /// A classified append: block text grew by a suffix (docs/change-feed.md).
+    /// Classified append: block text grew by a suffix.
     TextAppended,
     /// A classified non-append text change: the block's whole text follows.
     TextReplaced,
@@ -3328,13 +3110,7 @@ mod tests {
         stripped
     }
 
-    /// THE 2026-08-05 boot-flood regression: `task_status` was added to
-    /// `BlockHeader` — which rides the at-rest oplog CBOR — without
-    /// `#[serde(default)]`. Every document persisted before the field
-    /// existed failed decode ("missing field `task_status`") and was
-    /// skipped at kernel boot: rc scripts unreadable, capability bindings
-    /// never granted, every facade denied. New at-rest fields MUST decode
-    /// from old bytes; this pins that for the exact field that broke.
+    /// New at-rest `BlockHeader` fields must carry `#[serde(default)]` so pre-existing CBOR decodes.
     #[test]
     fn block_header_decodes_pre_task_status_cbor() {
         let snap = BlockSnapshotBuilder::new(
@@ -3611,10 +3387,7 @@ mod tests {
         }
     }
 
-    /// `ContentType::Diff` (`docs/diff.md` Decision 1) round-trips through
-    /// its MIME string, and an unrecognized MIME still falls back to `Plain`
-    /// (the old-client degrade path — an old peer reading a `text/x-diff`
-    /// block back before it knew the type existed).
+    /// `ContentType::Diff` round-trips through MIME; unrecognized MIME falls back to `Plain`.
     #[test]
     fn content_type_diff_mime_round_trips() {
         assert_eq!(ContentType::from_mime("text/x-diff"), ContentType::Diff);
