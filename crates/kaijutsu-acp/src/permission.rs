@@ -33,7 +33,6 @@ use kaijutsu_types::{
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::bridge::KernelBridge;
-use crate::rank;
 use crate::session::{Session, SessionRegistry};
 use crate::AcpBridge;
 
@@ -253,7 +252,7 @@ fn reconcile<K: AskKernel>(
         // the coder context. Prefer that context's session, then send the
         // request through any live session owned by this connection. With
         // no session at all, the ask waits for the next bind.
-        let own = ask.context_id.map(rank::session_id_of).filter(|id| sessions.get(id).is_some());
+        let own = ask.context_id.and_then(|context| sessions.session_id_of_context(context));
         let Some(session_id) = own.or_else(|| sessions.any_session_id()) else {
             tracing::debug!(request = %ask.request_id, "no ACP session to carry this ask yet");
             continue;
@@ -1018,7 +1017,7 @@ mod tests {
             let (_ledger_tx, ledger) = watch::channel(LedgerState::from_listing(1, vec![ask]));
             let sessions = SessionRegistry::default();
             let binds = sessions.subscribe_binds();
-            let session_id = rank::session_id_of(context);
+            let session_id = SessionId::new("pump-test-session");
             let mapper = crate::update::UpdateMapper::new(session_id.clone());
             sessions.bind(session_id, Session::new(context, "test".into(), mapper, Vec::new()));
             pump(ledger, binds, kernel, &sessions, cx, timing).await;

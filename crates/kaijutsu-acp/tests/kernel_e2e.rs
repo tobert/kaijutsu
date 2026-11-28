@@ -618,6 +618,113 @@ fn a_session_at_the_root_opens_with_a_warning() {
 }
 
 // ---------------------------------------------------------------------------
+// Session binding
+// ---------------------------------------------------------------------------
+
+/// The agent host name the bridge binds its sessions under.
+const AGENT: &str = "acp";
+
+/// The kernel's top-level `acp` bindings, as `(session id, context)`.
+fn acp_bindings(kernel: &Kernel) -> Vec<(String, kaijutsu_types::ContextId)> {
+    kernel
+        .db
+        .lock()
+        .list_agent_sessions(Some(AGENT))
+        .expect("list the acp bindings")
+        .into_iter()
+        .filter(|row| row.is_top_level())
+        .map(|row| (row.session_id, row.context_id))
+        .collect()
+}
+
+/// `session/new` binds its context through `kj session attach --agent acp`:
+/// the kernel holds a binding keyed by the session id the client was handed,
+/// and the context's label is the kernel's own.
+///
+/// Falsified by creating the context without a binding, or by naming it from
+/// the bridge.
+#[test]
+fn a_new_session_binds_its_context_through_attach() {
+    let kernel = Kernel::start(Vec::new());
+    let mut client = kernel.connect();
+    let cwd = workspace();
+    let session = client.open(cwd.path());
+
+    let bindings = acp_bindings(&kernel);
+    assert_eq!(bindings.len(), 1, "one binding: {bindings:?}");
+    assert_eq!(bindings[0].0, session, "the binding is keyed by the ACP session id");
+
+    let row = kernel.db.lock().get_context(bindings[0].1).unwrap().expect("the bound context exists");
+    let leaf = cwd.path().file_name().unwrap().to_str().unwrap().to_string();
+    let first8: String = session.chars().take(8).collect();
+    assert_eq!(row.label.as_deref(), Some(format!("acp-{leaf}-{first8}").as_str()), "the kernel picks the label");
+    assert!(row.archived_at.is_none());
+}
+
+/// `session/load` of a bound session lands in the context it already has,
+/// from this connection and from a fresh bridge process, and mints no
+/// second binding. A session id the kernel never bound is not found.
+///
+/// Falsified by loading through a new attach key, or by creating on load.
+#[test]
+fn loading_the_same_session_lands_in_the_same_context() {
+    let kernel = Kernel::start(Vec::new());
+    let cwd = workspace();
+    let session = {
+        let mut client = kernel.connect();
+        let session = client.open(cwd.path());
+        client
+            .request("session/load", json!({"sessionId": session, "cwd": cwd.path(), "mcpServers": []}))
+            .unwrap_or_else(|e| panic!("session/load: {e}\n{}", client.stderr()));
+        session
+    };
+    let before = acp_bindings(&kernel);
+    assert_eq!(before.len(), 1, "{before:?}");
+
+    let mut second = kernel.connect();
+    second
+        .request("session/load", json!({"sessionId": session, "cwd": cwd.path(), "mcpServers": []}))
+        .unwrap_or_else(|e| panic!("session/load from a fresh bridge: {e}\n{}", second.stderr()));
+    assert_eq!(acp_bindings(&kernel), before, "load rebinds nothing");
+
+    let unknown = second
+        .request("session/load", json!({"sessionId": "never-bound", "cwd": cwd.path(), "mcpServers": []}))
+        .expect_err("a session the kernel never bound is not found");
+    assert_eq!(unknown.code, -32002, "resource not found: {unknown}");
+    assert_eq!(acp_bindings(&kernel), before, "a refused load creates no context");
+}
+
+/// A bound context that was archived is replaced by a fresh one under the
+/// same session id; the archived one is not brought back.
+///
+/// Falsified by joining the archived context on load.
+#[test]
+fn an_archived_context_is_replaced_not_resurrected() {
+    let kernel = Kernel::start(Vec::new());
+    let mut client = kernel.connect();
+    let cwd = workspace();
+    let session = client.open(cwd.path());
+    let old = acp_bindings(&kernel)[0].1;
+    // `session/delete` archives through `kj context archive`, which frees the
+    // label; the binding stays.
+    client
+        .request("session/delete", json!({"sessionId": session}))
+        .unwrap_or_else(|e| panic!("session/delete: {e}\n{}", client.stderr()));
+
+    client
+        .request("session/load", json!({"sessionId": session, "cwd": cwd.path(), "mcpServers": []}))
+        .unwrap_or_else(|e| panic!("session/load: {e}\n{}", client.stderr()));
+
+    let bindings = acp_bindings(&kernel);
+    assert_eq!(bindings.len(), 1, "{bindings:?}");
+    assert_eq!(bindings[0].0, session, "the session id is unchanged");
+    assert_ne!(bindings[0].1, old, "a fresh context replaced the dead one");
+    let db = kernel.db.lock();
+    assert!(db.get_context(old).unwrap().unwrap().archived_at.is_some(), "the old context stays archived");
+    assert!(db.get_context(bindings[0].1).unwrap().unwrap().archived_at.is_none());
+}
+
+// ---------------------------------------------------------------------------
 // Session delete
 // ---------------------------------------------------------------------------
 
@@ -630,7 +737,7 @@ fn deleting_a_session_archives_its_context_and_its_judge_shadow() {
     let mut client = kernel.connect();
     let cwd = workspace();
     let session = client.open(cwd.path());
-    let seat = kaijutsu_types::ContextId::parse(&session).expect("a session id is a context id");
+    let seat = acp_bindings(&kernel).into_iter().find(|(sid, _)| *sid == session).expect("the session is bound").1;
 
     let shadow = kaijutsu_types::ContextId::new();
     {
