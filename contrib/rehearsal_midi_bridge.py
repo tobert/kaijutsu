@@ -148,7 +148,7 @@ def run():
     if args.home:
         env['HOME'] = args.home
     client = kjmcp.McpStdio([args.mcp, '--connect', '--host', 'localhost', '--port', str(args.port),
-        '--key-file', args.key, '--context-name', 'rehearsal-admin', '--insecure', '--character', 'score-reader'], env)
+        '--key-file', args.key, '--session', 'rehearsal-admin', '--insecure', '--character', 'score-reader'], env)
     client.call('initialize', {'protocolVersion': '2025-06-18', 'capabilities': {},
         'clientInfo': {'name': 'rehearsal-midi-bridge', 'version': '1'}})
     client.notify('notifications/initialized')

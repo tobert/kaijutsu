@@ -2,9 +2,10 @@
 """Run `kj` commands against a kaijutsu kernel over the MCP stdio bridge.
 
 There is no standalone `kj` binary: every `kj` verb runs inside the kernel,
-reached over SSH. `kaijutsu-mcp --connect` is the scriptable way in — it
-auto-registers a session context at startup, so its `shell` tool can carry a
-`kj` command.
+reached over SSH. `kaijutsu-mcp --connect` is the scriptable way in: with
+`--session NAME` the bridge binds a context for that session (agent `script`)
+on its first call, so its `shell` tool can carry a `kj` command. The same name
+binds the same context on the next run.
 
 Usage:
     kjmcp.py --port 22722 --key-file KEY 'kj character create bench-coder --rc coder' ...
@@ -101,7 +102,7 @@ def main() -> int:
     parser.add_argument("--host", default="localhost")
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--key-file", required=True)
-    parser.add_argument("--context", default="bench-admin")
+    parser.add_argument("--session", default="bench-admin")
     parser.add_argument(
         "--character",
         help=(
@@ -141,8 +142,8 @@ def main() -> int:
         str(args.port),
         "--key-file",
         args.key_file,
-        "--context-name",
-        args.context,
+        "--session",
+        args.session,
     ]
     if args.insecure:
         argv.append("--insecure")

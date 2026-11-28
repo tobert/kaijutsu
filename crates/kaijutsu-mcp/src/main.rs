@@ -85,9 +85,13 @@ struct ServeArgs {
     #[arg(long, default_value = "lobby")]
     kernel: String,
 
-    /// Context name to join within the kernel
-    #[arg(long, default_value = "default")]
-    context_name: String,
+    /// Name this bridge's session yourself, for a script with no agent host
+    /// to name one: the context binds as agent `script`, and the same name
+    /// binds the same context on the next run. Falls back to
+    /// `KAIJUTSU_SESSION`. Without it, a hook event or Claude Code's session
+    /// file names the session.
+    #[arg(long)]
+    session: Option<String>,
 
     /// Unix socket path for the hook listener.
     /// Default: $XDG_RUNTIME_DIR/kaijutsu/hook-{ppid}.sock
@@ -194,12 +198,15 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
                 kernel = %args.kernel,
                 "Connecting via SSH"
             );
+            let session = args.session.clone().or_else(|| {
+                std::env::var("KAIJUTSU_SESSION").ok().filter(|value| !value.trim().is_empty())
+            });
+            let agent_name = if session.is_some() { Some("script") } else { detected_agent_name };
             KaijutsuMcp::connect(
                 &args.host,
                 args.port,
-                &args.context_name,
-                None,
-                detected_agent_name,
+                session.as_deref(),
+                agent_name,
                 key_source.clone(),
                 args.insecure,
             )

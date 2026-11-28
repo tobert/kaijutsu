@@ -95,7 +95,7 @@ async fn connect_mcp(addr: SocketAddr) -> KaijutsuMcp {
         key_source,
         insecure: true,
     };
-    KaijutsuMcp::connect_with_config(config, "e2e-test", Some("e2e-session")).with_character(Some(MCP_CHARACTER.to_string()))
+    KaijutsuMcp::connect_with_config(config, Some("e2e-session")).with_character(Some(MCP_CHARACTER.to_string()))
 }
 
 /// Bind the session, retrying while the freshly-spawned actor is still

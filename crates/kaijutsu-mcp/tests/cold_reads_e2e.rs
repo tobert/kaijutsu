@@ -74,7 +74,7 @@ async fn connect_mcp(addr: SocketAddr) -> KaijutsuMcp {
         key_source,
         insecure: true,
     };
-    KaijutsuMcp::connect_with_config(config, "cold-reads-e2e-test", Some("cold-reads-session")).with_character(Some(SshServerConfig::EPHEMERAL_PERFORMER.to_string()))
+    KaijutsuMcp::connect_with_config(config, Some("cold-reads-session")).with_character(Some(SshServerConfig::EPHEMERAL_PERFORMER.to_string()))
 }
 
 /// Bind the session, retrying while the freshly-spawned actor finishes connecting.

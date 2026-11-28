@@ -82,7 +82,7 @@ kjmcp() {
   KJMCP_QUIET=1 python3 "$REPO_ROOT/contrib/kjmcp.py" \
     --binary "$MCP_BIN" --port "$KERNEL_PORT" --key-file "$STATE/keys/$DIRECTOR" \
     --character "$PERFORMER" \
-    --home "$STATE/home" --insecure --context headless-admin "$@" 2>>"$STATE/logs/seed.log"
+    --home "$STATE/home" --insecure --session headless-admin "$@" 2>>"$STATE/logs/seed.log"
 }
 
 load_env() { # shared by subcommands that talk to a running harness
@@ -226,7 +226,7 @@ cmd_start() {
   echo "== raise one pending ask"
   (timeout 8 python3 "$REPO_ROOT/contrib/kjmcp.py" --binary "$MCP_BIN" \
     --port "$KERNEL_PORT" --key-file "$key" --home "$STATE/home" --insecure \
-    --character "$PERFORMER" --context headless-admin "git push origin headless-harness" \
+    --character "$PERFORMER" --session headless-admin "git push origin headless-harness" \
     >"$STATE/logs/ask.log" 2>&1 || true)
 
   # --- app ------------------------------------------------------------------
