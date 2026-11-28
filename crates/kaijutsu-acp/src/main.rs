@@ -26,17 +26,7 @@ use kaijutsu_client::{KeyArgs, KeySource, SshConfig};
 #[command(name = "kaijutsu-acp")]
 #[command(about = "Agent Client Protocol (v1) bridge for the kaijutsu kernel")]
 struct Cli {
-    /// Connect to kaijutsu-server via SSH. Authentication comes from the SSH
-    /// agent unless `--key-file` or `--key-fingerprint` names an identity.
-    ///
-    /// Kept as an explicit flag because kaijutsu-mcp has one. There is no
-    /// embedded mode: an ACP session without a kernel has nothing to say.
-    ///
-    /// The connection flags this bridge shares with kaijutsu-mcp — `--host`,
-    /// `--port`, `--insecure`, `--key-fingerprint`, `--key-file`, `--parent`,
-    /// and the `KAIJUTSU_KEY_FINGERPRINT`/`KAIJUTSU_KEY_FILE` variables —
-    /// mean the same thing in both, so one launcher's environment block can
-    /// move to the other. The rest of each surface is its own.
+    /// Connect to kaijutsu-server via SSH (agent auth unless `--key-file` or `--key-fingerprint` is given).
     #[arg(short, long)]
     connect: bool,
 
@@ -59,15 +49,8 @@ struct Cli {
     #[command(flatten)]
     key: KeyArgs,
 
-    /// Character that performs each new ACP context, such as `coder`: its rc
-    /// directory and model shape the context.
-    ///
-    /// Default: this connection's own character. A person's key (a root
-    /// character) must name one, since a person's context runs no model;
-    /// without it `session/new` is refused. The connected character requests
-    /// the context and this one performs it. The reviewer is the character
-    /// of the new context's senpai. The named character must already exist
-    /// and be live.
+    /// Character that performs each new ACP context (e.g. `coder`).
+    /// Defaults to this connection's own character; root/human keys must name one.
     #[arg(long)]
     character: Option<String>,
 
@@ -118,19 +101,7 @@ fn main() -> Result<()> {
     let local = tokio::task::LocalSet::new();
     runtime.block_on(async move {
         let result = local.run_until(async move { run(cli).await }).await;
-        // `run_until` returns as soon as the inner future resolves — it does
-        // NOT wait for other tasks the LocalSet is still holding. A failed
-        // bind_kernel (e.g. a wire-version mismatch) drops the RpcClient,
-        // whose Drop only calls `AbortHandle::abort()` on the spawned capnp
-        // RpcSystem task: that requests cancellation but doesn't run the
-        // task's drop glue synchronously, so the task (and the SSH
-        // ChannelStream it owns) can still be alive right here. If that drop
-        // is deferred until `local` itself drops at the end of `main()` —
-        // by then outside any entered Tokio runtime — russh's ChannelStream
-        // teardown needs `Handle::current()` and panics with "there is no
-        // reactor running" instead of the clean error this handshake exists
-        // to produce. Dropping `local` here, still inside this block_on-
-        // driven future, keeps that teardown on a thread with a reactor.
+        // Drop `local` inside block_on so russh ChannelStream teardown still has an active Tokio reactor.
         drop(local);
         result
     })

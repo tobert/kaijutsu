@@ -12,12 +12,8 @@ pub(crate) struct Observation {
     pub ingress_lost: u64,
     pub legacy_lost: u64,
     pub head: Option<(Instant, u64)>,
-    /// Monotonic per-source MIDI event count, keyed by ALSA address
-    /// (`"client:port"`) — the inventory report's `events` field for an
-    /// input endpoint (`docs/audio-daemon.md` "One inventory owner").
-    /// Counts every observed Capture event, independent of whether the
-    /// bounded retention ring admitted it — this is "did the ear see
-    /// traffic", not "is it still retained".
+    /// Monotonic per-source MIDI event count keyed by ALSA address (`"client:port"`).
+    /// Counts every observed capture event regardless of retention ring admission.
     pub event_counts: std::collections::BTreeMap<String, u64>,
     ingress_floor: Option<Instant>,
 }

@@ -1,6 +1,5 @@
-//! Dedicated cue dispatch, clock tracking and hardware scheduling.
+//! Dedicated cue dispatch, clock tracking and hardware scheduling (`docs/time.md`).
 //! Receives kernel events directly through an independent actor subscription.
-//! See `docs/midi.md`, "The one timebase".
 
 use std::time::{Duration, Instant};
 
@@ -29,21 +28,10 @@ const NO_PHASOR_SLEEP: Duration = Duration::from_secs(3600);
 
 // ── DjPulse — the DJ→Bevy mirror channel ───────────────────────────────────
 
-/// One pulse mirrored DJ→Bevy — decorative back-flow only (`docs/midi.md`:
-/// "Back-flow from the DJ is one small crossbeam channel (patch-bay traffic
-/// pulses)"). [`drain_dj_pulses`] drains the channel every frame and folds
-/// each pulse into the Bevy-side [`RenderPortTraffic`] message.
+/// Decorative traffic pulse mirrored from the DJ thread to the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DjPulse {
-    /// Something left the render port — an ABC cue (events arm, via
-    /// [`dispatch_midi_cue`]) or a metronome click (the click-timer arm, via
-    /// [`handle_due_clicks`]). Sent at most once per select!-iteration burst
-    /// that touched the sink (`MidiSink::take_traffic`'s drain point in each
-    /// arm below) — the same "one travelling packet, not a strobe" collapse
-    /// `midi.rs`'s deleted per-Bevy-frame `emit_render_traffic` used, just at
-    /// select!-iteration granularity instead of frame granularity (finer, but
-    /// same rationale: a burst of clicks scheduled in one `due_clicks` call,
-    /// or one ABC cue's worth of scheduling, is one pulse, not N).
+    /// Sent once per `select!` iteration that emitted on the render port.
     RenderTraffic,
 }
 
@@ -67,32 +55,15 @@ pub(crate) struct DjSinks {
 
 // ── ActorSource — the testable seam around `ActorHandle` ───────────────────
 
-/// What [`DjCtl::ActorReady`] needs from its `handle` to mint the DJ
-/// thread's own subscriptions — an independent cursor, never shared with the
-/// UI's `poll_server_events`/`poll_connection_status` (`docs/midi.md`: "a
-/// stalled UI drain costs it nothing"). Implemented for [`ActorHandle`] in
-/// production; the test module implements it over a hand-built
-/// `broadcast`/`watch` pair so [`run_loop`]'s subscription-swap and shutdown
-/// paths run for real without a live SSH actor — constructing a real
-/// `ActorHandle` needs a running `RpcActor` task whose `event_tx`/`status_tx`
-/// are private, so nothing outside `kaijutsu-client` can inject a synthetic
-/// [`ServerEvent`] into one.
+/// Independent `ActorHandle` subscription seam for [`DjCtl::ActorReady`]
+/// (production impl on `ActorHandle`; test doubles inject broadcast/watch pairs).
 pub(crate) trait ActorSource: Send + 'static {
     fn subscribe_events(&self) -> broadcast::Receiver<ServerEvent>;
     fn watch_status(&self) -> watch::Receiver<ConnectionStatus>;
-    /// The status LEVEL at subscription time — the seed. `watch::subscribe`
-    /// marks the current value as seen, so `changed()` never fires for it: a
-    /// DJ resubscribing to an actor that already reached `Connected` (the
-    /// fast-local-handshake race `poll_bootstrap_results` documents) would
-    /// otherwise sit `connected = false` — dropping every CAS cue with a
-    /// "no live connection" warn — until the next real transition. Same
-    /// remedy as `poll_connection_status`'s `current_status()` seed.
+    /// Status level at subscription time so resubscribing to an already-connected
+    /// actor does not wait for another transition.
     fn current_status(&self) -> ConnectionStatus;
-    /// The client's model of the kernel's clock (`docs/midi.md` "The one
-    /// timebase"). Every stamp the DJ mints and every age it computes runs
-    /// through it, so a node whose host clock disagrees with the kernel's
-    /// still reads the one timebase. A test double returns an unsampled
-    /// handle, which is the identity.
+    /// Node model of the kernel's clock (`docs/time.md`).
     fn clock_handle(&self) -> KernelClockHandle;
 }
 
@@ -113,68 +84,22 @@ impl ActorSource for ActorHandle {
 
 // ── DjCtl — Bevy → DJ-thread control channel ────────────────────────────────
 
-/// Bevy → DJ-thread control messages (`docs/midi.md` "The DJ thread": "a Bevy
-/// control channel (actor generation / metronome config / shutdown)").
-/// Generic over `H` (defaulting to [`ActorHandle`]) purely so [`run_loop`]
-/// is callable from a test with a hand-built double — production code only
-/// ever names the bare `DjCtl` (`H = ActorHandle`).
+/// Control messages sent to the DJ thread (`H = ActorHandle` in production).
 pub enum DjCtl<H = ActorHandle> {
-    /// A fresh (or respawned) actor is ready — drop any previous
-    /// subscription and `subscribe_events()` + `watch_status()` on this one.
-    /// `ssh_config` is handed to the CAS prefetch; `generation` correlates
-    /// logs and telemetry.
     ActorReady { handle: H, ssh_config: SshConfig, generation: u64 },
-    /// A freshly parsed per-client `metronome.toml` — applied verbatim to
-    /// [`DjCore`]'s click config.
     MetronomeConfig(MetronomeConfig),
-    /// The app's current device→port picture, from
-    /// [`crate::midi_presence`]'s matcher — how a device-addressed control
-    /// cue (`kj midi send`, `docs/midi-next.md` slice 1 step 4) finds a real
-    /// port on THIS machine. Replaces the whole table each time rather than
-    /// patching it: the matcher already computes the complete picture, and a
-    /// merge could leave an unplugged device routable (a send to a port that
-    /// belongs to something else now).
+    /// Full replacement of device→port routes from [`crate::midi_presence`].
     MidiRoutes(MidiRoutes),
-    /// Exit the `select!` loop cleanly. The ctl channel closing (every
-    /// sender dropped) has the same effect — see [`run_loop`]'s ctl arm.
     Shutdown,
 }
 
-// ── DjEffect — what a translation function hands back for the loop to record
-
-/// One thing the `select!` loop should record once `DjCore` reports it — kept
-/// as data (not executed inline) so the translation functions below are
-/// unit-testable without a tokio runtime or a live telemetry provider,
-/// mirroring `DjCore`'s own "pure report, caller executes" stance
-/// ([`core::BeatObservation`](super::core::BeatObservation)/
-/// [`core::DueClicks`](super::core::DueClicks)).
+/// Pure telemetry/side-effect report returned by DJ translation helpers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum DjEffect {
-    /// `kaijutsu.dj.clock_transition` (`to`/`reason` from [`ClockTransition`]).
     Transition(ClockTransition),
-    /// `kaijutsu.dj.phasor_slew`, consumer `"dj"` — `time_well` is the other
-    /// consumer (`view/time_well/live.rs`); `metronome` (the deleted
-    /// `metronome.rs`'s own consumer label) no longer reports — the DJ is now
-    /// the sole clicker, so `"dj"` is the intended replacement, not a gap.
     Slew(Slew),
-    /// `kaijutsu.metronome.click` — one per click actually dispatched to a
-    /// live sink (ported from the deleted `metronome.rs::click_on_beat`'s
-    /// per-offset counter; a global counter, no consumer label to carry).
     Click,
-    /// `kaijutsu.dj.cue_dropped` — a clock fallback (stale/free-run-cap
-    /// caught at a `settle` check, or a flush/disconnect via
-    /// `ClockFallback`) orphaned `count` beat-grid-buffered cues before
-    /// their onset beat arrived; `reason` is the SAME
-    /// `ClockTransition::reason.as_str()` the fallback also reports via
-    /// `DjEffect::Transition` (`docs/midi.md` "The DJ thread": dropped
-    /// silently, telemetry-counted, never rescued onto the wallclock
-    /// ladder).
-    ///
-    /// Every `DjCore` entry point that can fall back reports its drop count:
-    /// `on_flush`/`on_disconnect` and `decide_placement` through
-    /// `ClockFallback`, `due_clicks` through `DueClicks`, and `due_cues`
-    /// through `DueCues`. The call that drops the cues is the one that
-    /// reports them.
+    /// `count` beat-grid-buffered cues orphaned by a clock fallback.
     CueDropped { reason: &'static str, count: usize },
     /// `kaijutsu.clock.future_stamps`, consumer `"dj"` — a wire timing
     /// artifact arrived stamped ahead of this node's clock by more than
@@ -243,11 +168,7 @@ fn record_effect_via_telemetry(effect: DjEffect) {
 
 // ── Translation functions — the testable core of the select! loop ──────────
 
-/// Kernel-domain "now" in epoch-ns, for [`kaijutsu_audio::BeatRef::disposition`]'s
-/// staleness math and for every stamp this thread mints. The kernel is the
-/// sole sequencer, so its clock is the timebase (`docs/midi.md` "The one
-/// timebase"); an unsampled handle reads this node's own clock, which is what
-/// it did before the model existed.
+/// Kernel-domain "now" in epoch-ns (`docs/time.md`).
 fn now_epoch_ns(clock: &KernelClockHandle) -> u64 {
     clock.now_ns()
 }
@@ -321,14 +242,8 @@ fn fallback_effects(fallback: ClockFallback) -> Vec<DjEffect> {
     effects
 }
 
-/// Translate one connection-status level read into a `DjCore::on_disconnect`
-/// call — ports `metronome.rs::halt_on_connection_loss`'s exact match (any
-/// non-`Connected` status halts). Unlike the metronome (which reads the full
-/// transition *stream* via `subscribe_status`), the DJ reads the *level* via
-/// `watch_status` (`docs/midi.md`/context #4's steer): a rapid coalescing
-/// blip can be missed, but a status that's still non-`Connected` by the time
-/// this runs is still caught, and the level read is cheap and race-free
-/// against a late-subscribing DJ thread.
+/// Translate a connection-status level read into `DjCore::on_disconnect`.
+/// Reads level via `watch_status` rather than a full transition stream.
 fn handle_status_change(core: &mut DjCore, status: &ConnectionStatus, now: Instant) -> Vec<DjEffect> {
     if matches!(status, ConnectionStatus::Connected { .. }) {
         return Vec::new();
@@ -459,16 +374,9 @@ async fn run_loop<H, F, M>(
             break;
         }
         let now = Instant::now();
-        // The timer aims at whichever comes first: the next beat ENTERING the
-        // click horizon (`next_wake`'s lead — waking at the beat itself would
-        // schedule clicks with zero ALSA lead), or the instant BeatGrid goes
-        // stale/free-run-capped with no further reference
-        // (`next_stale_deadline` — without this bound, a slow tempo would
-        // leave the mode machine on a dead grid until the next click
-        // happened to wake the loop; 2026-07-18 deliberation, finding 5).
-        // Recomputed every iteration (state changes retime it naturally —
-        // e.g. a fresh Fold shortens it, a flush/disconnect lengthens it back
-        // to `NO_PHASOR_SLEEP`).
+        // Aim the timer at whichever arrives first: next beat entering the horizon,
+        // `next_stale_deadline` (so slow tempos still fall back promptly), or
+        // the earliest buffered cue's horizon entry.
         let wake = core
             .next_wake(now, SCHEDULE_HORIZON)
             .unwrap_or_else(|| now + NO_PHASOR_SLEEP);
@@ -566,29 +474,7 @@ async fn run_loop<H, F, M>(
                         for effect in handle_server_event(&mut core, &ev, event_now, event_epoch_ns) {
                             record_effect(effect);
                         }
-                        // Cue dispatch runs ALONGSIDE (not instead of)
-                        // `handle_server_event`'s clock reaction to the same
-                        // event — mirrors how the deleted `audio.rs` and
-                        // `midi.rs` already independently read
-                        // `RENDER_FLUSH_MIME` off one shared stream, now both
-                        // folded onto this one events-arm iteration.
-                        //
-                        // `ev` is moved here (not re-borrowed with `&ev`) —
-                        // legal because `handle_server_event` above is the
-                        // only other reader of `ev` this iteration and has
-                        // already returned (NLL ends its borrow at last use),
-                        // and nothing touches `ev` again after this `if let`.
-                        // That makes `cue: RenderCue` an owned value at zero
-                        // extra cost (the broadcast channel already handed
-                        // this loop an owned `ServerEvent` per receive) —
-                        // `decide_placement` peeks `&cue` (no clone) to
-                        // choose Immediate/Buffer BEFORE `cue` is consumed by
-                        // whichever branch runs, so this whole arm stays
-                        // allocation-free on the hot (Immediate) path
-                        // (`docs/midi.md` "The DJ thread", allocation
-                        // posture — the only allocation slice 2 adds is the
-                        // MOVE into `pending_cues` on the `Buffer` branch,
-                        // never a clone).
+                        // Move `ev` directly so `Immediate` cues take zero allocations.
                         if let ServerEvent::RenderCue { context_id, cue } = ev {
                             // `decide_placement` runs its own `settle` check
                             // and can trip a fallback that drops whatever is
@@ -620,10 +506,6 @@ async fn run_loop<H, F, M>(
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
-                        // Never silently swallowed (house fail-loud posture)
-                        // — keep receiving; the DJ's own independent
-                        // subscription cursor is exactly what's supposed to
-                        // make this rare (docs/midi.md's whole point).
                         warn!("kaijutsu-dj: event broadcast lagged by {n} messages — kept receiving");
                     }
                     Err(broadcast::error::RecvError::Closed) => {
@@ -1498,12 +1380,7 @@ mod tests {
         join.join().expect("dj test thread panicked");
     }
 
-    /// The thread-level test (`docs/midi.md`, "The DJ thread"):
-    /// feed a `RenderCue` through the REAL `run_loop` (not the translation
-    /// function directly, unlike `dj::audio`'s own suite) and assert the
-    /// resulting `SchedulerCmd` arrives on a `audio_sched::test_handle`
-    /// receiver — proves the events arm's cue-dispatch wiring end to end,
-    /// not just `dispatch_render_cue`'s own logic in isolation.
+    /// End-to-end test: feed a `RenderCue` through `run_loop` and verify the `SchedulerCmd`.
     #[test]
     fn thread_dispatches_a_render_cue_to_the_scheduler() {
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<DjCtl<TestSource>>();
@@ -1557,13 +1434,7 @@ mod tests {
         join.join().expect("dj test thread panicked");
     }
 
-    /// Slice 2's core wiring proof: a `RenderCue` carrying `onset_beat` sent
-    /// while the DJ is dialed into BeatGrid does NOT reach the scheduler at
-    /// receipt — it's buffered against the phasor (`DjCore::decide_placement`
-    /// -> `CuePlacement::Buffer` -> `enqueue_cue`) — and fires exactly once,
-    /// as a `PlayAt` (never the zero-lead/unstamped `PlayNow` fast path),
-    /// once the timer arm's `due_cues` call schedules it at the
-    /// horizon-entry wake (`DjCore::next_cue_wake`).
+    /// A `RenderCue` with `onset_beat` in BeatGrid is buffered until the horizon-entry wake.
     #[test]
     fn thread_buffers_a_beat_grid_cue_and_dispatches_it_once_at_the_horizon_entry_wake() {
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel::<DjCtl<TestSource>>();

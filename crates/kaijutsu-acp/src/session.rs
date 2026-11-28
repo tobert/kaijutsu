@@ -1,10 +1,6 @@
-//! Sessions: the ACP↔kj binding, the event pump, and the turn wait.
+//! Sessions: ACP↔kj binding, event pump, and turn wait.
 //!
-//! One ACP session binds **one context id** for the prototype. The ACP session
-//! id *is* the context id in hex, so it survives a bridge restart, a kernel
-//! restart, and a `session/list` round trip with no side table. Whether a
-//! session should instead *follow* a context through fork rolls is still open
-//! — see docs/acp.md, "Open questions".
+//! One ACP session binds one context id (encoded in hex as the session id).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -165,14 +161,7 @@ pub async fn run_pump(
         return Ok(());
     }
 
-    // `session/load` wants the conversation replayed as updates so the client
-    // can render history. `session/new` does not — a brand-new context has
-    // nothing to say, and an rc-seeded one should not narrate its own
-    // bootstrap.
-    // Fetched before the mapper lock, not inside it — an RPC round trip has
-    // no business happening under a `parking_lot::Mutex`. Best-effort: `None`
-    // on any failure, and the block below already treats "no usage info"
-    // as "nothing to baseline/emit this time" (see `fetch_usage_info`).
+    // Fetch usage before locking the mapper (`parking_lot::Mutex` across an RPC is unsafe).
     let usage_info = fetch_usage_info(&bridge, &session).await;
     {
         let _emission = session.emission.lock();
@@ -187,17 +176,10 @@ pub async fn run_pump(
                     ));
                 }
             }
-            // One plan, once, after the transcript — not per Task block
-            // touched during replay. `build_plan` is idempotent (diffs
-            // against `last_plan`, `None` on first call), so this is exactly
-            // the same rebuild-and-emit path the live pump and a rehydrate
-            // catch-up use, just called once at the end instead of per event.
+            // Emit plan and usage once at the end of replay rather than per block.
             if let Some(update) = mapper.build_plan(blocks) {
                 let _ = cx.send_notification(SessionNotification::new(session_id.clone(), update));
             }
-            // Same posture for the usage gauge: one emission at the end of
-            // replay, not a value per historical turn — `build_usage` stays
-            // silent on its own if the window is unknown or unchanged.
             if let Some(info) = &usage_info
                 && let Some(update) = mapper.build_usage(info)
             {
@@ -207,27 +189,14 @@ pub async fn run_pump(
             for block in blocks {
                 mapper.mark_seen(block);
             }
-            // Silent baseline — an rc-seeded Task block should not be
-            // narrated at a client that just opened `session/new`, same
-            // reasoning as `mark_seen` for every other kind.
             mapper.baseline_plan(blocks);
-            // Same silent baseline for usage: `session/new` and
-            // `session/resume` both land here, and neither should narrate a
-            // usage figure the client never asked to see mid-attachment. The
-            // first real emission comes at the next turn boundary.
             if let Some(info) = &usage_info {
                 mapper.baseline_usage(info);
             }
         }
     }
 
-    // No trailing-edge sweep here on purpose. The old firehose (kernel-wide
-    // `ServerEvent` broadcast) could silently drop events under load —
-    // upstream of SSH, invisible to this side — so a 5s poll existed purely
-    // to paper over that. The change feed cannot do that: a subscriber that
-    // falls behind gets `FeedEvent::Terminated` (loud), never a silent gap
-    // (docs/change-feed.md, the `mpsc` doc comment on `context_feed.rs`). The
-    // `Resubscribed`/`Terminated` arms below are what replace the sweep.
+    // `FeedEvent::Resubscribed`/`Terminated` handle lag loudly; no trailing poll needed.
     loop {
         tokio::select! {
             biased;
@@ -317,18 +286,8 @@ fn apply_delivery(
     }
 }
 
-/// Apply one delivery to the mirror, then translate every block it touched
-/// into the `session/update`s the client hasn't seen — one `observe()` call
-/// per touched block, made AFTER the whole delivery lands rather than one
-/// per individual `ContextChange`. That is what gives a tool's final output
-/// text and its `Done` status a single combined patch instead of a race: they
-/// are two events in one delivery (docs/change-feed.md rule 15), and
-/// `observe_tool_result` already folds status+content into one update when it
-/// sees both at once.
-///
-/// No I/O and no `ConnectionTo` — this is the piece worth unit-testing
-/// without a kernel, mirroring `UpdateMapper::observe`'s "pure" design in
-/// `update.rs`. [`apply_delivery`] is the thin wrapper that sends the result.
+/// Apply one delivery to the mirror, then translate every touched block once
+/// after the full delivery lands so status+content fold into a single patch.
 fn deliver_updates(
     session: &Arc<Session>,
     session_id: &SessionId,
@@ -392,17 +351,7 @@ fn deliver_updates(
     updates
 }
 
-/// Best-effort fetch of the context's current usage/window info, for the
-/// `session/update` usage gauge (`UpdateMapper::build_usage`/
-/// `baseline_usage`, docs/acp.md hunk 4).
-///
-/// `resolve_context_label` — the same narrow, addressed lookup
-/// `KernelBridge::open_or_create` already uses to attach by label — is
-/// reused here rather than `list_contexts()`: the usage gauge only ever
-/// needs ONE context's row, and this session already knows its label. A
-/// failure degrades to "no usage update this time", never to failing the
-/// pump or the turn — the usage gauge is an ergonomic extra, not load-bearing
-/// for the conversation itself.
+/// Best-effort fetch of the context's current usage/window info.
 async fn fetch_usage_info(bridge: &KernelBridge, session: &Session) -> Option<ContextInfo> {
     match bridge.actor().resolve_context_label(&session.label).await {
         Ok(Some(info)) => Some(info),
@@ -425,15 +374,7 @@ async fn fetch_usage_info(bridge: &KernelBridge, session: &Session) -> Option<Co
     }
 }
 
-/// Send the `session/update` usage gauge once, at a turn boundary —
-/// [`run_turn`]'s two `Stopped`-returning arms both call this right after
-/// [`settle_delivery`]. Turn boundaries are the natural cadence: unlike text
-/// or tool-call deltas, a usage figure only changes when a completed LLM
-/// call lands, and emitting on every intermediate event would be a firehose
-/// of duplicate values `build_usage`'s dedup would just be swallowing
-/// anyway. Best-effort — a fetch failure or an unknown window means no
-/// notification, never a fabricated one (see [`fetch_usage_info`] and
-/// `UpdateMapper::build_usage`).
+/// Emit the `session/update` usage gauge once at a turn boundary (best-effort).
 async fn emit_usage_update(
     bridge: &KernelBridge,
     session: &Arc<Session>,
@@ -512,25 +453,13 @@ pub enum TurnOutcome {
     Failed(String),
 }
 
-/// How long the event stream must stay quiet before the turn wait polls
-/// ground truth. Long enough that active streaming never trips it (deltas
-/// arrive every few ms when a turn is live, resetting the window); short
-/// enough that a dropped completion resolves in seconds, not a stuck
-/// spinner. Polling is unconditional-on-quiet, NOT gated on a client-side
-/// `Lagged`: the 2026-08-05 drops happened in the KERNEL's FlowBus
-/// (before SSH), so the bridge's own stream looked clean-with-a-hole and a
-/// lag-gated recovery never armed — second stuck toad same day.
+/// Quiet window before polling kernel turn-liveness directly.
+/// Unconditional on quiet (not gated on client `Lagged`) because upstream
+/// kernel `FlowBus` drops are invisible to the SSH client stream.
 const TURN_WAIT_QUIET: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// The full quiet-poll verdict: the turn both RAN (a model-authored block
-/// exists at-or-after our prompt block) and the kernel confirms no turn is
-/// in flight (`ActorHandle::turn_in_flight`, backed by
-/// `Kernel::turn_in_flight` — block status alone can't see the live LLM
-/// round trip between a tool result landing and the next model block). The
-/// ran-guard is what makes trusting the kernel's answer safe on its own:
-/// between `submit_input` and the model's first block the flag can read
-/// settled for an instant — resolving there would answer the prompt with
-/// `end_turn` before the model ever spoke.
+/// True when no turn is in flight and a model block exists at or after `prompt`
+/// (guarding against the brief window before the model's first block appears).
 fn turn_ran_and_settled(
     blocks: &[kaijutsu_types::BlockSnapshot],
     prompt: &BlockId,
@@ -551,21 +480,8 @@ fn turn_ran_and_settled(
 
 /// Submit a prompt and wait for the turn to finish.
 ///
-/// The subscription is taken **before** the write: the turn can complete
-/// before `submit_input` returns for a fast refusal, and a subscriber that
-/// arrived late would wait forever (the bus is lossy and un-journaled — there
-/// is no catch-up).
-///
-/// Dropped-completion recovery: the completion event can be lost anywhere
-/// on the lossy path (the kernel FlowBus overflowed live on 2026-08-05 —
-/// upstream of SSH, invisible to this side's `Lagged`), so waiting on the
-/// stream alone is not an option. Every quiet window triggers a poll of the
-/// kernel's turn-liveness flag and the context's block state; a turn that
-/// both ran and settled ([`turn_ran_and_settled`]) resolves as `EndTurn`.
-/// That stop reason is honest-best-effort, not exact — the true reason has
-/// no block-log shadow (`flows.rs`, "A subscriber that missed the push…"),
-/// which is the same gap the tracked turn-id/catch-up work will close
-/// properly.
+/// Subscribes before writing so fast refusals are not missed; quiet windows
+/// poll kernel turn-liveness + block state to recover from dropped bus events.
 pub async fn run_turn(
     bridge: &KernelBridge,
     session: &Arc<Session>,
@@ -664,18 +580,9 @@ pub async fn run_turn(
     }
 }
 
-/// Let the pump's delivery catch up with the kernel before the prompt
-/// responds.
-///
-/// Turn events ride `ServerEvent`'s broadcast; block text rides the context
-/// change feed — two genuinely separate lanes, so `TurnCompleted` can beat
-/// the last text chunks to the bridge. Responding at that instant makes the
-/// client finalize its message widget and drop the tail — a truncated final
-/// answer (first live hit 2026-08-05, toad). Poll the mapper's high-water
-/// marks against the kernel's snapshot; bounded, because the change feed
-/// itself never drops a delivery (docs/change-feed.md) — a timeout here just
-/// means the pump's own `feed_rx` processing hasn't caught up yet, and it
-/// will, on its own schedule, whether or not anything is still watching.
+/// Wait briefly for the event pump's delivery to catch up with the kernel
+/// before responding to `session/prompt`, since `TurnCompleted` rides a
+/// separate lane from block text.
 pub(crate) async fn settle_delivery(
     bridge: &KernelBridge,
     session: &Arc<Session>,
@@ -813,12 +720,7 @@ mod tests {
         assert!(reg.unbind(&id).is_none(), "retrying an unbind is harmless");
     }
 
-    /// The whole point of the migration (docs/change-feed.md): ACP's
-    /// rendering path takes typed `ContextChange`s off the change feed and a
-    /// `kaijutsu_client::ContextMirror` — never a `SyncedDocument`, never a
-    /// diamond-types op byte. This drives exactly that path — subscribe,
-    /// snapshot, deliver — and checks the ACP `SessionUpdate` it produces,
-    /// with no text-engine type in scope anywhere in the test.
+    /// ACP rendering takes typed `ContextChange`s via `ContextMirror`.
     #[test]
     fn a_text_change_reaches_acp_rendering_with_no_text_engine_involved() {
         let c = ctx();

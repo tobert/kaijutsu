@@ -110,23 +110,8 @@ fn handle_clip_cue(
     }
 }
 
-/// Consume one `RenderCue`: flush the scheduler on a transport stop/pause,
-/// dispatch `audio/*` and `CLIP_MIME` cues (inline or CAS) to it with their
-/// backdated deadline, dispatch `PREPARE_MIME` cache-warms, and leave
-/// everything else (ABC) to `super::midi::dispatch_midi_cue`, called off the
-/// SAME events-arm iteration. The DJ thread's events arm
-/// (`dj::thread::run_loop`) calls this once per `ServerEvent::RenderCue`,
-/// alongside (not instead of) `handle_server_event`'s clock-mode reaction to
-/// the same cue — mirrors how the deleted `audio.rs` and `midi.rs` already
-/// independently read `RENDER_FLUSH_MIME` off one shared stream, now both
-/// folded onto this thread.
-///
-/// `now`/`now_epoch_ns` are supplied by the caller rather than read here
-/// (`docs/midi.md`'s whole "everything takes an explicit `now`" discipline,
-/// already `DjCore`'s rule) — mirrors the deleted `midi.rs::play_midi_cues`'s
-/// discipline of reading the clock ONCE per receipt, now even finer-grained:
-/// each `dj::thread::run_loop` events-arm iteration reads it once per EVENT
-/// rather than once per batch, since there's no per-frame batch anymore.
+/// Consume one `RenderCue` for audio/clip/prepare/flush (`ABC` is handled by `dj::midi`).
+/// Explicit `now` / `now_epoch_ns` are sampled once per event by the DJ loop.
 pub(crate) fn dispatch_render_cue(
     cue: &RenderCue,
     now: Instant,
@@ -271,15 +256,7 @@ pub(crate) fn dispatch_render_cue(
     }
 }
 
-/// Act on one prefetched CAS object as it resolves — the async tail of the
-/// CAS branches in [`dispatch_render_cue`]. Runs on the DJ thread's own
-/// `select!` (the prefetch-outcome arm, `dj::thread::run_loop`), so the
-/// off-thread resolve never touches scheduler dispatch directly.
-///
-/// R4's skip-loud gate (`audio_sched::decide_deadline`) is applied HERE,
-/// right before the two places that would otherwise call
-/// `scheduler.play_at` — a `DropLate` decision means nothing reaches the
-/// scheduler at all, never a late `PlayAt`.
+/// Act on a prefetched CAS object on the DJ thread, applying `decide_deadline` before scheduling.
 pub(crate) fn handle_prefetch_outcome(
     outcome: PrefetchOutcome,
     now: Instant,
@@ -520,12 +497,9 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    // ── R4: skip-loud on a stale CAS fetch ──────────────────────────────
+    // ── Skip-loud on late CAS fetches ───────────────────────────────────────
 
-    /// A stamped (musically-placed) audio cue whose media lands more than
-    /// `GRACE` past its deadline is dropped — NOTHING reaches the scheduler,
-    /// not even a late `PlayAt` (closes R5's carried interim behavior,
-    /// docs/pcm.md R4).
+    /// Stamped audio media landing past `GRACE` is dropped before reaching the scheduler.
     #[test]
     fn a_stamped_audio_object_landing_past_grace_is_dropped_not_scheduled() {
         let (scheduler, rx) = audio_sched::test_handle();
@@ -544,9 +518,7 @@ mod tests {
         );
     }
 
-    /// An UNSTAMPED audio cue (asap semantics, e.g. `kj play --cas`) still
-    /// fires even when its media lands wildly late — there is no musical
-    /// placement to violate, so R4's skip-loud gate must never touch it.
+    /// Unstamped audio cues (`kj play --cas`) fire regardless of fetch delay.
     #[test]
     fn an_unstamped_audio_object_landing_late_still_schedules() {
         let (scheduler, rx) = audio_sched::test_handle();
@@ -604,7 +576,7 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(SchedulerCmd::Flush)));
     }
 
-    // ── R4: the prepare-cue cache warm (PREPARE_MIME) ──────────────────────
+    // ── Cache-warm (PREPARE_MIME) ───────────────────────────────────────────
 
     /// A `PREPARE_MIME` cue with no live connection can't dispatch a warm —
     /// it warns and touches neither the scheduler nor the prefetch outcome

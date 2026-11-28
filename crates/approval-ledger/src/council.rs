@@ -1,8 +1,7 @@
-//! Durable record of council decisions (`docs/council.md`, "The record").
+//! Durable record of council decisions.
 //!
 //! [`insert_council_decision`] writes a decision and every child row in one
-//! transaction. A failed child insert leaves no decision behind. Readers
-//! return a decision with its children, newest first for the list forms.
+//! transaction. Readers return decisions newest first for the list forms.
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -134,9 +133,7 @@ pub struct NewCouncilDecision {
     pub agreement: Option<CouncilAgreement>,
     pub queue_ms: i64,
     pub ms: i64,
-    /// The head of the house-rules context the decision read
-    /// (`docs/council.md`, "House rules"); `None` when it read none.
-    /// The read's row carries that context's id, derived from its text.
+    /// Head of the house-rules context the decision read, or `None`.
     #[serde(default)]
     pub house_rules_head: Option<String>,
     /// A bump's flavor: the non-pass option the council chose. Set for a

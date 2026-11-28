@@ -1,47 +1,8 @@
-//! The **device-addressed control cue** envelope (`docs/midi-next.md`
-//! "`kj midi` — one emit surface", slice 1 step 4).
+//! Device-addressed MIDI control cue envelope (`kj midi send` / `kj midi panic`).
 //!
-//! `kj midi send`/`kj midi panic` need to put raw MIDI bytes out a *named
-//! device's* port without the kernel ever touching hardware
-//! (`docs/midi.md` "Render is a wire cue; the sink owns the hardware"). They
-//! ride the SAME [`crate::RenderCue`] wire the score does — a different
-//! `mime`, nothing more — because a second transport for "control" traffic
-//! would be a second thing to keep in sync with the timebase, the sink
-//! lifecycle, and the cue mailbox.
-//!
-//! ## Why a new mime rather than reusing [`crate::ABC_MIME`]
-//!
-//! The score path is **port-anonymous**: an ABC cue plays out the sink's one
-//! auto-connected render port (`docs/scenes/patchbay.md` slice 1) and carries
-//! no device identity at all. A control cue is the opposite — it is
-//! *addressed*, and a sink that cannot resolve the address must drop it
-//! loudly rather than spray it at whatever the render port happens to be
-//! wired to. Those are different contracts, so they get different mimes:
-//! [`MIDI_CONTROL_MIME`]. A sink too old to know it ignores it (the mime
-//! dispatch's own default), which is the correct behaviour — better silence
-//! than a note at the wrong instrument.
-//!
-//! ## Shape
-//!
-//! ```json
-//! {"v":1,"device":"keystep-pro","events":[{"data":"b00b40"},
-//!                                         {"offset_ms":250,"data":"800c00"}]}
-//! ```
-//!
-//! - `device` is the **profile key** (`/config/midi/devices/<name>`, the same key
-//!   `/run/midi/<name>` presence uses). The sink resolves it through its own
-//!   match/presence state to a real port address — the kernel never learns
-//!   what a sequencer address is.
-//! - `events` are complete MIDI messages, already composed by the emitter,
-//!   each hex-encoded. **Hex, not a JSON byte array**: half the bytes on the
-//!   wire and greppable in a log, which matters most for the one payload that
-//!   can get big (SysEx).
-//! - `offset_ms` schedules an event *after* the cue's own onset — how a gated
-//!   note (`send … note … --off-ms`) carries its NoteOff without a second cue.
-//!
-//! Deliberately NOT here: profile-resolved control names, relative values,
-//! and role-aware port selection. Those are slice 2 — this envelope carries
-//! bytes a human or a script already decided on.
+//! Rides [`crate::RenderCue`] under [`MIDI_CONTROL_MIME`] with `device` naming a
+//! `/config/midi/devices/<name>` profile key (resolved to a port by the sink)
+//! and lowercase-hex `events` with optional `offset_ms` relative to cue onset.
 
 use serde::{Deserialize, Serialize};
 
@@ -97,9 +58,7 @@ impl MidiControlEvent {
 pub struct MidiControl {
     /// Envelope version. Must equal [`MIDI_CONTROL_VERSION`].
     pub v: u32,
-    /// The device profile key to route to (`/config/midi/devices/<device>`).
-    /// **Never** a port address: the kernel composes this cue and has no idea
-    /// what the rig's addresses are, by design.
+    /// Profile key under `/config/midi/devices/<device>` (never a raw port address).
     pub device: String,
     /// The messages, in emission order.
     pub events: Vec<MidiControlEvent>,

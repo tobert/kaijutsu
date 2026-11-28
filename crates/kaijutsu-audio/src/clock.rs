@@ -1,21 +1,9 @@
-//! The node's model of the kernel's clock (`docs/midi.md` "The one timebase").
+//! Node model of the kernel's wallclock (`docs/time.md`).
 //!
-//! The kernel is the sole sequencer, so its wallclock IS the timebase. Every
-//! wire timing artifact is minted with the kernel-domain wallclock and aged
-//! against it; a node that reads its own `SystemTime` instead is reading a
-//! different clock, and the difference shows up as a stamp from the future or
-//! a stamp that looks seconds stale.
-//!
-//! A node learns its offset from the ping round trip rather than from NTP:
-//! `offset = kernel_stamp − local midpoint of (send, receive)`, filtered
-//! NTP-style by keeping the sample with the smallest round trip. **Model,
-//! never chase**: the applied offset moves only when a new estimate differs
-//! from it by more than the current uncertainty, and it moves as a step. No
-//! musical scheduling depends on it — every phasor free-runs on `Instant` —
-//! so a step is a correction to *labelling*, never to the beat.
-//!
-//! FFI-free and pure: `observe` takes the instants and stamps its caller
-//! sampled, so the whole model is unit-testable with hand-picked values.
+//! Learns `offset = kernel_stamp − local midpoint(send, receive)` from ping
+//! round trips (keeping the lowest-RTT sample) and steps the applied offset
+//! only when a new estimate differs by more than the current uncertainty.
+//! Musical phasors run on `Instant`, so offset steps affect labelling only.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};

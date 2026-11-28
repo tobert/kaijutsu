@@ -1,5 +1,5 @@
-//! Bounded capture staging over SFTP. Completion means the remote file closed,
-//! not that the kernel accepted it into CAS. See `docs/audio-daemon.md`.
+//! Bounded capture staging over SFTP (`docs/audio-io.md`).
+//! Completion means the remote file closed, not that the kernel accepted it into CAS.
 
 use std::future::Future;
 use std::sync::Arc;

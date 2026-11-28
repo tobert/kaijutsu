@@ -1,56 +1,12 @@
-//! The DJ thread's owned MIDI sink — ABC→MIDI dispatch, the ALSA render
-//! port, and the patch-bay auto-connect one-shot (`docs/midi.md` "The DJ
-//! thread", DJ-thread arc Task #4 — the demolition). Ported from the deleted
-//! `midi.rs` (the app's Bevy-side MIDI-out plugin, `MidiOutPlugin`) with one
-//! structural change: there is no Bevy here at all. [`MidiSink`] owns the
-//! ALSA `Seq` handle as **loop-local state inside [`super::thread::run_loop`]**
-//! rather than a `NonSend` Bevy resource — the same "the app is the sink"
-//! doctrine, minus the frame coupling this whole arc exists to remove.
+//! DJ thread's owned MIDI sink: ABC→MIDI dispatch, ALSA render port, and
+//! one-shot patch-bay auto-connect.
 //!
-//! **Why loop-local, not a Bevy resource:** a real ALSA `Seq` handle is
-//! `!Send` (that's WHY it used to be a `NonSend` resource, pinned to Bevy's
-//! main thread). It holds nothing runtime-shaped though — no nested tokio
-//! runtime, no async state — so unlike [`super::prefetch::CasPrefetch`]
-//! (which must be built/dropped in `thread_main`'s sync frame around
-//! `rt.block_on`, never inside the async body, or its `Drop` panics)
-//! [`MidiSink`] has no such constraint. It is constructed once by
-//! `thread_main` — already running ON the DJ thread, since that function is
-//! only ever reached via `std::thread::Builder::spawn` — and handed into
-//! [`super::thread::run_loop`] as an owned parameter (mirroring how `sinks`
-//! and `prefetch` already arrive), so it never crosses a thread boundary and
-//! stays exactly one instance for the whole thread's life. Tests hand in
-//! their own [`MidiDispatch`] implementor the same way.
-//!
-//! **One app, one port.** [`MidiSink`] serves BOTH ABC-cue scheduling (the
-//! events arm, via [`dispatch_midi_cue`]) and metronome clicks (the
-//! click-timer arm, via [`super::thread::handle_due_clicks`]) through the
-//! SAME ALSA seq port — an `aconnect` to a synth wires up the music and the
-//! 拍子木 click in one wire, exactly as the pre-Task-#4 `midi.rs`/`metronome.rs`
-//! split already documented, now unified onto one owned sink instead of two
-//! cooperating Bevy resources.
-//!
-//! **The [`MidiDispatch`] seam.** `run_loop` is generic over `M:
-//! MidiDispatch` (mirroring its existing `H: ActorSource` genericity) so a
-//! test can inject a channel-backed recording double and drive the real
-//! `select!` loop end to end with no ALSA device — see `dj::thread`'s test
-//! module. The trait folds together everything the loop needs from a MIDI
-//! sink: clicking, ABC scheduling, flushing, traffic-flag draining, AND one
-//! tick of the auto-connect one-shot — broader than the old
-//! `dj::thread::ClickSink` it replaces (that seam only ever covered clicks;
-//! Task #4 is the task that gives the events arm a sink to dispatch ABC
-//! through too, so the seam grew to match).
-//!
-//! **Auto-connect moved from a Bevy `Timer` to a `tokio::time::interval`**
-//! ([`AUTOCONNECT_POLL`]) — [`super::thread::run_loop`] owns the cadence and
-//! the one-shot `done` latch as loop-local state; [`MidiSink::tick_autoconnect`]
-//! (via [`MidiDispatch`]) does exactly one attempt per call and reports
-//! whether to keep retrying, mirroring the old `auto_connect_render` Bevy
-//! system's per-tick body with the timer/latch bookkeeping lifted out to the
-//! caller. The settle semantics are UNCHANGED: `Connected` / `AlreadyWired` /
-//! `Unavailable` latch for the life of the process; `NoSynth` / `Failed`
-//! retry. **Never fight a deliberate wiring, and never reverse a later cut**
-//! — a hand `aconnect -d` after auto-connect settled stays cut; the one-shot
-//! never re-arms.
+//! [`MidiSink`] holds the `!Send` ALSA `Seq` handle loop-local inside
+//! [`super::thread::run_loop`] (constructed on the DJ thread in `thread_main`),
+//! serving both ABC cues and metronome clicks on the same render port.
+//! Auto-connect settles once (`Connected` / `AlreadyWired` / `Unavailable`)
+//! and never fights or re-wires a user cut. [`MidiDispatch`] allows test doubles
+//! to drive `run_loop` without ALSA hardware.
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
@@ -63,49 +19,24 @@ use tracing::{debug, warn};
 
 use crate::patch_graph::{EndpointInfo, WireInfo};
 
-// ── device-addressed control routing (docs/midi-next.md slice 1 step 4) ─────
+// ── Device-addressed control routing ─────────────────────────────────────────
 
-/// device name → its matched ports' backend addresses, in match order
-/// (`"24:0"` under ALSA). Fed from the app's own presence/topology state
-/// (`crate::midi_presence`), which is the only place that knows both the
-/// profiles and the live rig; the DJ thread receives it as
-/// [`super::thread::DjCtl::MidiRoutes`] and holds it loop-local.
-///
-/// Deliberately a *name → addresses* map and not "the one port": a
-/// multi-port device (KeyLab: MIDI + DAW) already resolves to several, and
-/// slice 2's role-aware routing picks among them without changing this shape.
+/// Device profile key → matched backend addresses (`"24:0"` under ALSA), in match order.
 pub(crate) type MidiRoutes = BTreeMap<String, Vec<String>>;
 
-/// Which port a device-addressed cue goes out of, or `None` when this sink
-/// can't route it right now.
-///
-/// **Slice 1 rule: the device's first matched port.** For single-port gear
-/// that is the only answer; for a two-port device it is the MIDI port (the
-/// lower address), which is what `kj midi send` means today. Role-aware
-/// selection (`send <device>.<role> …`) is slice 2 — recorded, not guessed
-/// at here.
-///
-/// Never falls back to anything. A device-ADDRESSED cue that can't be
-/// resolved must be dropped, not sprayed at the auto-connected synth port:
-/// mis-delivery to whatever happens to be wired is the exact failure the
-/// control mime exists to prevent.
+/// First matched port address for `device`. Never falls back to the render port:
+/// an unroutable control cue must drop rather than mis-deliver.
 fn resolve_route<'a>(routes: &'a MidiRoutes, device: &str) -> Option<&'a str> {
     routes.get(device)?.first().map(String::as_str)
 }
 
-/// Parse an ALSA sequencer address (`"client:port"`) into its numeric pair.
-/// `None` for anything else — including a CoreMIDI-shaped handle, which this
-/// Linux path genuinely cannot address (a wrong guess would be a send to
-/// somebody else's port).
+/// Parse an ALSA sequencer address (`"client:port"`).
 fn parse_alsa_addr(address: &str) -> Option<(i32, i32)> {
     let (client, port) = address.split_once(':')?;
     Some((client.trim().parse().ok()?, port.trim().parse().ok()?))
 }
 
-/// Which cached control-port addresses no route names any more — the pure
-/// decision inside [`MidiOut::prune_control_routes`]. An address survives if
-/// ANY device's first matched port still parses to it (first-port is the
-/// slice-1 routing rule; see [`resolve_route`]).
+/// Cached control-port addresses no longer named by any device's primary route.
 fn stale_control_routes(
     cached: impl Iterator<Item = (i32, i32)>,
     routes: &MidiRoutes,
@@ -168,41 +99,15 @@ pub(crate) trait MidiDispatch {
     fn tick_autoconnect(&mut self) -> bool;
 }
 
-// ── ABC render + the phase-align backdating ladder (pure) ──────────────────
+// ── ABC render + backdating ────────────────────────────────────────────────
 
-/// A cue older than this on receipt is rejected outright rather than
-/// back-dated — the pipe is backed up badly enough that "when this was true"
-/// is no longer useful (mirrors `timebase::REF_STALE_MAX`'s staleness drop for
-/// `BeatSync` references; Amy's stale-data rejection applies to render cues
-/// too, not just the phasor).
+/// Cues older than this on receipt are dropped rather than back-dated.
 const CUE_STALE_MAX: Duration = kaijutsu_audio::REF_STALE_MAX;
 
-/// Re-anchor a cue's schedule against how OLD it actually is on receipt — the
-/// phase-align fix for the per-phrase ΔL jump (`docs/midi.md`): a cue
-/// delivered late used to sound late wholesale (`receipt + lead` anchors at
-/// the LATE receipt), so consecutive cues carried independent transfer
-/// latencies and the render drifted out of phase with the kernel-true click.
-///
-/// `age` is `now_epoch_ns − cue.epoch_ns` at receipt; `None` means the cue was
-/// unstamped (an old peer, or a directive with no meaningful emission
-/// instant) — old behavior verbatim, no back-dating.
-///
-/// - `age ≤ lead`: the lead already had enough slack to absorb the delay —
-///   `lead' = lead − age` kills the jump outright, events untouched.
-/// - `age > lead`: the delay ate through the whole lead; `d = age − lead` is
-///   how far into what SHOULD have already started this cue now sits. Events
-///   whose own intra-cue offset is `< d` would schedule into the past — ALSA
-///   can't do that, and clamping them all to `now` would smear them into one
-///   late chord instead of dropping cleanly, so they're DROPPED instead.
-///   NoteOffs among the dropped are orphaned harmlessly (a note-off with no
-///   matching note-on is a no-op); NoteOns are never stranded without their
-///   off, because `abc_to_timed_events` always orders a note's off strictly
-///   after its on, so an on that survives always keeps its off too. Survivors
-///   shift by `−d` and `lead'` collapses to `ZERO` (there's no lead left to
-///   spend — the survivors schedule as soon as possible).
-/// - `d > CUE_STALE_MAX`: the whole cue is too stale to trust even partially
-///   — reject it outright (`None`) rather than dribble out a handful of
-///   barely-salvaged notes.
+/// Back-date a cue's schedule against its receipt age (`now_epoch_ns - cue.epoch_ns`).
+/// `age == None` (unstamped) preserves `(events, lead)`. If `age > lead`, events with
+/// offset `< age - lead` are dropped (rather than smeared onto `now`), survivors shift
+/// by `-deficit` at `lead = 0`, and cues past `CUE_STALE_MAX` return `None`.
 type TimedMidiEvents = Vec<(Duration, Vec<u8>)>;
 
 fn backdate_events(
@@ -331,29 +236,8 @@ pub(crate) fn dispatch_midi_cue(
     sink.schedule_abc(context, events, lead);
 }
 
-/// The [`MIDI_CONTROL_MIME`] branch: decode the envelope, resolve the named
-/// device to one of THIS sink's ports, and emit — or drop it, loudly.
-///
-/// Four ways this refuses, all of them logged with the device name, none of
-/// them silent (`docs/midi-next.md` slice 1 step 4; `CLAUDE.md`
-/// "silent fallbacks are often a mistake"):
-///
-/// 1. a CAS payload (control cues are always inline),
-/// 2. a payload that isn't UTF-8 JSON, or an envelope that fails validation,
-/// 3. a device this sink has no match for right now — **the common one**, and
-///    the whole reason it's a warn rather than a hard error: a rig spread
-///    across machines has every sink seeing every cue, so the sinks without
-///    that device are *supposed* to ignore it. One of them has the gear.
-/// 4. a matched device whose address this backend can't parse.
-///
-/// Never a fallback to the auto-connected render port. A cue addressed to a
-/// Subharmonicon must not come out of TiMidity because the Subharmonicon
-/// wasn't there.
-///
-/// **No staleness gate.** Unlike the ABC path, a control cue is never
-/// backdated or dropped for age: the one control cue you least want silently
-/// discarded is a `panic`, and a late all-notes-off is still exactly the
-/// right message. Every event's offset is honoured relative to receipt.
+/// Decode a [`MIDI_CONTROL_MIME`] cue, resolve its named device, and emit (or warn and drop).
+/// Never falls back to the render port and never drops for staleness (e.g. panic cues).
 fn dispatch_control_cue(cue: &RenderCue, routes: &MidiRoutes, sink: &mut dyn MidiDispatch) {
     let CuePayload::Inline(bytes) = &cue.payload else {
         warn!("MIDI control cue carried a CAS payload — control cues are always inline; dropping");
@@ -421,12 +305,9 @@ fn click_bytes(note: u8, channel: u8, velocity: u8) -> (Vec<u8>, Vec<u8>) {
     (vec![0x90 | ch, note, velocity], vec![0x80 | ch, note, 0])
 }
 
-// ── patch-bay slice 1: render-port auto-connect (pure decision core) ───────
+// ── Render-port auto-connect (pure decision core) ─────────────────────────
 
-/// Case-insensitive substring patterns for a GM synth's ALSA client name. The
-/// one obvious config seam: symbolic-endpoint naming (a named-endpoint registry
-/// vs a substring list) is an open question in `docs/scenes/patchbay.md` —
-/// slice 1 deliberately keeps it a bare const, not a config surface.
+/// Case-insensitive client-name patterns for a GM synth auto-connect target.
 const SYNTH_PATTERNS: [&str; 3] = ["timidity", "fluidsynth", "fluid synth"];
 
 /// Our own ALSA seq clients — never an auto-connect target even if a pattern
@@ -451,8 +332,7 @@ enum AutoConnectOutcome {
     Unavailable,
 }
 
-/// True if the render port already feeds anyone. The deferential guard: if a
-/// human (or anything) has already wired render outbound, slice 1 does nothing.
+/// True if the render port already has an outbound wire (defers to existing wiring).
 fn render_has_outbound_wire(wires: &[WireInfo], render: (i32, i32)) -> bool {
     wires.iter().any(|w| w.src == render)
 }
@@ -649,10 +529,7 @@ impl MidiSink {
         false
     }
 
-    /// Patch-bay slice 1: observe the local seq graph through the render
-    /// port's own handle, decide (purely) whether/where to auto-connect, and
-    /// — only if there's a target — subscribe render → synth. Additive; never
-    /// disconnects. Assumes the caller has already opened the sink.
+    /// Observe the local seq graph and auto-connect render → synth if unwired (additive only).
     #[cfg(target_os = "linux")]
     fn try_auto_connect(&self, patterns: &[&str]) -> AutoConnectOutcome {
         let Some(out) = self.out.as_ref() else {
@@ -820,38 +697,18 @@ impl MidiDispatch for MidiSink {
     }
 }
 
-/// Scheduled MIDI events sent out the render port (`addr()`, via
-/// [`MidiOut::schedule`] with `from_port: None` — never a control-port send)
-/// since process start — the inventory report's `events` field for the
-/// render endpoint (`docs/audio-daemon.md` "One inventory owner"). A plain
-/// process-wide counter: there is exactly one [`MidiOut`] per process (`docs/
-/// audio-daemon.md` "One process owns local I/O per OS user"), so the report
-/// builder — running on a different thread — reads this directly instead of
-/// being wired through `DjHandle`. Declared unconditionally so a report
-/// builder compiled for a non-Linux target still reads a value (always `0`,
-/// since nothing off Linux ever increments it).
+/// Scheduled MIDI events sent out the render port since process start (for audio inventory).
 pub(crate) static RENDER_EVENTS_SENT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// An ALSA-sequencer MIDI-out sink: a subscribe-readable source port + a started
-/// real-time queue. Other clients (`aconnect` → TiMidity, a DAW, `aseqdump`)
-/// connect to `addr()`. Ported from the server's `AlsaMidiOut` but consuming
-/// pre-timed events rather than ABC (the render already ran at the sink).
+/// ALSA-sequencer MIDI-out sink (subscribe-readable render port + real-time queue).
 #[cfg(target_os = "linux")]
 struct MidiOut {
     seq: alsa::Seq,
     port: i32,
     queue: i32,
-    /// Device-addressed control routing: one local port per routed device,
-    /// wired to it by subscription (`ctl:<device>` in `aconnect -l`). Keyed
-    /// by the device's parsed ALSA address. The subscription — not the port —
-    /// is what makes hardware reachable: the seq→rawmidi bridge only opens a
-    /// kernel port's output substream while a subscription targets it, and
-    /// events into a closed substream are silently discarded, direct
-    /// addressing included (bench-proved 2026-08-02, `/proc/asound` Tx
-    /// counters; the old `set_dest` model emitted into that void). A
-    /// dedicated port per device keeps `set_subs` delivery exact and keeps
-    /// the render port's score out of every device.
+    /// Per-device control ports (`ctl:<device>`), keyed by parsed ALSA address.
+    /// Subscriptions are required for ALSA seq→rawmidi to open hardware output substreams.
     control_ports: BTreeMap<(i32, i32), i32>,
 }
 
@@ -1211,7 +1068,7 @@ mod tests {
         assert!(abc_to_timed_events("X:1\nT:empty\nM:4/4\nL:1/4\nK:C\n").is_empty());
     }
 
-    // ── Slice 2 (phase-align): backdate_events ──────────────────────────────
+    // ── backdate_events ─────────────────────────────────────────────────────
 
     /// A synthetic 3-event cue: NoteOn/NoteOff at offset 0 (the note that's
     /// most at risk of landing in the past), and a lone later NoteOn at offset
@@ -1648,7 +1505,7 @@ mod tests {
         assert_eq!(queue.silenced, vec![1, 3], "every channel the context sounded, ascending");
     }
 
-    // ── device-addressed control cues (docs/midi-next.md slice 1 step 4) ──
+    // ── Device-addressed control cues ────────────────────────────────────────
 
     use kaijutsu_audio::{MIDI_CONTROL_MIME, MidiControl, MidiControlEvent};
 
@@ -1717,9 +1574,7 @@ mod tests {
         assert!(sink.controls.is_empty());
     }
 
-    /// Slice 1's routing rule: the device's FIRST matched port (the MIDI port
-    /// of a two-port device, not its DAW port). Role-aware selection is slice
-    /// 2 — this test is the tripwire when that lands.
+    /// Multi-port devices route to their first matched port.
     #[test]
     fn a_multi_port_device_routes_to_its_first_matched_port() {
         assert_eq!(
@@ -1980,22 +1835,7 @@ mod tests {
         assert_eq!(channels, vec![9], "only the unflushed context sounds: {channels:?}");
     }
 
-    /// Live ALSA proof of the platform truth slice 1 step 4 NOW rests on:
-    /// **a control cue rides its device's dedicated `ctl:` port, wired by
-    /// subscription** ([`MidiOut::ensure_control_route`]).
-    ///
-    /// This test's ancestor asserted the opposite model — that a
-    /// direct-addressed (`set_dest`) event reaches an unsubscribed port. It
-    /// even passed: user-client ports like this reader DO receive direct
-    /// events. The trap is that HARDWARE ports don't: the seq→rawmidi bridge
-    /// only opens a kernel port's output substream while a subscription
-    /// targets it, and silently discards everything otherwise — so the model
-    /// the old test "proved" shipped a `kj midi send` no instrument could
-    /// hear (bench-diagnosed 2026-08-02 against `/proc/asound` Tx counters;
-    /// a loopback test cannot catch it, which is why this one didn't).
-    ///
-    /// `#[ignore]`d like its sibling above; run with `--ignored` on a box
-    /// with `/dev/snd/seq`.
+    /// Live ALSA test: control cues travel over the device's subscribed `ctl:` port.
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "needs a live ALSA sequencer (/dev/snd/seq); run on the moltar/zorak runner"]
@@ -2052,7 +1892,7 @@ mod tests {
         assert!(out.control_ports.is_empty(), "pruned: {:?}", out.control_ports);
     }
 
-    // -- patch-bay slice 1: auto-connect decision core --------------------
+    // -- Auto-connect decision core ---------------------------------------
 
     /// The app's render port address for these tests (a plausible app client id).
     const RENDER: (i32, i32) = (129, 0);

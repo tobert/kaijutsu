@@ -1,48 +1,10 @@
-//! Device-profile matching — **pure, platform-neutral, no ALSA, no Bevy**
-//! (`docs/midi-next.md` "Presence is sink-fed", slice 1 step 3).
+//! Pure, platform-neutral MIDI device-profile matching.
 //!
-//! The app holds the platform truth (port names, USB IDs); the kernel holds
-//! the profiles. This module is the join: port facts in, device names out.
-//! It is deliberately free of every backend detail so the CoreMIDI sink
-//! reuses it unchanged — the whole point of "match strings stay
-//! backend-neutral" (`docs/midi-next.md` "Platform backends"). ALSA-specific
-//! enumeration stays in the Linux-gated code in `midi_in.rs`; this file never
-//! learns what a sequencer client number is.
-//!
-//! ## What we match on (slice 1)
-//!
-//! The profile's `## Identity` JSON section carries a `match` object with:
-//!
-//! - `usb_ids` — `["1c75:0218"]`, `vendor:product`. **Strongest signal**: a
-//!   USB ID is the device, whatever the OS decided to call its ports.
-//! - `port_name_substrings` — display-name substrings (`"KeyStep Pro"`).
-//! - `ports.<role>.port_name_substrings` — per-port sub-matches, which is how
-//!   a two-port device (KeyLab: MIDI + DAW) names its roles.
-//!
-//! Both levels are matched case-insensitively against the port's *display*
-//! identity (client name and port name), never against a backend handle. The
-//! older `alsa_client_names` key is not read at all: it is superseded, and
-//! silently honouring it would keep a backend-specific handle alive in the
-//! matching path.
-//!
-//! ## Honesty rules
-//!
-//! - **No profile, no presence.** An unmatched port is simply not a presence
-//!   entry. We never invent a device for it (the ear still captures from it —
-//!   presence and capture are independent).
-//! - **Ambiguity refuses.** If two different profiles tie for best match on
-//!   one port, that port matches *nothing* and the caller is told which
-//!   profiles collided. A confident wrong answer is worse than no answer.
-//! - **Specificity wins.** Otherwise the longest matching substring takes the
-//!   port, so `"KeyLab mkII 88 DAW"` beats a hypothetical `"KeyLab"`.
-//!
-//! ## Deferred: USB ID enrichment
-//!
-//! [`PortFacts::usb_id`] is the seam for `vendor:product`, and matching
-//! already prefers it — but nothing fills it in on Linux yet (that needs a
-//! sysfs walk from ALSA card → USB device). Until it does, matching runs on
-//! name substrings, which is what slice 1 asked for. Filling the field in a
-//! backend is the entire remaining change; this module needs none.
+//! Matches [`PortFacts`] against profile `## Identity` `match` sections
+//! (`usb_ids`, `port_name_substrings`, `ports.<role>.port_name_substrings`)
+//! case-insensitively. Unmatched ports produce no presence entry; ties on
+//! specificity refuse rather than guessing; longest substring wins.
+//! `usb_id` takes precedence when backends populate it.
 
 use std::collections::BTreeMap;
 
@@ -467,7 +429,6 @@ mod tests {
     #[test]
     fn the_live_bench_ports_match_their_profiles() {
         let profiles = shipped();
-        // Observed on moltar 2026-08-02.
         let ksp = port("KeyStep Pro", "KeyStep Pro MIDI 1", "24:0");
         let (m, role) = match_port(&profiles, &ksp).unwrap().unwrap();
         assert_eq!(m.device, "keystep-pro");

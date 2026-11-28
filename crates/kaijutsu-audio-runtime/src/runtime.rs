@@ -27,11 +27,7 @@ pub struct Options {
     pub rt_priority: u8,
     /// Optional client config layer before the shared metronome default.
     pub config_client: Option<String>,
-    /// This node's peer nick (e.g. `"audio/moltar"`) — the `node` field in
-    /// every `reportAudioInventory` call (`docs/audio-daemon.md` "One
-    /// inventory owner"). Empty disables inventory reporting entirely (no
-    /// node name to report under), same as an absent `context` disables
-    /// capture.
+    /// Peer nick (e.g. `"audio/moltar"`) sent in `reportAudioInventory`; empty disables reporting.
     pub node: String,
 }
 
@@ -54,8 +50,7 @@ pub struct Engine {
     join: Option<std::thread::JoinHandle<Result<(), String>>>,
     pub pulses: crossbeam_channel::Receiver<crate::dj::DjPulse>,
     pub(crate) observation: Option<Arc<std::sync::Mutex<Observation>>>,
-    /// The node's model of the kernel's clock, for whatever stamps or reports
-    /// outside the runtime thread (`docs/midi.md` "The one timebase").
+    /// Node model of the kernel's clock for stamps and reports outside the runtime thread.
     pub(crate) clock: kaijutsu_client::KernelClockHandle,
 }
 
@@ -129,9 +124,7 @@ struct EarState {
 }
 
 impl EarState {
-    /// `at_epoch_ns` is the kernel-domain "now" the ring's tracker starts
-    /// from — every capture stamp is minted on the one timebase
-    /// (`docs/midi.md` "The one timebase").
+    /// `at_epoch_ns` is the kernel-domain "now" the ring's tracker starts from.
     fn new(at_epoch_ns: u64) -> Self {
         let ring = CaptureRing::with_limits(CaptureLimits { max_events: 16_384, max_bytes: 8 * 1024 * 1024, max_message_bytes: 64 * 1024 })
             .expect("valid recording history limits");
@@ -216,12 +209,7 @@ async fn serve(actor: &ActorHandle, context: Option<ContextId>, ear: Option<Obse
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_cut = std::time::Instant::now();
     let mut legacy_seen = 0u64;
-    // Sink-fed audio inventory (`docs/audio-daemon.md` "One inventory
-    // owner"). A second, dedicated ALSA client so the report reflects the
-    // WHOLE local seq graph, not just what the ear or the DJ's render port
-    // happen to see — opened once, best-effort: a box with no sequencer at
-    // all gets no inventory reporting rather than a fatal error, the same
-    // stance `fetch_profiles` takes toward a missing config tree.
+    // Dedicated ALSA client for whole-graph inventory reporting (best-effort if no sequencer).
     let inventory_reader = if midi {
         match PatchGraphReader::open() {
             Ok(reader) => Some(reader),

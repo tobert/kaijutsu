@@ -1,19 +1,5 @@
-//! The PID-reuse guard.
-//!
-//! A `<pid>.json` descriptor can outlive the process that wrote it (a crash
-//! that skipped cleanup, a killed session) and the OS is free to hand that
-//! pid to an unrelated process later. Presenting a recycled pid as "this is
-//! still that Claude Code session" would be actively wrong — worse than
-//! saying nothing. Claude Code defends against exactly this by recording
-//! `procStart`: field 22 (`starttime`) of `/proc/<pid>/stat` at the moment
-//! the session started, measured in clock ticks since boot **[probed:
-//! cross-checked three ways against a live session]**. That field is
-//! monotonic per-boot and reused pids get a new (larger) starttime, so
-//! comparing the recorded value against the live process's current starttime
-//! tells alive-and-same-process apart from alive-but-a-stranger.
-//!
-//! CC's own code ranks candidates by this and reports `dead-owner`
-//! **[source]**.
+//! PID-reuse guard comparing a descriptor's recorded `procStart` against
+//! field 22 (`starttime`) of `/proc/<pid>/stat`.
 
 use std::path::Path;
 

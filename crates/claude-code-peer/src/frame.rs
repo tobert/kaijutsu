@@ -1,33 +1,9 @@
 //! Newline-delimited JSON framing for the peer socket.
 //!
-//! A real sender emits, verbatim **[probed]**:
-//!
-//! ```json
-//! {"msgV":1,"msg_id":"<uuid>","type":"user",
-//!  "message":{"role":"user","content":"<envelope>"},
-//!  "priority":"next","from":"uds:/run/user/1000/cc-socks/<pid>.sock"}
-//! ```
-//!
-//! Wire notes, all load-bearing:
-//!
-//! - **`msgV` is a framing version**, distinct from the descriptor's
-//!   `peerProtocol`. Two version fields; check both, fail closed on either.
-//! - **`msg_id` is the uuid the sender's `SendMessage` returns to its
-//!   caller** — a sender-generated correlation key. Use it; do not invent
-//!   one.
-//! - `priority: "next"` observed; rest of the enum unknown **[probed]**.
-//! - `from` appears both top-level and inside the envelope.
-//! - An `{"type":"auth","token":…}` frame may precede it. Auth is not
-//!   enforced today **[probed]** — see the crate docs — but keep sending it:
-//!   a future CC that begins enforcing it would drop messages *silently*.
-//! - **No ack.** Zero bytes come back on success **[probed]**. A read
-//!   timeout is not an error.
-//!
-//! Outgoing frames are serialized by a **fixed template**, not a JSON map:
-//! key order and spacing are byte-stable and match what a real sender emits
-//! (workspace-wide `serde_json` does not preserve insertion order, so a
-//! `json!` map could not make that promise). Incoming frames parse leniently
-//! through serde — key order is irrelevant to a parser.
+//! Outgoing `user` frames use a fixed template (key order: `msgV`, `msg_id`,
+//! `type`, `message`, `priority`, optional `from`; no ack bytes come back on success).
+//! `msgV` is distinct from the descriptor's `peerProtocol`; both are checked fail-closed.
+//! Incoming frames parse leniently via serde.
 
 use serde::Deserialize;
 
@@ -95,13 +71,7 @@ pub fn auth_frame_line(token: &str) -> String {
     format!("{{\"type\":\"auth\",\"token\":{token}}}")
 }
 
-/// One recognized inbound frame. Deliberately **not** a closed enum over
-/// wire vocabulary Claude Code owns: unrecognized `type`s land in
-/// [`Incoming::Unrecognized`] with their name intact rather than failing the
-/// whole connection — same posture as the descriptor's `status` field.
-///
-/// `Debug` is implemented by hand so the `Auth` variant can never format
-/// its token.
+/// Inbound frame (`Unrecognized` preserves unknown `type`s instead of failing the connection).
 #[derive(Clone)]
 pub enum Incoming {
     /// A `user` frame carrying an attribution envelope in `content`.

@@ -15,9 +15,7 @@ pub(crate) static DEVICES_DIR: std::sync::LazyLock<String> = std::sync::LazyLock
     one.rsplit_once('/').expect("device path has a parent").0.to_string()
 });
 
-/// This sink's platform backend, as reported to the kernel. One line to
-/// change when the CoreMIDI backend lands (`docs/midi-next.md` "Platform
-/// backends": two native backends behind one trait).
+/// Platform backend name reported to the kernel.
 #[cfg(target_os = "linux")]
 pub(crate) const BACKEND: &str = "alsa";
 #[cfg(not(target_os = "linux"))]
@@ -300,7 +298,7 @@ mod tests {
         assert!(out[1].present);
     }
 
-    // ── the local routing table (docs/midi-next.md slice 1 step 4) ────────
+    // ── Local routing table ───────────────────────────────────────────────
 
     /// The routing table names the ports of every matched device — this is
     /// what turns `kj midi send minibrute …` into bytes at a real port.

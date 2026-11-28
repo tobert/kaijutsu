@@ -1,22 +1,11 @@
-//! Virtual MIDI clock master — the M3 dev-loop sender (`docs/midi.md`:
-//! "a virtual MIDI clock on zorak — software ALSA clock source — no network
-//! at all for the first slices").
-//!
-//! Emits `FA` (Start) then a 24-PPQN `F8` pulse train on an ALSA seq source
-//! port, with optional linear tempo drift and per-pulse uniform jitter — the
-//! exact signal shapes the `ClockEstimator` tests synthesize, now on a real
-//! bus. The daemon's ear auto-subscribes via System Announce (the client name
-//! is NOT one of the excluded ones), the capture-thread tap locks, and the
-//! estimate stream flows kernel-ward.
+//! Virtual MIDI clock master for dev testing (`FA` Start + 24-PPQN `F8` pulse train).
 //!
 //! ```sh
 //! cargo run -p kaijutsu-audio-runtime --example midi_clock -- --bpm 120 --drift 1.0 --jitter-ms 2
 //! ```
 //!
-//! `--drift` is BPM per minute (linear ramp, the accelerando the EMA must
-//! track); `--jitter-ms` is uniform ± on each pulse's send time (the WiFi-ish
-//! noise the ratio filter must reject). Runs until killed; `FC` (Stop) is
-//! deliberately not sent on exit so a stall exercises the starvation path.
+//! `--drift` is BPM/minute linear ramp; `--jitter-ms` is uniform ± jitter per pulse.
+//! Runs until killed (`FC` Stop is omitted on exit so a stall exercises starvation).
 
 use std::time::{Duration, Instant};
 
@@ -53,9 +42,7 @@ fn main() -> Result<(), String> {
     let bpm = arg("--bpm").unwrap_or(120.0);
     let drift_bpm_per_min = arg("--drift").unwrap_or(0.0);
     let jitter_ms = arg("--jitter-ms").unwrap_or(0.0);
-    // Deliberately negated rather than `bpm <= 0.0`: NaN compares false either
-    // way, so `!(bpm > 0.0)` rejects NaN (via the negation) while `bpm <= 0.0`
-    // would let it through unrejected — the two forms are NOT equivalent here.
+    // Negated comparison rejects NaN (`NaN <= 0.0` is false).
     #[allow(clippy::neg_cmp_op_on_partial_ord)]
     if !(bpm > 0.0) {
         return Err("--bpm must be positive".into());

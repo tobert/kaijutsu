@@ -1,31 +1,10 @@
-//! The attribution envelope and its strict grammar.
+//! Attribution envelope (`<cross-session-message>`) grammar.
 //!
-//! `content` on a `user` frame must be a `<cross-session-message>` tag. The
-//! receiver's parser regex **[source]** is mirrored here as
-//! [`receiver_regex`], with its three load-bearing traps:
-//!
-//! 1. Attributes are **order-sensitive**: `from`, `from-session`,
-//!    `hop-chain`, `from-name`, `from-mode`.
-//! 2. The body **must** be newline-delimited *inside* the tag: `>\n` …
-//!    `\n</`.
-//! 3. The parser **re-serializes what it extracted and rejects the parse
-//!    unless it exactly equals the input** — a canonicalization check.
-//!    [`Envelope::parse`] performs the same check.
-//!
-//! **A sloppy serializer degrades silently.** The first live probe omitted
-//! the mandatory newlines: the message delivered fine, was never parsed, and
-//! only *looked* attributed because we had written the text ourselves. No
-//! error, message delivered, attribution gone. This is the single most
-//! important hazard in the protocol — it is why [`Envelope`] can only be
-//! constructed through [`EnvelopeBuilder`] (which validates) or
-//! [`Envelope::parse`] (which canonicalizes), why the serializer is a fixed
-//! template rather than a formatter, and why the tests round-trip through
-//! the receiver regex rather than asserting on a hand-written string.
-//!
-//! `parse` deliberately mirrors the receiver, including what it tolerates
-//! (a body containing a second closing tag still canonicalizes); the
-//! **builder** is stricter than the receiver and refuses such a body,
-//! because our own sends must never produce an ambiguous attribution.
+//! The receiver validates envelopes by regex extraction + exact re-serialization;
+//! wrong attribute order (`from`, `from-session`, `hop-chain`, `from-name`,
+//! `from-mode`) or missing `>\n...\n</` newlines cause silent anonymous delivery.
+//! Construct via [`EnvelopeBuilder`] (strict; rejects nested closing tags) or
+//! [`Envelope::parse`] (matches receiver canonicalization).
 
 use std::sync::LazyLock;
 

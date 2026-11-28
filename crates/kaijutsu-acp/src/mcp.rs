@@ -1,11 +1,4 @@
-//! ACP `mcpServers` → the kernel's context MCP declaration.
-//!
-//! An ACP client declares MCP servers on `session/new`, `session/load`, and
-//! `session/resume`. The bridge hands them to the kernel
-//! (`declareContextMcpServers`), which starts them on the kernel host and
-//! grants them to the session's context alone. Stdio is the only transport:
-//! an `http` or `sse` server is refused by name rather than dropped. See
-//! docs/acp.md, "Client-declared MCP servers".
+//! ACP `mcpServers` → kernel context MCP declarations (stdio only; http/sse refused by name).
 
 use agent_client_protocol::v1::schema::McpServer;
 use kaijutsu_client::ContextMcpServerDecl;

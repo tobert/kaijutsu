@@ -1,20 +1,8 @@
-//! The on-disk session registry: `~/.claude/sessions/` holds one
-//! `<pid>.json` descriptor (mode 0644, the public half) and one
-//! `<pid>.<64-hex>.key` token file (mode 0600) per live session
-//! **[probed]**.
+//! Session registry (`~/.claude/sessions/<pid>.json` and `<pid>.<64-hex>.key`).
 //!
-//! Reading and writing are deliberately asymmetric:
-//!
-//! - **Scanning never touches `.key` files.** [`scan_sessions_dir`] filters
-//!   them out by name before any filesystem call other than the directory
-//!   listing itself — not opened, not read, not even `stat`ed. A read-only
-//!   roster has no business needing a credential, and the least-privilege
-//!   move is to never touch the file at all rather than trust ourselves to
-//!   read-and-discard it correctly.
-//! - **Sending reads exactly one key file, once, at send time.**
-//!   [`read_peer_token`] returns a [`PeerToken`] that is deliberately
-//!   unformattable (no `Debug`/`Display` impl), used for the single send,
-//!   and dropped. Never cached, never logged.
+//! [`scan_sessions_dir`] skips `.key` files without opening or statting them;
+//! [`read_peer_token`] reads a key file on demand at send time into a [`PeerToken`]
+//! that omits `Debug`/`Display`.
 
 use std::path::{Path, PathBuf};
 
@@ -49,10 +37,7 @@ pub struct SessionDescriptor {
     pub messaging_socket_path: String,
     #[serde(default)]
     pub name: Option<String>,
-    /// Opaque — observed values include `busy`, `idle`, `shell`, `waiting`
-    /// **[probed]**. Not an enum by design: Claude Code owns this vocabulary
-    /// and added a fourth value the same afternoon the first three were
-    /// observed.
+    /// Opaque session status (`busy`, `idle`, `shell`, `waiting`, etc.).
     pub status: String,
 }
 
@@ -240,9 +225,7 @@ pub fn resolve_target<'a>(sessions: &'a [Session], target: &str) -> Result<&'a S
     )))
 }
 
-/// The on-disk shape of a `<pid>.<64-hex>.key` bearer-token file.
-/// Deliberately **not** `#[derive(Debug)]`: this struct holds a live token
-/// and must never be formatted, logged, or echoed in any output.
+/// On-disk `<pid>.<64-hex>.key` bearer-token file (no `Debug` so the token cannot leak into logs).
 #[derive(serde::Deserialize)]
 struct KeyFile {
     #[serde(rename = "peerToken")]
@@ -255,10 +238,7 @@ struct KeyFile {
     proc_start: String,
 }
 
-/// A live peer token. **Deliberately has no `Debug` or `Display` impl**:
-/// the type system is the enforcement that a token never reaches a log, an
-/// error message, or a `format!`. Read once at send time, used for that one
-/// send, dropped — the 0600 keyfile is the durable truth, never this value.
+/// Live peer token (omits `Debug`/`Display` so it cannot reach logs or formatted errors).
 #[derive(Clone, PartialEq, Eq)]
 pub struct PeerToken(String);
 

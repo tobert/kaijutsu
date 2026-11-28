@@ -1,18 +1,8 @@
-//! MIDI capture — the ear's pure-data half (`docs/midi.md` M2, "the ear is
-//! the sink's twin").
+//! FFI-free MIDI capture ring and per-consumer [`Tracker`] cursors.
 //!
-//! A capture thread (app-side, ALSA) stamps incoming MIDI events and pushes
-//! them into a [`CaptureRing`]; the app's musical timer cuts phrase-aligned
-//! [`CaptureBatch`]es via per-consumer [`Tracker`]s and ships them to the
-//! kernel over `commitCapture`. This module owns the ring, the trackers, the
-//! window cut, and the batch record — no FFI, no clocks: the *caller* owns
-//! time (the phasor cuts windows in the app; tests pass epochs directly).
-//!
-//! One producer, N consumers: each tracker is an independent read cursor over
-//! the same ring (score batcher per phrase, analysis windows, a live spray),
-//! so a slow consumer never stalls a fast one. Overwrite is loud, never
-//! silent: a cut reports how many events the ring overwrote before the
-//! tracker got to them ([`CaptureBatch::lost`]).
+//! One producer stamps incoming MIDI events into [`CaptureRing`]; N independent
+//! [`Tracker`] cursors cut phrase-aligned [`CaptureBatch`] windows. Overwrites
+//! are reported via [`CaptureBatch::lost`].
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;

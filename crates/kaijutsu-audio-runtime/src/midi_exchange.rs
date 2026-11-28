@@ -1,52 +1,15 @@
-//! The sink's exchange client — where a kernel question actually meets the
-//! hardware (`docs/midi-next.md` "SysEx: the exchange pattern", slice 1
-//! step 5).
+//! SysEx exchange client (`kaijutsu-exchange`).
 //!
-//! ```text
-//!   kj midi identify ──► kernel registry ──► server bridge ──► BlockEvents.exchange
-//!                                                                    │
-//!                              MidiExchangeSlot (kaijutsu-client) ◄──┘
-//!                                       │ MidiExchangeRequest
-//!                                       ▼
-//!                      "kaijutsu-exchange" thread — its OWN ALSA seq client
-//!                          send direct ─► device port ─► temp subscription ─► reply
-//! ```
-//!
-//! Four properties, each of them a rule from the doc rather than a
-//! convenience:
-//!
-//! - **Its own ALSA client**, named `kaijutsu-exchange` — never the render
-//!   client and never the ear. The doc's requirement is that *the ear never
-//!   sees request/reply traffic*: a settings dump answering an exchange is
-//!   not music, and it must not land in the capture ring. Client separation
-//!   is how render and capture already stay apart (`midi_in.rs`,
-//!   `dj/midi.rs`); this is the third client in that pattern.
-//! - **Serialized.** One worker thread, one request at a time, so two
-//!   exchanges can never interleave their replies. (The server's bridge
-//!   serializes per connection too; this is the hardware-side half.)
-//! - **Addressed the same way `kj midi send` is.** A device name resolves
-//!   through the app's own routing table (`crate::midi_presence`'s matcher,
-//!   the same `device → addresses` picture the DJ thread routes control cues
-//!   with) and the request goes out **direct** to that port — no standing
-//!   subscription, so asking a device a question never wires the score into
-//!   it.
-//! - **The reply subscription is temporary.** ALSA delivers *input* only to a
-//!   port that is subscribed to the source, so hearing an answer needs one —
-//!   but it is taken on the exchange client (which never feeds capture) and
-//!   dropped the moment the exchange ends, so at no point does a device's
-//!   ordinary playing reach anything through it.
+//! Runs a dedicated ALSA sequencer client serialized on its own worker thread so
+//! request/reply traffic never enters the capture ring (`kaijutsu-ear`) or
+//! creates standing subscriptions. Reply subscriptions are temporary and
+//! torn down on every exit path.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-/// This process's `kaijutsu-exchange` ALSA client id, or `-1` before the
-/// first exchange request lazily opens it — the inventory report's
-/// `own_clients` entry for the exchange client (`docs/audio-daemon.md` "One
-/// inventory owner"). A plain process-wide cell, mirroring `dj::midi::
-/// RENDER_EVENTS_SENT` and `midi_in::EAR_CLIENT_ID`: exactly one exchange
-/// client per process, read from a different thread than the one that opens
-/// it.
+/// ALSA client id for `kaijutsu-exchange` (`-1` until lazily opened); reported in `own_clients`.
 pub(crate) static EXCHANGE_CLIENT_ID: AtomicI32 = AtomicI32::new(-1);
 use std::time::Duration;
 
@@ -65,20 +28,8 @@ pub type ExchangeRoutes = BTreeMap<String, Vec<String>>;
 /// spin.
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
-/// Which port an exchange goes out of, or a message saying why none does.
-///
-/// Two accepted forms, distinguished at the grammar and never sniffed:
-///
-/// 1. a **device name** the matcher has routes for — slice 1's rule, the same
-///    as `kj midi send`: the device's FIRST matched port (role-aware choice
-///    is slice 2),
-/// 2. a **backend address** (`"24:0"`) for a caller that already knows the
-///    port. The kernel never sends this form — it deals in device names — but
-///    the wire allows it and a local tool may use it.
-///
-/// A name we have no route for is a refusal, never a fallback to "some port":
-/// an exchange is a dialogue with one specific instrument, and asking the
-/// wrong one is worse than asking nobody.
+/// Resolve a device name (first matched port) or raw `"client:port"` ALSA address.
+/// Refuses unknown names rather than falling back to another port.
 pub(crate) fn resolve_exchange_address(
     routes: &ExchangeRoutes,
     port_or_device: &str,
@@ -296,21 +247,12 @@ impl ExchangeClient {
         alsa::seq::Addr { client: self.client_id, port: self.port }
     }
 
-    /// Send `payload` to `dest` and collect the first complete SysEx
-    /// starting with `reply_match`, or fail by `timeout`.
+    /// Send `payload` to `dest` and collect the first complete SysEx matching `reply_match`.
     ///
-    /// BOTH directions ride temporary subscriptions taken for the duration
-    /// and dropped afterwards, **including on every error path** — a
-    /// subscription that outlived a failed exchange would leave this client
-    /// quietly hearing (or feeding) that device forever.
-    ///
-    /// The send-side subscription is load-bearing, not politeness: the ALSA
-    /// seq→rawmidi bridge only opens a hardware port's OUTPUT substream while
-    /// some subscription targets the port, and events sent to a closed
-    /// substream are silently discarded — `set_dest` direct addressing
-    /// included (proved at the bench 2026-08-02 against `/proc/asound`
-    /// Tx counters; user-client ports don't share the trap, which is why the
-    /// loopback tests never caught it).
+    /// Both directions use temporary subscriptions dropped on every exit path.
+    /// The send-side subscription is required because ALSA seq→rawmidi only opens a
+    /// hardware port's OUTPUT substream while a subscription targets it (direct
+    /// `set_dest` events to an unsubscribed hardware port are silently dropped).
     fn exchange(
         &mut self,
         dest: (i32, i32),
@@ -520,8 +462,7 @@ mod tests {
 
     // ── addressing ────────────────────────────────────────────────────────
 
-    /// Slice 1's rule, shared with `kj midi send`: a device resolves to its
-    /// FIRST matched port (role-aware choice is slice 2).
+    /// A device resolves to its first matched port.
     #[test]
     fn a_device_resolves_to_its_first_matched_port() {
         let r = routes(&[("keylab-88-mkii", &["28:0", "28:1"])]);
@@ -632,13 +573,7 @@ mod tests {
 
     // ── live ALSA (needs /dev/snd/seq) ────────────────────────────────────
 
-    /// The platform assumption slice 1 step 5 rests on, proven end to end:
-    /// **a direct-addressed request reaches a port, and the answer comes back
-    /// through a temporary subscription on this client alone.** A fake device
-    /// (a second seq client) answers the universal Identity Request.
-    ///
-    /// `#[ignore]`d like its `dj::midi` siblings; run with `--ignored` on a
-    /// box with a sequencer (moltar/zorak).
+    /// Live ALSA end-to-end test: direct-addressed request + temporary reply subscription.
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "needs a live ALSA sequencer (/dev/snd/seq); run on the moltar/zorak runner"]
