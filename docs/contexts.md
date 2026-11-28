@@ -141,7 +141,53 @@ blocks:
   waits for accepted turns, a background shell `--operation`, an `--ask`
   decision, or a kaish `--job`, returning the newest blocks and a `cursor` for
   the next wait (`status: idle | ask | running`).
-- **Claude Code peers (`kj cc`).** `kaijutsu-mcp` sessions register in the peer
-  registry (`mcp/<label>`) and listen on a Unix socket inbox (`cc_inbox`).
-  `kj cc list` inspects live sessions and `kj cc send <session> <msg>` delivers
-  messages through the drift router.
+- **Claude Code peers (`kj cc`).** A bound `kaijutsu-mcp` session attaches in
+  the peer registry as `mcp/<label>`. `kj cc list` reads Claude Code's own
+  session files (`~/.claude/sessions/`) and `kj cc send <session> <msg>`
+  delivers a message into a live session's inbox, behind the ledger.
+
+## Agent sessions
+
+An agent session is a session of an outside agent host, such as Claude Code,
+that kaijutsu mirrors into a context so a person can follow it from the tui or
+the app. The kernel owns the binding: table `agent_sessions` keys
+`(agent, session_id, subagent_id)` to one context.
+
+- **`kj session attach --agent <a> --session <sid>`** finds or creates the
+  session's context in one step. A live bound context is returned as it is.
+  An archived or concluded one is replaced by a fresh context, which the reply
+  names as `previous_context`; a dead context is never brought back. Run from
+  a root console, the new context's parent is the person's MCP hub
+  (`mcp/<name>`) and its senpai is the console. The gate needs no ask for
+  this top-level attach from the lineage root's console. The kernel picks the
+  label (`cc-<cwd basename>-<first 8 of the session id>`); it is for reading,
+  not for finding the session. `--host` and `--cwd` apply to a new context.
+- **Subagents.** `--subagent <id> [--type <t>]` binds a child context whose
+  parent and senpai are the live session's context.
+- **`kj session list|show`** read the bindings. A context is an MCP session
+  (`is_mcp_session`) when a binding names it.
+
+`kaijutsu-mcp`, the stdio MCP server each Claude Code session starts, binds
+lazily: the first hook event or tool call that names a session runs
+`kj session attach`, and no context exists before that. The session id comes
+from the hook payload, or for a tool call before any hook, from Claude Code's
+descriptor `~/.claude/sessions/<parent pid>.json`. The bridge caches the
+binding for its connection; a reconnect after a kernel restart attaches again
+and gets the same context, and each prompt asks again so a context archived
+under a live session is replaced.
+
+The mirror records the person's prompts (User blocks) and the model's final
+reply of each turn (`last_assistant_message`, Model blocks), plus short System
+notes for session start, compaction, and subagents. It does not record tool
+calls, file edits, transcripts, or thinking.
+
+- **`/clear`** ends the session with reason `clear`: its context and its
+  subagents' contexts are archived at once, and the new session id binds a new
+  context. Any other end is recorded and archived only when the bridge's
+  stdio closes, because Claude Code can report an end while it keeps running.
+- **A subagent** gets its child context at `SubagentStart`. The `Agent` tool's
+  prompt becomes the child's User block and `SubagentStop`'s reply its Model
+  block; the prompt may land after the reply.
+- **A failed bind** (no session id, or an attach the gate holds) is reported
+  in the hook reply, with the ask id when there is one, and the next event
+  tries again.

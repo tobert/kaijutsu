@@ -799,3 +799,28 @@ slice and deleted on November 27 in `28917e7b`. A shared service would proxy
 one kernel connection per agent session, and nothing configured it. Amy's
 word was "ewww". Stdio is the one path. The kernel's MCP client keeps its
 Unix-socket transport.
+
+## A session mirror the kernel binds (November 28)
+
+Amy wanted each Claude Code session to feed its context "almost as a
+mirror, mostly so we can monitor without seeing the claude code window."
+The binding had lived in `kaijutsu-mcp`, keyed by a label: the process
+registered a placeholder label at startup, because the session id was a
+guess from the newest transcript file, then renamed the context once a hook
+named the real session, with a client-side upsert and a suffix race-retry
+behind it. The kernel never knew a session existed.
+
+The kernel now owns the binding (`agent_sessions`, `kj session attach`,
+`c5b7e83e`), and the bridge binds lazily on the first event that names a
+session (`780ec850`). The gate rule that let the bridge's `kj context
+create --parent <hub>` through became a rule for the verb it runs now
+(`bb99152c`). Amy chose what the mirror keeps: prompts and replies.
+Copying thinking is out ("we don't even want to appear to be trying"),
+and dropping tool calls "might even be ideal." `/clear` starts a new
+context, and subagents get child contexts. The session id for a tool
+call comes from Claude Code's own `~/.claude/sessions/<pid>.json`, so
+nothing reads a transcript. The rewrite removed about 5,000 lines.
+
+`shellDryRun`, the `PreToolUse` forward to the kernel's dry-run gate, had
+already been retired in `a9c9a48b`; a lane brief that asked to keep it was
+working from stale notes.
