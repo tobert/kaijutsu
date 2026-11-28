@@ -1,16 +1,6 @@
-//! e2e: the whole loop through ACP. A real kernel, set up with the server's
-//! bootstrap and a scripted mock model, and the real `kaijutsu-acp` binary
-//! connected to it over SSH, driven over stdio the way an ACP client drives
-//! it.
+//! End-to-end tests driving `kaijutsu-acp` over stdio against an ephemeral kernel.
 //!
-//! Each test starts its own kernel on a thread of its own, with the model's
-//! replies for that test. The connecting principal is the root character
-//! `amy`, who reviews; the sessions are performed by the character `coder`.
-//! See `docs/acp.md` and `docs/approval-identity.md`.
-//!
-//! The client-declared MCP server test launches `mcp-fixture`, which is built
-//! only with `--features test-fixtures`:
-//!
+//! Run with `--features test-fixtures` to include the `mcp-fixture` test:
 //! `cargo test -p kaijutsu-acp --features test-fixtures --test kernel_e2e`
 
 use std::collections::VecDeque;

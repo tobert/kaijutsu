@@ -1,35 +1,14 @@
-//! MIDI clock-in — the M3 estimator (`docs/midi.md` "M3 — Drift-modeled
-//! clock-in": observe an external clock master's pulses locally, learn its
-//! tempo + phase + drift, emit low-rate `BeatRef`-shaped corrections; the
-//! regenerate-locally-and-slew half is [`crate::LocalBeat`], already built).
+//! MIDI clock-in EMA estimator (`F8` 24 PPQN pulses → [`ClockEstimate`]).
 //!
-//! The gift in MIDI clock: **phase is exact, not estimated.** Pulse *n*
-//! since the anchor is beat *n/24* by definition, so musical position is a
-//! *count*, and the estimator's whole job is mapping that count onto
-//! wall-clock predictions (tempo + time offset). Position only slips when
-//! pulses drop — and a drop announces itself as an inter-pulse interval of
-//! ~k periods, which we detect and re-count instead of absorbing as tempo.
+//! Classifies inter-pulse intervals by ratio to the learned period:
+//! - `0.75..=1.33`: normal pulse (`count += 1`, updates tempo EMA).
+//! - `~2..=4×`: dropped pulses (`count += k` to preserve exact phase, `interval/k` once).
+//! - `< 0.75`: jitter pair (`count += 1`, EMA unfed).
+//! - `> 4.5`: discontinuity (re-anchors timing and increments `discontinuities`).
 //!
-//! This is the EMA candidate (chosen 2026-07-06; the two-state Kalman is the
-//! recorded upgrade path if real playing shows EMA lag on tempo ramps — the
-//! consumer only ever sees [`ClockEstimate`]s, so it is a drop-in swap).
-//! Each interval is classified by its **ratio to the learned period**:
-//!
-//! - ~1× → a normal pulse: count += 1, interval feeds the tempo EMA.
-//! - ~integer 2–4× → dropped pulse(s): count += k (phase stays exact),
-//!   interval/k feeds the EMA once.
-//! - <0.75× → late-then-early jitter pair: count += 1, EMA unfed (the pair's
-//!   second interval would drag tempo sharp).
-//! - \>4.5× → a discontinuity (stalled master): re-anchor timing at this
-//!   pulse, count += 1, flag it — position vs a silently-stalled sender is
-//!   unknowable, so we surface it rather than guess (`discontinuities`).
-//!
-//! Transport semantics follow the MIDI spec: `Start` re-anchors at beat 0,
-//! `Continue` resumes the frozen count, `Stop` freezes position while the
-//! tempo keeps learning (hardware keeps sending clock while stopped), and
-//! Song Position sets the count outright (1 SPP unit = a 16th = 6 pulses).
-//! Before any transport message the first pulse anchors beat 0 and runs —
-//! the ambient case (a KeyStep free-running clock with no Start ever).
+//! `Start` re-anchors at beat 0; `Stop` freezes position while tempo keeps learning;
+//! `Continue` resumes; SPP sets count (`1 SPP = 6 pulses`); first `F8` anchors beat 0
+//! if no transport message arrived first.
 
 use crate::timebase::BeatRef;
 

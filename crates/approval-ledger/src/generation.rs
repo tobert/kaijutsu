@@ -1,69 +1,19 @@
-//! Reading the durable, trigger-maintained `ledger_generation` counter
-//! (`schema.rs`'s "Ledger generation" section owns the table and every
-//! trigger that writes it during normal operation).
-//!
-//! This module holds exactly two functions, and they divide the work the
-//! same way `decide.rs`'s module doc divides guarantees 2 and 6: one read
-//! ([`current`]), and one deliberate, narrowly-scoped write
-//! ([`bump_for_restart`]) that is the sole exception to "only a trigger
-//! writes `generation`". Nothing else belongs here — every ordinary bump
-//! happens as a side effect of `ask::create_ask`, `claim::claim`,
-//! `decide::decide`/`expire`/`abandon`, and `rules::learn_from_approval`/
-//! `revoke`, via the triggers those functions' own `INSERT`/`UPDATE`
-//! statements fire. None of those call sites import this module.
+//! Reading and boot-bumping the trigger-maintained `ledger_generation` counter.
 
 use rusqlite::{Connection, params};
 
 use crate::error::Result;
 
-/// How far [`bump_for_restart`] advances the counter, once, at boot.
-/// Small on purpose (Amy: "keep it small") — the gap only needs to be
-/// bigger than any plausible number of trigger-fired bumps a client could
-/// have missed between its last observed generation and this restart, not
-/// a value with headroom for some other purpose.
+/// Boot bump step so clients detect discontinuous restarts or restored backups.
 pub const RESTART_GAP: i64 = 100;
 
-/// Read the current generation. Synchronous, like every other read in
-/// this crate — there is exactly one row (`id = 1`), seeded by `migrate`,
-/// so this can never legitimately return "no row" the way `get_approval`
-/// returns `Ok(None)` for an unknown id; a missing row here means the
-/// caller's connection was never migrated, which is a caller bug, not a
-/// normal outcome, so it surfaces through the ordinary `rusqlite::Error`
-/// (`QueryReturnedNoRows`) `?` already converts into
-/// [`crate::error::LedgerError::Db`] rather than a bespoke `NotFound`
-/// variant invented for a case that should not occur.
+/// Read the current ledger generation.
 pub fn current(conn: &Connection) -> Result<i64> {
     let generation = conn.query_row("SELECT generation FROM ledger_generation WHERE id = 1", [], |row| row.get(0))?;
     Ok(generation)
 }
 
-/// Advance the generation by [`RESTART_GAP`] — call this exactly once, at
-/// kernel boot, before anything else touches the ledger. Returns the new
-/// generation.
-///
-/// This is deliberately NOT folded into [`crate::schema::migrate`].
-/// `migrate` is documented there as idempotent and safe to call on every
-/// process start, possibly more than once, possibly per-connection — if
-/// the restart bump lived inside it, the jump size would depend on how
-/// many times `migrate` happened to run, which turns a fixed, legible gap
-/// into an accident of call-site plumbing. The kernel owns calling this
-/// function once; this crate only owns making the call cheap and correct
-/// when it happens.
-///
-/// Why a gap exists at all: durability alone (the trigger-maintained
-/// counter surviving on disk) already gives monotonicity across an
-/// ordinary restart — the value on disk when the process comes back up is
-/// exactly the value it was when the process went down, and no trigger
-/// fires while nothing is running to fire one. The gap is insurance for
-/// the cases that break that: a crash mid-transaction can leave
-/// SQLite's own rollback journal/WAL recovery as the only thing that ran
-/// before this process resumes, and a database restored from an
-/// out-of-band backup can resume from a generation a client already
-/// observed with completely different facts now sitting behind it. In
-/// both cases, advancing by a visible gap rather than by the usual `+ 1`
-/// makes the restart legible to a client as "something discontinuous
-/// happened here, re-fetch state instead of assuming you only missed one
-/// change" instead of a silent resume that looks like an ordinary bump.
+/// Advance the generation by [`RESTART_GAP`]. Call once at kernel boot, outside [`crate::schema::migrate`].
 pub fn bump_for_restart(conn: &Connection) -> Result<i64> {
     let generation = conn.query_row(
         "UPDATE ledger_generation SET generation = generation + ?1 WHERE id = 1 RETURNING generation",

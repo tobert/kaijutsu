@@ -1,71 +1,32 @@
-//! The continuous local timebase — a beat that free-runs and *slews* toward
-//! low-rate references (the "good-enough shared hyoushigi", `docs/midi.md` "The
-//! relative-lead timebase, analyzed").
+//! Continuous local timebase (`docs/time.md`): a free-running beat phasor that
+//! slews phase toward low-rate [`BeatRef`] updates.
 //!
-//! This COMPOSES alongside the per-cue [`RenderCue`](crate::RenderCue) trigger
-//! path, it does not replace it: `RenderCue` owns *sound onset* (fire-and-forget
-//! one-shots on the lead); [`LocalBeat`] owns *"where's the beat now"* — a
-//! metronome click, a smooth playhead, beat-synced visuals. They are two
-//! parallel renderings of the same kernel timeline; divergence between them is
-//! *measured* (the metronome slice), never prevented by construction.
-//!
-//! The phasor never *hard-resyncs*: a fresh reference nudges it (a bounded,
-//! slew-limited tempo correction that stays continuous in position), so one late
-//! reference can't yank the beat — a little jitter buys resilience. FFI-free and
-//! `Instant`-based: a sink drives it from its own local clock, exactly as it
-//! anchors `RenderCue.lead` at `receipt + lead`.
+//! Composes alongside [`crate::RenderCue`] one-shots (`LocalBeat` drives
+//! continuous position for metronomes/playheads; never hard-resyncs). FFI-free
+//! and `Instant`-based.
 
 use std::time::{Duration, Instant};
 
-/// A low-rate beat reference the kernel ships to sinks: the fractional beat
-/// coordinate at the instant of emission, plus the current tempo. Integer beat
-/// values are onsets (the clicks). The phasor slews toward it.
-///
-/// Serializable because it is a wire payload. Unlike `RenderCue.lead` (a
-/// relative offset that composes fine at receipt time), a low-rate reference
-/// that's been queued behind a flood needs its *emission* instant to fold
-/// correctly — so it carries `epoch_ns`, the sender's wallclock at emission
-/// (mirrors `reportClockEstimate`'s `epochNs`, `beat.rs` `apply_clock_estimate`).
-/// `epoch_ns == 0` means an unstamped reference (an old peer, or a synthetic
-/// test `BeatRef`) — [`Self::backdated_at`] falls back to receipt time. A
-/// receiver folds many buffered refs against ONE frame `now` by back-dating
-/// each to its own emission instant first, rather than anchoring them all at
-/// the same receipt instant (which walks the phasor several beats on a flood).
+/// Low-rate beat reference emitted by the kernel (`epoch_ns == 0` = unstamped, falling back to receipt time).
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BeatRef {
-    /// Fractional beat coordinate at emission. Integer values are beat onsets.
+    /// Fractional beat coordinate at emission (integers are beat onsets).
     pub beat: f64,
     /// Tempo in beats per second (120 BPM == `2.0`).
     pub tempo_bps: f64,
-    /// Sender wallclock (ns since UNIX_EPOCH) at emission. `0` = unstamped
-    /// (old peer or a test-constructed ref) → the sink falls back to receipt
-    /// time. `#[serde(default)]` so old wire payloads without this field still
-    /// deserialize (additive schema evolution).
+    /// Sender wallclock (ns since UNIX_EPOCH) at emission (`0` = unstamped).
     #[serde(default)]
     pub epoch_ns: u64,
 }
 
-/// A reference older than this is dropped rather than back-dated — the pipe is
-/// backed up badly enough that "when this was true" is no longer useful; the
-/// phasor free-runs on its last feedforward tempo instead (mirrors
-/// `beat.rs::apply_clock_estimate`'s staleness drop).
+/// References older than this are dropped rather than back-dated; phasor free-runs.
 pub const REF_STALE_MAX: Duration = Duration::from_secs(5);
 
-/// A reference within this age is fresh enough to FOLD (back-date and hand to
-/// [`LocalBeat::observe`] — it corrects phase/tempo). Older than this but
-/// still within [`REF_STALE_MAX`] is TOUCH territory: too old to trust its
-/// phase (folding it would step the beat toward stale data), but not so old
-/// it should be treated as silence — a caller uses it only as a liveness
-/// signal (e.g. resetting a "sender's gone quiet" timer). Distinct from
-/// `REF_STALE_MAX` on purpose: fold-eligibility is a tighter bound than
-/// drop-eligibility (Amy's ask — "trust the local clock, reject stale
-/// adjustments harder").
+/// References within this age are fresh enough to fold into [`LocalBeat::observe`].
+/// Ages in `(REF_FOLD_MAX, REF_STALE_MAX]` are liveness-only (`Touch`).
 pub const REF_FOLD_MAX: Duration = Duration::from_secs(1);
 
-/// What a receiver should do with a [`BeatRef`], given its age. The
-/// three-way split (vs. the old binary fold-or-drop) is the "reject stale
-/// adjustments harder" stance: only a genuinely fresh reference gets to move
-/// the phasor.
+/// Three-way disposition of a [`BeatRef`] by age: `Fold`, `Touch` (liveness only), or `Drop`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RefDisposition {
     /// Fresh enough (age ≤ [`REF_FOLD_MAX`], or unstamped) — fold it into the
@@ -87,15 +48,10 @@ pub enum RefDisposition {
 /// the phasor anything.
 pub const STAMP_FUTURE_TOLERANCE: Duration = Duration::from_millis(250);
 
-/// How old a wire timing artifact's emission stamp is, in the receiver's
-/// clock domain — the shared computation behind [`BeatRef::backdated_at`] and
-/// [`BeatRef::disposition`].
+/// Age of a wire timing stamp in the receiver's clock domain.
 ///
-/// `Future` is the observable form of clock skew: a stamp minted ahead of the
-/// receiver's clock by more than [`STAMP_FUTURE_TOLERANCE`] means the two
-/// clocks disagree, and the receiver is aging every stamp against the wrong
-/// timebase. Music is never dropped for it (a `Future` stamp still folds, at
-/// receipt), but it is counted — see `docs/midi.md` "The one timebase".
+/// `Future` stamps (ahead by > [`STAMP_FUTURE_TOLERANCE`]) still fold at receipt
+/// time so audio is not dropped, and are counted as clock skew.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StampAge {
     /// `epoch_ns == 0` — an old peer or a synthetic test artifact.
@@ -191,81 +147,40 @@ impl BeatRef {
     }
 }
 
-/// A free-running local beat, corrected toward [`BeatRef`]s as they arrive.
+/// Free-running local beat phasor using proportional phase correction + feedforward tempo.
 ///
-/// The controller is **proportional-phase with feedforward tempo**. Because a
-/// reference carries the *exact* tempo, we run the phasor at that tempo
-/// directly (feedforward) — never as a *persistent rate bias*, which is what
-/// an earlier slew did and it wound up like an integrator: a rate correction
-/// sized for a 1 s window kept driving until the next (seconds-later)
-/// reference, overshooting ~3.8× and sloshing. Here the rate is always
-/// exactly the reference's, so beats stay evenly spaced by construction;
-/// only *phase* is corrected, by a small **fractional step** toward the
-/// reference (gain `< 1` → always undershoots → never overshoots), bounded
-/// so an outlier reference can't yank the beat. The step is tiny for normal
-/// jitter (gain × a few-ms error) and the loop low-pass-filters reference
-/// jitter.
-///
-/// [`position`]: LocalBeat::position
+/// Runs at the reference's exact tempo directly (no persistent rate bias, which
+/// would integrate and overshoot) and corrects phase by a bounded fraction `< 1`.
 #[derive(Debug, Clone)]
 pub struct LocalBeat {
-    /// Beat coordinate at `ref_at`.
     ref_beat: f64,
-    /// Local clock instant the anchor was taken.
     ref_at: Instant,
-    /// Extrapolation rate — always the *reference* tempo (feedforward, no bias).
     tempo_bps: f64,
-    /// Proportional phase gain: the fraction of the phase error corrected per
-    /// reference. `< 1` so the beat always undershoots the target (no overshoot).
     phase_gain: f64,
-    /// Max phase step (beats) a single reference may apply — glitch protection so
-    /// an outlier reference nudges the beat only a little, never yanks it.
     max_step: f64,
-    /// Phase-error deadband (beats): once dialed in, a reference whose error
-    /// falls at-or-inside this band applies NO step — the phasor trusts its own
-    /// free-run line over chasing sub-deadband noise (Amy's ask: "once dialed
-    /// in, trust the local clock; reject stale adjustments harder"). Tempo is
-    /// still adopted even when deadbanded — inside the band the phasor already
-    /// IS the local clock, exact feedforward is free and keeps it that way.
+    /// Phase-error deadband (beats): within this band no phase step is applied
+    /// (tempo still adopts).
     phase_deadband: f64,
-    /// EMA-smoothed magnitude of the raw phase error each `observe` sees — the
-    /// health signal (mirrors `clockin.rs::ClockEstimator::residual_ns`): near
-    /// zero once locked, shrinking across a persistent offset, otherwise a
-    /// standing nonzero floor (the tuning loop for `phase_deadband`).
+    /// EMA-smoothed magnitude of raw phase error observed by `observe`.
     residual: f64,
 }
 
-/// One `observe` call's report — what happened to the phasor, for the
-/// telemetry rider (Slice 4) and for tests. Not `#[must_use]`: most callers
-/// (the two production consumers, most tests here) only care about the
-/// phasor's resulting state and are free to ignore it.
+/// Telemetry report from [`LocalBeat::observe`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Slew {
-    /// The raw phase error (beats) this reference reported, BEFORE the
-    /// deadband/step decision — positive = the phasor was behind.
+    /// Raw phase error (beats) before deadband/clamping; positive = phasor behind.
     pub error_beats: f64,
-    /// The step actually applied to `ref_beat`. `0.0` when deadbanded.
+    /// Step actually applied to `ref_beat` (`0.0` when deadbanded).
     pub step_beats: f64,
-    /// Whether `|error_beats|` fell at-or-inside `phase_deadband` (so
-    /// `step_beats == 0.0` and position held the free-run line).
     pub deadbanded: bool,
-    /// The EMA residual AFTER folding this observation in — see
-    /// [`LocalBeat::residual_beats`].
     pub residual_beats: f64,
 }
 
 impl LocalBeat {
-    /// Default: correct 20% of the phase error per reference, never more than a
-    /// one-beat step (startup uses [`new`](Self::new), which locks fully).
     const DEFAULT_PHASE_GAIN: f64 = 0.20;
     const DEFAULT_MAX_STEP: f64 = 1.0;
-    /// Default deadband (beats) — ≈10 ms at 120 BPM. Amy-tunable: the phasor
-    /// slew metrics (Slice 4) are the empirical loop that dials this in from
-    /// what's actually observed on the wire, not a guess held forever.
+    /// Default deadband (beats), ~10 ms at 120 BPM.
     const DEFAULT_PHASE_DEADBAND: f64 = 0.02;
-    /// EMA weight for the residual health signal. Matches `clockin.rs`'s
-    /// scale of "smooth over roughly a handful of observations" rather than
-    /// reacting to any single one.
     const RESIDUAL_EMA_ALPHA: f64 = 0.25;
 
     /// Anchor a fresh phasor on its first reference (an instant lock — startup
@@ -510,7 +425,7 @@ mod tests {
         assert!(prev_error < 0.05, "converged close, residual {prev_error}");
     }
 
-    // ── Slice 3 (phase-align): the deadband + disposition ladder ────────────
+    // ── Deadband and disposition ladder ─────────────────────────────────────
 
     #[test]
     fn deadband_holds_position_under_small_jitter() {

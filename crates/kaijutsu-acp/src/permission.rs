@@ -1,78 +1,18 @@
 //! `session/request_permission` — answering approval-ledger asks from ACP.
 //!
-//! `HookAction::Ask` (and `shell_write`'s gate) leave a durable row in the
-//! approval ledger and wait; this module is the ACP side of answering one.
-//! The ledger is the record of an answer: a decision goes to the kernel as
-//! a typed call with no context, and authors no block in any transcript.
-//! See `docs/gate-resume.md`.
+//! [`start_permission_pump`] watches `ActorHandle::ledger` and the session registry,
+//! offering asks whose reviewer matches this connection's principal via
+//! `session/request_permission`, and withdrawing prompts with `$/cancel_request`
+//! if resolved elsewhere or reassigned.
 //!
-//! The client actor keeps the open asks current (`ActorHandle::ledger`).
-//! What is ACP-only here is deciding *whether this bridge is the one to
-//! answer* an ask, and the `session/request_permission` call/response
-//! mapping.
+//! There is no ask-level timeout: unanswered asks stay pending until decided or
+//! cancelled. [`REQUEST_PERMISSION_TIMEOUT`] bounds only a single outgoing RPC so
+//! a wedged client cannot stall a pump task; timed-out or failed prompts re-offer
+//! after [`REOFFER_AFTER`]. Only explicit client answers (or prompt cancellation,
+//! recorded as [`AskVerdict::PromptCancelled`]) write to the ledger.
 //!
-//! # Shape
-//!
-//! 1. [`start_permission_pump`] watches the actor's [`LedgerState`] and the
-//!    session registry's binds.
-//! 2. On each change, [`diff_open`] compares the open asks with the prompts
-//!    this pump has raised. An ask is ours to raise when this connection's
-//!    principal is its reviewer ([`AskSummary::answerable_by`]).
-//! 3. Each new ask is routed to the session bound to its context, or to any
-//!    session of this connection, and its round trip is spawned
-//!    (`cx.spawn`): a `session/request_permission` call to the client, and
-//!    on an explicit answer, `ActorHandle::decide_ask`. The request names
-//!    the model's tool call that raised the ask, after the session has
-//!    announced it.
-//! 4. When a raised ask stops being ours to answer (another surface
-//!    answered it, it was cancelled or expired, or it was reassigned), the
-//!    pump withdraws its prompt: the outgoing request is cancelled with
-//!    `$/cancel_request` and nothing is recorded.
-//!
-//! # The kernel is the authority, and nothing expires
-//!
-//! There is no `PERMISSION_ASK_TIMEOUT` budget owned by this module, and
-//! there is no kernel-side one either: the gate records an ask and returns,
-//! and an unanswered ask stays answerable indefinitely
-//! (`docs/gate-resume.md`). An ask this pump offers and nobody answers is
-//! not a leak — it is the open question it looks like until its reviewer
-//! decides or it is explicitly abandoned. [`REQUEST_PERMISSION_TIMEOUT`]
-//! bounds only one outgoing `session/request_permission` call, so a wedged
-//! ACP client (stdio never reads the request) cannot leave one of this
-//! pump's spawned tasks parked forever. When a request times out, the same
-//! task offers the ask again until it is answered or withdrawn: a model
-//! turn may be holding on it (`docs/gate-resume.md`, "The turn holds").
-//! Answering late still works; there is no deadline to beat.
-//!
-//! Only an explicit answer records a verdict. A timed-out request, a
-//! transport error, or an option this bridge never offered leaves the ask
-//! pending. A cancelled prompt is an answer: it records
-//! [`AskVerdict::PromptCancelled`], a denial.
-//!
-//! The pump confirms each ask in the ledger before prompting. An ask the
-//! ledger does not have is not offered. A ledger read that fails does not
-//! withhold the ask: the request names the ask instead of its tool call.
-//!
-//! A round trip that ends with no answer reaching the ledger (the ledger
-//! has no such ask, the prompt failed, an unplaceable option, or
-//! the answer call failed) releases its ask after [`REOFFER_AFTER`], and
-//! the pump offers it again if it is still ours. A failure that repeats
-//! re-offers at that pace.
-//!
-//! # Racing is fine and expected
-//!
-//! A reviewer can answer the same ask from a shell or another client while
-//! this pump's prompt is on the client's screen. The ledger's claim makes
-//! exactly one answerer win; the loser gets
-//! [`AskAnswerFailureKind::AlreadyAnswered`]. Usually the push arrives first
-//! and the prompt is withdrawn; when the client answered before it did, the
-//! client is told the answer did not apply.
-//!
-//! # Not ours to answer
-//!
-//! A lead may review a coder context without an ACP session attached to that
-//! coder. The request uses an existing ACP session for the same reviewer;
-//! an ask with another reviewer stays pending for that reviewer.
+//! If a reviewer answers the same ask from another surface simultaneously, the
+//! ledger's claim arbitrates and the loser gets [`AskAnswerFailureKind::AlreadyAnswered`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -129,9 +69,7 @@ fn notify_decision_failure(cx: &ConnectionTo<Client>, session_id: &SessionId, me
 /// a test harness reading the agent's stderr knows the ledger has it.
 pub const ASK_ANSWER_LOGGED: &str = "ask_answer=";
 
-/// Bound on one outgoing `session/request_permission` call — NOT a budget
-/// for the ledger ask itself (see module docs, "The kernel is the
-/// authority, and nothing expires").
+/// Bound on one outgoing `session/request_permission` call (not a timeout on the ask itself).
 pub const REQUEST_PERMISSION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a request waits for its session to announce the tool call it

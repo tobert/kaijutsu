@@ -1,33 +1,12 @@
-//! Block → ACP `session/update` translation.
+//! Pure `BlockSnapshot` → ACP `session/update` translation.
 //!
-//! This is the mapping layer proper, and it is deliberately **pure**: it takes
-//! `BlockSnapshot`s (whatever the kernel currently says a block is) and returns
-//! the `SessionUpdate`s the ACP client has not been told about yet. No RPC, no
-//! I/O, no clock — so it is unit-testable without a kernel, which is where the
-//! tests for this crate live.
+//! Diffs incoming block snapshots against per-block high-water marks so
+//! re-observing unchanged blocks is idempotent across history replay and
+//! mirror rehydration.
 //!
-//! ## Why "observe a snapshot" rather than "translate a change"
-//!
-//! The pump keeps a `kaijutsu_client::ContextMirror` (docs/change-feed.md): it
-//! applies each delivery's already-classified `ContextChange`s —
-//! `textAppended` carries a suffix, `textReplaced` carries the full content,
-//! never an opaque storage-engine op — and maintains document order for free. This type
-//! does not react to those changes directly, though; the pump hands it the
-//! block's CURRENT snapshot after a delivery lands, and this type diffs that
-//! against a per-block high-water mark of what it already emitted. That keeps
-//! the translation naturally idempotent — observing an unchanged block twice
-//! yields no updates — which also covers replaying history on `session/load`
-//! and rehydrating after `FeedEvent::Resubscribed`/`Terminated` with the same
-//! code path.
-//!
-//! ## Create + patch
-//!
-//! ACP's `tool_call` / `tool_call_update` pair is a create-then-patch shape,
-//! which is exactly `BlockInserted` followed by `BlockStatusChanged` /
-//! `BlockOutputChanged`. `ToolCall` blocks announce once and patch after;
-//! `ToolResult` blocks patch the ToolCall they point at (`tool_call_id`)
-//! rather than opening a second ACP tool call — one kj call/result pair is one
-//! ACP tool call.
+//! ACP `tool_call` / `tool_call_update` maps onto create-then-patch: `ToolCall`
+//! announces once and patches thereafter; `ToolResult` patches the `ToolCall`
+//! it references via `tool_call_id`.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -142,70 +121,26 @@ pub fn tool_call_id(block: BlockId) -> ToolCallId {
 #[derive(Debug)]
 pub struct UpdateMapper {
     session_id: SessionId,
-    /// High-water mark of `content` already emitted, per block — length AND
-    /// a hash of exactly that emitted prefix (chars, not bytes: a chunk
-    /// boundary that lands mid-codepoint is a corrupted frame).
-    ///
-    /// A length alone cannot tell "the kernel appended" from "the kernel
-    /// spliced/edited/replaced text at or before the mark" — those look
-    /// identical if the new length happens to be `>=` the old one, and
-    /// `skip(seen)` on the latter hands the client a suffix that, appended
-    /// to what it already has, produces a corrupted string (see
-    /// [`Self::take_delta`]'s doc comment for the exact failure shape). The
-    /// hash is what lets [`Self::take_delta`] verify `content[..len]` is
-    /// still the text already emitted before trusting anything past it —
-    /// without keeping a full copy of (potentially large) block text per
-    /// block in this map.
+    /// High-water mark of emitted content per block (char length + prefix hash).
+    /// The hash detects mid-block splices/rewrites at or before the mark so
+    /// [`Self::take_delta`] refuses to emit a corrupted suffix.
     emitted: HashMap<BlockId, EmitMark>,
-    /// Tool calls whose ACP `tool_call` create has gone out; subsequent
-    /// observations patch instead of re-announcing.
     announced: HashSet<BlockId>,
-    /// Last status pushed per tool call, so an unchanged status does not
-    /// generate a redundant patch on every text op.
     tool_status: HashMap<BlockId, ToolCallStatus>,
-    /// Blocks this bridge authored itself (the prompt we just submitted). We
-    /// suppress the echo so the client does not render its own message twice —
-    /// but only for *our* writes. A sibling human typing into the same context
-    /// from the desktop app still comes through as a `user_message_chunk`,
-    /// which is the crosstalk-as-feature stance, not an accident.
+    /// Blocks authored by this bridge (echo suppressed; sibling writes still stream).
     suppressed: HashSet<BlockId>,
-    /// Armed before a `submit_input`, disarmed by the next unseen user block.
-    ///
-    /// We cannot suppress by block id: `submit_input` only tells us the id
-    /// *after* it returns, and the pump can have already streamed the echo by
-    /// then. Arming before the write closes that race. The cost is a narrow
-    /// window in which a sibling's message could be eaten instead of ours —
-    /// accepted for the prototype, and noted in docs/acp.md.
+    /// Armed before `submit_input` and disarmed by the next unseen user block,
+    /// closing the race where the pump streams the echo before `submit_input` returns.
     armed: bool,
-    /// Per-Task-block high-water mark: `(content, task_status)` last seen.
-    /// This is the mapper's half of the plan story — cheap, per-block
-    /// "did this change" detection, mirroring `emitted`/`tool_status` for
-    /// every other kind. See [`Self::note_task`].
+    /// Per-Task-block `(content, task_status)` high-water mark.
     task_marks: HashMap<BlockId, (String, TaskStatus)>,
-    /// The plan last actually emitted to the client — or silently
-    /// established as a baseline by [`Self::baseline_plan`]. The ONE place
-    /// plan-level dedup lives: [`Self::build_plan`] diffs against this, so a
-    /// rebuild that produces byte-for-byte the same entries (a resync sweep
-    /// over unchanged tasks, a duplicate event) emits nothing — the same
-    /// "identical re-observation is silent" contract `observe()` gives every
-    /// other block kind.
+    /// Last emitted (or baselined) plan entries for dedup.
     last_plan: Option<Vec<PlanEntry>>,
-    /// `(used, size)` last actually emitted (or silently baselined by
-    /// [`Self::baseline_usage`]) — the usage gauge's half of the same
-    /// "identical re-observation is silent" contract `last_plan` gives the
-    /// plan. See [`Self::build_usage`].
+    /// Last emitted (or baselined) `(used, size)` for dedup.
     last_usage: Option<(u64, u64)>,
 }
 
-/// A block's streaming high-water mark: how many chars of its content have
-/// been emitted, plus a hash of exactly those chars. See the `emitted` field
-/// doc on [`UpdateMapper`] for why both are needed.
-///
-/// `DefaultHasher` (SipHash-1-3) is not adversarial-proof, but nothing here
-/// needs it to be: kaijutsu treats every writer as a cooperating player, not
-/// an attacker (`CLAUDE.md` "Shared trust, crosstalk-as-feature") — this only
-/// has to catch an honest non-append mutation (a splice, an edit, a resync
-/// rebuild), never resist a deliberate forgery.
+/// Streaming high-water mark: emitted char count and SipHash of that prefix.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct EmitMark {
     len: usize,
@@ -358,37 +293,9 @@ impl UpdateMapper {
         self.last_plan = Some(task_plan_entries(blocks));
     }
 
-    /// Rebuild the context-window usage gauge from the kernel's current
-    /// [`ContextInfo`], or `None` when nothing should be sent: either the
-    /// window is unknown, or the figure is byte-for-byte what was last
-    /// emitted (the same "identical re-observation is silent" contract
-    /// [`Self::build_plan`] gives the plan).
-    ///
-    /// **The constraint this method exists to honor** (docs/acp.md hunk 4,
-    /// `CLAUDE.md` "never fabricate a zero"): `size` comes straight from
-    /// `ContextInfo::context_window`, which the kernel already resolves to
-    /// `None` — never a guessed denominator — when the model's context
-    /// window is unconfigured
-    /// (`kaijutsu_kernel::kernel_db::context_used_pct`'s doc comment is the
-    /// canonical statement of this). A `Some(0)` window is treated the same
-    /// as unknown, mirroring that helper's own guard against a zero
-    /// denominator (it would divide into `NaN`/`+Inf`, not "unknown"). When
-    /// the window is unknown, this returns `None` and the caller sends
-    /// nothing — ACP has no wire shape for "unknown usage", so silence is
-    /// the honest choice, not a sentinel value dressed up as one.
-    ///
-    /// `used` is the LAST completed call's fill (`ContextUsageRow` is a
-    /// snapshot, never a running total — see its doc comment), not
-    /// cumulative session usage. ACP v1's *only* cumulative-cost shape,
-    /// `PromptResponse.usage: Option<Usage>` with its
-    /// `total_tokens`/`input_tokens`/`output_tokens` fields described as
-    /// sums "across session", sits behind the `unstable_end_turn_token_usage`
-    /// Cargo feature (off in this build, and off deliberately — docs/acp.md
-    /// "Version stance": only stable v1). We do not track a cumulative
-    /// counter kernel-side, so there is nothing honest to fill it with even
-    /// if the feature were on. `UsageUpdate.cost` is left unset for the
-    /// identical reason: no cumulative dollar figure exists to report, and
-    /// inventing one would be exactly the fabrication this hunk refuses.
+    /// Rebuild the context-window usage gauge from `info`, returning `None` if
+    /// the window is unknown/zero or `(used, window)` is unchanged.
+    /// `UsageUpdate.cost` is omitted (no cumulative dollar counter exists).
     pub fn build_usage(&mut self, info: &ContextInfo) -> Option<SessionUpdate> {
         let window = info.context_window.filter(|&w| w > 0)?;
         let used = info.context_used_tokens.unwrap_or(0);
@@ -570,19 +477,9 @@ impl UpdateMapper {
             .unwrap_or_default()
     }
 
-    /// Whether every message-lane block in `blocks` has been fully emitted
-    /// to this client — the turn-end settle check.
-    ///
-    /// Turn events and block events ride separate ordered lanes since the
-    /// FlowBus rework, so `TurnCompleted` can reach the bridge while the
-    /// final text chunks are still in flight on the block lane. Answering
-    /// `session/prompt` at that instant makes the client finalize its
-    /// message widget and the tail lands after the window closed — a
-    /// truncated final report (first live hit 2026-08-05, toad). The prompt
-    /// handler polls this against the kernel's current snapshot before
-    /// responding. Message blocks and tool calls with their results gate
-    /// it, since those are what a client renders inside the prompt's
-    /// lifetime.
+    /// Whether every message-lane block and tool call/result in `blocks` has
+    /// been emitted to this client (used to avoid resolving `session/prompt`
+    /// while `TurnCompleted` has outrun block-lane chunks).
     pub fn caught_up_with(&self, blocks: &[BlockSnapshot]) -> bool {
         self.first_undelivered(blocks).is_none()
     }
@@ -632,40 +529,12 @@ impl UpdateMapper {
         })
     }
 
-    /// The not-yet-emitted suffix of a block's content, advancing the mark.
-    /// `None` when there is nothing safe to emit.
+    /// Return the not-yet-emitted suffix of `block.content` and advance the mark.
     ///
-    /// ACP's message-chunk lanes (`user_message_chunk` / `agent_message_chunk`
-    /// / `agent_thought_chunk`, and the `content` this method's callers hand
-    /// to `AgentMessageChunk`/`AgentThoughtChunk`/`UserMessageChunk`) are pure
-    /// **append** streams from the client's perspective — `SessionUpdate` (ACP
-    /// v1, `agent-client-protocol-schema` crate) has no variant that replaces
-    /// or resets already-delivered text, only ones that append more of it. A
-    /// client is expected to concatenate every chunk it receives for a
-    /// message onto what it already has.
-    ///
-    /// kaijutsu's block content is not append-only, though: `block_splice`,
-    /// `block_edit`, `kj block edit`, a kaish VFS write, and `apply_ops` can
-    /// all rewrite a block's content anywhere, not just its tail. A
-    /// count-only high-water mark cannot tell "the tail grew" from "the
-    /// content was rewritten to something that happens to be the same length
-    /// or longer" — and blindly `skip`-ping to the old count in the latter
-    /// case hands the client a suffix that, appended to its stale copy,
-    /// produces text that never existed in the block. Example: local "abcdef"
-    /// (seen=6), kernel splices "X" at offset 0 → "Xabcdef" (total=7);
-    /// `skip(6)` yields "f", and the client renders "abcdeff". Silent
-    /// corruption, not cosmetic drift.
-    ///
-    /// So this only ever emits a delta when it can prove the previously
-    /// emitted prefix is *still* a prefix of the current content (verified by
-    /// [`prefix_hash`], not by re-storing the full prefix — these are
-    /// conversation blocks and can be large). Otherwise — a shrink, or a
-    /// same-or-greater-length divergence — there is nothing ACP lets us say
-    /// that would correct what the client already rendered, so we say nothing
-    /// and log loudly instead of fabricating a wrong suffix. The client is
-    /// left holding stale text for that block until a full `session/load`
-    /// replay or a fresh session picks it up; that is a known, visible gap,
-    /// not a silent one (docs/acp.md has the write-up).
+    /// ACP message-chunk streams are append-only, whereas kaijutsu blocks can be
+    /// edited anywhere. We verify `prefix_hash(content, mark.len) == mark.hash`
+    /// before emitting; if the block shrank or diverged before the mark, we log
+    /// loudly and return `None` rather than emitting a corrupted suffix.
     fn take_delta(&mut self, block: &BlockSnapshot) -> Option<String> {
         match self.classify_delta(block) {
             DeltaOutcome::Delta(d) => Some(d),
@@ -778,27 +647,11 @@ fn task_status_to_plan_status(status: TaskStatus) -> Option<PlanEntryStatus> {
 /// on `content` instead of being dropped.
 const SUBTASK_PREFIX: &str = "↳ ";
 
-/// Build the ACP plan entries for the CURRENT state of every Task block in
-/// `blocks`. `blocks` MUST be in document order (`ContextMirror::blocks()`) —
-/// a raw `BTreeMap`/id-keyed iteration is principal-major and would scramble
-/// both subtask nesting and plan order.
+/// Build ACP plan entries from `blocks` (must be in document order).
 ///
-/// Semantics (docs/acp.md "Task → plan" has the full writeup):
-/// - **Cancelled tasks are omitted.** ACP's plan is "what the agent intends
-///   to do"; a cancelled task is a groom decision to do nothing further, so
-///   showing it as a permanently-unchecked entry would misrepresent intent
-///   rather than convey it. `PlanEntryStatus` has no fourth state to be
-///   honest about it in-line either way.
-/// - **Subtasks flatten** via a pre-order DFS over the `parent_id` DAG
-///   (parent, then each child and its own descendants, before the next
-///   sibling), nesting rendered as `SUBTASK_PREFIX` repeated once per level
-///   on `content`. A Task whose `parent_id` doesn't name another *Task*
-///   block in this set (`None`, or pointing at a non-Task block) is treated
-///   as a root — defensive, since nothing in `builtin.tasks` promises
-///   `parent_id` only ever points at another task.
-/// - **Priority defaults to `Medium`** for every entry — kaijutsu Task
-///   blocks carry no priority field (docs/tasks.md "Deferred"); this is
-///   ACP's required-field filler, not a real signal.
+/// Cancelled tasks are omitted; subtasks flatten via pre-order DFS over
+/// `parent_id` with [`SUBTASK_PREFIX`] per nesting level; priority defaults
+/// to `Medium` since kaijutsu Task blocks carry no priority field.
 fn task_plan_entries(blocks: &[BlockSnapshot]) -> Vec<PlanEntry> {
     let task_ids: HashSet<BlockId> = blocks
         .iter()
@@ -1019,12 +872,7 @@ mod tests {
         }
     }
 
-    /// The test this hunk most needs: an unknown context window must never
-    /// be papered over with a fabricated denominator or percentage. ACP has
-    /// no wire shape for "unknown usage" (`UsageUpdate.size` is a required
-    /// `u64`, not `Option<u64>`), so the only honest behavior is to send
-    /// nothing at all — never a guessed `size`, never a `0` standing in for
-    /// "I don't know" (CLAUDE.md "never fabricate a zero").
+    /// An unknown context window emits no `UsageUpdate` (never a fabricated denominator).
     #[test]
     fn build_usage_emits_nothing_when_the_context_window_is_unknown() {
         let mut m = mapper();
@@ -1623,12 +1471,7 @@ mod tests {
         assert!(matches!(out[0], SessionUpdate::ToolCallUpdate(_)));
     }
 
-    /// The resync catch-up contract (first live victim 2026-08-05: a FlowBus
-    /// lag mid-turn ate the final report text; the old reset+mark_seen
-    /// re-pegged silently and the answer never reached toad): marks survive
-    /// the resync, so a full observe() sweep of the rebuilt doc emits ONLY
-    /// each block's unseen tail — never a duplicate of what was already
-    /// delivered, never a re-announce of a known tool call.
+    /// Marks survive mirror resync so a full `observe()` sweep emits only unseen tails.
     #[test]
     fn resync_sweep_emits_exactly_the_gap() {
         let mut m = mapper();

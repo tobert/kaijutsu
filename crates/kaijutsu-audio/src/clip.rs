@@ -1,48 +1,23 @@
-//! Shape A clip record — placed media on a track (`docs/pcm.md`).
+//! Placed media clip record (`Clip`) and structural/CAS validator.
 //!
-//! A **clip** is a placed media reference: a small, human/model-readable
-//! symbolic record ("play this CAS hash at this offset, at this gain") that a
-//! producer authors as text the same way it authors ABC. The *cell* owns where
-//! in musical time (`Cell.span`); this payload owns *what media and how to
-//! render it*. Bytes never ride the record — `media` is a CAS hash the sink
-//! resolves under the speculation lead.
-//!
-//! This is the first consumer of the clip design (`docs/pcm.md` slice 5b): the
-//! record type + its content-type-keyed validator, pure data and FFI-free (the
-//! sibling of ABC's validator on the decouple-Act-from-ABC axis). The
-//! mime-keyed emit that carries a clip as a [`crate::RenderCue`], the client
-//! prefetch, and the app clip renderer are slice 5c.
+//! A clip cell's timeline span places it in musical time; the clip JSON
+//! names the CAS `media` hash, media `mime`, source offset/length in ms, and gain in dB.
 
 use kaijutsu_cas::{ContentHash, ContentStore};
 use serde::{Deserialize, Serialize};
 
-/// The clip record MIME (`docs/pcm.md` Shape A). A [`crate::RenderCue`]
-/// carrying a clip sets this as its `mime`.
+/// Clip record MIME carried in [`crate::RenderCue`].
 pub const CLIP_MIME: &str = "application/vnd.kaijutsu.clip+json";
 
-/// The clip record version this build writes and accepts. Per the OTIO lesson
-/// the version is per-record; a bump is how a breaking field lands (growth that
-/// doesn't break goes in [`Clip::ext`]).
+/// Clip record schema version.
 pub const CLIP_VERSION: u32 = 1;
 
-/// A Shape A clip record (`docs/pcm.md`). A small JSON object models author
-/// as text; `serde` round-trips it, kaish `jq`s it, and the app can render it
-/// as plain text until a clip renderer exists.
-///
-/// Milliseconds are the media-internal time domain (integer — source range is
-/// wall-time, not musical; floats would invite fuzz). `gain_db` is dB, not
-/// linear (`0.0` == unity). Tempo changes move *where* the clip starts in wall
-/// time (the `Tick` anchor follows the beat) but never its internal playback
-/// rate — no stretch/repitch in v1 (the `stretch` field name is reserved for
-/// Shape B). See `docs/pcm.md` for the full rationale.
+/// Placed media clip record. Media offsets are integer milliseconds; `gain_db`
+/// is dB (`0.0` = unity); no tempo stretch/repitch in v1.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Clip {
-    /// Record version (per-record, OTIO-style). Must equal [`CLIP_VERSION`].
     pub v: u32,
-    /// The sample bytes, in CAS. REQUIRED. Note this is a *different* object at
-    /// a different altitude from the cell's own content hash (the cell hashes
-    /// the clip record; the record's `media` hashes the sample) — the two-level
-    /// reference of `docs/pcm.md`.
+    /// Sample bytes in CAS (distinct from the cell's hash of this JSON record).
     pub media: ContentHash,
     /// What the sink decodes (an [`crate::AudioFormatHint`] source, e.g.
     /// `audio/wav`). REQUIRED, non-empty.

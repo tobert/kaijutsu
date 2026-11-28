@@ -1,55 +1,27 @@
-//! `DjCore` — the DJ thread's pure clock + click decision core (`docs/midi.md`
-//! "The DJ thread", "The clock is modal, and transitions are first-class").
+//! `DjCore` — the DJ thread's pure clock, click, and cue-placement state machine.
 //!
-//! HARD RULE: no bevy, no channels, no threads, no ALSA/rodio types in this
-//! file. Every entry point takes an explicit `now: Instant` /
-//! `now_epoch_ns: u64` rather than reading a clock itself, so the whole
-//! ladder — mode transitions AND the click policy — is unit-testable with
-//! hand-picked instants, no schedule, no device, no flakiness. The DJ thread
-//! (`dj::thread`) owns the channels and devices and drives this core; the
-//! core decides clock mode and click timing, and places cues.
-//!
-//! **Two things compose here:**
-//! - The **click policy**: never replay an overdue click (collapse it),
-//!   re-seed a stranded phasor, and on the first call click the next whole
-//!   beat. This is the only copy of the policy.
-//! - The **clock mode machine**: the Wallclock/BeatGrid ladder of
-//!   `docs/midi.md`, with cues placed by wallclock until a phasor is
-//!   anchored. `RefDisposition::Touch` is a liveness signal here: it pushes
-//!   the staleness deadline out and folds nothing into the phasor.
+//! No Bevy, channels, threads, or hardware types; every entry point takes an
+//! explicit `now: Instant` / `now_epoch_ns: u64` for deterministic testing.
+//! Collapses overdue clicks, re-seeds stranded phasors, and transitions between
+//! `Wallclock` and `BeatGrid` (`docs/time.md`).
 
 use std::time::{Duration, Instant};
 
 use kaijutsu_types::ContextId;
 use kaijutsu_audio::{BeatRef, LocalBeat, REF_STALE_MAX, RefDisposition, RenderCue, Slew};
 
-/// How long BeatGrid may free-run on liveness alone — `Touch`-aged references
-/// proving the master is alive without ever correcting phase — before the DJ
-/// stops trusting the phasor (2026-07-18 gemini-pro deliberation, finding 2).
-/// Sustained Touch means every reference is 1–5 s late (persistent pipe
-/// backpressure): the liveness clock stays fresh forever while the phasor
-/// free-runs on its last feedforward tempo, drifting from kernel truth at
-/// crystal-offset rates (~ppm — roughly a millisecond per ten seconds at the
-/// bad end). 10 s caps that drift around the just-audible threshold; the
-/// deadband doctrine ("the local clock is the truth between references")
-/// spans reference *gaps*, not an unbounded correction embargo. Tune from
-/// the `kaijutsu.dj.clock_transition{reason="free_run_cap"}` rate, not vibes.
+/// Max duration BeatGrid may free-run on liveness (`Touch`) alone without a
+/// phase-correcting `Fold` before falling back to `Wallclock`.
 pub const MAX_FREE_RUN: Duration = Duration::from_secs(10);
 
-/// Which timebase the DJ currently places cues/clicks against
-/// (`docs/midi.md` "The clock is modal, and transitions are first-class").
+/// Active timebase for cue placement and clicks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClockMode {
-    /// Anchor state: cue placement by the emission-stamp backdating ladder
-    /// (`audio_sched::effective_deadline` / `midi::backdate_events`); clicks silent — no phasor to click from.
+    /// Cue placement via emission-stamp backdating; clicks silent.
     #[default]
     Wallclock,
-    /// Dialed in: a [`LocalBeat`] phasor is running. Clicks fire at its
-    /// predicted beat time; a cue carrying an onset-beat stamp places
-    /// against the phasor. Held through
-    /// `Touch`-aged references (the free-running deadband doctrine,
-    /// `docs/midi.md` "The one timebase") — only silence past
-    /// [`REF_STALE_MAX`], a flush, or a disconnect drops back out.
+    /// Dialed-in [`LocalBeat`] phasor; drops back on silence past `REF_STALE_MAX`,
+    /// `MAX_FREE_RUN` without a `Fold`, flush, or disconnect.
     BeatGrid,
 }
 
@@ -63,35 +35,18 @@ impl ClockMode {
     }
 }
 
-/// Why a [`ClockMode`] transition happened — the telemetry `reason`
-/// attribute (`kaijutsu.dj.clock_transition`).
+/// Reason for a [`ClockMode`] transition (telemetry `reason` attribute).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransitionReason {
-    /// Wallclock → BeatGrid: a `Fold`-fresh `BeatSync` anchored (or, if
-    /// already in BeatGrid, corrected) the phasor. Only the *anchoring* Fold
-    /// — the one that actually changes `mode` — reports a transition; every
-    /// later Fold while already dialed in is silent (see
-    /// [`DjCore::observe_beat_sync`]'s doc).
+    /// Wallclock → BeatGrid on anchoring `Fold`.
     Fold,
-    /// BeatGrid → Wallclock: the last live reference (`Fold` or `Touch`)
-    /// aged past [`REF_STALE_MAX`] before a fresher one arrived, caught at a
-    /// click-check (`docs/midi.md`: "reference age past `REF_STALE_MAX`
-    /// observed at a tick/click check" — a proactive check, since silence
-    /// alone never *arrives* as an event to react to).
+    /// BeatGrid → Wallclock: last live reference aged past [`REF_STALE_MAX`].
     Stale,
-    /// BeatGrid → Wallclock: a transport flush (`RENDER_FLUSH_MIME`) — the
-    /// take ended, so the phasor and click cursor reset with it (mirrors
-    /// `Metronome::reset`'s flush caller).
+    /// BeatGrid → Wallclock: transport flush (`RENDER_FLUSH_MIME`).
     Flush,
-    /// BeatGrid → Wallclock: the connection dropped (kernel restart/crash/
-    /// network) — mirrors `Metronome::halt_on_connection_loss`: the kernel
-    /// is gone and can send no flush, so this is a separate trigger.
+    /// BeatGrid → Wallclock: kernel connection lost.
     Disconnect,
-    /// BeatGrid → Wallclock: liveness stayed fresh but no `Fold` corrected
-    /// the phasor for [`MAX_FREE_RUN`] — sustained `Touch` under persistent
-    /// pipe backpressure would otherwise keep an uncorrected, drifting
-    /// phasor trusted forever (see `MAX_FREE_RUN`'s doc). Caught at the same
-    /// proactive click-check site as `Stale`.
+    /// BeatGrid → Wallclock: [`MAX_FREE_RUN`] elapsed without a `Fold`.
     FreeRunCap,
 }
 
@@ -108,49 +63,24 @@ impl TransitionReason {
     }
 }
 
-/// A [`ClockMode`] change the caller should feed to telemetry
-/// (`kaijutsu_telemetry::record_dj_clock_transition`) — see `docs/midi.md`
-/// "Every transition emits telemetry." Pure report, no side effect: `DjCore`
-/// applies the mode change itself and hands this out for the CALLER to
-/// record (same stance as `Slew`/`record_phasor_slew` — pure cores return
-/// report data, the caller records telemetry).
+/// Pure report of a [`ClockMode`] change for the caller to record in telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClockTransition {
     pub to: ClockMode,
     pub reason: TransitionReason,
 }
 
-/// One `reset_clock()`-driven fallback's report: the resulting
-/// [`ClockTransition`] (mirrors `ClockTransition`'s own report-not-side-effect
-/// stance) PLUS how many buffered cues (`DjCore::pending_cues`) were dropped
-/// with it. `on_flush`/`on_disconnect` return this directly. `settle`
-/// returns it too, and each caller of `settle` (`due_clicks`, `due_cues`,
-/// `decide_placement`) passes the count on, so the call that drops the cues
-/// is the one that reports them.
-///
-/// A beat-grid cue orphaned by a mode fallback (stale / flush / disconnect /
-/// free-run-cap) before its onset beat arrives is dropped silently,
-/// telemetry-counted via this field — never rescued onto the wallclock
-/// ladder (confirmed with Amy: mirrors flush's existing "drop pending,
-/// silence live" semantics; a resurrected cue could otherwise sound in the
-/// wrong position relative to whatever's already playing).
+/// Report from a `reset_clock()` fallback; orphaned `pending_cues` are dropped
+/// and counted rather than rescued onto the wallclock ladder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClockFallback {
     pub transition: Option<ClockTransition>,
     pub dropped_cues: usize,
 }
 
-/// Click sound + gate config, resolved from the per-client `metronome.toml`
-/// — a plain host file under the client config tree, written through the
-/// file tools (`docs/config-namespace.md`) — and applied via
-/// `DjCtl::MetronomeConfig` (`dj::thread::forward_metronome_config_to_dj`).
-/// The shipped default is validated against `assets/defaults/metronome.toml`
-/// by `config_parses_the_shipped_default_and_fills_partials` below.
-///
-/// The click is a *pitched* note on a dedicated channel, not a drum: GM
-/// channel-9 percussion is silent under game soundfonts (the FF4 one on
-/// zorak), so `dj::midi::MidiSink::click_at` gates a melodic note instead.
-/// C6 (84) reads as a crisp tick.
+/// Click sound + gate config from `metronome.toml`.
+/// Uses a pitched note on a dedicated channel (GM channel 9 percussion is silent
+/// on some soundfonts).
 #[derive(serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct MetronomeConfig {
@@ -202,13 +132,7 @@ pub struct DueClicks {
     pub dropped_cues: usize,
 }
 
-/// [`DjCore::decide_placement`]'s verdict for one incoming [`RenderCue`]:
-/// dispatch through the wallclock backdating ladder right now, or hold it
-/// until its onset beat enters the click horizon. `Copy`, nothing owned — the
-/// decision only needs to peek at `cue.onset_beat`; the caller (not
-/// `DjCore`), not this type, moves the actual owned cue wherever it needs to
-/// go next (`docs/midi.md` "The DJ thread", allocation posture: only the
-/// `f64` beat coordinate rides this enum, never the cue itself).
+/// [`DjCore::decide_placement`] verdict: dispatch now via wallclock or hold until onset beat.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CuePlacement {
     /// Dispatch now through the existing wallclock ladder — either no phasor
@@ -246,12 +170,7 @@ pub struct DueCue {
     pub offset: Duration,
 }
 
-/// Pre-reserved [`DjCore::pending_cues`] capacity — sized for "a handful of
-/// cues clustered inside one click-horizon window," the realistic
-/// steady-state population, so the buffer doesn't have to walk the default
-/// `Vec` 0→1→2→4→8 reallocation stair-step as cues arrive (Amy, 2026-07-18:
-/// "allocationless or at least allocation-conscious, not wasteful" —
-/// `docs/midi.md` "The DJ thread", allocation posture).
+/// Pre-reserved capacity for [`DjCore::pending_cues`].
 const PENDING_CUES_CAPACITY: usize = 8;
 
 /// The DJ thread's pure clock + click state machine.
@@ -340,15 +259,8 @@ impl DjCore {
         }
     }
 
-    /// Reset the phasor + click cursor + liveness clock — ported from
-    /// `Metronome::reset`, plus `last_ref_at` (the field `Metronome` doesn't
-    /// have, since it has no liveness clock to clear) — plus `pending_cues`
-    /// (the buffered-cue analog `Metronome` never had a notion of at all).
-    /// Returns how many buffered cues were dropped, for the caller
-    /// ([`Self::exit_beat_grid`]) to report onward via [`ClockFallback`].
-    /// `.clear()`, not reassigning a fresh `Vec` — keeps `pending_cues`'
-    /// pre-reserved capacity across the whole DJ thread's run (allocation
-    /// posture, `docs/midi.md` "The DJ thread").
+    /// Reset phasor, click cursor, and liveness clocks, clearing `pending_cues`
+    /// in place to preserve its pre-reserved capacity.
     fn reset_clock(&mut self) -> usize {
         self.beat = None;
         self.next_beat = None;
@@ -388,25 +300,8 @@ impl DjCore {
         }
     }
 
-    /// Ingest one `BeatSync`-carried [`BeatRef`], dispositioned exactly as
-    /// `kaijutsu_audio::BeatRef::disposition` ladders it
-    /// (`docs/midi.md` "The one timebase"):
-    ///
-    /// - **`Fold`** (fresh, age ≤ `REF_FOLD_MAX`, or unstamped): back-dated
-    ///   to its own emission instant and folded into the phasor exactly as
-    ///   `Metronome::observe` does; marks liveness; enters `BeatGrid` if
-    ///   this is the reference that first anchors the phasor (Wallclock →
-    ///   BeatGrid, reason `Fold`) — silent on every subsequent Fold while
-    ///   already dialed in, so telemetry sees one row per anchoring, not one
-    ///   per reference.
-    /// - **`Touch`** (older, but within `REF_STALE_MAX`): marks liveness
-    ///   ONLY — never folds the phasor, never changes `mode`. This is the
-    ///   free-running deadband doctrine made modal: BeatGrid holds through a
-    ///   Touch-aged reference exactly as the phasor itself would free-run
-    ///   through one.
-    /// - **`Drop`** (stale past `REF_STALE_MAX` by its own stamp): a pure
-    ///   no-op — doesn't fold, doesn't mark liveness (an already-ancient
-    ///   packet proves nothing about "is the master still talking").
+    /// Ingest one [`BeatRef`]: `Fold` updates phasor + liveness (entering `BeatGrid`),
+    /// `Touch` updates liveness only, `Drop` is a no-op.
     pub fn observe_beat_sync(
         &mut self,
         beat_ref: BeatRef,
@@ -429,14 +324,7 @@ impl DjCore {
         }
     }
 
-    /// A transport flush (`RENDER_FLUSH_MIME`): stop/pause ended the take, so
-    /// the phasor, click cursor, and any buffered cues reset with it. `now`
-    /// is accepted for symmetry with every other entry point here
-    /// (`docs/midi.md`'s "everything takes an explicit `now`") even though
-    /// the reset itself is time-independent — mirrors `Metronome::reset`'s
-    /// own unconditional semantics. Returns [`ClockFallback`] rather than a
-    /// bare `Option<ClockTransition>` so the caller can also telemetry-count
-    /// any cues dropped with the flush.
+    /// Transport flush (`RENDER_FLUSH_MIME`): resets phasor, cursor, and buffered cues.
     pub fn on_flush(&mut self, now: Instant) -> ClockFallback {
         let _ = now;
         self.exit_beat_grid(TransitionReason::Flush)
@@ -509,14 +397,8 @@ impl DjCore {
         DueClicks { offsets: self.schedule_due(now, horizon), transition: None, dropped_cues: 0 }
     }
 
-    /// The instant at which BeatGrid would fall back to Wallclock if no
-    /// further reference arrived — `min(last_ref_at + REF_STALE_MAX,
-    /// last_fold_at + MAX_FREE_RUN)`; `None` while not in BeatGrid (nothing
-    /// to fall back from). The thread bounds its `select!` sleep by this
-    /// (2026-07-18 deliberation, finding 5: with the staleness check living
-    /// inside `due_clicks`, a slow tempo would otherwise leave the mode
-    /// machine on a dead grid — placing cues against it, stamping telemetry
-    /// late — until the next click happened to wake the loop).
+    /// Earliest instant at which `BeatGrid` will fall back to `Wallclock` if no
+    /// reference arrives (`min(last_ref_at + REF_STALE_MAX, last_fold_at + MAX_FREE_RUN)`).
     pub fn next_stale_deadline(&self) -> Option<Instant> {
         if self.mode != ClockMode::BeatGrid {
             return None;
@@ -585,17 +467,7 @@ impl DjCore {
     /// next not-yet-scheduled beat ENTERS the pre-schedule horizon
     /// (`beat_instant − horizon`, clamped to `now`), or `None` while no
     /// phasor is running (nothing to wake for; the thread's `select!` then
-    /// waits only on its other arms).
-    ///
-    /// The horizon lead is the point (2026-07-18 deliberation, finding 3 +
-    /// lead's confirmation): waking AT the beat would hand `due_clicks` an
-    /// offset of ~zero, scheduling the click into ALSA with no lead at all —
-    /// exactly the dispatch-jitter exposure pre-scheduling exists to remove
-    /// (`SCHEDULE_HORIZON`'s doc: "a beat is always queued *before* it
-    /// sounds"). The old metronome got its lead for free by running every
-    /// frame; a sleeping thread has to aim ahead deliberately. Waking as the
-    /// beat crosses into the horizon hands `due_clicks` an offset of
-    /// ~`horizon`, restoring the old path's full lead.
+    /// Next wake time leading the next beat by `horizon` so `due_clicks` gets full lead.
     pub fn next_wake(&self, now: Instant, horizon: Duration) -> Option<Instant> {
         let beat = self.beat.as_ref()?;
         let tempo = beat.tempo_bps();
@@ -610,20 +482,8 @@ impl DjCore {
         Some(now + Duration::from_secs_f64(secs))
     }
 
-    /// Decide how to place one incoming [`RenderCue`]: dispatch immediately
-    /// through the wallclock ladder, or buffer it against the phasor.
-    /// [`Self::settle`] runs FIRST — a cue arriving while `mode` is nominally
-    /// `BeatGrid` but has actually gone stale/free-run-capped atomically sees
-    /// the settled (post-fallback) mode, never a false `Buffer` against a
-    /// clock this same call just declared untrusted. `&RenderCue`, not an
-    /// owned cue — a peek, since the decision only needs `cue.onset_beat`;
-    /// the caller moves the actual cue via [`Self::enqueue_cue`] only on the
-    /// `Buffer` branch (allocation posture, `docs/midi.md` "The DJ thread").
-    ///
-    /// `Buffer(beat)` iff `mode() == BeatGrid && cue.onset_beat.is_some()`;
-    /// `Immediate` otherwise — including a directive cue (`onset_beat: None`)
-    /// arriving while dialed in, which must always cut through regardless of
-    /// clock mode (flush/prepare/play-now have no track/beat association).
+    /// Settle the clock mode, then place `cue`: `Buffer(beat)` in `BeatGrid` when
+    /// `cue.onset_beat.is_some()`, else `Immediate`.
     pub fn decide_placement(&mut self, cue: &RenderCue, now: Instant) -> (CuePlacement, ClockFallback) {
         let fallback = self.settle(now);
         let placement = match cue.onset_beat {
@@ -643,32 +503,9 @@ impl DjCore {
         self.pending_cues.push((beat, context_id, cue));
     }
 
-    /// Cues ready to fire within `horizon` of `now` — the cue-placement
-    /// analog of [`Self::due_clicks`]. [`Self::settle`] runs first: if it
-    /// falls back, every buffered cue is dropped with it (reported via
-    /// `dropped_cues`) and `due` is empty — mirrors `DueClicks`'s own
-    /// "transition implies nothing scheduled" shape.
-    ///
-    /// Otherwise partitions `pending_cues` by predicted-instant-within-
-    /// `horizon`, using the exact `(beat − cur_position) / tempo_bps` math
-    /// [`Self::schedule_due`]/[`Self::next_wake`] already use. **Partitions
-    /// in place with `swap_remove`** (walk by index, `swap_remove` each due
-    /// entry into the output, leave the rest) rather than
-    /// `Vec::partition`/`retain`-plus-collect — the latter would allocate
-    /// two fresh `Vec`s every call and reset `pending_cues`' pre-reserved
-    /// capacity; `swap_remove` never reallocates it (allocation posture,
-    /// `docs/midi.md` "The DJ thread").
-    ///
-    /// An overdue cue (predicted instant already past) still fires, clamped
-    /// to `offset: Duration::ZERO` — the same "missed collapses to one
-    /// immediate action, never silently dropped just for being late" policy
-    /// [`Self::schedule_due`]'s click logic already applies; there's no
-    /// reason for cues to invent a different one. While `self.beat` is
-    /// `None` (no phasor — shouldn't normally happen with a non-empty
-    /// `pending_cues`, since cues are only ever buffered while `BeatGrid`,
-    /// but handled defensively rather than assumed) or the phasor's tempo is
-    /// non-positive, nothing is due and nothing is dropped — the cues stay
-    /// buffered for the next call.
+    /// Return buffered cues due within `horizon` of `now` (after running `settle`).
+    /// Partitions `pending_cues` in place via `swap_remove` to keep capacity.
+    /// Overdue cues clamp to `Duration::ZERO`.
     pub fn due_cues(&mut self, now: Instant, horizon: Duration) -> DueCues {
         let fallback = self.settle(now);
         if fallback.transition.is_some() {
@@ -1075,10 +912,7 @@ mod tests {
         assert_eq!(dj.next_wake(Instant::now(), H), None);
     }
 
-    /// The horizon lead (2026-07-18 deliberation finding 3): waking AT the
-    /// beat would schedule the click with ~zero ALSA lead — the wake must
-    /// come as the beat ENTERS the horizon so `due_clicks` hands the sink a
-    /// full-lead offset.
+    /// Wake as the next beat enters the schedule horizon so `due_clicks` gets full lead.
     #[test]
     fn next_wake_leads_the_next_beat_by_the_horizon() {
         let mut dj = DjCore::default();
@@ -1194,12 +1028,8 @@ mod tests {
         assert!(REF_FOLD_MAX < REF_STALE_MAX);
     }
 
-    // ── Cue placement (decide_placement / enqueue_cue / due_cues /
-    // next_cue_wake) — slice 2, docs/midi.md "The DJ thread" ─────────────
+    // ── Cue placement ─────────────────────────────────────────────────────
 
-    /// A `RenderCue` with all fields listed (no `Default` impl, by design —
-    /// see `kaijutsu-audio/src/lib.rs::RenderCue`'s doc), mirroring how
-    /// `dj/thread.rs`'s own test module builds its fixtures.
     fn test_cue(onset_beat: Option<f64>) -> RenderCue {
         RenderCue {
             mime: ABC_MIME.into(),

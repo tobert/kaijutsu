@@ -1,13 +1,8 @@
-//! FFI-free render + capture seam (see `docs/pcm.md` "The seam",
-//! `docs/midi.md` "Render is a wire cue" / M2 "the ear is the sink's twin").
+//! FFI-free render + capture seam (`docs/audio-io.md`, `docs/time.md`).
 //!
-//! Both directions of the app↔kernel media boundary live here as pure data:
-//! `RenderCue` rides kernel→sink (score out), `CaptureBatch` rides ear→kernel
-//! (room in), and `timebase` is the local phasor both sides keep musical time
-//! with. No `alsa`/`pipewire`/`symphonia`, no `tokio`, no kernel-ward crates.
-//! The kernel depends on it for orchestration; hardware emission *and
-//! audition* live in the consuming binaries (`kaijutsu-app`'s Bevy sink + ear
-//! today, an edge-node ALSA agent later).
+//! Pure data types crossing the app↔kernel media boundary: `RenderCue`
+//! (kernel→sink), `CaptureBatch` (ear→kernel), and `timebase` (`LocalBeat`).
+//! No hardware/audio FFI, no `tokio`, no kernel-ward crates.
 
 use kaijutsu_cas::ContentHash;
 use std::time::Duration;
@@ -39,89 +34,39 @@ pub use timebase::{
     REF_FOLD_MAX, REF_STALE_MAX, STAMP_FUTURE_TOLERANCE,
 };
 
-/// A committed ABC score, rendered to MIDI at the sink (`docs/midi.md` "Render
-/// is a wire cue"). The payload is the ABC text; a render sink that can render
-/// ABC (the app) turns it into MIDI, a dumb sink ignores it.
+/// Committed ABC score rendered to MIDI at the sink.
 pub const ABC_MIME: &str = "text/vnd.abc";
 
-/// A transport flush directive (`stop`/`pause`): a [`RenderCue`] with this mime
-/// and an empty payload tells every sink to drop its scheduled-but-unplayed
-/// events and silence sounding notes, so the speculation lead's buffered phrase
-/// doesn't play on after the clock stops. `lead` is `ZERO` (flush now).
+/// Transport flush directive (`stop`/`pause`): sinks drop scheduled events and silence sounding notes (`lead == 0`).
 pub const RENDER_FLUSH_MIME: &str = "application/vnd.kaijutsu.render-flush";
 
-/// The R4 prepare directive (`docs/pcm.md` "The prepare horizon"): a
-/// [`RenderCue`] with this mime tells every sink "you will need this CAS
-/// object soon — warm your cache." Published at *commit* time (the moment a
-/// clip cell validates and lands on a track's timeline), long before the
-/// crossing's fire cue, whose `lead` only needs to cover jitter, not a cold
-/// cache's fetch latency. `payload` is always `CuePayload::Cas(media_hash)` —
-/// the clip's sample bytes, never the record itself (a sink warming its cache
-/// needs nothing else). `lead` is `Duration::ZERO`: a prepare cue has no
-/// fire-time meaning, so there is nothing to schedule against. `epoch_ns` is
-/// stamped by the sender at emission like any other cue, but a sink never
-/// treats a prepare cue as "stale" the way it does a fire cue — the stamp is
-/// for log/telemetry sanity, not for backdating a play. **Not a render**: a
-/// sink that sees this mime must never play or schedule anything from it,
-/// only prefetch/cache-warm.
+/// Cache-warm prefetch directive (`CuePayload::Cas(media_hash)`, `lead == 0`).
+/// Sinks prefetch the CAS object without playing or scheduling anything.
 pub const PREPARE_MIME: &str = "application/vnd.kaijutsu.prepare";
 
-/// A render directive crossing the wire / the seam to an off-box sink
-/// (`docs/midi.md` "Render is a wire cue"; `docs/pcm.md` "How it converges").
-/// Mime-keyed and content-agnostic: an audio sample, a clip record
-/// (`docs/pcm.md`), timed MIDI events, or ABC all ride this one directive and
-/// the sink dispatches on `mime`. Generalizes the slice-3 play-now
-/// `PlayAudio`/`AudioRef` pair. The wire never carries raw decoded PCM — the
-/// payload is symbolic content (or encoded sample bytes for tiny inline
-/// samples); decoding lives at the sink (Bevy decoders / Symphonia).
+/// Mime-keyed render directive crossing the wire to an off-box sink.
 ///
-/// `Debug` is hand-written (not derived) so it NEVER formats the inline
-/// payload bytes: a directive carrying an inline sample can be large, and a
-/// stray `tracing::debug!(?flow)` deriving down to this type would otherwise
-/// dump the whole buffer as an int array into a log line. We print the byte
-/// *count* instead (gemini-pro review, 2026-07-01).
+/// Hand-written `Debug` prints the inline byte count rather than dumping payload buffers.
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RenderCue {
-    /// MIME of `payload` — the sink's dispatch key. e.g. `audio/wav`,
-    /// `audio/midi`, `text/vnd.abc`, `application/vnd.kaijutsu.clip+json`.
+    /// MIME dispatch key (e.g. `audio/wav`, `audio/midi`, `text/vnd.abc`, `application/vnd.kaijutsu.clip+json`).
     pub mime: String,
-    /// The symbolic content inline, or a CAS ref the sink resolves (the
-    /// primary path under the speculation-lead prefetch — `docs/pcm.md`).
     pub payload: CuePayload,
-    /// Relative schedule lead: the sink fires at `receipt + lead`. A
-    /// *relative* `Duration` because a process-local `Instant` can't cross the
-    /// wire; `Duration::ZERO` == play now (the old `PlayAudio` semantics).
+    /// Relative schedule lead: sink fires at `receipt + lead` (`Duration::ZERO` = play now).
     pub lead: Duration,
-    /// Sender wallclock (ns since UNIX_EPOCH) at emission — mirrors
-    /// `timebase::BeatRef::epoch_ns` (phase-align Slice 2). `0` = unstamped
-    /// (an old peer, or a synthetic cue with no meaningful emission instant,
-    /// e.g. a `RENDER_FLUSH` directive or `now_inline`). A sink back-dates
-    /// `lead` by however old the cue reads on receipt (`age = now_epoch_ns -
-    /// epoch_ns`) — a per-cue transfer-latency jump can't walk the render out
-    /// of phase with the click, the same fix `BeatRef` got in Slice 3.
-    /// `#[serde(default)]` so an old wire payload without this field still
-    /// deserializes (additive schema evolution; wire-only, no CBOR at rest).
+    /// Sender wallclock (ns since UNIX_EPOCH) at emission (`0` = unstamped).
+    /// Sinks back-date `lead` by the cue's age on receipt.
     #[serde(default)]
     pub epoch_ns: u64,
-    /// The beat coordinate this cue is placed at — 1 tick == 1 beat, the
-    /// committed cell's own `Tick` (phase-align Slice 2, `docs/midi.md` "The
-    /// DJ thread"). `None` for directive cues with no track/beat association
-    /// (transport flush, `kj play`'s play-now, the `PREPARE_MIME` cache-warm
-    /// directive) — those always dispatch immediately regardless of a sink's
-    /// clock mode. `#[serde(default)]` for the same additive-evolution reason
-    /// as `epoch_ns` above.
+    /// Committed beat coordinate (`1 tick == 1 beat`), or `None` for immediate directives.
     #[serde(default)]
     pub onset_beat: Option<f64>,
 }
 
-/// The two forms a cue's content takes on the wire: small content inline, or a
-/// CAS hash the sink resolves from its cache / SFTP under the lead.
+/// Inline symbolic/tiny-sample bytes, or a CAS hash resolved by the sink.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CuePayload {
-    /// Symbolic content (ABC/clip JSON/MIDI) or a tiny encoded sample, inline.
     Inline(Vec<u8>),
-    /// Larger content: fetch from CAS (the primary path — see "How it
-    /// converges" in `docs/pcm.md`).
     Cas(ContentHash),
 }
 
@@ -341,12 +286,7 @@ mod tests {
         assert_eq!(back, cas);
     }
 
-    /// An old wire payload (pre-`epoch_ns` peer) has no `epoch_ns` key at all —
-    /// `#[serde(default)]` must fill it with `0` (unstamped), the same
-    /// additive-schema-evolution contract `BeatRef` got in Slice 3, not fail to
-    /// parse. Built by round-tripping a real cue through `serde_json::Value`
-    /// and stripping the key, rather than hand-writing the JSON shape, so the
-    /// test doesn't depend on `Duration`'s exact serde representation.
+    /// Payloads without `epoch_ns` deserialize to `0` (unstamped) via `#[serde(default)]`.
     #[test]
     fn render_cue_without_epoch_ns_field_deserializes_to_zero() {
         let cue = RenderCue {

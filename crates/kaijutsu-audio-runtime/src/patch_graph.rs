@@ -1,12 +1,4 @@
-//! ALSA sequencer topology reader — the patch bay's observed-reality source.
-//!
-//! Slice 0 of `docs/scenes/patchbay.md`: read the local ALSA seq graph
-//! (clients, ports, subscriptions) so the patch-bay scene can render it.
-//! Read-only — this module never creates or removes subscriptions.
-//!
-//! Mirrors the enumeration idioms in `midi_in.rs` (ClientIter/PortIter,
-//! get_any_client_info/get_any_port_info). The `Seq` handle is not Send:
-//! the reader lives as a `NonSend` resource, same as `MidiSink`.
+//! Read-only ALSA sequencer topology reader (`!Send` `Seq` handle).
 
 use std::collections::BTreeSet;
 #[cfg(target_os = "linux")]
@@ -76,9 +68,7 @@ impl PatchGraphReader {
         Ok(Self { seq })
     }
 
-    /// This reader's own ALSA client id (`"kaijutsu-patchview"`) — an
-    /// `own_clients` entry for the inventory report
-    /// (`docs/audio-daemon.md` "One inventory owner").
+    /// This reader's own ALSA client id (`"kaijutsu-patchview"`) for `own_clients`.
     pub fn client_id(&self) -> Result<i32, String> {
         self.seq.client_id().map_err(|e| e.to_string())
     }

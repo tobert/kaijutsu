@@ -1,16 +1,8 @@
-//! Live probes against the REAL registry and (for the send test) a REAL
-//! Claude Code session. Ignored by default — they touch the machine they
-//! run on.
-//!
-//! Layer 4 of the test strategy in `docs/cc-peer.md`: the only tests that
-//! validate this crate against the actual receiver rather than against our
-//! own copy of its grammar. The send test is the one that catches a silent
-//! attribution downgrade in reality — a green loopback suite cannot.
+//! Live probes against `~/.claude/sessions` and real Claude Code sessions (ignored by default).
 //!
 //! Run:
 //! ```sh
 //! cargo test -p claude-code-peer --test live -- --ignored --nocapture
-//! # send needs a target (defaults to the env var, then "kaijutsu-chan"):
 //! KJ_CC_TARGET=<name-or-pid> cargo test -p claude-code-peer --test live real_send -- --ignored --nocapture
 //! ```
 

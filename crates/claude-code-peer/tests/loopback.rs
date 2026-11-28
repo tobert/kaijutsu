@@ -1,10 +1,4 @@
-//! Loopback: this crate's own sender into this crate's own inbox, through
-//! the public API only.
-//!
-//! Layer 3 of the test strategy in `docs/cc-peer.md`: proves framing
-//! symmetry end to end. Necessary, insufficient — it says nothing about
-//! real Claude Code, which is what the golden tests and the ignored live
-//! tests anchor.
+//! Loopback tests: this crate's sender into its own inbox via the public API.
 
 use claude_code_peer::{prepare, deliver, auth_frame_line, Inbox};
 

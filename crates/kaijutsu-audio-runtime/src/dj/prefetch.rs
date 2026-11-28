@@ -10,27 +10,11 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tracing::info;
 
-/// What a [`PrefetchOutcome`] represents once its CAS fetch lands — CAS
-/// resolution happens in TWO different shapes depending on cue type: a
-/// plain audio cue resolves straight to sample bytes, but a `Cas`-backed
-/// clip record resolves the record JSON first and must dispatch a SECOND
-/// fetch for its `media` before anything can play.
+/// What a [`PrefetchOutcome`] represents once its CAS fetch completes.
 pub(crate) enum PrefetchKind {
-    /// A plain `audio/*` cue — the resolved bytes ARE the sample. `stamped`
-    /// is whether the originating `RenderCue` carried a non-zero `epoch_ns`
-    /// (the crossing always stamps; `kj play`'s cues don't) — R4's
-    /// skip-loud gate (`audio_sched::decide_deadline`) fires on it once the
-    /// bytes land.
     Audio { deadline: Instant, stamped: bool },
-    /// A clip record fetched from CAS (`CuePayload::Cas` + `CLIP_MIME`) —
-    /// parse it, then dispatch a second prefetch for its `media` hash.
-    /// `stamped` is carried through (not gated here — a record fetch running
-    /// long isn't itself "playing" anything late) so the eventual
-    /// `ClipMedia` dispatch inherits the right value.
+    /// `CLIP_MIME` JSON record; parsed then followed by a `ClipMedia` fetch.
     ClipRecord { deadline: Instant, stamped: bool },
-    /// A clip's sample media resolved — ready to schedule with the record's
-    /// trim/gain baked in. `stamped` gates R4's skip-loud decision the same
-    /// way `Audio` does.
     ClipMedia {
         deadline: Instant,
         stamped: bool,
@@ -38,38 +22,19 @@ pub(crate) enum PrefetchKind {
         src_len: Option<Duration>,
         gain_db: f64,
     },
-    /// R4 cache-warm (`PREPARE_MIME`, docs/pcm.md "The prepare horizon") — no
-    /// deadline, nothing ever plays: the resolve itself (which writes the XDG
-    /// cache as a side effect, `CasResolver::resolve`) IS the whole point.
-    /// `started` is stamped at dispatch so the outcome can log end-to-end
-    /// warm latency (connect + resolve, including any redial).
+    /// Cache-warm (`PREPARE_MIME`); never plays, only warms the XDG CAS cache.
     Warm { started: Instant },
 }
 
-/// A resolved (or failed) CAS prefetch, tagged with the cue's mime and
-/// [`PrefetchKind`], bridged from the SFTP runtime back onto the DJ thread's
-/// `select!` for [`super::audio::handle_prefetch_outcome`].
+/// Resolved (or failed) CAS prefetch sent back to the DJ `select!` loop.
 pub(crate) struct PrefetchOutcome {
     pub(crate) mime: String,
-    /// The object that was fetched — carried through so a skip-loud drop can
-    /// name it in the log (`docs/pcm.md` R4: "log the underrun … naming the
-    /// label-less hash" — no clip label rides this far down the pipeline,
-    /// only the hash does).
     pub(crate) hash: ContentHash,
     pub(crate) kind: PrefetchKind,
     pub(crate) result: Result<Vec<u8>, String>,
 }
 
-/// The DJ thread's client-side CAS prefetch, owning the **Send** SFTP world.
-///
-/// The DJ thread's own runtime is current-thread (mirrors the RPC actor's own
-/// current-thread + `LocalSet`, though the DJ has no `!Send` capnp types to
-/// force that); SFTP futures are `Send` and must not ride that thread anyway
-/// (a blocking cache read would stall the click/cue `select!`). So this owns
-/// a *separate* multi-thread runtime, and the resolver — its own SSH
-/// connection + XDG cache — lives entirely here. Results cross back to the
-/// DJ's `select!` on a `tokio::mpsc` channel (see the module doc for why that
-/// replaced the pre-Task-#3 `crossbeam_channel`).
+/// Owns a dedicated multi-thread runtime for SFTP + cache IO off the DJ loop.
 pub(crate) struct CasPrefetch {
     /// Dedicated runtime for SFTP + cache IO, off the DJ thread's own
     /// current-thread runtime.
@@ -130,14 +95,7 @@ impl CasPrefetch {
     }
 }
 
-/// A per-object resolve bound (docs/pcm.md R4, "Resolver transport
-/// hardening") — a *transfer* bound, not the musical deadline (that gate is
-/// `decide_deadline`/`effective_deadline` at delivery, R4 step 4). The live
-/// failure this closes: an idle (~11 min) SFTP connection died silently;
-/// dead-peer detection took ~70s, well past any reasonable "is this cue
-/// still coming" patience. Generous on purpose — this must never trip on a
-/// genuinely large, healthy transfer, only on a transport that has gone
-/// silent.
+/// Per-object SFTP transfer timeout (recovers dead idle SSH connections without tripping healthy fetches).
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Resolve `hash`, connecting the shared resolver on first use. A transport

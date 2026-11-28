@@ -1,15 +1,4 @@
-//! Exactly-one-answerer claiming (guarantee 5).
-//!
-//! SQLite has no `SKIP LOCKED`. The pattern is `BEGIN IMMEDIATE` (takes the
-//! write lock up front, so a second concurrent claim on *any* row blocks
-//! at `BEGIN` rather than racing inside it) plus one atomic `UPDATE ...
-//! WHERE status = 'pending' ... RETURNING`, so the row-count the driver
-//! sees (0 or 1) *is* the decision — there is no separate read-then-write
-//! window for a second claimant to land in between. Verified with real
-//! concurrent connections against an on-disk temp file in
-//! `tests/claim_race.rs` (an in-memory `Connection::open_in_memory()`
-//! database would not exercise this at all — two in-memory connections
-//! don't share a database).
+//! Exclusive claiming of pending asks via `BEGIN IMMEDIATE` + atomic `UPDATE ... RETURNING`.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -24,12 +13,7 @@ const APPROVAL_COLUMNS: &str = "request_id, context_id, actor_id, reviewer_id, p
      expires_at, claimed_at, claimed_by, decided_at, decided_by, decided_option, \
      remember_scope, auto_reason, cwd, exec_source, exec_stdin, command_block_id, output_block_id, pair_owner, continuation_epoch";
 
-/// Claim one specific ask for `claimant`. On success, the returned row's
-/// `status` is `claimed`. On a losing race, `status` was not `pending`
-/// when this transaction's `UPDATE` ran — [`LedgerError::NotClaimable`]
-/// names what it actually was (either someone else's claim landed first,
-/// or the ask is already terminal). [`LedgerError::NotFound`] if
-/// `request_id` doesn't exist at all.
+/// Claim a pending ask for `claimant`, failing with `NotClaimable` or `NotFound`.
 pub fn claim(conn: &Connection, request_id: &str, claimant: &[u8]) -> Result<ApprovalRow> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let now = now_millis();
@@ -47,12 +31,6 @@ pub fn claim(conn: &Connection, request_id: &str, claimant: &[u8]) -> Result<App
         .optional()?;
 
     let Some(row) = claimed else {
-        // Nothing changed under this transaction — no event to append, and
-        // nothing to commit. Dropping `tx` here rolls back (the default
-        // `DropBehavior`), which is a no-op against an UPDATE that matched
-        // zero rows, but keeps the "only a successful claim writes"
-        // invariant obviously true by construction rather than by the
-        // UPDATE's own no-op-ness.
         drop(tx);
         return Err(match get_approval(conn, request_id)? {
             None => LedgerError::NotFound(request_id.to_string()),
@@ -68,12 +46,7 @@ pub fn claim(conn: &Connection, request_id: &str, claimant: &[u8]) -> Result<App
     Ok(row)
 }
 
-/// Claim the single oldest still-`pending` ask, if any. Same atomicity as
-/// [`claim`] — under `BEGIN IMMEDIATE`, the subquery picking the oldest
-/// pending row and the `UPDATE` that claims it run within one exclusive
-/// writer lock, so two callers racing `claim_next` never claim the same
-/// row (the second one's `BEGIN IMMEDIATE` simply blocks until the first
-/// commits, by which point that row is no longer `pending`).
+/// Atomically claim the oldest `pending` ask, if any.
 pub fn claim_next(conn: &Connection, claimant: &[u8]) -> Result<Option<ApprovalRow>> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let now = now_millis();

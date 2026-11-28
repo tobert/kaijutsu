@@ -24,12 +24,7 @@ pub(crate) enum SchedulerCmd {
     /// parity with the pre-rodio `AudioPlayer` spawn (no trim, no gain, no
     /// heap round trip).
     PlayNow { bytes: Vec<u8> },
-    /// Decode ahead of time, trim/gain, and fire at `deadline`. A `deadline`
-    /// at or before "now" when the scheduler gets to it fires effectively
-    /// immediately (see [`drain_ready`]/[`handle_cmd`]) — this is also how a
-    /// CAS-resolved cue whose original deadline already passed during the
-    /// fetch plays "as soon as possible" rather than re-deriving a fresh
-    /// (wrong) deadline from resolve time (`docs/pcm.md` Decision 4).
+    /// Decode ahead of time, trim/gain, and fire at `deadline` (`<= now` fires ASAP).
     PlayAt {
         bytes: Vec<u8>,
         deadline: Instant,
@@ -60,8 +55,7 @@ impl AudioSchedulerHandle {
         let _ = self.tx.send(SchedulerCmd::PlayNow { bytes });
     }
 
-    /// Schedule playback at `deadline`, with optional source-range trim and
-    /// gain baked in (`docs/pcm.md` clip record fields).
+    /// Schedule playback at `deadline`, with optional source-range trim and gain.
     pub(crate) fn play_at(
         &self,
         bytes: Vec<u8>,
@@ -219,47 +213,21 @@ pub(crate) fn db_to_linear(gain_db: f64) -> f64 {
     10f64.powf(gain_db / 20.0)
 }
 
-// ── R4: skip-loud on a late CAS-resolved fire (docs/pcm.md, "closes R5's
-// interim behavior") ────────────────────────────────────────────────────────
+// ── Skip-loud gate on late CAS-resolved cues ──────────────────────────────
 
-/// How late a *musically-placed* cue's media may land past its already-
-/// backdated deadline before the fire is dropped loud rather than played
-/// (`docs/pcm.md` R4, "Late-fetch policy is skip-loud"). Small on purpose —
-/// this only absorbs the scheduler thread's own wakeup slop right at the
-/// deadline (`run`'s `recv_timeout`-as-sleep granularity), never a real fetch
-/// delay: the fetch itself is bounded separately and generously by
-/// `audio.rs::FETCH_TIMEOUT` (R4 step 5), a wholly different budget. 100ms is
-/// comfortably above scheduler jitter and comfortably below "a listener
-/// notices this one-shot played meaningfully late."
-///
-/// Scope (kaibo review): this gate applies only to **CAS-resolved** outcomes
-/// (`drain_prefetch_results`) — an *inline* cue's bytes are already present,
-/// so there is no fetch-latency window to gate; receipt-time staleness
-/// (`effective_deadline`) is its whole check.
+/// Max lateness past a backdated deadline before a stamped CAS cue is dropped loud
+/// (absorbs scheduler wakeup slop, not fetch latency).
 pub(crate) const GRACE: Duration = Duration::from_millis(100);
 
-/// What to do once a scheduled sound's bytes are ready to fire, given how far
-/// `now` sits past `deadline`. Pure — no clock read, no I/O — so it's
-/// unit-testable with hand-picked `Instant`s; the one call site is
-/// `audio.rs::drain_prefetch_results`, right before it would otherwise call
-/// `scheduler.play_at`.
+/// Pure verdict for whether a CAS-resolved sound should still fire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeadlineDecision {
-    /// Play it — on time, or unstamped (no musical placement to violate).
     Fire,
-    /// Too late for a *stamped* cue — drop instead of firing arbitrarily
-    /// late. Carries how late, for the log line.
     DropLate { late_by: Duration },
 }
 
-/// `stamped` is whether the cue that produced this deadline carried a
-/// non-zero `RenderCue::epoch_ns` — the musical crossing always stamps;
-/// `kj play`'s play-now/`--cas` cues do not (asap semantics, and there is no
-/// musical placement to be "late" against). An unstamped cue always fires,
-/// however late — that preserves `kj play --cas`'s existing behavior
-/// (`docs/pcm.md` R5's interim note, now closed for the stamped case only).
-/// A stamped cue fires within `GRACE` of its deadline and drops loud beyond
-/// it.
+/// Stamped (`epoch_ns != 0`) CAS cues drop loud past `deadline + GRACE`;
+/// unstamped cues (`kj play`) always fire.
 pub(crate) fn decide_deadline(deadline: Instant, stamped: bool, now: Instant) -> DeadlineDecision {
     if !stamped {
         return DeadlineDecision::Fire;
@@ -328,11 +296,7 @@ fn drain_ready<T>(heap: &mut BinaryHeap<Scheduled<T>>, now: Instant) -> Vec<T> {
 // name here beyond `Send`.
 type BoxedSource = Box<dyn Source + Send>;
 
-/// Decode `bytes`, apply the clip source-range + gain, and box it — the
-/// "decode ahead of the deadline" step (`docs/pcm.md` R5): this runs off the
-/// scheduler thread's hot loop as soon as a `PlayAt` command arrives, so the
-/// eventual `player.append` at the deadline is just a queue push, never a
-/// decode. Needs no audio device: `Decoder::new` only parses bytes.
+/// Decode `bytes` and apply clip trim/gain ahead of the deadline.
 fn build_source(
     bytes: Vec<u8>,
     src_offset: Option<Duration>,

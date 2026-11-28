@@ -1,13 +1,9 @@
-//! Pure builder for the daemon's inventory report body
-//! (`docs/audio-daemon.md` "One inventory owner") — the JSON
-//! `reportAudioInventory` sends and the kernel projects, unchanged except for
-//! `received_epoch_ns`/`stale`, at `/run/audio/<node-dir>/inventory.json`.
+//! Pure builder for the `reportAudioInventory` JSON payload projected at
+//! `/run/audio/<node-dir>/inventory.json`.
 //!
-//! Kept free of ALSA and threading so the two rules that matter — the
-//! daemon's own plumbing clients (ear, exchange, patchview) go in
-//! `own_clients` and the render client never does; each endpoint's `events`
-//! comes from the right counter for its kind (an input's ear-observed count,
-//! the render port's own DJ-sent count) — are testable without a sequencer.
+//! Plumbing clients (ear, exchange, patchview) go in `own_clients`; the render
+//! client does not. Input `events` come from the ear; render port `events` come
+//! from the DJ sink.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -64,10 +60,7 @@ pub(crate) struct ReportInputs<'a> {
     pub render: Option<((i32, i32), u64)>,
 }
 
-/// Build the report body. Field order and names follow the contract in
-/// `docs/audio-daemon.md` and `kaijutsu-app`'s `InventoryReport`/`RawEndpoint`/
-/// `RawWire` exactly; `received_epoch_ns`/`stale` are always the daemon's
-/// placeholder values (`0`/`false`) — only the kernel may set them.
+/// Build the report JSON (`received_epoch_ns`/`stale` are kernel-owned placeholders).
 pub(crate) fn build_report(inputs: &ReportInputs) -> serde_json::Value {
     let observed_by_address: BTreeMap<&str, &ObservedPort> = inputs
         .observed_ports
@@ -119,8 +112,7 @@ pub(crate) fn build_report(inputs: &ReportInputs) -> serde_json::Value {
         "node": inputs.node,
         "revision": inputs.revision,
         "observed_epoch_ns": inputs.observed_epoch_ns,
-        // Placeholders only the kernel may fill in
-        // (`docs/audio-daemon.md` "One inventory owner").
+        // Placeholders filled in by the kernel.
         "received_epoch_ns": 0,
         "stale": false,
         "backend": inputs.backend,

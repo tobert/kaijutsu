@@ -1,8 +1,4 @@
-//! Golden-capture tests, through the PUBLIC API only.
-//!
-//! Layer 1 of the test strategy in `docs/cc-peer.md`: fixtures that came
-//! from reality, so the suite cannot drift into wishful thinking about what
-//! Claude Code writes or accepts.
+//! Golden-capture tests against real Claude Code payloads via the public API.
 
 use claude_code_peer::{
     frame::OutgoingUser, parse_line, scan_sessions_dir, user_frame_line, Envelope, Incoming,

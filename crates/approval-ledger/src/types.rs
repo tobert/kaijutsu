@@ -1,33 +1,13 @@
 //! Enumerations and row/input types for the approval ledger.
 //!
-//! Enum shape follows `kaijutsu-types/src/enums.rs`: `strum::EnumString`
-//! for parsing (`FromStr`), a hand-written `as_str`/`Display` for the
-//! reverse direction. Row decoding rejects unknown values instead of
-//! silently substituting a default; schema columns do not duplicate the
-//! enum membership as SQL constraints.
-//!
-//! `context_id` / `principal_id` / `claimed_by` / `decided_by` / `actor` /
-//! `created_by` are plain `Vec<u8>` (BLOB), not a typed id, because this
-//! crate has zero dependency on `kaijutsu-types` by design (see crate
-//! docs) — the kernel's `ContextId`/`PrincipalId` are UUID-backed 16-byte
-//! blobs; callers convert at the boundary.
-//!
-//! Every enum and every `*Row` read-back type derives `Serialize`/
-//! `Deserialize` — a caller (kernel, MCP, a future ACP surface) can hand
-//! one of these across a wire without a bespoke DTO. The `New*` input
-//! builder types deliberately do not: they're constructed in Rust by a
-//! caller that already has a parsed `kaish_types::plan::Plan` in hand (or
-//! its own equivalent), not deserialized directly off the wire.
+//! Identifiers (`context_id`, `principal_id`, etc.) are raw `Vec<u8>` BLOBs to
+//! keep this crate independent of `kaijutsu-types`.
 
 use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use strum::EnumString;
-
-// ============================================================================
-// Enums
-// ============================================================================
 
 /// Who authored the pair a linked ask fills on approval, and therefore who
 /// has to be told when it runs.
@@ -106,11 +86,8 @@ impl fmt::Display for Origin {
     }
 }
 
-/// Lifecycle state of an approval request. `Pending` and `Claimed` are the
-/// two live states; the other four are terminal (guarantee 6: once here,
-/// never leaves — enforced by `approvals_decided_is_immutable`, and see
-/// guarantee 2: `Expired`/`Abandoned` are both NOT-allowed, same as
-/// `Denied`).
+/// Lifecycle state of an approval request. `Pending` and `Claimed` are live;
+/// the other four are terminal (immutable once entered, fail-closed on `is_allowed`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, EnumString, Serialize, Deserialize)]
 #[strum(ascii_case_insensitive, serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
@@ -135,16 +112,11 @@ impl ApprovalStatus {
         }
     }
 
-    /// True only for `Allowed`. This is the single decision point guarantee
-    /// 2 depends on: every other variant, known or not-yet-invented,
-    /// resolves to `false` by simply not matching this arm — there is no
-    /// `_ => true` anywhere in this crate.
+    /// True only for `Allowed` (fail-closed decision point).
     pub fn is_allowed(self) -> bool {
         matches!(self, Self::Allowed)
     }
 
-    /// True for the four states `approvals_decided_is_immutable` refuses to
-    /// leave.
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Allowed | Self::Denied | Self::Expired | Self::Abandoned)
     }
@@ -182,9 +154,7 @@ impl fmt::Display for ValueKind {
 }
 
 /// Whether a statement reads a variable without lexically binding it
-/// (`free`) or binds it itself (`bound`) — mirrors kaish's
-/// `Plan::free_variables` / `bound_variables`. `Free` is the one value
-/// guarantee 3 cares about.
+/// (`Free`) or binds it itself (`Bound`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, EnumString, Serialize, Deserialize)]
 #[strum(ascii_case_insensitive, serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
@@ -235,8 +205,7 @@ impl fmt::Display for SignalSourceKind {
     }
 }
 
-/// An advisory signal's recommendation. Never itself a gate — see
-/// `approval_signals` in `schema.rs`.
+/// An advisory signal's recommendation (informational, not a gate).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, EnumString, Serialize, Deserialize)]
 #[strum(ascii_case_insensitive, serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
@@ -302,24 +271,14 @@ pub enum EventKind {
     Decided,
     Expired,
     Abandoned,
-    /// A decide() attempt that arrived after the request already reached a
-    /// terminal status — guarantee 6's "recorded, never silently dropped
-    /// or applied".
+    /// A `decide()` attempt that arrived after a terminal status was already reached.
     LateDecision,
-    /// A single-use redemption of an already-`allowed` ask
-    /// (`decide::redeem_ask`) — the ask authorized exactly one execution,
-    /// and this is the record of the one call that consumed it. Never
-    /// written for a losing redemption attempt (an ask already redeemed),
-    /// the same way `claim`'s losing side writes no `Claimed` row.
+    /// Single-use redemption of an `Allowed` ask (`decide::redeem_ask`).
     Redeemed,
     Cancelled,
     Escalated,
-    /// A decision an ask's own actor made on itself, which the actor alone
-    /// could make: its reviewer snapshot names the actor, because every
-    /// resolution layer above it was exhausted or a human pointed it back
-    /// at itself (`docs/approval-identity.md`). Appended alongside the
-    /// `Decided` row, so a reader counting decisions sees one either way
-    /// and a reader asking "who stood behind this" can tell the two apart.
+    /// Decision made by an ask's own actor when reviewer resolution points back at it
+    /// (`docs/approval-identity.md`). Appended alongside `Decided`.
     SelfConfirmation,
 }
 
@@ -371,12 +330,7 @@ impl fmt::Display for RcOutcome {
     }
 }
 
-/// Parse a `CHECK`-constrained TEXT column into its enum, mapping a
-/// parse failure into a self-describing panic-free error string. Every
-/// row-reconstruction function in this crate routes an unrecognized value
-/// through this instead of `unwrap_or(default)` — see guarantee 2: an
-/// unrecognized status must never be silently treated as anything, let
-/// alone allowed.
+/// Parse a TEXT column into its enum, failing loudly on unrecognized values.
 pub(crate) fn parse_enum<T: FromStr>(column: &'static str, raw: &str) -> Result<T, crate::error::LedgerError> {
     T::from_str(raw).map_err(|_| {
         crate::error::LedgerError::Db(rusqlite::Error::InvalidColumnType(
@@ -387,13 +341,7 @@ pub(crate) fn parse_enum<T: FromStr>(column: &'static str, raw: &str) -> Result<
     })
 }
 
-// ============================================================================
-// Plan tree — input shapes (mirror kaish's Plan / PlannedCommand /
-// PlannedValue / PlannedRedirect one level at a time)
-// ============================================================================
-
-/// One value inside a plan (an argument or a redirect target) — mirrors
-/// kaish-types' `PlannedValue`.
+/// One value inside a plan (argument or redirect target).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NewPlannedValue {
     Plain(String),
@@ -415,7 +363,7 @@ impl NewPlannedValue {
 /// One command's redirect, ready to insert.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewPlanRedirect {
-    /// The operator as rendered: `">"`, `">>"`, `"2>"`, `"<"`, `"2>&1"`, …
+    /// Operator as rendered (`">"`, `">>"`, `"2>"`, `"<"`, `"2>&1"`, ...).
     pub op: String,
     pub target: NewPlannedValue,
 }
@@ -436,13 +384,8 @@ pub struct NewPlanVar {
     pub binding: VarBinding,
 }
 
-/// One top-level statement, ready to insert, carrying its own
-/// content-addressed identity. Since Amy's 2026-08-14 ruling (see
-/// `schema.rs` header), the digest lives on the statement itself, not on
-/// a wrapping "plan" — `NewAsk::statements` is simply an ordered `Vec` of
-/// these, the same shape `options`/`signals` already use (position in the
-/// `Vec` becomes `stmt_seq`). `create_ask` inserts a statement's tree only
-/// the first time its `statement_digest` is seen.
+/// One top-level statement, ready to insert, carrying its own content-addressed digest.
+/// Position in `NewAsk::statements` becomes `stmt_seq`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewPlanStatement {
     pub statement_digest: String,
@@ -452,10 +395,6 @@ pub struct NewPlanStatement {
     pub vars: Vec<NewPlanVar>,
 }
 
-// ============================================================================
-// New* input types for the top-level write functions
-// ============================================================================
-
 /// One offered choice, ready to insert.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewOption {
@@ -464,17 +403,14 @@ pub struct NewOption {
     pub kind: String,
 }
 
-/// One free variable's value, ready to insert — the snapshot
-/// `kaijutsu_kernel`'s `kj::env_snapshot::free_variable_values` computes at
-/// ask time. `value` is `None` when the variable was unset then.
+/// One free variable's value captured at ask time (`value` is `None` when unset).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewAskEnv {
     pub name: String,
     pub value: Option<String>,
 }
 
-/// One advisory signal, ready to insert. `PartialEq` only (not `Eq`) —
-/// `score` is an `f64`.
+/// One advisory signal, ready to insert (`PartialEq` only because `score` is `f64`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NewSignal {
     pub source_kind: SignalSourceKind,
@@ -488,11 +424,7 @@ pub struct NewSignal {
     pub verdict: SignalVerdict,
 }
 
-/// Everything `ask::create_ask` needs to durably record one ask before any
-/// human is prompted (guarantee 1). `statements` is the ask's ORDERED
-/// statement list — empty for an ask with no shell plan at all (e.g. a
-/// `kj_verb`-origin ask), position in the `Vec` becomes `stmt_seq` in
-/// `approval_ask_statements`, same as `options`/`signals`.
+/// Input for `ask::create_ask`. `statements` is ordered (empty for non-shell asks).
 #[derive(Clone, Debug)]
 pub struct NewAsk {
     pub context_id: Vec<u8>,
@@ -514,33 +446,18 @@ pub struct NewAsk {
     pub expires_at: Option<i64>,
     pub options: Vec<NewOption>,
     pub signals: Vec<NewSignal>,
-    /// The caller's cwd when this ask escalated. An approval authorizes the
-    /// operation it was asked about, not a similar one run wherever the
-    /// context has since moved to. `None` when the caller had no persisted
-    /// cwd to protect.
+    /// Caller's cwd when this ask escalated (`None` if no persisted cwd).
     pub cwd: Option<String>,
-    /// The text to run if this ask is allowed, verbatim. `None` grants no
-    /// execution: a result-review owner continues its captured result, while
-    /// other callers collect the answer on retry. See `docs/gate-resume.md`.
+    /// Verbatim source to run if allowed (`None` grants no execution; caller retries or continues captured result).
     pub exec_source: Option<String>,
-    /// The separately supplied standard input replayed with `exec_source`.
+    /// Stdin replayed with `exec_source`.
     pub exec_stdin: Option<String>,
     pub continuation_epoch: Option<i64>,
-    /// The value every free variable in `statements` held at ask time —
-    /// `kj::env_snapshot::free_variable_values`'s output, ready to insert.
-    /// Empty for an ask whose statements have no free variables, or whose
-    /// origin has none to compute (`docs/gate-resume.md`).
+    /// Values of free variables in `statements` captured at ask time.
     pub env: Vec<NewAskEnv>,
 }
 
-// ============================================================================
-// Row types — what a read gives back
-// ============================================================================
-
-/// One `approvals` row. No `plan_digest` field — an ask's statement set
-/// is many-to-many via `approval_ask_statements`
-/// (`ask::load_ask_statements`); see `schema.rs` header for why this
-/// crate refuses to cache a derived ask-level digest here.
+/// One `approvals` row.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApprovalRow {
     pub request_id: String,
@@ -589,10 +506,7 @@ pub struct OptionRow {
     pub kind: String,
 }
 
-/// One `approval_env` row: a free variable this ask's statements read, and
-/// the value it held at ask time. `value` is `None` when the variable was
-/// unset then — a row exists for every free variable name regardless, so
-/// an unset variable and no snapshot are never confused.
+/// One `approval_env` row. `value` is `None` when the variable was unset at ask time.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AskEnvRow {
     pub seq: i64,
@@ -675,12 +589,7 @@ pub struct PlanCommandRow {
     pub backgrounded: bool,
 }
 
-/// One reconstructed `approval_statements` row, joined with its commands
-/// and variables. What `ask::load_statement` returns — a statement's
-/// content is self-contained now (identified by `statement_digest`, not
-/// by any one ask's use of it), so this carries the digest instead of a
-/// `stmt_seq`; see [`AskStatementRow`] for the ask-relative wrapper
-/// `ask::load_ask_statements` returns.
+/// One `approval_statements` row, joined with its commands and variables.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanStatementRow {
     pub statement_digest: String,
@@ -739,12 +648,8 @@ pub struct FamilyRuleRow {
     pub actor_id: Option<Vec<u8>>,
 }
 
-/// One statement's coverage result within `rules::redeem` — guarantee 4
-/// preserved at per-statement granularity: `Uncovered` (no rule at all —
-/// clean cache miss) is never conflated with a rule that exists but
-/// disagrees on label (that path is a loud [`crate::error::LedgerError::LabelMismatch`],
-/// not a `StatementVerdict` variant, so it can never be silently folded
-/// into "uncovered").
+/// One statement's coverage result within `rules::redeem` (`Uncovered` means no rule;
+/// label mismatches fail loudly via [`crate::error::LedgerError::LabelMismatch`]).
 #[derive(Clone, Debug)]
 pub enum StatementVerdict {
     /// Covered by an active `allow` rule matching the presented label.
@@ -755,14 +660,10 @@ pub enum StatementVerdict {
     Uncovered,
 }
 
-/// The composed result of checking a whole ask's statement set against
-/// active rules (`rules::redeem`). Generalization is per-statement (Amy,
-/// 2026-08-14 — see `schema.rs` header), so an ask's own verdict is a
-/// composition, not a single lookup: `verdict()` denies if ANY statement
-/// is covered by a deny rule (deny short-circuits, strictly
-/// safety-increasing), allows only if EVERY statement is covered by an
-/// allow rule, and escalates otherwise — a partially-covered ask is never
-/// partially applied.
+/// Per-statement coverage for an ask (`rules::redeem`).
+///
+/// `verdict()` denies if any statement is denied, allows only if all statements
+/// (at least one) are allowed, and escalates otherwise.
 #[derive(Clone, Debug)]
 pub struct AskCoverage {
     /// One entry per statement digest passed to `redeem`, same order.

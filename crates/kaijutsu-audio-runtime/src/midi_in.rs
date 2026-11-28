@@ -52,12 +52,7 @@ impl EarSender {
     }
 }
 
-/// This process's `kaijutsu-ear` ALSA client id, or `-1` before the capture
-/// thread has opened its sequencer client — the inventory report's
-/// `own_clients` entry for the ear (`docs/audio-daemon.md` "One inventory
-/// owner"). A plain process-wide cell, mirroring `dj::midi::
-/// RENDER_EVENTS_SENT`: there is exactly one ear per process, and the report
-/// builder runs on a different thread than [`spawn_capture_thread`].
+/// ALSA client id for `kaijutsu-ear` (`-1` until opened); reported in `own_clients`.
 pub(crate) static EAR_CLIENT_ID: AtomicI32 = AtomicI32::new(-1);
 
 pub(crate) struct EarWorker {
@@ -110,10 +105,7 @@ fn is_own_client(name: &str) -> bool {
     matches!(name, "kaijutsu-audio" | "kaijutsu-app" | "kaijutsu-ear" | "kaijutsu-exchange" | "kaijutsu-patchview" | "Midi Through")
 }
 
-/// Kernel-domain "now" in epoch-ns for a capture stamp (`docs/midi.md` "The
-/// one timebase"). The read is a lock and an add, cheap enough for the ALSA
-/// read thread to take one per event; an unsampled handle reads this node's
-/// own clock.
+/// Kernel-domain "now" in epoch-ns for a capture stamp.
 fn epoch_ns_now(clock: &KernelClockHandle) -> u64 {
     clock.now_ns()
 }
@@ -184,17 +176,8 @@ pub(crate) fn spawn_capture_thread(_priority: u8, _clock: KernelClockHandle) -> 
     Err("MIDI capture is Linux/ALSA-only".into())
 }
 
-/// Backend-neutral facts about one ALSA port, or `None` when it isn't a
-/// device at all: the System client (0), our own clients (render/ear/
-/// patchview), and "Midi Through" are plumbing, not gear. This is the ONLY
-/// place ALSA types touch the presence path — everything downstream
-/// (`crate::midi_match`, the wire, the kernel) speaks display names and an
-/// opaque address, which is what lets a CoreMIDI backend reuse all of it.
-///
-/// `usb_id` is left `None`: the sysfs walk from an ALSA card to its USB
-/// `vendor:product` is deferred (`docs/midi-next.md` slice 1 step 3 allows
-/// it), and the matcher already prefers a USB ID when one appears — filling
-/// this field is the whole of that follow-up.
+/// Backend-neutral facts about one external ALSA port, or `None` for plumbing clients.
+/// `usb_id` is left `None` until sysfs USB lookup is added.
 #[cfg(target_os = "linux")]
 fn port_facts(
     seq: &alsa::Seq,
@@ -366,11 +349,7 @@ fn capture_loop(
                 return;
             }
         };
-        // Hotplug, both directions. Arrival subscribes the ear AND feeds
-        // presence; departure feeds presence only (there is nothing left to
-        // unsubscribe). A vanished port must be *reported* gone — silence
-        // would leave the kernel holding a presence fact that has become a
-        // lie (`docs/midi-next.md`).
+        // Hotplug: arrival subscribes the ear and feeds presence; departure updates presence.
         match ev.get_type() {
             EventType::PortStart => {
                 if let Some(addr) = ev.get_data::<alsa::seq::Addr>() {

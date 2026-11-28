@@ -1,12 +1,7 @@
 //! Creating and reading back an ask.
 //!
-//! `create_ask` is guarantee 1: it returns only after everything —
-//! the `approvals` row, its ordered statement list (each statement's tree
-//! inserted the first time its digest is seen), options, and signals — is
-//! committed to disk. There is no code path that hands back a
-//! `request_id` before the row exists durably; a caller that crashes
-//! between `create_ask` returning and showing a prompt loses nothing but
-//! the prompt, and the row is there, `pending`, on restart.
+//! `create_ask` commits the `approvals` row, its ordered statement list,
+//! options, and signals before returning `request_id`.
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use rusqlite::Transaction;
@@ -21,14 +16,8 @@ use crate::types::{
     ValueKind, VarBinding, parse_enum,
 };
 
-/// Durably record one ask and return its `request_id`. Commits before
-/// returning — see the module doc for why that is the whole point.
-///
-/// Each entry in `req.statements` is inserted only the first time its
-/// `statement_digest` is seen (content-addressed — `schema.rs` header); a
-/// repeat digest just adds a new `approval_ask_statements` join row
-/// pointing at the existing tree. Position in `req.statements` becomes
-/// `stmt_seq`.
+/// Durably record an ask and return its `request_id` (commits before returning).
+/// Statements are content-addressed; repeat digests reuse the existing tree.
 pub fn create_ask(conn: &Connection, req: &NewAsk) -> Result<String> {
     create_ask_recorded(conn, req, |_, _| Ok(()))
 }
@@ -48,30 +37,8 @@ pub fn create_ask_recorded<E: From<LedgerError>>(
     Ok(request_id)
 }
 
-/// Create an ask that is decided `Allowed` in the SAME transaction as its
-/// creation — the log-only path for an advisory classifier (Amy's ruling:
-/// *"log-only = an auto-approved ask with the classifier signal attached;
-/// `approval_signals.request_id` stays NOT NULL"* — never a nullable
-/// half-row). `req.signals` (typically one `NewSignal` with
-/// `source_kind: Classifier`) is what attaches the classifier's read;
-/// this function only decides who gets credit for the ALLOW.
-///
-/// `auto_reason` names the source that auto-allowed this ask (e.g.
-/// `"scorer:risk-v1 (log-only)"`) and lands on both the `approvals`
-/// row's `auto_reason` column and the `approval_events` "decided" row's
-/// `auto_reason` — an audit read can tell "a human said yes"
-/// (`decided_by` set, `auto_reason` NULL) from "a classifier auto-allowed
-/// this in log-only mode" (`decided_by` NULL, `auto_reason` set) without
-/// ever inspecting `approval_signals`. `decided_option` is the fixed
-/// literal `"auto_allow"` — there is no human-offered option list to pick
-/// from (`req.options` is typically empty for this path; nothing here
-/// requires it to be).
-///
-/// Deliberately NOT a thin wrapper calling [`create_ask`] then
-/// [`crate::decide::decide`]: SQLite has no nested transactions, so the
-/// "same transaction" guarantee this function exists to provide can only
-/// be had by inlining the insert and the decide-update under one
-/// `Transaction`, not by composing two functions that each open their own.
+/// Create and `Allow` an ask in a single transaction (used for log-only classifiers).
+/// Sets `decided_option = "auto_allow"` and records `auto_reason` on both the ask and its event.
 pub fn create_auto_allowed_ask(conn: &Connection, req: &NewAsk, auto_reason: &str) -> Result<String> {
     let request_id = uuid::Uuid::now_v7().to_string();
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
@@ -101,10 +68,7 @@ pub fn create_auto_allowed_ask(conn: &Connection, req: &NewAsk, auto_reason: &st
     Ok(request_id)
 }
 
-/// Shared insert body for [`create_ask`] and [`create_auto_allowed_ask`]:
-/// the `approvals` row plus its statements/options/signals. Leaves the row
-/// `pending` — callers decide whether (and how) to transition it further,
-/// inside the same transaction `tx` already holds open.
+/// Shared insert body for [`create_ask`] and [`create_auto_allowed_ask`].
 fn insert_ask(tx: &Transaction, request_id: &str, req: &NewAsk) -> Result<()> {
     tx.execute(
         "INSERT INTO approvals (
@@ -182,11 +146,7 @@ fn insert_ask(tx: &Transaction, request_id: &str, req: &NewAsk) -> Result<()> {
     Ok(())
 }
 
-/// Insert `stmt`'s tree, but only if `stmt.statement_digest` isn't already
-/// recorded — content-addressed dedup (see `schema.rs` header). `tx`
-/// derefs to `&Connection`, so this shares the outer transaction; a
-/// failure here rolls back the whole `create_ask` call, never a
-/// half-written statement.
+/// Insert `stmt`'s tree only if `stmt.statement_digest` is not already recorded.
 fn insert_statement_if_new(tx: &Transaction, stmt: &NewPlanStatement) -> Result<()> {
     let already_known: Option<i64> = tx
         .query_row(
@@ -354,13 +314,7 @@ fn sql_err(e: LedgerError) -> rusqlite::Error {
     }
 }
 
-/// Every `pending` ask, oldest first — the CLI-answerer's queue
-/// (`kj ledger list`). Same ordering as [`crate::claim::claim_next`]'s
-/// `ORDER BY created_at`, so "what's next" reads the same whether a caller
-/// claims one at a time or lists the whole backlog at once. Deliberately
-/// `pending` only, not `claimed` too: a claimed-but-undecided row already
-/// has an answerer working it (guarantee 5), and surfacing it in the same
-/// queue would invite a second answerer to step on the first one's claim.
+/// Every `pending` ask, oldest first (excludes `claimed` so answerers do not step on active claims).
 pub fn list_pending(conn: &Connection) -> Result<Vec<ApprovalRow>> {
     let mut stmt = conn.prepare(
         "SELECT request_id, context_id, actor_id, reviewer_id, principal_id, origin, instance, tool, hook_id,
@@ -374,21 +328,7 @@ pub fn list_pending(conn: &Connection) -> Result<Vec<ApprovalRow>> {
     Ok(rows)
 }
 
-/// Every ask that has not reached a terminal state — `pending` *and*
-/// `claimed` — oldest first.
-///
-/// [`list_pending`] deliberately hides a `claimed` row because an answerer
-/// is working it and a second answerer would step on the claim. That
-/// reasoning holds while the process that claimed it is alive, and only
-/// then. At a cold start no claimant can exist, so every `claimed` row is
-/// an answerer that died mid-decision — and it is reachable from neither
-/// [`list_pending`] nor [`list_history`], which makes it invisible and
-/// unanswerable at once.
-///
-/// This is the read for a caller that owns the whole non-terminal set,
-/// which today means the boot sweep
-/// ([`crate::decide::abandon_unresolved_on_restart`]). Prefer
-/// [`list_pending`] for anything that answers asks while the kernel runs.
+/// Every non-terminal ask (`pending` and `claimed`), oldest first (used by boot/archive sweeps).
 pub fn list_unresolved(conn: &Connection) -> Result<Vec<ApprovalRow>> {
     let mut stmt = conn.prepare(
         "SELECT request_id, context_id, actor_id, reviewer_id, principal_id, origin, instance, tool, hook_id,
@@ -418,20 +358,7 @@ pub fn list_unsettled_asks(conn: &Connection, context_id: &[u8], origin: crate::
     Ok(rows)
 }
 
-/// Record the block pair an ask's call already authored, and who authored
-/// it.
-///
-/// Written by the caller AFTER the ask escalates, because the gate does not
-/// see these ids: the path that creates the pair reaches the gate through
-/// the broker's hook evaluation, which knows nothing about blocks. The
-/// caller holds both the returned ask id and its own block ids, so it is the
-/// one place where the two are in the same scope.
-///
-/// Filling an existing pair is what keeps an execution on approval from
-/// authoring a second pair beside the first and stranding it. `owner`
-/// decides who a fill has to tell: `PairOwner::Turn` for a model turn's own
-/// pair (its turn ended at the gate too), `PairOwner::Session` for a
-/// connected session watching its own blocks (told nothing).
+/// Record the pre-authored block pair and its owner (`Turn` or `Session`) on an ask.
 pub fn link_ask_blocks(
     conn: &Connection,
     request_id: &str,
@@ -475,19 +402,8 @@ pub fn list_unresolved_for_context(
     Ok(rows)
 }
 
-/// Every decided ask — `allowed`, `denied`, `expired`, or `abandoned`
-/// (i.e. [`crate::types::ApprovalStatus::is_terminal`]) — most recently
-/// created first, capped at `limit` rows. This is the audit-trail
-/// read-back `list_pending` doesn't provide: `pending`/`claimed` rows
-/// never appear here, and once a row lands here it never appears in
-/// `list_pending` again.
-///
-/// **These two queries do not partition `approvals`.** A `claimed` row is
-/// in neither — not terminal, so not history; not `pending`, so not the
-/// queue. [`list_unresolved`] is the read that sees it.
-/// Ordered by `created_at` rather than `decided_at` because `decide`'s
-/// `expire`/`abandon` legs leave `decided_at` NULL (see `decide.rs`'s
-/// `transition`) — `created_at` is the one timestamp every row has.
+/// Every decided ask (`allowed`, `denied`, `expired`, `abandoned`), newest created first.
+/// Note: `claimed` rows appear in neither `list_pending` nor `list_history`; use `list_unresolved`.
 pub fn list_history(conn: &Connection, limit: i64) -> Result<Vec<ApprovalRow>> {
     let mut stmt = conn.prepare(
         "SELECT request_id, context_id, actor_id, reviewer_id, principal_id, origin, instance, tool, hook_id,
@@ -502,39 +418,18 @@ pub fn list_history(conn: &Connection, limit: i64) -> Result<Vec<ApprovalRow>> {
     Ok(rows)
 }
 
-/// Filter + page for [`list_asks_filtered`] — the CLI's `kj ledger list`
-/// (`--limit`/`--since`/`--origin`/`--status`). `list_pending`/
-/// `list_history` above are UNCHANGED and stay unfiltered/fixed-order —
-/// the gate's polling loop and MCP's ask surfacing call those directly
-/// and this struct exists so the CLI's new flags never have to reach
-/// through those signatures.
+/// Filter + page for [`list_asks_filtered`] (`kj ledger list`).
 #[derive(Debug, Clone)]
 pub struct AskListFilter {
-    /// `status IN (...)`. Never empty in practice — every caller passes
-    /// at least one status; an empty list here would mean "no status
-    /// filter at all", which no `kj ledger list` mode wants.
     pub statuses: Vec<crate::types::ApprovalStatus>,
     pub origin: Option<crate::types::Origin>,
-    /// `created_at >= since_ms`, if set. An absolute epoch-ms cutoff —
-    /// this crate never reads the wall clock for a filter (the one place
-    /// it reads the clock at all is `time.rs`'s `now_millis`, and that's
-    /// for values THIS crate writes, not a query bound); the caller
-    /// resolves `--since <duration>` against "now" before calling in.
+    /// Absolute epoch-ms cutoff (`created_at >= since_ms`).
     pub since_ms: Option<i64>,
     pub limit: i64,
-    /// `ORDER BY created_at DESC` when true (history-style, newest
-    /// first), `ASC` when false (queue-style, oldest first — the order
-    /// you drain a work queue in).
     pub newest_first: bool,
 }
 
-/// Run `filter` against `approvals` and return the page of rows plus the
-/// COUNT of every row that matched before `LIMIT` was applied. The count
-/// is what `kj ledger list` needs to say "showing N of TOTAL" whenever a
-/// listing was cut — Amy's ruling: a silently truncated list is exactly
-/// the quiet fallback CLAUDE.md treats as a defect, so the caller must be
-/// able to tell "there were more rows" from "that's everything" without a
-/// second query.
+/// Run `filter` against `approvals` and return `(rows, total_matching_count)`.
 pub fn list_asks_filtered(conn: &Connection, filter: &AskListFilter) -> Result<(Vec<ApprovalRow>, i64)> {
     use rusqlite::types::Value;
 
@@ -598,11 +493,7 @@ pub fn list_options(conn: &Connection, request_id: &str) -> Result<Vec<OptionRow
     Ok(rows)
 }
 
-/// The free-variable value snapshot recorded on this ask, in the order it
-/// was captured. Empty for an unknown `request_id`, same as every other
-/// read in this module keyed off a join table (`list_options`,
-/// `load_ask_statements`) — there is no row to be missing, only rows to
-/// find or not find.
+/// The free-variable value snapshot recorded on this ask, in capture order.
 pub fn load_ask_env(conn: &Connection, request_id: &str) -> Result<Vec<AskEnvRow>> {
     let mut stmt = conn.prepare(
         "SELECT seq, name, value FROM approval_env
@@ -620,18 +511,7 @@ pub fn load_ask_env(conn: &Connection, request_id: &str) -> Result<Vec<AskEnvRow
     Ok(rows)
 }
 
-/// Attach one advisory signal to an ask that already exists — the
-/// non-auto-allow half of `kj ledger signal add`: a hook body that already
-/// created the ask via [`create_auto_allowed_ask`]'s winner call attaches
-/// every OTHER scored clause this way, via `--request-id`. Fails with
-/// [`LedgerError::NotFound`] rather than silently inserting an orphan row —
-/// `approval_signals.request_id` is a real `REFERENCES approvals` foreign
-/// key (`schema.rs`), and this is the same check made loud at the Rust
-/// layer instead of only at the SQLite one. Not gated on the ask's own
-/// status: a signal is an annotation, attachable to a still-pending, a
-/// claimed, or an already-decided ask alike — it never changes what the
-/// ask decided (see the crate root docs: a classifier's `verdict` is
-/// advisory forever, never read by [`crate::rules::redeem`]).
+/// Attach an advisory signal to an existing ask (status-agnostic; never alters the ask's decision).
 pub fn add_signal(conn: &Connection, request_id: &str, sig: &crate::types::NewSignal) -> Result<SignalRow> {
     if get_approval(conn, request_id)?.is_none() {
         return Err(LedgerError::NotFound(request_id.to_string()));
@@ -786,9 +666,7 @@ pub fn load_statement(conn: &Connection, statement_digest: &str) -> Result<Optio
     }))
 }
 
-/// An ask's ordered statement list, each joined against its
-/// content-addressed body — replaces reading a `plan_digest` off
-/// `approvals` (which no longer exists; see `schema.rs` header).
+/// An ask's ordered statement list, joined against its content-addressed body.
 pub fn load_ask_statements(conn: &Connection, request_id: &str) -> Result<Vec<AskStatementRow>> {
     let mut stmt_q = conn.prepare(
         "SELECT stmt_seq, statement_digest FROM approval_ask_statements
@@ -923,35 +801,9 @@ fn load_vars(conn: &Connection, statement_digest: &str) -> Result<(Vec<String>, 
     Ok((free, bound))
 }
 
-/// Find an ask that is redeemable RIGHT NOW for `statement_digests` +
-/// `presented_label` (`docs/gate-resume.md`'s "an answered ask is
-/// redeemable" half) — `status = 'allowed'`, no `approval_redemptions` row
-/// yet, `authorized_label` equal to `presented_label`, `context_id`/
-/// `principal_id` matching when supplied, and its own statement list (via
-/// `approval_ask_statements`) EXACTLY equal to `statement_digests` — not a
-/// subset and not a superset. Exactness matters: the gate never applies a
-/// submission partially (`AskCoverage::verdict`'s doc — a partially covered
-/// ask escalates rather than running part of itself), so an ask covering
-/// three statements must never authorize a call presenting only two of
-/// them, and a call presenting a fourth must never be waved through by an
-/// ask that only ever saw three. Both sides are compared as ordered
-/// sequences in `stmt_seq` order, repetition included: `rm x; touch x` is
-/// not `touch x; rm x`, and a statement presented twice is not the one
-/// statement a human allowed.
-///
-/// **Only a human's answer is redeemable.** A row with `auto_reason` set was
-/// decided by a rule or a classifier, never by a person: it is an audit
-/// record of a call that already completed, not an offer waiting to be
-/// taken. Including those would leave every rule-covered call minting a
-/// latent authorization — and the moment the rule was forgotten, the next
-/// identical request would silently redeem one instead of asking anybody.
-/// Declared here as a property of the row rather than left to each caller
-/// to remember after deciding.
-///
-/// Ties on `created_at` aside, returns the OLDEST match — mirrors
-/// [`crate::rules::redeem`]'s scoping (same label/context/principal
-/// parameters) so a backlog of equally-shaped allowed asks drains in the
-/// order they were created, not newest-first.
+/// Find the oldest unredeemed human answer matching `statement_digests` (exact ordered sequence),
+/// `presented_label`, `actor_id`, and optional `context_id`/`principal_id`.
+/// Excludes auto-decided (`auto_reason IS NOT NULL`) rows.
 pub fn find_redeemable(
     conn: &Connection,
     statement_digests: &[&str],
@@ -998,14 +850,7 @@ pub fn find_redeemable(
     Ok(None)
 }
 
-/// When an ask's answer was consumed, or `None` while it is still unspent.
-/// Milliseconds since the unix epoch, like every other `*_at` in this schema.
-///
-/// The read side of `approval_redemptions`, and the reason to have one:
-/// without it, `allowed` and `allowed but already spent` are
-/// indistinguishable from outside the ledger, so a caller that minted a
-/// second ask instead of redeeming the first reads exactly like one whose
-/// answer never arrived.
+/// Epoch milliseconds when an ask's answer was consumed, or `None` if unspent.
 pub fn redeemed_at(conn: &Connection, request_id: &str) -> Result<Option<i64>> {
     conn.query_row(
         "SELECT redeemed_at FROM approval_redemptions WHERE request_id = ?1",
@@ -1055,25 +900,9 @@ pub struct UndeliveredAnswer {
     pub origin: crate::types::Origin,
 }
 
-/// Unredeemed human answers for the execution/resume driver, newest last.
-/// Result-review answers belong to their retained execution owner and are
-/// excluded; waking a caller to retry could repeat an executed command.
-///
-/// Apart from result-review ownership, the predicate follows
-/// [`find_redeemable`] without statement matching:
-/// decided, `auto_reason IS NULL`, and absent from `approval_redemptions`.
-/// The two must stay in step — this function decides who gets *told* an
-/// answer landed, and `find_redeemable` decides whether that answer still
-/// authorizes anything. A row here that `find_redeemable` would refuse
-/// sends a caller back to do nothing.
-///
-/// Denials are included on purpose. A denied caller that is never woken
-/// keeps its last word as "waiting on a human" and learns nothing; the
-/// point of resuming it is that it finds out.
-///
-/// This reports; it does not claim. Reading it twice returns the same rows,
-/// because only a redemption clears one — so a caller that wakes a context
-/// and gets no retry must not expect the row to disappear.
+/// Unredeemed human answers for the resume driver, oldest first.
+/// Excludes `hook_result` (owned by retained execution) and `auto_reason IS NOT NULL`.
+/// Does not claim rows; cleared only on redemption.
 pub fn undelivered_answers(conn: &Connection) -> Result<Vec<UndeliveredAnswer>> {
     let mut q = conn.prepare(
         "SELECT request_id, context_id, principal_id, status, description, origin FROM approvals
@@ -1208,11 +1037,7 @@ mod tests {
         assert_eq!(events[0].decided_option.as_deref(), Some("auto_allow"));
     }
 
-    /// `approval_signals.request_id` stays `NOT NULL` (Amy's ruling) — this
-    /// is provable at the schema level, not just by this crate's own API
-    /// never emitting a NULL: a raw INSERT bypassing this crate entirely
-    /// must also fail. This pins the schema decision this whole function
-    /// exists to serve, not just this function's own behavior.
+    /// `approval_signals.request_id` is `NOT NULL` at the schema level.
     #[test]
     fn approval_signals_request_id_column_is_not_null() {
         let conn = open_memory();
@@ -1999,21 +1824,7 @@ mod tests {
         assert_eq!(find_redeemable(&conn, &["fr-oldest"], "rm target", None, None, b"coder").unwrap(), Some((first, crate::types::ApprovalStatus::Allowed)));
     }
 
-    /// A `session`-scoped redemption boundary — not required by the task's
-    /// minimum list, but the same context/principal parameters
-    /// [`crate::rules::redeem`] takes deserve at least one round-trip test
-    /// each: a context/principal that doesn't match the ask's own must not
-    /// find it, and the ask's own context/principal must.
-    /// The gate hands a denial back to the caller that asked, then spends
-    /// it — so `find_redeemable` has to surface a denied ask, not only an
-    /// allowed one. Without this the caller would retry, find nothing, and
-    /// mint a duplicate ask forever (`docs/gate-resume.md`, rule 2).
-    /// Returning the status alongside the id is what lets the caller tell
-    /// the two answers apart; this function never interprets them.
-    ///
-    /// Falsified by narrowing the query's `status IN ('allowed','denied')`
-    /// back to `status = 'allowed'`: the denied ask was then not found and
-    /// the first assertion tripped. Reverted.
+    /// A denied ask must surface in `find_redeemable` and be spent once so callers do not retry forever.
     #[test]
     fn find_redeemable_finds_a_denied_ask_and_says_it_was_denied() {
         let conn = open_memory();
@@ -2040,14 +1851,7 @@ mod tests {
         );
     }
 
-    /// A rule-decided ask is an audit record, not an offer. Every call a
-    /// rule covers mints one of these; if they were redeemable, forgetting
-    /// the rule would hand the next identical request a stale
-    /// authorization nobody was asked for. Found when `kj ledger forget`
-    /// failed to take effect (kaijutsu `docs/gate-resume.md`).
-    ///
-    /// Falsified by dropping the `auto_reason IS NULL` clause: the
-    /// auto-allowed ask was found and the assertion tripped. Reverted.
+    /// Rule-decided asks (`auto_reason IS NOT NULL`) are audit records, not redeemable offers.
     #[test]
     fn find_redeemable_ignores_an_ask_a_rule_decided() {
         let conn = open_memory();

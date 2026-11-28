@@ -1,11 +1,4 @@
-//! The session picker is **the rank**.
-//!
-//! ACP's `session/list` is a session picker; kaijutsu already has one — the
-//! time well's rings. Seat order itself is `kaijutsu_client::rank` (moved
-//! there so the app, ACP and the terminal client all seat the same ten ids
-//! in the same order); this module is the ACP-specific half: mapping a
-//! [`ContextId`] to and from an ACP [`SessionId`], and rendering the ranked
-//! contexts as [`SessionInfo`] with a cwd every entry can show.
+//! ACP session picker backed by `kaijutsu_client::ranked_context_ids`.
 
 use std::path::{Path, PathBuf};
 
@@ -24,20 +17,7 @@ pub fn context_id_of(session: &SessionId) -> Option<ContextId> {
     ContextId::parse(session.0.as_ref()).ok()
 }
 
-/// The ACP session list: the rank, rendered as `SessionInfo`.
-///
-/// ACP requires a cwd, and every ranked context gets an entry — a context
-/// with no durable cwd (one created by a hook, the app, or `kj context
-/// create` rather than an ACP session) is defaulted to `fallback_cwd`
-/// (the directory the ACP client itself connected from), never dropped.
-///
-/// Amy's ruling (2026-08-18): omitting a cwd-less context used to hide it
-/// from the picker entirely — on a live 67-context kernel, only the
-/// ACP-created ones (a third of the total) ever showed up. Resuming or
-/// loading a session sets its real cwd anyway (`start_session` calls
-/// `set_context_cwd`), so the fallback is a default a session outgrows on
-/// first use, not a fabrication left standing — and a defaulted directory
-/// is a smaller lie than an invisible session.
+/// Render the ranked contexts as ACP `SessionInfo`, defaulting missing cwds to `fallback_cwd`.
 pub fn ranked_sessions(contexts: &[ContextInfo], fallback_cwd: &Path) -> Vec<SessionInfo> {
     let by_id: std::collections::HashMap<ContextId, &ContextInfo> =
         contexts.iter().map(|c| (c.id, c)).collect();

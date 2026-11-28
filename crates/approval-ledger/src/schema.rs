@@ -1,188 +1,31 @@
-//! DDL for the approval ledger. `migrate` is the crate's one schema entry
-//! point: idempotent (`CREATE TABLE/INDEX/TRIGGER IF NOT EXISTS`), safe to
-//! call on every process start, matching `KernelDb`'s approach
-//! (`kaijutsu-kernel/src/kernel_db.rs`) so this crate feels native next to
-//! it even though it has zero dependency on it.
+//! DDL and idempotent migration for the approval ledger.
 //!
-//! ## Design note: this schema is a *backwards* design, not a forward port
-//!
-//! An earlier draft mirrored the wire shape one-for-one: every plan-tree
-//! table keyed on `request_id`. That duplicates the entire statement/
-//! command/arg/redirect/var AST on every single ask, even when the exact
-//! same shell text is asked about a hundred times (which is the *common*
-//! case — a rule exists precisely to answer "have we seen this exact
-//! statement before?"). It also cannot express "a late answer arrived
-//! after timeout without silently overwriting `expired`" using one
-//! mutable `status` row. Both are fixed below.
-//!
-//! ## The content-addressed unit is the STATEMENT, not the ask (2026-08-14)
-//!
-//! Generalization granularity IS the point of a rule — a digest keyed on a whole (possibly
-//! multi-statement) ask only ever matches a verbatim repeat of that exact
-//! ask (`ls` and `ls; pwd` are unrelated asks under that scheme), which is
-//! allowlist fatigue in a new costume. A digest keyed on one statement
-//! generalizes at command-shape granularity (QwenPaw's
-//! ASK→approve→**generalize**), and the classifier this crate doesn't
-//! build yet exists to make THAT safe, not to make prompting bearable.
-//!
-//! This also aligns the schema with what kaish's own source already gives
-//! us, not just its names: `plan_program` returns `Vec<PlannedStatement>`,
-//! and `Plan::free_variables`/`bound_variables` are per-statement — there
-//! was never a coherent "whole program" digest to begin with, only a
-//! per-statement one (kaish-types' `PlanDigest` doc comment: a hash over
-//! ONE statement's rendered text).
-//!
-//! - `approval_statements` is the content-addressed root — one row per
-//!   distinct `statement_digest`, carrying `rendered` / `statement_kind` /
-//!   `has_free_vars` directly. This collapses the earlier two-table split
-//!   (a `approval_plans` root plus a child keyed `(plan_digest, stmt_seq)`)
-//!   that only existed because an ask-level digest could carry more than
-//!   one statement; a statement-level digest never does — a statement IS
-//!   its digest now, one row, not a row-per-(digest, position).
-//! - `approval_statement_commands` / `_args` / `_redirects` / `_vars` hang
-//!   off `statement_digest` alone — no `stmt_seq` in any of their keys.
-//!   `stmt_seq` belonged to the old ask-level rooting; it has no meaning
-//!   inside a statement's own timeless identity.
-//! - `approval_ask_statements` is the new many-to-many join carrying an
-//!   ask's ORDERED statement list: `(request_id, stmt_seq) →
-//!   statement_digest`. This is where order lives now — the statement
-//!   content itself has none, the same way a paragraph doesn't know which
-//!   page it's quoted on.
-//! - `approvals.plan_digest` is GONE, and deliberately not replaced by a
-//!   cached ask-level digest: that would be a second source of truth for
-//!   "what was asked" alongside `approval_ask_statements`, and a value
-//!   that can only ever be re-derived from another table is exactly the
-//!   kind of thing that drifts. Read an ask's statement set through the
-//!   join table (`ask::load_ask_statements`).
-//! - `approval_rules.plan_digest` → `statement_digest`: a rule is now a
-//!   standing verdict on ONE statement shape. An ask composed of several
-//!   statements is auto-decidable only if EVERY one of them is covered by
-//!   an active rule (`rules::redeem` / `AskVerdict`) — any statement
-//!   covered by a `deny` rule denies the whole ask outright; a partially
-//!   covered ask is never partially applied, it escalates.
-//!
-//! Nothing was deployed when this landed — no callers, no data anywhere —
-//! so this is a straight schema change: no migration ladder, no
-//! compatibility shim, written as if it had always been this shape.
-//!
-//! Two things a forward port would not have caught, from reading kaish's
-//! real types directly:
-//!
-//! - `PlannedRedirect::target` is a `PlannedValue`, the exact same
-//!   plain/redacted enum as a command argument — so
-//!   `approval_statement_redirects` reuses the args table's `value_kind` /
-//!   `value_text` / `redact_kind` / `fingerprint` shape instead of a
-//!   bespoke `target_kind`/`target_text` pair that would collide in name
-//!   with the *redirect operator* kind (`>`, `>>`, `2>`, …).
-//! - Free/bound variable analysis in kaish lives at the *statement* level
-//!   (`Plan::free_variables` / `bound_variables`), never per-command — so
-//!   `approval_statement_vars` is keyed `(statement_digest, name)` with no
-//!   `cmd_seq`, matching the real shape instead of inventing a finer grain
-//!   nothing produces.
-//!
-//! Where this deliberately does **not** follow a second-opinion review
-//! (`gemini-pro`, consulted on this exact question before the schema was
-//! first written): args and redirect targets stay in normalized child
-//! tables, not flattened to a JSON column on `approval_statement_commands`.
-//! That would trade away exactly the two things this schema needs from
-//! them — a `CHECK` that a redacted value never carries `value_text`, and
-//! a queryable `fingerprint` column for "has this same secret shown up
-//! under a different digest" auditing — for a query pattern (regex over a
-//! JSON blob) nobody asked for. `feedback_sql_schema.md`'s own stated
-//! exception ("JSON only when the relational model adds cost with zero
-//! query benefit") does not hold here.
-//!
-//! ## `approval_events` is an append-only ledger alongside the mutable
-//! `approvals` snapshot, not instead of it
-//!
-//! `approvals.status` / `claimed_at` / `decided_at` / … stay as real
-//! columns — there is exactly one row's worth of these per ask, so the
-//! write-amplification argument that justifies de-duplicating the (large,
-//! repeated) statement tree does not apply to them, and the hot "what's
-//! pending right now" query stays a plain indexed `SELECT`, not a
-//! "last-event-wins" derived read. But guarantee 6 explicitly requires a
-//! late answer after timeout to be *recorded*, and a single mutable row
-//! cannot represent both "this is what happened" and "this is what was
-//! rejected" — `approval_events` is where every claim/decide/expire/
-//! abandon *attempt* lands, success or not, so nothing about the ask's
-//! real history is ever lost to a later overwrite. `decide()`/`claim()`
-//! write both: the snapshot (if the attempt wins) and an event row
-//! (always).
+//! `migrate` is the single schema entry point (safe to call on every process start).
+//! Statements are content-addressed in `approval_statements` keyed by `statement_digest`;
+//! `approval_ask_statements` joins asks to their ordered statement lists (`(request_id, stmt_seq)`).
+//! `approval_events` is an append-only ledger of every claim/decide/expire/abandon attempt
+//! alongside the mutable `approvals` snapshot.
 
 use rusqlite::{Connection, OptionalExtension, Result as SqliteResult};
 
-/// The DDL, applied in dependency order (a table's `REFERENCES` target must
-/// already exist). Every statement is `IF NOT EXISTS` / `CREATE ... IF NOT
-/// EXISTS`, so `migrate` is safe to call every process start against an
-/// already-migrated database.
+/// Schema DDL applied in dependency order (`IF NOT EXISTS` throughout).
 ///
-/// **`IF NOT EXISTS` reaches a fresh database and no other.** Editing a
-/// table's definition here changes what a NEW database gets and nothing
-/// about an existing one — a widened `CHECK`, a new column, a changed
-/// default all stay invisible where the table already exists. Every such
-/// edit needs a step below (`add_rc_runs_script_count_column_if_missing`,
-/// `drop_legacy_value_enum_checks`) or it is a change that only works on
-/// a machine nobody has been using. There is still no migration-version
-/// table; kernel_db's ALTER-TABLE ladder
-/// (`kaijutsu-kernel/src/kernel_db.rs`) is the pattern to reach for as
-/// more of these accumulate.
-///
-/// **No column here CHECKs its value against an enumerated set in SQL.**
-/// SQLite cannot `ALTER` a `CHECK`, so the moment a set gains one more
-/// legal value, the constraint above cannot widen on a database that
-/// already ran an earlier `migrate()` — the write that needed the new
-/// value fails a constraint the new code cannot see. Every column's legal
-/// values are owned instead by the Rust type that writes it (`Origin`,
-/// `ApprovalStatus`, `ValueKind`, `VarBinding`, `SignalSourceKind`,
-/// `SignalVerdict`, `RuleScope`, `EventKind`, `RcOutcome` — all in
-/// `types.rs`), enforced at the one write path per table, where a new
-/// variant cannot be forgotten. `drop_legacy_value_enum_checks` below
-/// rebuilds every table that still carries one of these from before this
-/// rule. A `CHECK` on a fixed, non-enumerated shape is not this and
-/// stays: the plain/redacted consistency check on
-/// `approval_statement_args`/`approval_statement_redirects`, and the
-/// singleton guard on `ledger_generation`.
+/// New columns/changes on existing tables need explicit `ALTER TABLE` steps in [`migrate`].
+/// Value-enum `CHECK` constraints are omitted so Rust enums (`types.rs`) can grow without
+/// rebuilding SQLite tables; fixed structural `CHECK`s (plain/redacted consistency, singleton
+/// `ledger_generation`, council miss/threshold pairs) remain in SQL.
 const DDL: &str = r#"
--- ── Statement documents (content-addressed, immutable, shared) ─────────
--- A `PlannedStatement` (kaish 0.14 `plan_program` returns one per
--- top-level statement) rendered UNEXPANDED: `${HOME}` and `$(...)` stay
--- as written, because the point is to show a human what was *asked*,
--- before anything it names has resolved. `statement_digest` is the
--- caller's content hash over that rendered text with confirmation
--- credentials stripped (kaish's `strip_confirm_tokens` + the caller's own
--- hasher — this crate never computes a digest, only stores and matches
--- the one it's given). One row per distinct digest, regardless of how
--- many asks (or how many statements within one ask) reference it —
--- generalization is per-statement, so the same `rm ${TARGET}` shape
--- appearing in ten different asks, and possibly twice in one multi-line
--- ask, still stores its statement body exactly once.
+-- Content-addressed, unexpanded statements (one row per distinct digest).
 CREATE TABLE IF NOT EXISTS approval_statements (
     statement_digest TEXT    NOT NULL PRIMARY KEY,
     rendered          TEXT    NOT NULL,
-    -- kaish's open vocabulary ("command", "pipeline", "for", "and_chain",
-    -- …) — never CHECK-constrained here because kaish, not this crate,
-    -- owns that list and adds to it.
     statement_kind    TEXT    NOT NULL,
-    -- Cached at first insert from this statement's own
-    -- `approval_statement_vars` rows: 1 iff it has a `binding = 'free'`
-    -- variable. This is guarantee 3's fast path — the
-    -- `approval_rules_reject_free_variable_allow_rules` trigger below
-    -- reads this one column instead of re-scanning
-    -- `approval_statement_vars` on every allow-rule insert. Never
-    -- recomputed after insert: the statement is immutable, so the answer
-    -- can't change under it.
+    -- Cached from approval_statement_vars: 1 iff any binding = 'free'.
     has_free_vars     INTEGER NOT NULL,
     created_at        INTEGER NOT NULL
         DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER))
 );
 
--- Every command a statement would run — control-structure bodies, `if`
--- conditions, and `$(...)` substitutions included, because kaish's own
--- `plan_program` doc comment is explicit that each of those is a command
--- the statement runs. `backgrounded` is INTEGER 0/1 (SQLite has no BOOLEAN
--- affinity); matches kaish's `PlannedCommand::background`. Keyed on
--- `statement_digest` alone — no `stmt_seq`, since a statement's identity
--- IS its digest now (see file header).
 CREATE TABLE IF NOT EXISTS approval_statement_commands (
     statement_digest TEXT    NOT NULL REFERENCES approval_statements(statement_digest),
     cmd_seq          INTEGER NOT NULL,
@@ -191,16 +34,7 @@ CREATE TABLE IF NOT EXISTS approval_statement_commands (
     PRIMARY KEY (statement_digest, cmd_seq)
 );
 
--- One command's argv, in order. `value_kind` mirrors kaish's
--- `PlannedValue` exactly: `plain` carries the literal text in `value_text`;
--- `redacted` carries no text at all (kaish's own redaction — today only
--- its `--confirm=<key>` flag — never puts the credential in a plan to
--- begin with) and instead names what kind of thing was withheld
--- (`redact_kind`, e.g. `"confirm-key"`) plus an optional stable
--- `fingerprint` so an auditor can ask "same credential as last time?"
--- without ever holding it. The CHECK keeps the two shapes from being
--- storable in an inconsistent half-state (a `redacted` row with leftover
--- `value_text`, or a `plain` row silently missing its text).
+-- Plain values carry value_text; redacted values withhold text and carry redact_kind + optional fingerprint.
 CREATE TABLE IF NOT EXISTS approval_statement_args (
     statement_digest TEXT    NOT NULL,
     cmd_seq          INTEGER NOT NULL,
@@ -219,16 +53,7 @@ CREATE TABLE IF NOT EXISTS approval_statement_args (
     )
 );
 
--- A command's redirects (`>`, `>>`, `2>`, `<`, …). `op` is the operator as
--- kaish rendered it — a merge redirect (`2>&1`) has no target, so `op`
--- alone is `2>&1` and callers store a `plain` empty-string target for it
--- rather than invent a third value_kind, since kaish's own
--- `PlannedRedirect` always carries a `PlannedValue` target (never
--- `Option`). Target reuses the SAME plain/redacted vocabulary as args
--- (see file header: `PlannedRedirect::target` is literally a
--- `PlannedValue`, not a bespoke type) rather than a `target_kind`/
--- `target_text` pairing that would collide in name with "redirect
--- operator kind". Keyed on `statement_digest` alone, same as commands/args.
+-- Merge redirects (e.g. 2>&1) store a plain empty-string target.
 CREATE TABLE IF NOT EXISTS approval_statement_redirects (
     statement_digest TEXT    NOT NULL,
     cmd_seq          INTEGER NOT NULL,
@@ -248,16 +73,6 @@ CREATE TABLE IF NOT EXISTS approval_statement_redirects (
     )
 );
 
--- The statement-level variable analysis (`Plan::free_variables` /
--- `bound_variables` in kaish-types). THIS is the table guarantee 3 reads:
--- a row here with `binding = 'free'` means this statement must never back
--- a standing allow-always rule (`rm "$TARGET"` — the statement is
--- pre-resolution by design, so the digest can never be made safe by
--- resolving it later — see the trigger below for the allow/deny
--- asymmetry). `approval_statements.has_free_vars` is the cached
--- OR-reduction of this table, computed once when the statement is first
--- inserted. No `stmt_seq` — a variable belongs to the statement, not to
--- any one ask's use of it.
 CREATE TABLE IF NOT EXISTS approval_statement_vars (
     statement_digest TEXT NOT NULL,
     name             TEXT NOT NULL,
@@ -266,34 +81,10 @@ CREATE TABLE IF NOT EXISTS approval_statement_vars (
     FOREIGN KEY (statement_digest) REFERENCES approval_statements(statement_digest)
 );
 
--- ── Approvals (the ask) ───────────────────────────────────────────────
--- One row per ask, inserted and COMMITTED before any human is ever
--- prompted (guarantee 1 — durable before asked) — a crash between this
--- insert and showing the prompt leaves the row `pending`, never lost.
--- Deliberately NO foreign key on `context_id`: an audit row must outlive
--- the context that spawned it (contexts get archived/wiped; this ledger
--- does not — "retained forever with timestamps for later windowing").
--- `rc_run_id` IS a real foreign key because its target (`rc_runs`) shares
--- this crate's own never-pruned retention policy, so there's no
--- equivalent outlive-the-parent hazard. There is deliberately NO
--- `plan_digest` column here any more — an ask's statement set is
--- many-to-many via `approval_ask_statements` below, and caching a
--- derived "ask digest" here would be a second, driftable source of truth
--- for the same fact (see file header). `status` plus its own timestamp/
--- actor columns stay a plain mutable snapshot (not folded into
--- `approval_events`) because there is exactly one of each per ask — no
--- duplication to fight — and the hottest query this ledger serves
--- ("what's pending right now") wants a direct indexed read, not a
--- last-event-wins derivation. `approval_events` below carries the
--- history a single mutable row cannot: every claim/decide/expire/abandon
--- *attempt*, including the ones this table's own immutability trigger
--- rejects.
+-- No FK on context_id so audit rows outlive archived/wiped contexts.
 CREATE TABLE IF NOT EXISTS approvals (
     request_id       TEXT    NOT NULL PRIMARY KEY,
     context_id       BLOB    NOT NULL,
-    -- The performer and its assigned reviewer are separate from the
-    -- requester/redemption identity. Nullable preserves legacy rows without
-    -- inventing provenance for them.
     actor_id         BLOB,
     reviewer_id      BLOB,
     principal_id     BLOB    NOT NULL,
@@ -302,21 +93,11 @@ CREATE TABLE IF NOT EXISTS approvals (
     tool             TEXT,
     hook_id          TEXT,
     description      TEXT    NOT NULL,
-    -- The label-not-id anchor (guarantee 4): what this ask NAMED, not an id
-    -- that could later resolve elsewhere. NULL is legal here (not every
-    -- ask names a single reusable thing) but NOT NULL on `approval_rules`
-    -- below — a rule with nothing to compare a redemption's label against
-    -- would be a guard that can never fail, which is worse than no rule.
     authorized_label TEXT,
     rc_run_id        TEXT    REFERENCES rc_runs(run_id),
     status           TEXT    NOT NULL DEFAULT 'pending',
     created_at       INTEGER NOT NULL
         DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER)),
-    -- Nullable on purpose: whether (and how long until) an ask auto-expires
-    -- is caller policy, not something this storage crate should force —
-    -- but a NULL here means nothing ever fails this ask closed on a clock,
-    -- so a caller that wants guarantee 2's timeout leg must set it, or own
-    -- calling `abandon()` some other way.
     expires_at       INTEGER,
     claimed_at       INTEGER,
     claimed_by       BLOB,
@@ -325,30 +106,14 @@ CREATE TABLE IF NOT EXISTS approvals (
     decided_option   TEXT,
     remember_scope   TEXT,
     auto_reason      TEXT,
-    -- The context's cwd when this ask escalated. An approval authorizes the
-    -- operation it was asked about, not a similar one run wherever the
-    -- context has since moved to, so the directory has to travel with the
-    -- ask rather than with the process that raised it. NULL when the caller
-    -- had no persisted cwd to protect.
     cwd              TEXT,
-    -- The text to run if this ask is allowed, verbatim. NOT
-    -- `authorized_label` and NOT a statement's `rendered`: the first means
-    -- different things per origin and the second is a rendering built for a
-    -- human to read. NULL means this ask cannot be executed on approval and
-    -- its caller must retry instead. docs/gate-resume.md.
+    -- Verbatim source to run if allowed; NULL grants no execution on resume.
     exec_source      TEXT,
-    -- The separately supplied stdin replayed with exec_source.
     exec_stdin       TEXT,
-    -- The block pair this ask's call already authored, which an execution on
-    -- approval fills in rather than authoring a second pair beside them.
-    -- `BlockId::to_key()` form. NULL when the calling path had no blocks to
-    -- name at gate time.
+    -- Pre-authored block pair (`BlockId::to_key()`), filled in on approval execution.
     command_block_id TEXT,
     output_block_id  TEXT,
-    -- Who authored the pair above, and therefore who must be told when an
-    -- execution on approval fills it: 'turn' (a model turn's own pair, its
-    -- turn ended at the gate) or 'session' (a connected session watching its
-    -- own blocks, told nothing). NULL when no pair is linked.
+    -- 'turn' or 'session' when a block pair is linked.
     pair_owner       TEXT,
     continuation_epoch INTEGER
 );
@@ -357,16 +122,7 @@ CREATE INDEX IF NOT EXISTS idx_approvals_status_created
 CREATE INDEX IF NOT EXISTS idx_approvals_context_created
     ON approvals(context_id, created_at);
 
--- An ask's ORDERED statement list — the many-to-many join between an
--- ephemeral `approvals` row and the shared, content-addressed
--- `approval_statements`. This is where `stmt_seq` (ask-relative position)
--- lives now; a statement's own tables (`approval_statement_*`) carry none,
--- because the same statement body can sit at position 0 in one ask and
--- position 2 in another. CASCADE on `request_id` is correct here (unlike
--- `approval_statement_*`, which are never cascaded): this join row is
--- wholly OWNED by the ask, not shared — deleting an ask (never expected in
--- practice, but not disallowed) should drop its ordered-list links without
--- touching the statement content other asks may still reference.
+-- Ordered statement join per ask; CASCADE drops links without touching shared statements.
 CREATE TABLE IF NOT EXISTS approval_ask_statements (
     request_id       TEXT    NOT NULL REFERENCES approvals(request_id) ON DELETE CASCADE,
     stmt_seq         INTEGER NOT NULL,
@@ -376,14 +132,7 @@ CREATE TABLE IF NOT EXISTS approval_ask_statements (
 CREATE INDEX IF NOT EXISTS idx_approval_ask_statements_digest
     ON approval_ask_statements(statement_digest);
 
--- A decided ask's status is a one-way ratchet into a terminal state
--- (guarantee 6). This is enforced at the single Rust write site
--- (`decide`/`expire`/`abandon` all use `UPDATE ... WHERE status IN
--- ('pending','claimed') ... RETURNING`, so a losing attempt affects zero
--- rows and never reaches this trigger at all) — but the trigger is the
--- backstop for any OTHER write path, present or future, that forgets that
--- WHERE clause: it turns a silent lost-update into a loud SQLite error
--- instead of a quietly overwritten `expired`/`denied`.
+-- Backstop trigger keeping terminal statuses immutable.
 CREATE TRIGGER IF NOT EXISTS approvals_decided_is_immutable
 BEFORE UPDATE OF status ON approvals
 FOR EACH ROW WHEN OLD.status IN ('allowed', 'denied', 'expired', 'abandoned')
@@ -391,10 +140,6 @@ BEGIN
     SELECT RAISE(ABORT, 'approval already reached a terminal status; re-deciding is refused (guarantee 6)');
 END;
 
--- ── Approval options ─────────────────────────────────────────────────
--- The choices offered to the human (e.g. allow-once / allow-always /
--- deny), in presentation order. Wholly owned by one ask — CASCADE is safe
--- (nothing else references these rows).
 CREATE TABLE IF NOT EXISTS approval_options (
     request_id TEXT    NOT NULL REFERENCES approvals(request_id) ON DELETE CASCADE,
     seq        INTEGER NOT NULL,
@@ -404,13 +149,7 @@ CREATE TABLE IF NOT EXISTS approval_options (
     PRIMARY KEY (request_id, seq)
 );
 
--- ── Approval environment snapshot ────────────────────────────────────
--- The value every free `${VAR}` this ask's statements read held at ask
--- time, captured once so the human who approves and the execution that
--- later runs see the same values. `value` is NULL when the variable was
--- unset then — a row exists for every free variable name regardless, so
--- an unset variable and no snapshot at all are never confused. Wholly
--- owned by one ask, same as `approval_options` above: CASCADE is safe.
+-- Free-variable values captured at ask time (value IS NULL when unset).
 CREATE TABLE IF NOT EXISTS approval_env (
     request_id TEXT    NOT NULL REFERENCES approvals(request_id) ON DELETE CASCADE,
     seq        INTEGER NOT NULL,
@@ -419,15 +158,7 @@ CREATE TABLE IF NOT EXISTS approval_env (
     PRIMARY KEY (request_id, seq)
 );
 
--- ── Approval signals ─────────────────────────────────────────────────
--- Advisory annotations attached to an ask (a rule that almost matched, a
--- classifier's risk score on one command) — informational, never itself a
--- gate. `stmt_seq`/`cmd_seq` point at THIS ASK's statement position (via
--- `approval_ask_statements`), not at a statement's timeless identity — a
--- signal is tied to the occasion it fired on, not to the statement body,
--- so it stays ask-relative even though the plan tree itself moved to
--- digest-keying. Both nullable: a signal can speak to the whole ask
--- rather than one command within it.
+-- Advisory signals tied to this ask (not a gate).
 CREATE TABLE IF NOT EXISTS approval_signals (
     request_id  TEXT    NOT NULL REFERENCES approvals(request_id) ON DELETE CASCADE,
     seq         INTEGER NOT NULL,
@@ -443,18 +174,7 @@ CREATE TABLE IF NOT EXISTS approval_signals (
     PRIMARY KEY (request_id, seq)
 );
 
--- ── Approval events (the append-only ledger) ────────────────────────
--- Every claim/decide/expire/abandon ATTEMPT, whether it won or lost —
--- this is what makes guarantee 6's "a late answer after timeout is
--- recorded, never silently dropped or silently applied" representable at
--- all. A single mutable `status` column can hold only the CURRENT truth;
--- this table holds every truth that was ever attempted against it. `kind
--- = 'late_decision'` is the specific row a rejected post-terminal decide()
--- writes — never a `decided` row, because it never became the outcome.
---
--- `kind` carries no CHECK — see the growable-value-set rule in this
--- constant's doc comment. The set is `EventKind` in `types.rs`, enforced
--- at the one write path (`events::append`).
+-- Append-only ledger of every claim/decide/expire/abandon/redeem/escalate attempt.
 CREATE TABLE IF NOT EXISTS approval_events (
     request_id     TEXT    NOT NULL REFERENCES approvals(request_id) ON DELETE CASCADE,
     seq            INTEGER NOT NULL,
@@ -473,30 +193,11 @@ CREATE TABLE IF NOT EXISTS approval_events (
     PRIMARY KEY (request_id, seq)
 );
 
--- ── Refused answer attempts ────────────────────────────────────────────
--- An answer this crate refused on an invariant, which therefore committed
--- nothing else. Today the one reason is `self_approval`: the answering
--- context is the context that raised the ask (`docs/approval-identity.md`).
--- A refusal that is only
--- returned to its caller is invisible to the measurement the gate is tuned
--- on, so it lands here.
---
--- A separate table rather than another `approval_events.kind`: `migrate` is
--- built entirely from `CREATE ... IF NOT EXISTS` and has no ALTER-TABLE path,
--- so widening that column's CHECK would never reach a database that already
--- ran an earlier `migrate()`, and the INSERT would then fail a constraint the
--- new code cannot see. A new table needs no migration machinery at all — the
--- same reasoning `approval_redemptions` below is built on.
---
--- `reason` carries no CHECK — see the growable-value-set rule in `DDL`'s
--- doc comment.
+-- Answers refused on an invariant (e.g. `self_approval`, see `docs/approval-identity.md`).
 CREATE TABLE IF NOT EXISTS approval_refusals (
     request_id     TEXT    NOT NULL REFERENCES approvals(request_id) ON DELETE CASCADE,
     seq            INTEGER NOT NULL,
     reason         TEXT    NOT NULL,
-    -- Nullable for symmetry with `approval_events.actor`: a refusal can be
-    -- recorded for an answerer that named no context, and `actor_context` is
-    -- then exactly what was missing.
     actor          BLOB,
     actor_context  BLOB,
     created_at     INTEGER NOT NULL
@@ -504,47 +205,15 @@ CREATE TABLE IF NOT EXISTS approval_refusals (
     PRIMARY KEY (request_id, seq)
 );
 
--- ── Approval redemptions (single-use consumption of an ALLOWED ask) ────
--- Whether an `allowed` ask has already authorized its one execution
--- (`docs/gate-resume.md`'s single-use redemption: an allowed ask must
--- never become a standing permission — that is what `approval_rules` is
--- for). A separate table, not an `approvals.redeemed_at` column, on
--- purpose: `migrate()` above is built entirely from `CREATE ... IF NOT
--- EXISTS` and has no ALTER-TABLE path (see the file header), so a new
--- column on an existing table would silently never appear in a database
--- that already ran an earlier `migrate()`. A new table needs no migration
--- machinery at all. The PRIMARY KEY is also what makes redemption
--- single-use in the concurrent case: a second `INSERT` for the same
--- `request_id` is decided by SQLite itself (a PRIMARY KEY conflict, or a
--- silent no-op under `INSERT OR IGNORE`), not by a read-then-write the
--- caller has to get right — see `decide::redeem_ask`. CASCADE is correct
--- here (unlike `approval_statement_*`): a redemption row is wholly owned
--- by the one ask it marks spent, never shared.
+-- Single-use consumption of an allowed ask (PRIMARY KEY prevents concurrent double-redemption).
 CREATE TABLE IF NOT EXISTS approval_redemptions (
     request_id  TEXT    NOT NULL PRIMARY KEY REFERENCES approvals(request_id) ON DELETE CASCADE,
     redeemed_at INTEGER NOT NULL
         DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER))
 );
 
--- ── Approval rules (standing "remember this" policy) ────────────────
--- A rule generalized from one statement of one decided approval
--- (`learned_from`), matched by (`statement_digest`, `authorized_label`)
--- against FUTURE asks' statements. Deliberately its own table, not a
--- wider-scope row in `approvals`: a rule has no options list, no
--- claim/decide lifecycle, no single originating ask (many future asks'
--- statements, across many different `request_id`s, can match the same
--- rule) — folding it into `approvals` would mean every approvals row
--- grows nullable rule-only columns and every rule grows nullable
--- ask-only columns, for two things read by completely different queries
--- (the human-prompt queue vs. the per-statement redemption fast-path).
--- `learned_from` intentionally has NO cascade: the rule is meant to
--- outlive the one ask that spawned it.
---
--- `statement_digest` and `authorized_label` are BOTH `NOT NULL` — tighter
--- than `approvals`, on purpose: a rule keyed on an unknown digest or an
--- unnamed label wouldn't be a guard that can fail closed, it would be a
--- guard that can never fire at all, which is a worse silent failure mode
--- than refusing to create it.
+-- Standing per-statement rules matched by (statement_digest, authorized_label).
+-- No cascade on `learned_from`: rules outlive the ask that spawned them.
 CREATE TABLE IF NOT EXISTS approval_rules (
     rule_id          TEXT    NOT NULL PRIMARY KEY,
     statement_digest TEXT    NOT NULL REFERENCES approval_statements(statement_digest),
@@ -560,31 +229,12 @@ CREATE TABLE IF NOT EXISTS approval_rules (
     revoked_at       INTEGER,
     actor_id         BLOB
 );
--- The redemption fast-path: "is there a live rule for this statement's
--- digest+label?" Partial (WHERE revoked_at IS NULL) so a revoked rule
--- never shadows — or gets confused with — a later live one keyed the
--- same way.
+-- Active rules index (revoked rules never shadow later ones).
 CREATE INDEX IF NOT EXISTS idx_approval_rules_active
     ON approval_rules(statement_digest, authorized_label) WHERE revoked_at IS NULL;
 
--- Guarantee 3's schema-level backstop: refuse an ALLOW-rule INSERT
--- outright when the referenced statement is known to carry a free
--- variable, or when the statement is NOT known at all. Gated on
--- `NEW.allow = 1` on purpose (fixed 2026-08-14, filed as the second
--- open item from the first build): a standing DENY rule for a
--- free-variable statement is strictly safety-increasing — it can only
--- ever make the gate MORE conservative for that shape — so blocking it
--- has no safety argument and was over-reach. Only an allow-always rule
--- can turn "the human never saw what this resolved to" into "nobody gets
--- asked again", which is the actual hazard. The `COALESCE(..., 1)` is
--- deliberate — a missing `approval_statements` row (e.g. `PRAGMA
--- foreign_keys` was left off, so the `REFERENCES` above didn't actually
--- block it) must fail CLOSED exactly like an unrecognized status must
--- (guarantee 2), not fall through as "no free vars found, so allow it".
--- The single Rust write site (`rules::learn_from_approval`) checks this
--- first — same `allow`-only gate — and returns a specific, readable
--- `FreeVariableRule` error naming the offending variable; this trigger is
--- what still stops it if a future write path ever bypasses that function.
+-- Backstop rejecting allow-always rules on statements with free variables or unrecorded digests
+-- (fail-closed via COALESCE(..., 1)); deny rules are permitted.
 CREATE TRIGGER IF NOT EXISTS approval_rules_reject_free_variable_allow_rules
 BEFORE INSERT ON approval_rules
 FOR EACH ROW WHEN NEW.allow = 1 AND COALESCE(
@@ -594,63 +244,14 @@ BEGIN
     SELECT RAISE(ABORT, 'refusing an allow-always rule: statement has a free variable, or its digest is unrecorded (guarantee 3, fail-closed)');
 END;
 
--- ── Ledger generation (a durable, trigger-maintained change counter) ──
--- The kernel broadcasts one fire-and-forget "something in the ledger
--- changed" notification to connected clients (Amy's ruling: information-
--- light events — no ask id, no status, no content, so a client that
--- doesn't care never has to look). `generation` is the entire payload of
--- that broadcast: a number that goes up exactly when something durable
--- changed underneath it, and never any other time.
---
--- One row, `CHECK (id = 1)` enforced — this is a scalar, not a table, and
--- the CHECK is what a normal INSERT/DELETE cannot violate their way
--- around. Deliberately durable in SQLite rather than an in-memory
--- `AtomicU64`: a counter that resets to zero on every kernel restart
--- cannot tell a client "nothing happened while you were away" from "the
--- process came back up" — only a value that survives the restart in the
--- same place the facts it counts live can make that distinction honestly.
---
--- `generation` is `INTEGER` — SQLite's native affinity, i.e. a signed
--- 64-bit integer — not an unsigned type. An unsigned counter would only
--- buy a lossy conversion at the SQLite boundary (SQLite's INTEGER storage
--- class IS i64; there is no unsigned column type to have one instead),
--- and at human approval-answering rates this counter will never approach
--- 2^63. There is no realistic scenario in which the sign bit unsigned
--- would reclaim is ever the constraint that matters.
+-- Durable monotonic change counter (singleton row enforced by CHECK (id = 1)).
 CREATE TABLE IF NOT EXISTS ledger_generation (
     id         INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
     generation INTEGER NOT NULL
 );
--- Idempotent seed: `migrate` may run more than once (per `DDL`'s own
--- doc comment above) and must never re-zero an already-advancing counter.
 INSERT OR IGNORE INTO ledger_generation (id, generation) VALUES (1, 0);
 
--- The triggers below are the ONLY writers of `generation` during normal
--- operation (the one deliberate exception, `bump_for_restart` in
--- `generation.rs`, is documented there). No Rust write path in this crate
--- calls `UPDATE ledger_generation` itself — the same reasoning
--- `events.rs`'s module doc gives for `seq` having exactly one
--- implementation applies here too: a table this ledger grows later gets
--- its bump for free by adding one more trigger, instead of depending on
--- every future write function remembering to call a bump helper by hand.
---
--- Each trigger fires `AFTER` its mutation, inside the SAME transaction —
--- a SQLite trigger is never a separate implicit transaction of its own.
--- That is the whole point: the bump can only ever land in the database
--- alongside the fact that caused it. A transaction that inserts an
--- approval and then rolls back takes its trigger-fired bump down with
--- it, so nothing observing `generation` can ever see a change number for
--- a fact that was not actually committed (pinned by
--- `generation_does_not_advance_on_a_rolled_back_transaction` in
--- `generation.rs`'s tests).
---
--- A trigger for a change to one ask also stamps that ask in
--- `approval_changes` with the generation it just produced. The bump and the
--- stamp share one trigger body so their order is fixed: the stamp always
--- equals the generation that announced it, and a reader that has seen
--- generation `g` finds every later change with `generation > g`
--- (`changes.rs`). `migrate` drops an older body that does not stamp
--- (`STAMPING_TRIGGERS`).
+-- Triggers atomically bump `ledger_generation` and stamp `approval_changes` inside the mutating txn.
 CREATE TABLE IF NOT EXISTS approval_changes (
     request_id TEXT    NOT NULL PRIMARY KEY REFERENCES approvals(request_id) ON DELETE CASCADE,
     generation INTEGER NOT NULL
@@ -681,14 +282,6 @@ BEGIN
         SELECT NEW.request_id, generation FROM ledger_generation WHERE id = 1;
 END;
 
--- Rules are included on purpose, not only the ask/event tables: a newly
--- learned allow-always rule changes what a FUTURE ask does before that
--- ask ever exists (guarantee 3's whole mechanism) — a client that only
--- watched `approvals`/`approval_events` would miss the one write that
--- silently changes its own next redemption outcome. All three mutation
--- kinds are covered: `revoke` (`rules::revoke`) is an UPDATE today, but a
--- future DELETE path is covered too, on the same "don't rely on every
--- write path remembering" reasoning as the rest of this section.
 CREATE TRIGGER IF NOT EXISTS ledger_generation_bump_on_rule_insert
 AFTER INSERT ON approval_rules
 BEGIN
@@ -707,30 +300,8 @@ BEGIN
     UPDATE ledger_generation SET generation = generation + 1 WHERE id = 1;
 END;
 
--- ── Family rules ──────────────────────────────────────────────────────
--- A human's "always allow kj handoff note": a rule keyed on a command
--- family, never on a statement's text. `family_key` is the gate policy's
--- key space — "kj <verb> [<subcommand>]" in canonical names, or
--- "<command> [<first argument>]" — normalized by the kernel, which owns
--- the verb tables; this crate stores and matches the string.
---
--- Guarantees 3 and 4 do not apply here, and the reason is the key: a
--- family key never reads arguments, so there is no variable value the
--- answerer did not see (guarantee 3) and no authorized text to mismatch
--- (guarantee 4) — generalizing past the arguments is what the answerer
--- asked for. What keeps that safe is structural and lives in the kernel:
--- a family allow is learned only from, and matches only, a command with
--- no redirect, no background flag, no heredoc and plain arguments
--- (`docs/gate-policy-tuning.md`, "Learned family rules").
---
--- No CHECK on `scope`: an enum column's CHECK has to be dropped by a
--- table rebuild when the enum grows (`drop_legacy_value_enum_checks`
--- below), so new enum-shaped columns leave it to Rust.
---
--- `actor_id`, here and on `approval_rules`, is the performer of the ask a
--- rule was learned from. A `character` rule matches it wherever that
--- character performs; an allow also needs the kernel's condition for the
--- call (`rules::RuleMatch`). Other scopes record it and do not read it.
+-- Rules keyed on a command family (e.g. "kj <verb> [<subcommand>]") rather than statement text.
+-- Safe only for plain, unredirected, foreground commands (enforced by kernel policy).
 CREATE TABLE IF NOT EXISTS approval_rule_families (
     rule_id      TEXT    NOT NULL PRIMARY KEY,
     family_key   TEXT    NOT NULL,
@@ -766,16 +337,7 @@ BEGIN
     UPDATE ledger_generation SET generation = generation + 1 WHERE id = 1;
 END;
 
--- An advisory signal attached to an ALREADY-EXISTING ask (`ask::add_signal`
--- — a hook body logging a second scored clause onto the ask its first
--- `--auto-allow` call created) is a durable change on its own: a live
--- `kj ledger show --signals` or an ACP session watching this ask would
--- otherwise see nothing move. A signal inserted alongside its OWN ask's
--- creation (`ask::create_ask`/`create_auto_allowed_ask`) is already covered
--- by the `approvals` insert trigger above — this one exists for the
--- standalone attach, and firing it there too is a harmless no-op re-bump,
--- not a double-count of anything a reader depends on (the invariant is
--- "changed ⇒ bumped", not "bumped exactly once per change").
+-- Bumps generation when attaching a signal to an existing ask.
 CREATE TRIGGER IF NOT EXISTS ledger_generation_bump_on_signal_insert
 AFTER INSERT ON approval_signals
 BEGIN
@@ -825,11 +387,7 @@ CREATE TABLE IF NOT EXISTS rc_run_scripts (
     output_block_id TEXT,
     PRIMARY KEY (run_id, seq)
 );
--- Content-addressed rc script bodies (same pattern as `hook_scripts` in
--- kernel_db.rs and `approval_statements` above): identical script text
--- across many runs stores once. No cascade target — a body must survive
--- even a run row's own (never-expected-in-practice) deletion, since other
--- runs may share it.
+-- Content-addressed rc script bodies (shared across runs, no cascade).
 CREATE TABLE IF NOT EXISTS script_bodies (
     sha256       TEXT    NOT NULL PRIMARY KEY,
     body         TEXT    NOT NULL,
@@ -837,21 +395,7 @@ CREATE TABLE IF NOT EXISTS script_bodies (
         DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER))
 );
 
--- ── Council decisions ────────────────────────────────────────────────
--- One row per System 1 decision on a shell submission, allow or not
--- (`docs/council.md`, "The record"). `request_id` names the ask the
--- decision led to and is NULL when none was raised; a decision outlives
--- its ask, so there is no cascade. `outcome` follows the growable-value-set
--- rule in `DDL`'s doc comment (`CouncilOutcome` in `council.rs` owns the
--- set). The fixed-shape rules stay in SQL: a miss carries its cause and
--- nothing else does, the threshold columns are all set or all NULL, and
--- `agree` and `spread` are both set or both NULL. `control_text_hits` is
--- the count of `council_control_text` rows; `bump_flavor` names a bump's
--- flavor and is set for a `bump` outcome only (the insert function holds
--- that rule; a refused bump has no `request_id`); `insert_council_decision`
--- writes both from the same list. `seat_bump` is the flavor the gate
--- refused the seat with when it refused the submission as a bump, set on
--- an unlinked shell decision only.
+-- One row per council decision on a shell submission (`request_id` is NULL when no ask was raised).
 CREATE TABLE IF NOT EXISTS council_decisions (
     decision_id       BLOB    NOT NULL PRIMARY KEY,
     request_id        TEXT    REFERENCES approvals(request_id),
@@ -969,13 +513,7 @@ CREATE TABLE IF NOT EXISTS council_control_text (
     PRIMARY KEY (decision_id, seq)
 );
 
--- One row per program a council-decided submission runs (`docs/council.md`,
--- "Programs are cases of their own"), hanging off the submission's shell
--- decision. A program whose text was read has its own decision in
--- `council_decisions` (`program_decision_id`); one whose text could not be
--- read has `unread_cause` and no decision. `path` and `sha256` name the file
--- judged, when the text came from a file. `imports_not_shown` holds the
--- space-separated local module names whose text the decision did not show.
+-- One row per program a council-decided submission runs.
 CREATE TABLE IF NOT EXISTS council_programs (
     decision_id         BLOB    NOT NULL REFERENCES council_decisions(decision_id) ON DELETE CASCADE,
     seq                 INTEGER NOT NULL,
@@ -997,12 +535,7 @@ CREATE TABLE IF NOT EXISTS council_programs (
 CREATE INDEX IF NOT EXISTS idx_council_programs_program_decision
     ON council_programs(program_decision_id);
 
--- One row per guardian decision that parsed (`docs/approval-identity.md`,
--- "The guardian"): the model's own verdict, risk level, user authorization,
--- and rationale, hanging off the decision row that records the gate's
--- outcome. `verdict`, `risk_level`, and `user_authorization` follow the
--- growable-value-set rule in `DDL`'s doc comment; the kernel's guardian
--- module owns the sets. A miss writes no row; its cause is on the decision.
+-- One row per guardian decision that parsed (`docs/approval-identity.md`).
 CREATE TABLE IF NOT EXISTS council_assessments (
     decision_id        BLOB NOT NULL PRIMARY KEY REFERENCES council_decisions(decision_id) ON DELETE CASCADE,
     verdict            TEXT NOT NULL,
@@ -1011,18 +544,7 @@ CREATE TABLE IF NOT EXISTS council_assessments (
     rationale          TEXT NOT NULL
 );
 
--- ── Council observations ─────────────────────────────────────────────
--- One row per read of a model character's council context
--- (`council-<character>`) under its own spec, made after the gate decided
--- (`docs/council.md`, "Council contexts are kaijutsu contexts"). It hangs
--- off the decision it observed and never changes that decision's rows.
--- `reviewer_context_id` is NULL when the label resolved to no live context;
--- `spec_id` and the identity columns are empty strings when the server never
--- reported them, as in `council_decisions`. `outcome` follows the
--- growable-value-set rule in `DDL`'s doc comment
--- (`CouncilObservationOutcome` in `council_observation.rs` owns the set). The
--- fixed-shape rule stays in SQL: a miss carries its cause and no choice, and
--- an answer carries its choice and no cause.
+-- Post-decision observations of `council-<character>` contexts.
 CREATE TABLE IF NOT EXISTS council_observations (
     observation_id  BLOB    NOT NULL PRIMARY KEY,
     decision_id     BLOB    NOT NULL REFERENCES council_decisions(decision_id) ON DELETE CASCADE,
@@ -1083,15 +605,8 @@ CREATE TABLE IF NOT EXISTS council_reviewer_skips (
 );
 "#;
 
-/// Create every table/index/trigger this crate owns, idempotently. Safe to
-/// call on every process start. Leaves `PRAGMA foreign_keys` (and
-/// `PRAGMA legacy_alter_table`) exactly as it found them on return — those
-/// are the caller's connection-wide settings to own (see the crate docs)
-/// — though `drop_legacy_value_enum_checks` below turns both off/on for
-/// the span of its own rebuild transaction and restores the observed
-/// values once that transaction ends, success or not; this crate's own
-/// invariants (guarantees 2, 3, 6) are enforced by `CHECK`s and triggers
-/// that do not depend on FK enforcement being on.
+/// Idempotently creates and migrates every table, index, and trigger owned by this crate.
+/// Preserves the caller's `PRAGMA foreign_keys` and `PRAGMA legacy_alter_table` settings.
 pub fn migrate(conn: &Connection) -> SqliteResult<()> {
     drop_triggers_that_do_not_stamp(conn)?;
     rename_table_if_present(conn, "council_voice_skips", "council_reviewer_skips")?;
@@ -1158,19 +673,7 @@ fn drop_triggers_that_do_not_stamp(conn: &Connection) -> SqliteResult<()> {
     Ok(())
 }
 
-/// Columns `approvals` gained after it shipped. Same shape and the same
-/// reason as [`add_rc_runs_script_count_column_if_missing`]: `DDL` gives a
-/// fresh database the columns already, and an existing one needs an
-/// `ALTER TABLE`, guarded by `PRAGMA table_info` so `migrate` stays safe to
-/// call on every process start.
-///
-/// `ALTER TABLE ... ADD COLUMN` does not rebuild the table, so none of the
-/// `ON DELETE CASCADE` hazard that a rebuild carries applies here —
-/// `approvals` has six cascading children and a rebuild would fire every one
-/// of them under `PRAGMA foreign_keys = ON`.
-///
-/// New nullable columns use [`add_columns_if_missing`] rather than another
-/// one-off function.
+/// Columns added to `approvals` after initial release (`ALTER TABLE` avoids rebuild cascades).
 const APPROVALS_ADDED_COLUMNS: &[(&str, &str)] = &[
     ("actor_id", "BLOB"),
     ("reviewer_id", "BLOB"),
@@ -1262,16 +765,9 @@ fn add_columns_if_missing(conn: &Connection, table: &str, columns: &[(&str, &str
     Ok(())
 }
 
-/// One table `drop_legacy_value_enum_checks` rebuilds to drop a value-enum
-/// `CHECK` it shipped before the rule in `DDL`'s doc comment existed.
-/// `legacy_check` is the exact `CHECK` clause text unique to the retired
-/// shape — never the bare word `CHECK`, since `approval_statement_args`
-/// and `approval_statement_redirects` each keep a SECOND `CHECK` (the
-/// plain/redacted consistency check) that must survive untouched.
-/// `body` is the rebuilt table's full column/key/FK list, exactly what
-/// sits between the parens of its `CREATE TABLE`; `columns` is the
-/// comma-separated list shared by both shapes, used to copy every row
-/// across unchanged.
+/// Table rebuild spec to drop legacy value-enum `CHECK` constraints.
+/// `legacy_check` must uniquely match the retired constraint (not bare `"CHECK"`,
+/// so plain/redacted consistency checks survive).
 struct ValueEnumRebuildSpec {
     table: &'static str,
     legacy_check: &'static str,
@@ -1471,47 +967,16 @@ const VALUE_ENUM_REBUILD_SPECS: &[ValueEnumRebuildSpec] = &[
     },
 ];
 
-/// Every table `VALUE_ENUM_REBUILD_SPECS` lists, rebuilt once each to drop
-/// the value-enum `CHECK` it shipped with before the rule in `DDL`'s doc
-/// comment — see there for why the constraint is gone rather than
-/// widened. Guarded per table on that spec's `legacy_check` text inside
-/// `sqlite_master.sql`, so an already-rebuilt database, or one that never
-/// carried this particular `CHECK`, does nothing; `migrate` must stay safe
-/// to call on every process start.
+/// Rebuilds tables carrying legacy value-enum `CHECK` constraints.
 ///
-/// `approvals` is the `ON DELETE CASCADE` parent of seven tables
-/// (`approval_ask_statements`, `approval_options`, `approval_env`,
-/// `approval_signals`, `approval_events`, `approval_refusals`,
-/// `approval_redemptions`).
-/// Rebuilding a table is create, copy, `DROP TABLE`, rename — and with
-/// `PRAGMA foreign_keys = ON` (the kernel's connection-wide setting,
-/// `kernel_db.rs`), `DROP TABLE` performs an implicit `DELETE FROM`, which
-/// fires every one of those cascade edges and deletes the ledger's entire
-/// approval history. So the whole set rebuilds inside ONE
-/// `foreign_keys = OFF` window: read the caller's current setting, turn it
-/// off, run every table's cycle inside a single transaction, run `PRAGMA
-/// foreign_key_check` and fail loudly — naming the offending table — if
-/// anything was left dangling, commit, then restore the setting that was
-/// read, on the error path too, so a caller checking `PRAGMA foreign_keys`
-/// afterward sees the same value it had before this ran either way.
-/// `PRAGMA foreign_keys` is a no-op inside a transaction, so it is set
-/// before `BEGIN` and restored after `COMMIT`/`ROLLBACK`, never inside
-/// either.
+/// Temporarily disables `PRAGMA foreign_keys` (so `DROP TABLE approvals` does
+/// not fire `ON DELETE CASCADE` on child tables) and enables `PRAGMA legacy_alter_table`
+/// (so SQLite does not reject renaming `approval_statements` while triggers on other
+/// tables reference it), then verifies `PRAGMA foreign_key_check` before committing
+/// and restores both PRAGMAs on return.
 ///
-/// `PRAGMA legacy_alter_table` gets the same before/restore treatment,
-/// for an unrelated reason: modern SQLite's `ALTER TABLE ... RENAME TO`
-/// re-validates every OTHER trigger and view in the schema that mentions
-/// the table being renamed, not only the ones on the table itself.
-/// `approval_rules_reject_free_variable_allow_rules` (on `approval_rules`)
-/// queries `approval_statements` in its body, so renaming
-/// `approval_statements` back into place fails that validation with "no
-/// such table: main.approval_statements" — the target briefly does not
-/// exist between this rebuild's `DROP` and `RENAME` — unless
-/// `legacy_alter_table` is ON, which turns that extra validation off.
-///
-/// Returns whether anything rebuilt, because the caller must then re-run
-/// `DDL` once to restore the indexes and triggers a `DROP TABLE` takes
-/// down along with its table.
+/// Returns `true` if any table was rebuilt (caller must re-run `DDL` to recreate
+/// dropped indexes and triggers).
 fn drop_legacy_value_enum_checks(conn: &Connection) -> SqliteResult<bool> {
     let mut any_needed = false;
     for spec in VALUE_ENUM_REBUILD_SPECS {
@@ -1612,16 +1077,6 @@ fn rebuild_one_value_enum_table(conn: &Connection, spec: &ValueEnumRebuildSpec) 
     ))
 }
 
-/// `rc_runs.script_count` was added to `DDL` above after real databases
-/// already existed with the old `rc_runs` shape — `CREATE TABLE IF NOT
-/// EXISTS` does nothing to a table that is already there, so those
-/// databases need an actual `ALTER TABLE` to gain the column. This is the
-/// crate's first ALTER-TABLE step (kernel_db's ALTER-TABLE ladder,
-/// `kaijutsu-kernel/src/kernel_db.rs`, is the pattern to reach for as more
-/// of these accumulate). Guarded by `PRAGMA table_info` so a fresh
-/// database — which already has the column from `DDL` — never re-runs the
-/// `ALTER TABLE` and fails on a duplicate column; `migrate` must stay safe
-/// to call on every process start.
 fn add_rc_runs_script_count_column_if_missing(conn: &Connection) -> SqliteResult<()> {
     let has_column = conn
         .prepare("PRAGMA table_info(rc_runs)")?

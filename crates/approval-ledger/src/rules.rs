@@ -1,22 +1,9 @@
-//! Standing "remember this" rules — generalizing one statement of a
-//! decided approval into a rule that can auto-decide future asks'
-//! statements (guarantees 3 and 4), and composing a whole ask's coverage
-//! from those per-statement rules (Amy's 2026-08-14 ruling — see
-//! `schema.rs` header: generalization granularity is the point, so
-//! coverage is checked and composed per statement, never per ask).
+//! Standing per-statement and command-family rules.
 //!
-//! [`learn_from_approval`] is guarantee 3's single write site: it is the
-//! only function in this crate that inserts into `approval_rules`, and it
-//! refuses — with [`LedgerError::FreeVariableRule`] naming the offending
-//! variable — when the targeted statement has any `binding = 'free'`
-//! variable AND the rule being created is an `allow` rule. A `deny` rule
-//! for the same free-variable statement is permitted (a standing deny is
-//! strictly safety-increasing).
-//!
-//! [`redeem`] is guarantee 4: it never conflates "no rule covers this
-//! statement" with "a rule covers this statement but not what you
-//! presented" — at every position in the statement set, not just the
-//! first.
+//! [`learn_from_approval`] refuses allow-always rules on statements with free
+//! variables ([`LedgerError::FreeVariableRule`]; deny rules are allowed).
+//! [`redeem`] checks coverage per statement and fails loudly with
+//! [`LedgerError::LabelMismatch`] if a matching digest has a different label.
 
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -25,17 +12,8 @@ use crate::error::{LedgerError, Result};
 use crate::time::now_millis;
 use crate::types::{AskCoverage, FamilyRuleRow, RuleRow, RuleScope, StatementVerdict, parse_enum};
 
-/// Generalize one statement of a decided approval (`request_id`,
-/// `stmt_seq` into `approval_ask_statements`) into a standing rule.
-/// `rule_id` is generated (UUIDv7). Fails with [`LedgerError::NotFound`]
-/// if `request_id` doesn't exist, [`LedgerError::NoSuchStatement`] if
-/// `stmt_seq` isn't one of its statements (including an ask with no
-/// statements at all — a `kj_verb`-origin ask has nothing to generalize
-/// through this path), [`LedgerError::NoLabelRecorded`] if it has no
-/// `authorized_label`, and — the guarantee this function exists to
-/// protect — [`LedgerError::FreeVariableRule`] if the targeted statement
-/// reads an unresolved variable AND `allow` is `true`. None of these leave
-/// a partial row: every check runs before the `INSERT`.
+/// Generalize one statement of a decided approval (`request_id`, `stmt_seq`) into a standing rule.
+/// Fails with `FreeVariableRule` if `allow` is true and the statement reads any free variable.
 pub fn learn_from_approval(
     conn: &Connection,
     request_id: &str,
@@ -86,13 +64,7 @@ pub fn learn_from_approval(
         }
     }
 
-    // Learning a rule does not spend the answer it was learned from. The
-    // answer is still owed to its caller, and its delivery spends it: the
-    // approval worker runs a stored command once, and a caller's retry
-    // redeems an answer with no stored command (a retry that a rule covers
-    // spends it too). One human decision, one use; the rule covers later
-    // calls. A forget that lands before delivery leaves that one use in
-    // place. See `docs/gate-resume.md`.
+    // Learning a rule does not spend the answer it was learned from; delivery spends it.
     require_actor_for_character(&approval, scope)?;
     let rule_id = uuid::Uuid::now_v7().to_string();
     let now = now_millis();
@@ -158,18 +130,9 @@ const IN_SCOPE: &str = "(scope = 'always'
       OR (scope = 'session' AND context_id = ?2 AND principal_id = ?3)
       OR (scope = 'character' AND actor_id = ?4 AND (allow = 0 OR ?5)))";
 
-/// Check a set of statement digests (an ask's ordered statement list, or
-/// any other set a caller wants to probe) against active rules for
-/// `presented_label`, and return the per-statement coverage
-/// ([`AskCoverage::verdict`] composes it: deny wins outright, allow needs
-/// every statement covered, anything else escalates).
-///
-/// Fails loudly with [`LedgerError::LabelMismatch`] — and stops processing
-/// immediately, not just for that one statement — the instant ANY
-/// statement in the set is covered by a rule for a DIFFERENT label
-/// (guarantee 4). This is never folded into `Uncovered`: a scope
-/// violation anywhere in the set must be loud, not indistinguishable from
-/// an ordinary cache-miss.
+/// Check `statement_digests` against active rules for `presented_label`.
+/// Fails immediately with [`LedgerError::LabelMismatch`] if any statement matches
+/// a rule for a different label.
 pub fn redeem(
     conn: &Connection,
     statement_digests: &[&str],
@@ -185,17 +148,8 @@ pub fn redeem(
     Ok(AskCoverage { per_statement })
 }
 
-/// One statement's worth of [`redeem`], for any scope — three distinguishable outcomes
-/// (guarantee 4):
-/// - `Uncovered` — no rule at all covers this statement+scope. A clean
-///   cache-miss; ask a human.
-/// - `Allow`/`Deny(rule)` — a rule covers it AND its `authorized_label`
-///   matches `presented_label`.
-/// - `Err(LabelMismatch)` — a rule covers this statement+scope but
-///   authorizes a *different* label than what's being presented now.
-///
-/// One statement at a time, because a character rule's condition is a fact
-/// about each statement's own target.
+/// Check one statement digest against active rules in `scope`, returning
+/// `Uncovered`, `Allow`/`Deny`, or `Err(LabelMismatch)`.
 pub fn redeem_statement(
     conn: &Connection,
     statement_digest: &str,
@@ -233,12 +187,7 @@ pub fn redeem_statement(
     }
 }
 
-/// Revoke a rule of either kind (digest or family) by `rule_id`, as `by`.
-/// Only the rule's creator may revoke it: a performer must not remove the
-/// deny its reviewer taught. A rule with no recorded creator cannot be
-/// revoked. Idempotent: revoking an already-revoked rule is a no-op
-/// success, not an error — only a `rule_id` neither table knows is
-/// [`LedgerError::RuleNotFound`].
+/// Revoke a digest or family rule (creator-only, idempotent if already revoked).
 pub fn revoke(conn: &Connection, rule_id: &str, by: &[u8]) -> Result<()> {
     let (created_by, revoked) = match get_rule(conn, rule_id)? {
         Some(rule) => (rule.created_by, rule.revoked_at.is_some()),
@@ -267,16 +216,9 @@ pub fn revoke(conn: &Connection, rule_id: &str, by: &[u8]) -> Result<()> {
 
 // ── Family rules ────────────────────────────────────────────────────────
 
-/// Mint one family rule per key from a decided approval. The single write
-/// site for `approval_rule_families`. Fails with
-/// [`LedgerError::NotFound`] for an unknown `request_id` and
-/// [`LedgerError::NoFamilyKey`] when `family_keys` is empty; guarantees 3
-/// and 4 do not apply (schema comment on the table). The structural
-/// conditions a family allow rests on are the kernel's to check before
-/// calling, since only it can plan the ask's source.
-///
-/// Learning leaves the answer it was learned from for its delivery to
-/// spend, exactly as [`learn_from_approval`] does.
+/// Mint one family rule per key from a decided approval.
+/// Callers must verify structural safety conditions (no redirects/background/heredoc/free vars)
+/// before creating a family allow rule.
 pub fn learn_family_from_approval(
     conn: &Connection,
     request_id: &str,

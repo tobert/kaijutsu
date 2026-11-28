@@ -1,15 +1,7 @@
-//! Durable record of council observations and reviewer skips
-//! (`docs/council.md`, "Council contexts are kaijutsu contexts").
+//! Durable record of post-decision council observations and reviewer skips.
 //!
-//! An observation is one read of a model character's council context under its own
-//! spec, made after the gate decided. It hangs off the decision it observed
-//! and never changes that decision's rows. A skip records a character on the
-//! reviewer chain that has no council context.
-//!
-//! [`insert_council_observation`] writes an observation and its question and
-//! option rows in one transaction; [`insert_council_reviewer_skips`] writes a
-//! decision's skips in one transaction. Readers return rows in the order they
-//! were written.
+//! An observation is one read of a model character's `council-<character>` context
+//! under its own spec, and never mutates the decision row it hangs off.
 
 use rusqlite::{Connection, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};

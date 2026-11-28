@@ -1,29 +1,9 @@
-//! `kaijutsu-acp` — an Agent Client Protocol (ACP v1) bridge onto a kaijutsu
-//! kernel.
+//! `kaijutsu-acp` — Agent Client Protocol (ACP v1) bridge onto a kaijutsu kernel.
 //!
-//! ```text
-//! ACP client (toad / Zed / Happy / …)
-//!    │  JSON-RPC 2.0 over stdio (ACP v1)
-//! kaijutsu-acp
-//!    │  kaijutsu-client (SSH + Cap'n Proto), --connect
-//! kaijutsu-server / kernel
-//! ```
-//!
-//! Same architecture as `kaijutsu-mcp`, and for the same reason: the kernel
-//! already speaks a rich protocol over SSH, so a bridge is a translation layer
-//! and nothing else. No RPC code is forked — `ActorHandle` is consumed as-is.
-//!
-//! **Which way does the agency point?** In MCP, kaijutsu is a *tool* another
-//! agent calls. In ACP, kaijutsu is the *agent* and the ACP client is the
-//! connected player's seat. So a session's context is performed by a model
-//! character, such as `coder`, named with `--character` or by the
-//! connection's own key, and runs that character's rc directory.
-//!
-//! ## Version stance
-//!
-//! ACP **v1 only**. The `agent-client-protocol` crate's `2.0.0` is crate
-//! SemVer; protocol v2 is a draft behind `unstable_protocol_v2`, which stays
-//! off. See docs/acp.md.
+//! Translates ACP v1 JSON-RPC 2.0 over stdio into `kaijutsu-client` RPCs (`ActorHandle`).
+//! Kaijutsu acts as the *agent* and the ACP client is the connected player's seat;
+//! contexts are performed by the character named with `--character` or the connection key.
+//! Speaks ACP v1 only (`unstable_protocol_v2` stays off).
 
 pub mod bridge;
 pub mod mcp;
@@ -65,15 +45,8 @@ pub struct AcpBridge {
     pub kernel: KernelBridge,
     pub sessions: SessionRegistry,
     client_info: Mutex<Option<Implementation>>,
-    /// The most recent `cwd` an ACP client reported at session creation
-    /// (`session/new`/`session/load`/`session/resume`'s `req.cwd`) — the
-    /// bridge did not retain this anywhere before this change; it is
-    /// captured here solely to serve as `session/list`'s fallback for
-    /// contexts with no durable cwd of their own (`rank::ranked_sessions`).
-    /// A genuine client-reported value, not a fabricated one — see
-    /// `handle_list_sessions`, which prefers `ListSessionsRequest.cwd`
-    /// (ACP's own field for this) and falls back to this only when the
-    /// client left that unset.
+    /// Most recent `cwd` reported by the ACP client at session creation, used as a
+    /// `session/list` fallback for contexts with no durable cwd.
     last_client_cwd: Mutex<Option<PathBuf>>,
     /// The MCP servers each live session declared, by context. A prompt
     /// redeclares them, which is a no-op while they run and restarts them
@@ -97,11 +70,7 @@ impl AcpBridge {
         self.client_info.lock().clone()
     }
 
-    /// Remember an ACP client's self-reported cwd. Called at every
-    /// session-creating request (`new`/`load`/`resume`), each of which
-    /// carries its own `req.cwd` — the most recent one wins, which is fine:
-    /// a single ACP process talks to one editor in one cwd at a time in the
-    /// common case, and this is a display fallback, not durable state.
+    /// Record the client's self-reported cwd on `new`/`load`/`resume`.
     fn note_client_cwd(&self, cwd: &std::path::Path) {
         *self.last_client_cwd.lock() = Some(cwd.to_path_buf());
     }
@@ -113,15 +82,7 @@ impl AcpBridge {
     }
 }
 
-/// What this agent tells a client it can do.
-///
-/// `load_session` and `session/list` are both on, because both map onto
-/// something kaijutsu genuinely has (a durable context, and the time well's
-/// rank). Prompt capabilities are all `false`: this bridge forwards text and
-/// nothing else today — an image in a prompt would be silently dropped, and
-/// advertising a capability we drop is worse than declining it. MCP
-/// capabilities stay at their default: stdio, which every agent supports,
-/// and neither `http` nor `sse`.
+/// Capabilities advertised to ACP clients (text-only prompts, stdio MCP, session load/list/delete/resume/close).
 fn agent_capabilities() -> AgentCapabilities {
     AgentCapabilities::new()
         .load_session(true)
@@ -247,12 +208,7 @@ pub async fn serve_stdio(bridge: Arc<AcpBridge>) -> Result<(), Error> {
         .await
 }
 
-/// Negotiate down, never up.
-///
-/// We answer with the lower of what the client asked for and the highest we
-/// implement — v1. A client that asks for v2 (or anything later) gets v1 and
-/// speaks v1; claiming a version we do not implement is how a client ends up
-/// calling a method that does not exist. See docs/acp.md, "Version stance".
+/// Negotiate down to at most ACP v1.
 pub fn negotiate_version(client_asked: ProtocolVersion) -> ProtocolVersion {
     if client_asked.as_u16() >= ProtocolVersion::V1.as_u16() {
         ProtocolVersion::V1
@@ -493,9 +449,7 @@ fn validate_acp_cwd(cwd: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Tell the client when its session's cwd is `/`. The kernel accepts `/`,
-/// so a session is never trapped there, but it is almost always a mistake.
-/// See `docs/shell-envelope.md`, "A cwd of `/`".
+/// Warn the client when its session's cwd is `/` (usually unintentional).
 fn warn_root_cwd(cx: &ConnectionTo<Client>, session_id: &SessionId, cwd: &std::path::Path) {
     if !kaijutsu_types::shell_envelope::is_root_cwd(cwd) {
         return;
@@ -606,25 +560,9 @@ async fn refresh_command_catalog(
     Ok(())
 }
 
-/// `session/list` — ONE kernel round trip, never a per-context loop.
-///
-/// Used to call `context_cwd(context_id)` once per ranked context (68 RPCs
-/// for a 67-context kernel) and drop any context with no durable cwd from
-/// the picker. `ContextHandleInfo.cwd` now rides `listContexts` itself, so
-/// this is a single call; and `rank::ranked_sessions` now defaults a
-/// cwd-less context's cwd rather than omitting the context (Amy,
-/// 2026-08-18 — see `rank::ranked_sessions`'s doc comment).
-///
-/// The fallback cwd, in priority order: `req.cwd` — ACP's own field for
-/// this on `ListSessionsRequest` ("filter by working directory", but a
-/// value the client bothered to send is exactly "the client's cwd" for
-/// this call) — then the cwd this bridge saw most recently at session
-/// creation (`AcpBridge::last_client_cwd`). If genuinely neither exists
-/// (a `session/list` before any session has ever been created on this
-/// bridge, from a client that also sends no `cwd`), the fallback is `.`
-/// — a relative, visibly-a-placeholder value, deliberately NOT
-/// `std::env::current_dir()` (that would silently name the ACP process's
-/// own directory as if it meant something about the client).
+/// `session/list` in a single kernel round trip.
+/// Fallback cwd order: `req.cwd`, then `AcpBridge::last_client_cwd`, then `.`
+/// (avoiding `std::env::current_dir()`, which reflects the bridge process, not the client).
 async fn handle_list_sessions(
     bridge: Arc<AcpBridge>,
     req: ListSessionsRequest,

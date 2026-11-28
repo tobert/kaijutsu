@@ -86,9 +86,7 @@ pub struct CaptureControl {
     pool: Arc<Mutex<Pool>>,
     node: String,
     instance: String,
-    /// Read at keep time so the artifact carries the offset its window's
-    /// stamps were minted with (`docs/midi.md` "The one timebase") — a reader
-    /// reconciling wallclock anchors later needs to know which clock they are.
+    /// Read at keep time so the artifact carries the clock offset its window stamps used.
     clock: kaijutsu_client::KernelClockHandle,
 }
 

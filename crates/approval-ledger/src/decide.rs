@@ -1,21 +1,9 @@
-//! Deciding, expiring, and abandoning an ask — guarantees 2 and 6.
+//! Deciding, expiring, and abandoning an ask.
 //!
-//! All three transitions share one shape: an atomic `UPDATE ... WHERE
-//! status IN ('pending', 'claimed') ... RETURNING`, inside a single `BEGIN
-//! IMMEDIATE` transaction that also appends the matching
-//! `approval_events` row. A row that has already left `pending`/`claimed`
-//! matches zero rows in the `UPDATE` — it is *never mutated*, satisfying
-//! guarantee 6 by construction rather than by a separate check-then-write
-//! race. `schema.rs`'s `approvals_decided_is_immutable` trigger is the
-//! backstop for any write path that skips this module's `WHERE` clause.
-//!
-//! There is exactly one predicate a caller should use to ask "is this
-//! actually allowed": [`crate::types::ApprovalStatus::is_allowed`]. It
-//! returns `true` for precisely one variant. Every terminal path this
-//! module produces — `denied`, `expired`, `abandoned` — and every
-//! not-yet-decided state (`pending`, `claimed`) reads `false` through that
-//! one predicate. There is no second place in this crate that decides
-//! "was this allowed" differently (guarantee 2).
+//! Transitions use atomic `UPDATE ... WHERE status IN ('pending', 'claimed') ... RETURNING`
+//! inside `BEGIN IMMEDIATE` so terminal rows are never overwritten; `approvals_decided_is_immutable`
+//! backstops this at the schema level. [`crate::types::ApprovalStatus::is_allowed`] is the
+//! single fail-closed predicate for authorization.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -54,25 +42,9 @@ pub struct DecideInput<'a> {
     pub auto_reason: Option<&'a str>,
 }
 
-/// Require the assigned reviewer to answer, while refusing the performing
-/// actor even if it switches contexts.
-///
-/// The one ask an actor may answer is its own **self-confirmation**: a row
-/// whose reviewer snapshot IS its actor, raised when every resolution
-/// layer above the actor was exhausted or a human pointed the assignment
-/// back at it. Only that actor may answer it — a stranger is still
-/// refused — and [`decide`] records the answer with a
-/// [`EventKind::SelfConfirmation`] row beside the decision
-/// (`docs/approval-identity.md`).
-///
-/// Call this **before claiming**. [`decide`] calls it too, so the invariant
-/// holds for every caller, but a claim taken first would leave the ask
-/// `claimed` by the one seat that may not answer it — locking out the seats
-/// that may.
-///
-/// Every refusal appends an `approval_refusals` row before returning
-/// a distinct identity error. A refusal that is only returned to its caller
-/// is invisible to the measurement the gate is tuned on.
+/// Require the assigned reviewer to answer, refusing the performing actor
+/// (except self-confirmation asks where `actor_id == reviewer_id`, `docs/approval-identity.md`).
+/// Call before claiming to avoid stranding a claim. Appends to `approval_refusals` on failure.
 pub fn ensure_not_self_approval(
     conn: &Connection,
     request_id: &str,
@@ -100,20 +72,10 @@ pub fn ensure_not_self_approval(
     Ok(())
 }
 
-/// Decide a `pending` or `claimed` ask. On success, `status` becomes
-/// `allowed` or `denied` per `input.allow`.
+/// Decide a `pending` or `claimed` ask.
 ///
-/// If the ask already reached a terminal status, this is a **late
-/// answer**: it does not overwrite anything (the `UPDATE` matches zero
-/// rows), but what was presented is still appended to `approval_events`
-/// as a `late_decision` row before returning
-/// [`LedgerError::AlreadyDecided`] — the history is recorded, never
-/// silently dropped and never silently applied (guarantee 6).
-///
-/// Participates in an existing transaction, so an ask can be created and
-/// decided in one commit and is never visible `pending` in between. Its
-/// caller must roll back on error, and a refusal or late answer made inside
-/// it commits its audit row only if that caller commits.
+/// Late answers on terminal asks append a `late_decision` event and return
+/// [`LedgerError::AlreadyDecided`]. Participates in an existing transaction if open.
 pub fn decide(conn: &Connection, request_id: &str, input: DecideInput) -> Result<ApprovalRow> {
     decide_with_denial_reason(conn, request_id, input, None)
 }
@@ -267,36 +229,9 @@ pub fn abandon(conn: &Connection, request_id: &str, reason: Option<&str>) -> Res
     transition(conn, request_id, "abandoned", EventKind::Abandoned, reason)
 }
 
-/// Abandon every still-`pending` ask, once at kernel cold start — the
-/// sweep that makes the restart rule real: an ask must not survive a
-/// kernel restart, because the machinery to safely resume an approved
-/// action across one is where the exactly-once risk lives, and a
-/// duplicated destructive action is worse than an honestly buried ask. A
-/// human who answers a swept ask is told nothing happened and must ask
-/// again — `reason` is what `kj ledger show` displays to explain why, so
-/// callers should say the restart happened and that a retry is the next
-/// step, not just "abandoned". Returns how many asks this call moved.
-///
-/// **Sweeps `claimed` as well as `pending`**, via
-/// [`ask::list_unresolved`] rather than [`ask::list_pending`]. The queue
-/// view hides a `claimed` row because an answerer is working it and a
-/// second answerer would step on the claim — true while that answerer's
-/// process is alive, and only then. At a cold start there is no claimant,
-/// so a `claimed` row is an answerer that died mid-decision, and it is
-/// reachable from neither the queue nor the history: leaving it is
-/// leaving a row that can never be seen or answered again.
-///
-/// **Does not touch `allowed`/`denied`.** Those are answered but possibly
-/// not yet redeemed (`redeem_ask`) — abandoning one would silently
-/// destroy a human's answer that is still good to deliver. `abandoned`
-/// and `expired` are already terminal and untouched for the same reason
-/// [`abandon`] never overwrites a terminal row.
-///
-/// Each abandonment joins the caller's transaction, or commits independently
-/// when no transaction is open. A caller-supplied transaction must roll back
-/// the sweep on error. Without one, earlier successful abandonments stay
-/// committed. A row that becomes terminal before abandonment is skipped;
-/// other failures stop the sweep and are returned to the caller.
+/// Abandon all non-terminal (`pending` and `claimed`) asks at kernel cold start,
+/// excluding `Drift`, `Refusal`, and `Board` asks which survive restarts.
+/// Already-decided asks (`allowed`/`denied`) are left untouched.
 pub fn abandon_unresolved_on_restart(conn: &Connection, reason: &str) -> Result<usize> {
     let unresolved = crate::ask::list_unresolved(conn)?;
     let mut swept = 0usize;
@@ -320,20 +255,8 @@ pub fn abandon_unresolved_on_restart(conn: &Connection, reason: &str) -> Result<
     Ok(swept)
 }
 
-/// Abandon every unresolved ask a context raised, because the context is
-/// archived and will never act on an answer.
-///
-/// Same shape as [`abandon_unresolved_on_restart`] and for the same reason:
-/// an ask that silently stops being answerable is worse than one honestly
-/// buried — a human would answer it, be told nothing, and nothing would
-/// happen. A cold start is one piece of good evidence that no waiter
-/// remains; an archived context is another.
-///
-/// Decided asks are left alone, exactly as the restart sweep leaves them:
-/// abandoning an `allowed` row would destroy a human's answer, and the
-/// answer stays in the audit trail whether or not anything can collect it.
-///
-/// Returns how many rows were swept.
+/// Abandon all unresolved (`pending`/`claimed`) asks for an archived context.
+/// Decided asks are left untouched.
 pub fn abandon_unresolved_for_archived_context(
     conn: &Connection,
     context_id: &[u8],
@@ -458,42 +381,10 @@ fn transition(
     }
 }
 
-/// Redeem a single-use, already-`allowed` ask (`docs/gate-resume.md`'s
-/// "an answered ask is redeemable" half). Returns `Ok(true)` if THIS call
-/// performed the redemption, `Ok(false)` if the answer was already
-/// delivered to an earlier call. Errors with [`LedgerError::NotDecided`]
-/// if the ask carries no answer at all — see that variant's doc for why
-/// this must not collapse into `Ok(false)`.
-///
-/// **A denial is an answer, and is redeemed like an approval.** An allowed
-/// ask authorizes one execution; a denied ask delivers one refusal. Both
-/// are spent afterward. Redeeming only approvals would leave a denied
-/// caller retrying, finding nothing to redeem, and creating a second
-/// identical ask — forever, with the answer already given and no way for a
-/// human to stop it by answering again. One question, one answer,
-/// delivered once. `docs/gate-resume.md` in kaijutsu carries the reasoning.
-///
-/// The caller decides what an answer *means*; this function only records
-/// that it was delivered. Read the status (via
-/// [`crate::ask::find_redeemable`] or `get_approval`) to know which it was.
-///
-/// Atomicity is the `approval_redemptions.request_id` PRIMARY KEY, not a
-/// SELECT-then-INSERT: the `INSERT OR IGNORE` below either changes one row
-/// (this call won) or zero (someone else's redemption already exists), and
-/// that row count — not a prior read — is the decision. `BEGIN IMMEDIATE`
-/// (`claim.rs`'s pattern) is not needed to arbitrate this race: unlike a
-/// `pending → claimed` transition, there is no window where two callers
-/// could each believe they are about to win before either writes, because
-/// SQLite itself, not this function, is what decides the `INSERT`'s
-/// outcome. The transaction below exists only so the redemption row and
-/// its `approval_events` row commit together, not to win a race.
-///
-/// The status check runs on `conn` directly, before the transaction opens,
-/// deliberately not re-checked inside it: `allowed` and `denied` are both
-/// terminal (`approvals_decided_is_immutable` in `schema.rs`), so a row
-/// read as either here can never read as anything else later — there is no
-/// staleness window to close.
-/// Participates in an existing transaction; its caller must roll back on error.
+/// Atomically redeem a single-use `allowed`, `denied`, or cancelled ask.
+/// Returns `Ok(true)` on the winning call, `Ok(false)` if already redeemed,
+/// or [`LedgerError::NotDecided`] if the ask has no answer.
+/// Participates in an existing transaction if open.
 pub fn redeem_ask(conn: &Connection, request_id: &str) -> Result<bool> {
     let status: Option<String> = conn
         .query_row("SELECT status FROM approvals WHERE request_id = ?1", params![request_id], |row| row.get(0))
@@ -858,18 +749,7 @@ mod tests {
         assert!(matches!(&err, LedgerError::NotDecided { status, .. } if status == "expired"));
     }
 
-    /// **A denial is an answer, and is spent like an approval.** This is
-    /// the test that stops the loop described in `docs/gate-resume.md`: if
-    /// only approvals were redeemable, a denied caller would retry, find
-    /// nothing to redeem, and mint a second identical ask forever, while a
-    /// human watched duplicates pile up with no way to stop it by
-    /// answering. Redeeming does not *interpret* the answer — the caller
-    /// reads the status to learn which it was — it only records that the
-    /// answer was delivered, once.
-    ///
-    /// Falsified by restoring the `status != "allowed"` check that this
-    /// contract replaced: the first redemption then failed with
-    /// `NotDecided { status: "denied" }` instead of winning. Reverted.
+    /// A denial is redeemed once like an approval so callers do not retry and mint duplicates.
     #[test]
     fn a_denied_ask_is_redeemable_exactly_once() {
         let conn = open_memory();

@@ -1,20 +1,7 @@
-//! The inbox: kaijutsu (or any embedder) as a **listener**.
+//! Listening Unix-socket inbox (`uds:` target without writing into `~/.claude/sessions/`).
 //!
-//! `SendMessage` delivers to an arbitrary `uds:` path with no entry in
-//! `~/.claude/sessions/` **[probed]** — bind a listener, address it by
-//! path, bytes arrive. So an embedder binds its own socket and becomes a
-//! first-class reply target *without writing a fake descriptor into Claude
-//! Code's private registry*. Replies then work by CC's own documented rule:
-//! the replying agent copies the incoming `from` attribute as its `to`.
-//!
-//! ## Security posture (carried from the crate docs)
-//!
-//! Auth is not enforced on this socket; **the file permissions are the real
-//! boundary**. [`Inbox::bind`] therefore creates its directory 0700 and
-//! chmods the socket to 0600, and every [`ReceivedMessage`] is
-//! **unauthenticated input**: attribution is sender-asserted, a forged
-//! `from-name` arrives intact, and nothing downstream may treat attribution
-//! as authorization.
+//! [`Inbox::bind`] creates a 0700 directory and chmods the socket to 0600.
+//! Inbound attribution is sender-asserted and unauthenticated.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
