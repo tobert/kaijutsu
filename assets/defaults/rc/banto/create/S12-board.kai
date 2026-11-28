@@ -1,0 +1,7 @@
+# Open banto's own board so `tick/S10-watch.kai` has a board to watch.
+set -e
+board="$KJ_CHARACTER/$KJ_CHARACTER"
+exists="$(kj board list "$KJ_CHARACTER" --json | jq -r --arg board "$board" 'map(.handle) | index($board) != null')"
+if test "$exists" = false; then
+  kj board create "$KJ_CHARACTER" --for "$KJ_CHARACTER" --policy open --desc "Notes for banto"
+fi

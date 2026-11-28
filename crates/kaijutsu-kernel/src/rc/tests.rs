@@ -5514,6 +5514,146 @@ esac
         });
     }
 
+    /// The create lifecycle opens banto's own board, so the tick's board probe
+    /// has something to read.
+    #[test]
+    fn banto_create_opens_its_own_board() {
+        crate::on_rc_thread(|| async {
+            let f = banto_fixture().await;
+            let name = rc_performer(&f.d, "banto");
+            let handle = format!("{name}/{name}");
+            let boards = f.d.kernel_db().lock().list_all_character_boards(false).unwrap();
+            let found = boards.iter().any(|(owner, b)| format!("{owner}/{}", b.slug.clone().unwrap_or_default()) == handle);
+            assert!(found, "no board {handle} after create: {boards:?}");
+            f.d.kernel().shutdown_runtime_worker().await.unwrap();
+        });
+    }
+
+    /// A board probe that fails is an urgent signal and says why, as the
+    /// asks and roster probes do.
+    #[test]
+    fn a_banto_tick_treats_a_failed_board_probe_as_urgent() {
+        crate::on_rc_thread(|| async {
+            let mut f = banto_fixture().await;
+            let name = rc_performer(&f.d, "banto");
+            {
+                let db = f.d.kernel_db().lock();
+                let board = db.get_character_board_by_slug(db.get_character_by_name(&name).unwrap().unwrap().principal_id, &name).unwrap().unwrap();
+                db.archive_board(board.board_id).unwrap();
+            }
+            let out = f.tick().await;
+            assert!(out.contains("board=ERR") && out.contains("urgent=1"), "{out}");
+            f.d.kernel().shutdown_runtime_worker().await.unwrap();
+        });
+    }
+
+    /// Quiet ticks run no inference, so they leave the backoff where it was.
+    #[test]
+    fn a_banto_tick_grows_the_backoff_only_when_a_wake_started() {
+        crate::on_rc_thread(|| async {
+            let mut f = banto_fixture().await;
+            // Settle the state first: an unchanged state is the case that doubles.
+            f.woke(10);
+            let first = f.tick().await;
+            let sig = first.split_whitespace().find(|w| w.starts_with("asks=")).unwrap().to_string();
+            f.set_env("BANTO_LAST_STATE", &sig);
+            for _ in 0..4 {
+                f.woke(10);
+                let out = f.tick().await;
+                assert!(out.contains("quiet"), "{out}");
+            }
+            let backoff = f.env("BANTO_BACKOFF_SECS");
+            assert!(backoff.is_none() || backoff.as_deref() == Some("300"), "quiet ticks grew the backoff: {backoff:?}");
+            f.d.kernel().shutdown_runtime_worker().await.unwrap();
+        });
+    }
+
+    /// A reset returns to the configured base, not a fixed 300.
+    #[test]
+    fn a_banto_tick_resets_the_backoff_to_the_configured_base() {
+        crate::on_rc_thread(|| async {
+            let mut f = banto_fixture().await;
+            f.set_env("BANTO_BASE_BACKOFF_SECS", "120");
+            f.raise_ask("first");
+            let out = f.tick().await;
+            assert!(out.contains("waking"), "{out}");
+            assert_eq!(f.env("BANTO_BACKOFF_SECS").as_deref(), Some("120"));
+            f.d.kernel().shutdown_runtime_worker().await.unwrap();
+        });
+    }
+
+    /// A drive the kernel refuses starts nothing: the tick says why, leaves
+    /// the signal pending, and does not fail.
+    #[test]
+    fn a_banto_tick_survives_a_refused_drive() {
+        crate::on_rc_thread(|| async {
+            let mut f = banto_fixture().await;
+            f.raise_ask("first");
+            f.d.kernel_db().lock().conclude_context(f.main).unwrap();
+            let out = f.tick().await;
+            assert!(out.contains("nothing started") && out.contains("pending"), "{out}");
+            assert!(f.env("BANTO_LAST_STATE").is_none(), "a refused wake recorded its state");
+            assert!(f.env("BANTO_LAST_INFERENCE_EPOCH").is_none(), "a refused wake recorded its epoch");
+            f.d.kernel().shutdown_runtime_worker().await.unwrap();
+        });
+    }
+
+    /// A last wake in the future (a clock jump) holds the gates no longer than
+    /// the wait itself.
+    #[test]
+    fn a_banto_tick_floors_a_future_last_wake() {
+        crate::on_rc_thread(|| async {
+            let mut f = banto_fixture().await;
+            f.raise_ask("first");
+            f.woke(-100_000);
+            let out = f.tick().await;
+            assert!(out.contains("elapsed=0s"), "{out}");
+            let epoch: i64 = f.env("BANTO_LAST_INFERENCE_EPOCH").unwrap().parse().unwrap();
+            assert!(epoch <= BantoFixture::now() + 1, "the future epoch stayed: {epoch}");
+            f.d.kernel().shutdown_runtime_worker().await.unwrap();
+        });
+    }
+
+    /// A change no wake reported stays unreported: with idle sweeps off, a
+    /// non-urgent change reaches no model, so it is not marked seen.
+    #[test]
+    fn a_banto_tick_marks_a_state_seen_only_when_a_wake_reports_it() {
+        crate::on_rc_thread(|| async {
+            let mut f = banto_fixture().await;
+            f.set_env("BANTO_IDLE_SWEEP", "0");
+            f.woke(10);
+            let out = f.tick().await;
+            assert!(out.contains("changed=1") && out.contains("quiet"), "{out}");
+            assert!(f.env("BANTO_LAST_STATE").is_none(), "an unreported state was recorded");
+            f.d.kernel().shutdown_runtime_worker().await.unwrap();
+        });
+    }
+
+    /// When more topics changed than the cap, the prompt says so and gives the
+    /// query for the rest, rather than consuming them unread.
+    #[test]
+    fn a_banto_tick_names_the_query_for_board_changes_beyond_its_cap() {
+        crate::on_rc_thread(|| async {
+            let mut f = banto_fixture().await;
+            let name = rc_performer(&f.d, "banto");
+            let banto_caller = KjCaller { actor_id: f.banto(), principal_id: f.banto(), privileged: false, context_id: Some(f.main), ..console_caller(&f.d) };
+            let hand = KjCaller { actor_id: f.other, principal_id: f.other, privileged: false, ..banto_caller.clone() };
+            for title in ["One", "Two", "Three"] {
+                let r = f.d.dispatch(&argv(&["board", "post", &format!("{name}/{name}"), "--title", title, "body"]), &hand).await;
+                assert!(r.is_ok(), "board post: {}", r.message());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            f.set_env("BANTO_BOARD_LIMIT", "2");
+            f.set_env("BANTO_BOARD_SEEN_EPOCH", &(BantoFixture::now() - 600).to_string());
+            let out = f.tick().await;
+            assert!(out.contains("board=2") && out.contains("waking"), "{out}");
+            let prompts: Vec<String> = f.d.block_store().block_snapshots(f.main).unwrap().into_iter()
+                .map(|b| b.content).filter(|c| c.contains("tick (urgent)")).collect();
+            assert!(prompts.iter().any(|p| p.contains("kj board recent") && p.contains("--limit 500")), "{prompts:?}");
+            f.d.kernel().shutdown_runtime_worker().await.unwrap();
+        });
+    }
+
     /// A tick that wakes banto for board activity advances the board cursor,
     /// so the same post does not wake it again.
     #[test]
@@ -5522,8 +5662,6 @@ esac
             let mut f = banto_fixture().await;
             let name = rc_performer(&f.d, "banto");
             let banto_caller = KjCaller { actor_id: f.banto(), principal_id: f.banto(), privileged: false, context_id: Some(f.main), ..console_caller(&f.d) };
-            let r = f.d.dispatch(&argv(&["board", "create", &name]), &banto_caller).await;
-            assert!(r.is_ok(), "board create: {}", r.message());
             let hand = KjCaller { actor_id: f.other, principal_id: f.other, privileged: false, ..banto_caller.clone() };
             let r = f.d.dispatch(&argv(&["board", "post", &format!("{name}/{name}"), "--title", "Look here", "body"]), &hand).await;
             assert!(r.is_ok(), "board post: {}", r.message());
