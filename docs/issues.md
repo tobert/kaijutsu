@@ -39,6 +39,7 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - **`mcp-kaijutsu-1121-1956`** is a dead session context left live because
   it still holds the music kohai `bass`, `pads`, and `drums`. Decide whether
   to archive them with it.
+- **`kj session show` refuses the key `kj session list` prints.** `list` prints `claude-code/<session>/<subagent>`; `show` takes a session id or a context, so a subagent binding can be shown only by its context.
 
 ## Kernel MCP client: what the hardening pass leaves open (2026-11-27)
 - The client no longer advertises elicitation, because nothing answers it.

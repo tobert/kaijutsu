@@ -204,7 +204,6 @@ fn a_subagent_is_a_child_context_with_its_prompt_and_reply() {
 
         assert_mirrored(&listener.handle_event(subagent_start(SID, "agent-7f2654d6", "Explore")).await);
         assert_mirrored(&listener.handle_event(subagent_stop(SID, "agent-7f2654d6", "Explore", "Found three call sites.")).await);
-        assert_mirrored(&listener.handle_event(agent_tool_after(SID, "list the call sites", "agent-7f2654d6")).await);
 
         let sessions = bound_sessions(&mcp).await;
         let child = sessions
@@ -231,6 +230,7 @@ fn a_subagent_is_a_child_context_with_its_prompt_and_reply() {
         let data = again.data.expect("attach data");
         assert_eq!(data["created"], false, "{data}");
         assert_eq!(data["senpai"], parent.context_id.to_hex(), "the session's context is the child's senpai: {data}");
+        assert_mirrored(&listener.handle_event(agent_tool_after(SID, "list the call sites", "agent-7f2654d6")).await);
 
         let author = PrincipalId::for_agent_session(SID);
         let in_child = mirrored(&mcp, child_ctx, author).await;
@@ -252,6 +252,82 @@ fn a_subagent_is_a_child_context_with_its_prompt_and_reply() {
         assert!(
             !blocks(&mcp, child_ctx).await.iter().any(|b| matches!(b.kind, BlockKind::ToolCall | BlockKind::ToolResult)),
             "the prompt is a User block, not a tool block"
+        );
+        assert!(is_archived(&mcp, child_ctx).await, "a child with its reply and prompt both recorded is archived");
+    });
+}
+
+/// A background subagent's prompt arrives first, at launch: the child stays
+/// live until its reply lands, then is archived. A late event for it opens
+/// nothing new. Falsified by archiving on the prompt alone, or by a stray
+/// event re-attaching a fresh context for a closed child.
+#[test]
+fn a_subagent_whose_prompt_lands_first_is_archived_after_its_reply() {
+    run_local(async {
+        let server = start_server().await;
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        assert_mirrored(&listener.handle_event(prompt(SID, "survey in the background")).await);
+
+        assert_mirrored(&listener.handle_event(subagent_start(SID, "agent-bg000001", "Explore")).await);
+        assert_mirrored(&listener.handle_event(agent_tool_after(SID, "look around", "agent-bg000001")).await);
+        let bindings = subagent_bindings(&mcp, SID).await;
+        assert_eq!(bindings.len(), 1, "{bindings:?}");
+        let child = kaijutsu_types::ContextId::parse(bindings[0]["context_id"].as_str().unwrap()).unwrap();
+        assert!(!is_archived(&mcp, child).await, "the prompt alone leaves the child live");
+
+        assert_mirrored(&listener.handle_event(subagent_stop(SID, "agent-bg000001", "Explore", "Looked around.")).await);
+        assert!(is_archived(&mcp, child).await, "the reply closes it");
+        let author = PrincipalId::for_agent_session(SID);
+        assert_eq!(
+            user_and_model(&mirrored(&mcp, child, author).await),
+            [(Role::User, "look around".to_string()), (Role::Model, "Looked around.".to_string())],
+            "both landed before the archive"
+        );
+
+        assert_mirrored(&listener.handle_event(subagent_stop(SID, "agent-bg000001", "Explore", "again")).await);
+        let bindings = subagent_bindings(&mcp, SID).await;
+        assert_eq!(bindings.len(), 1, "a closed child is not re-attached: {bindings:?}");
+        assert_eq!(bindings[0]["context_id"].as_str().unwrap(), child.to_hex());
+    });
+}
+
+/// Claude Code's own helpers (recaps, prompt suggestions) carry no agent
+/// type. Their replies share one live `misc` child, and the parent gets no
+/// note per helper. Falsified by a child per helper, by a "Subagent started"
+/// note for a helper, or by archiving the shared child on a helper's stop.
+#[test]
+fn helpers_without_an_agent_type_share_one_misc_child() {
+    run_local(async {
+        let server = start_server().await;
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        assert_mirrored(&listener.handle_event(prompt(SID, "hello")).await);
+        let parent = remote(&mcp).bound("claude-code", SID).await.unwrap();
+
+        for (id, reply) in [("a-helper-0001", "recap one"), ("a-helper-0002", "yes, do that")] {
+            assert_mirrored(&listener.handle_event(helper_start(SID, id)).await);
+            assert_mirrored(&listener.handle_event(helper_stop(SID, id, reply)).await);
+        }
+
+        let bindings = subagent_bindings(&mcp, SID).await;
+        assert_eq!(bindings.len(), 1, "one shared child: {bindings:?}");
+        assert_eq!(bindings[0]["subagent_id"], "misc");
+        assert_eq!(bindings[0]["label"], format!("{}-misc", parent.label), "{bindings:?}");
+        let misc = kaijutsu_types::ContextId::parse(bindings[0]["context_id"].as_str().unwrap()).unwrap();
+        assert!(!is_archived(&mcp, misc).await, "the shared child stays live for the next helper");
+
+        let author = PrincipalId::for_agent_session(SID);
+        assert_eq!(
+            user_and_model(&mirrored(&mcp, misc, author).await),
+            [(Role::Model, "recap one".to_string()), (Role::Model, "yes, do that".to_string())]
+        );
+        let in_parent = mirrored(&mcp, parent.context_id, author).await;
+        assert!(
+            !in_parent.iter().any(|(_, text)| text.starts_with("Subagent started")),
+            "no note per helper: {in_parent:?}"
         );
     });
 }

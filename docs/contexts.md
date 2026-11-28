@@ -187,7 +187,12 @@ calls, file edits, transcripts, or thinking.
   stdio closes, because Claude Code can report an end while it keeps running.
 - **A subagent** gets its child context at `SubagentStart`. The `Agent` tool's
   prompt becomes the child's User block and `SubagentStop`'s reply its Model
-  block; the prompt may land after the reply.
+  block; the prompt may land after the reply. Once both are in, in either
+  order, the child is archived, and later events for it are dropped.
+- **Host helpers**, the subagent events that carry no agent type (Claude
+  Code's recaps and prompt suggestions), share one child per session,
+  `<session label>-misc`. Their replies are Model blocks there, and the
+  session's archive closes it.
 - **A failed bind** (no session id, or an attach the gate holds) is reported
   in the hook reply, with the ask id when there is one, and the next event
   tries again.
