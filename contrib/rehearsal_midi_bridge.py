@@ -158,11 +158,10 @@ def run():
 
     def shell(command):
         started = time.monotonic()
-        raw_result = kjmcp.tool_text(client.call('tools/call', {'name': 'shell', 'arguments': {'command': command}}))
-        try:
-            result = json.loads(raw_result)
-        except ValueError as exc:
-            raise RuntimeError(f'shell {command!r} returned invalid envelope: {raw_result[:300]!r}') from exc
+        reply = client.call('tools/call', {'name': 'shell', 'arguments': {'command': command}})
+        result = kjmcp.tool_envelope(reply)
+        if result is None:
+            raise RuntimeError(f'shell {command!r} returned no envelope: {kjmcp.tool_text(reply)[:300]!r}')
         elapsed = time.monotonic() - started
         if args.observe and elapsed > .5:
             print(f'slow command={command!r} elapsed_ms={elapsed * 1000:.0f}', flush=True)
