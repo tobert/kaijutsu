@@ -96,6 +96,13 @@ def tool_text(result: dict) -> str:
     return "\n".join(parts)
 
 
+def tool_envelope(result: dict) -> dict | None:
+    """A shell tool result's envelope (`structuredContent`), or None when the
+    result carries none (a refusal before the command ran)."""
+    envelope = result.get("structuredContent")
+    return envelope if isinstance(envelope, dict) else None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default="kaijutsu-mcp")
@@ -180,12 +187,10 @@ def main() -> int:
                 },
             )
             text = tool_text(result)
-            envelope = None
-            try:
-                envelope = json.loads(text)
-            except json.JSONDecodeError:
-                pass
-            if args.timeout_note or envelope is None:
+            envelope = tool_envelope(result)
+            if args.timeout_note and envelope is not None:
+                print(f"$ {command}\n{json.dumps(envelope)}")
+            elif envelope is None:
                 print(f"$ {command}\n{text}")
             else:
                 print(f"$ {command}")
