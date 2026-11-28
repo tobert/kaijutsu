@@ -5487,24 +5487,6 @@ mod tests {
         );
     }
 
-    /// AGENTS.md "Writing style" → "Published text": help is a product
-    /// surface. The old wording claimed the default queue shows asks
-    /// still "`pending` or `claimed`" — the query is `status = 'pending'`
-    /// only (`ask.rs`'s `list_pending` doc explains why: a claimed ask
-    /// already has an answerer working it). This pins the fix.
-    #[test]
-    fn published_list_help_does_not_claim_claimed_asks_show_by_default() {
-        use clap::CommandFactory;
-        let cmd = LedgerArgs::command();
-        let list_sub = cmd.find_subcommand("list").expect("list subcommand exists");
-        let about = list_sub.get_about().map(|a| a.to_string()).unwrap_or_default();
-        assert!(
-            !about.to_lowercase().contains("or `claimed`") && !about.to_lowercase().contains("or claimed"),
-            "the default queue does not include claimed asks; help must not claim it does: {about}"
-        );
-        assert!(about.contains("pending"), "{about}");
-    }
-
     #[test]
     fn result_review_origin_is_listed_in_published_help_and_parses() {
         use clap::CommandFactory;

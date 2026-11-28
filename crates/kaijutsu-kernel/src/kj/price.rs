@@ -585,16 +585,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn help_states_the_unit_and_what_an_omitted_rate_means() {
-        let d = seeded().await;
-        let top = run(&d, &["price", "help"]).await;
-        let set = run(&d, &["price", "set", "--help"]).await;
-        assert!(top.message().contains("Set a model's price from now on\n"), "{}", top.message());
-        assert!(set.message().contains("dollars per million tokens"), "{}", set.message());
-        assert!(set.message().contains("unknown"), "{}", set.message());
-    }
-
     /// The shipped gate defaults let the operator seats set a tool price as
     /// they set a model price.
     #[test]

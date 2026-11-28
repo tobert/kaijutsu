@@ -1955,7 +1955,7 @@ impl KaijutsuMcp {
     }
 
     #[tool(
-        description = "Submit a kaish command in your current kernel context. Waits for completion by default; set run_in_background=true to get an operation receipt for long-running work. Use 'kj wait --operation <operation_id>' to wait later, or 'kj wait --ask <ask_id>' for an approval decision. A waiting receipt is accepted work awaiting review. Wait timeouts do not cancel work. All execution uses kaish, including pipes, variables, scripting, and kj commands. A call that waits for completion preserves durable cwd/env. Results use the same JSON envelope as the kernel shell: stdout, stderr, exit_code, status, did_spill, data, latch, block_id, operation_id, ask_id, content_type, ephemeral, elapsed_ms, error, cwd, warning. A warning names a condition to correct first; a context cwd of / draws one on every call. Unknown values are null. Requires --connect and register_session.",
+        description = "Run a kaish command (including pipes, variables, and `kj` verbs) in your joined context. Waits by default; pass `run_in_background=true` for an operation receipt, then collect with `kj wait --operation <id>` (or `--ask <id>` if awaiting approval). Wait timeouts do not cancel work. Blocking calls preserve durable cwd/env. Requires `--connect` and `register_session`.",
         annotations(open_world_hint = true),
         output_schema = shell_output_schema()
     )]
@@ -1980,7 +1980,7 @@ impl KaijutsuMcp {
     // ========================================================================
 
     #[tool(
-        description = "Register this agent session and join a context. Must be called before using context-dependent tools (shell). Upserts on the label (defaults to this agent session's id): if the label already names a live context, attaches to it instead of creating a new one (reply carries \"resumed\": true). If the label names a concluded or archived context, creates a fresh context under a deterministic suffixed label instead of resurrecting it (reply carries \"previous_context\"). A created context starts in this agent's working directory; when the kernel cannot see that directory, the context is created without it and the reply's \"cwd_refused\" says why. When a reviewer must allow the create, the reply names the ask and this session is not joined; call register_session again with the same label after the create is allowed. Returns the context ID and session info.",
+        description = "Register this agent session and join a context (required before `shell`). Upserts by label (default: session id): attaches if a live context matches (`resumed: true`), or creates a fresh suffixed context if the label is archived/concluded (`previous_context`). New contexts inherit this agent's cwd when visible to the kernel (otherwise `cwd_refused` explains why). If creation requires approval, retry with the same label once allowed.",
         annotations(
             destructive_hint = false,
             idempotent_hint = false,

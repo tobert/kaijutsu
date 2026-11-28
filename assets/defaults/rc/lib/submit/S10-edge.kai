@@ -1,23 +1,7 @@
-# The submit verb fires after the server promotes a player's chat submit to
-# a durable user block (docs/prompts.md, "The submit verb"). This example
-# notices when the player's edge — the newest block their client had shown
-# at Enter — sits behind the log tail: the model's next turn would otherwise
-# read the submit as an in-order reply to output the player never saw.
-# docs/prompts.md, "The submit verb".
-#
-# NOTIFICATION, never (Role::System, BlockKind::Text): this content differs
-# on every submit, and the System+Text slot folds into the CACHED system
-# prompt (llm/system_prompt.rs); writing there would invalidate the
-# --target=system cache breakpoint on every submit. Notification hydrates as
-# an ordinary appended turn (llm/hydrate.rs) and is never swept into the
-# system prompt.
-#
-# No rc directory links this by default; one opts in with a symlink into
-# its own <rc_dir>/submit/ directory, the way any rc verb composes.
-#
-# kaish trap: a `case` pattern does NOT expand a variable — `case "$a" in
-# "$b") ... esac` never matches even when they hold the same string. Use
-# `test` for a variable-to-variable comparison instead.
+# Notify the model when the player submitted while looking at an earlier block
+# than the log tail. Emits a Notification (not System/Text) so per-submit text
+# does not bust the system prompt cache. Opt-in via symlink in <rc_dir>/submit/.
+# Note: kaish `case` patterns do not expand variables, so use `test`.
 set -e
 
 if test -z "$KJ_EDGE_BLOCK"; then
