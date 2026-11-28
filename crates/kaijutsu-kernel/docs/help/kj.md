@@ -3,9 +3,9 @@
 kj runs the kaijutsu kernel from the shell: contexts and their blocks, forks
 and drift between contexts, and models.
 
-Get oriented with two reads, one per call: `kj context info` (who you are and
-your state) and `kj context list --senpai .` (who answers to you). Read help
-only for the verb you are about to use:
+Get oriented with `kj whoami` (who and where you are) and
+`kj context list --senpai .` (who answers to you). Read help only for the
+verb you are about to use:
 
 - `kj <command> --help` lists a command's subcommands (`kj <command> help` is the same).
 - `kj <command> <subcommand> --help` lists its arguments and flags.
@@ -20,12 +20,13 @@ senpai.
 ### Contexts
 
 ```
+whoami          who you are, where, and whom you answer to
 context (ctx)   make, list, inspect, switch, rotate, archive contexts; set senpai
 fork            fork this context into a child; we stay on the parent
 stage           leave blocks out of what models read; commit a staged fork
 attach          attach to a context and run its rc attach lifecycle
 workspace (ws)  group host paths and bind them to contexts
-preset          fork presets: what a child copies from its parent
+preset          fork presets: what a child copies
 ```
 
 ### Work across contexts
@@ -37,7 +38,7 @@ watch           watch files; changes join the next prompt
 drive           start one autonomous turn on a context
 ping            wake another context for a turn soon
 interrupt       stop a turn without auto-resume
-handoff         character handoff log: leave and read notes
+handoff         leave and read handoff notes
 board           shared topic boards: list, read, post, reply, search
 roster          post your status; list who is around
 cc              list live Claude Code sessions; send one a message
