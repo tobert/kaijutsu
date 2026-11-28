@@ -1,20 +1,10 @@
 //! Materialize a committed cell into a kernel block.
 //!
-//! This answers the data-model reconciliation in code (no longer deferred):
-//!
-//! - **Content type** — the [`ContentRef`](crate::ContentRef)'s open-string MIME
-//!   projects to the closed [`ContentType`] render hint via
-//!   [`ContentType::from_mime`], unknown → `Plain`. One typing system, the closed
-//!   enum a *projection* of the open string — never two competing systems.
-//! - **Byte homes** — text inlines in `content`; binary content puts its CAS hash
-//!   in `content` as the reference (the exact convention `img_block` already uses:
-//!   `role = Asset`, the 32-hex hash as the content string, the real MIME in the
-//!   CAS sidecar). The cell's `ContentRef` hash is the durable anchor either way.
-//! - **Position** — the committed cell's `Tick` rides on the block's new `tick`
-//!   field, the kernel's semantic coordinate (distinct from `order_key`).
-//!
-//! Single-writer for now: the kernel is the sole sequencer, so no write-barrier
-//! enforcement is needed yet (that lands with multi-writer timelines).
+//! - **Content type**: [`ContentRef`](crate::ContentRef)'s open-string MIME
+//!   projects to [`ContentType`] via [`ContentType::from_mime`] (unknown → `Plain`).
+//! - **Byte homes**: text inlines in `content`; binary content stores its CAS
+//!   hash in `content` (`role = Asset`).
+//! - **Position**: the cell's `Tick` rides on the block's `tick` field.
 
 use kaijutsu_types::{BlockId, BlockKind, BlockSnapshot, BlockSnapshotBuilder, ContentType, Role};
 
@@ -31,8 +21,6 @@ impl Cell {
         };
 
         let content_type = ContentType::from_mime(&cref.mime);
-        // The substrate never switches on the MIME; this is the only place the
-        // open string meets the closed render-hint enum.
         let is_text = cref.mime.starts_with("text/");
 
         // The cell's lane rides onto the block as `track` (lane identity, not the
@@ -156,10 +144,8 @@ mod tests {
         assert_eq!(block.tick, Some(Tick::new(10)));
     }
 
-    /// T17 (design §8 Phase 5, materialize half) — a materialized snapshot carries
-    /// its cell's lane (`track`) verbatim, for both a player-played cell and a
-    /// `beat()`-played fallback. The block's author (id.principal_id) is the
-    /// caller's concern (it passes the BlockId); materialize only stamps the lane.
+    /// A materialized snapshot carries its cell's `track` verbatim for both
+    /// player-played and `beat()`-played cells; the caller supplies `BlockId`.
     #[test]
     fn materialized_snapshot_carries_track() {
         use kaijutsu_types::TrackId;

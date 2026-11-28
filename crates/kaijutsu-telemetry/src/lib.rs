@@ -20,9 +20,9 @@
 //! ```
 //!
 //! Set `KAIJUTSU_OTEL_FILE_DIR=<dir>` to also (or instead) write traces, metrics,
-//! and logs as OTLP JSON lines under `<dir>`. See `docs/telemetry.md`.
+//! and logs as OTLP JSON lines under `<dir>`.
 //!
-//! Set `OTEL_SDK_DISABLED=true` to explicitly disable even when the endpoint is set.
+//! Set `OTEL_SDK_DISABLED=true` to disable export even when an endpoint is set.
 
 pub mod metrics;
 mod file_export;

@@ -56,12 +56,8 @@ fn test_fixture_simple_melody() {
     test_fixture("simple_melody");
 }
 
-/// T1 (design-chameleon-batch1-f2-notation §16) — the canonical Chameleon vamp
-/// fixture is the shared phrase every later F2 test schedules. It must parse in
-/// Dorian with zero errors (so it passes the resolver's first-commit ABC
-/// validation) and render playable MIDI (so the write-barrier deriver yields a
-/// real artifact — a vamped phrase must always produce something playable, never
-/// a silent fallback).
+/// Canonical Chameleon vamp fixture: must parse in Dorian with zero errors
+/// and render playable MIDI.
 #[test]
 fn chameleon_vamp_fixture_parses_and_renders_midi() {
     let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -231,9 +227,7 @@ fn test_all_fixtures_have_tests() {
     }
 }
 
-// ============================================================================
-// MIDI Parsing Helpers for Multi-Track Verification
-// ============================================================================
+// MIDI parsing helpers for multi-track verification
 
 /// A note event extracted from MIDI: (absolute_tick, channel, pitch, velocity, is_on)
 #[derive(Debug, Clone, PartialEq)]
@@ -385,9 +379,7 @@ fn parse_midi_tracks(midi: &[u8]) -> Vec<Vec<MidiNoteEvent>> {
     tracks
 }
 
-// ============================================================================
-// Multi-Voice/Polyphony Tests
-// ============================================================================
+// Multi-voice/polyphony tests
 
 /// Test 1: Verify notes land on correct MIDI channels in multi-track output
 #[test]
@@ -622,9 +614,7 @@ CDEF|
     );
 }
 
-// ============================================================================
-// Priority 1: Correctness Verification Tests
-// ============================================================================
+// Correctness verification tests
 
 /// Test accidental bar-scoping: ^C C C | C should produce C#, C#, C#, C
 /// Accidentals persist within a bar but reset at bar lines.
@@ -755,9 +745,7 @@ K:C
     assert_eq!(notes[7].pitch, 62, "Note 8: D (repeat)");
 }
 
-// ============================================================================
-// Priority 2: Feature Verification Tests
-// ============================================================================
+// Feature verification tests
 
 /// Test multi-measure rest Z4 creates correct silence duration
 #[test]
@@ -860,9 +848,7 @@ C x C |
     );
 }
 
-// ============================================================================
-// Priority 3: Edge Case & Robustness Tests
-// ============================================================================
+// Edge case & robustness tests
 
 /// Test extreme transpose values clamp to valid MIDI range 0-127
 #[test]

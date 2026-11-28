@@ -1,8 +1,7 @@
-//! The one capability: the [`Resolver`] trait and the committed view it reads.
+//! The [`Resolver`] trait and the committed view it reads.
 //!
-//! Everything content-specific is a `Resolver`; the scheduler never sees
-//! anything narrower. Adding a modality — text, MIDI, audio, a model turn, a
-//! tool call — is a new `impl Resolver`, never a change to the substrate.
+//! Content-specific behavior lives behind `Resolver`; the scheduler is
+//! content-agnostic so new modalities implement `Resolver` without changing the substrate.
 
 use crate::cell::{Cell, ResolverId};
 use crate::content::{ContentRef, ContextHash};
@@ -15,12 +14,10 @@ use thiserror::Error;
 /// this future must release or cancel its work; a detached task is not ownership.
 pub type ResolveFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Resolution, ResolveError>> + Send + 'static>>;
 
-/// The read-only **committed** view handed to a resolver.
+/// Read-only committed view handed to a resolver.
 ///
-/// A resolver is *only* ever handed committed context — an uncommitted cell
-/// simply has no view to give. That is how "a speculation reads committed + past
-/// \+ ambient, never another speculation" is enforced *structurally* rather than
-/// by a runtime check.
+/// Enforces structurally that a speculation reads only committed history and
+/// ambient inputs, not another uncommitted speculation.
 pub trait ResolverCtx {
     /// The playhead position this resolve targets.
     fn now(&self) -> Tick;
@@ -34,14 +31,12 @@ pub trait ResolverCtx {
     fn content_by(&self, performer: PrincipalId, tick: Tick) -> Option<ContentRef>;
 }
 
-/// What a `resolve` produces: the content **bytes** for this cell, plus any cells
-/// it emits into the open future (or appends to the past as a recorded memory).
+/// Output of `resolve`: content bytes for this cell plus any emitted cells.
 ///
-/// The bytes live in the open future (RAM) until commit; only at commit does the
-/// engine **crystallize** them to CAS and stamp the committed cell with the
-/// resulting [`ContentRef`]. On a squash the resolution — bytes and emitted cells
-/// alike — is simply discarded, which is why speculation must be side-effect-free.
-/// Emitted cells may never rewrite a committed cell — that is the engine's barrier.
+/// Bytes remain in RAM until commit, when they crystallize to CAS and stamp
+/// the committed cell with a [`ContentRef`]. On a squash the resolution is
+/// discarded, so speculation must be side-effect-free. Emitted cells append new
+/// memories or open work and cannot rewrite committed cells.
 #[derive(Debug, Clone)]
 pub struct Resolution {
     pub bytes: Vec<u8>,

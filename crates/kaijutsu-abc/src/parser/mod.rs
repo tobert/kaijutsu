@@ -866,8 +866,7 @@ mod tests {
 
     #[test]
     fn test_multivoice_without_header_defs() {
-        // This is the bug case from session-review-2026-01-05:
-        // V:1 and V:2 in the body WITHOUT voice definitions in header
+        // V:1 and V:2 in the body without voice definitions in the header.
         let abc = "X:1\nT:Test\nM:4/4\nL:1/4\nK:C\nV:1\nCD|\nV:2\nEF|\n";
         let result = crate::parse(abc);
 

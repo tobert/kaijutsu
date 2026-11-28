@@ -12,8 +12,7 @@
 //!   [`mode`](EditorCore::mode)) are what a renderer draws and a test asserts.
 //!
 //! The kernel binds this to a kernel block: load block text in, mirror the
-//! returned [`EditOp`]s onto the block, and feed peer ops back (later). See
-//! `docs/vi.md`.
+//! returned [`EditOp`]s onto the block, and feed peer ops back.
 
 use editor_types::application::EmptyInfo;
 use editor_types::context::{EditContext, Resolve};
@@ -82,18 +81,13 @@ pub enum CloseRequest {
 /// pattern, now for the command line. The kernel consumes a batch via
 /// [`take_commands`](EditorCore::take_commands).
 ///
-/// The dialect is in `docs/vi.md`, "Command mode": `:w :q :wq :q! :x :w!`
-/// and the argument-list verbs. Substitute and read are handled in the core
-/// itself and never surface here.
+/// Dialect: `:w :q :wq :q! :x :w!` and argument-list verbs (`:n`, `:N`, `:e`).
+/// Substitute and read are handled separately and do not surface here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandRequest {
-    /// `:w` / `:w!` — checkpoint (save) the buffer; **stay open**. `force`
-    /// (`!`) is not a no-op: a plain `:w` refuses when disk moved past the
-    /// buffer's load generation since it was opened (vim's W12, "file
-    /// changed since editing started"); `:w!` overrides that refusal.
-    /// `EditorCore` is pure and only carries `force` as parsed intent — the
-    /// kernel owns the load-generation check and enforces it
-    /// (`docs/file-buffers.md`).
+    /// `:w` / `:w!` — checkpoint (save) the buffer; stay open. `force` (`!`)
+    /// overrides the kernel's load-generation check when the file changed on
+    /// disk since open (vim's W12).
     Write { force: bool },
     /// `:q` / `:q!` — quit. `force` (`!`) discards changes since the last
     /// checkpoint; without it a *dirty* buffer must refuse (vim's "No write
@@ -506,8 +500,7 @@ impl EditorCore {
     /// oldest first: one per key that changed them (its last write, for a
     /// key that wrote more than once), and one per [`yank`](Self::yank) that
     /// changed them. Another store that [`Registers::apply`]s them in order
-    /// holds the same text registers. See `docs/vi.md`, "A kernel-owned
-    /// register store".
+    /// holds the same text registers.
     pub fn take_register_writes(&mut self) -> Vec<RegisterWrite> {
         std::mem::take(&mut self.register_writes)
     }
@@ -643,7 +636,7 @@ impl EditorCore {
     /// file `"hello"` becomes `"hello\n"` internally. We strip one trailing
     /// newline here, so this cannot distinguish `"hello"` from `"hello\n"`. The
     /// kernel binding owns terminator fidelity: it remembers the loaded
-    /// terminator and re-applies it on save. See `docs/vi.md`.
+    /// terminator and re-applies it on save.
     pub fn text(&self) -> String {
         strip_one_trailing_newline(&self.buffer.get_text())
     }
@@ -699,13 +692,11 @@ impl EditorCore {
     /// buffer (e.g. this session's own mirrored write echoing back through the
     /// block flow — the caller relies on this to skip self-writes).
     ///
-    /// Pass 1 reconciles at the **text level**: the block is the merged truth,
-    /// so a re-read is canonical, and the single-region [`diff_op`] drives a
-    /// one-region cursor transform (an edit fully before the cursor shifts it by
-    /// the net length change; an edit at/after it leaves it put; a straddling
-    /// edit lands it at the end of the replacement). Richer multi-site op
-    /// transforms are future work (docs/vi.md risk #2). `set_text` resets undo
-    /// history — acceptable: a remote merge is already a disruptive event.
+    /// Reconciles at the text level: the block is the merged truth, so a
+    /// re-read is canonical, and the single-region [`diff_op`] drives a
+    /// one-region cursor transform (before → shift by net delta; at/after →
+    /// unchanged; straddling → end of replacement). `set_text` resets undo
+    /// history.
     pub fn apply_remote_text(&mut self, new_text: &str) -> bool {
         let old = self.text();
         let Some(op) = diff_op(&old, new_text) else {
@@ -1070,9 +1061,7 @@ impl EditorCore {
 
     /// Run a parsed `:s` substitution against the document buffer and move the
     /// leader cursor onto the result (clamped). A no-match substitution leaves
-    /// the buffer untouched (no EditOp). `set_text` resets undo — acceptable for
-    /// pass 1 (a `:s` is a deliberate bulk edit); finer-grained undo is later
-    /// work, tracked in `docs/vi.md`.
+    /// the buffer untouched. `set_text` resets undo.
     fn apply_substitution(&mut self, sub: &Substitution) {
         let text = self.text();
         let cursor = self.cursor();
@@ -1217,10 +1206,8 @@ enum SubRange {
     Lines(usize, usize),
 }
 
-/// A parsed `:s` substitution: a compiled regex applied over a line range,
-/// first-match-per-line unless `global` (`g`). The dialect is **Rust regex**
-/// (and Rust replacement syntax — `$1` capture refs), a deliberate choice over
-/// chasing vim's BRE flavor (docs/vi.md): the `:` line is its own dialect.
+/// A parsed `:s` substitution: a compiled Rust regex applied over a line range,
+/// first-match-per-line unless `global` (`g`), using Rust replacement syntax (`$1`).
 #[derive(Debug)]
 struct Substitution {
     regex: regex::Regex,
@@ -1634,10 +1621,6 @@ mod tests {
     }
 
     // ── Command mode (`:` ex-line) ───────────────────────────────────────────
-    //
-    // The dialect is parsed in `kaijutsu-editor` (pure); the kernel acts on the
-    // emitted intents. These prove the parse + the cmdline-buffer capture without
-    // a kernel or GPU — the headless gate for Slice 3.
 
     /// Drain a batch's command intents, asserting one was submitted and parsed.
     fn commands(ed: &mut EditorCore) -> Vec<CommandRequest> {
@@ -2218,10 +2201,8 @@ mod tests {
 
     #[test]
     fn trailing_newline_is_normalized_away() {
-        // modalkit's rope is line-terminated; the observable content must not
-        // grow a phantom newline. (Documented limitation: this also means a
-        // genuinely newline-terminated load looks the same — kernel binding's
-        // job to preserve, see docs/vi.md.)
+        // modalkit's rope is line-terminated; observable content must not
+        // grow a phantom newline (kernel binding preserves the loaded terminator).
         let ed = EditorCore::new("hello");
         assert_eq!(ed.text(), "hello");
     }

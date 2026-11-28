@@ -29,9 +29,7 @@ pub struct ContextQuery {
     pub ambient_keys: Vec<String>,
 }
 
-/// The required real-time miss handler. Every [`Recipe`] carries one — an
-/// omitted fallback is impossible by construction, so a miss with no time to
-/// recover can never reach undefined behavior.
+/// Required real-time miss handler carried by every [`Recipe`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Fallback {
     /// Emit nothing — the playhead passes a hole.
@@ -84,9 +82,7 @@ pub enum CellState {
 }
 
 impl CellState {
-    /// The legal lifecycle edges. Illegal transitions must `Err` and leave state
-    /// untouched (crash-over-corruption). `Committed` and `Failed` are terminal —
-    /// the write barrier means a committed cell can never transition again.
+    /// Legal lifecycle edges. `Committed` and `Failed` are terminal.
     pub fn can_advance_to(self, next: CellState) -> bool {
         use CellState::*;
         matches!(
@@ -109,30 +105,20 @@ impl CellState {
     }
 }
 
-/// A `Cell` is exactly three things: a **position**, a way to **produce
-/// content**, and a **state**. Content *type* is deliberately not one of them —
-/// it lives inside [`ContentRef`], opaque to the core.
+/// A `Cell` holds a position, content (or recipe), and lifecycle state.
+/// Content type lives inside [`ContentRef`], opaque to the core.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Cell {
     pub span: Span,
     pub body: Body,
     pub state: CellState,
-    /// The lane this cell belongs to. Required — an untracked cell is
-    /// meaningless once tracks are first-class. No serde default: a stored
-    /// track-less cell is corruption, and the codec should say so when cell
-    /// persistence lands.
-    ///
-    /// LANE IDENTITY ONLY. `track` is the *only* lane key; `played_by` is never
-    /// a lane key — one track's cells span several performers and the
-    /// `beat()` fallbacks.
+    /// Lane identity (`track` is the sole lane key; multiple performers and
+    /// `beat()` fallbacks can share one track). No serde default: stored cells
+    /// must carry a track.
     pub track: TrackId,
-    /// Who played: the principal whose turn produced this content, or
-    /// [`PrincipalId::beat()`] when the transport itself did (fallback repeats,
-    /// literals). Becomes `BlockId.principal_id` at materialization. This is
-    /// provenance, **not** a lane key — attributing a vamp-insurance repeat to a
-    /// player would be false provenance. Within a lane, `UseLastGood` repeats
-    /// only cells the falling-back cell's own performer played, so a `beat()`
-    /// copy is never the source of a performer's repeat.
+    /// Principal whose turn produced this content, or [`PrincipalId::beat()`]
+    /// for transport fallbacks. Provenance only, not a lane key; `UseLastGood`
+    /// repeats only cells the performer itself played.
     pub played_by: PrincipalId,
 }
 

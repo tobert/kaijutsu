@@ -273,8 +273,7 @@ pub fn events(tune: &Tune, params: &MidiParams) -> Vec<MidiEvent> {
 }
 
 /// Build the single-track (SMF format-0) writer for a tune — all voices merged
-/// onto the tune's named channel, else `params.channel`. Shared by [`generate`] (frames it as an SMF blob) and
-/// [`events`] (returns its timed event stream). Stage 3 WI 5.
+/// onto the tune's named channel, else `params.channel`. Shared by [`generate`] and [`events`].
 fn build_single_track_writer(tune: &Tune, params: &MidiParams) -> MidiWriter {
     let channel = tune_channel(tune).unwrap_or(params.channel);
     let mut writer = MidiWriter::new(params.ticks_per_beat, channel);
@@ -956,11 +955,9 @@ struct MidiWriter {
     current_tick: u32,
 }
 
-/// One timed MIDI message: raw status+data bytes at an absolute tick. The
-/// `data` bytes are a complete MIDI message (e.g. `[0x90|ch, pitch, vel]` for a
-/// NoteOn, or `[0xFF, 0x51, …]` for a tempo meta event) — exactly what the SMF
-/// track stores after its delta-time. Exposed by [`events`] for the Stage 3
-/// render target (docs/tracks.md WI 5).
+/// One timed MIDI message: raw status+data bytes at an absolute tick
+/// (e.g. `[0x90|ch, pitch, vel]` for NoteOn, or `[0xFF, 0x51, …]` for tempo).
+/// Returned by [`events`].
 pub struct MidiEvent {
     pub tick: u32,
     pub data: Vec<u8>,
@@ -1713,8 +1710,7 @@ mod tests {
 
     #[test]
     fn events_yields_timed_note_on_off_stream() {
-        // Stage 3 WI 5: the per-event view the render target consumes. CDEF at
-        // L:1/4 / 120 BPM → four quarter notes, each one beat (480 ticks default).
+        // CDEF at L:1/4, 120 BPM → four quarter notes, one beat (480 ticks) each.
         let abc = "X:1\nT:t\nM:4/4\nL:1/4\nQ:1/4=120\nK:C\nCDEF|\n";
         let result = crate::parse(abc);
         assert!(!result.has_errors());

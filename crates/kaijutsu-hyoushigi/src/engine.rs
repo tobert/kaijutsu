@@ -22,8 +22,8 @@ pub const COST_WINDOW: usize = 32;
 /// How many of a performer's newest samples [`Timeline::measured_cost`] reads.
 pub const MEASURED_COST_SAMPLES: usize = 8;
 
-/// The resolver id a requested fallback's recipe names. No resolver is
-/// registered under it; the item never resolves.
+/// The resolver id a requested fallback's recipe names; no resolver is
+/// registered under it, so it settles through its fallback at commitment.
 const REQUESTED_FALLBACK: &str = "requested_fallback";
 
 /// Convert preparation costs into lead times at the external clock's tick rate.
@@ -52,7 +52,7 @@ impl TickClock {
         assert!(self.safety_factor.is_finite() && self.safety_factor >= 0.0, "lead safety factor must be finite and nonnegative");
         assert!(self.commit_margin.get() >= 0, "commit margin must be nonnegative");
     }
-    /// Convert a wall-clock duration into ticks, rounding up (never under-lead).
+    /// Convert a wall-clock duration into ticks, rounding up so lead times are not underestimated.
     pub fn beats_for(&self, d: Duration) -> TickDelta {
         let ticks = (d.as_secs_f64() * self.ticks_per_sec).ceil();
         assert!(ticks.is_finite() && ticks < i64::MAX as f64, "lead time exceeds the tick range");
@@ -91,11 +91,9 @@ pub struct SquashEvent {
 /// How many settled works and squash events a timeline keeps.
 const HISTORY_LIMIT: usize = 256;
 
-/// A resolve that errored — recorded, never hidden. Sibling to [`SquashEvent`]:
-/// a squash is a *recoverable* misprediction (predicted ≠ actual, but the bytes
-/// were produced); a failure is a resolve that produced nothing (CAS read miss,
-/// validator reject). The ledger is the data source for the "ABC parse-failure
-/// rate" eval ruler and the input to the kernel's per-event Error-block surfacing.
+/// A resolve that errored — recorded for Error-block surfacing and evals.
+/// Sibling to [`SquashEvent`]: a squash is a recoverable misprediction; a
+/// failure produced nothing (CAS read miss, validator reject).
 #[derive(Debug, Clone)]
 pub struct FailureEvent {
     /// Original input anchor for feedback, independent of current attachments.
@@ -111,9 +109,8 @@ pub struct FailureEvent {
     pub resolver: ResolverId,
     /// The resolver's error string, preserved verbatim for surfacing.
     pub error: String,
-    /// The principal whose cell failed — its provenance. With N producers sharing
-    /// one track timeline, the kernel filters the shared ledger by this so a
-    /// producer's failures surface in *its own* conversation, never a sibling's.
+    /// The principal whose cell failed; used to filter failures per producer
+    /// when multiple producers share a track timeline.
     pub played_by: PrincipalId,
 }
 
@@ -178,10 +175,8 @@ pub enum ScheduleError {
     ResolverMismatch,
 }
 
-/// Why a [`Timeline::seed_playhead`] call was rejected. Seeding is a
-/// virgin-only operation — a seed attempt on a live timeline is always a caller
-/// bug, and crashing over corruption beats silently rewinding or clobbering an
-/// open future.
+/// Why a [`Timeline::seed_playhead`] call was rejected. Seeding is only valid on a
+/// virgin timeline.
 #[derive(Debug, thiserror::Error)]
 pub enum SeedError {
     #[error(
@@ -341,25 +336,17 @@ impl Timeline {
     }
 
     /// TEST-ONLY: push a pre-built concrete cell straight into the committed log
-    /// WITHOUT crystallizing its bytes into this timeline's RAM-CAS. Lets a kernel
-    /// test construct a committed cref whose bytes are absent from both RAM-CAS and
-    /// durable CAS — the corruption case the materializer must bail on, never
-    /// silently skip.
+    /// without writing its bytes to RAM-CAS, to test missing-CAS handling.
     #[cfg(any(test, feature = "test-util"))]
     pub fn push_committed_for_test(&mut self, cell: Cell) {
         self.committed.push(cell);
     }
 
-    /// Rehydrate a freshly-armed timeline's committed log from durable history (the
-    /// materialized score reconstructed by the kernel), so `UseLastGood`
-    /// (`last_committed_content_in`) sees prior phrases across a restart. Each
-    /// cell's `played_by` must be the principal that played it, so a restored
-    /// phrase still belongs to its performer and a restored transport copy to
-    /// [`PrincipalId::beat()`]. Only valid
-    /// on a **virgin** timeline (empty committed); the playhead must already be
-    /// seeded at/after these cells' ticks. A non-virgin rehydrate is a kernel bug —
-    /// crash over corrupting a live committed log. Empty `cells` is a clean no-op
-    /// (a fresh track with no history yet).
+    /// Rehydrate a virgin timeline's committed log from durable history so
+    /// `UseLastGood` (`last_committed_content_in`) sees prior phrases across a
+    /// restart. Each cell's `played_by` must identify its performer (or
+    /// [`PrincipalId::beat()`] for transport copies). Panics if `committed` is
+    /// non-empty; empty `cells` is a no-op.
     pub fn rehydrate_committed(&mut self, cells: Vec<Cell>) {
         assert!(
             self.committed.is_empty(),
@@ -519,16 +506,9 @@ impl Timeline {
         Ok(id)
     }
 
-    /// Seed the playhead to `at` on a **virgin** timeline — the re-arm entry
-    /// point that restores musical time after a restart or rotation, before any
-    /// cell is scheduled or committed.
-    ///
-    /// `Err(SeedError::NotVirgin)` unless `playhead == Tick::ZERO`, the future is
-    /// empty, and the committed log is empty. A seed attempt on a live timeline
-    /// is always a caller bug and must be loud — crash over corruption beats
-    /// silently rewinding the playhead or clobbering an open future. Fires no
-    /// lifecycle actions: it only positions the playhead so the first beat
-    /// advances from real musical time.
+    /// Seed the playhead to `at` on a virgin timeline (before any cell is
+    /// scheduled or committed), e.g. to restore musical time after a restart.
+    /// Fires no lifecycle actions.
     pub fn seed_playhead(&mut self, at: Tick) -> Result<(), SeedError> {
         if self.playhead != Tick::ZERO || !self.future.is_empty() || !self.committed.is_empty() || self.next_order != 0 {
             return Err(SeedError::NotVirgin {
@@ -545,14 +525,14 @@ impl Timeline {
 
     /// Observe work at `target` and process due actions by intended start, then
     /// admission order. Equal ticks poll without advancing time; earlier ticks
-    /// are ignored. Readiness and validation are never backdated to crossed ticks.
+    /// are ignored. Readiness and validation are stamped at `target`, not backdated.
     pub fn advance_to(&mut self, target: Tick) {
         if target < self.playhead {
             return;
         }
         self.playhead = target;
-        // Completions belong to this observation tick, never a deadline crossed
-        // on the way here. A result first observed after start is too late.
+        // Completions belong to this observation tick; a result first observed
+        // after `start` is too late.
         for idx in 0..self.future.len() {
             if self.future[idx].cell.state == CellState::Speculating && target <= self.future[idx].start {
                 self.poll_work(idx);
@@ -740,16 +720,11 @@ impl Timeline {
         self.finish(s.status, Disposition::Committed { content: cref.clone() });
         self.committed.push(s.cell);
 
-        // Emitted cells become real only on commit — a squashed resolution's
-        // emissions simply vanish. A loop thus unrolls into distinct memories.
+        // Emitted cells become real only on commit; squashed emissions vanish.
         for mut emitted in res.emitted {
-            // An emission lives inside the parent's track (the only concrete
-            // consumers — MIDI siblings, in-track automation lanes — are
-            // same-track by definition). Stamp it with the parent's lane +
-            // player; a resolver that set divergent values has misread the
-            // contract. Loud on mismatch: hard assert in debug, tracing::error
-            // in release — never silent normalization, but never a Failed cell
-            // mid-performance either.
+            // An emission belongs to the committing parent's track and player.
+            // Assert in debug and log+normalize in release so performance
+            // continues without silently dropping the mismatch.
             debug_assert_eq!(
                 emitted.track, parent_track,
                 "emitted cell track must match the committing parent's track"
@@ -786,14 +761,11 @@ impl Timeline {
         window.push_back(sample);
     }
 
-    /// The required real-time miss handler. Never undefined behavior.
+    /// Real-time miss handler.
     ///
-    /// Fallback repeats and literals are authored by [`PrincipalId::beat()`], not
-    /// by the player: the transport played them. Attributing vamp-insurance to
-    /// the player would be false provenance. They stay on the missing cell's
-    /// `track` — the lane persists even when no player covered this beat. A
-    /// repeat is the latest phrase the missing cell's own performer played on
-    /// that track.
+    /// Fallback repeats and literals are authored by [`PrincipalId::beat()`]
+    /// (transport-played, not player-played) and stay on the cell's `track`.
+    /// A repeat uses the latest phrase the cell's own performer played on that track.
     fn fire_fallback(&mut self, idx: usize, reason: FallbackReason) {
         let s = self.future.swap_remove(idx);
         if s.cell.state == CellState::Speculating
@@ -820,7 +792,7 @@ impl Timeline {
     }
 
     /// Place an emitted cell: a deferred emission re-enters scheduling; a concrete
-    /// emission appends to the past (a recorded memory). Never rewrites committed.
+    /// emission appends to the past without rewriting committed history.
     fn absorb_emitted(&mut self, cell: Cell) {
         match &cell.body {
             Body::Concrete(_) => self.committed.push(cell),
@@ -847,15 +819,12 @@ impl Timeline {
         }
     }
 
-    /// The most recent committed content **on `track`** played by `performer`
-    /// at or before `before`: what `UseLastGood` repeats.
+    /// Most recent committed content on `track` played by `performer` at or
+    /// before `before` (what `UseLastGood` repeats).
     ///
-    /// `track` is the only lane key: a cell on another lane never satisfies
-    /// this track's `UseLastGood`. Within the lane the repeat is scoped to the
-    /// performer whose work is falling back, so one player's miss never
-    /// repeats another's phrase. A transport copy is played by
-    /// [`PrincipalId::beat()`], never by a performer, so a repeat of a repeat
-    /// plays the performer's own last phrase again.
+    /// Scoped to both `track` and `performer`: another lane or performer's
+    /// phrase does not satisfy `UseLastGood`, and transport copies
+    /// ([`PrincipalId::beat()`]) do not shadow the performer's own phrase.
     fn last_committed_content_in(&self, track: &TrackId, performer: PrincipalId, before: Tick) -> Option<ContentRef> {
         self.committed
             .iter()
@@ -870,9 +839,8 @@ impl Timeline {
     }
 }
 
-/// The read-only committed view handed to a resolver. Holds only the committed
-/// past + ambient — an uncommitted cell has no representation here, so a
-/// speculation *cannot* read another speculation.
+/// Read-only committed view handed to a resolver. Uncommitted cells have no
+/// representation here, so a speculation cannot read another speculation.
 struct CommittedCtx<'a> {
     now: Tick,
     ambient: &'a HashMap<String, Vec<u8>>,
@@ -950,10 +918,7 @@ mod tests {
         }
     }
 
-    /// A resolver whose basis is the validation tick `ctx.now()` — so it commits
-    /// only if `speculate` and `commit_or_squash` agree on what `now` is. Pins
-    /// SEV-2: both phases must validate at the cell's musical `start`. Registered
-    /// under "echo" so it slots into `deferred_at`'s recipe.
+    /// A resolver whose basis is `ctx.now()`. Registered under `"echo"`.
     struct NowBasis;
 
     impl Resolver for NowBasis {
@@ -1030,11 +995,8 @@ mod tests {
         tl.committed().iter().filter(|c| c.span.start == Tick::new(at)).collect()
     }
 
-    /// Last-good is scoped to the performer within the lane: a miss repeats
-    /// that performer's own latest phrase on the track, never another
-    /// performer's phrase and never a transport copy. A repeat of a repeat
-    /// plays the performer's own phrase again, and a performer with no phrase
-    /// of its own gets silence.
+    /// Last-good is scoped to the performer within the lane, ignoring other
+    /// performers' phrases and transport copies.
     #[test]
     fn use_last_good_repeats_the_same_performers_last_phrase() {
         let mut tl = Timeline::new(TickClock {
@@ -1232,12 +1194,8 @@ mod tests {
         assert!(matches!(settled.disposition, Some(Disposition::Committed { .. })));
     }
 
-    /// SEV-2 (gemini-pro Stage-3 review): `commit_or_squash` must validate the
-    /// basis at the cell's musical `start` — the SAME tick `speculate` used — not at
-    /// the earlier commit-deadline playhead. A resolver whose basis reads `ctx.now()`
-    /// would otherwise always see predicted(start) ≠ actual(deadline) and squash
-    /// forever, even in a context that never changed. In a stable context this cell
-    /// must COMMIT with no squash.
+    /// `commit_or_squash` must validate the basis at the cell's musical `start`
+    /// (matching `speculate`), not at the commit-deadline playhead.
     #[test]
     fn commit_validates_at_start_not_the_commit_deadline() {
         let clock = TickClock {
@@ -1259,10 +1217,8 @@ mod tests {
         assert_eq!(tl.committed().len(), 1, "the cell commits cleanly");
     }
 
-    /// `set_clock` re-derives the speculation lead for cells scheduled after it
-    /// (WI 2): a faster clock leads further ahead in ticks for the same wall-clock
-    /// estimate, so the same `start` speculates earlier. Cells already in the open
-    /// future keep their original lead.
+    /// `set_clock` re-derives the speculation lead for subsequent cells while
+    /// leaving already-scheduled cells with their original lead.
     #[test]
     fn set_clock_reslaves_the_speculation_lead() {
         // Clock A: 1 tick/sec, safety 2.0 → est 3s ⇒ lead beats_for(6s)=6 ⇒
@@ -1357,7 +1313,7 @@ mod tests {
         assert_eq!(sq.actual, ContextHash::of(b"B"));
         assert_ne!(sq.predicted, sq.actual);
 
-        // The fallback literal landed — never undefined behavior.
+        // Fallback literal landed.
         assert_eq!(tl.committed().len(), 1);
         match &tl.committed()[0].body {
             Body::Concrete(cref) => assert_eq!(cref.hash, silence.hash),
@@ -1476,10 +1432,8 @@ mod tests {
         }
     }
 
-    /// T5 — a resolve error records a [`FailureEvent`] (carrying the error string)
-    /// retrievable via `failures()`, removes the cell from the open future (no
-    /// zombie), and commits nothing (a hole, never a fake). The state-machine
-    /// asserts stay intact: the cell passes through `Failed` before removal.
+    /// A resolve error records a [`FailureEvent`], removes the cell from the
+    /// open future, and commits nothing.
     #[test]
     fn resolve_failure_records_event_and_removes_cell() {
         let clock = TickClock {
@@ -1520,15 +1474,14 @@ mod tests {
             ev.error
         );
 
-        // No zombie: the cell is gone from the open future, so the playhead can
-        // never re-trip it.
+        // Cell is gone from the open future so advancing will not re-trip it.
         assert_eq!(
             tl.future_len(),
             0,
             "the failed cell is removed from the open future — no zombie"
         );
 
-        // A hole, never a fake: nothing committed.
+        // Nothing committed.
         assert!(
             tl.committed().is_empty(),
             "a failed resolve leaves a hole, never a phantom commit"
@@ -1732,9 +1685,8 @@ mod tests {
         assert_eq!(tl.committed()[2].body, Body::Concrete(latest));
     }
 
-    /// T11 — the locked two-track cross-contamination test. Track B commits good
-    /// content; track A's UseLastGood misses with an empty A-history and must NOT
-    /// pick up B's content. Nothing is committed for A.
+    /// Cross-track `UseLastGood` isolation: track B's committed content does
+    /// not satisfy track A's empty-history fallback.
     #[test]
     fn use_last_good_does_not_cross_tracks() {
         let clock = TickClock {
@@ -1764,8 +1716,7 @@ mod tests {
         tl.set_ambient("beat", *b"Z"); // diverge before A's deadline
         tl.advance_to(Tick::new(30)); // A deadline@29: budget 1 < est 3 → squash → UseLastGood
 
-        // A's lane has no history → Skip (silence). B's content is NOT duplicated
-        // under A: principal is never a lane key, track is the only lane identity.
+        // A's lane has no history -> silence; B's content stays isolated on B.
         assert_eq!(tl.squashes().len(), 1);
         assert_eq!(tl.committed().len(), 1, "A committed nothing — empty lane → Skip");
         assert_eq!(tl.committed()[0].track, track_b);
@@ -1775,9 +1726,7 @@ mod tests {
         );
     }
 
-    /// T12 — the locked empty-track → Skip pin. A single track with zero history
-    /// firing UseLastGood resolves to silence: committed stays empty, no panic,
-    /// the playhead passes the hole.
+    /// Empty-track `UseLastGood` resolves to silence without panic.
     #[test]
     fn use_last_good_on_empty_track_resolves_to_skip() {
         let clock = TickClock {
@@ -1806,7 +1755,7 @@ mod tests {
         assert_eq!(tl.playhead(), Tick::new(20), "playhead passes the hole");
     }
 
-    /// T13 — emitted cells inherit the committing parent's track + played_by.
+    /// Emitted cells inherit the committing parent's `track` and `played_by`.
     #[test]
     fn emitted_cells_inherit_parent_track_and_played_by() {
         let clock = TickClock {
@@ -1843,9 +1792,7 @@ mod tests {
         }
     }
 
-    /// T13 (loud half) — an emission whose track diverges from the committing
-    /// parent trips the debug_assert. In release this is `tracing::error` + a
-    /// stamp-with-parent (never silent normalization). Debug test builds panic.
+    /// Emitted cell with a mismatched `track` trips the debug assert.
     #[test]
     #[should_panic(expected = "emitted cell track must match")]
     fn emitted_cell_track_mismatch_is_loud() {
@@ -1870,10 +1817,7 @@ mod tests {
         tl.advance_to(Tick::new(20)); // commit → emitted-stamp path trips the assert
     }
 
-    /// T13 (player-mismatch half) — an emission whose track matches the parent but
-    /// whose `played_by` diverges is equally loud: the player-axis debug_assert
-    /// trips in debug, and in release the error log carries both player fields so
-    /// the operator can tell a player-only mismatch from a track mismatch.
+    /// Emitted cell with matching `track` but mismatched `played_by` trips the debug assert.
     #[test]
     #[should_panic(expected = "emitted cell played_by must match")]
     fn emitted_cell_player_mismatch_is_loud() {
@@ -1899,8 +1843,7 @@ mod tests {
         tl.advance_to(Tick::new(20)); // commit → emitted-stamp path trips the player assert
     }
 
-    /// T14 — seed_playhead is virgin-only. A fresh timeline seeds OK; a seed after
-    /// any schedule or commit is Err(SeedError::NotVirgin) — crash over corruption.
+    /// `seed_playhead` is only valid on a virgin timeline.
     #[test]
     fn seed_playhead_errs_on_non_virgin() {
         // Virgin: seeding succeeds and positions the playhead.

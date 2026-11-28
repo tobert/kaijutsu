@@ -42,13 +42,9 @@ impl MetadataStore {
         )
         .map_err(|e| IndexError::Database(format!("create table: {}", e)))?;
 
-        // Monotonic slot allocator. Slots must NEVER be reused: hnsw_rs can't
-        // delete points, so an evicted slot's vector stays in the graph until
-        // rebuild — reallocating its number would put two graph points behind
-        // one DataId and let search attribute the dead vector to the new
-        // context. MAX(hnsw_slot)+1 breaks exactly when the highest slot is
-        // evicted; a persistent high-water mark can't. Seeded from existing
-        // rows on first open after upgrade (INSERT OR IGNORE = migration).
+        // Monotonic slot allocator. Slots are not reused because hnsw_rs cannot
+        // delete points; reallocating an evicted slot before rebuild would let
+        // search attribute the dead vector to the new context.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS slot_allocator (
                 id INTEGER PRIMARY KEY CHECK (id = 0),
@@ -59,11 +55,8 @@ impl MetadataStore {
         )
         .map_err(|e| IndexError::Database(format!("create slot_allocator: {}", e)))?;
 
-        // Synthesis results (keywords/top_blocks/gist), persisted so app well
-        // cards don't go blank after a kernel restart — previously only lived
-        // in SynthesisCache's in-memory RwLock<HashMap>. Normalized (no JSON
-        // blob columns): keywords/top_blocks are one row per entry, ordered by
-        // `rank` (the index they held in the source Vec).
+        // Synthesis results (keywords/top_blocks/gist), persisted across restarts.
+        // Normalized: keywords/top_blocks are one row per entry ordered by `rank`.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS synthesis (
                 context_id BLOB PRIMARY KEY,
@@ -199,9 +192,8 @@ impl MetadataStore {
             return Ok(slot);
         }
 
-        // Allocate the next slot from the monotonic high-water mark — never
-        // from MAX(hnsw_slot), which regresses when the highest slot is
-        // evicted (see the slot_allocator comment in `open`).
+        // Allocate the next slot from the monotonic high-water mark rather than
+        // MAX(hnsw_slot), which regresses when the highest slot is evicted.
         let next_slot: u32 = tx
             .query_row("SELECT next_slot FROM slot_allocator WHERE id = 0", [], |row| {
                 row.get::<_, i64>(0)

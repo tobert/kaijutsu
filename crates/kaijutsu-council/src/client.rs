@@ -1,9 +1,7 @@
-//! The HTTP transport every council server call shares.
+//! HTTP transport shared by council server calls.
 //!
-//! Every failure is a typed [`CouncilError`]. The client never retries and never
-//! turns a failure into a default answer; a caller that wants to retry reads
-//! `retry_after` and decides. The council v2 calls are their own
-//! `impl CouncilClient` block.
+//! Failures return typed [`CouncilError`] values; callers inspect
+//! `retry_after` and decide whether to retry.
 
 use std::time::Duration;
 
@@ -324,9 +322,8 @@ mod tests {
     use super::*;
 
     /// A council server answers an error with `Connection: close` and expects the
-    /// next request on a new connection (`docs/retries-and-ratelimits.md`). This server
-    /// leaves each socket open after its answer and counts the requests each
-    /// connection carries.
+    /// next request on a new connection. This server leaves each socket open
+    /// after its answer and counts requests per connection.
     ///
     /// Falsified by a client that keeps the connection alive past the header:
     /// the second call arrives on the first connection.

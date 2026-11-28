@@ -24,11 +24,9 @@ pub struct HnswIndex {
 impl HnswIndex {
     /// Create or load an HNSW index.
     ///
-    /// A dump the loader *reports* as an error is discarded and the index
-    /// starts fresh; the startup rebuild repairs the metadata rows. A dump
-    /// that makes `hnsw_rs` *panic* — it unwraps its own graph-header parse —
-    /// comes back as an `IndexError`, so a corrupt dump never reads as an
-    /// empty index and never unwinds into the caller.
+    /// If the loader returns an error, the index starts fresh and startup rebuild
+    /// repairs metadata rows. If `hnsw_rs` panics on a corrupt header, the panic
+    /// is caught and returned as `IndexError`.
     pub fn new(config: &IndexConfig) -> Result<Self, IndexError> {
         let data_dir = config.data_dir.clone();
 
@@ -292,19 +290,9 @@ impl HnswIndex {
 
     /// Count points actually present in the HNSW graph.
     ///
-    /// This is the source of truth for dead-slot detection — NOT the
-    /// embeddings cache, which `clear_slot` can shrink out from under a graph
-    /// point that hnsw_rs has no way to actually delete.
-    ///
-    /// Deliberately `Hnsw::get_nb_point()` (an atomically-maintained counter,
-    /// correctly reconstructed on reload — see hnsw_rs's own
-    /// `check_graph_equality` test) rather than
-    /// `get_point_indexation().into_iter().count()`: that iterator's `next()`
-    /// unconditionally unwraps the graph's entry point once it walks past an
-    /// empty layer 0, and a freshly created graph (0 points, no entry point)
-    /// has none — every `SemanticIndex::new()` on a brand-new index hit that
-    /// panic via the startup auto-rebuild check. `get_nb_point()` doesn't
-    /// iterate at all, so it can't trip over that.
+    /// Uses `Hnsw::get_nb_point()` rather than iterating `PointIndexation`,
+    /// which panics on an empty graph (no entry point) and misses the fact
+    /// that `clear_slot` only clears the embeddings cache, not the graph.
     pub fn graph_point_count(&self) -> usize {
         self.hnsw.get_nb_point()
     }
@@ -377,10 +365,8 @@ impl HnswIndex {
             let f = std::fs::File::create(&marker)?;
             let _ = f.sync_all();
         }
-        // The marker's directory entry must be durable before the renames —
-        // and the renames durable before the marker's removal — or a power
-        // loss can reorder them on disk (file fsync doesn't cover the
-        // directory). gemini review catch, 2026-07-12.
+        // Marker's directory entry must be durable before renames, and renames
+        // durable before marker removal, so power loss cannot reorder them.
         Self::sync_dir(&self.data_dir);
 
         let real_graph = self.data_dir.join("index.hnsw.graph");
