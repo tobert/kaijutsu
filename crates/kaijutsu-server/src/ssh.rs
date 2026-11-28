@@ -1395,12 +1395,12 @@ mod tests {
                     &crate::config_mounts::ConfigMounts::new(dir.join("config")), Some(&dir), &[], &[]).await.unwrap();
                 let context = shared.kernel_db.lock().get_character(principal).unwrap().unwrap().root_ctx.unwrap();
                 let mut binding = ContextToolBinding::new();
-                binding.grant(Capability::Facade("shell".into()));
+                binding.grant(Capability::Facade("shell_readonly".into()));
                 shared.kernel.broker().set_binding(context, binding).await.unwrap();
                 spawn_signal_shutdown(Arc::downgrade(&shared));
                 let call = CallContext::new(principal, context, kaijutsu_types::SessionId::new(), shared.id);
                 let result = shared.kernel.broker().call_tool(KernelCallParams {
-                    instance: InstanceId::new("builtin.shell"), tool: "shell".into(),
+                    instance: InstanceId::new("builtin.shell_readonly"), tool: "shell_readonly".into(),
                     arguments: serde_json::json!({"command": "echo started; sleep 30; echo never", "run_in_background": true}),
                 }, &call, tokio_util::sync::CancellationToken::new()).await.unwrap();
                 let id = result.structured.unwrap()["operation_id"].as_str().unwrap().to_owned();

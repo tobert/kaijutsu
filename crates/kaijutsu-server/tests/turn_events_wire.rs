@@ -61,6 +61,14 @@ fn assign_turn_identity(
         .unwrap();
 }
 
+/// Bind the read-only shell, the tool these turns call: its builtins run
+/// without the writable shell's approval gate.
+async fn grant_read_only_shell(kj: &kaijutsu_client::KernelHandle, context: ContextId) {
+    let grant = kj.execute_kj_quiet(context,
+        &["binding".into(), "allow".into(), "facade:shell_readonly".into(), context.to_string()]).await.unwrap();
+    assert_eq!(grant.exit_code, 0, "{}", grant.stderr);
+}
+
 /// Drain the turn push channel until a terminal event for `context` arrives.
 ///
 /// A timeout is a hard failure, not a skip: a missing push is exactly the bug
@@ -627,9 +635,10 @@ fn a_shell_result_rehydrates_as_the_model_received_it() {
         let context = create_context(&kj, "shell-replay").await.unwrap();
         assign_turn_identity(&server, context, PrincipalId::new());
         kj.join_context(context, "shell-replay").await.unwrap();
+        grant_read_only_shell(&kj, context).await;
         let done = |stop: &str| StreamEvent::Done { stop_reason: Some(stop.into()), input_tokens: None, output_tokens: None, extra: None };
         let (mock, sent) = MockClient::new("").with_scripted_stream(vec![
-            vec![StreamEvent::ToolUse { id: "replay-shell".into(), name: "shell".into(),
+            vec![StreamEvent::ToolUse { id: "replay-shell".into(), name: "shell_readonly".into(),
                 input: serde_json::json!({"command": "echo hello from kaish"}), signature: None }, done("tool_use")],
             vec![StreamEvent::TextStart, StreamEvent::TextDelta("ack".into()), StreamEvent::TextEnd, done("end_turn")],
         ]).recording_sent_messages();
@@ -692,8 +701,9 @@ fn a_model_reads_structured_output_once() {
         let context = create_context(&kj, "data-once").await.unwrap();
         assign_turn_identity(&server, context, PrincipalId::new());
         kj.join_context(context, "data-once").await.unwrap();
+        grant_read_only_shell(&kj, context).await;
         let done = |stop: &str| StreamEvent::Done { stop_reason: Some(stop.into()), input_tokens: None, output_tokens: None, extra: None };
-        let shell = |id: &str, command: &str| StreamEvent::ToolUse { id: id.into(), name: "shell".into(),
+        let shell = |id: &str, command: &str| StreamEvent::ToolUse { id: id.into(), name: "shell_readonly".into(),
             input: serde_json::json!({"command": command}), signature: None };
         let (mock, sent) = MockClient::new("").with_scripted_stream(vec![
             vec![shell("seq-text", "seq 1 3"), shell("seq-json", "seq 1 3 --json"),
@@ -717,8 +727,8 @@ fn a_model_reads_structured_output_once() {
             _ => None,
         }).unwrap_or_else(|| panic!("the request carries the {id} result"));
         assert_eq!(read("seq-text"), "1\n2\n3\n");
-        // kaish's `--json` renders seq's output tree, whose rows are strings.
-        assert_eq!(read("seq-json"), r#"["1","2","3"]"#);
+        // kaish's `--json` renders seq's data, an array of numbers.
+        assert_eq!(read("seq-json"), "[1,2,3]");
         let listed = read("kj-list");
         assert!(listed.contains("\n[data] ["), "the handles the table abbreviates reach the model: {listed}");
         // The record behind what was sent keeps the structured copy.
@@ -830,9 +840,10 @@ fn a_failing_shell_result_marks_stderr_and_sends_no_json() {
         let context = create_context(&kj, "shell-stderr").await.unwrap();
         assign_turn_identity(&server, context, PrincipalId::new());
         kj.join_context(context, "shell-stderr").await.unwrap();
+        grant_read_only_shell(&kj, context).await;
         let done = |stop: &str| StreamEvent::Done { stop_reason: Some(stop.into()), input_tokens: None, output_tokens: None, extra: None };
         let (mock, sent) = MockClient::new("").with_scripted_stream(vec![
-            vec![StreamEvent::ToolUse { id: "stderr-shell".into(), name: "shell".into(),
+            vec![StreamEvent::ToolUse { id: "stderr-shell".into(), name: "shell_readonly".into(),
                 input: serde_json::json!({"command": "echo on stdout; cat /no-such-file-zq"}), signature: None }, done("tool_use")],
             vec![StreamEvent::TextStart, StreamEvent::TextDelta("ack".into()), StreamEvent::TextEnd, done("end_turn")],
         ]).recording_sent_messages();

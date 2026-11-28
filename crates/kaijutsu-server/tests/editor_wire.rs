@@ -803,6 +803,9 @@ fn read_only_model_shell_cannot_drive_editor_mutations_over_the_wire() {
         let contexts = kernel.list_contexts().await.unwrap();
         let context = kaijutsu_client::choose_parent(None, &contexts).unwrap().context_id;
         kernel.join_context(context, "readonly-editor").await.unwrap();
+        let grant = kernel.execute_kj_quiet(context,
+            &["binding".into(), "allow".into(), "facade:shell_readonly".into(), context.to_string()]).await.unwrap();
+        assert_eq!(grant.exit_code, 0, "{grant:?}");
         let opened = kernel.execute_kj(context, &["vi".into(), "open".into(), RC_PATH.into()]).await.unwrap();
         assert_eq!(opened.exit_code, 0, "{opened:?}");
         let session = opened.data.unwrap()["session"].as_u64().unwrap();
@@ -814,7 +817,7 @@ fn read_only_model_shell_cannot_drive_editor_mutations_over_the_wire() {
         ] {
             let quoted = command.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$");
             let (_, content, status) = common::shell_exec_wait(&kernel,
-                &format!("shell --command \"{quoted}\""), context).await;
+                &format!("shell_readonly --command \"{quoted}\""), context).await;
             assert_eq!(status, kaijutsu_types::Status::Error, "{command}: {content}");
             assert!(content.contains("read-only"), "{command}: {content}");
         }
@@ -822,7 +825,7 @@ fn read_only_model_shell_cannot_drive_editor_mutations_over_the_wire() {
         assert_eq!(unchanged.text, original.text);
         assert_eq!(unchanged.dirty, original.dirty);
         let (_, content, status) = common::shell_exec_wait(&kernel,
-            "shell --command 'kj vi list'", context).await;
+            "shell_readonly --command 'kj vi list'", context).await;
         assert_eq!(status, kaijutsu_types::Status::Done, "{content}");
         let direct = kernel.editor_keys(session, ":r !echo direct-read<CR>").await.unwrap();
         assert_eq!(direct.text, format!("direct-read\n{}", original.text));
