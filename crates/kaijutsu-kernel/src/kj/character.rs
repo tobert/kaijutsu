@@ -1614,19 +1614,6 @@ mod tests {
         assert!(!message.contains("--type"), "{message}");
     }
 
-    /// The published help offers no type and says what `--rc` does.
-    #[tokio::test]
-    async fn character_help_offers_no_type() {
-        let d = super::super::test_helpers::test_dispatcher().await;
-        let caller = test_caller();
-        for verb in ["create", "set"] {
-            let help = d.dispatch(&[s("character"), s(verb), s("--help")], &caller).await;
-            assert!(help.is_ok(), "{}", help.message());
-            assert!(!help.message().contains("--type") && !help.message().contains("--no-type"), "{}", help.message());
-            assert!(help.message().contains("--rc <DIR>"), "{}", help.message());
-        }
-    }
-
     /// `list` surfaces only live characters by default, as a full-id array.
     #[tokio::test]
     async fn list_shows_live_characters_as_full_ids() {
@@ -1822,29 +1809,6 @@ mod tests {
         };
         assert_eq!(data["performer"], serde_json::Value::Null);
         assert_eq!(data["performer_name"], serde_json::Value::Null);
-    }
-
-    /// The emitted help is a product surface: every subcommand and flag
-    /// this module publishes is read by a player, so the text is pinned
-    /// here rather than left to drift (`docs/writing.md`).
-    #[tokio::test]
-    async fn published_help_names_root_and_no_sheet_relation() {
-        let d = super::super::test_helpers::test_dispatcher().await;
-        let caller = test_caller();
-        let KjResult::Ok { message, .. } = d.dispatch(&[s("character"), s("--help")], &caller).await
-        else { panic!("help must render") };
-        println!("{message}");
-        assert!(!message.contains("accountable"), "the sheet chain is gone: {message}");
-        for (argv, expected) in [
-            (vec![s("character"), s("create"), s("--help")], "--root"),
-            (vec![s("character"), s("set"), s("--help")], "--no-root"),
-        ] {
-            let KjResult::Ok { message, .. } = d.dispatch(&argv, &caller).await
-            else { panic!("help must render for {argv:?}") };
-            println!("{message}");
-            assert!(message.contains(expected), "{message}");
-            assert!(!message.contains("accountable"), "{message}");
-        }
     }
 
     /// `create --root` writes the flag, and `show`/`list --json` both

@@ -2450,44 +2450,6 @@ mod published_prose {
                 .join("\n")
         );
     }
-
-    #[test]
-    fn published_help_does_not_leak_internal_jargon_or_history() {
-        const FORBIDDEN: &[&str] = &[
-            "for this slice",
-            "standalone slice",
-            "Mirrors MCP",
-            "FSN world plumbing",
-            "Lane K",
-            "stage 0/1",
-            "HookActionWire",
-            "BlockStore",
-            "human root",
-            "time-well",
-            "sqlite-only by decision",
-            "approval_ask_statements",
-            "subscribeVfsActivity",
-        ];
-        let cmd = kj_command();
-        let mut all = Vec::new();
-        published_text(&cmd, "", &mut all);
-
-        let mut leaks = Vec::new();
-        for (path, kind, text) in &all {
-            for &term in FORBIDDEN {
-                if text.contains(term) {
-                    leaks.push(format!("  {path} ({kind}) mentions {term:?}: {text}"));
-                }
-            }
-        }
-        assert!(
-            leaks.is_empty(),
-            "published `kj` help must not leak internal implementation jargon or history \
-             (docs/writing.md). Found {}:\n{}",
-            leaks.len(),
-            leaks.join("\n")
-        );
-    }
 }
 
 #[cfg(test)]

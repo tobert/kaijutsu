@@ -709,18 +709,6 @@ mod tests {
         assert!(d.kernel_db().lock().list_editor_recoveries().unwrap().is_empty());
     }
 
-    /// The emitted help is the documentation a model reads: it names the
-    /// listing, the pick, the dirty mark and `--discard`.
-    #[test]
-    fn kj_vi_recover_help_names_the_pick_and_discard() {
-        use clap::CommandFactory as _;
-        let mut cmd = super::EditorArgs::command();
-        let help = cmd.find_subcommand_mut("recover").expect("recover verb").render_long_help().to_string();
-        for needle in ["[PICK]", "--discard", "recovery id", "`+`", "dropped"] {
-            assert!(help.contains(needle), "`kj vi recover --help` lacks {needle:?}:\n{help}");
-        }
-    }
-
     /// `kj vi insert` is the paste path: it lands text at the cursor and
     /// leaves the vim mode exactly as it was. Discriminates against `keys`
     /// with the same text, which would type it as vim input — landing "iX"

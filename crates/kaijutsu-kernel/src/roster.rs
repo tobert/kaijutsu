@@ -1,90 +1,10 @@
-//! The live roster — kaijutsu's answer to "who is around right now,"
-//! covering both agents and humans (design record, 2026-08-14, Amy + lead).
-//! Her governing rule for the whole lane, verbatim: *"start with less, it's
-//! easier to add more than take away."*
+//! Live roster materialized view backed by `kernel.db`.
 //!
-//! ## Persist the record, re-derive the verdict
-//!
-//! The roster is a **materialized view** persisted in `kernel.db`
-//! (`kernel_db.rs`, the `roster_entity`/`roster_presence`/`roster_activity`/
-//! `roster_status` tables). The kernel reads *one* table at decision time and
-//! never fans out to sources.
-//!
-//! The DB stores who was here, what they said, when, on what host. It does
-//! **NOT** store liveness as a trusted fact. Liveness is a *computed column*,
-//! entirely overwritten on every refresh ([`RosterStore::reconcile`]) — this
-//! is what lets the view be persistent without lying after a restart, the
-//! problem the older `midi_presence.rs` store sidestepped by being ephemeral
-//! only (it had no way to re-derive). This module borrows its patterns
-//! directly: an ordered read model, an `AtomicU64` generation stamp
-//! (`Release` on bump / `Acquire` on read, copied from
-//! `vfs::backends::share::ShareRegistry::index_generation`), and the same
-//! "unknown, never absent" stance on a row nobody has reconfirmed.
-//!
-//! Three kinds of liveness knowledge — conflating them is the bug this
-//! design exists to prevent:
-//!
-//! | kind | source in v1 | how liveness is known |
-//! |---|---|---|
-//! | [`LivenessKind::Bound`] | `PeerRegistry` (`peers.rs`) | connection open; death is *observed* on detach |
-//! | [`LivenessKind::Recent`] | contexts — last block append | durable data already in the block log; a recency window |
-//! | [`LivenessKind::Attested`] | **no producer in v1** — reserved | an external authoritative fact re-verified each refresh |
-//!
-//! There is deliberately **no TTL** anywhere in this module. A fourth kind
-//! (`heard` — push a row, decay it on a timer) has no v1 producer: a client
-//! posting status does so over its own bound connection, so it is `bound`.
-//! `attested` has no producer because the Claude Code session source lives on
-//! the un-merged branch `cc-peer-roster`, not `main` — the source
-//! abstraction ([`PresenceSnapshotRow`] / [`RosterStore::reconcile`]) is
-//! deliberately source-agnostic so that source drops in later without
-//! reshaping anything here.
-//!
-//! ## Liveness vs availability
-//!
-//! - **liveness** ([`LivenessKind`], [`RosterRow::live`]) — kernel-derived:
-//!   is this thing running/connected?
-//! - **availability** ([`Availability`]) — client self-reported: is the
-//!   human paying attention? A bound connection says the app is running; it
-//!   says nothing about whether anyone is at the keyboard.
-//!
-//! Availability is **routing data, never authorization** — it may influence
-//! *where* a prompt goes, never *who* may approve. Nothing in this module (or
-//! anything that reads `roster_status`) may gate an approval on it.
-//! `locked`/`screensaver` both map to [`Availability::Away`] *before* they
-//! ever reach this module: the client reports the state, never the
-//! mechanism, so no platform vocabulary reaches the kernel or the schema.
-//!
-//! ## Clock skew — multi-machine, one kernel
-//!
-//! Every churny row carries two timestamps: `observed_at` (the source's own
-//! clock — provenance/display only) and `recorded_at` (this kernel's clock
-//! at write time). **All recency/staleness evaluation uses `recorded_at`
-//! only** — mirrors `docs/midi.md` "The one timebase" (never chase a
-//! foreign clock; a sink's emission stamp is provenance, the kernel's own
-//! stamp decides freshness).
-//!
-//! ## Joinability
-//!
-//! Roster rows join on the same kernel-stamped `principal_id`/`context_id`
-//! the approval ledger writes — never on a source-asserted name. A
-//! [`RosterEntity`] is only ever constructed from an identity the connection
-//! layer already stamped (a `KjCaller`, a `PeerConfig::principal`), never
-//! parsed from a client-supplied string. The schema backs the `context` half
-//! of this with a trigger (`roster_entity_context_must_exist` in
-//! `kernel_db.rs`); there is no `principals` table to check the `principal`
-//! half against, so that half is Rust-API discipline only (documented, not
-//! schema-enforced).
-//!
-//! ## History is otel, not a table
-//!
-//! Amy's ruling: *"current only, we have otel traces & logs for history."*
-//! These tables hold only *now* — no history table, no append log, no
-//! retention policy. Every presence transition (appeared, gone, status
-//! changed, availability changed) is expected to emit an otel event via
-//! `kaijutsu-telemetry` at the call site that observes the transition
-//! (slice 2 — the source refresh loop — and slice 3 — the status write path
-//! — are where those call sites live; this module supplies the storage the
-//! event describes).
+//! Liveness (`RosterRow::live`) is re-derived on every [`RosterStore::reconcile`]
+//! pass rather than trusted across restarts. Recency/staleness checks use the
+//! kernel's `recorded_at` timestamp; `observed_at` is display/provenance only.
+//! Availability is client-reported routing data, not authorization.
+//! These tables hold current state only; transitions are emitted via telemetry.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -93,12 +13,7 @@ use kaijutsu_types::{ContextId, PrincipalId};
 
 use crate::kernel_db::{KernelDb, KernelDbResult};
 
-// ============================================================================
-// Types
-// ============================================================================
-
-/// The thing a roster row names. Principal for humans, context for agents —
-/// never a third kind in v1 (design record).
+/// Roster subject: a principal (human) or a context (agent).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RosterEntity {
     Principal(PrincipalId),
@@ -120,10 +35,6 @@ impl RosterEntity {
         }
     }
 
-    /// Reconstruct from a stored `(entity_kind, entity_id)` pair. `None` on
-    /// an unrecognized kind or malformed id bytes — callers turn this into a
-    /// loud typed error rather than silently dropping the row (no-silent-
-    /// fallbacks).
     pub fn from_parts(kind: &str, id: &[u8]) -> Option<Self> {
         match kind {
             "principal" => PrincipalId::try_from_slice(id).map(RosterEntity::Principal),
@@ -132,10 +43,7 @@ impl RosterEntity {
         }
     }
 
-    /// The full hex id — what a read surface (`kj roster list`'s `.data`,
-    /// `/run/roster`) names a row by. Never truncated: kj's own convention
-    /// is full ids only in structured data (truncation is a display-only
-    /// nicety, never something a caller round-trips).
+    /// Full hex id for structured outputs (`kj roster list`, `/run/roster`).
     pub fn to_hex(&self) -> String {
         match self {
             RosterEntity::Principal(p) => p.to_hex(),
@@ -143,8 +51,7 @@ impl RosterEntity {
         }
     }
 
-    /// A short, human-scannable id for table display only — never round-
-    /// tripped.
+    /// Short id for table display only.
     pub fn short(&self) -> String {
         match self {
             RosterEntity::Principal(p) => p.short(),
@@ -153,15 +60,14 @@ impl RosterEntity {
     }
 }
 
-/// How liveness is known for one presence row. See the module doc's table.
+/// How liveness is known for a presence row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LivenessKind {
-    /// A connection is open (`PeerRegistry`); death is observed on detach.
+    /// Open connection (`PeerRegistry`); death observed on detach.
     Bound,
-    /// Durable block-log activity; a recency window over `recorded_at`.
+    /// Block-log activity within a recency window over `recorded_at`.
     Recent,
-    /// An external authoritative fact re-verified each refresh. Reserved —
-    /// no v1 producer.
+    /// External authoritative fact re-verified each refresh (reserved).
     Attested,
 }
 
@@ -184,10 +90,8 @@ impl LivenessKind {
     }
 }
 
-/// Self-reported attention state. Exactly four values — the client reports
-/// the STATE, never the mechanism (design record: no `locked`/`screensaver`
-/// ever reaches this type; a client maps those to [`Availability::Away`]
-/// before it ever calls in). Routing data, never authorization.
+/// Client-reported attention state (routing data only; clients map platform
+/// states like locked/screensaver to `Away` before reporting).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Availability {
     Active,
@@ -217,47 +121,31 @@ impl Availability {
     }
 }
 
-/// One producer's claim about one live presence, as [`RosterStore::reconcile`]
-/// wants it: the full picture a source currently stands behind. A row absent
-/// from the next call's slice for the same `source` is pruned — same
-/// "remove, don't downgrade to a lingering false" stance as
-/// `midi_presence.rs::reap_connection`.
+/// One producer's current presence claim for [`RosterStore::reconcile`].
+/// Rows omitted from the next reconcile for the same `source` are pruned.
 #[derive(Debug, Clone)]
 pub struct PresenceSnapshotRow {
-    /// The producer's own natural key for this presence (a peer registry
-    /// key, a context id's hex form). Unique within `source`.
+    /// Producer-local unique key within `source`.
     pub source_local_id: String,
     pub entity: RosterEntity,
-    /// Display label for the entity (a peer's nick, a context's label).
-    /// `None` leaves a prior label untouched rather than blanking it.
+    /// Display label; `None` preserves any existing label.
     pub entity_label: Option<String>,
     pub host: Option<String>,
     pub pid: Option<u32>,
     pub proc_start: Option<i64>,
-    /// The source's own clock for this observation — provenance/display
-    /// only (module doc: clock skew).
+    /// Source clock timestamp (display/provenance only).
     pub observed_at: Option<i64>,
-    /// The liveness verdict the SOURCE computed for this row right now
-    /// (e.g. `recent`'s caller applies its own recency window against
-    /// `recorded_at` before calling in) — the store does not second-guess
-    /// it, only stores it.
+    /// Liveness verdict computed by the source.
     pub live: bool,
 }
 
-/// One roster entry as read back — the join `RosterStore::snapshot` renders,
-/// and what `kj roster list` / `/run/roster` (later slices) present from.
+/// Joined roster entry returned by [`RosterStore::snapshot`].
 #[derive(Debug, Clone)]
 pub struct RosterRow {
     pub entity: RosterEntity,
     pub label: Option<String>,
     pub entity_first_seen_at: i64,
-    // The presence half is entirely `None` for an entity that has posted a
-    // status but has no known liveness source at all (no `bound` peer, no
-    // `recent` context) — this is the SAME "unknown, never absent" stance
-    // the rest of this module lives by: absence of a presence row means
-    // liveness is unknown, not that the entity is somehow "not here". A
-    // status-only entity therefore still surfaces in `RosterStore::snapshot`
-    // rather than being invisible just because it has no presence row.
+    // Presence fields are `None` for status-only entities whose liveness is unknown.
     pub source: Option<String>,
     pub source_local_id: Option<String>,
     pub liveness_kind: Option<LivenessKind>,
@@ -274,27 +162,12 @@ pub struct RosterRow {
     pub status_recorded_at: Option<i64>,
 }
 
-// ============================================================================
-// RosterStore
-// ============================================================================
-
-/// The kernel-wide roster store: `kernel.db`-backed persistence plus the
-/// in-memory generation/boot-freshness stamps a caching reader (the VFS view,
-/// later slices) needs. One per kernel; held behind an `Arc` (mirrors
-/// `MidiPresenceStore`'s placement, `midi_presence.rs`).
+/// Kernel-wide roster store (`kernel.db` persistence + in-memory coherence stamps).
 pub struct RosterStore {
     db: Arc<parking_lot::Mutex<KernelDb>>,
-    /// Monotonic coherence stamp, bumped on every accepted mutation —
-    /// `Release` on bump / `Acquire` on read, copied verbatim from
-    /// `ShareRegistry::index_generation`.
     generation: AtomicU64,
-    /// Unix-millis of the last completed refresh, or `0` = never refreshed
-    /// since this process started. **Boot rule**: a reader must treat `0` as
-    /// "the view is not yet trustworthy" — a row persisted before THIS
-    /// process's first refresh must never render as current. Deliberately
-    /// in-memory only: the question this answers ("has this process refreshed
-    /// yet") is about the current process's own knowledge, not something a
-    /// prior process could have answered for it.
+    /// Unix-millis of this process's last completed refresh, or `0` if not yet refreshed.
+    /// Readers check this before trusting rows persisted from a prior process.
     refreshed_at: AtomicI64,
 }
 
@@ -311,10 +184,7 @@ impl RosterStore {
         self.generation.fetch_add(1, Ordering::Release);
     }
 
-    /// Unix-millis of the last completed refresh, or `None` if this process
-    /// has never refreshed the view. See the boot rule on
-    /// [`Self::refreshed_at`] (the field) — callers that serve a read surface
-    /// (later slices) must check this before trusting [`Self::snapshot`].
+    /// Unix-millis of this process's last refresh, or `None` before the first refresh.
     pub fn refreshed_at(&self) -> Option<i64> {
         match self.refreshed_at.load(Ordering::Acquire) {
             0 => None,
@@ -322,29 +192,14 @@ impl RosterStore {
         }
     }
 
-    /// Record that a refresh pass completed at `ts` and bump the generation
-    /// — a refresh is a change to the picture even when it confirms nothing
-    /// moved, because it is what makes the view trustworthy at all (the boot
-    /// rule). Sources (slice 2) call this after their reconciliation pass.
+    /// Record a completed refresh pass at `ts` and bump generation.
     pub fn mark_refreshed(&self, ts: i64) {
         self.refreshed_at.store(ts, Ordering::Release);
         self.bump_generation();
     }
 
-    /// Reconcile one source's full current picture: upsert every row given,
-    /// and prune every existing `roster_presence` row under `source` that
-    /// this call did NOT reconfirm. This is the one storage primitive both a
-    /// `bound` source (a snapshot of currently-attached peers — anything
-    /// absent has truly disconnected) and a `recent` source (a snapshot of
-    /// every non-archived context — nothing is pruned just for going idle,
-    /// only for the entity itself being gone) share; the distinction between
-    /// "existence is liveness" and "liveness is a window" lives entirely in
-    /// what the caller chooses to include and what `live` it computes per
-    /// row, never in this function.
-    ///
-    /// Returns the `source_local_id`s pruned, for the caller's otel emission
-    /// (module doc: history is otel, not a table — this function never
-    /// records the removal itself, only performs it).
+    /// Upsert `rows` for `source` and prune any previously stored rows under `source`
+    /// absent from this snapshot. Returns the pruned `source_local_id`s.
     pub fn reconcile(
         &self,
         source: &str,
@@ -357,11 +212,8 @@ impl RosterStore {
         Ok(removed)
     }
 
-    /// Write (or overwrite) one entity's self-reported status. Identity is
-    /// the caller's problem to stamp correctly (module doc: joinability) —
-    /// this function trusts the `RosterEntity` it is given completely, so
-    /// every call site MUST construct it from a connection-stamped identity,
-    /// never from client-supplied text.
+    /// Write one entity's self-reported status. Callers supply connection-stamped
+    /// `RosterEntity` values rather than client-supplied names.
     pub fn write_status(
         &self,
         entity: RosterEntity,
@@ -383,19 +235,14 @@ impl RosterStore {
         Ok(())
     }
 
-    /// The full current view, ordered by `(source, source_local_id)` for
-    /// stable iteration. Reads exactly the four roster tables — no fan-out
-    /// to `PeerRegistry` or anywhere else (the whole point of a materialized
-    /// view). Does NOT itself enforce the boot rule — callers building a
-    /// read surface (later slices) check [`Self::refreshed_at`] first.
+    /// Current roster view ordered by `(source, source_local_id)`.
+    /// Callers check [`Self::refreshed_at`] before treating persisted rows as current.
     pub fn snapshot(&self) -> KernelDbResult<Vec<RosterRow>> {
         self.db.lock().roster_snapshot()
     }
 
-    /// The availability currently on file for `entity`, or `None` if it has
-    /// never posted a status. See `KernelDb::roster_get_availability` — a
-    /// text-only status update reads this first so it never silently resets
-    /// a standing `dnd`/`away` back to a default.
+    /// Stored availability for `entity`, used to preserve standing `dnd`/`away`
+    /// on text-only status updates.
     pub fn current_availability(&self, entity: RosterEntity) -> KernelDbResult<Option<Availability>> {
         self.db.lock().roster_get_availability(entity)
     }

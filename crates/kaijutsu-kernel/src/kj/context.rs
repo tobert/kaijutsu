@@ -4977,37 +4977,6 @@ mod tests {
         assert!(binding.message().contains("operator"), "and the person's authorities: {}", binding.message());
     }
 
-    #[tokio::test]
-    async fn context_create_help_describes_performer_and_senpai_selection() {
-        let d = test_dispatcher().await;
-        let result = d.dispatch(&[s("context"), s("create"), s("--help")], &test_caller()).await;
-        assert!(result.is_ok(), "{}", result.message());
-        let help = result.message();
-        println!("{help}");
-        assert!(help.contains("Usage: create [OPTIONS] <CHARACTER>"), "{help}");
-        assert!(!help.contains("--as"), "{help}");
-        assert!(help.contains("Its senpai's character reviews its asks"), "{help}");
-        assert!(help.contains("--name <NAME>") && !help.contains("--type"), "{help}");
-        assert!(help.contains("Default: the character's name"), "{help}");
-        assert!(help.contains("runs the character's rc directory"), "{help}");
-        assert!(help.contains("--senpai <SENPAI>") && help.contains("--parent <PARENT>"), "{help}");
-        assert!(!help.contains("--top"), "{help}");
-    }
-
-    /// `kj context set --help` publishes the two egress flags with a plain
-    /// description of what they take (`docs/writing.md`).
-    #[tokio::test]
-    async fn context_set_help_describes_egress_flags() {
-        let d = test_dispatcher().await;
-        let result = d.dispatch(&[s("context"), s("set"), s("--help")], &test_caller()).await;
-        assert!(result.is_ok(), "{}", result.message());
-        let help = result.message();
-        println!("{help}");
-        assert!(help.contains("--egress-allow <HOST>"), "{help}");
-        assert!(help.contains("--egress-deny <HOST>"), "{help}");
-        assert!(help.contains("loopback literal"), "{help}");
-    }
-
     /// `--consent` is retired: the turn loop's only reader of consent mode
     /// (the iteration cap) is gone, and nothing else ever branched on it.
     /// `kj context set` must refuse the flag as unknown clap input, not

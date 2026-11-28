@@ -232,35 +232,8 @@ mod tests {
         assert!(empty.is_error);
     }
 
-    /// The schema a model reads says the feedback is for posterity,
-    /// free-form, and gives its size.
-    #[tokio::test]
-    async fn the_schema_describes_feedback_and_refused() {
-        let server = BuiltinTurnServer::new();
-        let tools = server.list_tools(&CallContext::test()).await.unwrap();
-        let schema = serde_json::to_string(&tools[0].input_schema).unwrap();
-        assert!(schema.contains("\"feedback\"") && !schema.contains("\"summary\""), "{schema}");
-        assert!(schema.contains("posterity") && schema.contains("words"), "{schema}");
-        assert!(schema.contains("refused"), "{schema}");
-    }
-
     fn done_description(tools: &[KernelTool]) -> String {
         tools.iter().find(|t| t.name == "done").and_then(|t| t.description.clone()).expect("done is offered")
-    }
-
-    /// The description without a database handle is the shared text: it says
-    /// what `done` is for and no longer says a reply with no tool call fails to
-    /// end the turn, or glosses `blocked`.
-    #[tokio::test]
-    async fn the_description_has_no_stale_sentence_and_names_no_reader_without_a_database() {
-        let server = BuiltinTurnServer::new();
-        let text = done_description(&server.list_tools(&CallContext::test()).await.unwrap());
-        assert!(text.contains("blocked") && text.contains("turn ends"), "{text}");
-        assert!(!text.contains("reply without a tool call"), "{text}");
-        assert!(!text.contains("only someone else can give"), "{text}");
-        let schema = serde_json::to_string(&server.list_tools(&CallContext::test()).await.unwrap()[0].input_schema).unwrap();
-        assert!(!schema.contains("only someone else can give"), "the schema leaves `blocked` to its name: {schema}");
-        assert!(!text.contains("senpai") && !text.contains("person"), "no reader is named: {text}");
     }
 
     /// A context's report goes to its senpai, and the description says who

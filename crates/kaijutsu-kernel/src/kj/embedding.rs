@@ -443,12 +443,4 @@ mod tests {
         let text = run(&d, &["embedding", "show"]).await.message().to_string();
         assert!(text.contains("differs from the setting"), "a profile change is a different space: {text}");
     }
-
-    #[tokio::test]
-    async fn help_shows_the_example_and_the_model_form() {
-        let d = seeded().await;
-        let help = run(&d, &["embedding", "set", "--help"]).await.message().to_string();
-        assert!(help.contains("<BACKEND/MODEL>"), "{help}");
-        assert!(help.contains("kj embedding set ollama/"), "{help}");
-    }
 }

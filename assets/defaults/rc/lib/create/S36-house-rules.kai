@@ -1,16 +1,5 @@
-# Give a new coder its project's house rules: the AGENTS.md in its working
-# directory, or the nearest one above it inside the same git repository.
-#
-# Rules this script follows (docs/prompts.md, "Project house rules"):
-#
-#  - (System, Text), never a notification. AGENTS.md holds the project's
-#    standing rules, so it belongs in the cached system prompt. It is read at
-#    create and does not update as the file changes.
-#  - The search stops at the repository root (a .git file or directory). An
-#    AGENTS.md above it belongs to another project.
-#  - Builtins and kj only, as in S35-orient, so it works under any loadout.
-#  - Bounded. A file past the cap is cut, and the block says so.
-#  - Silent where there is nothing: no cwd, or no AGENTS.md, writes no block.
+# Load the nearest AGENTS.md at or above the context's cwd (stopping at .git)
+# into a cached System/Text block at context create. Silent if absent.
 
 cap=32000
 

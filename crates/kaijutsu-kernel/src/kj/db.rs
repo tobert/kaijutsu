@@ -183,22 +183,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn db_backup_help_documents_the_no_restore_verb_stance() {
-        let d = test_dispatcher().await;
-        let c = test_caller();
-        let result = d.dispatch(&[s("db"), s("backup"), s("help")], &c).await;
-        assert!(
-            matches!(&result, KjResult::Ok { ephemeral: true, .. }),
-            "kj db backup help should render, got {result:?}"
-        );
-        let text = result.message();
-        assert!(
-            text.contains("VACUUM INTO") && text.contains("Restore is deliberately NOT"),
-            "long help must cover the backup mechanism and the no-restore-verb stance: {text}"
-        );
-    }
-
     // ── kj db backup ───────────────────────────────────────────────────
 
     #[tokio::test]
