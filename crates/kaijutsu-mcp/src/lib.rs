@@ -43,8 +43,6 @@ use rmcp::{
     model::{
         CallToolResponse,
         CallToolResult,
-        // Task types
-        CancelTaskParams,
         // Resource types
         CancelledNotificationParam,
         ContentBlock,
@@ -52,11 +50,8 @@ use rmcp::{
         CompleteRequestParams,
         CompleteResult,
         CompletionInfo,
-        CreateTaskResult,
         // Prompt types
         GetPromptResult,
-        GetTaskParams,
-        GetTaskResult,
         ListResourceTemplatesResult,
         ListResourcesResult,
         PaginatedRequestParams,
@@ -79,12 +74,10 @@ use rmcp::{
         ServerCapabilities,
         ServerConfig,
         SubscriptionFilter,
-        UpdateTaskParams,
     },
     prompt, prompt_handler, prompt_router,
     schemars::JsonSchema,
     service::{NotificationContext, Peer, RequestContext, SubscriptionContext, SubscriptionSendError},
-    task_manager::{TaskExit, TaskManager, TaskOptions},
     tool, tool_handler, tool_router,
 };
 // Logging is deprecated by SEP-2577 (rmcp 1.8.0+) — kaijutsu still wants to
@@ -517,8 +510,6 @@ pub struct KaijutsuMcp {
     agent_name: Arc<Mutex<Option<String>>>,
     /// Coalesced resource subscription hub shared with pulse and listen tasks.
     subscriptions: SubscriptionHub,
-    /// Server-side task runtime for MCP Tasks (`io.modelcontextprotocol/tasks`).
-    tasks: TaskManager,
     /// In-flight request cancellation tokens keyed by JSON-RPC `RequestId`.
     inflight: Arc<Mutex<HashMap<RequestId, CancellationToken>>>,
 }
@@ -563,7 +554,6 @@ impl KaijutsuMcp {
             context_name: "local".to_string(),
             agent_name: Arc::new(Mutex::new(None)),
             subscriptions: SubscriptionHub::new(),
-            tasks: TaskManager::new(),
             inflight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -660,7 +650,6 @@ impl KaijutsuMcp {
                 cc_session_id.map(|_| "claude-code".to_string()),
             )),
             subscriptions,
-            tasks: TaskManager::new(),
             inflight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -1955,9 +1944,9 @@ impl KaijutsuMcp {
 #[tool_handler]
 #[prompt_handler]
 impl ServerHandler for KaijutsuMcp {
-    /// Every tool call tracks cancellation by `RequestId`; `shell` is
-    /// materialized as a task for clients that support them; the rest
-    /// dispatch through the tool router.
+    /// Every tool call tracks cancellation by `RequestId` and dispatches
+    /// through the tool router. `shell` answers in the call, never as an MCP
+    /// Task: long work goes through `run_in_background` and `kj wait`.
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
@@ -1965,37 +1954,6 @@ impl ServerHandler for KaijutsuMcp {
     ) -> Result<rmcp::model::CallToolResponse, McpError> {
         let cancel_token = context.ct.child_token();
         let _inflight_guard = self.register_inflight(context.id.clone(), cancel_token.clone());
-
-        if request.name == "shell"
-            && context
-                .client_capabilities()
-                .is_some_and(|c| c.supports_tasks())
-        {
-            let parsed_req = serde_json::from_value::<ShellRequest>(serde_json::Value::Object(
-                request.arguments.clone().unwrap_or_default(),
-            ));
-            if let Ok(req) = parsed_req
-                && !req.run_in_background
-            {
-                let progress = context
-                    .meta
-                    .get_progress_token()
-                    .map(|token| (context.peer.clone(), token));
-                let this = self.clone();
-                let task = self.tasks.spawn(TaskOptions::default(), move |task_ctx| {
-                    Box::pin(async move {
-                        tokio::select! {
-                            result = this.shell_impl(req, progress) => Ok(result),
-                            _ = task_ctx.cancelled() => {
-                                this.best_effort_interrupt_joined().await;
-                                Err(TaskExit::Cancelled)
-                            }
-                        }
-                    })
-                });
-                return Ok(CallToolResponse::Task(CreateTaskResult::new(task)));
-            }
-        }
 
         let is_shell = request.name == "shell";
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
@@ -2012,31 +1970,6 @@ impl ServerHandler for KaijutsuMcp {
         }
     }
 
-    async fn get_task(
-        &self,
-        request: GetTaskParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<GetTaskResult, McpError> {
-        self.tasks.get_task(&request.task_id).map(GetTaskResult::new)
-    }
-
-    async fn update_task(
-        &self,
-        request: UpdateTaskParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<(), McpError> {
-        self.tasks
-            .update_task(&request.task_id, request.input_responses)
-    }
-
-    async fn cancel_task(
-        &self,
-        request: CancelTaskParams,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<(), McpError> {
-        self.tasks.cancel_task(&request.task_id)
-    }
-
     // `enable_logging` is deprecated by SEP-2577 — see the import-site
     // comment above; kept for now so `logging/setLevel` keeps working.
     #[allow(deprecated)]
@@ -2044,7 +1977,6 @@ impl ServerHandler for KaijutsuMcp {
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
-                .enable_tasks()
                 .enable_prompts()
                 .enable_prompts_list_changed()
                 .enable_resources()
