@@ -48,14 +48,19 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj whoami: {e}")),
         };
         let label = row.label.clone();
-        lines.push(format!("{actor} in {} ({})", db.context_name(context), context.short()));
-        data["context"] = serde_json::json!({"context_id": context.to_hex(), "label": label});
+        // `context_name` already carries the short id.
+        lines.push(format!("{actor} in {}", db.context_name(context)));
+        let performer = row.performer.map(|p| db.name_for(p));
+        data["context"] = serde_json::json!({"context_id": context.to_hex(), "label": label, "performer": performer});
         if caller.principal_id != caller.actor_id {
             lines.push(format!("acting for {principal}"));
         }
+        if let Some(performer) = row.performer.filter(|p| *p != caller.actor_id) {
+            lines.push(format!("performed by {}", db.name_for(performer)));
+        }
         if let Some(senpai) = row.senpai_ctx {
             let name = db.context_name(senpai);
-            lines.push(format!("senpai: {name} ({})", senpai.short()));
+            lines.push(format!("senpai: {name}"));
             data["senpai"] = serde_json::json!({"context_id": senpai.to_hex(), "name": name});
         }
         match db.lineage_root(context) {
@@ -133,8 +138,15 @@ mod tests {
         assert_eq!(who["senpai"]["context_id"], console.to_hex());
         assert_eq!(who["agent_session"]["key"], "claude-code/sess-0001-abcd");
         let text = result.message();
-        assert!(text.starts_with(&format!("kohai-tester in {}", attached["label"].as_str().unwrap())), "{text}");
+        let first = text.lines().next().unwrap();
+        assert_eq!(first, format!("kohai-tester in {} ({})", attached["label"].as_str().unwrap(), ctx.short()), "the id once");
+        assert!(!text.contains("performed by"), "the caller is the performer: {text}");
         assert!(text.contains("mirrors: claude-code/sess-0001-abcd"), "{text}");
+        assert_eq!(who["context"]["performer"], "kohai-tester");
+
+        // A person acting in the context directly (kjc) is not its performer.
+        let direct = d.dispatch(&["whoami".to_string()], &KjCaller { principal_id: amy, actor_id: amy, ..caller_with_context(ctx) }).await;
+        assert!(direct.message().contains("\nperformed by kohai-tester\n"), "{}", direct.message());
     }
 
     #[tokio::test]
