@@ -1,20 +1,8 @@
-//! SFTP transport + content-addressed object resolution over the shared SSH
-//! connection.
+//! SFTP transport and content-addressed object resolution over SSH.
 //!
-//! The kernel already speaks SFTP (`kaijutsu-server/src/sftp.rs`) as a sibling
-//! subsystem of the Cap'n Proto RPC channel — this is the client half. A
-//! [`SftpClient`] opens its **own** SSH connection and binds a channel to the
-//! `sftp` subsystem to read VFS paths; a [`CasResolver`] layers a local XDG CAS
-//! cache on top so a clip's `media` hash resolves from disk on a hit and pulls
-//! the miss over the wire from `/v/cas/<hash>` (docs/pcm.md, docs/slash-v.md).
-//!
-//! (Multiplexing the SFTP channel onto the *existing* RPC connection instead of
-//! dialing a second one is a later optimization — it needs `SshClient` to split
-//! the connection `Handle` from its per-subsystem channel. First cut: own conn.)
-//!
-//! Unlike the capnp RPC path (which is `!Send` and pinned to a dedicated
-//! thread), SFTP futures are `Send`, so this rides the ambient async runtime /
-//! Bevy task pool — it never touches the RPC actor's `spawn_local` world.
+//! [`SftpClient`] binds a dedicated SSH connection to the `sftp` subsystem;
+//! [`CasResolver`] layers a local XDG CAS cache over `/v/cas/<hash>`.
+//! SFTP futures are `Send`, independent of the RPC actor's `spawn_local` thread.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -94,13 +82,7 @@ pub struct SftpClient {
 }
 
 impl SftpClient {
-    /// The canonical VFS path for a content-addressed object.
-    ///
-    /// Sharded on the hash's **leading** two hex chars, matching the server's
-    /// `/v/cas/<ab>/<full-hash>` layout (BLAKE3 is uniform in every byte, so
-    /// the UUIDv7 trailing-byte sharding rule deliberately does NOT apply to
-    /// hashes). The object pool is the one `/v` pool that grows without bound, so
-    /// it is sharded 256× to keep any single `readdir` bounded.
+    /// Canonical VFS path `/v/cas/<ab>/<full-hash>` (256-way prefix sharded; BLAKE3 is uniform).
     pub fn object_path(hash: &ContentHash) -> String {
         format!("{}/{}/{}", kaijutsu_types::paths::CAS_ROOT, hash.prefix(), hash)
     }
@@ -126,20 +108,7 @@ impl SftpClient {
         Ok(Self { session, _ssh: ssh })
     }
 
-    /// Read an entire VFS path over SFTP. A missing path is [`SftpError::NotFound`]
-    /// (fail loud), never empty bytes.
-    ///
-    /// **Reads to EOF across the packet cap.** `SftpSession::read` opens the file
-    /// and drives `read_to_end`, whose `poll_read` issues one SFTP `READ` per
-    /// packet — each capped at the negotiated `max_read_len` (256 KiB
-    /// server-side) — advancing the offset until EOF (verified against
-    /// russh-sftp 2.3 `client/fs/file.rs`). So an object larger than one packet is
-    /// reassembled whole, and the resolver's re-hash verifies the full object,
-    /// not a truncated prefix.
-    ///
-    /// Reads the whole object into memory. Fine for the symbolic scores and
-    /// small clips of the first cut; a large-media streaming path (chunked read
-    /// straight into CAS staging, incremental hash) is a deferred follow-up.
+    /// Read an entire VFS path into memory over SFTP (`NotFound` on missing path).
     pub async fn read(&self, path: &str) -> Result<Vec<u8>, SftpError> {
         self.session.read(path).await.map_err(map_sftp_err)
     }
@@ -166,14 +135,8 @@ impl CasFetch for SftpClient {
     }
 }
 
-/// Whether [`CasResolver::resolve`] served bytes from the local cache or
-/// this call performed a wire fetch — surfaced (docs/pcm.md R4, "Resolver
-/// transport hardening") so a caller can log the honest distinction instead
-/// of guessing "hit" vs "miss" from elapsed time (a fast fetch over a
-/// healthy link can read exactly like a hit). The single-flight double-check
-/// (a call that waited on another resolve's fetch and got its bytes without
-/// itself touching the wire) still counts as [`ResolveSource::Hit`] — no
-/// *this* call ever crossed the network.
+/// Whether [`CasResolver::resolve`] hit local cache (or coalesced onto a sibling's
+/// fetch) versus performing a wire fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolveSource {
     Hit,
@@ -261,10 +224,7 @@ impl<F: CasFetch> CasResolver<F> {
         Self::new(FileStore::new(config), fetch)
     }
 
-    /// Resolve an object to its bytes, fetching + caching on a miss. Concurrent
-    /// resolves for the same hash coalesce onto a single wire transfer
-    /// (single-flight). The [`ResolveSource`] tag lets a caller log the honest
-    /// hit/fetch distinction (`docs/pcm.md` R4).
+    /// Resolve an object to its bytes, fetching and caching on a miss (single-flight per hash).
     pub async fn resolve(&self, hash: &ContentHash) -> Result<(Vec<u8>, ResolveSource), SftpError> {
         // Fast path: a cache hit needs no lock and no wire.
         if let Some(bytes) = self.cache.retrieve(hash)? {
@@ -325,9 +285,7 @@ impl<F: CasFetch> CasResolver<F> {
     }
 }
 
-/// `$XDG_CACHE_HOME/kaijutsu/cas`, falling back to `./.cache/kaijutsu/cas` only
-/// when the platform exposes no cache dir (rare; a benign relative cache, never
-/// a data path).
+/// `$XDG_CACHE_HOME/kaijutsu/cas`, falling back to `./.cache/kaijutsu/cas` if unavailable.
 pub fn default_cache_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from(".cache"))

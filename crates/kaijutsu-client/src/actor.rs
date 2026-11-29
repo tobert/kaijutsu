@@ -1,62 +1,14 @@
 //! FSM-based RPC actor with explicit state transitions and typed errors.
 //!
-//! # State machine
+//! State machine: `Idle` (transient) -> `Connecting` -> `Connected` -> `Closing` -> `Cooldown` | `Terminal`.
 //!
-//! ```text
-//!     ┌──────┐
-//!     │ Idle │  (transient bootstrap; dials immediately on start)
-//!     └──┬───┘
-//!        │ eager
-//!        ▼
-//! ┌──────────────────────────┐
-//! │ Connecting { attempt }   │ ◄──┐
-//! │ (handshake task running) │    │ timer expired
-//! └──┬───────┬───────┬───────┘    │
-//!    │       │       │            │
-//!    │ Ok    │ trans │ perm       │
-//!    ▼       ▼       ▼            │
-//! ┌──────┐ ┌────────┐ ┌──────────┐│
-//! │ Conn │ │Cooldown│ │ Terminal ││
-//! └──┬───┘ └───┬────┘ └──────────┘│
-//!    │ close   └─────────────────┘
-//!    ▼
-//! ┌──────────┐
-//! │ Closing  │  (drop ConnectionState, abort ping task)
-//! └──┬───────┘
-//!    ▼
-//!  Cooldown OR Terminal (depending on `cause`)
-//! ```
-//!
-//! # Invariants
-//!
-//! 1. `ConnectionState` is owned only by the `Connected` arm of the state.
-//!    All state mutations happen inside the actor's `run` loop, never as
-//!    side effects of awaits inside helper futures. This means a cancelled
-//!    handshake future can't leak a half-built connection into the actor.
-//!
-//! 2. The connect handshake runs as a `spawn_local` task whose `JoinHandle`
-//!    the actor owns. Aborting the handle drops the task frame cleanly —
-//!    no resources move into the actor's state mid-handshake.
-//!
-//! 3. Per-phase deadlines wrap each step (SSH dial, bind_kernel, join_context,
-//!    subscribe). The total connect budget acts as a safety net; the per-phase
-//!    budget lets the failure message name the slow phase.
-//!
-//! 4. A liveness ping task spawned during `Connected` detects RPC-layer
-//!    wedges that the SSH keepalive can't see (e.g., RPC system aborted
-//!    while channels stay open). Pings have their own per-ping deadline.
-//!
-//! 5. Backoff time is consulted by the loop's match arm on `Cooldown`, not
-//!    by an `if` inside a command handler. There is no "skip backoff because
-//!    connection is Some" path — the connection only exists in `Connected`.
-//!
-//! 6. Close signals are coalesced through a `mpsc::channel(1)` with `try_send`.
-//!    The first failure wins; a burst of 32 in-flight failures becomes one
-//!    close, not 32 log lines.
-//!
-//! 7. The `instance` UUID is set once at actor construction and reused for
-//!    every `join_context` and every `subscribe_*` call. The server uses
-//!    `(principal, instance)` to dedupe subscriptions across reconnects.
+//! Invariants:
+//! - `ConnectionState` exists only in `Connected`; all state transitions happen in `RpcActor::run`.
+//! - Connect handshakes run in an owned `JoinHandle` (abortable cleanly without leaking state)
+//!   with per-phase deadlines inside `CONNECT_TOTAL_BUDGET`.
+//! - A liveness ping task during `Connected` catches RPC-layer wedges SSH keepalive misses.
+//! - Close signals coalesce through `mpsc::channel(1)` (`try_send`; first failure wins).
+//! - `instance` UUID is fixed at construction and reused for subscription dedupe across reconnects.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -139,31 +91,18 @@ pub enum CallError {
     #[error("RPC error: {0}")]
     Rpc(String),
 
-    /// The VFS refused, and said why. A verdict, not a fault: the call
-    /// reached the filesystem and got an answer.
-    ///
-    /// Kept out of [`CallError::Rpc`] so callers branch on `kind` instead
-    /// of matching prose — the collapse `docs/error-chain.md` names. The
-    /// roster poll is the first caller: an absent roster and an unreadable
-    /// one must never render the same.
+    /// The VFS refused, and said why. Kept out of `Rpc` so callers branch on `kind`.
     #[error("{path}: {kind:?}")]
     Vfs {
         kind: kaijutsu_types::VfsErrorKind,
         path: String,
     },
 
-    /// A gate or a capability refused, and said why. A verdict, not a
-    /// fault: the call reached a decision and the caller must not retry
-    /// blindly (`docs/error-chain.md`, `docs/gate-resume.md`). Kept out of
-    /// [`CallError::Rpc`] for the same reason as `Vfs` above — branch on
-    /// `.kind` rather than matching prose, and an ask id (`.ask_id()`) is
-    /// now a handle a caller can hold instead of regexing out of a message.
+    /// A gate or capability refused the call. Branch on `.kind` rather than retrying blindly.
     #[error("{0}")]
     Refused(kaijutsu_types::Refusal),
 
-    /// Per-call deadline exceeded. The carried duration is the deadline that
-    /// fired; structured commands use the gate-aware override. A timeout stops
-    /// the reply wait without closing the connection or cancelling accepted work.
+    /// Per-call deadline exceeded. Stops waiting for a reply without closing the connection.
     #[error("call timed out after {0:?}")]
     Timeout(Duration),
 
@@ -176,9 +115,7 @@ pub enum CallError {
 /// Why the actor declined to serve a call. Returned inside `CallError::NotReady`.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum NotReadyReason {
-    /// Actor hasn't left its transient bootstrap yet. With eager connect the
-    /// actor dials on start and never rests here, so a caller should not
-    /// normally observe this; it remains for completeness of the mapping.
+    /// Transient bootstrap state before eager dial starts.
     #[error("idle")]
     Idle,
     /// Handshake in progress.
@@ -347,18 +284,14 @@ enum RpcCommand {
     ListTracks {
         reply: oneshot::Sender<Result<Vec<crate::rpc::TrackInfo>, CallError>>,
     },
-    // ── VFS (FSN world stage-0/1 plumbing, docs/scenes/vfs.md) ─────────────
+    // ── VFS
     VfsSnapshot {
         path: String,
         depth: u32,
         max_entries: u32,
         reply: oneshot::Sender<Result<crate::rpc::SnapshotResult, CallError>>,
     },
-    /// Start (or no-op if already started) the VFS activity digest push
-    /// subscription for this connection. Handled entirely inline by
-    /// `RpcActor::dispatch` (needs `self.event_tx` to build the forwarder,
-    /// same reason `AttachPeer`/`JoinContext`/`ResubscribeBlocks` are
-    /// special-cased there) — never routed through `dispatch_kernel_command`.
+    /// Handled inline by `RpcActor::dispatch` (needs `event_tx`).
     SubscribeVfsActivity {
         interval_ms: u32,
         reply: oneshot::Sender<Result<(), CallError>>,
@@ -373,15 +306,10 @@ enum RpcCommand {
         origin_host: String,
         reply: oneshot::Sender<Result<(), CallError>>,
     },
-    /// Author one block over RPC — `authorBlock @106`, the path that lets a
-    /// client write blocks without authoring or decoding storage-engine
-    /// operations.
     AuthorBlock {
         req: Box<crate::rpc::AuthorBlock>,
         reply: oneshot::Sender<Result<BlockId, CallError>>,
     },
-    /// Move an already-authored block to a terminal state — `completeBlock
-    /// @107`, the flow half of reserve-then-flow.
     CompleteBlock {
         context_id: ContextId,
         block_id: BlockId,
@@ -404,9 +332,6 @@ enum RpcCommand {
         min_cluster_size: u32,
         reply: oneshot::Sender<Result<Vec<ContextCluster>, CallError>>,
     },
-    /// DB-driven label lookup — bypasses the DriftRouter `ListContexts`
-    /// reads. `None` reply payload means no context currently holds the
-    /// label. See `KernelHandle::resolve_context_label`.
     ResolveContextLabel {
         label: String,
         reply: oneshot::Sender<Result<Option<crate::rpc::ContextInfo>, CallError>>,
@@ -418,25 +343,16 @@ enum RpcCommand {
         query: BlockQuery,
         reply: oneshot::Sender<Result<Vec<BlockSnapshot>, CallError>>,
     },
-    /// Follow one context's change feed. The actor keeps the sender and
-    /// re-subscribes on every reconnect, so the consumer's receiver outlives
-    /// the connection (docs/change-feed.md).
+    /// Follow one context's change feed; actor retains sender and re-subscribes across reconnects.
     SubscribeContext {
         context_id: ContextId,
         sender: mpsc::Sender<crate::context_feed::FeedEvent>,
         reply: oneshot::Sender<Result<(), CallError>>,
     },
-    /// Stop following one context's change feed — the intent half of
-    /// [`ActorHandle::unsubscribe_context`]. Removes the entry from
-    /// `context_feeds` so a later reconnect's `resubscribe_context_feeds`
-    /// no longer walks it.
     UnsubscribeContext {
         context_id: ContextId,
         reply: oneshot::Sender<Result<(), CallError>>,
     },
-    /// Same query, but keeping the context version the blocks were read at —
-    /// the snapshot half of the change feed's recovery protocol
-    /// (docs/change-feed.md rules 21-26).
     GetBlocksVersioned {
         context_id: ContextId,
         query: BlockQuery,
@@ -553,7 +469,7 @@ enum RpcCommand {
         reply: oneshot::Sender<Result<Vec<(String, ShellValue)>, CallError>>,
     },
 
-    // ── Per-client durable view state (docs/shared-state.md "Retiring KV") ──
+    // ── Per-client durable view state ──
     SetLastContext {
         client_id: String,
         context_id: ContextId,
@@ -606,9 +522,7 @@ enum RpcCommand {
         backend: String,
         ports: Vec<(String, String)>,
         epoch_ns: u64,
-        /// This sink's name for the machine it runs on — display/provenance
-        /// only (`kj midi list` answering *where*). The kernel reaps presence
-        /// by the connection, never by this.
+        /// Display provenance only; the kernel reaps presence by connection.
         sink_host: String,
         reply: oneshot::Sender<Result<(), CallError>>,
     },
@@ -864,28 +778,15 @@ pub struct ActorHandle {
     tx: mpsc::Sender<ChannelCmd>,
     event_tx: broadcast::Sender<ServerEvent>,
     status_tx: broadcast::Sender<ConnectionStatus>,
-    /// Level-readable mirror of `status_tx`. The broadcast carries the
-    /// transition *stream* (every Idle→Connecting→Connected edge), but a
-    /// late subscriber misses edges that already fired and a healthy
-    /// Connected actor is silent. This watch always holds the latest value,
-    /// so a caller can read "are we connected?" without racing the one-shot
-    /// broadcast. See [`Self::current_status`] / [`Self::watch_status`].
+    /// Level-readable mirror of `status_tx` (late subscribers won't miss prior edges).
     status_watch_rx: watch::Receiver<ConnectionStatus>,
-    /// Increases once for each successfully connected transport. Callers that
-    /// start work against a connection can reject its result after a later
-    /// reconnect, even though this actor handle itself remains the same.
+    /// Increments on each successful connection so callers can reject stale results.
     connection_epoch: Arc<AtomicU64>,
-    /// The seat a MIDI-capable client installs its hardware worker into, so
-    /// the kernel's `exchange` calls have somewhere to land
-    /// (`docs/midi-next.md` "SysEx: the exchange pattern"). Shared with every
-    /// block-events forwarder this actor builds — including the ones a
-    /// reconnect rebuilds — so installing once survives reconnects.
+    /// MIDI hardware worker slot shared with block-events forwarders across reconnects.
     midi_exchange: Arc<crate::midi_exchange::MidiExchangeSlot>,
-    /// The open asks, kept current by the ledger push (see [`Self::ledger`]).
+    /// Open asks, kept current by the ledger push (see [`Self::ledger`]).
     ledger_tx: watch::Sender<crate::ledger::LedgerState>,
-    /// This client's model of the kernel's clock, fed by the liveness pinger
-    /// (`docs/midi.md` "The one timebase"). Shared with the actor, so it
-    /// survives reconnects to the same kernel.
+    /// Client's model of the kernel clock (`docs/time.md`), shared across reconnects.
     clock: crate::KernelClockHandle,
 }
 
@@ -905,14 +806,7 @@ impl UnansweredCommands {
 }
 
 impl ActorHandle {
-    /// A handle whose kernel accepts every command and answers none.
-    ///
-    /// Returned alongside the receiving end of its command channel: hold
-    /// that receiver and never read it, and every call on the handle sends
-    /// successfully and then waits forever. A closed channel or a refused
-    /// connection would fail fast instead, which is useless for proving that
-    /// a caller does not wait on this handle — the failure has to be slow to
-    /// be a real test of that.
+    /// Test handle whose command channel accepts commands without answering them.
     #[doc(hidden)]
     pub fn never_answers_for_test() -> (Self, UnansweredCommands) {
         let (tx, rx) = mpsc::channel::<ChannelCmd>(CHANNEL_CAPACITY);
@@ -949,20 +843,14 @@ impl ActorHandle {
 
     // ── Subscriptions ────────────────────────────────────────────────────
 
-    /// The MIDI exchange seat (`docs/midi-next.md` "SysEx: the exchange
-    /// pattern"). A client that owns MIDI hardware installs its worker's
-    /// channel here; every other client leaves it empty and the kernel is
-    /// told so, loudly, rather than waiting on a sink that was never there.
+    /// MIDI exchange worker slot; left empty by non-MIDI clients.
     pub fn midi_exchange(&self) -> Arc<crate::midi_exchange::MidiExchangeSlot> {
         self.midi_exchange.clone()
     }
 
-    // ── The kernel clock (`docs/midi.md` "The one timebase") ─────────────
+    // ── Kernel clock (`docs/time.md`) ────────────────────────────────────
 
-    /// This node's wallclock right now, in the kernel's domain — what every
-    /// outgoing timing stamp and every age computation should use, so a node
-    /// whose host clock disagrees with the kernel's still mints and reads
-    /// stamps on the one timebase. Identity until the first ping lands.
+    /// Current wallclock in the kernel's domain (identity until the first ping lands).
     pub fn kernel_now_ns(&self) -> u64 {
         self.clock.now_ns()
     }
@@ -1052,16 +940,13 @@ impl ActorHandle {
         self.send(|reply| RpcCommand::ListContexts { reply }).await
     }
 
-    /// List every track's live state (docs/tracks.md). Empty when no tracks
-    /// exist or the kernel runs without a beat scheduler.
+    /// List every track's live state. Empty when no tracks exist or no beat scheduler is running.
     #[tracing::instrument(skip(self))]
     pub async fn list_tracks(&self) -> Result<Vec<crate::rpc::TrackInfo>, CallError> {
         self.send(|reply| RpcCommand::ListTracks { reply }).await
     }
 
-    /// Recursive VFS snapshot listing (`docs/scenes/vfs.md`'s FSN-world
-    /// plumbing) — thin passthrough to [`crate::rpc::RpcClient::vfs_snapshot`],
-    /// depth/cap clamped kernel-side regardless of what's asked.
+    /// Recursive VFS snapshot listing (depth/cap clamped kernel-side).
     #[tracing::instrument(skip(self))]
     pub async fn vfs_snapshot(
         &self,
@@ -1073,15 +958,8 @@ impl ActorHandle {
         self.send(|reply| RpcCommand::VfsSnapshot { path, depth, max_entries, reply }).await
     }
 
-    /// Start the VFS activity digest push subscription (Lane K, FSN slice-1,
-    /// `docs/scenes/vfs.md`). Events surface on [`Self::subscribe_events`] as
-    /// [`ServerEvent::VfsActivity`] — same shared stream as blocks/editor,
-    /// not a separate channel. Idempotent: a second call while already
-    /// subscribed on this connection is a no-op (the actor guards against
-    /// duplicate subscribes; see `RpcActor::dispatch`). The subscription is
-    /// remembered and best-effort re-issued on every reconnect (heat is
-    /// decorative — a failed re-subscribe logs and never forces another
-    /// reconnect attempt).
+    /// Start the VFS activity digest push subscription ([`ServerEvent::VfsActivity`]).
+    /// Idempotent on a live connection; best-effort re-subscribed on reconnect.
     #[tracing::instrument(skip(self))]
     pub async fn subscribe_vfs_activity(&self, interval_ms: u32) -> Result<(), CallError> {
         self.send(|reply| RpcCommand::SubscribeVfsActivity { interval_ms, reply })
@@ -1095,9 +973,7 @@ impl ActorHandle {
         self.send(|reply| RpcCommand::RenameContext { context_id, label, reply }).await
     }
 
-    /// Set (or clear, on `""`) a context's advisory `origin_host` — the
-    /// registering client's own hostname, recorded once at creation. See
-    /// `RpcClient::set_context_origin_host`'s doc comment.
+    /// Set (or clear on `""`) a context's advisory `origin_host`.
     #[tracing::instrument(skip(self))]
     pub async fn set_context_origin_host(
         &self,
@@ -1112,9 +988,7 @@ impl ActorHandle {
         .await
     }
 
-    /// Author one block over RPC. See `crate::rpc::AuthorBlock` for the
-    /// field meanings and `docs/change-feed.md`, "The feed is read-only, and
-    /// that is the whole client contract", for why this exists.
+    /// Author one block over RPC.
     pub async fn author_block(
         &self,
         req: crate::rpc::AuthorBlock,
@@ -1207,16 +1081,12 @@ impl ActorHandle {
         .await
     }
 
-    /// Follow one context's change feed (docs/change-feed.md).
+    /// Follow one context's change feed.
     ///
-    /// The returned receiver outlives reconnects: the actor re-subscribes on
-    /// every new connection and sends [`FeedEvent::Resubscribed`] first, which
-    /// is the consumer's cue to refetch a snapshot with
-    /// [`Self::get_blocks_versioned`] and hydrate a fresh
-    /// [`ContextMirror`](crate::ContextMirror). Subscribing while disconnected
-    /// is fine — the feed starts at the next connection.
-    ///
-    /// Subscribing twice to one context replaces the first receiver.
+    /// The returned receiver outlives reconnects: the actor re-subscribes and
+    /// emits [`FeedEvent::Resubscribed`] so consumers can refetch via
+    /// [`Self::get_blocks_versioned`]. Subscribing while disconnected queues
+    /// until the next connection; subscribing twice replaces the first receiver.
     #[tracing::instrument(skip(self))]
     pub async fn subscribe_context(
         &self,
@@ -1232,20 +1102,8 @@ impl ActorHandle {
         Ok(receiver)
     }
 
-    /// Stop following one context's change feed.
-    ///
-    /// Call this once a caller is done with a context's feed — releasing it
-    /// from a hot set, for instance. A receiver still held past this call
-    /// simply stops receiving: nothing more will arrive on it, and it is not
-    /// woken or closed, so a caller must drop it too.
-    ///
-    /// Fire-and-forget and non-async on purpose: it only removes this
-    /// context's entry from the actor's own `context_feeds` map, no wire
-    /// call involved, so a caller on a latency-sensitive path (an event
-    /// loop, say) can call it without awaiting anything. `try_send` mirrors
-    /// `close_tx`'s best-effort sends elsewhere in this module — a full or
-    /// closed channel means the actor is already shutting down, and the
-    /// cleanup this call performs no longer matters.
+    /// Stop following one context's change feed (fire-and-forget via `try_send`).
+    /// Existing receivers stop receiving without closing; callers should drop them.
     pub fn unsubscribe_context(&self, context_id: ContextId) {
         let (reply, _rx) = oneshot::channel();
         let cmd = ChannelCmd {
@@ -1300,11 +1158,7 @@ impl ActorHandle {
         self.get_blocks_versioned(context_id, BlockQuery::All).await
     }
 
-    /// Query blocks and keep the version they were read at, atomically.
-    ///
-    /// A caller joining a snapshot to a live subscription needs this one:
-    /// blocks and version come from a single kernel guard, so no mutation can
-    /// slip between them (docs/change-feed.md rules 21-26).
+    /// Query blocks and keep the context version they were read at atomically.
     #[tracing::instrument(skip(self, query))]
     pub async fn get_blocks_versioned(
         &self,
@@ -1510,9 +1364,7 @@ impl ActorHandle {
         self.send(|reply| RpcCommand::ExecuteKj { context_id, argv, reply }).await
     }
 
-    /// Run `argv` authoring no blocks — for a client's own bookkeeping
-    /// (polling the ledger), never for a player's command. See `quiet` on
-    /// `executeKj` in kaijutsu.capnp.
+    /// Run `argv` authoring no blocks (client bookkeeping only, e.g. ledger polling).
     #[tracing::instrument(skip(self, argv))]
     pub async fn execute_kj_quiet(
         &self,
@@ -1589,7 +1441,7 @@ impl ActorHandle {
         self.send(|reply| RpcCommand::ListShellVars { reply }).await
     }
 
-    // ── Per-client durable view state (docs/shared-state.md "Retiring KV") ──
+    // ── Per-client durable view state ──
 
     #[tracing::instrument(skip(self))]
     pub async fn set_last_context(
@@ -1653,9 +1505,7 @@ impl ActorHandle {
             .await
     }
 
-    /// Submit the input document, attaching the player's edge of context at
-    /// submit time (docs/prompts.md, "The submit verb"). `None` when the
-    /// caller cannot say.
+    /// Submit the input document, optionally attaching the client's edge of seen context.
     #[tracing::instrument(skip(self))]
     pub async fn submit_input_with_edge(
         &self,
@@ -1678,9 +1528,7 @@ impl ActorHandle {
             .await
     }
 
-    /// Commit a captured-MIDI batch onto the capture context's track
-    /// (`docs/midi.md` M2). Returns the score-context block id the kernel
-    /// landed.
+    /// Commit a captured-MIDI batch onto the capture context's track; returns the score block id.
     #[tracing::instrument(skip(self, payload))]
     pub async fn commit_capture(
         &self,
@@ -1698,10 +1546,7 @@ impl ActorHandle {
         .await
     }
 
-    /// Report one profile-matched MIDI device's presence (`docs/midi-next.md`
-    /// "Presence is sink-fed"). Kernel-global, not context-scoped: presence is
-    /// a fact about the rig. `present = false` (unplug) is a report we owe the
-    /// kernel, not a silence — stale presence that lies is worse than none.
+    /// Report a profile-matched MIDI device's presence (`present = false` on unplug). Kernel-global.
     #[tracing::instrument(skip(self, ports))]
     pub async fn report_midi_presence(
         &self,
@@ -1727,11 +1572,7 @@ impl ActorHandle {
         .await
     }
 
-    /// Report one audio daemon's full inventory (`docs/audio-daemon.md` "One
-    /// inventory owner"). Kernel-global, not context-scoped: inventory is a
-    /// fact about the rig, not a conversation. `revision` orders reports from
-    /// this connection; the kernel drops an older connection's report for a
-    /// node a newer connection already holds.
+    /// Report an audio daemon's inventory (kernel-global; `revision` orders reports per connection).
     #[tracing::instrument(skip(self, report))]
     pub async fn report_audio_inventory(
         &self,
@@ -1751,15 +1592,14 @@ impl ActorHandle {
         .await
     }
 
-    /// Read a whole VFS file through the kernel's existing `Vfs` capability.
-    /// The sink's device-profile fetch rides this (`/config/midi/devices/<name>`).
+    /// Read a whole VFS file through the kernel's `Vfs` capability.
     #[tracing::instrument(skip(self))]
     pub async fn vfs_read_all(&self, path: impl Into<String> + std::fmt::Debug) -> Result<Vec<u8>, CallError> {
         let path = path.into();
         self.send(|reply| RpcCommand::VfsReadAll { path, reply }).await
     }
 
-    /// Ship one observer clock reference (`docs/midi.md` M3, ~2 Hz stream).
+    /// Ship one observer clock reference (~2 Hz stream).
     #[tracing::instrument(skip(self))]
     pub async fn report_clock_estimate(
         &self,
@@ -1802,11 +1642,7 @@ impl ActorHandle {
         .await
     }
 
-    /// Insert `text` at the session's cursor — a paste, not keystrokes
-    /// (`editor_keys` reads `<` as the start of a key token). Leaves the
-    /// session's mode untouched; refuses with the state unchanged while the
-    /// `:` command line is open (`docs/vi.md`). The push subscription also
-    /// echoes this state; callers fire-and-forget.
+    /// Insert `text` at the cursor (raw paste; refuses while `:` command line is open).
     #[tracing::instrument(skip(self, text))]
     pub async fn editor_insert(
         &self,
@@ -1821,11 +1657,7 @@ impl ActorHandle {
         .await
     }
 
-    /// Send the register writes a key made in this client's editor
-    /// (`EditorCore::take_register_writes`) to the kernel's copy of the
-    /// caller's registers. The caller's other connections receive each as
-    /// [`ServerEvent::RegisterWrite`](crate::ServerEvent::RegisterWrite);
-    /// this one does not. See `docs/vi.md`, "A kernel-owned register store".
+    /// Send local editor register writes to the kernel (echoed to other connections only).
     #[tracing::instrument(skip(self, writes))]
     pub async fn registers_put(&self, writes: Vec<kaijutsu_types::editor::RegisterWrite>) -> Result<(), CallError> {
         self.send(|reply| RpcCommand::RegistersPut { writes, reply }).await
@@ -1952,18 +1784,8 @@ impl ActorHandle {
             .await
     }
 
-    /// Add or remove contexts from this client's extra block-event watch
-    /// set — on top of whatever context is joined — and re-issue the
-    /// subscription to match. Lets a single-context client (the MCP server)
-    /// pick up events from a forked child context mid-delegation and drop
-    /// it again once the delegation completes, without switching which
-    /// context it is joined to.
-    ///
-    /// No effect on a kernel-wide client (`scope_blocks_to_context ==
-    /// false`): its delivery is already unconstrained, so there is nothing
-    /// to narrow or widen. Returns the resulting watched set (empty for a
-    /// kernel-wide client) so a caller can assert what actually took
-    /// effect.
+    /// Add or remove contexts from this client's extra block-event watch set
+    /// (layered on top of the joined context). No-op for kernel-wide clients.
     #[tracing::instrument(skip(self))]
     pub async fn watch_contexts(
         &self,
@@ -2063,29 +1885,16 @@ where
     }
 }
 
-/// Turn an `RpcError` into a `CallError`, signalling `close_tx` when the
-/// failure is a disconnect.
-///
-/// **One copy.** A verdict that keeps its type on one dispatch path must
-/// keep it on every one, and a second hand-written match is where that stops
-/// being true — the arms below are ordered so a typed result is rescued
-/// before anything can stringify it. A method that is not refusable today
-/// still routes through here, so it inherits the rescue if it becomes one
-/// rather than silently flattening the day it does.
+/// Convert `RpcError` to `CallError`, signalling `close_tx` on disconnect.
+/// Typed verdicts (`Vfs`, `Refused`) are preserved before stringification and never trigger disconnect.
 fn classify_rpc_error(e: crate::RpcError, close_tx: &mpsc::Sender<CloseCause>) -> CallError {
     match e {
-        // A VFS verdict travels typed. It is never a disconnect, so it also
-        // skips the close-cause check below.
         crate::RpcError::Vfs { kind, path } => CallError::Vfs { kind, path },
-        // A gate/capability refusal is the same story: a verdict the
-        // machinery reached, never a disconnect, so it must not fall into
-        // the generic `Rpc(String)` arm and lose its `Refusal`.
         crate::RpcError::Refused(refusal) => CallError::Refused(refusal),
         e => {
             let msg = e.to_string();
             if is_disconnect_error(&msg) {
-                // Coalesce: first close wins; subsequent in-flight failures
-                // discover the actor is already Closing and just log.
+                // Coalesce: first close wins.
                 let _ = close_tx.try_send(CloseCause::RpcError(msg.clone()));
             }
             CallError::Rpc(msg)
@@ -2116,14 +1925,8 @@ macro_rules! dispatch {
     }};
 }
 
-/// Sibling of [`dispatch!`] for commands whose call may reach a gated tool —
-/// `kj::gate::run_gate` blocking on a human answering from another surface.
-/// The global [`RPC_CALL_TIMEOUT`] (request tier, 30s) is far shorter than
-/// that wait, so a command on this path uses an explicit, longer deadline
-/// instead — `kaijutsu_types::timeout::gate::CLIENT_CALL` is the one this
-/// crate hands to the gate-capable commands today. Every OTHER command keeps
-/// going through `dispatch!` unchanged: a genuinely wedged RPC must still
-/// report back in `RPC_CALL_TIMEOUT`, not silently wait longer everywhere.
+/// Sibling of [`dispatch!`] for commands that may block on a human gate
+/// (`kaijutsu_types::timeout::gate::CLIENT_CALL` instead of [`RPC_CALL_TIMEOUT`]).
 macro_rules! dispatch_deadline {
     ($kernel:ident, $reply:ident, $close_tx:ident, $k:ident, $deadline:expr, $call:expr) => {{
         let $k = &$kernel;
@@ -2168,46 +1971,21 @@ struct RpcActor {
     extra_watched_contexts: BTreeSet<ContextId>,
     /// Context returned by the most recent `join_context`.
     joined_context_id: Option<ContextId>,
-    /// Peer registration the actor re-establishes on every reconnect. Set by
-    /// the `AttachPeer` command and persisted, mirroring `context_id` — the
-    /// kernel's `PeerRegistry` resets on restart, so without this the app
-    /// becomes uninvokable after a kernel cycle until it respawns
-    /// (tech_debt_peer_reattach_on_reconnect). The `Sender` is cheap to clone
-    /// and the capnp callback is rebuilt from it on each attach.
+    /// Peer registration re-established on every reconnect (kernel PeerRegistry resets on restart).
     peer_registration: Option<(PeerConfig, std::sync::mpsc::Sender<PeerInvocation>)>,
-    /// The remembered peer intent changed after the current handshake took
-    /// its reconnect snapshot. Replayed once on the next Connected edge.
+    /// True if peer intent changed after the current handshake snapshot; replayed on Connected.
     peer_attach_pending: bool,
-    /// Requested tick interval for the VFS activity digest subscription
-    /// (Lane K, FSN slice-1) — `None` until the first
-    /// `SubscribeVfsActivity` command. Persisted like `peer_registration` so
-    /// the actor best-effort re-subscribes on every reconnect (see
-    /// `connect_handshake`); also doubles as the "already subscribed" guard
-    /// so a second `SubscribeVfsActivity` call on a live connection is a
-    /// no-op rather than stacking a duplicate bridge task server-side.
+    /// Requested VFS activity digest tick interval; also guards duplicate subscribes.
     vfs_activity_interval_ms: Option<u32>,
-    /// Shared with `ActorHandle` and handed to every block-events forwarder
-    /// this actor builds (`docs/midi-next.md` "SysEx: the exchange pattern").
-    /// Rebuilding the forwarder on reconnect therefore never loses the
-    /// installed sink.
+    /// Shared with `ActorHandle` and block-events forwarders so sink survives reconnects.
     midi_exchange: Arc<crate::midi_exchange::MidiExchangeSlot>,
-    /// Persistent sender behind `ActorHandle::ledger`. `connect_handshake`
-    /// reseeds it and builds a fresh `LedgerEventsForwarder` around a clone
-    /// on every (re)connect.
+    /// Persistent sender behind `ActorHandle::ledger`; reseeded on every reconnect.
     ledger_tx: watch::Sender<crate::ledger::LedgerState>,
-    /// Shared with `ActorHandle` and with the liveness pinger: this client's
-    /// model of the kernel's clock. Reset only when the kernel ID changes —
-    /// a restart of the same kernel keeps the same host clock.
+    /// Shared clock model; reset only when kernel ID changes.
     clock: crate::KernelClockHandle,
 
-    /// Context change feeds this client wants, by context
-    /// (docs/change-feed.md). The actor keeps the consumer's end of each feed
-    /// so it can build a fresh observer and re-subscribe after a reconnect —
-    /// the consumer's receiver survives, the wire capability does not.
-    ///
-    /// Intent, not connection state: a subscribe that arrives while
-    /// disconnected is remembered and issued on the next Connected edge, the
-    /// same way peer attachment is.
+    /// Context change feeds by context. Intent persists across reconnects so
+    /// consumers keep their receiver while wire observers are rebuilt.
     context_feeds: HashMap<ContextId, mpsc::Sender<crate::context_feed::FeedEvent>>,
 
     /// Owned during `Connected`. Replaced atomically on successful handshake.
@@ -2449,18 +2227,10 @@ impl RpcActor {
         // the slot).
         self.connecting_task = None;
 
-        // A reconnect (not the first connect) means the block stream we just
-        // re-subscribed missed everything the kernel published during the
-        // outage. `bound_kernel_id` is `Some` iff we've connected before — it's
-        // set on the first connect and never cleared on a drop — so it's the
-        // exact reconnect signal, no extra bookkeeping. We emit `Reconnected`
-        // below, once the new connection is fully in place.
+        // `bound_kernel_id` is set on first connect and preserved across drops.
         let is_reconnect = self.bound_kernel_id.is_some();
 
-        // A different kernel is a different host clock; the model we learned
-        // is about the old one. The same kernel restarting keeps its clock,
-        // so its model still holds and the node stays dialed in through the
-        // outage.
+        // Reset clock model only if the kernel identity changed.
         if self.bound_kernel_id.is_some_and(|prior| prior != built.kernel_id) {
             self.clock.reset();
         }
@@ -2476,19 +2246,10 @@ impl RpcActor {
         };
         self.advance_connection_epoch();
 
-        // Context feeds are intent, like peer attachment: the observer
-        // capability died with the old connection, but the consumer's receiver
-        // did not. Re-issue every feed on the new connection and tell each
-        // consumer to refetch — nothing published during the outage is on the
-        // feed, and a client that kept applying deltas across the gap would be
-        // quietly missing whatever happened while it was away.
+        // Re-issue context feeds and emit Resubscribed so consumers refetch snapshots.
         self.resubscribe_context_feeds();
 
-        // A one-shot caller may have declared peer intent while this
-        // connection was still being built. Its request correctly received
-        // NotReady, but the durable intent must not disappear with that
-        // response. The in-flight handshake could not see it, so replay it
-        // exactly once now.
+        // Replay any AttachPeer that arrived while this handshake was in flight.
         if let Some((config, invocation_tx)) = self.take_pending_peer_registration() {
             let kernel = built.kernel.clone();
             tokio::task::spawn_local(async move {
@@ -2522,16 +2283,6 @@ impl RpcActor {
             built.kernel_id, self.joined_context_id,
         );
 
-        // Tell renderers a reconnect happened so they re-sync the view the
-        // re-subscribed stream can't backfill. Best-effort: no subscribers
-        // (e.g. a headless client) is fine.
-        //
-        // This send carries no state. `subscribe_context`'s change feed
-        // already re-subscribes on every new connection and sends
-        // `FeedEvent::Resubscribed` first (see its doc comment), which is the
-        // consumer's cue to throw away its stale `ContextMirror` and refetch a
-        // snapshot with `get_blocks_versioned`. `document_store.rs` already
-        // implements that path.
         if is_reconnect {
             let _ = self.event_tx.send(ServerEvent::Reconnected);
         }
@@ -2947,15 +2698,8 @@ impl RpcActor {
         self.context_feeds.remove(&context_id);
     }
 
-    /// (Re)issue the block-events subscription on the live connection, scoped
-    /// to the actor's current watched set (`context_id` plus
-    /// `extra_watched_contexts`, via `watched_filter_contexts`). Best-effort
-    /// and fire-and-forget: a failure logs and leaves the prior subscription
-    /// in place (the server keeps it until replaced or the connection
-    /// drops). No-op when not Connected. Used to re-scope after a
-    /// `JoinContext` or a `WatchContexts`, and to recover a subscription the
-    /// server may have reaped after a sustained callback stall (the
-    /// client-side half of the 2026-06-17 shell-timeout fix).
+    /// (Re)issue the block-events subscription scoped to `watched_filter_contexts`,
+    /// replacing any prior subscription on `(principal, instance)`. Best-effort.
     fn resubscribe_blocks(&self) {
         let Some(conn) = self.connection.as_ref() else {
             return;
@@ -3011,19 +2755,7 @@ impl RpcActor {
 
             match &self.state {
                 ActorState::Idle => {
-                    // Eager connect: the actor dials the moment it starts
-                    // running rather than waiting for a first command to kick
-                    // it. A client should reach for the connection as soon as
-                    // it can — that gives the user an early connected/failed
-                    // signal, and a command arriving after startup usually
-                    // finds us already Connected instead of eating a
-                    // sacrificial NotReady("idle") round-trip. This is
-                    // asynchronous: `start_connecting` spawns the handshake
-                    // task and returns; commands that race the handshake are
-                    // handled by the `Connecting` arm (rejected as
-                    // NotReady(Connecting), or served once Connected). Shutdown
-                    // (mpsc closed) is likewise observed there. Idle is now a
-                    // transient bootstrap state the actor never rests in.
+                    // Eager connect on startup; Idle is transient.
                     self.start_connecting(1);
                 }
 
@@ -3234,14 +2966,7 @@ fn spawn_handshake(
     })
 }
 
-/// Build the block-events callback client + its filter for `contexts`.
-/// Empty filter = kernel-wide delivery (every context's block events), which
-/// floods a single-context client and can starve its single-threaded RPC
-/// executor past the server's 5s callback deadline (the 2026-06-17 MCP
-/// shell-timeout stall). Same `instance` on re-subscribe ⇒ the server
-/// replaces the prior subscription for this (principal, instance) rather
-/// than stacking, so re-scoping — including changing the watched set — is
-/// safe to just re-issue.
+/// Build the block-events callback client + filter (empty filter = kernel-wide).
 fn block_events_client_and_filter(
     event_tx: &broadcast::Sender<ServerEvent>,
     contexts: Vec<ContextId>,
@@ -3357,14 +3082,7 @@ async fn connect_handshake(
         None
     };
 
-    // 3.5. Re-attach as a peer if a registration is remembered, so the kernel's
-    //      PeerRegistry repopulates after a restart (the original
-    //      tech_debt_peer_reattach_on_reconnect). Only fires on reconnects —
-    //      `peer_registration` is None until the app's first `attach_peer`,
-    //      which lands after the initial connect. Best-effort: a failure here
-    //      must NOT abort an otherwise-healthy handshake (peers are a
-    //      convenience, and the kernel may simply not be ready for the callback
-    //      yet); we log and continue rather than forcing another reconnect.
+    // 3.5. Re-attach as a peer if remembered (best-effort; kernel PeerRegistry resets on restart).
     if let Some((cfg, inv_tx)) = &peer_registration {
         match tokio::time::timeout(RPC_CALL_TIMEOUT, kernel.attach_peer(cfg, inv_tx.clone())).await
         {
@@ -3374,12 +3092,7 @@ async fn connect_handshake(
         }
     }
 
-    // 3.6. Re-subscribe to the VFS activity digest stream if a caller had
-    //      asked for one before this (re)connect (Lane K, FSN slice-1).
-    //      BEST-EFFORT, same reasoning as the peer re-attach just above: heat
-    //      is decorative world-rendering signal, never a control input, so a
-    //      failure here must log-and-continue rather than fail the handshake
-    //      or force another reconnect attempt.
+    // 3.6. Re-subscribe to the VFS activity digest stream if previously requested (best-effort).
     if let Some(interval_ms) = vfs_activity_interval_ms {
         let vfs_activity_fwd = VfsActivityEventsForwarder {
             event_tx: event_tx.clone(),
@@ -3430,21 +3143,8 @@ async fn connect_handshake(
         }
     }
 
-    // 4. Subscribe to block + resource events in parallel under a single
-    //    deadline. If either fails, the whole handshake fails — we don't
-    //    want to enter Connected without subscriptions.
-    //
-    //    `watched` is precomputed by the caller (`watched_filter_contexts`,
-    //    from `context_id` and any extra watches) before this handshake was
-    //    spawned. It is not re-derived from `joined_context` here: on a
-    //    first connect (no context joined yet, before register_session) it
-    //    is empty or extras-only, and the `JoinedContext` handler re-scopes
-    //    once the join above completes. An empty filter is kernel-wide
-    //    delivery — every context's block events firehosed at a
-    //    single-context client. On a single-threaded RPC LocalSet that
-    //    foreign-context volume can starve the executor past the server's 5s
-    //    callback deadline (the 2026-06-17 MCP "every shell call times out"
-    //    stall).
+    // 4. Subscribe to block, resource, editor, and turn events in parallel.
+    //    `watched` is precomputed before the handshake; `JoinedContext` re-scopes if needed.
     let (block_client, filter) =
         block_events_client_and_filter(&event_tx, watched, midi_exchange);
 
@@ -3528,13 +3228,8 @@ const CLOCK_BURST_PINGS: usize = 4;
 /// the first second.
 const CLOCK_BURST_GAP: Duration = Duration::from_millis(250);
 
-/// Run ping forever until aborted or ping fails. Signals `close_tx` on
-/// failure (timeout, RPC error, or kernel ID mismatch).
-///
-/// Every round trip is also one sample of the kernel's clock
-/// (`docs/midi.md` "The one timebase"): a burst of [`CLOCK_BURST_PINGS`]
-/// dials the node in right after connecting, then the liveness cadence keeps
-/// the model fresh against drift.
+/// Run ping forever until aborted or ping fails (signals `close_tx`).
+/// Each round trip also samples the kernel's clock (`docs/time.md`).
 async fn run_ping_loop(
     kernel: KernelHandle,
     expected_kernel_id: KernelId,
@@ -4846,14 +4541,7 @@ mod tests {
         ));
     }
 
-    /// Regression test for the backoff reset bug: `finish_closing` used to
-    /// read `self.state` *after* `mem::replace` had already swapped it to
-    /// `Idle`, so the attempt count carried into `Closing` was always read
-    /// back as 0 and backoff reset to attempt 1 on every post-connect
-    /// failure. `start_closing` captures the leaving state's attempt count
-    /// into `Closing::attempt`; `finish_closing` must carry that value
-    /// through to the next `Cooldown::next_attempt`, not re-derive it from
-    /// the (already-Idle) `self.state`.
+    /// `finish_closing` must carry `Closing::attempt` through to `Cooldown::next_attempt`.
     #[test]
     fn finish_closing_carries_attempt_count_from_connecting_through_cooldown() {
         let mut actor = test_actor();
@@ -4941,16 +4629,7 @@ mod tests {
         assert!(matches!(actor.state, ActorState::Terminal { .. }));
     }
 
-    /// Reconnect must be indefinite: a still-down kernel (every handshake
-    /// keeps returning `ConnectOutcome::Transient` — connection refused,
-    /// exactly what `SshError::ConnectionFailed`/`Disconnected` produce
-    /// during a rebuild window) never settles `Terminal` no matter how many
-    /// attempts pile up. Only a `ConnectOutcome::Permanent` result (auth
-    /// rejected, missing context) is allowed to give up — see
-    /// `on_connect_outcome`. This drives 200 Connecting→Transient cycles
-    /// (a kernel down for minutes at capped 30s backoff is ~4-5 attempts/min,
-    /// so 200 covers well over half an hour) and asserts every one lands
-    /// back in `Cooldown`, climbing `next_attempt`, never `Terminal`.
+    /// Transient connect failures stay in `Cooldown`, without settling `Terminal`.
     #[test]
     fn reconnect_never_gives_up_while_the_kernel_stays_down() {
         let mut actor = test_actor();
@@ -4975,20 +4654,8 @@ mod tests {
         }
     }
 
-    /// Regression guard for the re-init contract `connect_handshake` relies
-    /// on: it reads `peer_registration`, `vfs_activity_interval_ms`, and
-    /// `context_id` off the actor to decide what to re-attach/re-subscribe/
-    /// re-join on every (re)connect (see `connect_handshake` steps 3, 3.5,
-    /// 3.6 and `tech_debt_peer_reattach_on_reconnect`). None of those fields
-    /// is state a close→cooldown cycle should ever touch — if a future
-    /// refactor accidentally cleared one in `start_closing`/`finish_closing`,
-    /// the corresponding re-init would silently stop happening on the next
-    /// successful handshake, with nothing failing loudly until a dev noticed
-    /// their peer registration (or VFS heat, or joined context) gone after a
-    /// kernel bounce. This can't exercise `connect_handshake` itself (it
-    /// does real capnp RPC against a live kernel — no mock transport exists
-    /// in this crate), so it pins the state-survival half of the contract at
-    /// the FSM level, matching this file's existing no-I/O state tests.
+    /// Persistent reconnect state (`peer_registration`, `vfs_activity_interval_ms`, `context_id`)
+    /// survives a close -> cooldown cycle so `connect_handshake` can replay it.
     #[test]
     fn reconnect_state_survives_a_full_close_cooldown_cycle() {
         let mut actor = test_actor();
@@ -5135,22 +4802,7 @@ mod tests {
         assert!(!actor.peer_attach_pending);
     }
 
-    /// A `bindKernel` wire-version mismatch (`kaijutsu_types::WIRE_VERSION`)
-    /// must stop the actor cold, not feed the reconnect FSM's Cooldown loop.
-    /// Three things have to hold together for that:
-    ///
-    /// 1. The mismatch error text (as `RpcClient::bind_kernel` actually
-    ///    formats it) doesn't accidentally look like a disconnect —
-    ///    `is_disconnect_error` is the real classifier `connect_handshake`
-    ///    uses to pick `ConnectOutcome::Transient` vs `Permanent`, and a
-    ///    false-positive there would silently route this into infinite
-    ///    backoff instead.
-    /// 2. `on_connect_outcome(Permanent(..))` from `Connecting` lands in
-    ///    `Terminal` directly — never `Cooldown` — so no retry is scheduled.
-    /// 3. A command against the resulting `Terminal` actor surfaces as
-    ///    `CallError::PermanentlyFailed`, naming both wire versions, which
-    ///    is the variant callers are told to surface loudly rather than spin
-    ///    on (see `CallError`'s doc comment).
+    /// A `bindKernel` wire-version mismatch settles in `Terminal` rather than retrying.
     #[test]
     fn wire_version_mismatch_reaches_terminal_not_a_retry_loop() {
         let msg = "bind_kernel: client wire version 1, kernel wire version 2 — rebuild the \

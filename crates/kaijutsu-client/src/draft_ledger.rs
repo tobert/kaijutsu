@@ -1,17 +1,6 @@
-//! The draft ledger: when a compose surface may take the kernel's copy of
-//! its draft (`docs/tui.md`, "Compose").
-//!
-//! A client types into its own buffer and sends each edit through the draft
-//! outbox ([`crate::draft_outbox`]). The kernel's copy comes back two ways:
-//! as acks for our own edits ([`crate::draft_outbox::Landed`]), and as the
-//! draft block on the change feed, which also carries a sibling's typing.
-//! The two travel separately, so a mirror can arrive that predates our own
-//! keystrokes. Applying it would delete them. The ledger counts our edits
-//! and their acks and says when a mirror is safe to apply; the client's own
-//! editor does the applying. [`draft_of`] picks which block in a mirror is
-//! the draft at all.
-//!
-//! Pure: no editor, no RPC, no clock.
+//! Draft ledger: tracks in-flight compose edits and ack versions so a client
+//! never overwrites unacknowledged local typing with an older change-feed mirror.
+//! Pure state machine (no editor, RPC, or clock).
 
 use kaijutsu_types::{BlockId, BlockSnapshot, PrincipalId, Status};
 

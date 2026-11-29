@@ -1,20 +1,8 @@
-//! The context change feed, client side (docs/change-feed.md).
+//! Client-side context change feed observer and [`ContextMirror`] state machine.
 //!
-//! Two things live here, and the second is the more important one.
-//!
-//! [`context_feed_channel`] builds the Cap'n Proto observer the kernel pushes
-//! deliveries at, and hands back a receiver of typed [`FeedEvent`]s. That is
-//! plumbing.
-//!
-//! [`ContextMirror`] is the part worth sharing. Every client that follows a
-//! context has to obey the same rules — apply a delivery in order, append a
-//! suffix, replace on a replace, never compare character counts, subscribe
-//! before fetching, buffer until the snapshot lands, discard what the snapshot
-//! already includes. Those rules are short, and each one exists because
-//! ignoring it corrupted something. Writing them three times, in ACP and MCP
-//! and the app, would be three chances to get one subtly wrong; the kernel
-//! stays smart and the clients stay thin, so the applier is written and tested
-//! once, here.
+//! [`context_feed_channel`] builds the Cap'n Proto observer; [`ContextMirror`]
+//! maintains a consistent block list by reconciling versioned snapshots against
+//! buffered and live deliveries.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -85,10 +73,7 @@ pub enum ContextChange {
         block_id: BlockId,
         output: Option<Box<OutputData>>,
     },
-    /// A block's styled spans (and/or provenance tag) changed after it was
-    /// authored — reprojection or a late-arriving ingest projection
-    /// (docs/ansi-and-beyond.md). Carries the block's complete current span
-    /// set, never a delta: replace what you hold, an empty list included.
+    /// Styled spans / provenance tag changed after authoring; replaces the full span set.
     SpansChanged {
         block_id: BlockId,
         style_spans: Vec<StyleSpan>,
@@ -152,19 +137,8 @@ pub enum FeedEvent {
     },
 }
 
-// ============================================================================
-// The observer callback
-// ============================================================================
-
-/// Implements the Cap'n Proto `ContextObserver::Server` trait, forwarding each
-/// delivery into an mpsc channel.
-///
-/// An **mpsc** channel, deliberately, where the older event forwarders use a
-/// broadcast: a broadcast drops the oldest message when a receiver lags, and
-/// this feed's entire contract is that a client never silently misses a change.
-/// A full channel here holds the RPC promise open, which is backpressure the
-/// kernel already knows how to handle — it has its own delivery timeout and
-/// terminates a subscriber that cannot keep up, loudly.
+/// Cap'n Proto `ContextObserver::Server` forwarding deliveries into a bounded `mpsc` channel
+/// (holding the RPC promise open on full channel so the kernel sees backpressure).
 struct ContextObserverForwarder {
     event_tx: mpsc::Sender<FeedEvent>,
 }
@@ -514,19 +488,7 @@ impl ContextMirror {
         self.snapshot_applied = false;
     }
 
-    /// Take a delivery. Before the snapshot it is buffered; after, applied.
-    ///
-    /// This is the only entry point a client needs, and it is safe to call in
-    /// any order relative to [`Self::apply_snapshot`]. A straggler that was
-    /// already in the snapshot is **discarded**, not reported: the snapshot was
-    /// read at a version, so everything at or below it is provably included,
-    /// and a client should not have to race its fetch against the channel to
-    /// avoid a spurious error.
-    ///
-    /// (It used to be an error, and the first client to migrate had to write a
-    /// `select!` racing `getBlocks` against the receiver to dodge it. That is
-    /// the kind of thing this type exists to hold once rather than three
-    /// times.)
+    /// Take a delivery (buffered before snapshot, applied after; stale versions discarded).
     pub fn receive(&mut self, delivery: ContextDelivery) -> Result<(), MirrorError> {
         if delivery.context_id != self.context_id {
             return Err(MirrorError::WrongContext {
@@ -576,22 +538,8 @@ impl ContextMirror {
         Ok(())
     }
 
-    /// Apply one delivery to a hydrated mirror, event by event.
-    ///
-    /// Per event, not per delivery, because a batch can straddle the snapshot:
-    /// each event is dropped if the snapshot already holds it, applied if it
-    /// advances, and refused otherwise.
-    ///
-    /// A refusal means an event this mirror never applied arrived after a later
-    /// one — an inversion. Applying it puts changes out of order and dropping
-    /// it loses one, so neither is available; the mirror says so and needs
-    /// rehydrating.
-    ///
-    /// **Any error poisons the mirror.** Events are applied in place, so a
-    /// failure partway through a batch leaves some applied and some not. That
-    /// half-state is not something the caller can reason about, and a mirror
-    /// that kept accepting deliveries onto it would compound the damage
-    /// silently — which is the whole failure mode this migration exists to end.
+    /// Apply one delivery event-by-event (batches can straddle the snapshot version).
+    /// Any error poisons the mirror until [`Self::apply_snapshot`] installs fresh state.
     fn apply(&mut self, delivery: ContextDelivery) -> Result<(), MirrorError> {
         let before_delivery = self.version;
         for event in delivery.events {
@@ -703,10 +651,7 @@ impl ContextMirror {
             .ok_or(MirrorError::UnknownBlock(*id))
     }
 
-    /// Where a block anchored after `after_id` belongs. `None` is the
-    /// beginning; an anchor the mirror does not hold is an error, not a
-    /// silent append to the end — landing a block in the wrong place is the
-    /// kind of quiet wrongness this migration exists to remove.
+    /// Anchor index after `after_id` (`None` = start; unknown anchor is an error).
     fn position_after(&self, after_id: Option<&BlockId>) -> Result<usize, MirrorError> {
         match after_id {
             None => Ok(0),
@@ -962,11 +907,6 @@ mod tests {
         assert_eq!(mirror.version(), 8);
     }
 
-    /// Spans arrive as a whole projection, not a patch: the fold replaces
-    /// both fields together, and a reprojection that produced nothing must
-    /// leave the block genuinely unstyled — a stale span set outliving the
-    /// event that cleared it would draw colors over text that no longer has
-    /// them (docs/ansi-and-beyond.md).
     #[test]
     fn spans_changed_replaces_the_whole_projection() {
         let c = ctx();
@@ -1043,9 +983,7 @@ mod tests {
         assert_eq!(err, MirrorError::UnknownBlock(stranger));
     }
 
-    /// Rule 21-26. The client subscribes first, so deliveries can arrive while
-    /// the snapshot is in flight. Everything at or below the snapshot's version
-    /// is already IN the snapshot — replaying an append there would double it.
+    /// Buffered deliveries at or below the snapshot version are discarded.
     #[test]
     fn buffered_deliveries_at_or_below_the_snapshot_are_discarded() {
         let c = ctx();
@@ -1176,9 +1114,7 @@ mod tests {
         assert_eq!(mirror.block(&id).unwrap().content, "abcd");
     }
 
-    /// PROBE (gemini-pro review, 2026-08-15): a batched delivery whose events
-    /// SPAN the snapshot version. No concurrency required — a burst is batched,
-    /// and `getBlocks` is served in the middle of it.
+    /// A batched delivery whose events span the snapshot version only applies events above it.
     #[test]
     fn a_delivery_spanning_the_snapshot_version_must_not_double_apply() {
         let c = ctx();
@@ -1320,13 +1256,7 @@ mod tests {
         assert_eq!(err, MirrorError::UnknownBlock(stranger_id));
     }
 
-    /// A delivery that fails partway leaves the blocks half-applied, and the
-    /// mirror says so instead of carrying on.
-    ///
-    /// Carrying on is the tempting option — the first events did apply — but a
-    /// half-applied batch is a state no caller can reason about, and accepting
-    /// more deliveries onto it compounds the damage invisibly. Which is the
-    /// exact failure mode this whole migration exists to end.
+    /// A delivery that fails partway poisons the mirror until rehydrated.
     #[test]
     fn a_half_applied_delivery_poisons_the_mirror() {
         let c = ctx();

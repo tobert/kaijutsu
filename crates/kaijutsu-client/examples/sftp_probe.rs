@@ -1,14 +1,8 @@
-//! Standalone SFTP fetch probe against a live kernel — the genuine-SSH
-//! subsystem-dispatch check the in-process duplex e2e deliberately can't
-//! cover (`docs/slash-r.md`). Usage:
+//! Standalone SFTP fetch probe against a live kernel. Usage:
 //!
 //! ```sh
 //! cargo run -p kaijutsu-client --example sftp_probe -- <hash> [host] [port]
 //! ```
-//!
-//! Connects with agent auth as the current user, opens the `sftp` subsystem,
-//! reads `/v/cas/<ab>/<hash>`, and prints the byte count. Every stage is
-//! timed and printed so a hang names its own stage.
 
 use kaijutsu_client::{SftpClient, SshConfig};
 use std::time::Instant;

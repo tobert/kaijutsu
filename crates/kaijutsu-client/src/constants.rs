@@ -1,13 +1,4 @@
-//! Client configuration constants.
-//!
-//! Centralizes hardcoded values for easier configuration and documentation.
-//!
-//! Transport timeouts (SSH, connect-phase budgets, liveness pinger,
-//! per-RPC deadline, reconnect backoff, peer dispatch) are now a real,
-//! configurable policy: [`kaijutsu_types::timeout::TransportTimeouts`]. The
-//! `pub const`s below project a field out of `TransportTimeouts::DEFAULT`
-//! at compile time so existing call sites don't churn — the values and doc
-//! comments are unchanged, only their source of truth moved.
+//! Client configuration constants, projected from [`TransportTimeouts::DEFAULT`].
 
 use std::time::Duration;
 
@@ -96,17 +87,8 @@ pub const BACKOFF_MAX: Duration = TRANSPORT.backoff_max;
 
 // ── Peer invocation ─────────────────────────────────────────────────────────
 
-/// Timeout for agent invocation dispatch on the client side.
-///
-/// After receiving an invocation via Cap'n Proto callback, this is how long
-/// we wait for the Bevy `poll_peer_invocations` system to pick it up and
-/// reply. It must fire before the server and kernel hops so the client gives
-/// the kernel a clean `Disconnected` instead of racing its `Timeout`.
-///
-/// That ordering is now a **tested** contract rather than a comment: the whole
-/// three-hop ladder lives in `kaijutsu_types::timeout::peer`. It used to be
-/// three separate hardcoded constants in three crates whose doc comments had
-/// already drifted off the real values.
+/// Timeout for agent invocation dispatch on the client side; must fire before
+/// server/kernel hops (see `kaijutsu_types::timeout::peer`).
 pub const PEER_INVOCATION_TIMEOUT: Duration = TRANSPORT.peer_dispatch;
 
 // ── Legacy alias (deprecated) ───────────────────────────────────────────────
@@ -120,15 +102,6 @@ pub const CONNECT_TIMEOUT: Duration = CONNECT_TOTAL_BUDGET;
 mod tests {
     use super::*;
 
-    /// `CONNECT_TOTAL_BUDGET`'s own doc says it "should be ≥ the sum of
-    /// per-phase budgets" — stated in prose since the FSM landed, enforced by
-    /// nothing. If the sum ever exceeds the total, the safety net fires
-    /// *before* the phase that is actually stuck, and the operator gets a
-    /// generic "connect timeout" instead of the phase name the per-phase
-    /// budgets exist to give them.
-    ///
-    /// Note SUBSCRIBE is deliberately excluded: its own doc says it runs
-    /// independently so a wedged subscriber doesn't eat SSH budget.
     #[test]
     fn connect_phase_budgets_fit_inside_the_total() {
         let sequential_phases =
@@ -170,12 +143,6 @@ mod tests {
         assert!(BACKOFF_MAX < SSH_INACTIVITY_TIMEOUT);
     }
 
-    /// Every `pub const` here must still equal the field it now projects
-    /// out of `TransportTimeouts::DEFAULT` — a compile-time identity in
-    /// theory, but worth pinning as a test so a future refactor that
-    /// breaks the projection (e.g. someone accidentally hand-writes a
-    /// literal instead of `TRANSPORT.field`) fails loudly instead of
-    /// silently reintroducing two sources of truth.
     #[test]
     fn constants_still_match_transport_timeouts_defaults() {
         let t = TransportTimeouts::default();
