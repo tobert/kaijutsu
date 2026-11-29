@@ -1,22 +1,17 @@
 //! Per-block content with metadata.
 //!
 //! Each block owns its content as a plain `String`, plus a `BlockHeader` for
-//! metadata (kind, role, status, parent_id, etc.). The kernel is the sole
-//! sequencer for every mutation (CLAUDE.md "Durable state and the wire"), so
-//! no block ever needs concurrent-branch reconciliation.
+//! metadata. The kernel sequences every mutation, so blocks do not reconcile
+//! concurrent edits.
 
 use kaijutsu_types::{
     BlockHeader, BlockId, BlockSnapshot, ContentType, InputEdge, PrincipalId, Status, TaskStatus,
     Tick, now_millis,
 };
 
-// Test-only instrumentation for `BlockContent::text()` — see
-// `block_store::tests::statuses_ordered_does_not_materialize_block_text` for
-// the regression this guards (a status-only accessor that quietly starts
-// routing through `text()`/`snapshot()` again). Thread-local, not a global
-// atomic: `cargo test` runs each `#[test]` fn on its own thread, so counts
-// stay isolated per test without cross-test contamination or a `serial_test`
-// dependency. Not compiled into non-test builds.
+// Test-only instrumentation for `BlockContent::text()` — guards against
+// status-only accessors routing through `text()`/`snapshot()`. Thread-local so
+// parallel test threads stay isolated without `serial_test`.
 #[cfg(test)]
 thread_local! {
     static TEXT_CALL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -98,18 +93,8 @@ pub(crate) fn order_midpoint(a: &str, b: &str) -> String {
     String::from_utf8(result).expect("base62 chars are valid utf8")
 }
 
-/// Decode a fixed-width base-62 string to i64. `None` if the string is empty,
-/// any char is not in the BASE62 charset, or the accumulated value overflows
-/// i64.
-///
-/// Empty rejection is deliberate: a zero-length string has no digits, so it is
-/// not a valid canonical key. Returning `None` (not `Some(0)`) keeps a bogus
-/// zero-length pred from feeding `order_key_successor` a `V00000000001…`
-/// successor — fail-loud over a silently-wrong value.
-///
-/// The inverse of [`base62_encode_padded`] for the canonical width-11 keys —
-/// leading '0' padding decodes back to the same number, so the round-trip is
-/// lossless for any non-negative value that fit the chosen width.
+/// Decode a fixed-width base-62 string to `i64`. Returns `None` if empty,
+/// non-base62, or on `i64` overflow. Inverse of [`base62_encode_padded`].
 pub(crate) fn base62_decode(s: &str) -> Option<i64> {
     if s.is_empty() {
         return None;
@@ -122,23 +107,11 @@ pub(crate) fn base62_decode(s: &str) -> Option<i64> {
     Some(n)
 }
 
-/// The canonical append key strictly after `pred`, carrying `suffix` (the
-/// inserting agent's 4-char lane).
+/// The canonical append key strictly after `pred`, carrying `suffix` (4-char lane).
 ///
-/// Ordering NEVER derives from a counter on appends — only from the
-/// predecessor's key — so a stale tick/seq counter structurally cannot
-/// mis-sort an appended block (design §2.1).
-///
-/// Canonical fast path: `pred` is 'V' + 11 base-62 chars (the
-/// `order_key_for_tick` shape; any trailing suffix chars are ignored) → decode
-/// the 11-char number n, checked `n + 1`, re-encode at width 11 →
-/// `"V{n+1}{suffix}"`. O(1) and shape-identical to every existing canonical key.
-///
-/// General fallback (legacy/variable-length pred: `order_midpoint` results,
-/// `"{after}V"` appends, `"{:020}"` decimal restore keys — which sort below 'V'
-/// since '0' < 'V' — or `n + 1` overflow at `i64::MAX`): `"{pred}V{suffix}"`,
-/// strictly greater than `pred` by prefix extension. Emits `tracing::warn`
-/// (this path grows keys and should be rare); never wraps.
+/// Derives strictly from `pred` (not a tick/seq counter) so appends always sort
+/// after the predecessor. Fast path decodes `'V'` + 11 base-62 chars and increments
+/// by 1; legacy/overflow predicates fall back to prefix extension `"{pred}V{suffix}"`.
 pub(crate) fn order_key_successor(pred: &str, suffix: &str) -> String {
     // Canonical shape: 'V' + at least 11 base-62 chars. The first 11 after 'V'
     // are the width-11 number; anything past that is the agent suffix and is
@@ -178,28 +151,16 @@ pub(crate) fn order_key_successor(pred: &str, suffix: &str) -> String {
     format!("{pred}V{suffix}")
 }
 
-/// A single block's content and metadata.
-///
-/// `text` holds the block's content directly — never a text CRDT, because no
-/// block is ever concurrently edited (the kernel is the sole sequencer for
-/// every mutation; see CLAUDE.md "Durable state and the wire"). The
-/// BlockHeader holds identity, kind, role, status, etc. (plain data). The
-/// order_key determines sibling ordering (fractional index).
+/// A single block's content and metadata. `order_key` determines sibling ordering.
 pub struct BlockContent {
     /// Block identity + metadata.
     header: BlockHeader,
 
-    /// This block's content, char-indexed (never byte-indexed — the project
-    /// has already been bitten by that confusion once; see `edit_text`).
-    /// Text blocks: the message text. ToolCall blocks: tool_input
-    /// (streamable JSON). File blocks: the full file content.
+    /// Char-indexed content (message text, tool_input JSON, or file content).
     text: String,
 
-    /// `text.chars().count()`, maintained incrementally on every edit rather
-    /// than recomputed. The kernel reads this once per streamed token (to
-    /// stamp the journaled `TextEdit`'s `pos`); a `chars().count()` rescan
-    /// there would make every token O(the whole block's length so far)
-    /// instead of O(the token's own length) — see `append_text`.
+    /// Cached `text.chars().count()` kept in sync on edits so `append_text` stamps
+    /// `TextEdit::pos` in O(token len) rather than rescanning the block.
     char_len: usize,
 
     /// Process-local identity of this draft's text revision. Restoring a block
@@ -210,17 +171,11 @@ pub struct BlockContent {
     /// Calculated via order_midpoint() on insertion (or derived from `tick`).
     order_key: String,
 
-    /// Semantic timeline coordinate (hyoushigi). `Some` for blocks created on a
-    /// timeline (every freshly-inserted block); the `order_key` is derived to
-    /// match tick order on append. Distinct axis from `order_key` — see
-    /// `docs/hyoushigi.md`.
+    /// Semantic timeline coordinate (hyoushigi); distinct axis from `order_key`.
     tick: Option<Tick>,
 
-    /// Stable lane identity (hyoushigi `TrackId`). `Some` ONLY on a block
-    /// materialized from a committed timeline cell — write-once metadata, like
-    /// the snapshot fields below. LANE IDENTITY ONLY: the lane key is never the
-    /// author (the author stays `BlockId.principal_id`); `track == None` matches
-    /// no track.
+    /// Write-once lane identity for blocks materialized from a committed timeline cell
+    /// (`track == None` matches no track; author stays `BlockId.principal_id`).
     track: Option<kaijutsu_types::TrackId>,
 
     /// Non-Copy snapshot fields that don't belong on BlockHeader.
@@ -237,15 +192,7 @@ pub struct BlockContent {
     /// `ThinkingEnd` via [`set_signature`](Self::set_signature). See
     /// [`kaijutsu_types::BlockSnapshot::signature`].
     signature: Option<String>,
-    /// Kernel-derived one-line summary of a completed `Thinking` block's
-    /// text, computed once when the block settles (see
-    /// `kaijutsu_types::summarize_thinking`) and set via
-    /// [`set_summary`](Self::set_summary). Display only — never enters
-    /// model hydration. A snapshot/metadata-only field, like `stderr` and
-    /// `signature` above: it rides `BlockSnapshot`/`BlockMetadata`, both of
-    /// which carry `#[serde(default)]` on their own `summary` field for the
-    /// same at-rest-CBOR reason `BlockHeader::task_status` documents — this
-    /// in-memory copy has no serde concern of its own.
+    /// Kernel-derived one-line summary of a completed `Thinking` block (display only).
     summary: Option<String>,
     /// The newest block the submitting client had shown, set once when a
     /// draft is promoted with an `InputEdge` (see
@@ -402,12 +349,7 @@ impl BlockContent {
         self.text.clone()
     }
 
-    /// Convert a CHARACTER index into the corresponding byte index into
-    /// `s`. `char_idx == s.chars().count()` (one past the last char, the
-    /// append position) maps to `s.len()`. Never byte-indexes directly —
-    /// callers pass character offsets, and this project has already been
-    /// bitten by the byte/char confusion once (see `kaijutsu:read`/`edit`'s
-    /// hashline addressing).
+    /// Convert a character index to a byte index (`s.chars().count()` maps to `s.len()`).
     fn char_to_byte(s: &str, char_idx: usize) -> usize {
         s.char_indices()
             .nth(char_idx)
@@ -415,8 +357,8 @@ impl BlockContent {
             .unwrap_or(s.len())
     }
 
-    /// Edit text at a position (insert and/or delete). `pos` and `delete`
-    /// are CHARACTER offsets, never byte offsets.
+    /// Edit text at character offsets `pos` and `delete`. Drops `style_spans`
+    /// since byte offsets invalidate across edits, and marks `edited_since_ingest`.
     pub fn edit_text(&mut self, pos: usize, insert: &str, delete: usize) {
         if delete == 0 && insert.is_empty() {
             return;
@@ -426,35 +368,15 @@ impl BlockContent {
         self.text.replace_range(byte_start..byte_end, insert);
         self.char_len = self.char_len - delete + insert.chars().count();
         self.refresh_draft_revision();
-        // `style_spans` are byte offsets into the PRE-edit content; any edit
-        // through this char-addressed path can shift or invalidate them, so
-        // they're dropped rather than left to lie. `provenance` is untouched —
-        // the byte-exact original still exists and reprojection
-        // (`kj block reproject`) can regenerate spans from it. See
-        // docs/ansi-and-beyond.md "Span edits".
+        // Drop stale byte-indexed spans; keep `provenance` so `kj block reproject` can regenerate them.
         if !self.style_spans.is_empty() {
             self.style_spans.clear();
         }
-        // The discriminator `provenance` alone can't be: this is the one
-        // place `text` diverges from whatever projection `provenance`
-        // describes, so it's the one place that sets the flag. Harmless when
-        // `provenance` is `None` (nothing reads it then). Cleared only by a
-        // successful reproject (`set_style_spans`).
         self.edited_since_ingest = true;
     }
 
-    /// Append text to the end. `String::push_str` is amortized O(1) and
-    /// `char_len`'s update is O(the token's own length), never O(the whole
-    /// block) — no re-materialization, since this runs once per streamed
-    /// token.
-    ///
-    /// `style_spans` are left untouched: this is always a true end-append
-    /// (`push_str`), and a span's byte offsets index into a prefix of `text`
-    /// that this call never touches — unlike `edit_text`, there is nothing
-    /// stale to drop. An append to a block that already carries a provenance
-    /// tag still moves the content away from `strip(original)`, so it sets
-    /// `edited_since_ingest` like any other edit; streaming appends land
-    /// before the tag exists and do not.
+    /// Append text to the end in O(token len), preserving prefix `style_spans`.
+    /// Marks `edited_since_ingest` if `provenance` is already set.
     pub fn append_text(&mut self, text: &str) {
         self.text.push_str(text);
         self.char_len += text.chars().count();
@@ -464,8 +386,7 @@ impl BlockContent {
         }
     }
 
-    /// Get the character count of the content. O(1) — reads the counter
-    /// `edit_text`/`append_text` maintain incrementally, not a rescan.
+    /// Get the character count in O(1) from the maintained `char_len`.
     pub fn content_len(&self) -> usize {
         self.char_len
     }
@@ -600,24 +521,8 @@ impl BlockContent {
         self.edited_since_ingest
     }
 
-    /// Replace the styled spans and the provenance tag together (ingest
-    /// projection at insert, or `kj block reproject` later). Always a
-    /// whole-projection replace — spans are re-derived from the stored
-    /// original, never patched in place — and the tag travels with them so a
-    /// tag can never outlive the spans it describes. Either way `text` is
-    /// now exactly what this call's projection describes, so the edited
-    /// marker clears.
-    ///
-    /// `BlockContent` never holds the original bytes spans are supposed to be
-    /// derived from — only `text` — so this cannot itself re-derive `spans`
-    /// to check them. It checks the one thing it CAN check: every span must
-    /// address a real byte range of `text` (in bounds, non-inverted, on char
-    /// boundaries). A span that fails this could not have come from
-    /// projecting this block's own content, so it returns
-    /// `StyleSpanOutOfRange` and leaves the block untouched rather than
-    /// silently clearing `edited_since_ingest` over an invalid projection.
-    /// Result and lifecycle settlement treat this as a required write in the
-    /// same recorded acceptance as their provenance and terminal state.
+    /// Replace styled spans and provenance tag together, clearing `edited_since_ingest`.
+    /// Validates every span is in bounds and on UTF-8 char boundaries before mutating.
     pub fn set_style_spans(
         &mut self,
         spans: Vec<kaijutsu_types::StyleSpan>,
@@ -699,9 +604,7 @@ impl BlockContent {
         self.summary.as_deref()
     }
 
-    /// Set the kernel-derived summary. Display only — never read by
-    /// hydration. A snapshot-only field, like `set_stderr`/`set_signature`
-    /// above — does not touch `header.updated_at`.
+    /// Set the kernel-derived display summary without touching `header.updated_at`.
     pub fn set_summary(&mut self, summary: String) {
         self.summary = Some(summary);
     }
@@ -813,14 +716,7 @@ impl BlockContent {
         }
     }
 
-    /// Apply a header journaled by this same document's own prior mutation.
-    ///
-    /// The kernel is the sole sequencer (CLAUDE.md "Durable state and the
-    /// wire"), so the only caller is oplog replay: reconstructing this
-    /// document's own history in the order it was journaled. That is
-    /// sequential self-application, never two independently-edited replicas
-    /// reconciling a genuine divergence — so the incoming header simply
-    /// replaces the current one; there is no concurrent write to arbitrate.
+    /// Replace header during sequential oplog replay.
     pub fn replace_header(&mut self, header: BlockHeader) {
         self.header = header;
         self.refresh_draft_revision();
@@ -830,9 +726,6 @@ impl BlockContent {
 #[cfg(test)]
 mod successor_tests {
     use super::*;
-
-    // T1: the order_key_successor unit suite. Pins the append-key primitive
-    // that decouples ordering from the tick counter (design §2.1).
 
     #[test]
     fn base62_decode_round_trips_canonical_width() {
@@ -846,10 +739,7 @@ mod successor_tests {
     fn base62_decode_rejects_non_base62_and_empty() {
         // '+' is not in the base62 charset.
         assert_eq!(base62_decode("12+34"), None);
-        // The empty string is NOT a valid canonical key — it has no digits, so
-        // there is no number to decode. Returning None (rather than Some(0))
-        // forecloses the zero-prefix footgun: a zero-length pred can never feed a
-        // bogus `V00000000001…` successor. Fail-loud over a silently-wrong value.
+        // Empty string must return None so it cannot feed a bogus V00000000001 successor.
         assert_eq!(base62_decode(""), None);
     }
 
@@ -1001,14 +891,7 @@ mod snapshot_threading_tests {
         BlockId::new(ContextId::new(), PrincipalId::new(), 1)
     }
 
-    /// T15 (design §8 Phase 5) — the structural field-drop guard.
-    ///
-    /// Any new `BlockSnapshot` field MUST be threaded through `BlockContent`
-    /// (`from_snapshot` and `snapshot()`) in the same change. This round-trips a
-    /// fully-populated snapshot through `BlockContent` and asserts field-by-field
-    /// equality — it would have caught option A's dead `played_by` and will catch
-    /// the next field that someone forgets to copy. `track` is what this slice
-    /// adds; the assertion is deliberately broad so it keeps guarding.
+    /// Field-drop guard: round-trips a fully-populated snapshot through `BlockContent`.
     #[test]
     fn block_snapshot_roundtrips_through_block_content_field_by_field() {
         let id = block_id();
@@ -1041,27 +924,18 @@ mod snapshot_threading_tests {
         let block = BlockContent::from_snapshot(&snap, principal, "fallback".to_string());
         let round = block.snapshot();
 
-        // The field this slice adds — the one the trap was about.
         assert_eq!(round.track, snap.track, "track must survive BlockContent");
         assert_eq!(round.track, Some(TrackId::new("bass").unwrap()));
-        // And the broad guard: every content field equal (content_eq now covers
-        // track too).
         assert!(
             round.content_eq(&snap),
             "round-tripped snapshot must equal the original field-by-field:\n got {round:#?}\n want {snap:#?}"
         );
-        // Explicit spot-checks for the timeline pair (tick + track travel together).
         assert_eq!(round.tick, Some(Tick::new(10)));
         assert_eq!(round.content_type, ContentType::Markdown);
-        // And for the fields this task adds.
         assert_eq!(round.style_spans, snap.style_spans);
         assert_eq!(round.provenance, snap.provenance);
     }
 
-    /// T16(c) (design §8 Phase 5) — a track-bearing snapshot survives the central
-    /// CBOR codec round-trip. The pre-track frozen fixture and unknown-key
-    /// tolerance live in `kaijutsu_types::codec` tests (the codec's home crate);
-    /// this is the block-store-side companion asserting `Some(track)` round-trips.
     #[test]
     fn block_snapshot_cbor_track_round_trip() {
         let snap = BlockSnapshotBuilder::new(block_id(), BlockKind::Text)
@@ -1088,13 +962,7 @@ mod text_edit_tests {
         BlockContent::from_snapshot(&snap, id.principal_id, "V".to_string())
     }
 
-    // `pos`/`delete` are CHARACTER offsets, not byte offsets. The regression
-    // this pins: a byte-indexed `edit_text` either panics (slicing mid
-    // codepoint) or silently corrupts text (wrong byte boundary) on any
-    // edit at a position past a multibyte character — exactly the failure
-    // class DTE's char-indexed API was hiding and this migration must not
-    // reintroduce.
-
+    // `pos`/`delete` are character offsets, not byte offsets.
     #[test]
     fn edit_at_interior_position_past_multibyte_chars() {
         let mut b = block();
@@ -1142,11 +1010,7 @@ mod text_edit_tests {
         assert_eq!(b.text().len(), 9, "sanity: the fixture really is multibyte");
     }
 
-    // edit_text is char-addressed; style_spans are byte offsets into the
-    // pre-edit content. Any edit through edit_text must drop the spans
-    // (stale offsets would lie) while leaving provenance alone (the
-    // byte-exact original still exists; reprojection can restore spans).
-    // See docs/ansi-and-beyond.md "Span edits".
+    // edit_text drops stale byte-indexed style_spans but keeps provenance for reprojection.
     #[test]
     fn edit_text_clears_style_spans_but_keeps_provenance() {
         let id = BlockId::new(ContextId::new(), PrincipalId::new(), 1);
@@ -1182,9 +1046,7 @@ mod text_edit_tests {
         );
     }
 
-    // append_text is always a true end-append (push_str); earlier spans'
-    // byte offsets index into a prefix of `text` this call never touches,
-    // so — unlike edit_text — there is nothing stale to drop.
+    // append_text only touches the tail, leaving prefix byte offsets valid.
     #[test]
     fn append_text_keeps_style_spans() {
         let id = BlockId::new(ContextId::new(), PrincipalId::new(), 1);
@@ -1207,16 +1069,6 @@ mod text_edit_tests {
         assert_eq!(after.style_spans, snap.style_spans, "end-append never invalidates earlier spans");
     }
 
-    // The `edited_since_ingest` marker (docs/ansi-and-beyond.md; block.rs's
-    // `BlockSnapshot::edited_since_ingest` doc) is what makes "unedited" a
-    // checkable fact for a tagged block, rather than an assumption `provenance`
-    // alone can't back up (`provenance` stays set across an edit — see
-    // `edit_text_clears_style_spans_but_keeps_provenance` above).
-
-    /// A freshly-ingested tagged block — the one the standing invariant
-    /// `strip(original) == (content, style_spans)` is actually about — reads
-    /// as unedited from the moment it's built from a snapshot, with no edit
-    /// having happened yet.
     #[test]
     fn a_freshly_ingested_tagged_block_reads_as_unedited() {
         let id = BlockId::new(ContextId::new(), PrincipalId::new(), 1);
@@ -1235,9 +1087,6 @@ mod text_edit_tests {
         assert!(!b.snapshot().edited_since_ingest);
     }
 
-    /// `edit_text` sets the marker (in addition to clearing spans) — the
-    /// fix for B1: before this field existed, nothing in durable state could
-    /// tell an edited tagged block from an unedited one.
     #[test]
     fn append_text_on_a_tagged_block_sets_edited_since_ingest() {
         let id = BlockId::new(ContextId::new(), PrincipalId::new(), 1);
@@ -1291,9 +1140,6 @@ mod text_edit_tests {
         );
     }
 
-    /// A successful reproject (`set_style_spans` with the freshly re-derived
-    /// spans + tag) clears the marker: `content` is once again exactly the
-    /// current projection, so "unedited" is true again.
     #[test]
     fn set_style_spans_clears_edited_since_ingest() {
         let id = BlockId::new(ContextId::new(), PrincipalId::new(), 1);
@@ -1320,11 +1166,6 @@ mod text_edit_tests {
         );
     }
 
-    /// A span that does not address this block's own text (here: past its
-    /// end) cannot have come from projecting this block's original — the
-    /// "spans from elsewhere" defect `set_style_spans` exists to catch. It
-    /// is refused as a typed error and the block is left untouched, because
-    /// the ingest path above degrades rather than failing the command.
     #[test]
     fn set_style_spans_rejects_span_out_of_bounds_for_this_blocks_text() {
         let id = BlockId::new(ContextId::new(), PrincipalId::new(), 1);
@@ -1363,8 +1204,6 @@ mod text_edit_tests {
         );
     }
 
-    /// A span splitting a multi-byte character is refused for the same
-    /// reason: a projection over this block's own text never lands mid-char.
     #[test]
     fn set_style_spans_rejects_a_span_that_splits_a_character() {
         let id = BlockId::new(ContextId::new(), PrincipalId::new(), 1);

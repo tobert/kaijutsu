@@ -1,18 +1,6 @@
-//! Alibaba Model Studio provider — a preset over the generic OpenAI-compatible
-//! [`crate::llm::openai`] client.
+//! Alibaba Model Studio provider over [`crate::llm::openai`].
 //!
-//! Model Studio speaks the OpenAI `/chat/completions` dialect, so the wire
-//! machinery (SSE parsing, the streaming state machine, error mapping) lives in
-//! `openai`. This module pins the Alibaba configuration:
-//!
-//! - **Base URL** from the backend row, always: the Token Plan and a workspace
-//!   endpoint are different hosts with different keys.
-//! - **API key required** — bearer auth.
-//! - **[`openai::build::Dialect::Alibaba`]** — per-model thinking controls
-//!   ([`models`]), multi-turn reasoning, explicit cache markers, and GLM's
-//!   string content.
-//!
-//! See `docs/alibaba-backend.md`.
+//! Requires a backend `base_url`, bearer API key, and [`openai::build::Dialect::Alibaba`].
 
 pub mod cache;
 pub mod models;

@@ -1,13 +1,11 @@
-//! `kj character` — the persistent someone a name resolves to (slice 1,
-//! "the sheet": `docs/character.md`). `create` mints a fresh principal id
-//! and its sheet row, idempotent on the name; `list`/`show` read it;
-//! `retire` stamps `retired_at` and, in the same act, concludes and
-//! archives every live context the character performs.
+//! `kj character` — persistent character sheets (`docs/character.md`).
+//! `create` mints a principal id and sheet row (idempotent on name);
+//! `list`/`show` read it; `retire` stamps `retired_at` and concludes/archives
+//! every live context the character performs.
 //!
 //! `model set|unset|show` and `slot set|unset|list` (`kj/slot.rs`) hold the
-//! one model a character runs and its `distill`, `gate`, `image`, `audio`, and
-//! `video` slots. `unset` and `list` work on a retired character too, so its
-//! slots can be tidied; `set` refuses one.
+//! character's model and slots (`unset`/`list` work on retired characters;
+//! `set` refuses one).
 
 use clap::{Parser, Subcommand};
 use kaijutsu_types::{ContentType, ContextId, ContextState, PrincipalId, SessionId};
@@ -212,15 +210,8 @@ impl KjDispatcher {
         }
     }
 
-    /// An rc directory must be a top-level directory of `/config/rc` with a
-    /// runnable `create` script, and not the shared `lib`. `person` is the
-    /// directory of roots, so a character that is not one (`root` false,
-    /// the flag as the call leaves it) may not take it.
-    ///
-    /// When the rc tree lists no directory at all, every name is accepted
-    /// (except `lib`, and `person` for a character that is not a root): there
-    /// is nothing to validate against, and a kernel with no rc tree is a
-    /// legitimate shape.
+    /// Validate rc directory name against `/config/rc` (when non-empty).
+    /// `lib` is reserved; `person` requires `root == true`.
     async fn check_rc_dir(&self, rc_dir: &str, root: bool) -> Result<(), String> {
         if rc_dir == "lib" {
             return Err("'lib' holds shared fragments, not a directory a character runs".to_string());
@@ -251,11 +242,7 @@ impl KjDispatcher {
         }
     }
 
-    /// Idempotent on `name`: an existing row is returned unchanged rather
-    /// than minting a second principal for the same name — the double-mint
-    /// hazard `add-key` avoids by binding instead of minting
-    /// (`docs/character.md`, "Adding a key binds; it never mints") applies
-    /// just as much to a repeated `create`.
+    /// Idempotent on `name`: returns an existing row unchanged without minting a second principal.
     async fn character_create(
         &self,
         name: &str,
@@ -422,16 +409,8 @@ impl KjDispatcher {
         )
     }
 
-    /// Create the root context of each live root character that has none,
-    /// and rebind loudly (`docs/character.md`) any that already has one but
-    /// no usable loadout — e.g. a context created before its rc bucket
-    /// existed. Every new context parents under a root, so an inert root
-    /// deadlocks the whole tree beneath it: rebind needs a shell, a shell
-    /// needs a loadout. The kernel calls this at start; a character it
-    /// cannot repair fails boot rather than serve from a deadlock. It first
-    /// archives any root context a rotation left uncommitted. Returns
-    /// the contexts it created (not the ones it rebound). It also gives each
-    /// live root its MCP hub ([`Self::ensure_mcp_hub`]).
+    /// Ensure every live root character has a bound root context and MCP hub at startup
+    /// (re-running create rc if unbound, and archiving uncommitted rotation successors first).
     pub async fn ensure_root_contexts(&self, requester: PrincipalId) -> Result<Vec<ContextId>, String> {
         // A root-console rotation that never committed leaves its successor
         // live with no senpai; the predecessor is still the console.
@@ -551,14 +530,7 @@ impl KjDispatcher {
         Ok(())
     }
 
-    /// A root character's root context already exists — verify it still has
-    /// a usable loadout, and rebind it (the same repair `kj context rebind`
-    /// performs) when it does not. Warns loudly rather than repairing
-    /// silently: a silent repair would hide exactly the gap (the host rc
-    /// tree lacked the character's `create` bucket when this context was created) that
-    /// deadlocked boot in the first place. Refuses when the context still
-    /// has no usable loadout afterward — serving with an inert root context
-    /// is worse than not serving, since every new context forks beneath it.
+    /// Verify a root context has a usable loadout, rebinding once if not (boot fails otherwise).
     async fn rebind_root_context_if_unbound(
         &self,
         character: &CharacterRow,
@@ -621,17 +593,7 @@ impl KjDispatcher {
         ))
     }
 
-    /// Return a live root character's MCP hub: the live context
-    /// `characters.mcp_hub_ctx` names, else the live context with no
-    /// performer that holds the label `mcp/<name>` (adopted by setting the
-    /// pointer), else a new one, created by the root, with no parent and no
-    /// performer, answering to the root's console. It runs no turns; it is
-    /// the `forked_from` of the root's MCP sessions (`docs/senpai-kohai.md`,
-    /// "MCP sessions"). A live context with a performer on the label is an
-    /// error naming it and its performer.
-    ///
-    /// The lookup and the insert run under one `KernelDb` lock, so two
-    /// callers cannot each make one.
+    /// Get, adopt (`mcp/<name>`), or create a live root character's MCP hub context.
     pub(crate) fn ensure_mcp_hub(&self, character: PrincipalId) -> Result<ContextId, String> {
         let new_id = ContextId::new();
         let (hub_id, name, label) = {
@@ -805,17 +767,8 @@ impl KjDispatcher {
             .await
             .map_err(|e| format!("root context '{name}' rc create lifecycle: {e}"))?;
 
-        // A script failure lands as an Error block, not an `Err` above — the
-        // lifecycle can "succeed" while binding nothing, e.g. an rc tree with
-        // no `person/create` bucket at all (`load_scripts` reads an absent directory as
-        // zero scripts, never a failure). Leaving that context behind inert
-        // would deadlock every context forked beneath it (deny-by-default, and
-        // every new context parents under a root). The row and its
-        // `root_ctx` pointer stay committed on this Err — the character
-        // already has a name for the context, and the next boot's
-        // `ensure_root_contexts` rebind pass is the retry path once the
-        // bucket exists, the same way `kj context rebind` repairs any other
-        // unbound context.
+        // Script failures land as Error blocks rather than Err above, so verify a loadout was bound;
+        // leave the committed context in place so the next boot's rebind can repair it.
         match self.has_usable_loadout(new_id) {
             Ok(true) => Ok(new_id),
             Ok(false) => Err(format!(
@@ -1150,17 +1103,8 @@ impl KjDispatcher {
         KjResult::ok_with_data(msg, data)
     }
 
-    /// `kj character set <name> --no-root` for a root: archive what the
-    /// sheet's `root_ctx`, `console_ctx` and `mcp_hub_ctx` name, clear the
-    /// three pointers and the flag, and move the rc directory to `rc_dir`, in
-    /// one transaction ([`crate::kernel_db::KernelDb::demote_person`]). The
-    /// gate always asks before it runs (`docs/character.md`, "Gate").
-    ///
-    /// [`crate::kernel_db::KernelDb::demote_refusal`] is checked before the
-    /// archive lifecycles of the root console and the console run, for its
-    /// message, and again inside the write. The write is handed the three
-    /// pointers read before the lifecycles and refuses if they moved. The
-    /// drift router follows the commit, as for a retirement.
+    /// `kj character set <name> --no-root`: run archive lifecycles on root/console
+    /// contexts, then atomically demote via `demote_person` and update drift router.
     async fn character_no_root(&self, name: &str, rc_dir: Option<&str>, caller: &KjCaller) -> KjResult {
         let (lifecycles, pointers) = {
             let db = self.kernel_db().lock();
@@ -1226,15 +1170,7 @@ impl KjDispatcher {
         KjResult::ok_with_data(msg, character_to_json(&updated))
     }
 
-    /// Retire: stamp `retired_at`, and conclude and archive every live
-    /// context the character performs, with their judge shadows, in one
-    /// transaction (`docs/character.md`, "Current implementation",
-    /// Retirement). `Destroy`-classed (`kj/effect.rs`); the dispatcher
-    /// latches an unconfirmed call before this handler runs, and that one
-    /// latch covers the whole batch.
-    ///
-    /// [`retire_refusal`] is checked before any archive lifecycle runs, for
-    /// its message, and again with the write.
+    /// Stamp `retired_at` and archive every live context the character performs.
     async fn character_retire(&self, name: &str, caller: &KjCaller) -> KjResult {
         let live = {
             let db = self.kernel_db().lock();
@@ -1459,14 +1395,9 @@ mod tests {
         x.to_string()
     }
 
-    /// `test_dispatcher()` alone cannot actually bind anything: `.kai`
-    /// scripts reach the `kj` builtin only through `self_arc`
-    /// (`EmbeddedKaish::for_context` refuses without it), and `kj binding
-    /// allow` persists only through the broker's db handle, which
-    /// `test_dispatcher()` leaves unset. Any test that needs a root
-    /// context's rc `create` lifecycle to really bind something — not just
-    /// run without hard-erroring — needs both wired first, the same way
-    /// `context::rebind_tests` does for `kj context rebind`.
+    /// `test_dispatcher()` lacks `self_arc` and the broker's db handle, so
+    /// tests needing a root context's rc `create` lifecycle to persist bindings
+    /// must wire both first (like `context::rebind_tests`).
     async fn rc_capable_dispatcher() -> std::sync::Arc<super::super::KjDispatcher> {
         let d = std::sync::Arc::new(super::super::test_helpers::test_dispatcher().await);
         d.set_self_arc();
@@ -1568,11 +1499,8 @@ mod tests {
         assert_eq!(all.iter().filter(|sheet| sheet.name == "hajime").count(), 1, "only one row must exist for the name");
     }
 
-    /// A character has no type: `--type` on create and set, and `--no-type`
-    /// on set, are unknown arguments, and nothing is stored. `show` prints
-    /// no type, in its text or its data.
-    ///
-    /// Falsified by keeping a flag, or by showing a stored type.
+    /// Characters have no type: `--type` and `--no-type` are rejected, and
+    /// `show` prints no type.
     #[tokio::test]
     async fn a_character_takes_and_shows_no_type() {
         let d = super::super::test_helpers::test_dispatcher().await;
@@ -1656,10 +1584,7 @@ mod tests {
         assert!(d.kernel_db().lock().get_character_by_name("intruder").unwrap().is_none());
     }
 
-    /// `retire` latches an unconfirmed call even with no live contexts to
-    /// archive — `Destroy` always latches (`kj/effect.rs`, slice
-    /// 3), regardless of what the handler would find. Confirmed, it
-    /// completes on the next call.
+    /// `retire` latches unconfirmed calls (`Destroy`), even with no live contexts.
     #[tokio::test]
     async fn retire_with_no_contexts_still_latches_then_completes() {
         let d = super::super::test_helpers::test_dispatcher().await;
@@ -1677,10 +1602,8 @@ mod tests {
         assert!(row.retired_at.is_some());
     }
 
-    /// Retiring a character with live contexts latches first, then — once
-    /// confirmed — concludes and archives every one of them, leaving their
-    /// blocks and block authors untouched (no attribution change in this
-    /// slice).
+    /// Retiring a character with live contexts latches, then concludes and
+    /// archives them without changing block authorship.
     #[tokio::test]
     async fn retire_archives_live_contexts_and_leaves_blocks_untouched() {
         let d = super::super::test_helpers::test_dispatcher().await;
@@ -1794,9 +1717,7 @@ mod tests {
         assert_eq!(data["contexts"][0]["name"], format!("lane-live ({})", live.short()));
     }
 
-    /// A NULL `played_by` is not a marker some code path special-cases —
-    /// `kj context info` on an ordinary context (nobody playing it) must
-    /// behave exactly as it did before this column existed.
+    /// `kj context info` works normally when `played_by` is NULL.
     #[tokio::test]
     async fn null_played_by_preserves_context_info() {
         let d = super::super::test_helpers::test_dispatcher().await;
@@ -1886,11 +1807,8 @@ mod tests {
         d.kernel_db().lock().find_context_by_label(&format!("mcp/{name}")).unwrap()
     }
 
-    /// `create --root` makes the root's MCP hub beside its console: labeled
-    /// `mcp/<name>`, created by the root, no parent, no context character, and
-    /// registered with the drift router. Repeating the create makes no second.
-    ///
-    /// Falsified by dropping the hub from the create path.
+    /// `create --root` creates the root's MCP hub (`mcp/<name>`) beside its
+    /// console and registers it with the drift router; repeating is idempotent.
     #[tokio::test]
     async fn create_root_makes_its_mcp_hub() {
         let d = rc_capable_dispatcher().await;
@@ -1917,8 +1835,6 @@ mod tests {
     }
 
     /// `create --root` reports the hub in its `.data`, not the pre-hub row.
-    ///
-    /// Falsified by building the data from the row read before `ensure_mcp_hub`.
     #[tokio::test]
     async fn create_root_data_names_the_hub() {
         let d = rc_capable_dispatcher().await;
@@ -1929,9 +1845,7 @@ mod tests {
     }
 
     /// A hub whose pointer is committed but whose tail (BlockStore document,
-    /// drift registration) never ran is completed by the next `ensure_mcp_hub`.
-    ///
-    /// Falsified by returning at the pointer before the tail.
+    /// drift registration) did not run is completed by the next `ensure_mcp_hub`.
     #[tokio::test]
     async fn ensure_mcp_hub_completes_a_failed_tail() {
         let d = rc_capable_dispatcher().await;
@@ -1980,8 +1894,6 @@ mod tests {
 
     /// Promoting a character sets its rc directory to the root default, unless
     /// `--rc` names one in the same call; demoting leaves it.
-    ///
-    /// Falsified by dropping the default from `character_set`.
     #[tokio::test]
     async fn set_root_defaults_the_rc_directory() {
         let d = rc_capable_dispatcher().await;
@@ -2035,11 +1947,7 @@ mod tests {
         assert_eq!(sheet(&d, "sovereign").mcp_hub_ctx, Some(found), "the performer-less context is adopted");
     }
 
-    /// At start every live root gets a hub, including one whose console
-    /// already exists; a second start makes no second hub; a retired root
-    /// gets none.
-    ///
-    /// Falsified by dropping the hub from `ensure_root_contexts`.
+    /// At start every live root gets a hub (idempotent; retired roots get none).
     #[tokio::test]
     async fn ensure_root_contexts_makes_each_live_root_one_hub() {
         let d = rc_capable_dispatcher().await;
@@ -2112,10 +2020,8 @@ mod tests {
         assert_eq!(d.kernel_db().lock().list_all_contexts().unwrap().len(), before);
     }
 
-    /// `set --root` creates the root context the flag requires, and moves
-    /// the rc directory to `person`, so `set --no-root` refuses unless
-    /// `--rc` names another directory in the same call, naming the flag.
-    /// Falsified by letting `--no-root` keep `person`.
+    /// `set --root` creates the root context and sets rc dir to `person`;
+    /// `set --no-root` refuses unless `--rc` names another directory.
     #[tokio::test]
     async fn set_root_makes_the_root_context_and_no_root_must_leave_person() {
         let d = rc_capable_dispatcher().await;
@@ -2175,13 +2081,8 @@ mod tests {
         assert!(d.ensure_root_contexts(PrincipalId::system()).await.unwrap().is_empty());
     }
 
-    /// A sheet from before archiving cleared its pointers may name archived
-    /// contexts. Boot treats each such pointer as unset: it mints a fresh
-    /// root console and MCP hub and points at them, and clears the console
-    /// pointer, which bootstrap fills.
-    ///
-    /// Falsified by handing back the stored `root_ctx` without reading the
-    /// context it names.
+    /// Boot treats archived context pointers on a sheet as unset, minting a
+    /// fresh root console and MCP hub and clearing `console_ctx`.
     #[tokio::test]
     async fn boot_repairs_pointers_that_name_archived_contexts() {
         let d = rc_capable_dispatcher().await;
@@ -2242,11 +2143,8 @@ mod tests {
         assert_eq!(db.root_console(amy).unwrap(), Some(console));
     }
 
-    /// The morning's live scenario: a root character's root context already
-    /// exists but has no binding (a wiped row, or a create that ran before
-    /// its rc bucket existed). Boot rebinds it loudly, the same repair `kj
-    /// context rebind` performs — it must never leave it inert, since every
-    /// new context parents under a root.
+    /// A root character's existing root context with no binding is rebound by
+    /// boot (same repair as `kj context rebind`).
     #[tokio::test]
     async fn boot_rebinds_a_root_context_with_no_binding() {
         let d = rc_capable_dispatcher().await;
@@ -2278,11 +2176,8 @@ mod tests {
         );
     }
 
-    /// With no `root` rc bucket in the host rc tree, boot cannot bind any
-    /// root character's root context. `ensure_root_contexts` refuses
-    /// loudly, naming the rc bucket it expected and the fix — never
-    /// `kaijutsu-server kj -- context rebind`, since the offline CLI boots
-    /// the same kernel and would hit the same refusal.
+    /// With no `root` rc bucket, `ensure_root_contexts` refuses and names the
+    /// expected rc bucket and fix (not offline CLI `rebind`).
     #[tokio::test]
     async fn ensure_root_contexts_refuses_with_no_root_bucket() {
         let d = std::sync::Arc::new(
@@ -2419,11 +2314,8 @@ mod tests {
         d.kernel_db().lock().get_character_by_name(name).unwrap().unwrap_or_else(|| panic!("{name} has a sheet"))
     }
 
-    /// A new character runs the rc directory of its own name; a root runs
-    /// `person`. The default is checked as `--rc` is: a name with no runnable
-    /// create script refuses, naming `--rc`, and creates nothing.
-    /// Falsified by leaving the column unset on create, or by skipping the
-    /// check for the default.
+    /// A new character defaults to its own name as rc dir (or `person` for a
+    /// root) and validates that it has a runnable `create` script.
     #[tokio::test]
     async fn create_defaults_the_rc_dir_to_the_name_and_a_root_to_person() {
         let d = rc_capable_dispatcher().await;
@@ -2599,9 +2491,7 @@ mod tests {
         assert_eq!(sheet(&d, "boss").console_ctx, None);
     }
 
-    /// Archiving the console clears its pointer in the same transaction, so
-    /// an archived context is never the console. Falsified by dropping the
-    /// clearing from `archive_one_context`.
+    /// Archiving the console clears `console_ctx` in the same transaction.
     #[tokio::test]
     async fn archiving_the_console_clears_its_pointer() {
         let (d, _root_ctx, con) = console_fixture().await;
@@ -2613,8 +2503,8 @@ mod tests {
         assert!(!d.kernel_db().lock().is_console(con).unwrap());
     }
 
-    /// Archiving the MCP hub clears `mcp_hub_ctx` in the same transaction,
-    /// and the next start makes a new hub. Falsified by dropping the clearing.
+    /// Archiving the MCP hub clears `mcp_hub_ctx` in the same transaction so
+    /// the next start creates a new hub.
     #[tokio::test]
     async fn archiving_the_mcp_hub_clears_its_pointer() {
         let d = rc_capable_dispatcher().await;
@@ -2687,9 +2577,8 @@ mod tests {
         assert_eq!(sheet(&d, "boss").console_ctx, None, "no refusal set the pointer");
     }
 
-    /// A rotation that moves the label also moves the console pointer, in the
-    /// same transaction as `root_ctx` and `handoff_ctx`. Falsified by
-    /// dropping the console update from `commit_rotation`.
+    /// Rotating a root console also updates `console_ctx` atomically with
+    /// `root_ctx` and `handoff_ctx`.
     #[tokio::test]
     async fn rotating_the_console_moves_the_pointer() {
         let (d, _root_ctx, con) = console_fixture().await;
@@ -2716,8 +2605,7 @@ mod tests {
         assert_eq!(again, hub.context_id);
     }
 
-    /// A database that has a hub but no pointer keeps working: the hub found
-    /// by its label is adopted. Falsified by creating or refusing instead.
+    /// Adopts an existing hub found by label when `mcp_hub_ctx` is unset.
     #[tokio::test]
     async fn ensure_mcp_hub_adopts_a_hub_the_sheet_does_not_point_at() {
         let d = rc_capable_dispatcher().await;
@@ -2781,9 +2669,8 @@ mod tests {
         }
     }
 
-    /// A live root whose `root_ctx` is cleared, with its old root console
-    /// archived, gets a fresh one at the next start instead of the archived
-    /// one. Falsified by start reviving the archived row.
+    /// Boot mints a fresh root console when `root_ctx` is cleared and its old
+    /// root console is archived.
     #[tokio::test]
     async fn start_mints_a_fresh_root_console_for_an_archived_one() {
         let d = rc_capable_dispatcher().await;
@@ -2803,9 +2690,8 @@ mod tests {
         assert!(!d.kernel_db().lock().get_context(fresh).unwrap().unwrap().is_archived());
     }
 
-    /// One stray root context that cannot be archived is logged and named,
-    /// and start goes on: the other stray is archived and every root keeps
-    /// its console. Falsified by returning the first archive error.
+    /// Stray root contexts that cannot be archived are logged and skipped while
+    /// start continues for other strays.
     #[tokio::test]
     async fn start_continues_past_a_stray_that_fails_to_archive() {
         let d = rc_capable_dispatcher().await;
@@ -2829,9 +2715,8 @@ mod tests {
         assert!(db.get_context(strays[1]).unwrap().unwrap().archived_at.is_some(), "the other stray is archived");
     }
 
-    /// `set --root` refuses while the character performs live contexts,
-    /// naming them: each would become a person's context and stop running
-    /// model turns. Falsified by dropping the check.
+    /// `set --root` refuses while the character performs live contexts, naming
+    /// them (roots do not run model turns).
     #[tokio::test]
     async fn set_root_refuses_while_the_character_performs_live_contexts() {
         let d = rc_capable_dispatcher().await;
@@ -2855,8 +2740,7 @@ mod tests {
     }
 
     /// `set --console` refuses a context another sheet already names as its
-    /// console, naming that sheet. Falsified by setting the pointer on
-    /// both sheets.
+    /// console, naming that sheet.
     #[tokio::test]
     async fn set_console_refuses_a_context_another_sheet_names() {
         let (d, _root_ctx, con) = console_fixture().await;
@@ -2899,10 +2783,8 @@ mod tests {
         }
     }
 
-    /// `set --no-root` archives what the sheet's `root_ctx`, `console_ctx`
-    /// and `mcp_hub_ctx` name, clears the three pointers and the flag, and
-    /// moves the rc directory, and the drift router agrees. Falsified by
-    /// refusing while the pointers are live, or by leaving a pointer set.
+    /// `set --no-root` archives `root_ctx`, `console_ctx`, and `mcp_hub_ctx`,
+    /// clears the pointers and flag, updates rc dir, and updates drift router.
     #[tokio::test]
     async fn no_root_archives_the_root_console_the_console_and_the_hub() {
         let (d, contexts) = demotion_fixture().await;
@@ -2921,10 +2803,8 @@ mod tests {
         assert!(demoted.message().contains("con") && demoted.message().contains("mcp/boss"), "{}", demoted.message());
     }
 
-    /// The archives, the cleared pointers, the rc directory and the flag
-    /// commit together: a fault on the flag's write leaves every context
-    /// live and every pointer set. Falsified by committing each archive on
-    /// its own.
+    /// Archives, cleared pointers, rc directory, and flag commit together (a
+    /// fault on flag write leaves contexts live and pointers set).
     #[tokio::test]
     async fn no_root_is_one_transaction() {
         let (d, contexts) = demotion_fixture().await;
@@ -2940,9 +2820,7 @@ mod tests {
         assert_unchanged(&d, contexts);
     }
 
-    /// `--no-root` refuses while the character performs any other live
-    /// context, naming it. Falsified by archiving only the pointers' contexts
-    /// without checking the rest.
+    /// `--no-root` refuses while the character performs any other live context.
     #[tokio::test]
     async fn no_root_refuses_while_the_person_performs_another_live_context() {
         let (d, contexts) = demotion_fixture().await;
@@ -2956,8 +2834,7 @@ mod tests {
         assert_unchanged(&d, contexts);
     }
 
-    /// `--no-root` refuses while the MCP hub has live sessions, naming them.
-    /// Falsified by archiving the hub without reading its sessions.
+    /// `--no-root` refuses while the MCP hub has live sessions.
     #[tokio::test]
     async fn no_root_refuses_while_the_hub_has_live_sessions() {
         let (d, contexts) = demotion_fixture().await;
@@ -2970,8 +2847,7 @@ mod tests {
         assert_unchanged(&d, contexts);
     }
 
-    /// Only a live person runs `--no-root`: a model character is refused,
-    /// naming the rule. Falsified by dropping the caller check.
+    /// Only a live person runs `--no-root`; a model character is refused.
     #[tokio::test]
     async fn no_root_refuses_a_caller_who_is_not_a_person() {
         let (d, contexts) = demotion_fixture().await;
@@ -2983,7 +2859,7 @@ mod tests {
         assert_unchanged(&d, contexts);
     }
 
-    /// The last live person stays one. Falsified by dropping the count.
+    /// The last live person cannot be demoted with `--no-root`.
     #[tokio::test]
     async fn no_root_refuses_the_last_live_person() {
         let (d, contexts) = demotion_fixture().await;
@@ -2997,10 +2873,8 @@ mod tests {
         assert_unchanged(&d, contexts);
     }
 
-    /// `person/` is a root's directory: `create --rc person` and `set --rc
-    /// person` refuse it for a character that is not a root, naming the root
-    /// flag, and a root may take it. Falsified by checking only that the
-    /// directory exists.
+    /// `person/` is restricted to roots: `create --rc person` and `set --rc
+    /// person` refuse non-roots.
     #[tokio::test]
     async fn person_is_a_root_s_rc_directory_only() {
         let d = rc_capable_dispatcher().await;
@@ -3028,9 +2902,7 @@ mod tests {
         assert!(rooted.is_ok(), "{}", rooted.message());
     }
 
-    /// `set --root` checks the `person` directory it defaults to before it
-    /// commits, so a tree with no `person/` refuses and leaves the character
-    /// as it was. Falsified by checking only an explicit `--rc`.
+    /// `set --root` validates the default `person` directory before committing.
     #[tokio::test]
     async fn set_root_checks_the_defaulted_person_directory_first() {
         let d = std::sync::Arc::new(super::super::test_helpers::test_dispatcher_no_root_bucket().await);
@@ -3047,10 +2919,8 @@ mod tests {
         assert_eq!(worker.rc_dir.as_deref(), Some("coder"));
     }
 
-    /// Boot mints a fresh root console for one that was archived, and the
-    /// live console that answered to the old one answers to the new one, so
-    /// `default_console_for` still finds it. Falsified by leaving the console's
-    /// senpai on the archived root console.
+    /// Boot mints a fresh root console when the old one was archived and
+    /// repoints live consoles answering to it so `default_console_for` finds them.
     #[tokio::test]
     async fn boot_moves_a_live_console_to_the_fresh_root_console() {
         let (d, old_root, con) = console_fixture().await;
@@ -3077,9 +2947,8 @@ mod tests {
 
     // ── M5f: what the M5e review found ──
 
-    /// Boot moves a live MCP hub whose senpai is an archived root console to
-    /// the fresh root console, as it moves the console. Falsified by moving
-    /// only the console.
+    /// Boot repoints a live MCP hub whose senpai is an archived root console to
+    /// the fresh root console.
     #[tokio::test]
     async fn boot_moves_a_live_hub_to_the_fresh_root_console() {
         let d = rc_capable_dispatcher().await;
@@ -3107,10 +2976,8 @@ mod tests {
         assert_eq!(d.kernel_db().lock().senpai_of(hub).unwrap(), Some(fresh), "the hub answers to the fresh root console");
     }
 
-    /// `--no-root` archives the set whose archive lifecycles ran: when a
-    /// lifecycle moves the console pointer, the transaction refuses, naming
-    /// the move, and archives nothing. Falsified by reading the pointers
-    /// again inside the transaction.
+    /// `--no-root` snapshots its archive set before lifecycles run and refuses
+    /// if a lifecycle moves `console_ctx`.
     #[tokio::test]
     async fn no_root_refuses_when_a_pointer_moved_after_its_lifecycles() {
         let (d, [root_ctx, con, hub]) = demotion_fixture().await;
@@ -3139,10 +3006,8 @@ mod tests {
         }
     }
 
-    /// `--no-root` leaves a directory the character may run: a root with no
-    /// rc directory refuses without `--rc`, naming it, before any archive
-    /// lifecycle runs, and changes nothing. Falsified by letting the
-    /// demotion keep no directory: the console's lifecycle runs first.
+    /// `--no-root` refuses without `--rc` before any archive lifecycle runs if
+    /// the root has no fallback rc directory.
     #[tokio::test]
     async fn no_root_refuses_to_leave_no_rc_directory() {
         let (d, contexts) = demotion_fixture().await;
@@ -3165,9 +3030,8 @@ mod tests {
         }
     }
 
-    /// After `--no-root`, `kj context promote` of the archived root console
-    /// refuses, naming `kj character set <name> --root`, which makes a new
-    /// one. Falsified by the senpai-only message.
+    /// After `--no-root`, `kj context promote` on the archived root console
+    /// refuses and names `kj character set <name> --root`.
     #[tokio::test]
     async fn promote_of_a_former_root_console_names_set_root() {
         let (d, [root_ctx, _con, _hub]) = demotion_fixture().await;
@@ -3181,12 +3045,8 @@ mod tests {
         assert!(d.kernel_db().lock().get_context(root_ctx).unwrap().unwrap().is_archived(), "it stays archived");
     }
 
-    /// A promote whose senpai is archived refuses, naming `kj context
-    /// promote <senpai>` and `kj context set <ctx> --senpai <ctx>`: after
-    /// `--no-root`, the console answers to the archived root console. After
-    /// `--root` makes a new root console, the person moves the console under
-    /// it and promotes it. Falsified by resurrecting the console under its
-    /// archived senpai.
+    /// Promoting a context whose senpai is archived refuses and names `promote`
+    /// and `set --senpai`.
     #[tokio::test]
     async fn promote_onto_an_archived_senpai_refuses_naming_the_remedies() {
         let (d, [root_ctx, con, _hub]) = demotion_fixture().await;
@@ -3210,9 +3070,7 @@ mod tests {
         assert!(!d.kernel_db().lock().get_context(con).unwrap().unwrap().is_archived(), "the console is back");
     }
 
-    /// `--no-root` treats an empty rc directory as unset: the character
-    /// names its next directory in the same call. Falsified by checking only
-    /// for `person` and NULL.
+    /// `--no-root` treats an empty `rc_dir` as unset, requiring `--rc`.
     #[tokio::test]
     async fn no_root_treats_an_empty_rc_directory_as_unset() {
         let (d, contexts) = demotion_fixture().await;
@@ -3228,9 +3086,8 @@ mod tests {
         }
     }
 
-    /// Retiring the last live person refuses, naming the rule, as
-    /// `--no-root` does; with another person live, the retirement runs.
-    /// Falsified by dropping the count from retirement.
+    /// Retiring the last live person refuses; with another live person it
+    /// succeeds.
     #[tokio::test]
     async fn retire_refuses_the_last_live_person() {
         let d = rc_capable_dispatcher().await;

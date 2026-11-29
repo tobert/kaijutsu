@@ -1,32 +1,8 @@
 //! Kernel-native drift — cross-context communication and content transfer.
 //!
-//! The DriftRouter is the central coordinator for moving content between contexts
-//! *within a kernel*. It maintains a registry of all contexts (keyed by ContextId)
-//! and a staging queue for drift operations.
-//!
-//! # Architecture
-//!
-//! All contexts share the same `SharedBlockStore`. Drift reads blocks from a
-//! source context's document, optionally summarizes via LLM, and injects as a
-//! `BlockKind::Drift` block into the target context's document.
-//!
-//! # Flow
-//!
-//! ```text
-//! drift push <ctx> "content"          drift push --stage <ctx> "content"
-//!       │                                   │
-//!       ▼                                   ▼
-//! insert_drift_block() on            DriftRouter.stage(StagedDrift { ... })
-//! target document, now                     │
-//!                                    drift flush
-//!                                          │
-//!                                          ▼
-//!                                    DriftRouter.flush() → insert_drift_block()
-//! ```
-//!
-//! `push` delivers immediately; `--stage` opts into the batching queue that
-//! `queue`/`cancel`/`flush` operate on. A failed immediate delivery falls back
-//! to the staging queue (loudly, as an error) so content is never lost.
+//! [`DriftRouter`] maintains the context registry and staging/dead-letter queues
+//! over a shared `SharedBlockStore` (`push` delivers immediately; `--stage` queues
+//! for `flush`, and failed immediate deliveries fall back to staging).
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -54,14 +30,7 @@ pub fn shared_drift_router() -> SharedDriftRouter {
     Arc::new(RwLock::new(DriftRouter::new()))
 }
 
-// ============================================================================
-// ContextHandle — registered context within a kernel
-// ============================================================================
-
-/// A registered context within this kernel.
-///
-/// Keyed by `ContextId` (UUIDv7). The `label` is an optional mutable
-/// human-friendly name — never used as a lookup key.
+/// A registered context within this kernel (keyed by `ContextId`, not `label`).
 #[derive(Debug, Clone)]
 pub struct ContextHandle {
     /// Globally unique context identifier (UUIDv7).
@@ -93,24 +62,8 @@ impl ContextHandle {
     }
 }
 
-// ============================================================================
-// DriftOrigin — slice 2, docs/drifting-dead-letters.md
-// ============================================================================
-//
-// This widens `StagedDrift`'s old `source_ctx: ContextId` field so a second
-// kind of sender fits: a peer that has no kaijutsu context of its own (e.g.
-// an inbound Claude Code message, before slice 4 gives it somewhere to
-// attach). It is deliberately NOT a trait, a registry, or a plugin point —
-// the doc is explicit that one caller does not reveal an abstraction's
-// shape, and the second real source (slice 4) is what should drive any
-// further generalization. `target_ctx` stays a plain `ContextId`: only the
-// origin widens, a drift always lands *in* a real context.
-
-/// A sender that is not a kaijutsu context — the shape slice 2's exit
-/// criterion names: "a peer with a kind, a display name, and a reply
-/// address." Fields are owned strings rather than a reference to any
-/// specific transport type (e.g. `claude-code-peer`'s socket descriptor), so
-/// `drift.rs` stays free of a dependency on any one peer transport.
+/// An external sender that is not a registered kaijutsu context.
+/// Owned strings avoid coupling `drift.rs` to any specific peer transport.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerOrigin {
     /// What kind of peer this is (e.g. `"claude-code"`). A free-form string,
@@ -124,8 +77,7 @@ pub struct PeerOrigin {
     pub reply_address: String,
 }
 
-/// Where a staged drift came from: a registered kaijutsu context (the only
-/// kind that existed before slice 2), or a [`PeerOrigin`].
+/// Where a staged drift came from: a registered context or an external peer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DriftOrigin {
     /// A registered context — `DriftRouter::stage`/`unregister` can look it
@@ -157,24 +109,15 @@ impl DriftOrigin {
     }
 }
 
-/// Every existing caller stages a bare `ContextId` — this keeps every one of
-/// them compiling unchanged (`DriftRouter::stage` takes `impl Into<DriftOrigin>`)
-/// rather than forcing a `DriftOrigin::Context(..)` wrapper at each call site.
+/// Allows bare `ContextId` values to pass directly into [`DriftRouter::stage`].
 impl From<ContextId> for DriftOrigin {
     fn from(id: ContextId) -> Self {
         DriftOrigin::Context(id)
     }
 }
 
-// ============================================================================
-// StagedDrift — queued drift operation
-// ============================================================================
-
 /// A drift operation staged in the queue, pending flush.
-///
-/// `Serialize`/`Deserialize` back the durable mirror slice 3 writes into the
-/// drift-queue context (see [`DriftRouter::attach_persistence`]) — this is
-/// the wire format for that block's content, not a network-facing type.
+/// Serde support is for the durable mirror blocks in the drift-queue context.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StagedDrift {
     /// Unique ID for this staged operation.
@@ -202,16 +145,8 @@ pub struct StagedDrift {
     /// Number of times this drift has been requeued after a delivery failure.
     /// Items exceeding [`MAX_DRIFT_RETRIES`] are dropped on requeue.
     pub retry_count: u32,
-    /// True while a flush has [`drain`](DriftRouter::drain)ed this item for
-    /// delivery but has not yet reported the outcome via
-    /// [`complete`](DriftRouter::complete) (success) or
-    /// [`requeue`](DriftRouter::requeue) (failure). The item stays physically
-    /// in `DriftRouter::staging` while checked out — only the flag flips —
-    /// so it remains visible to `queue()` and reachable by `cancel()` during
-    /// the async delivery window. Before this flag existed, `drain` removed
-    /// the item into the caller's local `Vec`, making it invisible to a
-    /// concurrent `cancel` until the flush finished; a cancelled-but-in-flight
-    /// item then survived `requeue` and came back on the next flush.
+    /// True while checked out by `drain`. Stays in `staging` so `queue()` and
+    /// `cancel()` still see it during async delivery.
     pub in_flight: bool,
     /// Set by [`cancel`](DriftRouter::cancel) when the item was already
     /// in flight. `requeue` consults this to drop the item instead of
@@ -223,21 +158,7 @@ pub struct StagedDrift {
 /// Maximum number of requeue attempts before a staged drift is discarded.
 const MAX_DRIFT_RETRIES: u32 = 5;
 
-// ============================================================================
-// Durable backing for the queues (slice 3, docs/drifting-dead-letters.md)
-// ============================================================================
-//
-// `staging` and `dead_letter` above are the in-memory queue, same as before
-// slice 3 — that does not change, and every caller that never attaches
-// persistence sees identical behavior to pre-slice-3 `DriftRouter`. What
-// slice 3 adds is a durable *mirror*: every item that enters one of those
-// Vecs is also written as a block into the drift-queue well-known context,
-// and every item that leaves is marked consumed there. `rehydrate_from_block_log`
-// is the read side — the `ConversationMailbox` shape this doc calls for: the
-// block log is the queue, the Vec is a materialized cursor over it, rebuilt on
-// cold start rather than trusted to survive a restart on its own.
-
-/// Which durable sub-queue a persisted drift-queue block represents.
+/// Durable mirror slot in the drift-queue context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum QueueSlot {
     Staging,
@@ -251,11 +172,7 @@ struct PersistedDrift {
     drift: StagedDrift,
 }
 
-/// A block store + the drift-queue context id to write into. Attached once,
-/// after construction — `DriftRouter::new()` has no block store in scope (the
-/// kernel does not own a `BlockStore`; it is assembled by the frontend and
-/// handed in later). Absent, the router behaves exactly as it did before
-/// slice 3: in-memory only.
+/// Block store and drift-queue context id, attached after construction.
 struct DriftPersistence {
     blocks: SharedBlockStore,
     queue_ctx: ContextId,
@@ -273,18 +190,7 @@ impl std::fmt::Debug for DriftPersistence {
     }
 }
 
-// ============================================================================
-// DriftRouter — central coordinator
-// ============================================================================
-
-/// Central drift coordinator for a kernel.
-///
-/// Manages drift between contexts within a single kernel. All contexts share
-/// the same `SharedBlockStore`, so drift only needs ContextIds and document
-/// IDs — no cross-kernel lookup required.
-///
-/// This is the single source of truth for context registration. The server-level
-/// drift router has been removed; `listContexts` reads directly from here.
+/// Central drift coordinator and context registry for a kernel.
 #[derive(Debug)]
 pub struct DriftRouter {
     /// All registered contexts, keyed by ContextId.
@@ -301,12 +207,9 @@ pub struct DriftRouter {
     label_to_id: HashMap<String, ContextId>,
     /// ContextId for the lazy "lost+found" context, created on first dead letter.
     lost_found_id: Option<ContextId>,
-    /// ContextId for the durable drift-queue context (slice 3), claimed the
-    /// same way `lost_found_id` is — see [`Self::claim_drift_queue`] /
-    /// [`Self::adopt_drift_queue`].
+    /// Drift-queue context id, if claimed.
     drift_queue_id: Option<ContextId>,
-    /// Durable backing for `staging`/`dead_letter`, if attached (slice 3). See
-    /// [`Self::attach_persistence`].
+    /// Durable backing for `staging`/`dead_letter`, if attached via [`Self::attach_persistence`].
     persistence: Option<DriftPersistence>,
     /// `StagedDrift::id` → the `BlockId` currently holding its durable mirror
     /// in the drift-queue context. Only populated while `persistence` is
@@ -705,16 +608,8 @@ impl DriftRouter {
         Ok(id)
     }
 
-    /// Attach durable backing (slice 3, docs/drifting-dead-letters.md): every
-    /// future `stage`/dead-letter transition also writes or marks a block in
-    /// `queue_ctx`, and prior content can be recovered via
-    /// [`Self::rehydrate_from_block_log`]. `DriftRouter::new()` cannot do
-    /// this at construction — the kernel does not own a `BlockStore` (it is
-    /// assembled by the frontend and handed in later, see `kernel.rs`'s
-    /// `register_builtin_mcp_servers`) — so this is attached after the fact
-    /// by whoever resolves both. Every existing caller that never attaches
-    /// this is completely unaffected: `persistence` stays `None` and every
-    /// method below degrades to its pre-slice-3, in-memory-only behavior.
+    /// Attach durable backing so staging/dead-letter transitions persist to `queue_ctx`
+    /// and can be recovered via [`Self::rehydrate_from_block_log`].
     pub fn attach_persistence(&mut self, blocks: SharedBlockStore, queue_ctx: ContextId) {
         self.persistence = Some(DriftPersistence { blocks, queue_ctx });
     }
@@ -725,15 +620,8 @@ impl DriftRouter {
         self.persistence.is_some()
     }
 
-    /// Write `item` into the drift-queue context as a `slot` record, and
-    /// track the resulting block id so a later transition can mark it
-    /// consumed. A no-op if no persistence is attached. If persistence IS
-    /// attached but the write fails, this logs loudly rather than silently
-    /// continuing (CLAUDE.md: "silent fallbacks are often a mistake") — the
-    /// in-memory `staging`/`dead_letter` Vecs stay authoritative for this
-    /// process regardless, so a write failure here degrades durability
-    /// (this item will not survive a restart), not this process's
-    /// correctness.
+    /// Write `item` into the drift-queue context and track its block id (logs on failure
+    /// rather than failing the in-memory operation).
     fn persist_item(&mut self, slot: QueueSlot, item: &StagedDrift) {
         let Some(p) = &self.persistence else {
             return;
@@ -801,28 +689,9 @@ impl DriftRouter {
         }
     }
 
-    /// Rebuild `staging`/`dead_letter` from the durable drift-queue context —
-    /// the read side of [`Self::attach_persistence`], and the reason this
-    /// design pays off: the block log is the queue, `staging`/`dead_letter`
-    /// are a materialized cursor over it (the `ConversationMailbox` shape,
-    /// `docs/drifting-dead-letters.md`'s "three things that are one thing").
-    /// Call once, right after attaching, before this router serves any
-    /// traffic — it REPLACES `staging`/`dead_letter`/`persisted_blocks`
-    /// wholesale rather than merging, which is correct for a fresh router
-    /// (the cold-start case this exists for) and wrong for any other.
-    ///
-    /// Only `Status::Pending` drift-queue blocks are live, unconsumed
-    /// records — `Status::Done` ones are already-delivered/cancelled history,
-    /// left in place for audit but not requeued. `next_staged_id` is
-    /// advanced past every recovered id so a `stage` call right after
-    /// rehydrate cannot mint a colliding id. Nothing is truly in-flight the
-    /// moment a process starts, so recovered items always come back with
-    /// `in_flight`/`cancelled` cleared even if the persisted record predates
-    /// that (a crash mid-flush cannot leave a phantom in-flight item behind).
-    ///
-    /// A drift id with more than one Pending record (a superseded record
-    /// whose consumption failed) restores once, from its latest record; the
-    /// earlier records are marked consumed.
+    /// Rebuild `staging`/`dead_letter` from `Pending` blocks in the drift-queue context.
+    /// Call once after attaching persistence on cold start (replaces in-memory queues,
+    /// clears `in_flight`/`cancelled`, and deduplicates superseded records).
     pub fn rehydrate_from_block_log(&mut self) -> Result<(), DriftError> {
         let Some(p) = &self.persistence else {
             return Ok(());
@@ -1219,25 +1088,8 @@ impl DriftRouter {
         }
     }
 
-    /// Claim `id` — a context whose `KernelDb` row the caller has **already
-    /// persisted** — as the lost+found sink, registering it under `label` as
-    /// a handle.
-    ///
-    /// The router deliberately cannot mint a lost+found of its own: it holds no
-    /// DB handle, so minting here would register a drift handle with no
-    /// `contexts` row behind it, breaking the "a registered handle implies a
-    /// KernelDb row" invariant at the one call site nobody watches (and losing
-    /// the dead letters again on the next restart). Row first, then claim.
-    ///
-    /// `label` is the caller's concern, not this router's: identity now comes
-    /// from the well-known registry, not from a reserved string, so the
-    /// caller is free to pick `"lost+found"` or a disambiguated
-    /// `"lost+found-<id>"` when the plain label is already taken (e.g. by a
-    /// rotated-out incumbent that is still registered under it).
-    ///
-    /// Returns the claimed id, or the id already claimed if someone else won
-    /// the race — the loser's persisted row is then unused, so it is logged
-    /// loudly enough to be traceable.
+    /// Claim `id` (whose `KernelDb` row the caller already persisted) as the lost+found sink.
+    /// `label` is chosen by the caller (identity lives in the well-known registry, not a fixed label).
     pub fn claim_lost_found(&mut self, id: ContextId, label: &str) -> Result<ContextId, DriftError> {
         if let Some(existing) = self.lost_found_id {
             if existing != id {
@@ -1259,21 +1111,8 @@ impl DriftRouter {
     }
 }
 
-/// Resolve (creating if necessary) the lost+found context: the one sink for
-/// content the kernel accepted but could not deliver. Dead-letter drifts and
-/// undeliverable track-failure feedback both land here.
-///
-/// Lookup order is router cache, then the well-known registry, then mint
-/// (`docs/drifting-dead-letters.md`). The registry step keeps a cold start
-/// from minting a duplicate: a fresh router has no cache, and without
-/// consulting `WellKnownRole::LostFound` first this would mint a second
-/// lost+found before cold-start recovery adopted the persisted one.
-///
-/// On the mint path the `documents` row, the `contexts` row, and the registry
-/// row all land before the router claims the handle, so a registered handle
-/// always implies a `KernelDb` row. A failure rolls the document back and
-/// returns `Err`; the caller keeps its undeliverable content rather than
-/// writing it into a context that does not exist.
+/// Resolve or mint the lost+found context (router cache -> well-known registry -> mint).
+/// On mint, document, context, and registry rows land before the router claims the handle.
 pub fn ensure_lost_found_context(
     router: &SharedDriftRouter,
     blocks: &SharedBlockStore,
@@ -1544,13 +1383,8 @@ pub(crate) fn most_recent_eligible_turn_groups(blocks: &[BlockSnapshot], count: 
     groups
 }
 
-/// Extend user-delimited turn groups across eligible tool pairs.
-///
-/// The durable log permits another user block to arrive between a tool call
-/// and its result. A raw user-to-user range would then split that evidence.
-/// Pair closure joins every range between the call and result; this may retain
-/// an unrelated intervening turn, but never presents a partial tool exchange.
-/// An excluded or otherwise ineligible partner is deliberately not restored.
+/// Extend user-delimited turn groups across eligible tool pairs so call/result
+/// pairs are not split by an intervening user block.
 pub(crate) fn closed_eligible_turn_ranges(blocks: &[BlockSnapshot]) -> Vec<Range<usize>> {
     let mut ranges: Vec<Range<usize>> = Vec::new();
     for range in turn_group_ranges(blocks) {
@@ -1733,12 +1567,7 @@ fn assemble_distillation_prompt(
     transcript
 }
 
-/// Build a bounded, source-cited distillation transcript.
-///
-/// The newest complete eligible turn groups win. A turn group is indivisible:
-/// when the latest group cannot fit, this returns an error before a provider
-/// call instead of severing tool evidence or truncating text at an arbitrary
-/// byte boundary.
+    /// Build a bounded, source-cited distillation transcript from newest complete turn groups.
 pub(crate) fn build_bounded_distillation_prompt_with_guidance(
     blocks: &[BlockSnapshot],
     directed_prompt: Option<&str>,
@@ -1827,9 +1656,7 @@ pub fn build_distillation_prompt(
 
 // Drift engines removed — all drift operations go through `kj` commands via KjDispatcher.
 
-// ============================================================================
-// Tests
-// ============================================================================
+    // Tests
 
 #[cfg(test)]
 mod tests {
@@ -3025,13 +2852,7 @@ mod tests {
         assert_eq!(router.resolve_context("beta").unwrap(), b);
     }
 
-    // ========================================================================
-    // DriftOrigin — slice 2, docs/drifting-dead-letters.md. `origin` accepts
-    // `impl Into<DriftOrigin>`, so every test above that stages with a bare
-    // `ContextId` already proves "drift still routes exactly as before" (the
-    // first half of slice 2's exit criterion) without changing a line. These
-    // cover the second half: a peer origin.
-    // ========================================================================
+    // DriftOrigin peer-origin tests
 
     #[test]
     fn test_stage_peer_origin_without_a_context() {
@@ -3142,15 +2963,7 @@ mod tests {
 
     #[test]
     fn test_unregister_dead_letter_is_not_already_in_flight() {
-        // `unregister` can sweep a STAGING item that is mid-flight (checked
-        // out by a concurrent flush, per `drain`'s in_flight flag) at the
-        // exact moment its target context is torn down. The item lands in
-        // `dead_letter` — but "checked out for staging delivery" and
-        // "checked out for a dead-letter lost+found write" (Task B) are
-        // different in-flight domains. Carrying the flag over would make
-        // `drain_dead_letter` skip the item forever, since nothing will
-        // ever call `ack_dead_letter`/`restore_dead_letters` to clear a
-        // flag from the wrong domain.
+        // Staging in_flight must not carry over to dead-letter drain domain.
         let mut router = DriftRouter::new();
         let src = ContextId::new();
         let tgt = ContextId::new();
@@ -3179,20 +2992,8 @@ mod tests {
         assert_eq!(router.drain_dead_letter().len(), 1);
     }
 
-    // ========================================================================
-    // In-flight cancel — the flush-blind-spot bug: `drift_flush` is
-    // non-atomic over the router lock.
-    //
-    // `drain` used to *remove* items from `staging` into the caller's local
-    // Vec, so a concurrent `cancel` during the async delivery window (block
-    // insert + rc lifecycle in `kj/drift.rs::drift_flush`) found nothing and
-    // reported false/"not staged" — the drift then survived to `requeue` and
-    // came back on the next flush despite having been cancelled. These tests
-    // drive the router directly, without any real concurrency, to prove the
-    // sequence deterministically: drain (simulating a flush checking an item
-    // out) → cancel (simulating a racing player) → requeue (simulating the
-    // delivery failing) must drop the cancelled item, not restore it.
-    // ========================================================================
+    // In-flight cancel: drain keeps items in `staging` marked `in_flight` so
+    // concurrent `cancel` is visible and drops cancelled items on `requeue`.
 
     #[test]
     fn test_cancel_in_flight_drops_on_requeue() {
@@ -3303,21 +3104,7 @@ mod tests {
         assert!(!router.cancel(999_999));
     }
 
-    // ========================================================================
-    // Slice 3 — durable drift queue (docs/drifting-dead-letters.md)
-    //
-    // The whole point: `DriftRouter.dead_letter`/`staging` used to be
-    // in-memory-only `Vec`s — content the kernel accepted and promised to
-    // deliver, gone the moment the process exits. These tests drive a real,
-    // file-backed `KernelDb` + `BlockStore` — not an in-memory stand-in — and
-    // simulate a restart the same way `block_store.rs`'s own
-    // `test_durability_across_kill` does: write, `mem::forget` everything
-    // (no clean close — a real SIGKILL doesn't get one either), then open a
-    // FRESH `KernelDb`/`BlockStore`/`DriftRouter` against the SAME on-disk
-    // file and assert the content comes back. A test that instead kept the
-    // same `DriftRouter` alive across the "restart" would prove nothing — the
-    // in-memory Vec would still be right there regardless of durability.
-    // ========================================================================
+    // Durable drift queue persistence across restarts (file-backed KernelDb + BlockStore).
     mod persistence {
         use super::*;
         use crate::block_store::{DbHandle, shared_block_store_with_db};
@@ -3336,11 +3123,7 @@ mod tests {
             (db, blocks)
         }
 
-        /// Mint a drift-queue document directly (bypassing
-        /// `ensure_drift_queue_context`'s router-cache/registry dance — that
-        /// resolution order has its own tests below) and attach it to a
-        /// fresh router, alongside two ordinary registered contexts to stage
-        /// between.
+        /// Mint a drift-queue document directly alongside two test contexts.
         fn attached_router(
             blocks: &SharedBlockStore,
         ) -> (DriftRouter, ContextId, ContextId, ContextId) {
@@ -3434,8 +3217,6 @@ mod tests {
 
         #[test]
         fn restart_recovers_a_staged_item_never_flushed() {
-            // THE test slice 3 exists for: a restart between `stage` and any
-            // flush must not lose the content.
             let dir = tempfile::tempdir().unwrap();
             let db_path = dir.path().join("t.db");
             let queue_ctx = ContextId::new();
@@ -3502,11 +3283,6 @@ mod tests {
 
         #[test]
         fn restart_recovers_a_dead_lettered_item() {
-            // The other half of the same bug: the dead-letter mechanism,
-            // whose whole job is guaranteeing content is never silently
-            // discarded, was itself losing content on restart. This drives an
-            // item past MAX_DRIFT_RETRIES into `dead_letter`, "restarts," and
-            // checks it is still there — not lost, not duplicated.
             let dir = tempfile::tempdir().unwrap();
             let db_path = dir.path().join("t.db");
             let queue_ctx = ContextId::new();
@@ -3560,11 +3336,7 @@ mod tests {
 
         #[test]
         fn drain_dead_letter_alone_does_not_consume_the_durable_record() {
-            // Task B: the two-phase drain leaves the durable record
-            // `Pending` until `ack_dead_letter` confirms the write into
-            // lost+found actually succeeded. Drain alone — no ack —
-            // must NOT consume it, or a crash in the window between the two
-            // loses the item exactly like the old single-phase version did.
+            // Two-phase drain leaves the durable record Pending until `ack_dead_letter`.
             let dir = tempfile::tempdir().unwrap();
             let (_db, blocks) = open_store(&dir.path().join("t.db"));
             let (mut router, queue_ctx, src, tgt) = attached_router(&blocks);
@@ -3631,13 +3403,7 @@ mod tests {
 
         #[test]
         fn drain_dead_letter_then_crash_before_ack_recovers_on_restart() {
-            // THE test for the residual gap: drain checks an item out for
-            // delivery, the process dies before the caller can ever call
-            // `ack_dead_letter` (or `restore_dead_letters` on failure) —
-            // simulating a crash squarely inside the old unsafe window —
-            // and a restart must still recover the item. Never both-lost:
-            // at worst this is a duplicate re-delivery on the next flush,
-            // never a silent loss.
+            // Simulates a crash between `drain_dead_letter` and `ack_dead_letter`.
             let dir = tempfile::tempdir().unwrap();
             let db_path = dir.path().join("t.db");
             let queue_ctx = ContextId::new();
@@ -3702,12 +3468,6 @@ mod tests {
 
         #[test]
         fn restore_dead_letters_survives_a_restart() {
-            // With the two-phase drain (Task B), `drain_dead_letter` never
-            // marks the durable record consumed in the first place — so
-            // restoring after a failed write does not need to re-persist
-            // anything, the record has been sitting `Pending` the whole
-            // time. This pins that: a restart right after a restore must
-            // still find the item, whether restore did real work or none.
             let dir = tempfile::tempdir().unwrap();
             let db_path = dir.path().join("t.db");
             let queue_ctx = ContextId::new();

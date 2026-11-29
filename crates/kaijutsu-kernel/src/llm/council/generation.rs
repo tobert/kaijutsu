@@ -1,14 +1,7 @@
-//! Turns on a council v2 server (gogi's `docs/council-api.md`).
+//! Stateless turns on a council v2 `generate` server.
 //!
-//! When the server's `GET /council/v2/identity` lists the turn's model as
-//! a served model with `generate`, each turn is one generation that sends
-//! the whole conversation: the system message,
-//! the history with `snap` on the end of each user turn and run of tool
-//! results, the tools, and whether the model thinks. The server keeps no
-//! record of the chat. It starts from the longest snapshot it holds along
-//! the messages, so a turn that extends the last one feeds only its new
-//! messages, and a fork or an exclude reuses the prefix it keeps. The
-//! client keeps nothing between turns: the kernel's history is the context.
+//! Each turn sends the full conversation with `snap` markers at prefix boundaries so the server
+//! reuses the longest matching KV snapshot without holding client session state.
 
 use std::sync::Arc;
 

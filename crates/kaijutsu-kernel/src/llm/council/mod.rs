@@ -1,15 +1,7 @@
-//! The `council` provider: a context talks to a council v2 server as a
-//! model (`BackendKind::Council`).
+//! Council v2 provider adapter over `kaijutsu_council` (`BackendKind::Council`).
 //!
-//! An adapter over `kaijutsu_council`; it does no HTTP of its own. Each streamed
-//! turn is a council v2 generation that sends the whole conversation
-//! ([`generation`]), on a served model that lists `generate`. A turn on any other
-//! model is refused before anything is sent. A prompt that leaves no room
-//! for a reply is the server's `context_full`, and a reply that stops at its
-//! output limit is never returned as a whole one. `cache_breakpoints`,
-//! `thinking_budget`, and `thinking_style` do not apply to this backend and
-//! are ignored. `controls` ride in the generation's `context.control`; a served
-//! model that does not declare `control_vectors` is refused a non-empty list.
+//! Ignores `cache_breakpoints`, `thinking_budget`, and `thinking_style`; forwards `controls`
+//! (rejecting non-empty controls on models without `control_vectors`).
 
 mod build;
 mod decide;
@@ -1263,12 +1255,7 @@ mod tests {
         assert_eq!(endpoint.status().in_flight, 0);
     }
 
-    /// The server refuses with 429 before any work starts
-    /// (`docs/retries-and-ratelimits.md`), so the turn sends the same call again after
-    /// `Retry-After`.
-    ///
-    /// Falsified by a 429 that fails the turn, or a resend that ignores the
-    /// cooldown.
+    /// The server refuses with 429 before work starts, so the turn retries after `Retry-After`.
     #[tokio::test]
     async fn a_busy_answer_is_sent_again_after_its_retry_after() {
         let (base, seen) = serve(vec![serving(json!(["generate"])), busy(), generation("Hello.", json!([]), 2)]).await;

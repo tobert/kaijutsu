@@ -1,16 +1,7 @@
-//! Block-based storage using `crate::blocks`.
+//! Block-based document store backed by `crate::blocks` and SQLite oplog journaling.
 //!
-//! Each document wraps a `crate::blocks::BlockDocument` (each
-//! block's content is a plain `String` — see `crate::blocks::content`'s
-//! module doc). The durable oplog journals a `SyncPayload` per mutation and
-//! replays it on restart; nothing multi-writer merges through it (CLAUDE.md
-//! "Durable state and the wire" — the kernel is the sole sequencer).
-//!
-//! # Concurrency Model
-//!
-//! - DashMap for per-document concurrent access
-//! - FlowBus for typed pub/sub real-time updates
-//! - parking_lot for efficient locking
+//! Each document wraps a [`BlockDocument`] with DashMap per-document access,
+//! `parking_lot` locks, and `FlowBus` real-time updates.
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -70,25 +61,15 @@ pub enum BlockStoreError {
     #[error("{0}")]
     Validation(String),
 
-    /// A DB row already exists at this `document_id`, but it does NOT match
-    /// the row `create_document` intended to write (`doc_kind`,
-    /// `workspace_id`, or `path` differ) — divergence must never be
-    /// silently "recovered" the way a genuine duplicate is. See
-    /// `insert_or_reconcile_document`.
+    /// Existing DB row at `document_id` differs in `doc_kind`, `workspace_id`, or `path`.
     #[error("document {id} diverged from its persisted row: {detail}")]
     DocumentDiverged { id: ContextId, detail: String },
 
-    /// The document's persisted compaction snapshot could not be decoded or
-    /// restored into a `BlockDocument`. The context was refused rather than
-    /// loaded empty or partial, and its row is untouched — every other
-    /// context keeps loading. See `load_one_from_db`.
+    /// Compaction snapshot could not be decoded or restored; context refused intact.
     #[error("context {context} not loaded: snapshot is corrupt ({reason})")]
     CorruptSnapshot { context: ContextId, reason: String },
 
-    /// One of the document's persisted oplog entries, at sequence `seq`,
-    /// could not be decoded or replayed. The context was refused rather
-    /// than loaded partial or truncated, and its rows are untouched — every
-    /// other context keeps loading. See `load_one_from_db`.
+    /// Persisted oplog entry at `seq` could not be decoded or replayed; context refused intact.
     #[error("context {context} not loaded: oplog entry {seq} is corrupt ({reason})")]
     CorruptOplog {
         context: ContextId,
@@ -286,12 +267,8 @@ pub struct BlockStore {
     documents: DashMap<ContextId, DocumentEntry>,
     /// Database for persistence (unified KernelDb).
     db: Option<DbHandle>,
-    /// Whether this store is expected to persist (kernel-side). When `true`, a
-    /// missing `db` at journal time is a fatal invariant violation (crash over
-    /// silent durability loss), not a no-op. Replica stores (app scratch,
-    /// client sync) set this `false` and journaling legitimately no-ops.
-    /// Set together with `db` at construction: `with_db*` → `true`,
-    /// `new`/`with_flows` → `false`.
+    /// When `true`, a missing `db` handle at journal time returns `NoDatabaseConfigured`.
+    /// Replica stores set `false` so journaling is a no-op.
     persistent: bool,
     /// Kernel ID for document rows.
         /// Default workspace ID for new documents.
@@ -300,19 +277,9 @@ pub struct BlockStore {
     principal_id: RwLock<PrincipalId>,
     /// FlowBus for typed pub/sub.
     block_flows: Option<SharedBlockFlowBus>,
-    /// Stage 1 (time-well) incremental live-status cache: one
-    /// `derive_context_live_status` reduction per context, bumped inside
-    /// `journal_op` (the one chokepoint every mutating block op funnels
-    /// through) instead of re-scanned on every 5s poll. Empty on a fresh
-    /// store (e.g. right after a kernel restart) — `live_status()` lazily
-    /// populates a miss with a one-time single-context scan rather than
-    /// defaulting wrongly to `Pending`.
+    /// Incremental live-status cache updated in `journal_op` and populated lazily on miss.
     live_status: DashMap<ContextId, Status>,
-    /// TEST-ONLY fault injection: when `> 0`, each `insert_from_snapshot_as`
-    /// decrements it, and the call on which it hits exactly 1 returns an error
-    /// instead of inserting. Lets the per-artifact resumability spine
-    /// (`materialize_committed`) be tested without a real journal fault. Always 0
-    /// (no-op) in production builds — the field is `#[cfg(test)]`-gated.
+    /// Test fault injection: `insert_from_snapshot_as` fails when this countdown hits 1.
     #[cfg(test)]
     fail_insert_countdown: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -1075,13 +1042,8 @@ impl BlockStore {
             .copied()
     }
 
-    /// Reserve a fresh `BlockId` under `principal` without inserting — the
-    /// materialization path mints its id this way (`cell.played_by` becomes the
-    /// principal), then inserts via `insert_from_snapshot_as`. Reserve and insert
-    /// are two lock acquisitions: reserve atomically claims its seq under the
-    /// entry lock, and the single-kernel sole-sequencer invariant covers the rest.
-    /// A reserve-then-failed-insert leaves a benign seq gap (monotonic-unique, not
-    /// dense). Errors loudly if the document is not resident.
+    /// Reserve a fresh `BlockId` under `principal` without inserting.
+    /// A failed insert leaves a harmless monotonic seq gap.
     pub fn reserve_block_id(
         &self,
         context_id: ContextId,
@@ -1093,9 +1055,7 @@ impl BlockStore {
         Ok(entry.doc.reserve_block_id(principal))
     }
 
-    /// The maximum `Tick` over the document's live blocks, or `None` if empty —
-    /// the playhead seed on re-arm (design §4). A scan is fine: arm is rare.
-    /// Errors loudly if the document is not resident.
+    /// Maximum `Tick` over live blocks (used as playhead seed on re-arm).
     pub fn max_tick(&self, context_id: ContextId) -> BlockStoreResult<Option<Tick>> {
         let entry = self
             .get(context_id)
@@ -1107,15 +1067,7 @@ impl BlockStore {
     // Block Operations
     // =========================================================================
 
-    /// Resolve the db handle for a journaling write, enforcing the persistence
-    /// invariant. Returns:
-    /// - `Ok(Some(db))` — persist to this handle.
-    /// - `Ok(None)` — a replica store (`persistent == false`): journaling is a
-    ///   legitimate no-op (app scratch store, client sync replica).
-    /// - `Err(NoDatabaseConfigured)` — a store that declared itself persistent
-    ///   has no db handle. This is the feared silent-durability-loss footgun
-    ///   (`block_store.rs` historically `return Ok(())`'d here); we crash over
-    ///   corruption rather than drop the op on the floor.
+    /// Resolve the db handle for a journaling write (`Ok(None)` for replica stores).
     fn journaling_db(&self) -> BlockStoreResult<Option<&DbHandle>> {
         match self.db.as_ref() {
             Some(db) => Ok(Some(db)),
@@ -1622,8 +1574,7 @@ impl BlockStore {
             let author = PrincipalId::system();
             let after = entry.doc.block_ids_ordered().last().copied();
             entry.doc.set_principal_id(author);
-            // A kernel instruction, so it never reads as a person's words
-            // (`llm::hydrate::is_kernel_instruction`).
+            // Kernel instruction so it isn't read as a person's words (`llm::hydrate::is_kernel_instruction`).
             let id = entry.doc.insert_block(None, after.as_ref(), Role::System, BlockKind::Notification,
                 &message, Status::Done, ContentType::Plain)?;
             entry.touch(author);
@@ -1641,9 +1592,8 @@ impl BlockStore {
         }).map(|id| Some((id, notice, message)))
     }
 
-    /// Publish `context`'s waiting watch changes as one kernel notice after
-    /// `after`, and reset the watches in the same acceptance
-    /// (`docs/watch.md`). `None` when no watch holds a change.
+    /// Publish `context`'s waiting watch changes as a kernel notice after `after`,
+    /// resetting the watches in the same acceptance. `None` when none are pending.
     pub(crate) fn insert_watch_notice(
         &self, context: ContextId, after: Option<&BlockId>,
     ) -> BlockStoreResult<Option<BlockId>> {
@@ -1659,8 +1609,7 @@ impl BlockStore {
         self.accept_locked_recorded(context, &mut entry, Some(db), |entry| {
             let author = PrincipalId::system();
             entry.doc.set_principal_id(author);
-            // A kernel instruction, so it never reads as a person's words
-            // (`llm::hydrate::is_kernel_instruction`).
+            // Kernel instruction so it isn't read as a person's words (`llm::hydrate::is_kernel_instruction`).
             let id = entry.doc.insert_block(None, after, Role::System, BlockKind::Notification,
                 &message, Status::Done, ContentType::Plain)?;
             entry.touch(author);
@@ -2239,9 +2188,7 @@ impl BlockStore {
         let mut events = Vec::new();
         let effective_agent = principal_id.unwrap_or_else(|| self.principal_id());
         entry.doc.set_principal_id(effective_agent);
-        // Classify inside the mutation lock (docs/change-feed.md): the
-        // before-length is only knowable here, and only here is it stable
-        // against another writer.
+        // Classify inside the mutation lock so `len_before` is stable against concurrent writes.
         let len_before = entry.doc.block_content_len(block_id);
         entry.doc.edit_text(block_id, pos, insert, delete)?;
         entry.touch(effective_agent);
@@ -2249,8 +2196,7 @@ impl BlockStore {
             "block must exist: the edit against it just succeeded under this same guard",
         );
         let change = classify_text_edit(len_before, pos, delete);
-        // A replace ships the whole after-text; an append ships only the
-        // inserted suffix, so it never reads the block back.
+        // Replace ships full after-text; append ships only the inserted suffix.
         let after_text = match change {
             TextChange::Appended => None,
             TextChange::Replaced => Some(entry.doc.block_text(block_id).expect(
@@ -2270,11 +2216,7 @@ impl BlockStore {
         Ok((ops, events, ()))
     }
 
-    /// Prepare the text projection for acceptance (docs/change-feed.md).
-    /// The acceptance owner publishes it after the durable commit.
-    ///
-    /// `after_text` is `Some` exactly when `change` is
-    /// [`TextChange::Replaced`]; `inserted` is the suffix for an append.
+    /// Build the `BlockFlow` event (`TextAppended` or `TextReplaced`) for a text mutation.
     fn text_change(
         context_id: ContextId,
         block_id: &BlockId,
@@ -2485,14 +2427,8 @@ impl BlockStore {
         })
     }
 
-    /// Set the task lifecycle status on a `BlockKind::Task` block (household-
-    /// agent grooming — docs/tasks.md). Mirrors `set_content_type` exactly:
-    /// same per-field LWW clock mechanism, same `MetadataChanged` flow event
-    /// (rather than a dedicated flow kind) — a task's status change reaches
-    /// every subscribed frontend (app, sibling contexts) the same cheap way
-    /// content-type changes already do. Does NOT by itself make the change
-    /// visible to the LLM mid-conversation — see `docs/tasks.md`
-    /// "Hydration".
+    /// Set the task lifecycle status on a `BlockKind::Task` block (emits `MetadataChanged`;
+    /// mid-conversation LLM visibility depends on hydration policy).
     pub fn set_task_status(
         &self,
         context_id: ContextId,
@@ -2522,13 +2458,7 @@ impl BlockStore {
         })
     }
 
-    /// Set the kernel-derived summary on a `Thinking` block (docs/issues.md,
-    /// "Thinking folds to a summary line once the player has moved on").
-    /// Mirrors `set_stderr` exactly: `summary` is a write-once snapshot
-    /// field, not part of `BlockHeader`, so the full post-mutation snapshot
-    /// is journaled (a header-only payload can't carry it through oplog
-    /// replay). Same `MetadataChanged` flow event. Display only — the
-    /// summary never enters model hydration.
+    /// Set the display summary on a `Thinking` block (snapshot-only, not hydrated).
     pub fn set_summary(
         &self,
         context_id: ContextId,
@@ -2591,11 +2521,7 @@ impl BlockStore {
         })
     }
 
-    /// Persist the standard-error stream on a ToolResult block. The shell
-    /// execution path calls this at completion so `BlockSnapshot::stderr`
-    /// carries stderr separately from `content` (stdout). Emits
-    /// `MetadataChanged` so the value replicates directly to client store
-    /// replicas (frontier-independent, reconnect-proof).
+    /// Persist the standard-error stream on a `ToolResult` block and emit `MetadataChanged`.
     pub fn set_stderr(
         &self,
         context_id: ContextId,
@@ -2629,14 +2555,7 @@ impl BlockStore {
         })
     }
 
-    /// Set the reasoning-continuity token on a block (Thinking blocks).
-    ///
-    /// Write-once at `ThinkingEnd`. Like `stderr`, the value isn't a DTE op and
-    /// isn't carried on `BlockMetadata`, so it has no live flow event — it rides
-    /// the `StoreSnapshot` (CBOR) used for persistence and fork-copy. That's
-    /// all hydration needs: the kernel rebuilds messages from its own block
-    /// store, not from the Cap'n Proto wire. See
-    /// [`kaijutsu_types::BlockSnapshot::signature`].
+    /// Set the reasoning-continuity signature on a `Thinking` block (snapshot-only, no flow event).
     pub fn set_signature(
         &self,
         context_id: ContextId,
@@ -2657,21 +2576,8 @@ impl BlockStore {
         })
     }
 
-    /// Record the pre-transform bytes for one (block, transform) in the
-    /// kernel's `block_provenance` table (docs/ansi-and-beyond.md).
-    ///
-    /// A thin delegate so ingest hook sites never reach for the raw
-    /// [`crate::kernel_db::KernelDb`]: they already hold the store, and the
-    /// store already owns the db handle. Deliberately NOT folded into
-    /// [`Self::set_style_spans`]: hook sites persist the original before
-    /// accepting the projected spans
-    /// (row first, tag second: a crash between then leaves an orphan row,
-    /// never a tag pointing at bytes that were never stored).
-    ///
-    /// Returns `Ok(())` on a store with no db (replica/app/test stores):
-    /// provenance is a kernel-side durability concern, and a store that was
-    /// never asked to persist has nothing to lose. A *persistent* store with
-    /// no handle still errors, via `journaling_db`.
+    /// Record pre-transform bytes for `(block, transform)` in `block_provenance`
+    /// before accepting projected spans (no-op on replica stores without a db).
     pub fn store_provenance(
         &self,
         block_id: &BlockId,
@@ -2687,15 +2593,8 @@ impl BlockStore {
             .map_err(|e| BlockStoreError::Db(e.to_string()))
     }
 
-    /// Replace a block's styled spans and provenance tag together — the
-    /// ingest projection landing late, or `kj block reproject` re-deriving it
-    /// (docs/ansi-and-beyond.md).
-    ///
-    /// Journalled as a full snapshot for the same reason `set_stderr` is (the
-    /// fields are snapshot-only, invisible to `BlockHeader`), and — unlike
-    /// `set_signature`, which the LLM path reads back out of the kernel's own
-    /// store — emitted as a live event, because the players who care about
-    /// spans are *clients* and they only learn about them over the feed.
+    /// Replace a block's styled spans and provenance tag together, journaling the
+    /// full snapshot and emitting `SpansChanged`.
     pub fn set_style_spans(
         &self,
         context_id: ContextId,
@@ -2799,24 +2698,8 @@ impl BlockStore {
         })
     }
 
-    // =========================================================================
-    // Compose drafts (docs/change-feed.md)
-    // =========================================================================
-    //
-    // A draft is a block, not a parallel document. It is an ordinary
-    // `Role::User` / `BlockKind::Text` block carrying `Status::Draft` and
-    // `ephemeral`, living at the end of its context.
-    //
-    // The property that matters: **submitting is a status transition, not a
-    // copy.** The block a player types into IS the message they send, so there
-    // is no window in which the text exists only in a variable — which is
-    // exactly where the old `submit_input` could lose it (read draft, clear
-    // draft, THEN try to author a block that might fail).
-    //
-    // One draft per (context, principal): `BlockId` already carries the
-    // principal, so two players sharing a context each get their own without
-    // any extra key. Their drafts ride the change feed like any other block,
-    // which is how a co-player sees you typing.
+    // Compose drafts: one ephemeral `Status::Draft` user text block per (context, principal).
+    // Submitting promotes the draft in place rather than copying.
 
     /// This principal's draft block in `context_id`, if they have one.
     pub fn draft_block(
@@ -3081,22 +2964,12 @@ impl BlockStore {
             entry.doc.append_text(block_id, text)?;
             entry.touch(effective_agent);
             let version = entry.version();
-            // Journaled for the durable oplog — never shipped to the wire.
-            // `pos: None` defers "where does this land" to replay time
-            // (this block's own length then), so appending never pays for
-            // a `content_len()` scan on the streaming hot path.
+            // Journaled for the oplog with `pos: None` so appends defer length resolution to replay.
             let ops = SyncPayload::from_text_edit(
                 *block_id,
                 TextEdit { pos: None, insert: text.to_string(), delete: 0 },
             );
 
-            // Classified as an append *by construction*, not by this function's
-            // name (docs/change-feed.md rules 4-5): the primitive underneath
-            // computes the end position and deletes nothing, so it satisfies
-            // `classify_text_edit`'s predicate for every input.
-            //
-            // The cached character count keeps end-appends from copying or
-            // rescanning the accumulated text for each streamed token.
             events.push(Self::text_change(
                 context_id,
                 block_id,
@@ -3189,15 +3062,8 @@ impl BlockStore {
         Ok(entry.doc.blocks_ordered())
     }
 
-    /// Answer a block query **and** report the context version the answer was
-    /// read at, both under one guard.
-    ///
-    /// The change feed's recovery protocol (docs/change-feed.md rules 21-26)
-    /// rests on this atomicity: a client subscribes, fetches this snapshot, and
-    /// discards every buffered delivery at or below `version`. Reading the
-    /// blocks and the version through two separate calls would let a mutation
-    /// land between them — and the client would then either drop a change it
-    /// never had or apply one it already has.
+    /// Answer a block query and return the context version read under the same guard
+    /// so change-feed subscribers can discard deliveries at or below `version`.
     pub fn query_versioned(
         &self,
         context_id: ContextId,
@@ -3214,20 +3080,8 @@ impl BlockStore {
         Ok((blocks, entry.version()))
     }
 
-    /// Stage 1 (time-well) incremental live-status read: the cached
-    /// per-context reducer over block statuses that drives the time-well
-    /// pulse (Running = working, Error = last turn failed), bumped as a side
-    /// effect of every mutating block op (see `journal_op`) instead of
-    /// re-derived by scanning every block of every context on each 5s poll.
-    ///
-    /// Cold-cache landmine: the cache is a `DashMap`, empty on a fresh store
-    /// (e.g. right after a kernel restart, before any context has been
-    /// touched again). A miss lazily computes the correct answer with a
-    /// one-time single-context scan and populates the cache — it does NOT
-    /// default to `Pending` for an unread context. A context with no
-    /// document at all (never existed, or not yet hydrated from the DB) has
-    /// no blocks to be `Running`/`Error` about, so it reads as `Pending`,
-    /// uncached: once it loads, its blocks decide.
+    /// Cached per-context live status reduced from block statuses and updated in `journal_op`.
+    /// Lazily populated on miss; unresident contexts return `Pending` without caching.
     pub fn live_status(&self, context_id: ContextId) -> Status {
         let entry = self.get(context_id);
         if let Some(status) = self.live_status.get(&context_id) {
@@ -3245,11 +3099,7 @@ impl BlockStore {
         computed
     }
 
-    /// Recompute and cache `context_id`'s live status from its current block
-    /// statuses. Called from `journal_op` — the one chokepoint every
-    /// mutating block op (insert, status change, edit, merge...) funnels
-    /// through — so the cache can never silently drift from the stored state
-    /// no matter which of the ~20 mutator functions was the actual caller.
+    /// Recompute and cache `context_id`'s live status (called from `journal_op`).
     fn recompute_live_status(&self, context_id: ContextId, statuses: &[Status]) {
         self.live_status
             .insert(context_id, derive_context_live_status(statuses));
@@ -3395,17 +3245,8 @@ impl BlockStore {
                 .load_oplog_since(context_id, base_seq)
                 .map_err(|e| BlockStoreError::Db(e.to_string()))?;
 
-            // Boot repair: a File document with neither a snapshot nor an
-            // oplog carries no content. It loads as an empty document and
-            // answers every read with "exists but has no blocks", so the row
-            // is deleted here rather than left to fail every reader that
-            // reaches for that path. Documents rows hold no path for File
-            // documents, so the warning names the id only.
-            //
-            // A path with an unflushed swap marker is kept and shouted about
-            // instead: the marker is the durable evidence that an edit is
-            // outstanding, and deleting the document it points at throws that
-            // work away. See docs/file-buffers.md.
+            // Boot repair: delete empty File documents with no snapshot or oplog, unless
+            // a dirty swap marker or referencing context row depends on them.
             if doc.doc_kind == DocKind::File && !had_snapshot && oplog_entries.is_empty() {
                 // Two reasons to keep the row anyway, both louder than the
                 // deletion itself: something durable points at this document,
@@ -3500,19 +3341,7 @@ impl BlockStore {
                 );
             }
 
-            // The context version RESUMES; it does not restart. Every
-            // mutator bumps the version once under the document guard and
-            // journals exactly one op, so the version at the snapshot plus the
-            // ops replayed since it is the version this document was at when
-            // the kernel stopped. `document.version()` counts merged
-            // payloads instead, which after a restart is "how many ops
-            // survived past the last compaction" — a number that starts near
-            // zero on a context that had run for weeks.
-            //
-            // It matters because the version is a client's recovery anchor
-            // (docs/change-feed.md rules 21-26) and, in time, the coordinate a
-            // repair replay is addressed by. A version that silently rewinds
-            // makes both meaningless.
+            // Resume version from snapshot version + replayed ops (don't rewind to `document.version()`).
             let version = base_version + replayed;
             let entry = DocumentEntry {
                 doc: document,
@@ -3534,17 +3363,8 @@ impl BlockStore {
         Ok(())
     }
 
-    /// Load a single document from the database into the in-memory store.
-    ///
-    /// Returns `true` if the document was loaded, `false` if it was already
-    /// present or not found in the database. This is an explicit hydration
-    /// path — not called automatically on `get()`. A persisted snapshot or
-    /// oplog entry that fails to decode, restore, or replay refuses the
-    /// context with an `Err` instead — `Ok(false)` is reserved for "already
-    /// loaded" and "no such document"; it never stands in for corruption. A
-    /// refused context is left out of the in-memory store, exactly like a
-    /// document that failed to load for any other reason, and its rows are
-    /// left untouched for recovery.
+    /// Hydrate one document from the DB. Returns `false` if already loaded or missing;
+    /// errors on corrupt snapshots or oplog entries (leaving DB rows untouched).
     pub fn load_one_from_db(&self, context_id: ContextId) -> BlockStoreResult<bool> {
         use dashmap::mapref::entry::Entry;
 
@@ -3678,27 +3498,8 @@ impl BlockStore {
         Ok((oldest, head))
     }
 
-    /// Reconstruct one block's text as it stood at oplog sequence `seq`.
-    ///
-    /// Replays the document's durable history — the latest compaction snapshot
-    /// at or before `seq`, then every journalled op up to and including it —
-    /// into a throwaway store. Nothing about the live document is touched.
-    /// This is what makes any historical pair of a file document derivable, and
-    /// therefore what `kj diff --from` stands on.
-    ///
-    /// It fails loud rather than approximating, because every approximation
-    /// here produces a diff against a version that never existed:
-    /// - no database → [`BlockStoreError::NoDatabaseConfigured`]: a kernel
-    ///   without persistence keeps no history at all.
-    /// - a compaction snapshot *newer* than `seq` → [`BlockStoreError::Validation`]:
-    ///   the requested point has been compacted away, and the snapshot is not
-    ///   a substitute for it.
-    /// - the block absent at that point → [`BlockStoreError::Validation`]: it
-    ///   had not been created yet (an empty string would read as "the file was
-    ///   empty then", which is a different and false claim).
-    /// - a `seq` past the journal head → [`BlockStoreError::Validation`]:
-    ///   replaying everything and calling the result "seq 99999" would answer a
-    ///   question about a version that does not exist with the current one.
+    /// Reconstruct one block's text at oplog sequence `seq` (without modifying the live document).
+    /// Fails if history is compacted past `seq`, missing ops, past head, or block didn't exist.
     pub fn block_content_at_seq(
         &self,
         context_id: ContextId,
@@ -3789,15 +3590,7 @@ impl BlockStore {
         Ok(snapshot.content)
     }
 
-    /// Insert a drift block with an explicit author identity.
-    ///
-    /// There is deliberately no `None`-defaulting wrapper here anymore: the
-    /// old `insert_drift_block()` silently fell back to
-    /// `BlockStore::principal_id()` (the kernel's own identity), and that
-    /// silent default is *how* the drift-authorship smear stayed invisible
-    /// for months — no call site ever had to think about who a block
-    /// belonged to. `principal_id: None` is still allowed, but every call
-    /// site must now write it out and say why.
+    /// Insert a drift block with an explicit author (`None` falls back to store principal).
     pub fn insert_drift_block_as(
         &self,
         context_id: ContextId,
@@ -4050,12 +3843,7 @@ impl BlockStore {
         })
     }
 
-    /// Insert a resource block (MCP resource read-through — Phase 3, D-43).
-    ///
-    /// Wraps `BlockDocument::insert_resource_block()` with FlowBus emission
-    /// and journaling. `parent_id` is `None` for the initial
-    /// read (root block) and `Some(root)` for subscription-update children
-    /// emitted by the broker on `ResourceUpdated` flush.
+    /// Insert a resource block (MCP resource read-through or subscription update).
     pub fn insert_resource_block_as(
         &self,
         context_id: ContextId,
@@ -4233,15 +4021,9 @@ fn describe_swept_block(snap: &BlockSnapshot) -> String {
 pub fn derive_context_live_status(statuses_in_order: &[Status]) -> Status {
     if statuses_in_order.contains(&Status::Running) {
         Status::Running
-    // The tail check skips drafts deliberately. A compose draft is a block and
-    // it lives at the END of the document, so a naive `.last()` would find the
-    // draft instead of the failed turn behind it and report a broken context as
-    // idle. A draft is not the context's work; it is someone mid-sentence.
+    // Skip trailing compose drafts so an unfinished draft doesn't mask a failed/waiting turn.
     } else {
-        // `Waiting` rides the same tail check as `Error` rather than an
-        // any-block check, and that is what keeps it non-sticky: nothing in
-        // the kernel moves a block out of `Waiting`, so an any-block check
-        // would pin a context to `Waiting` forever after one gated call.
+        // Tail-check Waiting alongside Error so it clears once a new turn begins.
         match statuses_in_order
             .iter()
             .rev()
@@ -4304,12 +4086,7 @@ fn snapshots_by_filter(doc: &BlockDocument, filter: &BlockFilter) -> Vec<BlockSn
     result
 }
 
-/// How a text mutation changed a block's text (docs/change-feed.md).
-///
-/// Decided while the mutation lock is held, because that is the only place the
-/// before-text and the edit coordinates are both in hand. Downstream the change
-/// is opaque operation bytes, and a bridge that classified those bytes would
-/// have to link the text engine this migration exists to remove.
+/// How a text mutation changed a block's text, classified while the mutation lock is held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextChange {
     /// The after-text starts with the before-text; the feed ships the suffix.
@@ -4318,20 +4095,8 @@ pub(crate) enum TextChange {
     Replaced,
 }
 
-/// Classify a text edit from its coordinates against the block's pre-edit
-/// character length.
-///
-/// **Never classify by the name of the function or the tool that made the
-/// edit** (docs/change-feed.md rules 4 and 5). `edit_text_as` makes appends —
-/// MCP `block_append` is one — and an earlier draft that listed producers named
-/// one of five. Coordinates cannot miss a producer.
-///
-/// Deliberately conservative in one direction: an edit that deletes text and
-/// re-inserts it verbatim (`pos=0, delete=3, insert="abc"` over `"abc…"`) is
-/// reported as a replace even though the after-text does start with the
-/// before-text. That costs bandwidth and can never corrupt. The opposite
-/// mistake — reporting a replace as an append — is the one that corrupts a
-/// client's text, and these coordinates cannot produce it.
+/// Classify a text edit by its coordinates against `len_before` (`Appended` iff `delete == 0 && pos == len_before`).
+/// Conservative: verbatim delete+reinsert classifies as `Replaced` (safe over bandwidth).
 pub(crate) fn classify_text_edit(len_before: usize, pos: usize, delete: usize) -> TextChange {
     if delete == 0 && pos == len_before {
         TextChange::Appended
@@ -4340,8 +4105,6 @@ pub(crate) fn classify_text_edit(len_before: usize, pos: usize, delete: usize) -
     }
 }
 
-/// BFS from `root_id` collecting all descendant block IDs up to `max_depth` levels.
-/// Depth 0 = unlimited. The root itself is included in the result set.
 /// Validate ABC notation content, returning ErrorPayloads for each diagnostic.
 fn validate_abc(content: &str) -> Vec<(kaijutsu_types::ErrorPayload, String)> {
     let result = kaijutsu_abc::parse(content);
@@ -4422,25 +4185,7 @@ fn validate_svg(content: &str) -> Vec<(kaijutsu_types::ErrorPayload, String)> {
     }
 }
 
-/// Validate unified-diff content via `kaijutsu_diff::parse`, returning an
-/// `ErrorPayload` when it does not parse.
-///
-/// The *producers* already refuse bad input — `diff_block` pre-validates and
-/// `kj diff` only ever emits `format()` output — so this arm exists for the
-/// block typed `Diff` by some other route: a hand-rolled `block_create` +
-/// content-type set, or a client (content and content_type are separate
-/// fields, set independently, so "declared a diff, holds something else" is a
-/// reachable state, not a bug to be assumed away). Such a
-/// block used to land with nothing visible saying so.
-///
-/// One error at most: [`kaijutsu_diff::parse`] refuses at the first construct
-/// it cannot model rather than accumulating diagnostics, and that is
-/// deliberate — a parser that skips a section produces a smaller diff that
-/// still looks complete.
-///
-/// Default options are fine here even though the app parses with an explicit
-/// `DiffProfile`: options only steer word-span refinement, never whether text
-/// parses, so validity is profile-independent by construction.
+/// Validate unified-diff content via `kaijutsu_diff::parse` (fail-fast: at most one error).
 fn validate_diff(content: &str) -> Vec<(kaijutsu_types::ErrorPayload, String)> {
     let Err(e) = kaijutsu_diff::parse(content) else {
         return vec![];
@@ -4524,11 +4269,7 @@ mod tests {
         PrincipalId::new()
     }
 
-    // ========================================================================
-    // Stage 1 (time-well) incremental live_status — cached per-context
-    // reducer over block statuses, bumped on every mutating op (journal_op
-    // is the one chokepoint), instead of the every-poll full block scan.
-    // ========================================================================
+    // Incremental live_status cache tests
 
     #[test]
     fn live_status_defaults_to_pending_for_unknown_context() {
@@ -5286,13 +5027,7 @@ mod tests {
         assert!(content.starts_with("initial content"));
     }
 
-    // ============================================================================
-    // SYNC PAYLOAD TESTS
-    // ============================================================================
-    //
-    // These tests verify SyncPayload-based sync:
-    // - Server sends incremental SyncPayload for block insertions
-    // - Client (BlockDocument) can merge these payloads after initial snapshot sync
+    // SyncPayload sync tests
 
     use crate::flows::{BlockFlow, FlowBus, SharedBlockFlowBus};
     use std::sync::Arc;
@@ -5495,8 +5230,7 @@ mod tests {
         let output = OutputData::nodes(vec![OutputNode::text("row-one")]);
         store.set_output(ctx, &block_id, Some(&output)).unwrap();
 
-        // The next event must be OutputChanged carrying our output — never a
-        // StatusChanged with a piggybacked output field (that field is gone).
+        // Must emit OutputChanged rather than StatusChanged.
         let msg = sub.try_recv().expect("set_output should emit a flow event");
         match msg.payload {
             BlockFlow::OutputChanged { output: got, .. } => {
@@ -5736,16 +5470,7 @@ mod tests {
         }
     }
 
-    // ── Five write-once snapshot fields must survive replay ──────────────
-    //
-    // Each of these five mutations journals a `SyncPayload` via
-    // `SyncPayload::from_updated_header` — carrying only `BlockHeader` — for
-    // a field that lives on `BlockSnapshot`, not `BlockHeader` (the same gap
-    // `move_block`'s `order_key` has). `replay_journal` (the real restart
-    // path: fresh document + real journaled oplog rows, no compaction
-    // snapshot in between) must reproduce the mutation, exactly like
-    // `test_insert_block_journals_replayable_payload` above proves for
-    // insert.
+    // Five write-once snapshot fields must survive oplog replay without compaction.
 
     #[tokio::test]
     async fn test_set_stderr_survives_oplog_replay_without_compaction() {
@@ -7307,9 +7032,7 @@ mod tests {
         );
     }
 
-    // ====================================================================
     // 6. Forks
-    // ====================================================================
 
     #[test]
     fn test_fork_creates_clean_snapshot() {
@@ -7359,14 +7082,7 @@ mod tests {
         assert!(text.contains("original block 2"), "fork snapshot missing block 2: {text:?}");
     }
 
-    // ========================================================================
-    // Declared-Diff validation on Done (docs/diff.md slice 4)
-    //
-    // The producers (`diff_block`, `kj diff`) can't emit a bad diff, but
-    // content and content_type are separate LWW registers — a block CAN
-    // legitimately declare itself a diff while holding text that doesn't
-    // parse. That block used to land with nothing visible saying so.
-    // ========================================================================
+    // Declared-Diff validation on Done
 
     /// Insert `content` as a `Diff`-typed Running block, flip it to Done, and
     /// return the Error children the validator attached.
@@ -7479,12 +7195,7 @@ mod tests {
         assert_eq!(errors.len(), 1, "validation must be idempotent");
     }
 
-    // ========================================================================
-    // create_document must classify an insert_document failure via the typed
-    // KernelDbError::DuplicateDocument variant, not by matching error message
-    // text, and must tell a genuine benign duplicate apart from a divergent
-    // row claiming the same id.
-    // ========================================================================
+    // create_document reconciles matching DB rows and rejects divergent doc_kind/workspace/path.
 
     /// 5. A matching row already in the DB (same id, kind, path=None) is the
     ///    genuine benign-recovery case: `create_document` must still return
@@ -7570,11 +7281,7 @@ mod tests {
         );
     }
 
-    // ========================================================================
-    // A document row and its first op are one durable write, and a File
-    // document that lost that op is swept at boot. Together these are why a
-    // path can no longer answer "exists but has no blocks" forever.
-    // ========================================================================
+    // Atomic doc row + first op commit, and boot sweep of orphaned File documents.
 
     /// A db-backed store plus the workspace id its rows belong to.
     fn store_with_db() -> (Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>>, WorkspaceId, BlockStore) {
@@ -7903,14 +7610,7 @@ mod tests {
         assert!(store.get(ctx).is_some(), "and must still be resident");
     }
 
-    // ========================================================================
-    // CHANGE FEED — text mutation classification (docs/change-feed.md)
-    // ========================================================================
-    //
-    // The kernel decides append-vs-replace inside its mutation lock and
-    // publishes an already-classified event. These tests hold that line: they
-    // compare the events against the block's *real* text, never against the
-    // name of the call that produced them.
+    // Change feed text mutation classification tests
 
     /// What a classified text event says happened, flattened for assertions.
     #[derive(Debug, PartialEq, Eq)]
@@ -8176,7 +7876,7 @@ mod tests {
         assert_eq!(blocks[0].status, Status::Done);
     }
 
-    // ── Compose drafts as blocks (Lane C) ────────────────────────────────
+    // Compose drafts as blocks
 
     #[test]
     fn compose_selection_create_keeps_ownership() { assert_compose_selection("create"); }
@@ -8629,7 +8329,7 @@ mod tests {
         );
     }
 
-    // ── Version durability (docs/change-feed.md rules 21-26) ─────────────
+    // Version durability across restarts and compaction
 
     /// The context version RESUMES across a restart.
     ///
@@ -9073,12 +8773,8 @@ mod tests {
         );
     }
 
-    /// A completed `Thinking` block's summary is durable on its snapshot,
-    /// and the `MetadataChanged` event that carries it publishes strictly
-    /// before the `StatusChanged` event that flips the block to `Done` — a
-    /// client reacting to completion (the tui's stub line) must already
-    /// hold the summary. See docs/issues.md, "Thinking folds to a summary
-    /// line once the player has moved on".
+    /// Completed `Thinking` summary lands on its snapshot, with `MetadataChanged`
+    /// publishing before `StatusChanged(Done)`.
     #[tokio::test]
     async fn thinking_summary_lands_before_status_done() {
         let (store, bus) = store_with_flows();
@@ -9145,11 +8841,7 @@ mod tests {
         assert_eq!(snap.summary, Some(summary));
     }
 
-    // ========================================================================
-    // abandon_running_blocks_on_restart — boot-time sweep for a block a dead
-    // writer left `Running` (docs/issues.md, "Blocks orphaned in `Running`
-    // have no supervisor").
-    // ========================================================================
+    // Boot-time sweep for blocks orphaned in Running/Waiting by a departed writer.
 
     #[test]
     fn orphan_recovery_commits_statuses_and_explanation_in_one_acceptance() {
@@ -9566,9 +9258,7 @@ mod tests {
         );
     }
 
-    // ========================================================================
-    // insert_error_block_as — the returned id anchors what comes next
-    // ========================================================================
+    // insert_error_block_as anchors after its parent so follow-up blocks follow the error child.
 
     /// `insert_error_block_as` anchors its child `after_id: Some(parent_id)`
     /// (the `ToolResult`), which makes the child — not the result — the tail

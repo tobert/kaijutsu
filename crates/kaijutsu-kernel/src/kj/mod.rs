@@ -195,14 +195,7 @@ fn parse_positive_context_env(
     })
 }
 
-// ============================================================================
-// KjCaller — per-invocation identity
-// ============================================================================
-
-/// Per-invocation caller identity.
-///
-/// Constructed from an `ExecContext` at call time — NOT stored on KjDispatcher.
-/// The `.` context reference resolves to `context_id`.
+/// Per-invocation caller identity (constructed per call; `.` resolves to `context_id`).
 #[derive(Debug, Clone)]
 pub struct KjCaller {
     pub principal_id: PrincipalId,
@@ -212,23 +205,14 @@ pub struct KjCaller {
     pub reviewer_id: Option<PrincipalId>,
     pub context_id: Option<ContextId>,
     pub session_id: SessionId,
-    /// True when the caller passed `--confirm` (destructive op confirmed).
+    /// Caller passed `--confirm` (destructive op confirmed).
     pub confirmed: bool,
-    /// Recursion depth from rc lifecycle dispatch. The rc runner increments
-    /// this before invoking nested kj from a script, so an rc-driven
-    /// `kj context create` runs at depth 1, etc. Capped at MAX_RC_DEPTH to
-    /// prevent runaway recursion (see `rc/mod.rs`).
+    /// Recursion depth from rc lifecycle dispatch (capped at MAX_RC_DEPTH in `rc/mod.rs`).
     pub rc_depth: u8,
-    /// True when this caller originates from the rc lifecycle's privileged
-    /// kaish (the trusted control plane that assigns loadouts). Stamped at
-    /// `KjBuiltin` construction by the rc runner — **never** derived from a
-    /// shell var like `KJ_RC_DEPTH` (those are agent-settable, forgeable).
-    /// Gates binding *writes*: only a privileged or `binding_admin` caller may
-    /// widen a loadout; everyone else may only narrow their own.
+    /// Stamped at `KjBuiltin` construction by the rc runner; never read from shell env.
+    /// Gates binding writes so only privileged / `binding_admin` callers widen a loadout.
     pub privileged: bool,
-    /// Lifetime owner for work performed inline by this invocation. Nested rc
-    /// lifecycles inherit a child token so owner cancellation reaches cleanup
-    /// without letting nested work cancel its parent.
+    /// Lifetime owner for inline work; nested rc lifecycles inherit a child token.
     pub cancel: CancellationToken,
 }
 
@@ -238,11 +222,6 @@ impl KjCaller {
         self.reviewer_id = reviewer_id;
         self
     }
-    /// Return the active context or a friendly `KjResult::Err` for subcommands that
-    /// cannot operate without one. Use with `?` inside any dispatch leaf that reads
-    /// `context_id` — the dispatcher's early-return in `dispatch()` normally catches
-    /// this case for non-context subcommands, but per-leaf guards document the
-    /// invariant and keep the type-system honest.
     pub(crate) fn require_context(&self) -> Result<ContextId, KjResult> {
         self.context_id.ok_or_else(|| {
             KjResult::Err(
@@ -253,48 +232,25 @@ impl KjCaller {
     }
 }
 
-// ============================================================================
-// KjResult — command output
-// ============================================================================
-
 /// Result from any kj subcommand.
 #[derive(Debug, Clone)]
 pub enum KjResult {
-    /// Success — exit 0, stdout content.
     Ok {
         message: String,
         content_type: ContentType,
-        /// When true, a human's command and its output stay out of model
-        /// history. A model's own tool call keeps its pair, because the
-        /// model already saw it.
+        /// When true, a human's command and output stay out of model history.
         ephemeral: bool,
-        /// Optional structured data routed into `ExecResult.data` so that
-        /// `for x in $(kj …)` iterates the value and `kaish-last` can read
-        /// it. Conventions:
-        /// - List commands: JSON array of identifier strings (block ids,
-        ///   context labels) so naive iteration prints handles.
-        /// - Inspect/info commands: JSON object with the full record.
-        ///
-        /// Independent of the rendered text — the same call may emit a
-        /// human table and an iteration-friendly array.
+        /// Structured data routed into `ExecResult.data` (JSON array of handles for
+        /// list commands so `for x in $(kj ...)` iterates; JSON object for inspect).
         data: Option<serde_json::Value>,
     },
-    /// Error — exit 1, stderr content.
     Err(String),
-    /// Context switch — carries the resolved ContextId for the caller to act on.
-    /// The dispatcher resolves the target; the caller (KjBuiltin) updates SharedContextId.
+    /// Context switch; caller (`KjBuiltin`) updates `SharedContextId`.
     Switch(ContextId, String),
-    /// Destructive op needs confirmation. `KjBuiltin` converts this to an
-    /// `ExecResult` at code 2 and stamps the gate onto `ExecResult::baggage`
-    /// (`runtime::kj_builtin::latch_result`) — kaish owned this end-to-end
-    /// through 0.13 and deleted its latch in 0.14; the gate is kaijutsu policy
-    /// and survived, the nonce round-trip did not.
+    /// Destructive op needs `--confirm`; `KjBuiltin` maps to exit code 2.
     Latch {
-        /// The kj subcommand path (e.g., "kj context archive").
         command: String,
-        /// The target label/identifier.
         target: String,
-        /// Human-readable summary of what will be affected.
         message: String,
     },
 }
@@ -395,14 +351,7 @@ impl KjResult {
     }
 }
 
-// ============================================================================
-// KjDispatcher — core dispatcher
-// ============================================================================
-
-/// Core dispatcher for kj commands.
-///
-/// Holds Arc refs to shared kernel state. Constructed once per server,
-/// shared across all connections.
+/// Core dispatcher for kj commands, constructed once per server.
 pub struct KjDispatcher {
     audio_keeps: Arc<audio_capture::KeepJobs>,
     drift: SharedDriftRouter,
@@ -410,23 +359,12 @@ pub struct KjDispatcher {
     kernel_db: Arc<parking_lot::Mutex<KernelDb>>,
     kernel_id: KernelId,
     kernel: Arc<Kernel>,
-    /// The live roster's storage half (`crate::roster`) — one per kernel,
-    /// backed by the same `kernel_db`. Held here (not on `Kernel`) because
-    /// `KernelDb` itself lives with the dispatcher, not the kernel.
     roster: Arc<crate::roster::RosterStore>,
-    /// Self-Weak so internal paths (rc lifecycle, hook kaish) can hand
-    /// an `Arc<KjDispatcher>` to `KjBuiltin::new` without forcing every
-    /// call site to thread an Arc through. Set via `set_self_arc` after
-    /// `Arc::new(KjDispatcher::new(...))`.
+    /// Self-Weak so internal paths (rc lifecycle, hook kaish) can construct `KjBuiltin`.
     weak_self: parking_lot::RwLock<Option<std::sync::Weak<KjDispatcher>>>,
-    /// The semantic index installed by the host after connecting its embedding
-    /// service. Contextual shells use it for search and synthesis. `None` means
-    /// the index is unavailable, either unconfigured or unable to initialize.
     semantic_index: parking_lot::RwLock<Option<Arc<kaijutsu_index::SemanticIndex>>>,
-    /// Per-character sliding-window rate limiter for `open` boards.
     board_rate_limiter: Arc<board::BoardRateLimiter>,
     notes_write: tokio::sync::Mutex<()>,
-    /// Per-`(sender, target)` sliding-window rate limiter for `kj ping`.
     ping_rate_limiter: Arc<ping::PingRateLimiter>,
 }
 
@@ -441,18 +379,9 @@ impl KjDispatcher {
         Self::new_with_roster(drift, blocks, kernel_db, kernel, roster)
     }
 
-    /// Same as [`Self::new`] but takes an existing [`crate::roster::RosterStore`]
-    /// instead of constructing one internally. Use this whenever something
-    /// ELSE also needs to observe the same store's generation counter and
-    /// `refreshed_at` boot stamp — most notably a `/run/roster` VFS mount at
-    /// server boot, which is set up before `KjDispatcher` exists (mounts
-    /// freeze before the dispatcher is constructed). Two independently
-    /// constructed `RosterStore`s over the same `kernel_db` would read/write
-    /// the same rows correctly but track SEPARATE generation/boot-freshness
-    /// state, so a caching reader on one side would never see the other
-    /// side's bumps — the exact kind of drift a shared generation stamp
-    /// exists to prevent. `Self::new` remains the right choice for any
-    /// caller that never mounts a roster VFS view (most tests).
+    /// Like [`Self::new`], sharing an existing [`crate::roster::RosterStore`]
+    /// (needed when `/run/roster` is mounted before `KjDispatcher` exists so both
+    /// observe the same generation counter and boot stamp).
     pub fn new_with_roster(
         drift: SharedDriftRouter,
         blocks: SharedBlockStore,
@@ -600,7 +529,9 @@ impl KjDispatcher {
             };
         }
 
-        // Most context/workspace/preset subcommands work without an active context
+        // Verbs that operate globally or take an explicit target without an active context.
+        // Large handler futures are `Box::pin`'d to keep `dispatch`'s stack frame under 8 KB
+        // when re-entered from rc scripts (`dispatch_future_stays_small` pins this).
         if cmd == "context" || cmd == "ctx" {
             return Box::pin(async { self.dispatch_context(&argv[1..], caller).await }).await;
         }
@@ -610,183 +541,107 @@ impl KjDispatcher {
         if cmd == "preset" {
             return self.dispatch_preset(&argv[1..], caller);
         }
-        // Model configuration is SQL-native and kernel-global — `kj backend`
-        // and `kj alias` address rows by name, never a context, so they're
-        // exempt from the active-context gate below (same rationale as
-        // `kj config`, which they replaced for this surface).
         if cmd == "backend" {
             return self.dispatch_backend(&argv[1..], caller).await;
         }
-        // Prices address (backend, model) pairs, never a context.
         if cmd == "price" {
             return self.dispatch_price(&argv[1..], caller).await;
         }
         if cmd == "alias" {
             return self.dispatch_alias(&argv[1..], caller).await;
         }
-        // The embedding model is kernel-global, like a backend.
         if cmd == "embedding" {
             return self.dispatch_embedding(&argv[1..], caller).await;
         }
-        // `kj character` addresses the sheet table by name, never a
-        // context — same exemption rationale as `kj backend`.
         if cmd == "character" {
             return Box::pin(async { self.dispatch_character(&argv[1..], caller).await }).await;
         }
-        // `kj handoff` addresses a character's log by name, never a
-        // context — same exemption rationale as `kj character`.
         if cmd == "handoff" {
             return self.dispatch_handoff(&argv[1..], caller).await;
         }
-        // `kj board` addresses character boards and topics without requiring
-        // an active context; `.` and `.senpai` check `caller.context_id`.
         if cmd == "board" {
             return Box::pin(async { self.dispatch_board(&argv[1..], caller).await }).await;
         }
         if cmd == "cas" {
             return self.dispatch_cas(&argv[1..], caller);
         }
-        // `kj db` operates on the whole kernel database (backup/checkpoint),
-        // not a context — same exemption rationale as `kj cas`.
         if cmd == "db" {
             return self.dispatch_db(&argv[1..], caller);
         }
-        // `kj audio` operates on a host filesystem path (like `kj play`/
-        // `kj cas put`), not a context — same exemption rationale.
         if cmd == "audio" {
             return self.dispatch_audio(&argv[1..], caller).await;
         }
-        // `kj midi` reads the device profile library by name/path, not by
-        // context — same exemption rationale as `kj audio`/`kj config`.
         if cmd == "midi" {
             return self.dispatch_midi(&argv[1..], caller).await;
         }
-        // `kj roster` posts/reads the live roster; identity is stamped from
-        // `caller`, not from an active context — works with or without one
-        // (a human at the shell has no context to require).
         if cmd == "roster" {
             return self.dispatch_roster(&argv[1..], caller).await;
         }
-        // `kj cc` reads Claude Code's own on-disk session registry
-        // (~/.claude/sessions/) — a host-filesystem roster, not a kaijutsu
-        // context — same exemption rationale as `kj audio`/`kj midi`.
-        // `send` additionally blocks on the approval ledger (`kj/gate.rs`),
-        // hence the async dispatch.
         if cmd == "cc" {
             return Box::pin(async { self.dispatch_cc(&argv[1..], caller).await }).await;
         }
-        // `kj ledger` answers approval-ledger asks — it reads the kernel
-        // DB, not a context, and a human must be able to reach it from a
-        // shell with no context joined (that is the point of the gate).
         if cmd == "ledger" {
             return self.dispatch_ledger(&argv[1..], caller).await;
         }
-        // `kj cp` addresses both ends by VFS path, not by context — same
-        // exemption rationale as `kj cas`/`kj vfs`.
         if cmd == "cp" {
             return self.dispatch_cp(&argv[1..], caller).await;
         }
-        // `kj vfs` is a structural read query addressed by VFS path, not by
-        // context — same exemption rationale as `kj cas` get/ls/info.
         if cmd == "vfs" {
             return self.dispatch_vfs(&argv[1..], caller).await;
         }
-        // `kj play` resolves its own target via `--context <ref>` (falling
-        // back to the caller's active context, same as `kj transport`), so
-        // it's exempt from the active-context gate below.
         if cmd == "play" {
             return self.dispatch_play(&argv[1..], caller);
         }
         if cmd == "rc" {
             return self.dispatch_rc(&argv[1..], caller).await;
         }
-        // `kj vi` drives kernel-owned editor sessions by path; the session
-        // binds to whatever block owns the path, so no active context is needed
-        // (same exemption as `kj rc`).
         if cmd == "vi" {
             return self.dispatch_vi(&argv[1..], caller).await;
         }
-        // `kj swap` addresses a recovered file buffer by path, same as
-        // `kj vi`/`kj diff` — no active context needed to look one up.
         if cmd == "swap" {
             return self.dispatch_swap(&argv[1..], caller).await;
         }
         if cmd == "config" {
             return self.dispatch_config(&argv[1..], caller).await;
         }
-        // `kj diff` addresses both sides by VFS path (and, for history, by that
-        // path's own oplog), never by context — same exemption rationale as
-        // `kj vfs`/`kj cp`.
         if cmd == "diff" {
             return self.dispatch_diff(&argv[1..], caller).await;
         }
-        // `kj block` operates by --context ref when given one, so it can
-        // run without an active context.
         if cmd == "block" {
             return self.dispatch_block(&argv[1..], caller);
         }
-        // `kj shadow` names its source with `--context` and defaults to the
-        // active context, like `kj block`.
         if cmd == "shadow" {
             return Box::pin(async { self.dispatch_shadow(&argv[1..], caller).await }).await;
         }
-        // `kj binding` / `kj policy` take an optional <ctx>/<instance> arg and
-        // default to the active context, so rc scripts (which run with an
-        // active context) and external callers both reach them without a
-        // mandatory join.
         if cmd == "binding" {
             return self.dispatch_binding(&argv[1..], caller).await;
         }
         if cmd == "policy" {
             return self.dispatch_policy(&argv[1..], caller).await;
         }
-        // `kj mcp list/reload` is a broker-wide admin surface (external MCP
-        // servers from mcp.toml), not scoped to any context — same
-        // exemption rationale as `kj policy`/`kj config`.
         if cmd == "mcp" {
             return Box::pin(async { self.dispatch_mcp(&argv[1..], caller).await }).await;
         }
-        // `kj hook` administers the broker's hook tables directly
-        // (`Broker::persist_hook_insert`/`persist_hook_delete` + the
-        // in-memory `HookTables`), never through `Broker::call_tool`/
-        // `evaluate_phase` — the recovery path for a self-inflicted
-        // `PreCall Deny("*")` lockout that would otherwise deny
-        // `builtin.hooks`' own admin tools. Broker-wide, not scoped to any context — same
-        // exemption rationale as `kj mcp`/`kj policy`.
+        // Administers hook tables directly (bypasses `Broker::call_tool`) so a
+        // self-inflicted `PreCall Deny("*")` lockout remains recoverable.
         if cmd == "hook" {
             return self.dispatch_hook(&argv[1..], caller).await;
         }
-        // `kj search` accepts --context ref or --all, no active context
-        // required. Same exemption rationale as `kj block`.
         if cmd == "search" {
             return self.dispatch_search(&argv[1..], caller);
         }
-        // `kj doc` operates on the storage layer (all documents, not just
-        // contexts). No active context required — list/create/delete take
-        // explicit ids.
         if cmd == "doc" {
             return self.dispatch_doc(&argv[1..], caller);
         }
-        // `kj attach <ctx>` brings an existing context into the current
-        // session and fires the rc `attach` lifecycle on it. Like
-        // `kj context switch`, the user need not have an active context
-        // to attach to one.
         if cmd == "attach" {
             return Box::pin(async { self.dispatch_attach(&argv[1..], caller).await }).await;
         }
-        // `kj transport <play|pause|stop|tempo|ooda>` controls a context's beat.
-        // Exempt from the active-context gate so `--context <ref>` works from a
-        // session with no joined context (the beat scheduler is global).
         if cmd == "transport" {
             return self.dispatch_transport(&argv[1..], caller).await;
         }
-        // `kj models` is pure discovery against the LLM registry — no context.
         if cmd == "models" {
             return self.dispatch_models(&argv[1..]).await;
         }
-        // `kj kaish primer` composes audience-general kaish guidance
-        // (kaish-help) — no context needed, same exemption rationale as
-        // `kj models`.
         if cmd == "kaish" {
             return self.dispatch_kaish(&argv[1..]);
         }
@@ -825,16 +680,8 @@ impl KjDispatcher {
         house::filter_help(full, has_house, has_senpai)
     }
 
-    /// Whether `caller` holds the `house` capability. A privileged caller
-    /// (the rc lifecycle) holds it, and so does a caller with no joined
-    /// context: house verbs such as `kj ledger` and `kj character` take no
-    /// context so that a person at a bare shell can run them, and a seat that
-    /// is narrowed always has a context. A live root actor, a person, holds
-    /// it in any context: the narrowing is for a seat's model performer, and
-    /// the app, the tui, and the mcp bridge poll the ledger in whatever
-    /// context they are joined to. Otherwise a context with no loadout or an
-    /// empty one is denied, as in [`Self::require_cap`]. A KernelDb read
-    /// failure is an error, never a no.
+    /// Whether `caller` holds `house` (privileged callers, unjoined shells, and
+    /// live root actors hold it in any context; DB read failure returns `Err`).
     fn holds_house(&self, caller: &KjCaller) -> Result<bool, String> {
         self.holds_seat_cap(caller, &crate::mcp::Capability::House)
     }
@@ -926,23 +773,8 @@ impl KjDispatcher {
         &self.kernel
     }
 
-    /// Gate an escalation-relevant `kj` verb on the **caller's** loadout.
-    ///
-    /// `kj` is a kaish builtin that bypasses the broker `call_tool` / facade
-    /// gates entirely, so without this check a context that can merely reach a
-    /// shell could drive turns, fork, merge drift, etc. regardless of its
-    /// binding. This is the third enforcement surface alongside the broker and
-    /// the facade gate, and like them it is **deny-by-default**.
-    ///
-    /// The capability is checked against the caller's *own* context binding —
-    /// the loadout the actor operates under (so a musician's `drive` grant
-    /// gates its OODA tick even when it drives a sibling). The authoritative
-    /// binding is read from `KernelDb` (which `broker.set_binding` always
-    /// writes through), keeping this synchronous so both the sync and async
-    /// dispatch leaves can call it.
-    ///
-    /// Privileged callers (the rc lifecycle's trusted kaish) bypass: the
-    /// control plane assigns and exercises loadouts.
+    /// Gate an escalation-relevant `kj` verb on the caller's `KernelDb` loadout
+    /// (deny-by-default; privileged rc callers bypass).
     pub(crate) fn require_cap(
         &self,
         caller: &KjCaller,
@@ -959,14 +791,7 @@ impl KjDispatcher {
                  this verb requires the '{label}' capability"
             )));
         };
-        // Three outcomes, kept distinct on purpose. The old `.ok().flatten()`
-        // collapsed them: a KernelDb read *failure* became indistinguishable
-        // from an ordinary missing grant, which is the same defect
-        // `Broker::binding_checked` already fixed — this was the remaining
-        // copy. And every denial pointed at `kj binding allow`, a door that is
-        // locked for exactly the caller who lands here:
-        // `binding::authorize_binding_write` refuses widening from any caller
-        // that is neither privileged nor binding-admin.
+        // Keep DB read error, missing/empty loadout, and missing grant distinct.
         match self.kernel_db().lock().get_context_binding(ctx) {
             Err(e) => Err(KjResult::Err(format!(
                 "kj {verb}: denied — authorization unavailable for context {}: {e}. \
@@ -991,16 +816,7 @@ impl KjDispatcher {
         }
     }
 
-    /// "Did this context end up with a usable loadout?" — the outcome question
-    /// `kj context create` reports on and `kj context rebind` gates on.
-    ///
-    /// A missing binding row and a row that grants nothing answer the same: no.
-    /// That is deliberate. Keying on *which rc script failed* instead would
-    /// hard-code rc layout into the kernel and would miss the second case — a
-    /// binding step that ran to completion and bound nothing.
-    ///
-    /// A DB read failure is an error, never a `false`: "we could not tell" and
-    /// "it has none" are different answers and callers must not conflate them.
+    /// Whether `ctx` has a non-empty binding row (DB fault returns `Err`).
     pub(crate) fn has_usable_loadout(&self, ctx: ContextId) -> Result<bool, String> {
         self.kernel_db()
             .lock()
@@ -1285,16 +1101,7 @@ impl KjDispatcher {
     }
 }
 
-/// The denial a context with no usable loadout gets — the state an rc `create`
-/// lifecycle leaves behind when its binding step fails (or succeeds without
-/// binding anything). Such a context is inert: deny-by-default grants it
-/// nothing, and it cannot widen itself.
-///
-/// It is *not* locked in, and the point of this message is to say so. Reading
-/// and navigation stay ungated by design (`kj/context.rs`), so the escape is
-/// always available and the Error blocks explaining the failure are always
-/// readable in place. Before this existed the exit was oral tradition and the
-/// denial pointed at `kj binding allow`, which this caller can never use.
+/// Denial message for an unbound context (cannot widen itself; points at ungated exits).
 fn unbound_denial(verb: &str, ctx: ContextId, state: &str, label: &str) -> KjResult {
     KjResult::Err(format!(
         "kj {verb}: denied — context {ctx_short} {state}: its rc create lifecycle \
@@ -1308,22 +1115,14 @@ fn unbound_denial(verb: &str, ctx: ContextId, state: &str, label: &str) -> KjRes
     ))
 }
 
-/// Render the auto-generated clap help text for a parser without going
-/// through `try_parse_from`. Used by the clap-migrated subcommands when argv
-/// is empty so we return the command's full help instead of clap's parse-error
-/// for a missing subcommand. Shared across `kj` subcommand modules.
+/// Render clap help text for a parser when `argv` is empty.
 pub(crate) fn clap_help_for<T: clap::CommandFactory>() -> KjResult {
     let mut cmd = T::command();
     KjResult::ok_ephemeral(cmd.render_help().to_string(), ContentType::Plain)
 }
 
-/// Compose the full `kj` clap `Command` tree from every subcommand's derived
-/// `*Args`. Used **only** for schema reflection (`KjBuiltin::schema`) — routing
-/// stays in `dispatch`. The single-source guarantee holds at the leaf level
-/// because each `dispatch_*` parses the same `*Args`. The top-level name/alias
-/// list below must mirror `dispatch`'s match arms (see
-/// docs/monday-clap-upgrades.md §2.1). Aliases (`ctx`, `ws`) ride on the
-/// respective `*Args` as `visible_alias` so kaish's leaf-walker matches them.
+/// Compose the full `kj` clap `Command` tree for schema reflection (`KjBuiltin::schema`);
+/// routing stays in `dispatch`.
 pub fn kj_command() -> clap::Command {
     effect::cached_kj_args_command()
 }
@@ -1512,16 +1311,8 @@ pub(crate) mod test_helpers {
         KjDispatcher::new(drift, blocks, kernel_db, kernel)
     }
 
-    /// A dispatcher whose four config trees (`/config/rc`, `/config/kernel`,
-    /// `/config/client`, `/config/midi`) are ordinary host directories
-    /// (`LocalBackend`), each seeded from its embedded defaults — the
-    /// production wiring (`docs/config-namespace.md`). Use this for `kj rc` /
-    /// `kj config` / `kj midi` / lifecycle tests that must exercise the real
-    /// mount end-to-end, not just the backend-agnostic kj layer.
-    ///
-    /// Like `test_dispatcher`, this journals accepted block mutations in the
-    /// kernel database. Its additional mounts exercise the production config
-    /// namespace; host execution remains denied unless explicitly enabled.
+    /// A dispatcher whose `/config/rc`, `/config/kernel`, `/config/client`, `/config/midi`,
+    /// `/run/midi`, and `/run/roster` mounts are backed by seeded `LocalBackend` dirs.
     pub async fn test_dispatcher_rc() -> KjDispatcher {
         test_dispatcher_rc_configured(false).await
     }
@@ -1556,8 +1347,6 @@ pub(crate) mod test_helpers {
         std::fs::create_dir_all(&rc_dir).expect("create rc dir");
         seed_test_rc(&rc_dir, host_exec);
         kernel.mount(RC_ROOT, crate::vfs::LocalBackend::new(&rc_dir)).await;
-        // Config files live on the same host-directory shape at /config/kernel
-        // — seed it too so `kj config` tests exercise the real path.
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).expect("create config dir");
         crate::config_seed::seed_entries_into_dir(
@@ -1567,9 +1356,6 @@ pub(crate) mod test_helpers {
         )
         .expect("seed config into the tree");
         kernel.mount(CONFIG_ROOT, crate::vfs::LocalBackend::new(&config_dir)).await;
-        // Per-client config lives on the same host-directory shape at
-        // /config/client (mirrors production's mount trio) — seed and mount
-        // it too so `kj config list` tests exercise the real path.
         let client_dir = root.join("client");
         std::fs::create_dir_all(&client_dir).expect("create client dir");
         crate::config_seed::seed_entries_into_dir(
@@ -1579,9 +1365,6 @@ pub(crate) mod test_helpers {
         )
         .expect("seed client config into the tree");
         kernel.mount(CLIENT_ROOT, crate::vfs::LocalBackend::new(&client_dir)).await;
-        // MIDI device profiles live on the same host-directory shape at
-        // /config/midi (docs/midi-next.md "Storage and identity") — seed and
-        // mount it too so `kj midi list/show` tests exercise the real path.
         let midi_dir = root.join("midi");
         std::fs::create_dir_all(&midi_dir).expect("create midi dir");
         crate::config_seed::seed_entries_into_dir(
@@ -1591,17 +1374,10 @@ pub(crate) mod test_helpers {
         )
         .expect("seed midi devices into the tree");
         kernel.mount(MIDI_ROOT, crate::vfs::LocalBackend::new(&midi_dir)).await;
-        // The ephemeral, sink-fed presence view over the same kernel's store
-        // (docs/midi-next.md "Presence is sink-fed") — mounted here too so
-        // `kj midi list`'s presence column reads the real `/run/midi` path.
         let presence_fs =
             crate::midi_presence::MidiPresenceFs::new(kernel.midi_presence().clone());
         kernel.mount(MIDI_RUN_ROOT, presence_fs).await;
-        // The live roster's read-only view, over the SAME `RosterStore`
-        // instance `KjDispatcher` uses (`new_with_roster` — see its doc for
-        // why a second, independently-constructed store would be a bug) so
-        // `kj roster status`/`list` and `/run/roster` tests observe one
-        // shared generation counter, matching production wiring.
+        // Share one RosterStore with KjDispatcher so `/run/roster` observes the same generation counter.
         let roster = std::sync::Arc::new(crate::roster::RosterStore::new(kernel_db.clone()));
         kernel
             .mount(kaijutsu_types::paths::ROSTER_RUN_ROOT, crate::vfs::RosterFs::new(roster.clone()))
@@ -1852,12 +1628,7 @@ pub(crate) mod test_helpers {
         }
     }
 
-    /// Give `caller`'s actor a live character sheet if it has none, so it may
-    /// `kj context create` (`docs/senpai-kohai.md`, "Creating, forking, rotating").
-    ///
-    /// A caller's registered context that has no context character gets one
-    /// of the actor, so the caller's `kj context create` has a context to answer
-    /// to.
+    /// Give `caller`'s actor a live character sheet if it has none so it may `kj context create`.
     pub fn give_character(dispatcher: &KjDispatcher, caller: &KjCaller) {
         let db = dispatcher.kernel_db().lock();
         if db.get_character(caller.actor_id).unwrap().is_none() {
@@ -1874,10 +1645,7 @@ pub(crate) mod test_helpers {
         }
     }
 
-    /// A confirmed caller acting as a new live character that performs
-    /// `context`, so it holds the senpai of every kohai of `context` and has
-    /// authority over them (`docs/senpai-kohai.md`, "Authority"). Contexts
-    /// already registered under `context` become its kohai.
+    /// A confirmed caller acting as a new live character performing `context`.
     pub fn confirmed_holder_caller(dispatcher: &KjDispatcher, context: ContextId) -> KjCaller {
         let caller = confirmed_caller(context);
         let db = dispatcher.kernel_db().lock();
@@ -2612,14 +2380,6 @@ mod house_verb_tests {
         }
     }
 
-    /// The worker narrowing applies to the seat's model performer, not to a
-    /// person: a live root character acting in a worker context keeps the
-    /// house verbs, since the app, the tui, and the mcp bridge poll the
-    /// ledger in whatever context they are joined to. A model character in
-    /// the same context is refused.
-    ///
-    /// Falsified by a check that reads only the context's loadout: the
-    /// person's `kj ledger list` is refused.
     #[tokio::test]
     async fn a_person_in_a_worker_seat_keeps_house_verbs() {
         let d = test_dispatcher().await;

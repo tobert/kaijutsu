@@ -1,19 +1,8 @@
-//! Translate kaijutsu [`Message`]s, tools, and effort into council v2
-//! messages and tools (gogi's `docs/council-api.md`).
+//! Translate kaijutsu [`Message`]s, tools, and effort into council v2 messages and tools.
 //!
-//! - The system prompt is one `system` message, first. A kernel instruction
-//!   later in the history is a `system` message at its point, which the
-//!   server renders as its own system turn.
-//! - Results go back as `tool` messages in the order of the calls they
-//!   answer, each naming its call's id, and a failed result is marked with
-//!   `is_error`. A history whose results do not answer exactly the
-//!   preceding calls is refused.
-//! - `Reasoning` blocks go back as `reasoning`; the template decides what to
-//!   keep.
-//! - A media part (image, audio, or video) the served model reads goes as an
-//!   object part, in place among the message's text, named by the object id
-//!   [`Objects`] gives it. Any other media part becomes a visible marker that
-//!   says why it was left out.
+//! System prompts and later kernel instructions become `system` messages; tool results answer
+//! calls in order by id; `Reasoning` becomes `reasoning`; media readable by the model goes as
+//! object parts via [`Objects`], otherwise a visible placeholder marker.
 
 use std::collections::HashMap;
 
@@ -55,16 +44,8 @@ pub(super) fn tools(tools: &[ToolDefinition]) -> LlmResult<Vec<CouncilTool>> {
         .collect()
 }
 
-/// The system prompt and history as council v2 messages
-/// (gogi's `docs/council-api.md`, "Contexts"), with snapshot boundaries.
-///
-/// Calls keep the kernel's ids, and each result names the call it answers.
-/// An assistant message leaves out empty text. `snap` marks the system
-/// message, the last of each run of tool results, and the message that ends
-/// each user turn: the last message before an assistant message, and the
-/// last message of all. A later system message is marked as a user message
-/// is. A flag depends only on the messages up to the next
-/// assistant message, so a later turn never moves an earlier boundary.
+/// Convert the system prompt and history into council v2 messages with snapshot boundaries (`snap`
+/// marks the system message, the last tool result of each run, and the end of each user turn).
 pub(super) fn messages(system: Option<&str>, history: &[Message], objects: &Objects) -> LlmResult<Vec<CouncilMessage>> {
     let mut out: Vec<CouncilMessage> = walk(system, history, objects)?
         .into_iter()

@@ -1,66 +1,9 @@
 //! Anthropic SSE → kaijutsu [`StreamEvent`] state machine.
 //!
-//! The kernel block writer in `kaijutsu-server` needs bracketed
-//! `*Start` / `*Delta` / `*End` events for each text/thinking block,
-//! atomic `ToolUse { id, name, input }` events for tool calls (input
-//! assembled across `input_json_delta` partials), and a terminal
-//! `Done` / `Error`. Anthropic's wire shape is similar but not
-//! identical — this module bridges the gap.
-//!
-//! ```text
-//! Anthropic SSE                               kaijutsu StreamEvent
-//! ─────────────                               ────────────────────
-//! message_start                               (capture usage, no emit)
-//! content_block_start (text)                  TextStart
-//! content_block_delta (text_delta)            TextDelta
-//! content_block_stop                          TextEnd
-//! content_block_start (thinking)              ThinkingStart
-//! content_block_delta (thinking_delta)        ThinkingDelta
-//! content_block_delta (signature_delta)       (buffered, attached to Reasoning later)
-//! content_block_stop                          ThinkingEnd
-//! content_block_start (tool_use)              (buffer id, name; collect partials)
-//! content_block_delta (input_json_delta)      (append partial_json)
-//! content_block_stop                          ToolUse { id, name, input }
-//! content_block_start (redacted_thinking)     ThinkingStart (data kept for ThinkingEnd)
-//! content_block_stop                          ThinkingEnd { signature: redacted marker }
-//! message_delta                               (capture stop_reason + usage, no emit)
-//! message_stop                                (close open blocks), Done or Error
-//! error                                       Error(StreamError, kind by the error type)
-//! ping, unknown event names                   (no emit)
-//! ```
-//!
-//! `message_stop` ends in `Done` for the stop reasons that complete a reply
-//! (`end_turn`, `stop_sequence`, `tool_use`, `max_tokens`, `refusal`; the
-//! reason rides on `Done`). It ends in `Error` for a reply that did not
-//! complete: `pause_turn` (a server-tool loop this client does not run),
-//! `model_context_window_exceeded` (the reply is truncated by the window),
-//! a missing reason, and any reason this client does not know; the kind is
-//! [`StreamErrorKind::Truncated`] holding the reason. That `Error` carries the
-//! usage the call reported, which was still spent.
-//!
-//! After an `Error` the machine emits nothing more: no `Done` follows a
-//! failure. Every `Error` carries the usage the provider reported before it,
-//! because the failed call still spent it.
-//!
-//! The Messages API returns a redacted thinking block as opaque `data` that
-//! must go back unchanged. `StreamEvent::ThinkingEnd` has one string for it,
-//! so the block's `data` rides there behind [`REDACTED_THINKING_PREFIX`];
-//! [`super::build`] turns it back into a `redacted_thinking` block for the
-//! Anthropic dialect only. A real signature is base64 and holds neither `:`
-//! nor `-`, so the marker cannot collide with one.
-//!
-//! A block's opening event can already carry content: text, thinking, or a
-//! tool call's whole input. The machine emits it as the first delta, and a
-//! tool call whose deltas never come takes the input from the opening event.
-//!
-//! Signature bytes from `signature_delta` accumulate across deltas
-//! (Anthropic emits one in practice, but the `delta` suffix on the
-//! event name suggests they reserve the right to split it) and emit
-//! on `content_block_stop` as part of [`StreamEvent::ThinkingEnd`].
-//! The server-side block writer captures the signature into
-//! [`crate::llm::ContentBlock::Reasoning`] on the assistant message,
-//! so the next agentic-loop iteration echoes the reasoning chain back
-//! with its verifying signature.
+//! Brackets content blocks (`*Start` / `*Delta` / `*End`), assembles `ToolUse`
+//! JSON across `input_json_delta` partials, and terminates on `Done` or `Error`
+//! (carrying reported usage on both). Redacted thinking data rides behind
+//! [`REDACTED_THINKING_PREFIX`].
 
 use std::collections::HashMap;
 

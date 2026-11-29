@@ -1,35 +1,11 @@
-//! DeepSeek (OpenAI-compatible) chat-completions native types.
+//! OpenAI-compatible chat-completions wire types (with DeepSeek V4 extensions).
 //!
-//! Wire shapes matching <https://api-docs.deepseek.com/api/create-chat-completion>.
-//! DeepSeek speaks the OpenAI chat-completions dialect with two
-//! provider-specific extensions we care about:
-//!
-//! - **`reasoning_content`** on assistant deltas / messages — the
-//!   chain-of-thought for thinking-mode models (V4 thinks by default).
-//!   It streams *before* `content`. The V4 multi-turn contract
-//!   (<https://api-docs.deepseek.com/guides/thinking_mode>): for an
-//!   assistant turn that **performs tool calls**, its `reasoning_content`
-//!   MUST be echoed back on every subsequent request or DeepSeek returns
-//!   HTTP 400; on a turn with no tool call it is ignored if sent. Because
-//!   the API checks only presence (not authenticity), [`super::build`]
-//!   emits `reasoning_content` on every assistant message — the real
-//!   chain-of-thought when we have it, an empty string as a fallback when
-//!   we don't (tool-only or cross-provider history). An earlier model
-//!   generation 400'd on *any* echoed reasoning; that rule inverted in V4.
-//! - **cache accounting** in `usage`: `prompt_cache_hit_tokens` /
-//!   `prompt_cache_miss_tokens` (DeepSeek caches automatically — no
-//!   `cache_control` knob) and `completion_tokens_details.reasoning_tokens`.
-//!
-//! Unlike Anthropic's bracketed content blocks, OpenAI-style SSE does
-//! not delimit blocks — the [`super::stream`] state machine synthesizes
-//! the `*Start` / `*End` brackets kaijutsu's block writer expects from
-//! *which* delta field is populated.
+//! DeepSeek V4 requires `reasoning_content` to be echoed back on assistant turns that made tool
+//! calls (HTTP 400 otherwise), and reports `prompt_cache_*` + `reasoning_tokens` in `usage`.
 
 use serde::{Deserialize, Serialize};
 
-// ============================================================================
 // Request types (POST /chat/completions body)
-// ============================================================================
 
 /// Top-level POST body for `/chat/completions`.
 #[derive(Debug, Clone, Serialize)]
@@ -296,9 +272,7 @@ pub enum ToolChoice {
     Required,
 }
 
-// ============================================================================
 // Streaming response types (text/event-stream chunks)
-// ============================================================================
 
 /// One `chat.completion.chunk` SSE data payload.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -368,9 +342,7 @@ pub struct FunctionChunk {
     pub arguments: Option<String>,
 }
 
-// ============================================================================
 // Usage + error
-// ============================================================================
 
 /// Token usage payload, reported once on the trailing chunk. `prompt_cache_*` and
 /// `reasoning_tokens` are DeepSeek-specific and default to 0 elsewhere.
@@ -464,10 +436,6 @@ pub struct ApiErrorBody {
     #[serde(rename = "type", default)]
     pub kind: Option<String>,
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {

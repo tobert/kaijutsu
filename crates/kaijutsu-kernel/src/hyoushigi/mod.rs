@@ -1,13 +1,7 @@
-//! Kernel-side hyoushigi integration: the per-context timeline registry and the
-//! production resolvers that crystallize content into the block log.
+//! Kernel-side hyoushigi integration: timeline ownership, resolvers, and
+//! write-barrier materialization into the block log and CAS.
 //!
-//! `kaijutsu-hyoushigi` is the runtime-agnostic engine (the `Timeline`, the
-//! speculate→commit-or-squash→fallback loop). This
-//! module is where the kernel *owns* those timelines, registers real
-//! [`Resolver`](kaijutsu_hyoushigi::Resolver)s onto them, and bridges committed
-//! cells into the kernel block log + CAS. The wall-clock timer that drives the
-//! beat lives one layer out, in `kaijutsu-server` (see its `beat` module), so
-//! this crate stays free of any interval-timer runtime.
+//! The wall-clock timer that drives the beat lives in `kaijutsu-server`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,35 +24,23 @@ use resolver::CasCommitResolver;
 
 use crate::flows::BlockFlow;
 
-// Re-export the hyoushigi cell primitives the server's beat scheduler needs to
-// reconstruct a track's committed log — so `kaijutsu-server` reaches
-// them through this façade like the rest of the beat types, not a direct dep.
+// Re-exported for `kaijutsu-server`'s beat scheduler.
 pub use kaijutsu_hyoushigi::{Body, Cell, ContentRef, ResolverId, Span, TickClock, WorkStatus};
 
 use crate::block_store::SharedBlockStore;
 use crate::kernel::Kernel;
 
-/// A track's musical clock knobs: the wall-clock period of one beat and how many
-/// beats make one phrase. **Track-level** — these are properties of the *clock
-/// domain* (the track owns the tempo + phrase length), not of any one context.
-/// How often a given context is *woken* on top of this clock is the per-context
-/// [`Attachment::wakeup`] divisor, which subsumed the old `ooda_every` field
-/// (see `docs/tracks.md`, "The track entity").
+/// Track-level musical clock parameters (tempo period and phrase length).
 #[derive(Debug, Clone, Copy)]
 pub struct BeatPolicy {
-    /// Wall-clock duration of one beat (e.g. a quarter note).
+    /// Wall-clock duration of one beat.
     pub period: Duration,
-    /// Beats per phrase — the kernel's only musical chunking unit above the beat
-    /// (phrases, not bars; bars live in ABC content and human-facing edges,
-    /// translated at the edge). Plain `u64` for now; the field shape is documented
-    /// open to per-phrase counts (irregular phrases) later.
+    /// Beats per phrase.
     pub beats_per_phrase: u64,
 }
 
 impl BeatPolicy {
-    /// A quarter-note beat at 120 BPM, with 32-beat phrases (8 bars of 4/4).
-    /// Musician tick rc admits a turn for the next phrase boundary before it
-    /// runs. Wakeup cadence belongs to `Attachment::musician_default`.
+    /// 120 BPM quarter-note beat with 32-beat phrases (8 bars of 4/4).
     pub fn musician_default() -> Self {
         Self {
             period: Duration::from_millis(500),
@@ -66,14 +48,11 @@ impl BeatPolicy {
         }
     }
 
-    /// Whether `beat_count` lands on a phrase boundary. A zero `beats_per_phrase`
-    /// has no boundaries (defensive: never `% 0`).
     pub fn is_phrase_boundary(&self, beat_count: u64) -> bool {
         self.beats_per_phrase > 0 && beat_count.is_multiple_of(self.beats_per_phrase)
     }
 
-    /// The wall-clock binding derived from the beat period: one logical tick per
-    /// beat, so a materialized cell's tick coordinate reads as its beat index.
+    /// TickClock scaled so one logical tick equals one beat.
     pub fn clock(&self) -> kaijutsu_hyoushigi::TickClock {
         kaijutsu_hyoushigi::TickClock {
             ticks_per_sec: 1.0 / self.period.as_secs_f64(),
@@ -83,11 +62,7 @@ impl BeatPolicy {
     }
 }
 
-/// A divisor on a counter: "every `every` of them." Reused for two cadences that
-/// ride a track's beat — the [`Attachment::wakeup`] divisor (counted in **beats**)
-/// and the [`Attachment::rotate`] page-turn (counted in **phrases**) — with the
-/// unit documented at each field, not on the type. A zero divisor never fires
-/// (defensive: no `% 0`).
+/// Divisor on a beat or phrase counter (`0` never fires).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cadence {
     pub every: u64,
@@ -98,49 +73,27 @@ impl Cadence {
         Self { every }
     }
 
-    /// Whether `count` lands on a boundary of this cadence. The caller supplies
-    /// the right counter — `beat_count` for a wakeup, `phrase` for a rotate.
     pub fn is_due(&self, count: u64) -> bool {
         self.every > 0 && count.is_multiple_of(self.every)
     }
 }
 
-/// How a track beats *one* attached context — the binding the **context** drives
-/// (entity #3 in `docs/tracks.md`: the context binds itself; the track holds the
-/// passive set). It travels with a fork: the child inherits the binding and
-/// re-binds (re-announces) to the same track on the way up, so the track never
-/// has to watch context lifecycles.
+/// Per-context binding to a track (inherited across forks so children re-bind).
 #[derive(Debug, Clone, Copy)]
 pub struct Attachment {
-    /// How often this context is woken to run its **tick rc behaviour** — its own
-    /// divisor on the track's beat (in beats). Subsumes the old per-context
-    /// `ooda_every`. The track's *per-beat materialize* is independent of this;
-    /// `wakeup` gates only the rc fire.
+    /// Wakeup cadence in beats for the context's `tick` rc hook.
     pub wakeup: Cadence,
-    /// Self-fork page-turn cadence, in **phrases**; `None` = never auto-rotate. A
-    /// non-rotating attachment (interactive / observer / probe) is first-class.
-    /// At a phrase horizon where the cadence is due, the scheduler retires this
-    /// context (synchronous detach) and fires the `rotate` rc — the page-turn.
+    /// Self-fork rotation cadence in phrases (`None` disables auto-rotation).
     pub rotate: Option<Cadence>,
-    /// Whether the OODA loop is armed: the `tick` rc fires only when the track's
-    /// clock is playing *and* this is `true`. Armed/disarmed via `SetOoda`,
-    /// independent of the clock (a `Stop` no longer disarms it).
+    /// Whether the `tick` rc fires while the track's clock is playing.
     pub ooda_armed: bool,
-    /// Per-attachment monotonic wakeup counter → `KJ_PULSE`, the *reliable*
-    /// ordering key (unlike `KJ_TICK`, which can repeat or freeze off-beat).
-    /// Starts at 0, increments once per wakeup fire.
+    /// Monotonic per-attachment wakeup counter (`KJ_PULSE`).
     pub pulse: u64,
 }
 
 impl Attachment {
-    /// The musician default ride: woken (OODA) **once per phrase** (32 beats ≈ 16 s
-    /// at the default tempo), so phrases compose **back-to-back** and tile the line
-    /// continuously — each turn fills the next phrase window while the current one
-    /// plays (the schedule lead is one phrase). No auto-rotation until rc opts in,
-    /// OODA **armed** (a created musician is ready to think; the *clock* is what
-    /// starts stopped, not the arm). Pulse starts at 0. (Was 128 beats / 8 phrases —
-    /// that composed once a minute, leaving long rests; dialed to one phrase so the
-    /// score is gapless without hammering the producer — see `BeatPolicy::musician_default`.)
+    /// Wakeup once per 32-beat phrase so phrases tile back-to-back; OODA armed,
+    /// clock starts stopped.
     pub fn musician_default() -> Self {
         Self {
             wakeup: Cadence::new(32),
@@ -151,224 +104,113 @@ impl Attachment {
     }
 }
 
-/// A command to the beat scheduler — the transport control surface. Defined
-/// here (kernel-side) so the rc lifecycle and the `kj transport` verb can name
-/// and send it; the scheduler that consumes it lives in `kaijutsu-server`. The
-/// kernel holds the ingress `Sender`; the server owns the loop.
+/// Transport commands sent to `kaijutsu-server`'s beat scheduler.
 ///
-/// **The clock lives on the track now** (`docs/tracks.md`, "The track entity"). Clock-domain
-/// ops (`Play`/`Pause`/`Stop`/`SetTempo`) name a [`TrackId`]; per-context ops
-/// (`SetOoda`/`SetRotate`) name the track *and* the context. A context joins a
-/// track with `Attach` and leaves with `Detach`.
-///
-/// Two switches: the track's **clock** (`Play`/`Pause`/`Stop`) and each
-/// attachment's **OODA-arm** (`SetOoda`). The `tick` verb fires only when the
-/// clock is playing *and* the attachment's OODA is armed. The track tick is
-/// **event-counted**: the playhead advances one step per beat *while playing*, so
-/// a pause freezes musical time and a resume picks up at +1 — no wall-clock
-/// catch-up. That lets the kernel stay alive 24×7 while a track goes quiescent at
-/// zero cost (no heap entry).
+/// The track tick is event-counted (advances only while playing, freezing on pause).
 #[derive(Debug, Clone)]
 pub enum BeatCommand {
-    /// Bind a context to a track — the context announces itself (entity #3). If
-    /// the track doesn't exist yet it is **created stopped** (no surprise token
-    /// spend) seeded from `policy`; if it already exists, `policy` is ignored (the
-    /// track owns its own clock) and this just registers/updates the context's
-    /// [`Attachment`]. Sent on musician create/fork and on a rotation page-turn
-    /// (the child re-binds to the same track).
+    /// Bind a context to a track, creating the track stopped with `policy` if absent.
     Attach {
         track: TrackId,
         context_id: ContextId,
         attachment: Attachment,
-        /// Clock to seed the track with *iff* it doesn't exist yet. Ignored for a
-        /// track that's already live.
+        /// Initial clock policy used only when creating a new track.
         policy: BeatPolicy,
     },
-    /// Unbind a context from a track. Used by rotation's parent-side (the retiring
-    /// page) and by archive. The track persists with its remaining attachments;
-    /// pruning an empty track is a separate, deferred policy. Folds in the old
-    /// `Disarm` (drop the context's timeline + beat state).
+    /// Unbind a context from a track (the track persists).
     Detach { track: TrackId, context_id: ContextId },
-    /// Start the track's clock — the playhead advances one beat per period; each
-    /// attached context whose `wakeup` is due (and OODA-armed) fires its `tick`.
-    /// Rotation resumes. Names the **track**.
+    /// Start the track's clock.
     Play(TrackId),
-    /// Hold the track's clock — the playhead freezes; a later `Play` resumes at
-    /// +1. Per-attachment OODA arm + rotate cadence are preserved.
+    /// Pause the track's clock, preserving playhead and attachment state.
     Pause(TrackId),
-    /// Stop the track's clock (MIDI idiom: `stop` = stop the clock). Rotation is
-    /// *suspended/remembered*, not cleared; per-attachment OODA arm is untouched
-    /// (re-arm with `SetOoda`). Names the **track**.
+    /// Stop the track's clock, suspending rotation while keeping OODA arm state.
     Stop(TrackId),
-    /// Set the track's beat period (tempo). Names the **track**.
+    /// Set the track's beat period.
     SetTempo { track: TrackId, period: Duration },
-    /// Arm or disarm one attached context's OODA loop, without touching the clock.
+    /// Arm or disarm one attached context's OODA loop.
     SetOoda { track: TrackId, context_id: ContextId, armed: bool },
-    /// Set (or clear, with `None`) one attached context's self-fork rotate cadence
-    /// (in phrases). At every phrase horizon where the cadence is due the scheduler
-    /// retires the context (synchronous detach) and fires the `rotate` rc — the
-    /// page-turn. The horizon decision lives in the scheduler (Rust), not the rc,
-    /// so the detach is synchronous with the beat clock and can't race a stray tick;
-    /// the rotate *action* (fork + re-bind child) stays rc. `Some(Cadence{every:0})`
-    /// is treated as `None`.
+    /// Set or clear an attached context's self-fork rotation cadence (in phrases).
+    /// `Some(Cadence { every: 0 })` is treated as `None`.
     SetRotate { track: TrackId, context_id: ContextId, every: Option<Cadence> },
-    /// Switch the track's beat driver (`docs/midi.md` M3): the local system
-    /// clock, or the drift-modeled clock slaved to an observed external
-    /// master's estimate stream. The current period carries over; a modeled
-    /// clock free-runs at it until the first reference arrives.
+    /// Switch the track's beat driver (`System` or `Modeled`).
     SetClock { track: TrackId, kind: ClockKind },
-    /// Delete a track — a **rename-aside tombstone**, not a hard delete
-    /// (`docs/tracks.md` Transport). Sent only by `kj transport delete --track
-    /// <name>`, which requires the track name EXPLICITLY (never resolved from
-    /// the caller's own attachment — deletion must never hit a track you merely
-    /// happen to be on). The scheduler stops the clock, detaches every attached
-    /// context through the same path `Detach` uses (so playhead persistence and
-    /// per-attachment cleanup match exactly), tears down the track's live
-    /// `Timeline`, drops the in-memory `TrackState` (hiding it from
-    /// `listTracks`), and finally renames the persisted row aside + stamps
-    /// `deleted_at` (`KernelDb::tombstone_track`). The **score context is
-    /// untouched** — it's the durable recovery payload; recovery is
-    /// sqlite-only by decision (documented in the `delete` subcommand's long
-    /// help and `docs/tracks.md`). `Ok(Some(tombstone_name))` on success;
-    /// `Err` when the track doesn't exist.
+    /// Tombstone-delete a track by name; preserves its score context for recovery.
     Delete { track: TrackId },
 }
 
-/// Which driver beats a track (the `clock_kind` persisted discriminator's
-/// wire face — `docs/tracks.md`, "Clock sources", `docs/midi.md` M3).
+/// Which clock driver advances a track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClockKind {
-    /// One local timer at a fixed tempo.
+    /// Local timer at a fixed tempo.
     System,
-    /// Phase-locked to low-rate `{beat, tempo}` references from an edge
-    /// observer ("distribute tempo, not pulses").
+    /// Phase-locked to external `{beat, tempo}` clock estimates.
     Modeled,
 }
 
-/// What the scheduler reports back for a transport command: `Ok(None)` when it
-/// was applied cleanly, `Ok(Some(detail))` when it was applied AND carries a
-/// success detail the caller couldn't otherwise learn (today: `Delete`'s
-/// tombstone name — the scheduler is the one place that knows it, since it
-/// computed it inside the same DB transaction), `Err(reason)` when it was a
-/// no-op (e.g. the context isn't armed). Lets `kj transport` report what
-/// actually happened instead of blindly claiming success after a fire-and-
-/// forget send — the scheduler owns the `tracks` map, so it is the single
-/// source of truth.
+/// Outcome of a [`BeatCommand`]: `Ok(Some(detail))` carries a command-specific
+/// detail (e.g. `Delete`'s tombstone name).
 pub type BeatAck = Result<Option<String>, String>;
 
-/// Live state of one track, read from the scheduler's **in-memory** truth —
-/// the wire answer to "what tracks exist and what are they doing." The
-/// persisted `tracks` row is NOT this: its playhead lags (written only on
-/// transport transitions), so anything wire-facing must come through here.
+/// Live in-memory snapshot of a track from the beat scheduler.
 #[derive(Debug, Clone)]
 pub struct TrackSnapshot {
     pub id: TrackId,
-    /// The track's durable score container (a real, browsable context).
+    /// Durable score context for this track.
     pub score_context: ContextId,
-    /// Transport: whether the clock is rolling.
     pub playing: bool,
-    /// Musical time (event-counted; freezes on pause). `i64` to match
-    /// `Tick::get()`; forward-only from 0 in practice.
+    /// Event-counted musical time (freezes on pause).
     pub playhead: i64,
-    /// Effective beat period (the tempo knob).
     pub period: Duration,
     pub beats_per_phrase: u64,
-    /// Beats elapsed while playing (resets on kernel restart — the documented
-    /// `KJ_PULSE`/`beat_count` contract).
+    /// Beats elapsed while playing (resets on kernel restart).
     pub beat_count: u64,
-    /// Wall clock (ns) of the most recent beat; 0 = never fired.
+    /// Wall clock (ns) of the most recent beat, or 0 if not yet fired.
     pub last_epoch_ns: u64,
-    /// The clock driver discriminator (`"system"` today, `"modeled"` at M3).
     pub clock_kind: String,
-    /// Contexts currently bound to this track.
     pub attached: Vec<ContextId>,
 }
 
-/// One message into the beat scheduler: a transport **command** (with an
-/// optional truthful-outcome reply) or a read-only **snapshot query** (the
-/// `listTracks` wire surface). Not `Clone` (a `oneshot::Sender` isn't) — and
-/// nothing clones it.
+/// Message into the beat scheduler.
 #[derive(Debug)]
 pub enum BeatRequest {
-    /// Apply a [`BeatCommand`]. Fire-and-forget callers leave `reply` `None`;
-    /// `kj transport` attaches a `oneshot` and awaits the [`BeatAck`] so its
-    /// report reflects the scheduler's actual action.
     Command {
         command: BeatCommand,
         reply: Option<tokio::sync::oneshot::Sender<BeatAck>>,
     },
-    /// Snapshot every track's live state. Purely a read — the scheduler
-    /// answers synchronously from its in-memory `TrackState` map and replies
-    /// before yielding (same no-await contract as command handling).
     Snapshot {
         reply: tokio::sync::oneshot::Sender<Vec<TrackSnapshot>>,
     },
-    /// One clock reference from an edge observer (`docs/midi.md` M3): the
-    /// master's beat coordinate + tempo, stamped with the observer's
-    /// wallclock. Fire-and-forget (a ~2 Hz stream; a dropped reference is
-    /// just jitter the model rides out). The scheduler resolves the sending
-    /// context's track and, when that track's clock is `Modeled`, applies
-    /// the estimate; references at a system-clock track are ignored at
-    /// debug (ambient sense without slaving is legal).
+    /// External clock reference (`beat`, `tempo_bps`) at observer wallclock `epoch_ns`.
     ClockEstimate {
         context_id: ContextId,
-        /// Master beat coordinate at `epoch_ns`.
         beat: f64,
-        /// Master tempo, beats per second.
         tempo_bps: f64,
-        /// Observer wallclock (ns since UNIX epoch) the reference was true at.
         epoch_ns: u64,
-        /// Observed source port ("client:port"), for logs/attribution.
         source: String,
     },
-    /// Commit a captured-MIDI batch (`docs/midi.md` M2, "the ear is the
-    /// sink's twin") onto the track the capture context is attached to. The
-    /// scheduler owns the quantization anchor (playhead + last beat's
-    /// wallclock + live period), so the commit happens here: parse loud,
-    /// quantize epoch-ns → the track grid, land ONE data-only block in the
-    /// track's score context. Reply is the inserted block id or a refusal
-    /// (unattached context, malformed batch) — never a silent drop.
+    /// Quantize and commit a captured MIDI batch onto the capture context's track score.
     CommitCapture {
         context_id: ContextId,
-        /// A `kaijutsu_audio::MIDI_CAPTURE_MIME` batch record (JSON bytes).
+        /// `MIDI_CAPTURE_MIME` JSON payload.
         payload: Vec<u8>,
-        /// The authenticated caller shipping the batch — stamped as the
-        /// block's `played_by` (a probe context never produces via turns, so
-        /// its attachment's `producer_principal` stays `None`).
         played_by: PrincipalId,
         reply: tokio::sync::oneshot::Sender<Result<BlockId, String>>,
     },
 }
 
 impl From<BeatCommand> for BeatRequest {
-    /// A bare command becomes a fire-and-forget request (no ack wanted).
     fn from(command: BeatCommand) -> Self {
         BeatRequest::Command { command, reply: None }
     }
 }
 
-/// A track timeline shared by scheduling, commitment, and observation paths.
-/// Hold the lock only for bounded synchronous work; never await while holding it.
+/// Shared track timeline. Hold the lock only for bounded sync work; never await while held.
 pub type SharedTimeline = Arc<Mutex<Timeline>>;
 
-/// The constant MIME a notation cell commits under. The cell body *is* the ABC
-/// text now (notation-first commits, §2); MIDI is derived from it at the write
-/// barrier, never committed.
 const ABC_MIME: &str = "text/vnd.abc";
 
-/// Validate ABC bytes for the score: UTF-8, then a **Strict** parse that yields
-/// ≥1 tune with no errors. Returns the parsed tunes on success, an error string
-/// on any violation.
-///
-/// LOAD-BEARING: this uses [`ParseMode::Strict`], not the crate-default
-/// [`kaijutsu_abc::parse`] (Generous). Generous *never* reports errors and always
-/// fabricates a tune from arbitrary bytes — using it here would make every
-/// validation gate (schedule, resolve, derive) vacuous, the exact opposite of the
-/// design's "three loud gates". A scheduled musician phrase claims to be a
-/// complete tune (it carries X:/M:/K: headers), so Strict is the honest validator:
-/// it is what catches `malformed_abc_rejected_at_schedule`'s garbage. A vamped
-/// phrase must yield playable output (no silent fallback to empty MIDI); the only
-/// way to guarantee that downstream is to reject un-parseable ABC up front.
+/// Validate ABC bytes using [`ParseMode::Strict`] (the default Generous mode
+/// fabricates tunes from arbitrary bytes).
 fn validate_abc(bytes: &[u8]) -> Result<Vec<kaijutsu_abc::Tune>, String> {
     let abc = std::str::from_utf8(bytes).map_err(|e| format!("ABC is not UTF-8: {e}"))?;
     let parsed = kaijutsu_abc::parse_with_mode(abc, ParseMode::Strict);
@@ -386,40 +228,13 @@ fn validate_abc(bytes: &[u8]) -> Result<Vec<kaijutsu_abc::Tune>, String> {
     Ok(parsed.value)
 }
 
-/// Register the production resolvers onto a freshly-created timeline. This is
-/// the one seam where the kernel teaches a timeline what content it can
-/// crystallize; each resolver is a downstream `impl Resolver` (the substrate
-/// stays modality-agnostic). `cas` is handed in because content-producing
-/// resolvers fetch their inputs (and the engine's crystallized bytes ultimately
-/// land) in the content-addressed store.
-///
-/// Notation-first (§2): the single production resolver is now [`CasCommitResolver`]
-/// — it commits the ABC text itself as the cell body. The old `AbcToMidiResolver`
-/// (which committed *MIDI* and so polluted the `UseLastGood` candidate pool) is
-/// deleted; its parse-and-render logic moved verbatim into [`AbcToMidiDeriver`],
-/// run at the write barrier from the [`DeriverRegistry`].
 pub fn register_resolvers(timeline: &mut Timeline, cas: Arc<FileStore>) {
     timeline.register_resolver(Box::new(CasCommitResolver::new(cas)));
 }
 
-/// Schedule a producer-authored clip record on a track. Placed samples use
-/// `Fallback::Skip`: a missed one-shot must not repeat an older sample.
-/// See `docs/pcm.md`, "Fallback semantics".
-///
-/// Validate the record and its media reference before storage or scheduling.
-///
-/// `at`: `Some(tick)` places the clip at that absolute tick (rejected by
-/// [`Timeline::schedule`] if it isn't strictly ahead of the playhead — the same
-/// in-the-past gate every scheduled cell gets, so a `--at` behind the playhead
-/// fails loud here with no special-casing needed). `None` defaults to ASAP =
-/// `playhead + 1`, computed **after** the timeline lock is taken (never
-/// before) — reading the playhead outside the lock and scheduling under it
-/// separately would let a concurrent commit race the default between read and
-/// schedule (TOCTOU).
-///
-/// Returns the scheduled cell's start tick. Errors (malformed/absent-media
-/// clip, unarmed track, CAS write, schedule-in-the-past) bubble — crash over
-/// silently dropping the clip.
+/// Validate and schedule a clip cell on `track` (`Fallback::Skip` so missed
+/// one-shots don't repeat), then publish a prepare cue so sinks warm their CAS cache.
+/// `at: None` defaults to `playhead + 1` computed under the timeline lock.
 pub fn schedule_clip_cell(
     kernel: &Kernel,
     clip_json: &str,
@@ -427,13 +242,6 @@ pub fn schedule_clip_cell(
     track: TrackId,
     played_by: PrincipalId,
 ) -> anyhow::Result<kaijutsu_types::Tick> {
-    // Gate 1 of 3: eager parse + CAS-presence validate. Reject a malformed or
-    // dangling-media record before it touches CAS or the timeline — a rejected
-    // schedule leaves zero residue OF THE RECORD (nothing scheduled, record
-    // never stored). The media bytes a caller cas-put before calling us may
-    // outlive a rejection — harmless by construction: CAS is content-addressed,
-    // so the orphan is idempotent and reusable, never a dangling reference
-    // (kaibo review 2026-07-16 pinned the distinction).
     let clip = Clip::parse_validated(clip_json, kernel.cas().as_ref())
         .map_err(|e| anyhow::anyhow!("schedule_clip_cell: invalid clip record: {e}"))?;
 
@@ -444,7 +252,6 @@ pub fn schedule_clip_cell(
 
     let start = {
         let mut g = timeline.lock();
-        // Computed INSIDE the lock — the TOCTOU guard documented above.
         let start = at.unwrap_or_else(|| g.playhead() + TickDelta::new(1));
         g.schedule(Cell::deferred_on(
             Span::instant(start),
@@ -452,7 +259,6 @@ pub fn schedule_clip_cell(
                 resolver: ResolverId::new(CasCommitResolver::ID),
                 params: serde_json::json!({ "hash": hash.as_str(), "mime": CLIP_MIME }),
                 query: ContextQuery::default(),
-                // Skip, NOT UseLastGood — see the doc comment above.
                 fallback: Fallback::Skip,
             },
             track,
@@ -460,38 +266,16 @@ pub fn schedule_clip_cell(
         ))
         .map_err(|e| anyhow::anyhow!("schedule_clip_cell: {e}"))?;
         start
-        // `g` drops here — publish below never holds the timeline lock.
     };
 
-    // R4 (docs/pcm.md "The prepare horizon"): commit is the earliest possible
-    // moment to tell every sink "warm your cache" — long before this cell
-    // crosses the write barrier, where the fire cue's short `lead` only has
-    // to cover jitter, not a cold cache's fetch latency. Published
-    // unconditionally, same discipline as the crossing's flush cue
-    // (`publish_render_flush`, `kaijutsu-server/src/beat.rs`): this is a
-    // hash, not a CAS read, so there's no expensive work to gate behind a
-    // subscriber check the way `publish_render_cues` gates the fire cue.
     publish_prepare_cue(kernel, clip.media);
 
     Ok(start)
 }
 
-/// Publish the R4 prepare directive (docs/pcm.md "The prepare horizon"): a
-/// [`PREPARE_MIME`] cue naming a clip's `media` hash, so every attached sink
-/// starts warming its CAS cache the instant the clip *commits*.
-///
-/// `context_id`: [`ContextId::nil()`] — a deliberate, documented sentinel
-/// (`kaijutsu_types::ids` — "for sentinel values only"), not a fabricated
-/// real one. This function has no reachable "track's score context": that
-/// mapping lives one layer out, in `kaijutsu-server`'s per-track registry
-/// (`beat.rs`'s `Tracks`), which this crate never sees. A plausible-looking
-/// `ContextId::new()` would read as meaningful when it isn't; `nil()` says so
-/// honestly. Verified safe, not assumed: `BlockFlow::matches_filter` bypasses
-/// context/kind filtering for `RenderCue` unconditionally (`flows.rs`), and
-/// the app sink destructures `ServerEvent::RenderCue { cue, .. }`, discarding
-/// `context_id` entirely (`kaijutsu-app/src/audio.rs::play_render_cues`) — no
-/// consumer anywhere keys off this field today. Per-listener routing by
-/// context is future work (docs/pcm.md "Distributed listening").
+/// Publish a `PREPARE_MIME` cue at commit time so sinks warm `media` before
+/// the cell crosses the write barrier. Uses `ContextId::nil()` because this
+/// crate doesn't hold the track→score-context map (sinks ignore `context_id`).
 fn publish_prepare_cue(kernel: &Kernel, media: ContentHash) {
     let epoch_ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -504,37 +288,23 @@ fn publish_prepare_cue(kernel: &Kernel, media: ContentHash) {
             payload: CuePayload::Cas(media),
             lead: Duration::ZERO,
             epoch_ns,
-            // No track/beat association — a prepare cue is a cache-warm
-            // directive, not a musical placement.
             onset_beat: None,
         },
     });
 }
 
-/// A pure, fast (≲1 ms) projection run at the write barrier, on the beat thread,
-/// under the timeline lock (§4). Derivers MUST be deterministic, allocation-light,
-/// and never block. Anything heavier (midi→pcm synthesis) is NOT a deriver — it
-/// stays a timeline resolver with real lead time.
+/// Fast, deterministic projection run at the write barrier under the timeline lock.
 pub trait Deriver: Send + Sync {
-    /// Exact-match mime key — the source content type this deriver projects from.
     fn source_mime(&self) -> &'static str;
-    /// `(bytes, mime)` pairs for derived sibling blocks. `Err` is an **invariant
-    /// violation**: content that passed first-commit validation must derive (§5c).
     fn derive(&self, bytes: &[u8]) -> anyhow::Result<Vec<(Vec<u8>, String)>>;
 }
 
-/// Mime-keyed derivation at the write barrier — the single extension point for
-/// second consumers (automation cells, future baked renders). The substrate's
-/// mime-blindness holds: the open-MIME→closed-render-hint projection still lives
-/// in `materialize.rs`; the *registry* switch lives one layer up in the kernel
-/// integrator, exactly where the kaijutsu-abc dependency already is. A mime with
-/// no deriver derives nothing — the defined default (§9).
+/// Mime-keyed derivation registry run at the write barrier.
 pub struct DeriverRegistry {
     by_mime: HashMap<&'static str, Box<dyn Deriver>>,
 }
 
 impl DeriverRegistry {
-    /// The production registry: ABC → MIDI.
     pub fn production() -> Self {
         let mut by_mime: HashMap<&'static str, Box<dyn Deriver>> = HashMap::new();
         let d = AbcToMidiDeriver;
@@ -542,8 +312,6 @@ impl DeriverRegistry {
         Self { by_mime }
     }
 
-    /// An empty registry — no mime derives anything. Used to pin the pass-through
-    /// default (an automation cell materializes without a sibling).
     pub fn empty() -> Self {
         Self {
             by_mime: HashMap::new(),
@@ -555,11 +323,6 @@ impl DeriverRegistry {
     }
 }
 
-/// ABC → MIDI: the old `AbcToMidiResolver`'s parse + `to_midi` moved verbatim, now
-/// run at the write barrier rather than as a timeline resolver. A parse error here
-/// is an invariant violation (the ABC passed schedule-time and resolve-time
-/// validation, so it MUST parse again — §5c), surfaced as `Err`, never a silent
-/// skip or a garbage block.
 struct AbcToMidiDeriver;
 
 impl Deriver for AbcToMidiDeriver {
@@ -569,96 +332,32 @@ impl Deriver for AbcToMidiDeriver {
 
     fn derive(&self, bytes: &[u8]) -> anyhow::Result<Vec<(Vec<u8>, String)>> {
         let tunes = validate_abc(bytes).map_err(|e| {
-            // Invariant violation: first-commit validation passed, so this must
-            // parse. Loud `Err`, never a fabricated empty MIDI.
             anyhow::anyhow!("abc→midi derive: committed ABC failed to re-parse: {e}")
         })?;
         let tune = tunes
             .first()
             .ok_or_else(|| anyhow::anyhow!("abc→midi derive: validated ABC had no tune"))?;
-        // §5b LOAD-BEARING: a vamped phrase must always yield playable output. The
-        // derive runs for EVERY committed source — resolver commits AND engine
-        // fallback copies alike — so a repeat is never a silent, render-less phrase.
         let midi = kaijutsu_abc::to_midi(tune, &kaijutsu_abc::MidiParams::default());
         Ok(vec![(midi, "audio/midi".to_string())])
     }
 }
 
-/// Per-context materialization cursor, owned by `BeatState` (§5). Replaces the
-/// bare `high_water: usize`: a write-barrier crossing can fail mid-group (one
-/// sibling journaled, the next not), so the cursor records both how far whole
-/// cells have crossed AND how far the in-progress cell's artifact group got, so a
-/// retry resumes at the failed artifact rather than re-inserting (and colliding
-/// on) the ones that already landed.
+/// Per-context materialization watermark and mid-group retry cursor.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MaterializeCursor {
-    /// Committed cells fully materialized by THIS process's timeline (the bridge
-    /// watermark — monotonic, NOT an id source). Reset to 0 on restart, consistent
-    /// with the RAM committed log it indexes also being empty.
+    /// Committed cells fully materialized by this process (resets to 0 on restart).
     pub high_water: usize,
-    /// Artifacts of the in-progress cell already inserted — the resume point for
-    /// per-artifact retry. 0 unless the previous attempt failed mid-group.
+    /// Artifacts of the in-progress cell already inserted (non-zero only after a mid-group fault).
     pub artifacts_done: usize,
-    /// The id of the in-progress cell's already-inserted SOURCE block, carried
-    /// across a mid-group fault so a resume parents the derived siblings to the
-    /// REAL source — never rediscovered from the log tail, which another writer
-    /// (async model output, failure/poison Error blocks) may have advanced past
-    /// the source between the faulting beat and the retry. Invariant: `Some` iff
-    /// `artifacts_done >= 1`; set when artifact 0 lands, cleared at the cell
-    /// boundary.
+    /// Source block id carried across a mid-group fault so siblings parent to it
+    /// even if another writer appends before retry. `Some` iff `artifacts_done >= 1`.
     pub source_block_id: Option<BlockId>,
 }
 
-/// Bridge a timeline's newly-committed cells into the context's kernel block log —
-/// the write-barrier crossing (§5).
-///
-/// Notation-first: the committed body is the *source* (ABC text). For each
-/// committed cell past `cursor.high_water`, in strict order:
-///
-/// 1. **Bytes.** RAM-CAS first, durable CAS second (covers a `Fallback::Literal`
-///    pre-stored durably), else **bail loudly** — missing bytes for a committed
-///    cref is corruption; crash over it (replaces the pre-F2 silent `if let Some`
-///    skip that left a dangling-hash block).
-/// 2. **Derive BEFORE insert.** The [`DeriverRegistry`] projects sibling artifacts
-///    from the source bytes; a derive failure bails before *any* insert, so a
-///    half-cell never lands (§5c). Derive-before-insert is the resumability spine:
-///    derivation is deterministic, so a retry regenerates the identical artifact
-///    list and resumes at `cursor.artifacts_done`.
-/// 3. **Crystallize.** `cas.store` for source and every derived artifact
-///    (idempotent; the ABC re-store is a same-hash no-op).
-/// 4. **Insert per-artifact, resumably.** The artifact list is `[source,
-///    derived…]`. Skip the first `cursor.artifacts_done` (already landed on a
-///    prior attempt). For each remaining, reserve an id in `cell.played_by`'s lane
-///    (seq seeded from the loaded log across restart — the structural
-///    DuplicateBlock fix, §3), insert, then bump `artifacts_done` immediately. On
-///    insert/journal error: return `Err` with `high_water` un-advanced — the next
-///    beat retries the SAME cell and resumes at the failed artifact (no
-///    DuplicateBlock wedge, no silent repair). After the full group lands:
-///    `artifacts_done = 0; high_water += 1`.
-///
-/// **Linkage.** The MIDI sibling carries `parent_id` = the ABC source block,
-/// `tick` = the cell's tick (same beat coordinate), and the cell's `track` —
-/// one-hop score↔render provenance a sink resolves today, before F1's track wire
-/// fields are universal. Both blocks share the tick, so the `(order_key, BlockId)`
-/// tie breaks by seq → ABC deterministically before its MIDI.
-///
-/// **Ephemeral.** Both artifacts are stamped `ephemeral = true` (§8): a
-/// materialized phrase would otherwise hydrate as assistant text every phrase
-/// (including fallback duplicates) — the flood. Score blocks are a durable
-/// record of the shared score, not conversation turns, so the existing honest
-/// hydration skip is the right bit to ride today; batch 2's hydration-marker
-/// machinery will express "born past the marker" semantically and score blocks
-/// migrate to it then. The blessing of `ephemeral` for machine-record (score)
-/// use is documented at the type (`kaijutsu_types::block`), and the silence is
-/// pinned by `materialized_score_blocks_are_hydration_silent` (mailbox tests)
-/// across both hydration entry points.
-///
-/// `played_by` is who played — `PrincipalId::beat()` for transport-authored
-/// fallbacks/literals, the player otherwise; minting ids under it keeps
-/// `BlockId.principal_id` truthful (track is the lane, not the author).
-///
-/// Crashes over corrupting: a derive/CAS/insert/journal failure returns `Err` and
-/// leaves `high_water` un-advanced for the failed cell, so a retry re-tries it.
+/// Bridge newly-committed timeline cells into `context_id`'s block log:
+/// fetch bytes (RAM-CAS then durable CAS), derive siblings before inserting
+/// anything, store in durable CAS, and insert resumably with `ephemeral = true`
+/// so score blocks don't flood conversation hydration.
 pub fn materialize_committed(
     timeline: &SharedTimeline,
     cas: &FileStore,
@@ -674,8 +373,6 @@ pub fn materialize_committed(
 
     while cursor.high_water < committed.len() {
         let cell = &committed[cursor.high_water];
-        // Committed cells are always concrete; the guard is defensive, not a
-        // silent skip — a non-concrete committed cell would be a real bug.
         let Body::Concrete(cref) = &cell.body else {
             anyhow::bail!(
                 "committed cell at index {} is not concrete — timeline invariant violated",
@@ -683,10 +380,6 @@ pub fn materialize_committed(
             );
         };
 
-        // 1. Bytes. RAM-CAS first; durable CAS second (Fallback::Literal pre-stored
-        //    durably); else BAIL. A committed cref with no bytes anywhere is
-        //    corruption — crash over it, never a dangling-hash block. (This replaces
-        //    the pre-F2 silent crystallize-skip.)
         let src_bytes = match guard.content_bytes(&cref.hash) {
             Some(b) => b.to_vec(),
             None => cas
@@ -701,9 +394,7 @@ pub fn materialize_committed(
                 })?,
         };
 
-        // 2. Derive BEFORE insert. A derive failure (invariant violation, §5c) bails
-        //    before any insert so no half-cell lands; the cell retries (and re-fails)
-        //    every beat — a loud head-of-line wedge, never a silent skip.
+        // Derive before any insert so a failure leaves no half-cell.
         let derived = match derivers.get(&cref.mime) {
             Some(d) => d.derive(&src_bytes).map_err(|e| {
                 anyhow::anyhow!(
@@ -712,11 +403,9 @@ pub fn materialize_committed(
                     cref.mime
                 )
             })?,
-            None => Vec::new(), // no deriver registered → no siblings (the §9 default)
+            None => Vec::new(),
         };
 
-        // 3. Crystallize source + every derived artifact into durable CAS
-        //    (idempotent; the source re-store is a same-hash no-op).
         let stored = cas.store(&src_bytes, &cref.mime)?;
         debug_assert_eq!(
             stored, cref.hash,
@@ -729,25 +418,9 @@ pub fn materialize_committed(
             artifacts.push((dmime, dhash));
         }
 
-        // 4. Insert per-artifact, resumably. artifact[0] is the source; the rest are
-        //    derived siblings whose parent_id is the source block.
-        //
-        // §5c escape hatch (judge-3 graft, DOCUMENTED NOT BUILT): a resumed cell
-        // re-derives the identical artifact list (derivation is deterministic), so
-        // `cursor.artifacts_done` skips the artifacts that already landed. If a wedge
-        // ever proves operationally noisy from *transient-but-recurring* contention
-        // (journal lock, NOT data corruption), the approved remedy is an idempotent
-        // resume that VERIFIES the existing block matches before continuing — written
-        // down here so it never gets hot-patched into silent repair under gig
-        // pressure. Trigger: a wedge whose cause is confirmed transient-recurring.
         let mut src_id: Option<BlockId> = None;
         for (i, (amime, ahash)) in artifacts.iter().enumerate() {
             if i < cursor.artifacts_done {
-                // Already landed on a prior attempt. Recover the source id from the
-                // cursor (carried across the fault), NOT from `after`/the log tail —
-                // a concurrent writer may have appended past the source between the
-                // faulting beat and this retry, and parenting a sibling to that
-                // foreign block would silently corrupt the score↔render provenance.
                 if i == 0 {
                     src_id = cursor.source_block_id;
                     debug_assert!(
@@ -762,23 +435,12 @@ pub fn materialize_committed(
             debug_assert_eq!(block_id.principal_id, cell.played_by);
 
             let snapshot = if i == 0 {
-                // Source block: substrate-materialized (text → Role::Model + inline +
-                // ContentType::Abc + tick + track), then stamped ephemeral kernel-side.
-                // The stamp rides the existing honest hydration skip: a score block is
-                // a durable record of the shared score, not a conversation turn, so it
-                // must not flood the LLM as assistant text once per materialized phrase
-                // (see the type-level blessing and the §8 doc above). Pinned by
-                // materialized_score_blocks_are_hydration_silent.
                 let mut snap = cell
                     .materialize(block_id, &src_bytes)
                     .expect("a concrete cell always materializes");
                 snap.ephemeral = true;
                 snap
             } else {
-                // Derived sibling: built kernel-side. Same tick (same beat
-                // coordinate), Role::Asset, content = the 32-hex CAS hash (img_block
-                // convention), parent_id = the source block (one-hop provenance), the
-                // cell's track, ephemeral.
                 let parent = src_id.expect("source artifact precedes its siblings");
                 BlockSnapshotBuilder::new(block_id, BlockKind::Text)
                     .tick(cell.span.start)
@@ -799,20 +461,14 @@ pub fn materialize_committed(
             )?;
             if i == 0 {
                 src_id = Some(id);
-                // Persist the source id BEFORE advancing artifacts_done — a fault on
-                // the next artifact must resume with this exact id, not the log tail.
+                // Persist before bumping artifacts_done so a sibling fault resumes with the real source.
                 cursor.source_block_id = Some(id);
             }
             after = Some(id);
             inserted.push(id);
-            // Advance the resume point immediately — a failure on the NEXT artifact
-            // must resume here, not re-insert this one.
             cursor.artifacts_done = i + 1;
         }
 
-        // The full group landed — advance past the cell and clear the resume point
-        // (artifacts_done back to 0, source id dropped: the invariant is `Some` iff
-        // a partial group is outstanding).
         cursor.artifacts_done = 0;
         cursor.source_block_id = None;
         cursor.high_water += 1;
@@ -837,13 +493,9 @@ mod tests {
     use crate::flows::{BlockFlow, FlowBus, SharedBlockFlowBus};
     use crate::kernel::Kernel;
 
-    /// The canonical test phrase — a B♭ Dorian two-chord vamp, M:4/4, exactly one
-    /// 16-beat phrase. Shared with the kaijutsu-abc fixture suite (T1). Used wherever
-    /// a test needs real, parse-clean ABC that derives to playable MIDI.
+    /// B-flat Dorian two-chord vamp (16 beats) from the kaijutsu-abc fixture suite.
     const VAMP_ABC: &str = include_str!("../../../kaijutsu-abc/tests/fixtures/chameleon_vamp.abc");
 
-    /// A resolver that emits fixed bytes under a chosen MIME with a stable basis —
-    /// drives a committed cell of any content type through the real loop.
     struct Fixed {
         bytes: Vec<u8>,
         mime: String,
@@ -869,9 +521,6 @@ mod tests {
         }
     }
 
-    /// Build a timeline that has already committed one cell of the given content via
-    /// the `Fixed` resolver (used by the F1-landed bridge/restart pins, which test
-    /// the generic single-block bridge independent of ABC→MIDI derivation).
     async fn wait_prepared(mut poll: impl FnMut() -> bool) {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !poll() {
@@ -926,10 +575,6 @@ mod tests {
         Arc::new(Mutex::new(tl))
     }
 
-    /// Build a timeline that has already committed one **notation** cell: schedule
-    /// ABC through the real `cas_commit` resolver (the production path) so the
-    /// committed body is `text/vnd.abc` and the write barrier derives its MIDI
-    /// sibling. `cas` is the durable store the resolver reads the ABC from.
     async fn timeline_with_committed_abc(cas: &Arc<kaijutsu_cas::FileStore>, abc: &str) -> SharedTimeline {
         use kaijutsu_cas::ContentStore;
         let hash = cas.store(abc.as_bytes(), super::ABC_MIME).unwrap();
@@ -974,10 +619,6 @@ mod tests {
         (blocks, cas, ctx, dir)
     }
 
-    /// The bridge crosses the write barrier: a committed binary (MIDI-shaped) cell
-    /// lands in CAS under its hash, materializes into the block log with its beat
-    /// tick, and emits `BlockFlow::Inserted` so it syncs. Re-running the bridge is
-    /// idempotent.
     #[tokio::test]
     async fn bridge_materializes_committed_cell_into_block_and_cas() {
         let dir = tempfile::tempdir().unwrap();
@@ -1041,11 +682,6 @@ mod tests {
         assert_eq!(blocks.block_snapshots(ctx).unwrap().len(), 1);
     }
 
-    /// T9 (design-chameleon-batch1-f1-track §8 Phase 3) — THE DuplicateBlock hazard
-    /// pin. After F1, materialize_committed reserves its id from the store's
-    /// per-principal seq lane (seeded from the loaded log across restart), so the
-    /// first post-restart materialization mints max+1 in cell.played_by's lane — no
-    /// collision, no silent retry. Walks the REAL restore path.
     #[tokio::test]
     async fn materialize_after_reload_mints_fresh_seq_no_duplicate() {
         use kaijutsu_types::{PrincipalId, now_millis};
@@ -1133,10 +769,6 @@ mod tests {
         );
     }
 
-    /// A malformed `hash` param fails the `cas_commit` resolve (crash over
-    /// corruption), never a silent commit. The cell ends `Failed`, nothing commits.
-    /// (Renamed from `abc_to_midi_rejects_malformed_hash`; same asymmetric-boundary
-    /// behavior, new resolver.)
     #[tokio::test]
     async fn cas_commit_rejects_malformed_hash() {
         use kaijutsu_cas::FileStore;
@@ -1167,11 +799,6 @@ mod tests {
         assert!(tl.committed().is_empty(), "a bad hash must not commit content");
     }
 
-    /// T8 (design §16) — a score cell commits its ABC and the write barrier derives
-    /// a MIDI sibling. block[0] is the ABC source (Role::Model, inline ABC,
-    /// ContentType::Abc, ephemeral, tick == cell tick); block[1] is the MIDI sibling
-    /// (Role::Asset, 32-hex hash, parent_id == block[0].id, same tick, ephemeral,
-    /// CAS bytes start MThd). A second materialize pass is idempotent.
     #[tokio::test]
     async fn score_cell_commits_abc_and_derives_midi_sibling() {
         use kaijutsu_cas::ContentStore;
@@ -1181,13 +808,6 @@ mod tests {
         let mut cursor = MaterializeCursor::default();
         let derivers = DeriverRegistry::production();
 
-        // T22 (design-chameleon-batch1-f2-notation §16, §14.22): the deriver-budget
-        // convention (≲1 ms per cell, §4) gets a measured number. This times the
-        // WHOLE write-barrier crossing for one cell — bytes fetch + ABC parse +
-        // to_midi derive + CAS store + both block inserts — not just the derive. Run
-        // with `-- --nocapture` to read it; it is a print, never an assert, because a
-        // CI-machine threshold would be flaky, but a vamp phrase that blew the budget
-        // here would still be a loud signal at the bench.
         let t22 = std::time::Instant::now();
         let inserted =
             materialize_committed(&tl, &cas, &blocks, ctx, &mut cursor, &derivers).unwrap();
@@ -1259,14 +879,6 @@ mod tests {
         assert!(cas.retrieve(&midi_hash).unwrap().unwrap().starts_with(b"MThd"));
     }
 
-    /// The per-artifact resume must parent the derived sibling to the REAL source
-    /// block of the in-progress cell, NOT whatever happens to be the log tail at
-    /// retry time. The existing T13 pins resume mechanics but never appends between
-    /// the fault and the retry, so its source stays the tail and a tail-recovery
-    /// bug passes silently. Here a foreign writer (async model output, a
-    /// failure/poison Error block) lands between the beats; if the resume rebuilt
-    /// the source id from `last_block_id`, the MIDI sibling would parent that
-    /// foreign block and corrupt the one-hop score↔render provenance playback needs.
     #[tokio::test]
     async fn resume_parents_sibling_to_real_source_not_log_tail() {
         use kaijutsu_types::{BlockKind, ContentType, PrincipalId, Role, Status};
@@ -1363,16 +975,6 @@ mod tests {
         Arc::new(Mutex::new(tl))
     }
 
-    /// T20 (design-chameleon-batch1-f2-notation §16, §11.1) — the restart pin over
-    /// the NEW two-block (ABC source + MIDI sibling) shape, end-to-end. The F1
-    /// single-block pin (`materialize_after_reload_mints_fresh_seq_no_duplicate`)
-    /// uses `DeriverRegistry::empty()` and one `audio/midi` block; this exercises
-    /// the production deriver, so each phrase materializes a PAIR. After a real
-    /// drop+reload (the only Timeline-evaporating boundary), a second phrase must:
-    ///   - mint BOTH new blocks past every persisted seq on the beat() lane (no
-    ///     `DuplicateBlock` — the silent poison loop), and
-    ///   - sort AFTER the reloaded pair (the post-restart phrase is later musically,
-    ///     so its ticks/order keys append, never interleave mid-document).
     #[tokio::test]
     async fn materialize_after_restart_does_not_collide() {
         use kaijutsu_types::{PrincipalId, now_millis};
@@ -1460,16 +1062,6 @@ mod tests {
         }
     }
 
-    /// T9 (design §16) — THE mandated fallback verification. A `UseLastGood` repeat
-    /// commits a *concrete copy* of the last good ABC at a new tick; the materializer
-    /// cannot tell it from a resolver commit, so it derives MIDI for it too. Same ABC
-    /// → same MIDI bytes → same CAS hash, but a NEW block pair at the new tick.
-    ///
-    /// §5b LOAD-BEARING: the fallback path derives a MIDI sibling because a vamped
-    /// phrase MUST yield playable output — there is no second repeat mechanism, no
-    /// sink-side fallback hook, no silent "fallback emits nothing". A pull-from-CAS
-    /// sink fires the repeat from the fresh block pair exactly as it fires the
-    /// original. (The hash identity is the structural proof it is the SAME phrase.)
     #[tokio::test]
     async fn fallback_committed_abc_also_derives_midi() {
         let (blocks, cas, ctx, _dir) = store_and_cas();
@@ -1575,10 +1167,6 @@ mod tests {
         );
     }
 
-    /// T10 (design §16) — derivation failure materializes NOTHING and bails. A
-    /// committed `text/vnd.abc` cell carrying garbage bytes (a Fixed resolver that
-    /// bypasses the validator) violates the first-commit invariant at the derive
-    /// step: Err, zero blocks, high_water unchanged; a retry errs again.
     #[tokio::test]
     async fn derivation_failure_materializes_nothing_and_bails() {
         let (blocks, cas, ctx, _dir) = store_and_cas();
@@ -1627,11 +1215,6 @@ mod tests {
         assert_eq!(blocks.block_snapshots(ctx).unwrap().len(), 0);
     }
 
-    /// T10 companion (design §16) — `materialize_bails_on_missing_bytes`. A committed
-    /// cref whose bytes are in NEITHER the RAM-CAS nor the durable CAS → Err, never a
-    /// dangling-hash block. Pins the fix for the pre-F2 silent crystallize-skip. Uses
-    /// an UNREGISTERED mime so the bail must come from the bytes-missing branch, not
-    /// the deriver (which would also fail on empty bytes).
     #[tokio::test]
     async fn materialize_bails_on_missing_bytes() {
         let (blocks, cas, ctx, _dir) = store_and_cas();
@@ -1682,10 +1265,6 @@ mod tests {
         assert_eq!(cursor.high_water, 0);
     }
 
-    /// T11 (design §16) — an automation mime materializes WITHOUT a sibling. A
-    /// `cas_commit` cell on an unregistered mime → exactly one block, Ok. (No deriver
-    /// → no siblings: the §9 default. The same UseLastGood/materialize machinery, zero
-    /// new code for the second consumer.)
     #[tokio::test]
     async fn automation_mime_materializes_without_sibling() {
         let (blocks, cas, ctx, _dir) = store_and_cas();
@@ -1726,10 +1305,6 @@ mod tests {
         assert_eq!(blocks.block_snapshots(ctx).unwrap().len(), 1);
     }
 
-    /// T12 (design §16) — hygiene pin: the committed log NEVER contains MIDI. A
-    /// materialize cycle leaves the timeline's `committed()` holding only
-    /// `text/vnd.abc` crefs — `audio/midi` exists ONLY as derived sibling blocks,
-    /// never on the timeline (so the UseLastGood pool can't pick up a render).
     #[tokio::test]
     async fn committed_log_never_contains_midi() {
         let (blocks, cas, ctx, _dir) = store_and_cas();
@@ -1750,10 +1325,6 @@ mod tests {
         }
     }
 
-    /// T13 (design §16) — `partial_insert_resumes_per_artifact`. A fault-injecting
-    /// block store fails the sibling insert once: the first call Errs with the source
-    /// inserted + artifacts_done == 1 + high_water unchanged; the second call inserts
-    /// ONLY the sibling, then advances — no DuplicateBlock, no doubled source.
     #[tokio::test]
     async fn partial_insert_resumes_per_artifact() {
         let dir = tempfile::tempdir().unwrap();
@@ -1821,11 +1392,6 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&a, &b), "re-arm returns the same timeline");
     }
 
-    /// T2 (design-chameleon-batch1-f2-notation §16) — the musician default speaks
-    /// in phrases. `beats_per_phrase` is the kernel's only musical chunking unit
-    /// above the beat (32 = an 8-bar phrase in 4/4). The OODA wakeup cadence is no
-    /// longer on `BeatPolicy` — it moved to `Attachment::wakeup` and is one phrase (32 beats) in the
-    /// musician default so phrases tile back-to-back.
     #[test]
     fn musician_default_speaks_phrases() {
         let p = super::BeatPolicy::musician_default();
@@ -1854,11 +1420,8 @@ mod tests {
         assert!(kernel.timeline(ctx).is_none(), "disarmed → no timeline");
     }
 
-    // --- the per-TRACK timeline registry (docs/tracks.md) -----------
+    // Per-track timelines
 
-    /// Arming a TRACK gives it a timeline keyed by `TrackId`, with **no
-    /// `ContextId` involved** — the clock now belongs to the track, and two tracks
-    /// are independent clock domains.
     #[tokio::test]
     async fn arm_track_then_lookup_returns_some_two_tracks_independent() {
         let kernel = Kernel::new_ephemeral("test").await;
@@ -1874,8 +1437,6 @@ mod tests {
         );
     }
 
-    /// Re-arming a track never clobbers the live timeline — continuity is
-    /// the whole point (a rotating producer must not reset the clock). Same handle.
     #[tokio::test]
     async fn arm_track_is_idempotent() {
         let kernel = Kernel::new_ephemeral("test").await;
@@ -1885,9 +1446,6 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&a, &b), "re-arm returns the same track timeline");
     }
 
-    /// The track seed lands on the playhead at creation (virgin), and a
-    /// re-arm does NOT re-seed — a producer rejoining a running track at a later
-    /// tick can't rewind it.
     #[tokio::test]
     async fn arm_track_seeds_once_rearm_does_not_rewind() {
         let kernel = Kernel::new_ephemeral("test").await;
@@ -1903,8 +1461,6 @@ mod tests {
         );
     }
 
-    /// Disarm drops a track's timeline — used on track teardown, never on
-    /// a context detach (the continuity invariant lives in the scheduler, not here).
     #[tokio::test]
     async fn disarm_track_removes_the_timeline() {
         let kernel = Kernel::new_ephemeral("test").await;
@@ -1914,8 +1470,7 @@ mod tests {
         assert!(kernel.track_timeline(&t).is_none(), "disarmed → no track timeline");
     }
 
-    // --- Clip cells: `schedule_clip_cell` + the CLIP_MIME resolver arm ------
-    // (docs/pcm.md R2 — the producer side of a placed sample.)
+    // Clip cells
 
     use kaijutsu_audio::{Clip, CLIP_MIME, CLIP_VERSION};
     use kaijutsu_cas::{ContentHash, ContentStore};
@@ -1975,12 +1530,6 @@ mod tests {
         assert_eq!(cref.mime, CLIP_MIME, "committed body carries the clip MIME");
     }
 
-    /// R4 (docs/pcm.md "The prepare horizon"): scheduling a clip publishes the
-    /// `PREPARE_MIME` directive at COMMIT time — before the cell has crossed
-    /// the write barrier, before any beat has fired at all. Subscribe BEFORE
-    /// calling `schedule_clip_cell` — the FlowBus is a live broadcast, not a
-    /// queue a late subscriber can catch up on (mirrors `kj/play.rs`'s
-    /// `play_publishes_block_flow_render_cue`).
     #[tokio::test]
     async fn schedule_clip_cell_publishes_a_prepare_cue_at_commit() {
         let kernel = Kernel::new_ephemeral("test").await;
@@ -2051,9 +1600,6 @@ mod tests {
         assert_eq!(tick, Tick::new(50), "the explicit --at tick is used verbatim, no ASAP default");
     }
 
-    /// Gate 1: a clip record whose `media` was never stored in CAS is rejected
-    /// loudly, and leaves ZERO residue — the record itself is never stored
-    /// either (mirrors `malformed_abc_rejected_at_schedule`'s zero-residue pin).
     #[tokio::test]
     async fn schedule_clip_cell_rejects_absent_media_with_zero_residue() {
         let kernel = Kernel::new_ephemeral("test").await;
@@ -2092,10 +1638,6 @@ mod tests {
         assert_eq!(tl.lock().future_len(), 0, "nothing scheduled either");
     }
 
-    /// An `--at` tick at or behind the playhead is rejected — the same
-    /// in-the-past gate `Timeline::schedule` enforces for every cell, exercised
-    /// here because `--at` (unlike ABC's relative `lead`) can name an absolute
-    /// tick a caller might get wrong.
     #[tokio::test]
     async fn schedule_clip_cell_rejects_past_tick() {
         let kernel = Kernel::new_ephemeral("test").await;
@@ -2118,9 +1660,6 @@ mod tests {
         );
     }
 
-    /// A valid clip aimed at a track with no armed timeline is a loud error
-    /// naming the track — never a silent no-op (the
-    /// "track is not armed" error).
     #[tokio::test]
     async fn schedule_clip_cell_rejects_unarmed_track() {
         let kernel = Kernel::new_ephemeral("test").await;
@@ -2141,9 +1680,6 @@ mod tests {
         );
     }
 
-    /// Gate 2 of 3: the `cas_commit` resolver accepts a well-formed clip record
-    /// under `CLIP_MIME` and commits it — the sibling of ABC's resolve-time
-    /// re-validation.
     #[tokio::test]
     async fn cas_commit_resolver_clip_mime_accepts_valid_record() {
         let dir = tempfile::tempdir().unwrap();
@@ -2178,9 +1714,6 @@ mod tests {
         );
     }
 
-    /// Gate 2 of 3: garbage bytes committed under `CLIP_MIME` fail the resolve
-    /// — the cell ends `Failed`, nothing commits (mirrors
-    /// `cas_commit_rejects_malformed_hash`'s asymmetric-boundary behavior).
     #[tokio::test]
     async fn cas_commit_resolver_clip_mime_rejects_garbage() {
         let dir = tempfile::tempdir().unwrap();
@@ -2210,14 +1743,6 @@ mod tests {
         assert!(tl.committed().is_empty(), "garbage under CLIP_MIME must not commit");
     }
 
-    /// End-to-end verification (docs/pcm.md "Verification", R1–R3 line minus
-    /// the render cue, which is slice C / R3 and untouched here): a clip
-    /// scheduled through the real `schedule_clip_cell` commits at the barrier
-    /// and materializes into the score context. No deriver is registered for
-    /// `CLIP_MIME` (the pass-through default, §9), so it lands as exactly ONE
-    /// block — `Role::Asset` (a non-`text/*` mime), content = the clip
-    /// record's own CAS hash (the two-level reference: this hash is the
-    /// *record*, distinct from the `media` hash inside it).
     #[tokio::test]
     async fn clip_cell_schedules_commits_and_materializes_into_score() {
         use kaijutsu_types::PrincipalId;

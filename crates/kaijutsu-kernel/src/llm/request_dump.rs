@@ -1,19 +1,7 @@
-//! Provider request sensors: an always-on summary line and an opt-in dump.
+//! Provider request sensors: summary log (`record`) and opt-in `KJ_LLM_REQUEST_DUMP` body dump.
 //!
-//! Every provider that builds a request body calls [`record`] once per send
-//! attempt, after the endpoint slot is held and just before the send, so a
-//! request that never got a slot leaves nothing. `record` logs one `info` line
-//! with counts and a hash (never message text). When the trace carries a dump
-//! directory it also hands a file write to a detached blocking task: the
-//! request never waits for it.
-//!
-//! The dump is off unless `KJ_LLM_REQUEST_DUMP=<dir>` is set in the server's
-//! environment; `llm_stream` reads it once per turn and puts the result in
-//! [`RequestTrace::dump_dir`]. The file holds the body value in a header
-//! envelope, pretty-printed, with image payloads replaced by markers. Files
-//! are written whole (temp file, then rename) with mode 0600; directories this
-//! module creates are mode 0700. Neither sensor can fail a request: a write
-//! error logs one warning per turn and the request proceeds.
+//! Dumps run in a detached blocking task (`0700` dir, `0600` temp+rename files, image payloads
+//! redacted) and log at most one warning per turn on write failure without failing requests.
 
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};

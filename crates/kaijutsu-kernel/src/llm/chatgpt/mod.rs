@@ -1,20 +1,7 @@
-//! ChatGPT plan provider: a preset over the OpenAI client that speaks
-//! `/v1/responses` on a signed-in ChatGPT plan.
+//! ChatGPT plan provider over `/v1/responses` (`crate::llm::openai::responses`).
 //!
-//! OpenAI's "Sign in with ChatGPT" plan usage lets an open-source app call
-//! the Responses API on a Plus or Pro subscriber's plan. A `chatgpt` backend
-//! carries no API key: `kj backend login <name>` signs it in
-//! ([`credentials`], [`oauth`]), and each request takes a current access
-//! token from the kernel's [`credentials::Credentials`]. A token close to
-//! expiry is refreshed before the request; a 401 refreshes it and sends the
-//! request once more.
-//!
-//! The wire is `crate::llm::openai::responses`. The base URL is
-//! `https://api.openai.com/v1`, the `resource` the tokens are issued for.
-//! A request inside a turn goes on its context's Responses WebSocket and
-//! continues the last response there when it can
-//! (`openai::responses::ws`); `KJ_CHATGPT_WEBSOCKET=0` in the kernel's
-//! environment sends every request over HTTP instead.
+//! Authenticates with rotating OAuth tokens (`kj backend login`), refreshing near expiry or once
+//! on 401. Uses per-context WebSocket continuation unless `KJ_CHATGPT_WEBSOCKET=0`.
 
 pub mod credentials;
 pub mod oauth;

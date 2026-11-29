@@ -1,42 +1,10 @@
 //! Translate kaijutsu [`Message`] / [`ContentBlock`] into a `/v1/responses`
 //! request body under the ChatGPT plan contract.
 //!
-//! The plan route (OpenAI's "Sign in with ChatGPT" plan usage) accepts a
-//! narrower request than the API-key route:
-//!
-//! - `store: false` and `stream: true` on every request.
-//! - An input item with role `system` is refused, so the system prompt is a
-//!   `developer` message at the start of `input`, and a later system message
-//!   is a `developer` message where it stands. Not `instructions`: from
-//!   GPT-6.2 on, top-level instructions are placed after the input, outside
-//!   the cached prefix, and billed uncached on every request.
-//! - No `max_output_tokens`, `temperature`, `top_p`, `previous_response_id`,
-//!   `metadata`, `truncation`, `user`, or `prompt_cache_retention`. The whole
-//!   history goes in `input`; only the WebSocket transport ([`super::ws`])
-//!   replaces it with `previous_response_id` and the new items.
-//!
-//! `text.verbosity` and `reasoning.summary` follow the character's settings:
-//! unset, the request has no `text` field and asks for summary `auto`.
-//!
-//! The binding's `max_tokens`, `temperature`, `top_p` and `thinking_budget`
-//! therefore have no sink here; an explicitly set sampling knob or budget is
-//! warned once per backend, model and value.
-//!
-//! Cache affinity: the plan route keeps prompt caches per machine and
-//! routes by the `session-id` header. A request inside a turn names its
-//! context id as [`cache_session`], sent as that header and as
-//! `prompt_cache_key`, so a context's requests reach a machine holding its
-//! prefix. Without it the requests scatter and rarely hit.
-//!
-//! Reasoning continues across requests through `encrypted_content`: the
-//! request asks for `reasoning.encrypted_content`, the stream puts it in the
-//! [`crate::llm::StreamEvent::ThinkingEnd`] signature behind
-//! [`REASONING_SIGNATURE_PREFIX`], and this builder sends it back as a
-//! `reasoning` item within the current turn: from the last user message
-//! that is not only tool results. Earlier reasoning is left out, since the
-//! model continues its reasoning only across a turn's tool calls, and each
-//! item is kilobytes of input. A reasoning block without that prefix came
-//! from another provider and is left out.
+//! Sends `store: false`, `stream: true`, maps `system` messages to `developer`
+//! items (keeping them in the cached prefix rather than `instructions`), routes
+//! cache affinity via `session-id`/`prompt_cache_key`, and replays current-turn
+//! `encrypted_content` reasoning items behind [`REASONING_SIGNATURE_PREFIX`].
 
 use serde_json::{Value, json};
 

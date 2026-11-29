@@ -410,29 +410,9 @@ impl KjDispatcher {
         }
     }
 
-    /// Resolve a block id argument for every id-taking block verb. Accepts
-    /// both forms a caller might reasonably have in hand:
-    ///
-    /// - the full `context_hex_principal_hex_seq` key (`BlockId::to_key()`)
-    ///   — what `--json`/the for-loop `data` payload emit, and what every
-    ///   verb accepted before this existed. Already names its own context,
-    ///   so `ctx_ref` is ignored for this form.
-    /// - the short `<principal8>#<seq>` form (`short_key()`) — what the
-    ///   plain-text `kj block list` table prints. Resolved against `ctx_ref`
-    ///   (`. (default) | .parent | <label> | <hex prefix>`, same parser as
-    ///   `block list`'s `-c`) via `resolve_context_arg` — the caller's
-    ///   current context when `ctx_ref` is `None`.
-    ///
-    /// A tool's output should be accepted as that tool family's input —
-    /// this closes the read-your-own-listing gap for every id-taking verb,
-    /// not just `read`.
-    ///
-    /// Short-form resolution is unambiguous barring an entropy-tail
-    /// collision between two principals in the same context (astronomically
-    /// unlikely — `PrincipalId::short()` is 8 hex chars of UUIDv7 random
-    /// tail). If it ever happens, this errors loudly with every full-id
-    /// candidate rather than silently picking one (CLAUDE.md: "Silent
-    /// fallbacks are often a mistake").
+    /// Resolve a block id argument (`BlockId::to_key()` full key, or short
+    /// `<principal8>#<seq>` resolved against `ctx_ref` or caller context). Errors
+    /// loudly on ambiguity.
     pub(crate) fn resolve_block_id(
         &self,
         id_str: &str,
@@ -1122,18 +1102,9 @@ impl KjDispatcher {
         KjResult::ok_typed_with_data(text, ContentType::from_mime(&mime), record)
     }
 
-    /// Render provenance bytes for a terminal with the escapes made *visible*.
-    ///
-    /// The bytes an ingest transform consumed are escape sequences by
-    /// definition, so dumping them raw would replay control codes into
-    /// whatever tty is watching — the exact thing docs/ansi-and-beyond.md
-    /// names as "an explicit deliberate act, never a default path" (safety
-    /// invariant 3). `block_cat` answers this shape by refusing binary
-    /// outright; refusing here would make the verb useless without `--out`,
-    /// so instead ESC becomes U+241B ␛ and every other control character
-    /// (except the layout-carrying `\n` and `\t`) renders as its Rust debug
-    /// escape. What you read is a *transcription*: byte-exactness lives
-    /// behind `--out`, never on the terminal path.
+    /// Render provenance bytes for a terminal with escapes made visible (`␛`
+    /// for ESC; debug escapes for other control chars except `\n`/`\t`). Use
+    /// `--out` for byte-exact output.
     fn visible_escapes(bytes: &[u8]) -> String {
         let mut out = String::with_capacity(bytes.len() + bytes.len() / 8);
         for ch in String::from_utf8_lossy(bytes).chars() {
@@ -1148,15 +1119,8 @@ impl KjDispatcher {
     }
 
     /// `kj block original` — read back the byte-exact original an ingest
-    /// transform consumed for this block (docs/ansi-and-beyond.md). Ungated:
-    /// this is a read, and the bytes never left the kernel's own store.
-    ///
-    /// A block with no row for the named transform is reported with whatever
-    /// rows it *does* have, because the two failures are different questions:
-    /// "this block was never projected" versus "you asked for the wrong
-    /// transform". A tagged block whose row is missing entirely is the
-    /// crash-gap this verb is supposed to make visible — it errors, it never
-    /// invents bytes.
+    /// transform consumed for this block. Reports available transforms if a
+    /// wrong transform is named; errors if provenance is missing.
     fn block_original(
         &self,
         id_str: &str,
@@ -1251,30 +1215,12 @@ impl KjDispatcher {
         KjResult::ok_typed_with_data(body, ContentType::Plain, record)
     }
 
-    /// `kj block reproject` — run the *current* parser over the stored
-    /// original and re-emit this block's style spans through the ordinary
-    /// sequenced mutation path (docs/ansi-and-beyond.md).
-    ///
-    /// **Styling only.** The block's content is the one live document that
-    /// edits, exclusions, search and hydration share, and reprojection is not
-    /// allowed to become a back door that rewrites it. So the freshly stripped
-    /// text is compared against the current content first, and a mismatch
-    /// refuses rather than clobbering whatever produced it. Edits
-    /// produce a mismatch:
-    ///
-    /// - **Edited since ingest** (`snap.edited_since_ingest`): the block's
-    ///   provenance row records what *arrived*, not what the document *is*
-    ///   after `kj block edit`/`block_edit` ran. Reprojecting would overwrite
-    ///   the edit.
-    /// Only when the text still matches byte-for-byte are the new spans —
-    /// which are addressed by offsets into exactly that text — safe to
-    /// install.
+    /// `kj block reproject` — re-run the current parser over the stored
+    /// original and re-emit style spans. Compares stripped text byte-for-byte
+    /// against current block content first and refuses on mismatch (e.g., if
+    /// edited since ingest).
     fn block_reproject(&self, id_str: &str, caller: &KjCaller) -> KjResult {
-        // Only `ansi-strip` is implemented — see the clap `///` on
-        // `Reproject`. Hardcoded rather than a parameter: the `--transform`
-        // flag this used to take could only ever error on any other value,
-        // which the "prefer deleting a mechanism to generalizing it" stance
-        // (CLAUDE.md) says to delete rather than keep guarding.
+        // Only `ansi-strip` is implemented.
         let transform = kaijutsu_ansi::TRANSFORM_NAME;
         let block_id = match self.resolve_block_id(id_str, None, caller) {
             Ok(id) => id,
@@ -1972,14 +1918,7 @@ pub(crate) fn short_key(id: &kaijutsu_types::BlockId) -> String {
     format!("{}#{}", id.principal_id.short(), id.seq)
 }
 
-/// Does this bare word look like the `<principal8>` half of a short block id
-/// that lost its `#<seq>`?
-///
-/// `PrincipalId::short()` is exactly 8 lowercase hex chars, so a bare word of
-/// that shape arriving where a full id was expected is overwhelmingly the kaish
-/// mid-word-comment trap rather than a typo — see `resolve_block_id`. Kept
-/// deliberately narrow: only an exact 8-char all-hex word qualifies, so a
-/// genuine typo still gets the generic message.
+/// Does this bare word look like the 8-hex `<principal8>` half of a short id?
 fn prefix_looks_like_a_principal_short(word: &str) -> bool {
     word.len() == 8 && word.chars().all(|c| c.is_ascii_hexdigit())
 }
@@ -3107,10 +3046,8 @@ mod tests {
         );
     }
 
-    /// Without `-c`, a short id that exists only in another context must
-    /// fail loudly and name the context it actually searched — never a
-    /// silent not-found that leaves the caller guessing which context was
-    /// checked (CLAUDE.md: "Silent fallbacks are often a mistake").
+    /// Without `-c`, a short id existing only in another context fails loudly
+    /// and names the context searched.
     #[tokio::test]
     async fn block_read_short_id_not_in_default_context_names_the_context_searched() {
         let d = test_dispatcher().await;
@@ -3145,11 +3082,8 @@ mod tests {
         assert!(!prefix_looks_like_a_principal_short(""), "empty");
     }
 
-    /// Short-id resolution scopes to the caller's current context and
-    /// disambiguates by (principal-short, seq). If two principals in the
-    /// same context ever collide on the 8-hex entropy tail, that must be
-    /// reported loudly with every candidate — never silently picked
-    /// (CLAUDE.md: "Silent fallbacks are often a mistake").
+    /// Short-id resolution errors loudly with all candidates if two principals
+    /// collide on the 8-hex entropy tail.
     #[tokio::test]
     async fn block_read_short_id_ambiguous_errors_with_both_candidates() {
         let d = test_dispatcher().await;
@@ -5251,11 +5185,9 @@ mod tests {
         assert!(parse_range_spec("0:b").is_err());
     }
 
-    // ── New: block original / reproject (docs/ansi-and-beyond.md) ──────
+    // ── block original / reproject ─────────────────────────────────────
 
-    /// The bytes an ingest hook would have captured: SGR red, some text, reset.
-    /// Deliberately includes a control byte that is *not* ESC (`\r`) so the
-    /// terminal-transcription path has something besides ESC to escape.
+    /// Sample ingest bytes: SGR red, text, reset, and `\r\n`.
     const ANSI_ORIGINAL: &[u8] = b"\x1b[31mred\x1b[0m plain\r\n";
 
     /// Write a provenance row the way an ingest hook would, and insert the
@@ -5315,9 +5247,8 @@ mod tests {
         );
     }
 
-    /// Without `--out` the bytes are transcribed, never replayed: ESC becomes
-    /// ␛ so no escape sequence reaches a real tty (docs/ansi-and-beyond.md
-    /// safety invariant 3), and the output says where the exact bytes live.
+    /// Without `--out`, bytes are transcribed (ESC becomes `␛`) rather than
+    /// replayed raw to the terminal.
     #[tokio::test]
     async fn block_original_terminal_path_makes_escapes_visible() {
         let d = test_dispatcher().await;
@@ -5492,10 +5423,7 @@ mod tests {
         );
     }
 
-    /// `reproject` no longer takes `--transform` (only one transform is ever
-    /// implemented, so the flag could only error — deleted per CLAUDE.md
-    /// "prefer deleting a mechanism to generalizing it"). Passing it is now a
-    /// clap parse error, not a `KjResult::Err` from `block_reproject` itself.
+    /// `reproject` rejects the removed `--transform` flag at clap parse time.
     #[tokio::test]
     async fn block_reproject_rejects_the_deleted_transform_flag() {
         let d = test_dispatcher().await;

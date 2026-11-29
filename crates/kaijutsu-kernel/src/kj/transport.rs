@@ -1,16 +1,9 @@
-//! Transport subcommand: the musician's play/stop/pause/tempo control surface.
+//! Transport subcommand: play/stop/pause/tempo control over track clock domains.
 //!
-//! The beat lives on the **track** now (`docs/tracks.md`, "The track entity"). A context
-//! *attaches* to a track to be beaten by it. Transport is a single operation
-//! on one clock domain — no per-context fan-out. Clock-domain verbs name the
-//! **track** (`--track <name>`); kaish does the context→track lookup when
-//! `--track` is omitted, so `kj` stays crisp.
-//!
-//! The kernel can't reach the server's beat scheduler directly; it sends a
-//! [`BeatCommand`](crate::hyoushigi::BeatCommand) over the ingress the server
-//! installed at startup. Like `kj drive`, when no scheduler is wired this is an
-//! explicit user command, so it reports the failure rather than silently
-//! no-opping.
+//! Contexts attach to tracks; when `--track` is omitted, kaish resolves it from
+//! context attachment. Commands are forwarded as
+//! [`BeatCommand`](crate::hyoushigi::BeatCommand) over the server-installed
+//! ingress (returns an error if no scheduler is wired).
 
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
@@ -175,9 +168,8 @@ enum TransportCommand {
         #[arg(long)]
         track: Option<String>,
     },
-    // Track deletion is a rename-aside tombstone (`docs/tracks.md`, "Transport").
-    // Recovery is sqlite-only by decision: stop the kernel, then run
-    // `UPDATE tracks SET track_id = '<name>', deleted_at = NULL WHERE track_id = '<name>~tombstone-<epoch-ms>'`.
+    // Track deletion is a rename-aside tombstone. Recovery requires stopping the
+    // kernel and resetting `track_id` and `deleted_at = NULL` in SQLite.
     /// Delete a track (`--track <name>` is required). Stops the clock, detaches
     /// every attached context, and tombstones the track so `kj transport list`
     /// hides it. Leaves the score context untouched; attaching `--track <name>`
@@ -223,12 +215,8 @@ enum TransportCommand {
 }
 
 impl TransportCommand {
-    /// The `--context` ref this verb targets (shared across all verbs).
-    ///
-    /// `Delete` has no `--context` — deletion is deliberately never resolved
-    /// from the caller's attachment, so there is nothing here to feed the
-    /// `resolve_context_arg(None, ..)` default-to-current-context fallback used
-    /// by every other verb's track resolution.
+    /// `Delete` has no `--context` — deletion never infers a track from the
+    /// caller's attachment.
     fn context(&self) -> Option<&str> {
         match self {
             TransportCommand::Attach { context, .. }
@@ -512,9 +500,8 @@ impl KjDispatcher {
                 }
 
                 TransportCommand::Delete { track } => {
-                    // Deliberately bypasses `resolve_track_for_ctx` entirely —
-                    // the whole point of this verb is that it NEVER infers a
-                    // track from the caller's own attachment.
+                    // Bypass `resolve_track_for_ctx`: delete never infers a
+                    // track from the caller's attachment.
                     let track_id = match TrackId::new(track.as_str()) {
                         Ok(t) => t,
                         Err(e) => {

@@ -1,24 +1,7 @@
-//! Generic OpenAI-compatible chat-completions provider.
+//! Generic OpenAI-compatible `/chat/completions` provider.
 //!
-//! Speaks the OpenAI `/chat/completions` dialect, which a wide field of
-//! servers implement: a local lemonade / llama.cpp server, Ollama, OpenAI
-//! itself, and DeepSeek. The DeepSeek-specific preset (required key,
-//! `api.deepseek.com`, the V4 reasoning-echo quirk) lives in
-//! [`crate::llm::deepseek`] as a thin wrapper over this [`Client`].
-//!
-//! Submodules:
-//! - [`types`] — chat-completions native request/response/chunk types.
-//! - [`build`] — kaijutsu `Message` / `ContentBlock` → wire shapes.
-//! - [`sse`] — Server-Sent Events parser (`data:` chunks + `[DONE]`).
-//! - [`stream`] — SSE → kaijutsu `StreamEvent` state machine.
-//! - [`responses`] — the `/v1/responses` wire under the ChatGPT plan
-//!   contract, which the `chatgpt` backend speaks through
-//!   [`Client::stream_responses`].
-//!
-//! [`Client`] owns a `reqwest::Client` and attaches `Authorization: Bearer`
-//! per request *when a key is configured* — local servers need none.
-//! `stream()` POSTs to `/chat/completions` with `stream: true`; a one-shot
-//! prompt streams too (`Provider::prompt_with_system`).
+//! Covers OpenAI, local llama.cpp/Ollama servers, DeepSeek ([`crate::llm::deepseek`]), Alibaba
+//! ([`crate::llm::alibaba`]), and ChatGPT `/v1/responses` via [`responses`].
 
 pub mod build;
 pub mod responses;
@@ -74,18 +57,8 @@ pub struct Client {
     endpoint: Option<Arc<Endpoint>>,
 }
 
-/// Whether `base_url` points at OpenAI's own hosted API — the ONE
-/// `/chat/completions` server (live-probed 2026-08-03 against
-/// gpt-5.6-terra) that REJECTS `max_tokens` outright in favor of
-/// `max_completion_tokens`, and that actually honors `reasoning_effort`.
-/// Every other OpenAI-compatible endpoint (ollama, llama.cpp, a gateway) —
-/// and DeepSeek, whose own preset takes over before this check would ever
-/// matter — keeps the plain `max_tokens` dialect.
-///
-/// Deliberately NOT a full URL-parse dependency: a plain host-segment
-/// compare after stripping the scheme is enough for this one closed
-/// comparison, and it's pure/cheap to unit test with adversarial inputs
-/// (a lookalike host, a path containing the string, mixed case).
+/// Whether `base_url` points at hosted `api.openai.com` (requires `max_completion_tokens` instead
+/// of `max_tokens`, and supports `reasoning_effort`).
 pub(crate) fn is_hosted_openai(base_url: &str) -> bool {
     let without_scheme = base_url
         .split_once("://")
@@ -535,10 +508,6 @@ impl Stream {
         self.cancel.cancel();
     }
 }
-
-// ============================================================================
-// End-to-end tests: drive bytes through Stream::next_event().
-// ============================================================================
 
 #[cfg(test)]
 mod tests {

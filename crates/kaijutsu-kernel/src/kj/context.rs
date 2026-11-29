@@ -53,13 +53,10 @@ impl From<ContextConfigArgs> for ContextConfig {
 
 #[derive(Subcommand, Debug)]
 enum ContextCommand {
-    /// Make a new context performed by a character, that answers to this
-    /// context: `kj context create coder`. The label is the character's name,
-    /// or `<name>-2`, `-3` and so on when a live context holds it. The new
-    /// context runs the character's rc directory and its model, copied now
-    /// under `model`; the output says when the character has none. A
-    /// person's context runs no model. Needs the operator capability and a
-    /// live character caller.
+    /// Create a context performed by a character: `kj context create coder`.
+    /// Uses `--name` or `<name>` (`-2`, `-3`, ... if taken), runs the
+    /// character's rc directory, and copies its `model`. Requires operator and
+    /// a live character caller.
     #[command(alias = "new")]
     Create {
         /// The live character that performs the new context. Its senpai's
@@ -101,15 +98,9 @@ enum ContextCommand {
         #[arg(long, value_name = "CONTEXT", conflicts_with = "tree")]
         senpai: Option<String>,
     },
-    /// Show a context's metadata (default: current), also as `show`: its
-    /// identity (short and full id), every slot with its settings and who
-    /// judges its gate asks, its state (turn in flight, held by a refusal,
-    /// pending asks), the contexts that answer to it, its lineage (senpai,
-    /// reviewer, predecessor, and what its rc scripts changed since the
-    /// predecessor), its loadout, its rc run and track, its environment, and
-    /// its usage and cost. A section with nothing to say is left out. The
-    /// JSON record carries every field. `kj context current` prints only
-    /// the current context's label and id.
+    /// Show a context's metadata (default: current; alias: `show`).
+    /// Includes identity, slots, turn/gate state, kohai, lineage, loadout, rc
+    /// run/track, environment, and token usage.
     #[command(visible_alias = "show")]
     Info {
         /// Context to show. Defaults to the current context. Accepts `.`,
@@ -129,11 +120,6 @@ enum ContextCommand {
     },
     /// Show the system instructions and runtime facts used for this context's
     /// next model turn (default: current).
-    // Mirrors `crate::llm::build_system_prompt` (llm_stream.rs's
-    // `spawn_llm_for_prompt`) exactly, reading the live DriftRouter handle
-    // rather than falling back to the KernelDb row — a resolved target with
-    // no drift handle renders label/state/provider/model all absent, the
-    // same honest gap a real turn would hit.
     Prompt {
         /// Context whose system prompt to render. Defaults to the current
         /// context. Ids and labels come from `kj context list`.
@@ -380,8 +366,7 @@ struct EgressAssignment {
     caller_actor: kaijutsu_types::PrincipalId,
 }
 
-/// How a new context row gets its performer, senpai and slots
-/// (`docs/senpai-kohai.md`, "Creating, forking, rotating").
+/// How a new context row gets its performer, senpai and slots.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CharacterPlacement {
     /// The context has no performer (a handoff log, scratch) and answers to
@@ -639,28 +624,13 @@ impl KjDispatcher {
             }
         };
 
-        // Mutating or destroying an *existing* context is operator authority.
-        // `scratch` is deliberately ungated: it is the bootstrap entry point,
-        // needing no parent, so a fresh, unjoined session can still make its
-        // first context. Creating any other context is `kj context create`.
-        // Read/navigation verbs (list/info/current/switch/log) stay ungated
-        // too.
-        //
-        // `rebind` is ungated on that same argument, and must stay that way: it
-        // re-runs the rc lifecycle that assigns loadouts, so it grants exactly
-        // what birth would have and nothing the caller chose. Gating it on
-        // `Operator` would put the repair for a no-loadout context behind a
-        // capability that exact context cannot hold — the lockout it exists to
-        // undo. Its own guards (no usable loadout, not archived) are in
-        // `context_rebind`.
-        //
-        // `conclude`, `promote`, and `demote` need Operator and more: which
-        // seat may act on which target is decided per target
-        // (`require_placement_authority`).
-        //
-        // Bulk archive and rotate take Operator or a live root character.
-        // Single-target archive checks the direct senpai exception after
-        // resolving its target.
+        // Mutating an existing context requires Operator. `scratch` (bootstrap
+        // entry point), read/navigation verbs, and `rebind` (re-runs rc lifecycle
+        // to assign loadouts; gating it behind Operator would lock out the repair
+        // it exists to provide) stay ungated. `conclude`/`promote`/`demote`
+        // check per-target authority in `require_placement_authority`; bulk
+        // `archive`/`rotate` take Operator or a live root character; single
+        // `archive` checks the direct-senpai exception after target resolution.
         let changes_controls = matches!(&parsed.command, ContextCommand::Control(c) if c.changes_list());
         if (changes_controls || matches!(
             parsed.command,
@@ -928,30 +898,10 @@ impl KjDispatcher {
         KjResult::ok_with_data(text.trim_end().to_string(), serde_json::Value::Array(records))
     }
 
-    /// Render the system prompt this context actually gets: the exact
-    /// `rc sections → <situation>` assembly `spawn_llm_for_prompt`
-    /// builds for a real turn (`crates/kaijutsu-server/src/llm_stream.rs`),
-    /// reusing the same pure pieces (`build_system_prompt`,
-    /// `extract_system_prompt_sections`, `context_model`) so this
-    /// view cannot drift from what actually ships to the model — it is not
-    /// a second implementation of the assembly, only a read-only caller of
-    /// the same one.
-    ///
-    /// Deliberately more permissive than the turn path in one respect: an
-    /// unresolved model backend is not fatal here (`spawn_llm_for_prompt`
-    /// refuses to run a turn without one) — the `<model>` addendum fields
-    /// are simply omitted. Previewing a prompt is exactly the thing you
-    /// want to do while a context's model is still unconfigured.
-    ///
-    /// Model source and the staging guard both mirror the turn path
-    /// exactly:
-    ///
-    /// - **Model source.** Both sides call the same `context_model`, which
-    ///   reads the context's slots, so a preview can't show a `<model>`
-    ///   the turn would not pick.
-    /// - **Staging.** A `Staging` context is refused here exactly as
-    ///   `spawn_llm_for_prompt` refuses it, instead of rendering a prompt
-    ///   that could not actually run.
+    /// Render the system prompt this context would receive, reusing the
+    /// turn-path builder (`build_system_prompt`, `extract_system_prompt_sections`,
+    /// `context_model`). Omits `<model>` addendum fields if the model backend is
+    /// unresolved; refuses `Staging` contexts just like `spawn_llm_for_prompt`.
     async fn context_prompt(&self, context: Option<&str>, caller: &KjCaller) -> KjResult {
         // Same !Send guard-scoping constraint as context_info: KernelDb's
         // parking_lot::MutexGuard must not cross an `.await` below.
@@ -1132,13 +1082,9 @@ impl KjDispatcher {
         }
     }
 
-    /// `kj context create` (`docs/senpai-kohai.md`, "Creating, forking,
-    /// rotating"): makes a new context performed by `character`. Its senpai
-    /// is the caller's context, or the context `senpai` names when the
-    /// caller's character is that context's character or its lineage root.
-    /// `parent` is provenance only
-    /// and defaults to the caller's context. The caller must be a live
-    /// character.
+    /// `kj context create`: makes a new context performed by `character`,
+    /// answering to the caller's context (or `--senpai` if authorized).
+    /// `--parent` is provenance only and defaults to the caller's context.
     pub(crate) async fn context_create(
         &self,
         label: Option<&str>,
@@ -1483,28 +1429,9 @@ impl KjDispatcher {
         }))
     }
 
-    /// `kj context rebind [<ctx>]` — re-run the `create` rc lifecycle against a
-    /// context that has no usable loadout. Context creation retains the context
-    /// and its Error blocks when lifecycle policy fails; rebind repairs only
-    /// that missing-loadout state.
-    ///
-    /// **Ungated on the same argument that leaves `create` ungated** (see
-    /// `dispatch_context`): the loadout comes from the rc lifecycle, not from
-    /// the caller, so a rebind grants exactly what birth would have granted and
-    /// nothing the caller picked. The guards below are what keep it a *repair*
-    /// rather than a general "re-run rc" button:
-    ///
-    /// * **no usable loadout** — gating on the outcome, not on which script
-    ///   failed, catches both a binding step that errored and one that ran and
-    ///   bound nothing. It also stops a warm context from re-running `create`
-    ///   scripts, which are not idempotent (`S00-stance` appends a stance,
-    ///   `S20-arm` arms a beat).
-    /// * **not archived** — archived contexts are retained work, inert by
-    ///   design; unarchive first if a repair is really wanted.
-    ///
-    /// A context that fails the read-back afterwards is reported as a failure,
-    /// not as a cheerful success: the binding step is still broken and the
-    /// operator needs to know that before they try to use the context.
+    /// `kj context rebind [<ctx>]` — re-run `create` rc lifecycle on a context
+    /// with no usable loadout (refuses archived contexts or contexts that
+    /// already have a loadout; see `dispatch_context` for why this is ungated).
     async fn context_rebind(&self, target_arg: Option<&str>, caller: &KjCaller) -> KjResult {
         let (row, admission) = {
             let db = self.kernel_db().lock();
@@ -1575,16 +1502,10 @@ impl KjDispatcher {
     }
 
     /// Re-run the rc `create` lifecycle against a context with no usable
-    /// loadout, then report whether it has one afterward. Shared by `kj
-    /// context rebind` and boot's `ensure_root_contexts`
-    /// (`crate::kj::character`), which repair the same missing-loadout state
-    /// through the same path — a rebind grants exactly what the `create`
-    /// lifecycle would have granted, never something the caller picks.
-    ///
-    /// Individual script failures land as Error blocks rather than an `Err`
-    /// from the lifecycle, so the read-back after `rc::run` is what actually
-    /// says whether the repair took — an `Ok(false)` here means the lifecycle
-    /// ran to completion and still bound nothing, not that it failed to run.
+    /// loadout and read back whether it now has one (used by `kj context rebind`
+    /// and boot's `ensure_root_contexts`). Individual script failures land as
+    /// Error blocks, so read-back is authoritative (`Ok(false)` means the
+    /// lifecycle completed without binding a loadout).
     pub(crate) async fn rebind_loadout(
         &self,
         context_id: ContextId,
@@ -1681,8 +1602,7 @@ impl KjDispatcher {
         ))
     }
 
-    /// The one authority rule for `act` on `target`, as a refusal message
-    /// (`docs/senpai-kohai.md`, "Authority").
+    /// Check `act` authority on `target`, returning a refusal message if denied.
     pub(crate) fn require_authority(
         &self,
         target: ContextId,
@@ -1758,8 +1678,7 @@ impl KjDispatcher {
             return KjResult::Err(format!("kj context set: {e}"));
         }
 
-        // `--egress-allow`/`--egress-deny` need authority over the target
-        // (`docs/egress.md`, "Who changes the list").
+        // `--egress-allow`/`--egress-deny` require authority over the target.
         if !egress_allow.is_empty() || !egress_deny.is_empty() {
             let mut allow = Vec::with_capacity(egress_allow.len());
             for host in egress_allow {
@@ -1822,16 +1741,8 @@ impl KjDispatcher {
     }
 
     /// `kj context hydrate [<ctx>] --window <N> [--mark <block>]` / `--clear` —
-    /// set or clear the conversation hydration window.
-    ///
-    /// With a window the context hydrates only `[0, marker] ∪ last-N` instead of
-    /// its whole history — the cost guard for endless musician logs (design:
-    /// `docs/chameleon.md`, the hydration marker). The prefix marker defaults to
-    /// the context's current tail (pin everything so far, slide a window over what
-    /// comes next); a musician's `create` rc sets this once. `--clear` reverts to
-    /// hydrating everything. Advancing the marker on a durable revision is the
-    /// same call again — an in-place upsert, not a per-turn write (the tail slides
-    /// in memory).
+    /// set or clear the `[0, marker] ∪ last-N` conversation hydration window.
+    /// `mark` defaults to the current tail; `--clear` restores full hydration.
     fn context_hydrate(
         &self,
         target_arg: Option<&str>,
@@ -2340,35 +2251,16 @@ impl KjDispatcher {
         Ok(())
     }
 
-    /// `kj context rotate [<ctx>]` — replace a context with a successor that
-    /// carries its configuration (`docs/character.md`, "Roots and
-    /// rotation"; `docs/senpai-kohai.md`, "Creating, forking, rotating").
+    /// `kj context rotate [<ctx>]` — replace a context with a fresh successor
+    /// (`docs/character.md`).
     ///
-    /// `ctx` names the predecessor. The successor row, its context character
-    /// (the same character, slots read fresh from the character's static
-    /// settings, the predecessor's senpai), env, and cwd land in one
-    /// transaction, unlabeled. The `create` rc lifecycle runs next and cannot
-    /// share a transaction. Only a successor with a usable loadout takes over:
-    /// one more transaction archives the predecessor, reparents its live kohai
-    /// to the successor, and moves its label, ring seat and `handoff_ctx` and
-    /// `root_ctx` pointers, after the predecessor's `archive` rc lifecycle
-    /// runs. Archived kohai keep their historical `senpai_ctx`. Otherwise the
-    /// predecessor stays live and the successor stays unlabeled for
-    /// inspection. The hydration window is not copied: its marker names a
-    /// block in the predecessor.
-    ///
-    /// `migrate` carries the predecessor's conversation into the successor
-    /// before its create lifecycle runs, leaving out the predecessor's
-    /// system instructions and dropping what the `--drop` entries name. The
-    /// lifecycle's blocks follow the carried conversation.
-    ///
-    /// `compact` carries a summary and the last `keep` turns instead
-    /// ([`Self::compact_conversation`]), settled the same way and before
-    /// anything is created.
-    ///
-    /// A character's handoff log has no performer: its rotation
-    /// points `characters.handoff_ctx` at the successor and checks no loadout.
-    /// Any other context with no performer refuses.
+    /// Creates an unlabeled successor with fresh character slots, copied
+    /// env/cwd, and runs its `create` lifecycle. If it gains a usable loadout,
+    /// archives the predecessor (after its `archive` lifecycle), reparents live
+    /// kohai, and moves label/ring seat/`handoff_ctx`/`root_ctx`. Supports
+    /// `--migrate` (copy conversation without old system prompt) and `--compact`
+    /// (summary + last `--keep` turns). Handoff logs have no performer and swap
+    /// `characters.handoff_ctx` without a loadout check.
     async fn context_rotate(&self, ctx_ref: Option<&str>, migrate: Option<&[String]>, compact: Option<usize>, handoff: Option<&str>, caller: &KjCaller) -> KjResult {
         let (predecessor, character, handoff_owner) = {
             let db = self.kernel_db().lock();
@@ -2404,8 +2296,7 @@ impl KjDispatcher {
         }
         let placement = match (&character, &handoff_owner) {
             (Some(character), _) => {
-                // The one authority rule, and the context's own character
-                // (`docs/senpai-kohai.md`, "Authority").
+                // Check senpai-kohai authority, plus allow the context's own performer.
                 if character.principal_id != caller.actor_id {
                     // A rotation from an rc lifecycle is checked with the seat
                     // whose lifecycle runs as the actor, as archive is.
@@ -3030,26 +2921,13 @@ impl KjDispatcher {
         Ok(sheet.is_some_and(|sheet| sheet.root && sheet.retired_at.is_none()))
     }
 
-    /// Authority to conclude a context or change its ring placement
-    /// (`docs/character.md`, "The console places contexts").
+    /// Check placement/conclude authority (`docs/character.md`).
     ///
-    /// - A person (a live root character), acting from any context, needs
-    ///   no capability. Every other caller needs Operator. A context grants
-    ///   nothing because of what it is.
-    /// - A person may act on any context, except that nobody concludes a
-    ///   root console (`characters.root_ctx`), and only the person whose
-    ///   console it is (`characters.console_ctx`) concludes or demotes the
-    ///   console while that person is a live root; after that, any person
-    ///   may.
-    /// - A caller in the console may act on any context, but may not demote
-    ///   or conclude a root console or the console.
-    /// - Any other seat may act on any context that is not a root console,
-    ///   the console, or its own. Its own is the context the call runs in,
-    ///   or any context its character plays.
-    /// Whom a context asks to act for it, as a clause ending in "or ": the
-    /// character that performs its senpai and its lineage root
-    /// ([`crate::kernel_db::KernelDb::context_authority`]), each when it has
-    /// one. Empty when it has neither.
+    /// - Live root characters need no capability and may act on anything except
+    ///   concluding a root console or touching another live root's console.
+    /// - Console callers need Operator and cannot demote/conclude root consoles or the console.
+    /// - Other seats need Operator and cannot act on root consoles, the console, or their own contexts.
+    /// Note: `who_answers_for` below builds the refusal suffix naming the senpai holder / lineage root.
     fn who_answers_for(&self, caller: &KjCaller) -> String {
         let Some(here) = caller.context_id else { return String::new() };
         let db = self.kernel_db().lock();
@@ -4290,10 +4168,8 @@ mod tests {
         assert_eq!(data["performer"], owner.to_hex());
     }
 
-    /// `docs/egress.md`, "Who changes the list": the caller must hold the
-    /// authority the one rule names. A context's own
-    /// model-played performer cannot widen its own egress list; the
-    /// context's effective reviewer and its lineage root both can.
+    /// A context's own model-played performer cannot widen its egress list; its
+    /// effective reviewer and lineage root both can.
     #[tokio::test]
     async fn context_set_egress_allow_requires_the_one_authority_rule() {
         let d = test_dispatcher().await;
@@ -4444,12 +4320,8 @@ mod tests {
         conn.execute("UPDATE context_slots SET max_tokens = NULL WHERE role = 'model'", []).unwrap();
     }
 
-    /// A judge shadow's `model` slot names a council server and carries no
-    /// `max_tokens`. The shadow runs no chat turn, which is not corruption,
-    /// and `kj context list|log|info` show it, naming the fix.
-    ///
-    /// Falsified by exempting a slot by its role rather than its backend's
-    /// kind: the shadow's slot is role `model`, as a chat model's is.
+    /// A judge shadow's `model` slot names a council server with no `max_tokens`
+    /// (it runs no chat turns, which is valid and shown by `list`/`log`/`info`).
     #[tokio::test]
     async fn a_judge_shadow_with_a_council_slot_and_no_max_tokens_lists() {
         let (d, seat, shadow) = judge_shadow_fixture(None).await;
@@ -4478,10 +4350,7 @@ mod tests {
         assert!(r.is_ok(), "{}", r.message());
     }
 
-    /// A character's model on a council server with `max_tokens` is a chat
-    /// model: the context runs turns on it like any other.
-    ///
-    /// Falsified by reading every council slot as no chat model.
+    /// A character's model on a council server with `max_tokens` runs chat turns.
     #[tokio::test]
     async fn a_council_model_with_max_tokens_is_a_chat_model() {
         let (d, _seat, shadow) = judge_shadow_fixture(Some(2048)).await;
@@ -4602,10 +4471,7 @@ mod tests {
         assert!(d.kernel_db().lock().get_context(lane).unwrap().unwrap().is_archived());
     }
 
-    /// A context's own performer archives it (an MCP client ends its own
-    /// session this way); another character does not.
-    ///
-    /// Falsified by dropping the `OwnPerformer` arm from `context_authority`.
+    /// A context's own performer may archive it; another character may not.
     #[tokio::test]
     async fn a_performer_archives_its_own_context() {
         let d = test_dispatcher().await;
@@ -4662,9 +4528,8 @@ mod tests {
         );
     }
 
-    /// With neither `--parent` nor `--top`, a created context's parent is
-    /// the caller's own current context (`docs/fork-and-create.md`, "Where
-    /// a created context sits").
+    /// Without `--parent`, a created context's parent is the caller's current
+    /// context.
     #[tokio::test]
     async fn context_create_defaults_parent_to_the_callers_current_context() {
         let d = test_dispatcher().await;
@@ -4912,10 +4777,8 @@ mod tests {
         );
     }
 
-    /// A person performs a context of any type under their own root console:
-    /// it runs no model turns, so the person confirms their own work there
-    /// and the self-review check does not apply. Falsified by reading the
-    /// type.
+    /// A person runs no model turns in contexts they perform, so self-review
+    /// checks do not apply.
     #[tokio::test]
     async fn a_person_performs_a_context_of_any_type_under_their_root_console() {
         let d = test_dispatcher().await;
@@ -5766,11 +5629,7 @@ mod tests {
         install_rc_script_file(d, &format!("/config/rc/{dir}/archive/S10-test.kai"), body).await;
     }
 
-    /// Rotation archives the predecessor through its `archive` lifecycle,
-    /// so its scripts run as they do for `kj context archive`.
-    ///
-    /// Falsified by archiving the predecessor inside the rotation
-    /// transaction alone: no archive run is recorded for it.
+    /// Rotation archives the predecessor through its `archive` lifecycle.
     async fn rotate_runs_the_predecessor_s_archive_lifecycle_body() {
         let f = rotation_fixture().await;
         install_archive_script(&f.d, f.seat, "true").await;
@@ -5958,11 +5817,8 @@ mod tests {
         crate::on_rc_thread(rotate_carries_the_seat_to_its_successor_body);
     }
 
-    /// A rotation copies the character's model fresh: the seat keeps the
-    /// model it was made with, and the successor takes the new one under
-    /// `model` and `distill`.
-    ///
-    /// Falsified by a rotation that skips the character's model.
+    /// Rotation reads the character's `model` and `distill` slots fresh; the
+    /// predecessor keeps what it was created with.
     async fn rotate_picks_up_a_changed_character_model_body() {
         let f = rotation_fixture().await;
         {
@@ -6120,10 +5976,7 @@ mod tests {
         assert_eq!(policy.beats_per_phrase, 32);
     }
 
-    /// Rotation carries the control list to the successor, in order, with
-    /// layers, and the predecessor keeps its own.
-    ///
-    /// Falsified by a rotation that does not copy the list.
+    /// Rotation copies the control list with layers to the successor.
     #[test]
     fn rotation_copies_the_control_list_to_the_successor() {
         crate::on_rc_thread(rotation_copies_the_control_list_to_the_successor_body);
@@ -6636,10 +6489,7 @@ mod tests {
         assert!(d.kernel_db().lock().get_context(context_id).unwrap().is_none(), "nothing was inserted");
     }
 
-    /// A person is exempt from the self-review check in every context they
-    /// perform: a kohai of the person under their own console, and the
-    /// rotation of the console itself. Falsified by exempting only the root
-    /// console's rotation.
+    /// A person is exempt from self-review in every context they perform.
     #[tokio::test]
     async fn a_person_starts_a_kohai_under_their_console_and_rotates_it() {
         let d = test_dispatcher().await;
@@ -6710,10 +6560,8 @@ mod tests {
         message[start..].split('\'').next().unwrap().to_string()
     }
 
-    /// The character's name fills in the label, and the character performs
+    /// Default label comes from the character name, and the character performs
     /// the context.
-    ///
-    /// Falsified by taking the label from the parent's.
     #[tokio::test]
     async fn context_create_takes_the_characters_label() {
         let (d, c) = create_fixture().await;
@@ -6724,10 +6572,7 @@ mod tests {
         assert_eq!(d.kernel_db().lock().context_character(row.context_id).unwrap().unwrap().principal_id, performer);
     }
 
-    /// The second context of a character takes the first free `<name>-N`.
-    ///
-    /// Falsified by suffixing from `-1`, by skipping a taken suffix, or by
-    /// refusing instead of suffixing.
+    /// Subsequent contexts for a character take the first free `<name>-N`.
     #[tokio::test]
     async fn context_create_suffixes_the_label_a_live_context_holds() {
         let (d, c) = create_fixture().await;
@@ -6746,9 +6591,7 @@ mod tests {
         assert_eq!(created_label(&next), "typed-5");
     }
 
-    /// Only a live context holds a label; an archived one frees it.
-    ///
-    /// Falsified by suffixing past an archived holder.
+    /// Only live contexts hold labels; archiving frees the label.
     #[tokio::test]
     async fn context_create_reuses_the_name_of_an_archived_context() {
         let d = test_dispatcher().await;
@@ -6776,10 +6619,7 @@ mod tests {
         assert!(d.kernel_db().lock().find_context_by_label("typed").unwrap().is_none());
     }
 
-    /// A context has no type to choose: `--type` on `create`, `set` and
-    /// `archive --children` is an unknown argument, and nothing changes.
-    ///
-    /// Falsified by keeping any of the three flags.
+    /// `--type` is rejected on `create`, `set`, and `archive --children`.
     #[tokio::test]
     async fn context_verbs_take_no_type_flag() {
         let (d, c) = create_fixture().await;
@@ -6806,10 +6646,7 @@ mod tests {
         assert!(d.kernel_db().lock().find_context_by_label("lane-2").unwrap().is_none(), "--name never suffixes");
     }
 
-    /// A character creates, and so does a person: the performer's rc
-    /// directory is all a create needs.
-    ///
-    /// Falsified by refusing a create for a person.
+    /// A person can perform a created context using their rc directory.
     #[tokio::test]
     async fn context_create_needs_no_type_for_a_character_or_a_person() {
         let (d, c) = create_fixture().await;
@@ -6842,10 +6679,7 @@ mod tests {
         assert!(message.to_uppercase().contains("CHARACTER") && message.contains("required"), "{message}");
     }
 
-    /// A performer that names no rc directory refuses the create before any
-    /// row lands, naming the command that fixes it.
-    ///
-    /// Falsified by a create that commits a context whose lifecycle then fails.
+    /// A performer with no rc directory refuses create before inserting any row.
     #[tokio::test]
     async fn context_create_refuses_a_performer_with_no_rc_dir() {
         let d = test_dispatcher().await;
@@ -6866,11 +6700,8 @@ mod tests {
         );
     }
 
-    /// The pre-commit create-bucket check reads the performer's rc
-    /// directory: a directory with no create script refuses, naming it; a
-    /// directory that has one creates, and its create lifecycle runs.
-    ///
-    /// Falsified by a check that skips the directory.
+    /// Pre-commit create-bucket check requires a create script in the
+    /// performer's rc directory.
     #[tokio::test]
     async fn context_create_checks_the_performers_create_bucket() {
         let d = std::sync::Arc::new(test_dispatcher().await);
@@ -6936,10 +6767,8 @@ mod tests {
         );
     }
 
-    /// `--env` validates its key at write time, after `--system-prompt` has
-    /// already been written. One failed field must leave the row as it was.
-    ///
-    /// Falsified by applying the fields outside one transaction.
+    /// `--system-prompt` and invalid `--env` commit atomically (failure rolls
+    /// back the entire transaction).
     #[tokio::test]
     async fn context_set_partial_failure_commits_nothing() {
         let d = test_dispatcher().await;
@@ -7752,9 +7581,7 @@ mod tests {
         assert!(placement_unchanged(&placement_row(&f, f.elsewhere)));
     }
 
-    /// A context grants nothing because of what it is: a model seat acting
-    /// from inside a person's root console has no person's authority there.
-    /// Falsified by reading the caller's context.
+    /// A model seat acting from inside a root console has no person authority.
     #[tokio::test]
     async fn a_root_console_grants_a_model_seat_nothing() {
         let f = placement_fixture().await;
@@ -7768,9 +7595,7 @@ mod tests {
         }
     }
 
-    /// The console is the context a person's sheet points at, whatever its
-    /// label: a model seat in a context labeled `console-2` that no sheet
-    /// names holds no console authority. Falsified by reading the label.
+    /// Console authority comes from the sheet pointer, not the `console-2` label.
     #[tokio::test]
     async fn a_console_labeled_context_no_sheet_names_is_not_the_console() {
         let f = placement_fixture().await;
@@ -7818,10 +7643,7 @@ mod tests {
         assert_eq!(f.d.kernel_db().lock().get_character(f.amy).unwrap().unwrap().console_ctx, None, "the archive cleared the pointer");
     }
 
-    /// The demote step that would archive a root console refuses as
-    /// `kj context archive` does, for the person whose root console it is
-    /// and for another person, with or without `--confirm`. Falsified by
-    /// dropping the root-console check from the demote's archive step.
+    /// Demoting past the rim into archive still refuses root consoles.
     #[tokio::test]
     async fn the_demote_step_that_archives_refuses_a_root_console() {
         let f = placement_fixture().await;
@@ -7847,11 +7669,8 @@ mod tests {
         assert_eq!(db.get_character(f.bob).unwrap().unwrap().root_ctx, Some(f.bob_root));
     }
 
-    /// Retiring a person clears every pointer on their sheet, so their
-    /// former console is an ordinary context in a lineage with no live
-    /// root, and another person archives it. Falsified by leaving
-    /// `console_ctx` set at retirement, or by holding the archive to the
-    /// retired lineage root.
+    /// Retiring a person clears their sheet pointers so another person can
+    /// archive their former console.
     #[tokio::test]
     async fn another_person_archives_the_console_of_a_retired_person() {
         let f = placement_fixture().await;
@@ -7874,11 +7693,8 @@ mod tests {
         assert!(placement_row(&f, f.console).is_archived());
     }
 
-    /// A person's archive of a context whose lineage has no live root is
-    /// for a lineage that legitimately ends at no live root. A senpai cycle
-    /// is a fault, not such a lineage: the archive refuses, naming the
-    /// cycle, and the context stays live. Falsified by reading every
-    /// lineage refusal as "no live root".
+    /// A senpai cycle refuses and names the cycle rather than treating it as
+    /// having no live root.
     #[tokio::test]
     async fn a_person_does_not_archive_a_context_in_a_senpai_cycle() {
         let f = placement_fixture().await;
@@ -7904,11 +7720,8 @@ mod tests {
         assert!(!placement_row(&f, x).is_archived(), "the context stays live");
     }
 
-    /// A console whose sheet names a person who is no longer a live root
-    /// (a pointer from before retirement cleared it) is no longer held to
-    /// that person: another live person demotes, concludes and archives it.
-    /// A model seat is still refused. Falsified by keeping the owner-only
-    /// rule for a retired owner.
+    /// A console whose sheet points to a retired owner can be demoted,
+    /// concluded, and archived by another live person (model seats still refused).
     #[tokio::test]
     async fn a_console_whose_person_is_retired_is_placed_by_any_person() {
         let f = placement_fixture().await;
@@ -7930,9 +7743,7 @@ mod tests {
         assert!(placement_row(&f, f.console).is_archived());
     }
 
-    /// Two sheets that name one console are corruption: the placement and
-    /// archive checks refuse, naming both sheets, rather than pick one.
-    /// Falsified by `console_owner` picking a row.
+    /// Two sheets pointing to the same console refuse and name both sheets.
     #[tokio::test]
     async fn a_console_two_sheets_name_refuses_naming_both() {
         let f = placement_fixture().await;
@@ -7953,9 +7764,7 @@ mod tests {
         assert!(placement_unchanged(&placement_row(&f, f.console)));
     }
 
-    /// An MCP hub is not archived while live sessions have it as their
-    /// parent: the refusal names them. Once they end, the hub archives.
-    /// Falsified by archiving the hub with its sessions live.
+    /// An MCP hub cannot be archived while live sessions have it as their parent.
     #[tokio::test]
     async fn an_mcp_hub_with_live_sessions_is_not_archived() {
         let f = placement_fixture().await;
@@ -8010,10 +7819,8 @@ mod tests {
         assert!(placement_row(&f, f.lane).is_archived());
     }
 
-    /// The demote step that archives a console refuses a caller who may not
-    /// archive it before the console's archive lifecycle runs, as `kj
-    /// context archive` does. Falsified by leaving the owner check to the
-    /// archive write alone: the lifecycle runs, then the write refuses.
+    /// Demoting a console into archive checks ownership before running its
+    /// archive lifecycle.
     #[tokio::test]
     async fn the_demote_step_that_archives_a_console_checks_its_owner_before_the_lifecycle() {
         let f = placement_fixture().await;
@@ -8057,9 +7864,7 @@ mod tests {
         );
     }
 
-    /// Demoting past the rim archives through the `archive` lifecycle, as
-    /// `kj context archive` does. Falsified by archiving in the demote
-    /// ladder alone: no archive run is recorded.
+    /// Demoting past the rim archives through the `archive` lifecycle.
     #[tokio::test]
     async fn context_demote_past_the_rim_runs_the_archive_lifecycle() {
         let d = std::sync::Arc::new(test_dispatcher().await);
@@ -8583,20 +8388,8 @@ mod tests {
         assert!(msg.contains("RUST_LOG=debug"), "should show env var: {msg}");
     }
 
-    /// Regression test for `kj context info`: the human-text and `--json`
-    /// renders must agree about cwd. Guards against the pre-kaish-0.13
-    /// `--json` envelope, which built a separate JSON shape
-    /// from the human-text render and could show `shell: null` for a
-    /// context whose human text showed a real `Cwd:` line. kaish 0.13
-    /// retired that separate envelope (`render_json_envelope` is gone —
-    /// `--json` now emits `data` verbatim, per `kj_builtin.rs`), and
-    /// `context_info` itself has always fed both renders from the SAME
-    /// `shell` binding (one `db.get_context_shell` read, destructured once,
-    /// used by both the `Cwd:` text line and the `data.cwd` field) — so a
-    /// disagreement is no longer structurally possible. This test pins
-    /// that: both renders must agree whether cwd is set, and its value,
-    /// covering the case that reproduced the original report (cwd IS set)
-    /// as well as the unset case.
+    /// `kj context info` text and `--json` renders agree on `cwd` whether set
+    /// or unset.
     #[tokio::test]
     async fn context_info_json_cwd_matches_human_render() {
         use crate::kj::KjResult;
@@ -8919,13 +8712,8 @@ mod tests {
         }
     }
 
-    /// The single most important correctness property of the token-usage
-    /// gauge: a model with no configured context window (no `provider_configs`
-    /// registered at all, exactly like a fresh kernel, or a model deliberately
-    /// left unset such as `claude-sonnet-4-20250514`) must NEVER get a
-    /// fabricated denominator. `context_window` and `context_used_pct` must
-    /// both come back `null` — never a guessed window standing in, and never
-    /// a percentage computed against one.
+    /// A model with no configured context window must return `null` for
+    /// `context_window` and `context_used_pct` rather than a guessed denominator.
     #[tokio::test]
     async fn context_info_usage_pct_null_when_window_unconfigured() {
         use crate::kj::KjResult;
@@ -8979,10 +8767,8 @@ mod tests {
         }
     }
 
-    /// `kj context info` reports the model the context's slot gives its
-    /// type, in the text and in the structured record.
-    ///
-    /// Falsified by reading a model from anywhere but the context's slots.
+    /// `kj context info` reports the model from the context's slots in both
+    /// text and JSON.
     #[tokio::test]
     async fn context_info_data_carries_the_slots_model() {
         use crate::kj::KjResult;
@@ -9012,11 +8798,7 @@ mod tests {
         }
     }
 
-    /// A context with no `model` slot reports no model, and says why:
-    /// the same line `kj context create` and `kj context rotate` print. A
-    /// context with no performer says so.
-    ///
-    /// Falsified by an info that names any other model.
+    /// A context with no `model` slot or no performer reports why in `info`.
     #[tokio::test]
     async fn context_info_says_why_the_context_has_no_model() {
         use crate::kj::KjResult;
@@ -9047,11 +8829,8 @@ mod tests {
         }
     }
 
-    /// A context made before its performer had a model says so, and names
-    /// the rotation that copies the model, not `kj character model set`: the
-    /// character already has one. A distillation refuses the same way.
-    ///
-    /// Falsified by telling the person to set a model the character has.
+    /// A context made before its performer had a model names rotation (not
+    /// `kj character model set`); distillation refuses the same way.
     #[tokio::test]
     async fn a_context_made_before_its_character_had_a_model_names_its_rotation() {
         use crate::kj::KjResult;
@@ -9081,11 +8860,8 @@ mod tests {
         assert!(msg.contains("`kj context rotate early-ctx`") && !msg.contains("kj character model set"), "{msg}");
     }
 
-    /// A distill slot on a council server with no `max_tokens` distills
-    /// nothing: a distillation refuses, naming the verb that sets it, and
-    /// never sends the request.
-    ///
-    /// Falsified by a distillation that sends a request with no output limit.
+    /// A `distill` slot on a council server without `max_tokens` refuses
+    /// distillation before sending a request.
     #[tokio::test]
     async fn a_distill_slot_on_a_council_server_with_no_max_tokens_refuses_naming_the_fix() {
         let d = test_dispatcher().await;
@@ -9247,10 +9023,7 @@ mod tests {
         assert!(list.message().contains("mock/mock-model"), "list: {}", list.message());
         assert!(!list.message().contains("[cast:"), "no cast label is shown: {}", list.message());
     }
-    /// `kj context create <character>` copies the character's model: the
-    /// new context's info reports it.
-    ///
-    /// Falsified by a create that skips the character's model.
+    /// `kj context create <character>` copies the character's model.
     #[tokio::test]
     async fn context_create_copies_the_model_for_any_type() {
         let d = test_dispatcher().await;
@@ -9283,11 +9056,8 @@ mod tests {
         assert_eq!(d.kernel_db().lock().context_slot(child, "model").unwrap().unwrap().model, "mock-model");
     }
 
-    /// A character's model gives a new context its `model` slot, and a
-    /// later `kj character model set` moves no existing context.
-    ///
-    /// Falsified by a create that skips the model, or a model edit that
-    /// reaches a running context.
+    /// `create` copies the character's `model` slot, and later `character model
+    /// set` updates do not affect existing contexts.
     #[tokio::test]
     async fn a_character_model_serves_the_type_and_moves_no_running_context() {
         let d = test_dispatcher().await;
@@ -9333,11 +9103,8 @@ mod tests {
         assert_eq!(model_of(later), "claude-haiku-4-5", "a context made after the edit copies the new model");
     }
 
-    /// An MCP session, a context whose parent is an MCP hub, brings its own
-    /// model, so create and info say nothing about a missing one. A context
-    /// of the same character under another parent is told, as any context is.
-    ///
-    /// Falsified by suppressing the notice by the performer's rc directory.
+    /// An MCP session (parent is an MCP hub) brings its own model, so create
+    /// and info omit the missing-model notice; contexts under other parents show it.
     #[tokio::test]
     async fn an_mcp_session_with_no_model_prints_no_notice() {
         let d = test_dispatcher().await;
@@ -9556,10 +9323,7 @@ mod tests {
         assert_eq!(d.kernel_db().lock().list_active_contexts().unwrap().len(), before, "no context is created");
     }
 
-    /// `kj context create` has no `--egress-allow`/`--egress-deny` of its
-    /// own — a freshly created context's egress list starts empty
-    /// (`docs/egress.md`, "Who changes the list": "`kj context create`
-    /// starts with an empty list").
+    /// `kj context create` starts a new context with an empty egress list.
     #[tokio::test]
     async fn context_create_starts_with_an_empty_egress_list() {
         let d = test_dispatcher().await;
@@ -9581,15 +9345,9 @@ mod tests {
         assert!(d.kernel_db().lock().list_context_egress(id).unwrap().is_empty());
     }
 
-    /// A coder context's rc create lifecycle may widen the egress list of the
-    /// context it is creating, when the creator holds the authority
-    /// `docs/egress.md` names. The root character `solo` plays the root
-    /// context and creates a `coder` context under it, performed by
-    /// `coder`. The rc shell's `kj` acts as the creator, which is the new
-    /// context's lineage root; a change to who rc acts as fails here.
-    /// Afterwards the context's own shell builds `curl` with that list, so
-    /// a request to a non-loopback name gets past the egress check and
-    /// fails at name resolution instead (`.invalid` never resolves).
+    /// A `coder` context's rc `create` lifecycle can widen its egress list
+    /// when invoked by an authorized creator (`solo` root), and the context's
+    /// shell builds `curl` with that list.
     #[test]
     fn a_create_script_may_open_egress_on_the_context_it_creates() {
         crate::on_rc_thread(a_create_script_may_open_egress_on_the_context_it_creates_body);
@@ -9792,9 +9550,8 @@ mod tests {
 
     // ── kj context prompt ─────────────────────────────────────────────
 
-    /// The banto stance names its senpai from the kernel fact (`kj context
-    /// info`), says "our senpai", and points reports at `kj drift push .senpai`
-    /// (`docs/senpai-kohai.md`, "What a context sees").
+    /// The banto stance names its senpai from `kj context info` and points
+    /// reports at `kj drift push .senpai`.
     #[test]
     fn banto_stance_names_its_senpai_from_the_kernel_fact() {
         crate::on_rc_thread(banto_stance_names_its_senpai_from_the_kernel_fact_body);
@@ -10029,10 +9786,8 @@ mod tests {
         );
     }
 
-    /// The `<situation>` names the context's instance and the instance's senpai
-    /// beside its performer, by conversation label and character
-    /// (`docs/senpai-kohai.md`, "What a context sees"). It replaces
-    /// `<reviewer>`. A root console has no senpai, so no element.
+    /// `<situation>` names the context's instance and senpai beside its
+    /// performer (root consoles have no senpai, so no element).
     #[tokio::test]
     async fn context_prompt_situation_names_the_senpai() {
         let d = test_dispatcher().await;
@@ -10291,11 +10046,9 @@ mod tests {
 
 #[cfg(test)]
 mod rebind_tests {
-    //! `kj context rebind` — the repair half of the create-time rc failure.
-    //! Creation deliberately still succeeds when its rc lifecycle fails
-    //! (Amy, 2026-08-12: a fresh context holds nothing worth
-    //! saving, and aborting would destroy the Error blocks that explain the
-    //! failure), so this verb has to be able to fix the result afterwards.
+    //! `kj context rebind` — repairs contexts whose `create` rc lifecycle
+    //! failed to bind a loadout (creation succeeds so Error blocks remain
+    //! inspectable).
 
     use crate::kj::test_helpers::*;
     use kaijutsu_types::PrincipalId;

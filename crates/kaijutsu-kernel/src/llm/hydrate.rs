@@ -1,21 +1,8 @@
-//! Block → message translation for the LLM bound conversation.
+//! Block → message translation for the LLM conversation.
 //!
-//! `HydrationState` is a small state machine that accumulates blocks into
-//! the message sequence the LLM API expects (alternating
-//! user/assistant, with `tool_use` and `tool_result` blocks paired
-//! across adjacent messages).
-//!
-//! Two callers:
-//!
-//! - **Bootstrap.** `super::hydrate_from_blocks` walks a full block
-//!   slice once at boundary events (fork, new context, cold start,
-//!   attach) and returns the resulting `Vec<Message>`.
-//! - **Incremental.** The per-context mailbox folds unseen blocks from
-//!   the durable log on `catch_up`, keeping the live session in sync
-//!   without rebuilding from scratch each turn.
-//!
-//! Both paths share the same `translate_block` / `into_messages` pair
-//! so the wire-history contract stays identical.
+//! `HydrationState` accumulates blocks into alternating user/assistant messages
+//! with paired `tool_use`/`tool_result` batches. Shared by full-slice bootstrap
+//! (`hydrate_from_blocks`) and incremental `ConversationMailbox::catch_up`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -23,36 +10,12 @@ use kaijutsu_types::{BlockId, BlockKind, BlockSnapshot, ContentType, Role as Blo
 
 use super::{ContentBlock, LlmError, LlmResult, Message, MessageContent, Role};
 
-/// Project a declared-`Diff` block's content into the body a model reads.
-///
-/// **Hydration is a projection, not a passthrough.** The canonical block always
-/// keeps the whole diff; this is what one consumer — the model — gets, and it
-/// is built to three rules (`docs/diff.md`, `kaijutsu_diff`'s truncation
-/// contract):
-///
-/// 1. **The diffstat leads, and it describes the *whole* diff.** A model that
-///    reads `12 files, +900 −40` knows the size of the change even when the
-///    body below it is a fraction of that.
-/// 2. **The budget is spent on whole hunks** via
-///    [`truncate_to_bytes`](kaijutsu_diff::truncate_to_bytes), never on
-///    characters. A character-count cut leaves a `@@` header whose counts no
-///    longer match its body: a patch that looks real and applies wrong, which
-///    for a diff is worse than showing nothing. When anything is dropped the
-///    formatter's `#!kaijutsu-diff truncated:` marker leads the text and the
-///    result still parses — incompleteness is explicit, not inferred.
-/// 3. **Content that does not parse is still shown, as plain text.** Content
-///    and content-type are separate LWW registers, so a block can honestly
-///    declare itself a diff while holding something else. Dropping it would
-///    lose the model's own output; crashing hydration over it would take down
-///    the turn. It gets a note saying what happened and rides the ordinary
-///    character budget — at that point it *is* plain text, and the whole-hunk
-///    rule has nothing to protect.
+/// Project a `Diff` block for the model: full-diff diffstat followed by whole-hunk
+/// truncation (`kaijutsu_diff::truncate_to_bytes`), or plain-text fallback if unparseable.
 pub(crate) fn project_diff_for_hydration(content: &str) -> String {
     match kaijutsu_diff::parse(content) {
         Ok(model) => {
-            // Stat of the complete model, deliberately — the projection below
-            // may drop hunks, but the size of the change is not a detail the
-            // model should have to infer from what survived.
+            // Stat describes the full diff before hunk truncation.
             let stat = model.stat();
             let projected =
                 kaijutsu_diff::truncate_to_bytes(&model, kaijutsu_diff::limits::MAX_HYDRATION_BYTES);
@@ -71,44 +34,24 @@ pub(crate) fn project_diff_for_hydration(content: &str) -> String {
     }
 }
 
-/// Accumulates blocks into outgoing `Message`s. Held across multiple
-/// `translate_block` calls; consumed by `into_messages`.
-///
-/// `Clone` is implemented so a live session (`ConversationMailbox`)
-/// can take a non-destructive snapshot for send-time repair without
-/// losing its in-progress accumulator state.
+/// Accumulates blocks into outgoing `Message`s (`Clone` lets `ConversationMailbox`
+/// take non-destructive snapshots).
 #[derive(Clone)]
 pub(crate) struct HydrationState {
     messages: Vec<Message>,
     assistant_text: Option<String>,
-    /// Reasoning accumulated for the in-progress assistant turn — one
-    /// `(text, signature)` entry **per** Thinking block, in order. Emitted as
-    /// separate `Reasoning` blocks ahead of the turn's text (a turn's thinking
-    /// blocks are *not* merged — Anthropic verifies each signature against its
-    /// own block). Only signed Thinking blocks land here; signatureless ones
-    /// are dropped.
+    /// Signed `(text, signature)` entries per Thinking block (unmerged; Anthropic verifies per block).
     assistant_reasoning: Vec<(String, Option<String>)>,
     tool_uses: Vec<ContentBlock>,
     tool_results: Vec<ContentBlock>,
-    /// Pending user-initiated shell commands, keyed by ToolCall BlockId.
-    /// Matched to ToolResults via `tool_call_id` for correct pairing
-    /// even when blocks interleave with model tool calls.
+    /// Pending user-initiated shell commands keyed by `ToolCall` `BlockId`.
     user_shell_pending: HashMap<BlockId, String>,
-    /// Messages that arrived while a model's tool batch was open: images a
-    /// tool attaches before its own result lands, and user shell results.
-    /// They wait and follow the batch's results, which keeps each call
-    /// adjacent to its result.
+    /// Messages arriving mid-batch (attached media, user shell results), emitted after batch results.
     deferred: Vec<Message>,
-    /// How kernel instructions and drift arrivals render.
     form: InstructionForm,
 }
 
-/// Whether a block belongs in model-visible history.
-///
-/// Distillation summarizes the same durable conversation a later turn would
-/// hydrate, so it uses this predicate too. Keep the predicate independent of
-/// provider message assembly: callers that need a transcript retain their own
-/// formatting while sharing the admission rule.
+/// Whether a block belongs in model-visible history (shared with distillation).
 pub(crate) fn is_history_eligible(block: &BlockSnapshot) -> bool {
     // An ephemeral model tool pair stays: the model already saw it, and
     // removing it changes signed assistant content the API must get back
@@ -415,15 +358,7 @@ impl HydrationState {
                 self.user_shell_pending.insert(block.id, code);
             }
             (_, BlockKind::Thinking) => {
-                // Rehydrate reasoning *only* when the block carries a continuity
-                // signature — the opaque marker that says "this is rehydratable"
-                // (real Anthropic/Gemini signature, or the OpenAI-compatible
-                // nonce). A signatureless Thinking block (a block written
-                // before every OpenAI-compatible stream carried the nonce) is
-                // dropped with a warning: Anthropic rejects a thinking block
-                // echoed back without a valid signature. Cross-provider safety (e.g. not feeding a DeepSeek
-                // nonce to Anthropic) is a fork/rc-policy concern handled above
-                // the kernel, so the token is treated as opaque here.
+                // Only signed Thinking blocks rehydrate (Anthropic rejects unsigned thinking).
                 let Some(signature) = block.signature.clone() else {
                     tracing::warn!(
                         block_id = %block.id.to_key(),
@@ -669,22 +604,7 @@ impl HydrationState {
                 self.messages.push(Message::user(envelope));
             }
             (_, BlockKind::Task) => {
-                // Task blocks (household-agent grooming — docs/tasks.md):
-                // surface current status/content to the model as a one-time
-                // appended user message. Deliberately mirrors Notification's
-                // hydration precedent (D-34) rather than inventing a new
-                // mechanism: `translate_block` runs at most once per BlockId
-                // (see `ConversationMailbox::feed`/`catch_up`'s `seen` set),
-                // so a LATER status/text edit on this SAME task block never
-                // rewrites this message — the already-hydrated (and
-                // possibly already-cached) prefix stays byte-identical. A
-                // status change reaches the model instead through whichever
-                // path caused it: the model's own tool_call/tool_result
-                // (ordinary hydration, no special-casing needed) if it made
-                // the change itself, or — not implemented by this slice — a
-                // fresh companion Notification block for an out-of-band
-                // groom from another principal. See docs/tasks.md
-                // "Hydration" for the full reasoning and what's deferred.
+                // One-time appended user message (mirrors Notification); edits do not rewrite history.
                 let envelope = kaijutsu_types::format_task_for_llm(block);
                 self.flush_all();
                 self.messages.push(Message::user(envelope));
@@ -829,12 +749,7 @@ impl HydrationState {
         self.flush_tool_results();
     }
 
-    /// Inject a synthetic user-role seam marking `archived` source blocks
-    /// dropped between two kept runs of a windowed/forked hydration. Flushes
-    /// pending assistant/tool state first so the seam lands on a clean message
-    /// boundary. Safe to follow a `tool_result` (also a user message): the wire
-    /// API merges consecutive same-role messages into one turn. The splicer
-    /// ([`super::splice`]) decides *where* a seam belongs; this just renders it.
+    /// Inject a synthetic `[archived blocks archived]` user-role seam between kept runs.
     pub(crate) fn push_seam(&mut self, archived: usize) {
         self.flush_all();
         self.messages
@@ -842,30 +757,14 @@ impl HydrationState {
     }
 }
 
-/// Flat token cost of one audio or video object in [`estimate_tokens`], used
-/// when the block's media type says audio or video. A placeholder: audio
-/// costs tokens by the second, and the estimator does not read the bytes.
 pub(crate) const ESTIMATED_TOKENS_PER_AUDIO_VIDEO: u64 = 6000;
 
-/// Flat per-image token cost used by [`estimate_tokens`]. Hydration leaves
-/// `data_base64` unresolved (`None`) on every `ContentBlock::Media` — the
-/// bytes live in CAS and aren't reachable from a pure `&[Message]` walk — so
-/// counting an image as 0 tokens would just lie about its real cost. ~1600
-/// tokens is a defensible flat estimate for a typical image attachment
-/// (comparable to a standard-resolution screenshot under most vision
-/// tokenizers), not a measurement of the actual bytes.
+/// Flat per-image estimate used because `ContentBlock::Media.data_base64` is `None` in `&[Message]`.
 pub(crate) const ESTIMATED_TOKENS_PER_IMAGE: u64 = 1600;
 
-/// Rough bytes-per-token ratio for the character-count → token-count
-/// conversion in [`estimate_tokens`]. English prose runs close to 4
-/// bytes/token; code and dense structured text (JSON tool input, diffs) run
-/// denser, so this estimator undercounts on code-heavy turns. That's why the
-/// caller (`llm_stream.rs`'s `CONTEXT_WARNING_THRESHOLD`) warns at 90% of the
-/// window rather than 100% — headroom for exactly this undercount.
+/// Rough bytes-per-token ratio (undercounts dense code/JSON; caller warns at 90% of window).
 const BYTES_PER_TOKEN: u64 = 4;
 
-/// Small fixed overhead added per message (role marker, envelope framing)
-/// that a raw content-length walk alone would miss.
 const PER_MESSAGE_TOKEN_OVERHEAD: u64 = 4;
 
 fn bytes_to_tokens(bytes: usize) -> u64 {
@@ -902,15 +801,7 @@ fn estimate_message_content(content: &MessageContent) -> u64 {
     }
 }
 
-/// Estimate the token cost of a hydrated message sequence *before* it goes
-/// out to the provider — a cheap pre-flight sizing check
-/// (`llm_stream.rs`'s pre-send context-window warning), not a real
-/// tokenizer. Deliberately simple and provider-agnostic: each provider's
-/// actual BPE tokenizer differs and a real count would mean a network round
-/// trip per turn, whereas a rough byte-derived number is free and fast
-/// enough to run unconditionally.
-///
-/// Never trims, refuses, or mutates anything — purely informational.
+/// Advisory provider-agnostic token estimate for pre-flight window warnings.
 pub(crate) fn estimate_tokens(messages: &[Message]) -> u64 {
     messages
         .iter()
@@ -1596,14 +1487,7 @@ mod estimate_tokens_tests {
     }
 }
 
-/// Hydration is blind to styling, by construction.
-///
-/// `style_spans` and `provenance` describe how a block LOOKS and where its
-/// content came from; the model reads the stripped content and nothing else.
-/// The blindness is currently a property of `translate_block` reading only
-/// `content` / `stderr` / the `format_*` helpers — nothing forbids a future
-/// edit from reaching for a span, so this pins the contract rather than
-/// trusting the omission to stay.
+/// Hydration ignores `style_spans` and `provenance`.
 #[cfg(test)]
 mod hydration_blindness_tests {
     use super::*;

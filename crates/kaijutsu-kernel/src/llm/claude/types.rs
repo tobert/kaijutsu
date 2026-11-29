@@ -227,17 +227,9 @@ pub enum ToolChoice {
 
 /// Thinking config for `/v1/messages`.
 ///
-/// `Adaptive` is the current-generation shape (Claude 4.6+): the model
-/// decides when and how much to think. `display` controls only whether
-/// the response's thinking text is a readable summary or an empty
-/// string — thinking happens and is billed the same either way. Opus
-/// 4.7+ / Sonnet 5 / Fable 5 default to `omitted` server-side, so a
-/// client that wants visible reasoning must send `summarized`
-/// explicitly.
-///
-/// `Enabled { budget_tokens }` is the legacy pre-4.6 shape. It is
-/// rejected with a 400 on Opus 4.7+ / Sonnet 5 / Fable 5 — only valid
-/// for models [`Thinking::default_for_model`] returns `None` for.
+/// `Adaptive` lets Claude 4.6+ decide when and how much to think (`display` only controls whether
+/// a summary or empty string is returned; Opus 4.7+/Sonnet 5/Fable 5 default to `omitted`).
+/// `Enabled { budget_tokens }` is only valid for older models where `default_for_model` is `None`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Thinking {
@@ -456,10 +448,6 @@ pub struct CacheCreation {
     #[serde(default)]
     pub ephemeral_1h_input_tokens: u64,
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {

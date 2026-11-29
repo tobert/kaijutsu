@@ -1,24 +1,9 @@
-//! How hard the kernel presses each model endpoint.
+//! Per-endpoint concurrency limits and exponential cooldowns (429/503).
 //!
-//! An endpoint is a base URL's origin: scheme, host, and port. A backend
-//! with no base URL is its own endpoint. Every outbound model request takes
-//! a [`Slot`] from its endpoint first, and the slot is released when the
-//! request ends. A streamed reply holds its slot until the stream ends.
-//!
-//! Each endpoint has a concurrency limit, the smallest `max_concurrent` of
-//! the backends that built and name it, and none when none sets one. A 429
-//! or 503 answer, or a stream that fails with one, starts a cooldown for the
-//! whole endpoint: `Retry-After` when the answer carries one, else
-//! [`FIRST_COOLDOWN`] doubled on each cooldown round in a row up to
-//! [`MAX_COOLDOWN`], and never shorter than [`MIN_COOLDOWN`]. Busy answers
-//! during a cooldown step the doubling once. A completed answer resets the
-//! doubling: a non-streamed 2xx, or a stream that reaches its end event.
-//! Opening a stream does not. No new request starts during a cooldown.
-//!
-//! A caller waits for a slot until its own deadline: one that finds a free
-//! slot when it asks takes it, and one that has waited gets none at or after
-//! its deadline. The limiter never retries a request, except a council
-//! 429 ([`council_call`]). See `docs/retries-and-ratelimits.md`.
+//! Endpoints are keyed by base-URL origin (`scheme://host:port`). Requests
+//! acquire a [`Slot`] for their duration; busy responses trigger a shared
+//! cooldown (`FIRST_COOLDOWN`..`MAX_COOLDOWN`, floored at `MIN_COOLDOWN` or
+//! `Retry-After`). Does not retry except [`council_call`] on 429.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -36,9 +21,7 @@ pub const FIRST_COOLDOWN: Duration = Duration::from_secs(5);
 /// The longest cooldown a run of busy answers with no `Retry-After` reaches.
 pub const MAX_COOLDOWN: Duration = Duration::from_secs(60);
 
-/// The shortest cooldown a busy answer starts, `Retry-After: 0` included, so
-/// a council server 429 is sent again at most once a second
-/// (`docs/retries-and-ratelimits.md`).
+/// Shortest cooldown (including `Retry-After: 0`), capping council 429 retries to 1/s.
 pub const MIN_COOLDOWN: Duration = Duration::from_secs(1);
 
 /// The endpoint a backend's requests go to: its base URL's origin, or
@@ -85,14 +68,7 @@ pub(crate) async fn take_for_request(endpoint: Option<&Arc<Endpoint>>, wait: Dur
     }
 }
 
-/// One council server call through `endpoint`: takes a slot, noting the wait in
-/// `waits`, makes the call, and tells the endpoint how it answered. A 429 is
-/// refused before any work starts, so the same call goes out again once the
-/// cooldown it started ends (`docs/retries-and-ratelimits.md`). Any other answer,
-/// a 503 included, is returned with the slot it was made under. Every wait
-/// ends at `deadline`, and every cooldown lasts at least [`MIN_COOLDOWN`],
-/// so the call goes out at most once a second and never after a wait that
-/// reached `deadline`.
+/// One council call through `endpoint`, retrying 429s after cooldown until `deadline`.
 pub async fn council_call<T, F, Fut>(
     endpoint: &Arc<Endpoint>,
     deadline: Instant,

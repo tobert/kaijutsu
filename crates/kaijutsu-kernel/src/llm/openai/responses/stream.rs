@@ -1,30 +1,8 @@
 //! `/v1/responses` SSE → kaijutsu [`StreamEvent`] state machine.
 //!
-//! The Responses stream brackets each output item, so the mapping is direct:
-//!
-//! ```text
-//! Responses event                          emitted
-//! ───────────────                          ───────
-//! output_item.added (reasoning)            ThinkingStart
-//! reasoning_summary_text.delta             ThinkingDelta ("\n\n" between parts)
-//! output_item.done (reasoning)             ThinkingEnd{encrypted_content}
-//! output_item.added (message)              TextStart
-//! output_text.delta / refusal.delta        TextDelta
-//! output_item.done (message)               TextEnd
-//! output_item.done (function_call)         held until the response completes
-//! response.completed                       ToolUse…, Done{usage}
-//! response.incomplete (max_output_tokens)  ToolUse…, Done{stop_reason: "max_tokens"}
-//! response.incomplete (other)              Error
-//! response.failed / error                  Error
-//! end of stream before a terminal event    Error(Truncated)
-//! ```
-//!
-//! Tool calls wait for `response.completed` so a response that fails later
-//! runs none of them. A reasoning item's `encrypted_content` becomes the
-//! `ThinkingEnd` signature behind
-//! [`super::build::REASONING_SIGNATURE_PREFIX`], which is how the next
-//! request continues the model's reasoning. Event types this machine does
-//! not know are ignored. After the first `Error` it emits nothing more.
+//! Brackets reasoning (`ThinkingEnd{encrypted_content}` behind [`REASONING_SIGNATURE_PREFIX`])
+//! and text items directly, holds tool calls until `response.completed` / `response.incomplete`,
+//! ignores unknown event types, and emits nothing after the first `Error`.
 
 use serde_json::Value;
 

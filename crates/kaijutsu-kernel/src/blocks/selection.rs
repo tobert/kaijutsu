@@ -1,26 +1,9 @@
-//! Interval selection — the fork-filter set algebra.
+//! Interval selection algebra for fork filters over an order-key-sorted snapshot.
 //!
-//! Positions address the order-key-sorted, non-deleted snapshot of a block
-//! log **at the fork instant**. Every fork shape (full, window, spawn,
-//! last-N, notch, bandpass) is an interval filter over that snapshot; this
-//! module is the one engine. The earlier rc-rebuilds-vs-prefix-preserve
-//! tension is a difference of *intent* expressed as different bases, not
-//! competing implementations.
-//!
-//! The kept-set is
-//!
-//! ```text
-//! kept = (base ∩ ∪includes) \ ∪excludes
-//! ```
-//!
-//! resolved order-free (stacking repeatable flags can never change meaning by
-//! position) and one-shot (positions are never stored — what makes positional
-//! addressing safe in a multi-writer block log). Output is a normalized
-//! [`IntervalSet`] whose runs the splicer (`kaijutsu-kernel::llm::splice`)
-//! consumes; the splicer, not this module, owns the *order-dependent* cut
-//! hygiene (turn-boundary snapping, tool-pair integrity, archive seams).
-//!
-//! See `docs/fork-filters.md` (design locked 2026-06-12).
+//! `kept = (base ∩ ∪includes) \ ∪excludes` — resolved order-free and one-shot
+//! (positions are not stored). Output is a normalized [`IntervalSet`] consumed
+//! by `kaijutsu_kernel::llm::splice`, which handles turn-boundary snapping,
+//! tool-pair integrity, and archive seams.
 
 use std::fmt;
 use std::ops::Range;
@@ -195,27 +178,14 @@ fn fmt_runs(runs: &[Range<usize>]) -> String {
         .join(", ")
 }
 
-/// Resolve `kept = (base ∩ ∪includes) \ ∪excludes`, enforcing the include
-/// invariant.
-///
-/// `cli_includes`:
-/// - `None` — no `--include` was given; includes default to everything, so
-///   the formula is subtract-only and the invariant is vacuous.
-/// - `Some(set)` — the union of explicit `--include` ranges. **Every position
-///   in it must survive into `kept`**, or this returns
-///   [`SelectionError::IncludeViolation`] naming the positions that didn't —
-///   no silent winner between a preset's shape, an exclude, and an explicit
-///   include.
-///
-/// `excludes` is the union of all subtractions (preset rows + CLI flags);
-/// subtractions union across layers.
+/// Resolve `kept = (base ∩ ∪includes) \ ∪excludes`, rejecting any `--include`
+/// position that fails to survive into `kept`.
 pub fn resolve_keep_set(
     base: &IntervalSet,
     cli_includes: Option<&IntervalSet>,
     excludes: &IntervalSet,
 ) -> Result<IntervalSet, SelectionError> {
-    // No `--include` → includes = everything; `base ∩ everything = base`, so
-    // intersecting with `base` itself is the subtract-only path.
+    // No `--include` means subtract-only: intersecting with `base` is a no-op.
     let includes = cli_includes.unwrap_or(base);
     let kept = base.intersect(includes).difference(excludes);
 
@@ -229,15 +199,8 @@ pub fn resolve_keep_set(
     Ok(kept)
 }
 
-/// The `window` preset keep-set: the prefix `[0, marker]` (inclusive of the
-/// marked block) unioned with the last `window` blocks. `marker_idx == None`
-/// → the whole log (full).
-///
-/// This is the **single definition** of the window shape, shared by per-turn
-/// hydration (the kernel mailbox resolves the marker `BlockId` to its index,
-/// then calls here) and the `window` fork preset (slice 3). The union may
-/// overlap when the window reaches into the prefix; canonicalization merges
-/// it, so a short log returns whole with no gap and no duplicate.
+/// Shared `window` keep-set: `[0, marker]` unioned with the last `window` blocks
+/// (or full when `marker_idx` is `None`).
 pub fn window_base(len: usize, marker_idx: Option<usize>, window: usize) -> IntervalSet {
     let Some(m) = marker_idx else {
         return IntervalSet::full(len);
@@ -254,8 +217,7 @@ pub enum RangeError {
     /// Not `[lo]:[hi]` — missing or extra colons (block keys with their own
     /// colons stay out of inline ranges; use the dedicated `--exclude <key>`).
     NotARange(String),
-    /// An endpoint wasn't `<int> | end | end-<int>` (e.g. a negative, a tick
-    /// `t8`, or a label — all reserved for later, not v1).
+    /// An endpoint wasn't `<int> | end | end-<int>` (negatives, ticks, and labels are reserved).
     BadEndpoint(String),
     /// Resolved to `lo > hi` — a reversed range, almost certainly a mistake.
     Reversed { lo: usize, hi: usize },
@@ -297,21 +259,8 @@ fn parse_endpoint(s: &str, len: usize) -> Result<usize, RangeError> {
         .map_err(|_| RangeError::BadEndpoint(s.to_string()))
 }
 
-/// Parse a v1 range spec — `[endpoint]:[endpoint]`, half-open `[lo, hi)` —
-/// resolved against the snapshot length `len`. The grammar:
-///
-/// ```text
-/// range    := [endpoint] ':' [endpoint]
-/// endpoint := <int> | end | end-<int>
-/// ```
-///
-/// Missing `lo` defaults to `0`, missing `hi` to `end` (`len`). Both endpoints
-/// are clamped to `[0, len]` (you can't address past the end — `0:100` on a
-/// 5-block log is `0:5`, and `end` exists precisely so you don't guess the
-/// length). `lo == hi` is a valid empty range (e.g. `end-0:` is the empty tail
-/// the `window` zero-case relies on); `lo > hi` is a [`RangeError::Reversed`].
-/// Reserved endpoint forms (ticks `t8`, labels `bridge`) and negatives are
-/// [`RangeError::BadEndpoint`] in v1.
+/// Parse `[endpoint]:[endpoint]` (`endpoint := <int> | end | end-<int>`), half-open `[lo, hi)`,
+/// clamping endpoints to `[0, len]`. Missing `lo`/`hi` default to `0`/`len`.
 pub fn parse_range(spec: &str, len: usize) -> Result<Range<usize>, RangeError> {
     let (lo_s, hi_s) = spec
         .split_once(':')
@@ -515,7 +464,7 @@ mod tests {
 
     #[test]
     fn parse_range_grammar_examples() {
-        // The examples from docs/fork-filters.md, len = 10.
+        // Reference cases with len = 10.
         assert_eq!(parse_range("0:5", 10).unwrap(), 0..5);
         assert_eq!(parse_range(":5", 10).unwrap(), 0..5);
         assert_eq!(parse_range("5:", 10).unwrap(), 5..10);
