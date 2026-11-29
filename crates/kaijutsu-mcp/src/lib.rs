@@ -216,7 +216,7 @@ impl ShellCompletion {
     /// failed) reads the field rather than the flag.
     #[cfg(test)]
     fn to_tool_result(&self) -> CallToolResult {
-        shell_tool_result(&self.to_envelope())
+        shell_tool_result(&self.to_envelope(), true)
     }
 
     /// The envelope as a real `serde_json::Value`.
@@ -304,21 +304,22 @@ impl ShellCompletion {
     }
 }
 
-/// Declared result shape for `shell` (`Tool.outputSchema`).
-///
-/// The schema and the envelope are one definition in `kaijutsu-types`, which
-/// is what keeps this tool's declared shape in step with what it actually
-/// returns — and with what the in-kernel `shell` tool returns.
 /// A `shell` call's tool result: [`shell_text`] as `content`, the model's
-/// reading, and the whole envelope as `structuredContent`, for programs.
-/// A nonzero exit sets `isError`, matching the in-kernel `shell` tool.
-fn shell_tool_result(envelope: &ShellEnvelope) -> CallToolResult {
+/// reading, and for a scripted bridge (`structured`) the whole envelope as
+/// `structuredContent`. An agent host gets the text alone, because Claude
+/// Code shows the model `structuredContent` whenever it is there. A nonzero
+/// exit sets `isError`, matching the in-kernel `shell` tool.
+fn shell_tool_result(envelope: &ShellEnvelope, structured: bool) -> CallToolResult {
+    let text = vec![ContentBlock::text(shell_text(envelope))];
+    if !structured {
+        return if envelope.is_error() { CallToolResult::error(text) } else { CallToolResult::success(text) };
+    }
     let mut result = if envelope.is_error() {
         CallToolResult::structured_error(envelope.to_value())
     } else {
         CallToolResult::structured(envelope.to_value())
     };
-    result.content = vec![ContentBlock::text(shell_text(envelope))];
+    result.content = text;
     result
 }
 
@@ -343,6 +344,8 @@ fn shell_text(envelope: &ShellEnvelope) -> String {
             Some(code) => format!("{}, exit {code}", envelope.status.as_str()),
             None => envelope.status.as_str().to_string(),
         });
+    } else if let Some(code) = envelope.exit_code.filter(|code| *code != 0) {
+        notes.push(format!("exit {code}"));
     }
     if let Some(ask) = &envelope.ask_id {
         notes.push(format!("waiting on ask {ask}"));
@@ -386,6 +389,9 @@ fn is_text_lines(data: &serde_json::Value) -> bool {
     }
 }
 
+/// Declared result shape for `shell` (`Tool.outputSchema`) on a scripted
+/// bridge. The schema and the envelope are one definition in
+/// `kaijutsu-types`, shared with the in-kernel `shell` tool.
 fn shell_output_schema() -> std::sync::Arc<rmcp::model::JsonObject> {
     let obj = match ShellEnvelope::output_schema() {
         serde_json::Value::Object(m) => m,
@@ -581,6 +587,9 @@ pub struct KaijutsuMcp {
     subscriptions: SubscriptionHub,
     /// In-flight request cancellation tokens keyed by JSON-RPC `RequestId`.
     inflight: Arc<Mutex<HashMap<RequestId, CancellationToken>>>,
+    /// Whether `shell` returns its envelope as `structuredContent`: true for
+    /// a scripted bridge, false for an agent host ([`shell_tool_result`]).
+    structured_output: bool,
 }
 
 /// Removes an in-flight `RequestId` entry when a tool call finishes.
@@ -616,6 +625,7 @@ impl KaijutsuMcp {
         Self {
             backend: Backend::Local(store),
             tool_router: Self::tool_router(),
+            structured_output: true,
             prompt_router: Self::prompt_router(),
             server_state: McpServerState::default(),
             _bg_task: None,
@@ -630,6 +640,17 @@ impl KaijutsuMcp {
     pub fn new() -> Self {
         let principal = PrincipalId::new();
         Self::with_store(shared_block_store(principal))
+    }
+
+    /// Serve `shell` results as text alone (`false`, for an agent host such
+    /// as Claude Code) or with the envelope as `structuredContent` and a
+    /// declared output schema (`true`, the default, for a script).
+    pub fn with_structured_output(mut self, structured: bool) -> Self {
+        self.structured_output = structured;
+        if let Some(route) = self.tool_router.map.get_mut("shell") {
+            route.attr.output_schema = structured.then(shell_output_schema);
+        }
+        self
     }
 
     /// Build an MCP server backed by a kaijutsu-server reached over SSH.
@@ -707,6 +728,7 @@ impl KaijutsuMcp {
                 subscriptions: subscriptions.clone(),
             }),
             tool_router: Self::tool_router(),
+            structured_output: true,
             prompt_router: Self::prompt_router(),
             server_state: McpServerState::default(),
             _bg_task: None,
@@ -1129,7 +1151,7 @@ impl KaijutsuMcp {
             envelope.data = Some(serde_json::json!({
                 "command_block_id": cmd_block_id.to_key(), "context_id": ctx_id,
             }));
-            return shell_tool_result(&envelope);
+            return shell_tool_result(&envelope, self.structured_output);
         }
 
         tracing::info!(
@@ -1164,7 +1186,7 @@ impl KaijutsuMcp {
                 Err(e) => tracing::warn!("Shell command: reading the context cwd for the root warning failed: {e}"),
             }
         }
-        shell_tool_result(&envelope)
+        shell_tool_result(&envelope, self.structured_output)
     }
 }
 
@@ -2799,6 +2821,31 @@ mod tests {
         assert_eq!(result.structured_content.as_ref(), Some(&value), "structuredContent is the envelope");
         assert_eq!(content_text(&result), "hello\n");
         assert_eq!(result.is_error, Some(false));
+    }
+
+    /// Claude Code shows the model `structuredContent` whenever a result
+    /// has it, so a bridge serving an agent host sends text alone and
+    /// declares no output schema; a scripted bridge keeps both. Falsified by
+    /// the envelope reaching an agent host, or a script losing it.
+    #[test]
+    fn an_agent_host_reads_text_alone_and_a_script_gets_the_envelope() {
+        let mut env = envelope(ShellStatus::Error);
+        env.exit_code = Some(3);
+        env.stdout = "partial\n".into();
+        let text = shell_tool_result(&env, false);
+        assert_eq!(text.structured_content, None);
+        assert_eq!(content_text(&text), "partial\n[error, exit 3]");
+        assert_eq!(text.is_error, Some(true), "a failure still sets isError");
+        let scripted = shell_tool_result(&env, true);
+        assert_eq!(scripted.structured_content, Some(env.to_value()));
+        // A finished command's nonzero exit is named even when its status is done.
+        env.status = ShellStatus::Done;
+        assert_eq!(shell_text(&env), "partial\n[exit 3]");
+
+        let host = KaijutsuMcp::new().with_structured_output(false);
+        assert!(host.tool_router.map["shell"].attr.output_schema.is_none());
+        let script = KaijutsuMcp::new().with_structured_output(true);
+        assert!(script.tool_router.map["shell"].attr.output_schema.is_some());
     }
 
     fn envelope(status: ShellStatus) -> ShellEnvelope {
