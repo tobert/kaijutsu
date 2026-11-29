@@ -181,7 +181,7 @@ fn context_listings_carry_the_person_console_and_session_facts() {
         let console = find("facts-console");
         assert!(console.is_console && !console.performed_by_person && !console.is_root_console, "{console:?}");
         assert_eq!(console.performer.as_deref(), Some(PERFORMER));
-        let session = find("cc-session-facts-00");
+        let session = find("cc-facts-0001");
         assert!(session.is_mcp_session && !session.is_console, "{session:?}");
         let hub = find(&format!("mcp/{person}"));
         assert_eq!(hub.performer, None, "the hub has no performer: {hub:?}");
@@ -189,7 +189,7 @@ fn context_listings_carry_the_person_console_and_session_facts() {
 
         let resolved = kj.resolve_context_label("facts-console").await.unwrap().expect("the console resolves");
         assert!(resolved.is_console && resolved.performer.as_deref() == Some(PERFORMER), "{resolved:?}");
-        let resolved = kj.resolve_context_label("cc-session-facts-00").await.unwrap().expect("the session resolves");
+        let resolved = kj.resolve_context_label("cc-facts-0001").await.unwrap().expect("the session resolves");
         assert!(resolved.is_mcp_session, "{resolved:?}");
     });
 }
