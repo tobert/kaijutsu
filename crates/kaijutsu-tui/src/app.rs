@@ -32,18 +32,10 @@ pub const DOUBLE_TAP: Duration = Duration::from_millis(500);
 /// an MCP hub) where it shows the performer.
 pub const NO_PERFORMER: &str = "-";
 
-/// Where one context's transcript view sits over its blocks.
+/// Where one context's transcript view sits over its blocks (one per [`ContextView`]).
 ///
-/// One per context, held on its [`ContextView`], so switching seats switches
-/// buffers: a context left scrolled is still scrolled on return and a context
-/// at its tail is still at its tail (`docs/tui.md`, "The buffer").
-///
-/// Following is the live tail: new blocks and streaming text move the view.
-/// Scrolling stops it, and scrolling *is* copy mode — off the tail the
-/// transcript owns vi motions, `v`, `y` and a search, and every other key
-/// snaps it back (`docs/tui.md`, "Scrolling is copy mode"). Off the tail the
-/// place is kept by block and line rather than by row, so a block streaming
-/// above or below the reader does not move what they are reading.
+/// `None` follows the live tail; `Some` is scrolled / copy mode (anchored by
+/// block and line so upstream streaming does not move what the reader is viewing).
 #[derive(Default)]
 pub struct TranscriptView {
     /// Where the reader is, while they are off the tail.
@@ -77,16 +69,9 @@ pub struct ContextView {
     folds: AutoFold,
     /// Activity since this context was last on screen — screen's `@` flag.
     pub activity: bool,
-    /// The block that ended the last transcript frame, and how many of its
-    /// characters that frame drew — the inner `None` when the window cropped
-    /// its tail (`render::transcript_window`). It is the player's edge
-    /// on submit (`docs/prompts.md`, "The submit verb"); the outer `None`
-    /// means this context has shown nothing at all.
+    /// Last drawn tail block and shown char count (`None` if cropped or empty); sent as edge on submit.
     pub shown_tail: Option<(BlockId, Option<u64>)>,
-    /// Where this context's transcript is: its live tail, or the place the
-    /// reader scrolled to. It is the context's, not the screen's, so it
-    /// survives a switch away and back for as long as the context stays
-    /// resident (`App::hot_set`).
+    /// Per-context scroll position; survives seat switches while in `App::hot_set`.
     pub transcript: TranscriptView,
 }
 
@@ -104,15 +89,8 @@ impl ContextView {
         view
     }
 
-    /// Bring the folds up to date with the mirror. Run after every change
-    /// to it: a delivery, a rehydrate landing, a new view.
-    ///
-    /// A block seen for the first time takes its first-arrival fold. Then
-    /// each block that [`folds_when_followed`](kaijutsu_present::fold::folds_when_followed)
-    /// and now has a block after it folds, once (`AutoFold::sweep`) — except
-    /// the block a scrolled reader is reading, which is decided and left
-    /// open, so a fold never moves the text under the reader
-    /// (`docs/tui.md`, "Folds").
+    /// Bring folds up to date with the mirror after a delivery or rehydrate.
+    /// Leaves any block a scrolled reader is currently reading open.
     pub fn auto_fold(&mut self) {
         for block in self.mirror.blocks() {
             self.collapsed
@@ -157,10 +135,7 @@ impl ContextView {
             .unwrap_or_else(|| block.collapsed || collapses_by_default(block.kind))
     }
 
-    /// The player's edge of context, as of the last frame this view drew:
-    /// the newest block it had shown, and how much of it. `None` when this
-    /// context has shown nothing at all, so the caller sends no edge rather
-    /// than guess (`docs/prompts.md`, "The submit verb").
+    /// Player's edge of context as of the last drawn frame (`None` if nothing shown yet).
     pub fn edge(&self) -> Option<InputEdge> {
         self.shown_tail.map(|(block, shown)| InputEdge { block, shown })
     }
@@ -207,99 +182,47 @@ pub struct App {
     /// (context, principal).
     pub principal: Option<PrincipalId>,
     notice: Option<String>,
-    /// Contexts this client currently believes have a turn running: set on
-    /// this client's own submit (`compose_key`) and on
-    /// `ServerEvent::TurnStarted`, cleared on `TurnCompleted`/`TurnFailed`
-    /// for that context, and forgotten wholesale when events are known lost
-    /// (`forget_turn_liveness`). **Partial**: an interactive submit from
-    /// another client or peer names no start this client observes unless it
-    /// is already watching that context (`docs/tui.md`, "Ctrl+C reclaimed")
-    /// — it is what `Ctrl+C`'s ladder and `:q`'s warning read, not an
-    /// authoritative turn registry.
+    /// Contexts believed to have a turn running (partial: misses remote interactive submits
+    /// on unwatched contexts). Drives `Ctrl+C` escalation and `:q` warning.
     pub turns_running: HashSet<ContextId>,
-    /// The block each context's last submit from this client answered with.
-    /// The feed can still show the submitted draft as a draft after the
-    /// answer, holding the sent text; read again, it would refill the compose
-    /// line the reset just cleared. [`Self::current_draft`] skips every draft
-    /// that submit took (`kaijutsu_client::draft_ledger::draft_of`). Kept per
-    /// context, so a submit elsewhere does not let this one's echo back in.
+    /// Last submitted block per context, so late `Draft` echoes don't refill compose.
     submitted: HashMap<ContextId, BlockId>,
-    /// What the owned screen is showing. A full-screen surface — the
-    /// editor, the diff viewer — takes the whole screen
-    /// (`docs/tui.md`, "The owned screen"), and the key path early-returns
-    /// on it, which is what makes
-    /// the editor the sanctioned raw key reader.
+    /// Active screen mode; full-screen modes claim raw keys.
     pub screen: crate::editor::ScreenMode,
-    /// The full-screen surface each other context was left in. A seat switch
-    /// parks [`Self::screen`] under the context it belongs to and restores
-    /// whatever the target was left in ([`Self::switch_to`]).
+    /// Full-screen surfaces parked per context across seat switches.
     pub parked_screens: HashMap<ContextId, crate::editor::ScreenMode>,
-    /// The open asks across every context, keyed by request id: the last
-    /// synced [`kaijutsu_client::LedgerState`] folded in by
-    /// [`crate::asks::fold_ledger`]. A seat's `!` and the status line's `!n`
-    /// read it.
+    /// Open asks across all contexts, folded from [`kaijutsu_client::LedgerState`].
     pub open_asks: BTreeMap<String, AskSummary>,
-    /// Open asks whose card must not come up again on its own: put aside
-    /// with `Esc`, answered from the card and waiting for the ledger to
-    /// close it, or left for the ledger view with `v`. Pruned to
-    /// [`Self::open_asks`] on every fold.
+    /// Open asks dismissed/answered locally while waiting for ledger close; pruned on fold.
     pub asks_set_aside: HashSet<String>,
-    /// Whether a synced ledger state has been folded in yet. The first fold
-    /// is the baseline: the asks it brings were open before this client
-    /// looked, so they are not news ([`crate::asks::NotifySeen::baseline`]).
+    /// Whether the baseline ledger state has been folded in yet.
     pub ledger_folded: bool,
-    /// Asks whose card read found nothing or failed. Not read again until
-    /// the next fold, so a stale open set cannot make the card read spin.
+    /// Asks whose card read failed/missed; skipped until next fold.
     pub card_reads_missed: HashSet<String>,
-    /// Kernel work about asks that keys asked for. The key path only
-    /// records it; the event loop drains it and runs each item on its own
-    /// task (`crate::run`), so no key waits on the kernel for an ask.
+    /// Queued kernel work for asks; drained asynchronously by the event loop.
     pub ask_work: Vec<crate::asks::AskWork>,
-    /// The ask card showing in the live region, when one is — never more
-    /// than one at a time (`docs/tui.md`, "Asks": it draws as an overlay, it
-    /// is not a queue of modals).
+    /// Single ask card overlay shown in the live region (not a modal queue).
     pub ask_card: Option<crate::asks::AskCardState>,
-    /// The ask card's arming: whether its answer keys act yet
-    /// ([`Self::tick_ask_arming`]).
     ask_arming: Option<crate::asks::CardArming>,
-    /// The ledger view (`Ctrl+A l`), when open.
+    /// Full-screen ledger view (`Ctrl+A l`), when open.
     pub ledger_view: Option<crate::asks::LedgerViewState>,
-    /// The `kj` command catalog (`get_kj_command_catalog`), fetched once at
-    /// connect and cached for `:kj ` completion (`completion.rs`).
+    /// Cached `kj` command catalog for `:kj ` completion.
     pub kj_catalog: Vec<kaijutsu_client::rpc::KjCommandInfo>,
-    /// The `:kj ` completion candidates, when `Tab` has opened them.
     pub completion: Option<crate::completion::KjCompletion>,
-    /// The last `listTracks` answer, refreshed on [`crate::run`]'s
-    /// [`REFRESH`](crate::run) cadence — feeds the picker's TRACKS section
-    /// and the status line's `bar.beat` figure (`docs/tui.md`, "TRACKS +
-    /// beat"). Kept as [`crate::picker::TrackRow`] so both readers agree
-    /// on `bar`/`beat`.
+    /// Track summaries from `listTracks` for picker and status line `bar.beat`.
     pub tracks: Vec<crate::picker::TrackRow>,
-    /// Full `TrackInfo` list from the last `listTracks` poll — feeds the Stage
-    /// surface (`Ctrl+A m`) with `attached` chairs, `beats_per_phrase`, and
-    /// `clock_kind`.
+    /// Full `TrackInfo` list from `listTracks` for the Stage surface (`Ctrl+A m`).
     pub track_infos: Vec<kaijutsu_client::TrackInfo>,
-    /// Per-track beat phasors, fed from `ServerEvent::BeatSync` on the
-    /// kernel-wide event stream (`docs/tui.md`, "Timing to music").
+    /// Per-track beat phasors fed from `ServerEvent::BeatSync`.
     pub beats: kaijutsu_present::beats::WellBeats,
-    /// The picker's single-line tail buffer, fed from the same kernel-wide
-    /// stream, independent of which context is watched.
+    /// Picker single-line tail buffer fed from the kernel-wide event stream.
     pub tails: crate::picker::PickerTails,
-    /// The full-screen context browser (`Ctrl+A "` / `Ctrl+A w`), when open.
     pub picker: Option<crate::picker::PickerModel>,
-    /// The full-screen message board browser (`Ctrl+A b`), when open.
     pub boards: Option<crate::boards::BoardsModel>,
-    /// The full-screen live music / stage surface (`Ctrl+A m`), when open.
     pub stage: Option<crate::stage::StageModel>,
-    /// A kj verb this client ran may have changed the roster: a placement
-    /// from the picker or any `:kj` line. The loop takes it and starts a
-    /// refresh round now.
+    /// Set by `:kj` or picker actions that may change the roster; triggers refresh.
     pub roster_changed: bool,
-    /// Whether the terminal reports itself focused (DECSET 1004,
-    /// `Event::FocusGained`/`FocusLost`). `true` until told otherwise: a
-    /// terminal that never reports focus never sends `FocusLost`, and a
-    /// client that assumed the worst would stop animating everywhere it is
-    /// not supported (`docs/tui.md`, "What owning the screen lets us use").
+    /// Terminal focus state (DECSET 1004). Defaults to `true` for terminals without focus reporting.
     pub focused: bool,
     /// Contexts whose rotation successor we already primed `:kj context switch`
     /// for, so dismissing the prompt with `Esc` does not re-prime on later ticks.
@@ -538,16 +461,7 @@ impl App {
         }
     }
 
-    /// The hot set: the contexts that stay resident — watched, hydrated, and
-    /// holding their wrapped lines — so that reaching one is a redraw rather
-    /// than a round trip. It is the context on screen, the one `Ctrl+A
-    /// Ctrl+A` goes back to, and every seat on the ACTIVE ring
-    /// (`docs/tui.md`, "The buffer").
-    ///
-    /// Everything else is hydrated on switch and released once it leaves
-    /// both the ring and the screen. The current and previous contexts are
-    /// members by construction, so a release can never take the transcript
-    /// out from under the reader or break `Ctrl+A Ctrl+A`.
+    /// Contexts kept resident (active ring + current + previous) so switching is a redraw.
     pub fn hot_set(&self) -> HashSet<ContextId> {
         let mut hot: HashSet<ContextId> = self
             .seats
@@ -783,24 +697,12 @@ impl App {
         }
     }
 
-    /// A key or a paste arrived, so this terminal has focus whatever its
-    /// last report said.
-    ///
-    /// Focus reporting is one-sided on some terminals — a `FocusLost` with
-    /// no `FocusGained` after it, or a report at startup and never again —
-    /// and a client that believed a stuck `false` would never animate
-    /// again. Input is the ground truth nobody can fake: it only reaches a
-    /// focused window (`docs/tui.md`, "What owning the screen lets us
-    /// use").
+    /// Mark focus true on input (some terminals emit `FocusLost` without `FocusGained`).
     pub fn saw_input(&mut self) {
         self.focused = true;
     }
 
-    /// Sync a still-live block's collapse state from the feed: a sibling that
-    /// sets a block's `collapsed` field moves this viewer's fold too
-    /// (`docs/tui.md`, "Folds"). This is what makes
-    /// `ContextChange::CollapsedChanged` reach [`ContextView::collapsed`];
-    /// the transcript redraws from the map on the next frame.
+    /// Apply a sibling's `CollapsedChanged` to this viewer's fold map.
     pub fn apply_collapse_change(&mut self, context_id: ContextId, change: &ContextChange) {
         if let ContextChange::CollapsedChanged { block_id, collapsed } = change
             && let Some(view) = self.views.get_mut(&context_id)
@@ -871,14 +773,7 @@ impl App {
         self.open_asks.values().any(|ask| ask.context_id == Some(context_id))
     }
 
-    /// `bar.beat` + pulse for the playing track: the current context's own
-    /// attached track when it is playing, else the first playing track —
-    /// "the playing track" the status line names (`docs/tui.md`, "Status
-    /// line"). Reads [`Self::track_pulse`] rather than the phasor directly —
-    /// [`crate::run`]'s event loop is the one place that reads
-    /// `Instant::now()` against `beats`, on every redraw tick, the same way
-    /// it already stamps [`Self::connection`]; this stays a pure projection
-    /// of state already on `self`, like every other `status_model` field.
+    /// `bar.beat` + pulse for the playing track (current context's track if playing, else first playing).
     pub fn track_figure(&self) -> Option<crate::status::TrackFigure> {
         let playing = self.playing_track()?;
         Some(crate::status::TrackFigure { bar: playing.bar, beat: playing.beat, pulse: self.track_pulse })
@@ -1006,13 +901,8 @@ mod tests {
         let _ = app.wrap.lines(&blk, &view, 40, &palette);
     }
 
-    // ────────────────────────────────────────────────────────────────────
-    // The hot set (docs/tui.md, "The buffer")
-    // ────────────────────────────────────────────────────────────────────
+    // Hot set
 
-    /// The hot set is the ACTIVE ring plus the two contexts a key can reach
-    /// without the rank: the one on screen and the one `Ctrl+A Ctrl+A` goes
-    /// back to. A RECENT seat nobody is looking at is not in it.
     #[test]
     fn the_hot_set_is_the_active_ring_plus_the_screen_and_the_toggle() {
         let mut active_a = ctx("kaijutsu");
@@ -1178,9 +1068,6 @@ mod tests {
         assert_eq!(model.mode, "-- NORMAL --", "the vi mode is the status line's figure, not the model");
     }
 
-    /// `Ctrl+C`'s own escalation is `interrupt::Ladder`'s job now
-    /// (`docs/tui.md`, "Ctrl+C reclaimed"); `App` just tracks which contexts
-    /// have a turn known running.
     #[test]
     fn turn_running_tracks_mark_and_clear() {
         let (mut app, aid, _) = app_with_two();
@@ -1277,9 +1164,6 @@ mod tests {
         assert_eq!(app.speaker_for(&b, app.info(aid)), "shell");
     }
 
-    /// Reasoning does not arrive folded: `collapses_by_default` excludes it,
-    /// and with nothing after it there is nothing to fold it for
-    /// (`docs/tui.md`, "Folds").
     #[test]
     fn reasoning_with_nothing_after_it_arrives_open() {
         let (_, aid, _) = app_with_two();
@@ -1292,9 +1176,7 @@ mod tests {
         assert!(!view.is_collapsed(&thinking));
     }
 
-    // ────────────────────────────────────────────────────────────────────
-    // Folds (docs/tui.md, "Folds")
-    // ────────────────────────────────────────────────────────────────────
+    // Folds
 
     fn settled(context: ContextId, seq: u64, kind: BlockKind, role: Role, content: &str) -> BlockSnapshot {
         BlockSnapshotBuilder::new(BlockId::new(context, PrincipalId::new(), seq), kind)
@@ -1419,8 +1301,6 @@ mod tests {
         assert!(view.collapsed.is_empty());
     }
 
-    /// `ContextChange::CollapsedChanged` is what makes a sibling's collapse
-    /// visible on a still-live block (`docs/tui.md`, "Folds").
     #[test]
     fn a_collapsed_change_updates_a_still_live_blocks_collapse_state() {
         let (mut app, aid, _) = app_with_two();
@@ -1516,8 +1396,7 @@ mod tests {
         std::time::Duration::from_millis(n)
     }
 
-    /// A card that just appeared does not take keys: a keystroke meant for
-    /// the draft goes to the draft (`docs/tui.md`, "Asks").
+    /// New ask card is disarmed for the first 100ms so typing doesn't accidentally answer it.
     #[test]
     fn a_new_ask_card_is_disarmed_for_the_first_hundred_ms() {
         let (mut app, a, _b) = app_with_two();

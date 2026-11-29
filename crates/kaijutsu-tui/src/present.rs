@@ -1,16 +1,7 @@
-//! `BlockSnapshot` → styled `ratatui` lines. The pure mapper: no RPC, no
-//! I/O, no clock.
+//! `BlockSnapshot` → styled `ratatui` lines. Pure mapper: no RPC, I/O, or clock.
 //!
-//! Everything a block needs from outside itself — who is speaking, the
-//! context's performer, the wallclock stamp, whether it renders collapsed — arrives
-//! in a [`BlockView`], so this module can be unit-tested without a kernel and
-//! without a terminal. `docs/tui.md`, "Shape: the ACP bridge minus the
-//! protocol".
-//!
-//! **Nothing you would paste is inside a box.** Tool output, code and paths
-//! render flush-left with no border glyphs and no column bars. The role
-//! divider is the only ruled line this module emits (`docs/tui.md`,
-//! "Surfaces").
+//! All external context arrives in [`BlockView`]. Tool output, code, and paths
+//! render flush-left without box borders; only role dividers are ruled lines.
 
 use std::collections::HashMap;
 
@@ -383,7 +374,7 @@ impl Palette {
         }
     }
 
-    // ── the full-screen surfaces: editor and diff (docs/tui.md) ─────────────
+    // Full-screen surfaces: editor and diff
 
     /// Buffer text in the editor.
     pub fn editor_text(&self) -> Style {
@@ -544,8 +535,7 @@ pub struct BlockView<'a> {
     /// (#12)`). Resolved by the caller from the context mirror; empty when
     /// nothing above the block is known, and the line then says so.
     pub lineage: Vec<BlockSnapshot>,
-    /// Render folded: the viewer's fold for this block
-    /// (`crate::app::ContextView::collapsed`, `docs/tui.md`, "Folds").
+    /// Render folded (`crate::app::ContextView::collapsed`).
     pub collapsed: bool,
     /// The context being rendered, for drift push/pull direction.
     pub local_ctx: Option<ContextId>,
@@ -626,14 +616,10 @@ pub fn continues_pair(last: Option<(BlockId, BlockKind)>, block: &BlockSnapshot)
         && block.tool_call_id.is_none_or(|call| call == last_id)
 }
 
-/// One block as styled lines, wrapped to `width`.
+/// Render one block as styled lines, wrapped to `width`.
 ///
-/// A folded block is one line under its divider: `▸ thinking · N lines · …`
-/// for reasoning, `▸ N lines · <last line>` for a tool result, a `✗` stub
-/// for an `Error`, and `▸ <first line>` for any other block a sibling
-/// folded. `Thinking` renders dim through its tone. Everything else is the
-/// block's formatted text, word-wrapped, flush-left (`docs/tui.md`,
-/// "Folds").
+/// Folded blocks collapse to a one-line summary (`▸ thinking · N lines · …`,
+/// `▸ N lines · <last line>`, `✗` stub, or `▸ <first line>`).
 pub fn render_block(
     block: &BlockSnapshot,
     view: &BlockView<'_>,
@@ -686,13 +672,8 @@ pub fn render_block(
         return lines;
     }
 
-    // A tool result with structured output lays out at the real width
-    // (columns, a table, a tree) instead of `format_output_data`'s
-    // no-width fallback — kaish owns the data, the tui owns the layout
-    // (`docs/tui.md`, guidance 7). `layout_output` carries no color of its
-    // own besides an entry-type hint, so the block's base tone is patched
-    // underneath every span, the same way markdown span tones layer over it
-    // below.
+    // Structured tool output lays out at the real width; patch the block's base
+    // tone underneath every span like markdown span tones below.
     if block.kind == BlockKind::ToolResult
         && let Some(output) = block.output.as_ref()
         && let Some(body) = layout_output(output, width, palette)
@@ -1077,10 +1058,8 @@ fn truncate(s: &str, width: usize) -> String {
     out
 }
 
-/// Wrapped lines per block, keyed by everything the render reads.
-///
-/// A streaming block is re-wrapped on every append; a settled one is wrapped
-/// once and then handed back. `docs/tui.md`, "What is reused, what is new".
+/// Wrapped lines per block, keyed by everything the render reads so settled
+/// blocks are wrapped once and streaming blocks re-wrap on append.
 #[derive(Debug, Default)]
 pub struct WrapCache {
     entries: HashMap<BlockId, Entry>,
@@ -1181,20 +1160,11 @@ impl WrapCache {
     }
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// Links (docs/tui.md, "What owning the screen lets us use")
-// ────────────────────────────────────────────────────────────────────────────
+// Links
 
-/// One link found in rendered text: the byte range that names it, and the
-/// URI a terminal would open for it.
-///
-/// **Detection only.** OSC 8 is an attribute of a span, and ratatui 0.30
-/// carries no hyperlink attribute on `Style` or `Span` (verified against
-/// `ratatui-0.30.2` and `ratatui-core-0.1.2`): the backend diffs cells and
-/// writes each one itself, so escape bytes smuggled into a cell's symbol
-/// would be miscounted as width and overwritten by the next diff. Until
-/// ratatui carries the attribute, this says where the links are and nothing
-/// emits them.
+/// Detected link in rendered text (detection only: ratatui 0.30 has no OSC 8
+/// attribute on `Style`/`Span`, and raw escapes in cell symbols break width
+/// accounting).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
     /// Byte range into the text handed to [`links`].
@@ -1445,10 +1415,8 @@ mod tests {
         }
     }
 
-    /// An error block names what failed when its lineage is in hand — the
-    /// tool call two hops up, by name and ordinal — and says the parent is
-    /// not found only when it really is not. Until this landed the tui
-    /// resolved every parent to nothing, so every error read as an orphan.
+    /// An error block names what failed via its lineage, falling back to orphan
+    /// only when its parent is absent.
     #[test]
     fn an_error_block_names_its_tool_call_through_its_lineage() {
         let palette = Palette::builtin();
@@ -1593,8 +1561,7 @@ mod tests {
     #[test]
     fn every_span_tone_resolves_to_a_style() {
         let palette = Palette::builtin();
-        // Plain is deliberately the unstyled one — it inherits the block's
-        // own style — so it is the single exception to "carries something".
+        // Plain is unstyled so it inherits the block's own style.
         for tone in [
             SpanTone::Heading,
             SpanTone::CodeBlock,

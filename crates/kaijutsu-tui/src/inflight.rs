@@ -1,11 +1,6 @@
-//! The in-flight strip: one row of the live band, always present, naming
-//! every tool call of the current context that has not settled — running
-//! with its elapsed time, or waiting on an ask with the ask's id and age.
-//!
-//! The row's height never changes, so the band never rebuilds for it; only
-//! its text does. That is the whole reason it exists (`docs/tui.md`, "The
-//! in-flight strip"). Pure: entries come from blocks and a clock, the line
-//! from entries and a width.
+//! Fixed-height in-flight strip row naming unsettled tool calls (running
+//! elapsed time or waiting ask id/age) and live HUD status.
+//! Pure over blocks, open asks, HUD state, and `now_millis`.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -454,12 +449,8 @@ fn tool_label(block: &BlockSnapshot) -> String {
     }
 }
 
-/// The one argument a call's input amounts to, when it amounts to one: the
-/// input is a JSON object whose only member is a string (`{"command": …}`,
-/// `{"path": …}`), or a bare string. Whitespace is folded so a heredoc
-/// reads on one line. `None` for anything with more shape than that — a
-/// pair header then names the tool alone and the body prints whole
-/// (`docs/tui.md`, "Conversation", the pair header).
+/// Fold single-member string JSON objects or bare strings to one line for
+/// tool pair headers; returns `None` for multi-field inputs.
 pub fn one_line_arg(input: &str) -> Option<String> {
     let text = single_arg(input)?;
     let folded: String = text.split_whitespace().collect::<Vec<_>>().join(" ");

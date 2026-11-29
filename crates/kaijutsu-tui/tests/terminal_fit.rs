@@ -1,24 +1,9 @@
-//! Terminal-fit integration probes: the real `kaijutsu-tui` binary, in a
-//! pty, against an in-process ephemeral kernel (`support::EphemeralServer`).
+//! Terminal-fit integration probes: the real `kaijutsu-tui` binary in a pty
+//! against an in-process ephemeral kernel (`support::EphemeralServer`).
 //!
-//! The crate's unit tests render pure functions onto a
-//! `ratatui::TestBackend`; nothing there exercises the terminal itself —
-//! taking and giving back the alternate screen, a real resize, the cursor
-//! the client never asks for, or suspend. That is what these probes cover.
-//!
-//! Each probe gets its own server (its own kernel, its own tempdir) and its
-//! own pty, and the probes run one at a time (`support::serial`). Slow
-//! relative to the unit suite: a real SSH handshake and a real child
-//! process per probe.
-//!
-//! ```bash
-//! cargo test -p kaijutsu-tui --test terminal_fit
-//! ```
-//!
-//! The transcript area is never blank at startup: a `coder` context's
-//! create-time rc lifecycle (`assets/defaults/rc/coder/create/`) authors
-//! trace and tool blocks, and the transcript renders every block the
-//! context has.
+//! Each probe runs serially (`support::serial`) with its own kernel, tempdir,
+//! and pty. Run with `cargo test -p kaijutsu-tui --test terminal_fit`.
+//! Startup transcripts contain the `coder` create-time rc lifecycle blocks.
 
 mod support;
 
@@ -50,10 +35,7 @@ fn spawn_debug_session(rows: u16, cols: u16) -> (EphemeralServer, tempfile::Temp
 }
 
 /// Type `:q` and wait for the client to exit.
-///
-/// `Esc` goes on its own: crossterm reads `ESC` followed by another byte in
-/// the same buffer as `Alt+<byte>`, so a client that happens to be mid-frame
-/// when the bytes land never sees the `:`.
+/// `Esc` goes separately because crossterm parses `ESC` + byte together as `Alt+<byte>`.
 fn quit(session: &mut TuiSession) {
     session.send("\x1b");
     std::thread::sleep(Duration::from_millis(200));
@@ -92,15 +74,8 @@ fn picker_row(rows: &[String]) -> Option<usize> {
     rows.iter().position(|l| l.contains("ACTIVE"))
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // a. Startup draws the transcript and the band at 80x24
-// ────────────────────────────────────────────────────────────────────────────
 
-/// The owned screen is the transcript on top and the band at the bottom:
-/// the in-flight strip, a blank row, the draft and the status line
-/// (`docs/tui.md`, "The owned screen"). A `coder` context's create-time rc
-/// lifecycle prints real blocks, so the transcript above the band has
-/// content from the first frame.
 #[test]
 fn startup_draws_the_transcript_and_the_band() {
     let _serial = serial();
@@ -138,9 +113,7 @@ fn startup_draws_the_transcript_and_the_band() {
     }
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // b. Typing lands in compose
-// ────────────────────────────────────────────────────────────────────────────
 
 #[test]
 fn typing_lands_on_the_compose_row() {
@@ -194,11 +167,6 @@ fn a_burst_of_typing_reaches_the_kernel_draft_in_order() {
 }
 
 /// A raw burst longer than one 1024-byte read reaches the draft whole.
-/// crossterm's default mio reader returns after a full read without
-/// draining the tty, and its edge-triggered wakeup never fires for the
-/// bytes left behind, so the client used to stop at exactly 1024 bytes
-/// until the next key arrived. The `use-dev-tty` reader polls level-
-/// triggered and keeps reading.
 #[test]
 fn a_burst_longer_than_one_read_reaches_the_draft_whole() {
     let _serial = serial();
@@ -256,13 +224,8 @@ fn a_submit_right_after_typing_carries_every_keystroke() {
     assert!(drafts.iter().all(|d| d.is_empty()), "keystrokes outlived the submit: {drafts:?}");
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // c. The picker is an overlay and leaves the transcript intact
-// ────────────────────────────────────────────────────────────────────────────
 
-/// The picker draws over the foot of the transcript area, above the band;
-/// dismissing it redraws the transcript exactly where it was
-/// (`docs/tui.md`, "The owned screen": every surface is an overlay).
 #[test]
 fn the_picker_opens_as_an_overlay_and_leaves_the_transcript_intact() {
     let _serial = serial();
@@ -349,15 +312,9 @@ fn ctrl_a_b_opens_and_closes_the_boards_browser() {
     assert!(closed, "boards browser never closed: {}", session.dump("boards close"));
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // c2. The ledger view grows the viewport and keeps its key line on screen
-// ────────────────────────────────────────────────────────────────────────────
 
-/// The ledger view gets the same grown-viewport treatment as the picker
-/// (`docs/tui.md`, "The ledger"): its key-hints line — `Enter show ...
-/// Esc back`, the way to move and leave — must be on screen,
-/// never truncated off the bottom the way a long ask or a crowded ledger
-/// used to lose it (kaibo review, 2026-09-03).
+/// The ledger keeps its key-hints line (`Enter show ... Esc back`) on screen.
 #[test]
 fn the_ledger_view_keeps_its_key_hints_line_on_screen() {
     let _serial = serial();
@@ -385,9 +342,7 @@ fn the_ledger_view_keeps_its_key_hints_line_on_screen() {
     assert!(closed, "ledger never closed: {}", session.dump("ledger close"));
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // c3. Scrolling the transcript is copy mode
-// ────────────────────────────────────────────────────────────────────────────
 
 /// A word the filler repeats, so a probe can tell transcript rows from the
 /// band at a glance.
@@ -479,19 +434,12 @@ fn wait_for_scrolled(session: &TuiSession, label: &str) {
     assert!(n <= m, "the reader is past the end at {n}/{m}: {}", session.dump(label));
 }
 
-/// Leave the tail the way the wheel does.
-///
-/// On the alternate screen with mouse reporting off, wezterm turns each
-/// wheel tick into arrow-key presses (three, by default), and the tui cannot
-/// tell such an `Up` from a typed one — one rule covers both (`docs/tui.md`,
-/// "The mouse stays the terminal's").
+/// Send one mouse wheel-up tick (three `Up` arrows on the alternate screen).
 fn wheel_up(session: &TuiSession) {
     session.send("\x1b[A\x1b[A\x1b[A");
 }
 
-/// Three `Up`s — one wheel tick — leave the live tail: the hint takes the
-/// band's status row, the transcript rows move, and the draft stays drawn.
-/// `q` returns to the tail (`docs/tui.md`, "Scrolling is copy mode").
+/// Three `Up`s leave the live tail and show the hint; `q` returns to the tail.
 #[test]
 fn the_wheel_as_arrows_leaves_the_tail_and_q_returns() {
     let _serial = serial();
@@ -537,9 +485,7 @@ fn the_wheel_as_arrows_leaves_the_tail_and_q_returns() {
     assert!(back, "q did not return to the tail: {}", session.dump("after q"));
 }
 
-/// Amy: *"live typing should snap back to the tail, I often hit space just
-/// to do that"*. `Space` snaps and never marks, and the keys after it type
-/// at the tail.
+/// `Space` snaps back to the tail without marking, and keys after it type at the tail.
 #[test]
 fn space_snaps_to_the_tail_and_typing_lands_in_the_draft() {
     let _serial = serial();
@@ -602,9 +548,7 @@ fn space_snaps_to_the_tail_and_typing_lands_in_the_draft() {
     assert!(typed, "typing after the snap never reached the draft: {}", session.dump("after typing"));
 }
 
-/// `v` marks, `j` extends the range by a line, and `y` copies both lines out
-/// over OSC 52 and into the draft's vi registers, which `Ctrl+A ]` and `p`
-/// put into the draft (`docs/tui.md`, "Scrolling is copy mode").
+/// `v`, `j`, `y` copies two lines over OSC 52 and into vi registers; `Ctrl+A ]` pastes them.
 #[test]
 fn v_then_j_then_y_copies_two_lines_over_osc52_and_into_the_vi_registers() {
     let _serial = serial();
@@ -658,10 +602,7 @@ fn v_then_j_then_y_copies_two_lines_over_osc52_and_into_the_vi_registers() {
     );
 }
 
-/// Alternate scroll (DECSET 1007) is what makes xterm send the wheel as
-/// arrow keys on the alternate screen; kitty and foot do it by default and
-/// wezterm has its own setting (`docs/tui.md`, "The mouse stays the
-/// terminal's"). It goes on with the screen and off on the way out.
+/// Alternate scroll (DECSET 1007) goes on with the alternate screen and off on exit.
 #[test]
 fn alternate_scroll_is_taken_with_the_screen_and_given_back() {
     let _serial = serial();
@@ -683,11 +624,8 @@ fn alternate_scroll_is_taken_with_the_screen_and_given_back() {
     );
 }
 
-/// Focus reporting (DECSET 1004) goes on with the screen and off on the way
-/// out, the same two places alternate scroll is handled, and the reports
-/// themselves are events rather than keys: `ESC [ O` and `ESC [ I` reach
-/// crossterm as `FocusLost`/`FocusGained` and nothing of them lands in the
-/// draft (`docs/tui.md`, "What owning the screen lets us use").
+/// Focus reporting (DECSET 1004) goes on/off with the screen; `ESC [ O` and `ESC [ I`
+/// are handled as focus events rather than typed into the draft.
 #[test]
 fn focus_reporting_is_taken_with_the_screen_and_its_reports_are_not_keys() {
     let _serial = serial();
@@ -738,10 +676,8 @@ fn focus_reporting_is_taken_with_the_screen_and_its_reports_are_not_keys() {
     );
 }
 
-/// The window title names the context on screen, follows a switch to name
-/// the context switched to, and the shell's own title comes back on the way
-/// out through xterm's title stack (`docs/tui.md`, "What owning the screen
-/// lets us use"). One title per change: the attach and the switch, no more.
+/// The window title names the current context (once per change) and restores
+/// the shell's title on exit via xterm's title stack.
 #[test]
 fn the_window_title_follows_the_context_and_is_given_back() {
     let _serial = serial();
@@ -799,10 +735,7 @@ fn colon_line(session: &TuiSession, line: &str) {
     std::thread::sleep(Duration::from_millis(2000));
 }
 
-/// An ask that lands while the terminal is unfocused says so to the desktop
-/// — one OSC 777 and one OSC 9, written once — and an ask that lands in
-/// front of the player says nothing, because it is already the card on
-/// screen (`docs/tui.md`, "What owning the screen lets us use", "Asks").
+/// An ask notifies the desktop (OSC 777 + OSC 9) only while the terminal is unfocused.
 #[test]
 fn an_ask_notifies_the_desktop_only_while_unfocused() {
     let _serial = serial();
@@ -837,9 +770,7 @@ fn an_ask_notifies_the_desktop_only_while_unfocused() {
     // Nothing is sent to regain focus: typing the next line is what says
     // the player is here, which is the rule this half pins.
     colon_line(&session, ":kj cc send bar hi");
-    // The card's own hint line is the receipt that the poll round saw this
-    // ask as newly pending — the same round a notification would ride
-    // (`docs/tui.md`, "Asks").
+    // Wait until the card's hint line shows the poll round saw it as pending.
     let carded = session.wait_until(Duration::from_secs(20), |screen| {
         screen_contains_str(screen, "[v]iew ledger") && screen_contains_str(screen, "Esc aside")
     });
@@ -855,9 +786,7 @@ fn an_ask_notifies_the_desktop_only_while_unfocused() {
     );
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // d. Resize keeps the band on screen and at the bottom
-// ────────────────────────────────────────────────────────────────────────────
 
 /// The band is the screen's last rows at any size: the status line is the
 /// last row, the draft is above it, and neither is drawn twice.
@@ -891,13 +820,9 @@ fn resize_keeps_the_band_at_the_bottom() {
     }
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // d2. A resize re-wraps the transcript
-// ────────────────────────────────────────────────────────────────────────────
 
-/// The transcript is a view over the context's blocks, wrapped at the
-/// current width: the same line takes more rows at 40 columns than at 80
-/// (`docs/tui.md`, "The buffer"). Nothing is printed once and left behind.
+/// Resizing re-wraps the transcript at the new width.
 #[test]
 fn a_resize_rewraps_the_transcript() {
     let _serial = serial();
@@ -949,14 +874,9 @@ fn a_resize_rewraps_the_transcript() {
     }
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // e. Quit restores the terminal, quietly
-// ────────────────────────────────────────────────────────────────────────────
 
-/// `:q` gives the alternate screen back and prints nothing onto the screen
-/// the shell had (`docs/tui.md`, "The owned screen": *":q can be quiet"*).
-/// The conversation is not in the terminal's history afterwards — the kernel
-/// holds every block, and that is the price the owned screen pays.
+/// `:q` restores the alternate screen without printing transcript text to the main screen.
 #[test]
 fn colon_q_is_quiet_on_the_main_screen() {
     let _serial = serial();
@@ -980,15 +900,8 @@ fn colon_q_is_quiet_on_the_main_screen() {
     );
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// g. A partial `:` line never repeats into the transcript
-// ────────────────────────────────────────────────────────────────────────────
+// g. A partial `:` line doesn't repeat into the transcript
 
-/// The `:` bar is band content and nothing else: a line being typed there
-/// must appear exactly once, on the compose row, no matter how many blocks
-/// land in the transcript while it is being typed. `docs/tui.md`,
-/// "The `:` line": the `Ctrl+Z` shell surface this probe used to cover
-/// retired in favor of `:!`.
 #[test]
 fn a_partial_colon_line_never_repeats_into_the_transcript() {
     let _serial = serial();
@@ -1018,18 +931,8 @@ fn a_partial_colon_line_never_repeats_into_the_transcript() {
     );
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// h. `:` opens a visible bar; a real edit never rides through it (step-1 probe)
-// ────────────────────────────────────────────────────────────────────────────
+// h. `:` opens a visible bar and doesn't leak into the draft
 
-/// The finding this probe exists to verify: `docs/tui.md` (the writeup, now
-/// built) warned that on the pre-lane code `:` in normal mode focused
-/// modalkit's command bar, but compose neither drew it nor drained it — "a
-/// bar nobody can see and every key after it goes there," and a plausible
-/// shape for Amy's "locked up" report. The receipt (this probe, run against
-/// the code as it stood before this lane's fix) is quoted in the lane's
-/// final report rather than reproduced here — the assertions below are what
-/// must hold now.
 #[test]
 fn colon_opens_a_visible_bar_and_only_a_real_edit_reaches_the_draft() {
     let _serial = serial();
@@ -1060,9 +963,7 @@ fn colon_opens_a_visible_bar_and_only_a_real_edit_reaches_the_draft() {
     );
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // i. `:kj` and `:!` land real blocks
-// ────────────────────────────────────────────────────────────────────────────
 
 #[test]
 fn colon_kj_runs_the_command_and_lands_its_output() {
@@ -1079,9 +980,7 @@ fn colon_kj_runs_the_command_and_lands_its_output() {
     assert!(landed, "no block carrying the kj argv landed: {}", session.dump("after :kj context list"));
 }
 
-/// `:` after a second `Esc` — the keystroke a player reaching for normal
-/// mode from anywhere types, and where the first live test stalled when a
-/// second `Esc` still meant something — opens the bar and runs the line.
+/// `:` opens the command bar even after a second `Esc` in normal mode.
 #[test]
 fn colon_kj_runs_after_a_second_esc() {
     let _serial = serial();
@@ -1127,18 +1026,13 @@ fn colon_bang_runs_one_kaish_statement_and_lands_its_output() {
     assert!(landed, "{}", session.dump("after :!echo hi"));
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // i2. Folds
-// ────────────────────────────────────────────────────────────────────────────
 
-/// Whether a transcript row reads exactly `line`, trailing blanks aside.
 fn transcript_row_is(screen: &vt100::Screen, line: &str) -> bool {
     screen.rows(0, screen.size().1).take(TRANSCRIPT_ROWS).any(|l| l.trim_end() == line)
 }
 
-/// A long result renders whole while it is the newest block, folds to one
-/// line once the next block lands, and `Ctrl+O` in copy mode opens it where
-/// the reader is without leaving copy mode (`docs/tui.md`, "Folds").
+/// A long result renders whole while newest, folds when followed, and `Ctrl+O` opens it in copy mode.
 #[test]
 fn a_long_result_folds_when_the_next_block_lands_and_ctrl_o_opens_it_in_place() {
     let _serial = serial();
@@ -1185,9 +1079,7 @@ fn a_long_result_folds_when_the_next_block_lands_and_ctrl_o_opens_it_in_place() 
     assert!(rows[23].contains("q leave"), "Ctrl+O did not snap to the tail: {}", session.dump("after Ctrl+O"));
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // j. `:q` and `:q!` quit
-// ────────────────────────────────────────────────────────────────────────────
 
 #[test]
 fn colon_q_exits_cleanly() {
@@ -1214,9 +1106,7 @@ fn colon_q_bang_exits_cleanly() {
     assert!(status.success(), "kaijutsu-tui exited with {status:?}: {}", session.dump("after :q!"));
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// k. `Ctrl+C` reclaimed: it interrupts, it never quits
-// ────────────────────────────────────────────────────────────────────────────
+// k. `Ctrl+C` interrupts rather than quitting
 
 #[test]
 fn ctrl_c_alone_neither_interrupts_nor_quits() {
@@ -1252,9 +1142,7 @@ fn ctrl_c_twice_within_the_window_still_does_not_exit() {
     );
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // e2. Every way out restores the terminal
-// ────────────────────────────────────────────────────────────────────────────
 
 /// What `run::restore_terminal` leaves behind, from the host shell's point
 /// of view: the main screen buffer and a cooked line discipline. The cursor
@@ -1364,9 +1252,7 @@ fn a_panic_inside_a_frame_ends_the_synchronized_update() {
     );
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // j2. The open picker follows a placement verb
-// ────────────────────────────────────────────────────────────────────────────
 
 /// Which side of the `RECENT` divider `label`'s row is on: `Some(true)`
 /// for ACTIVE, `Some(false)` for RECENT, `None` when it is not listed.
@@ -1385,10 +1271,7 @@ fn wait_for_cursor_on(session: &TuiSession, label: &str) {
     assert!(landed, "the picker's cursor never reached {label}: {}", session.dump("cursor"));
 }
 
-/// `p` on a RECENT row moves it into ACTIVE without closing the picker,
-/// and `d` moves it back (`docs/tui.md`, "The picker": the list follows
-/// the kernel while it is open). The fork also has to appear in a picker
-/// that was already open, which is the same rebuild.
+/// `p` moves a RECENT row into ACTIVE while open, and `d` moves it back.
 #[test]
 fn a_placement_verb_moves_the_row_while_the_picker_stays_open() {
     let _serial = serial();
@@ -1479,10 +1362,7 @@ fn ctrl_a_q_demotes_the_context_and_goes_back() {
     assert!(back, "Ctrl+A q did not demote and go back: {}", session.dump("after Ctrl+A q"));
 }
 
-/// A drift into the console waits for the human as an ask: with
-/// the console on screen the ask card comes up naming where the drift came
-/// from and what it says, typed text does not reach the draft while the
-/// card is up, and `a` releases it (`docs/tui.md`, "Asks").
+/// `a` releases a drift ask card shown when entering the root console.
 #[test]
 fn a_drift_into_root_comes_up_as_an_ask_card_and_a_releases_it() {
     let _serial = serial();
@@ -1526,16 +1406,9 @@ fn a_drift_into_root_comes_up_as_an_ask_card_and_a_releases_it() {
     );
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // m. A bracketed paste is text, not keystrokes
-// ────────────────────────────────────────────────────────────────────────────
 
-/// Two pasted lines land in the draft as one edit: the newline is a
-/// newline in the draft, not an `Enter` that submits the first line
-/// (`docs/tui.md`, "Compose"). The paste lands in NORMAL mode, where the
-/// same bytes read as keystrokes would be vi commands (`d`, `x`, `p`…)
-/// and never text — so a client that left bracketed paste off cannot
-/// pass. The terminal's `\r` line endings are what xterm sends.
+/// Two bracketed-pasted lines land in the draft as newlines without submitting.
 #[test]
 fn a_bracketed_paste_lands_in_the_draft_without_submitting() {
     let _serial = serial();
@@ -1575,9 +1448,7 @@ fn a_bracketed_paste_lands_in_the_draft_without_submitting() {
     assert!(flat, "the bar paste did not flatten onto the bar: {}", session.dump("bar paste"));
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // m2. The client under test shares no state with the host
-// ────────────────────────────────────────────────────────────────────────────
 
 /// The client under test keeps its per-installation state beside its key,
 /// not in the data directory of whoever runs the suite: the client id it
@@ -1593,15 +1464,9 @@ fn the_client_under_test_keeps_its_state_out_of_the_host_directories() {
     quit(&mut session);
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// n. The client never asks the terminal where the cursor is
-// ────────────────────────────────────────────────────────────────────────────
+// n. The client does not query cursor position
 
-/// The tui owns the alternate screen for the session, so no frame is
-/// anchored to the cursor and no path asks for it (`docs/tui.md`, "The
-/// owned screen"): a whole session — attach, type, open the picker, resize,
-/// quit — sends zero `ESC [ 6 n`. The query is what stalled a slow ssh hop
-/// for two seconds a frame.
+/// Full session sends zero `ESC [ 6 n` cursor queries and zero kitty keyboard queries.
 #[test]
 fn the_client_never_asks_where_the_cursor_is() {
     let _serial = serial();
@@ -1666,9 +1531,7 @@ fn the_client_never_asks_where_the_cursor_is() {
     );
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // l. `Ctrl+Z` suspends, one press, no toggle
-// ────────────────────────────────────────────────────────────────────────────
 
 /// `/proc/<pid>/stat`'s third field: `R` running, `S` sleeping, `T` stopped
 /// (job-control), … (`man proc(5)`). The process's own name can carry
@@ -1694,22 +1557,9 @@ fn wait_for_proc_state(pid: u32, want: char, timeout: Duration) -> bool {
     }
 }
 
-/// `portable_pty::Child` exposes no "is this job stopped" query, so this
-/// probe reads `/proc` directly where it can — Linux-only, which is what
-/// this repo's own test environment is (`CLAUDE.md`, "Machines").
-///
-/// **The stopped state cannot be observed cleanly in this sandbox.** A
-/// diagnostic trace (`run::act` → `Intent::Suspend` → `run::suspend` →
-/// `run::raise_stop` → `libc::raise(SIGTSTP)`) confirmed the key reaches
-/// `Intent::Suspend` and every function on that path runs and returns
-/// normally — but `raise(SIGTSTP)` itself is a no-op here: `/proc/<pid>/stat`
-/// never reports `T` in the second that follows, tight-polled at 2ms. The
-/// same sandbox's `kill -TSTP <pid>` **does** stop a plain `sleep &` child
-/// (verified directly), so this is specific to a *self*-directed stop signal
-/// from inside this multi-threaded process — plausibly the sandbox denying a
-/// monitored process the ability to go quiet on its own. So: poll for `T`
-/// best-effort and say what was observed, but the pass/fail assertion is the
-/// one thing every environment must honor — `SIGCONT` and a live client.
+/// `portable_pty::Child` has no stopped-state query, so we read `/proc` on Linux.
+/// Self-directed `SIGTSTP` may be ignored by the test sandbox, so we poll `/proc`
+/// best-effort and assert responsiveness after `SIGCONT`.
 #[cfg(target_os = "linux")]
 #[test]
 fn ctrl_z_suspends_and_sigcont_resumes_a_responsive_client() {
@@ -1777,9 +1627,7 @@ fn ctrl_z_suspends_and_sigcont_resumes_a_responsive_client() {
     );
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// l2. `Ctrl+Z` from a root's own console makes the shell child the human plays
-// ────────────────────────────────────────────────────────────────────────────
+// l2. `Ctrl+Z` from a root console makes the shell child the human plays
 
 /// A root session with no `--character`, the way a person starts the client
 /// on a new install. `Ctrl+Z` in the root's console creates
@@ -1838,9 +1686,7 @@ fn ctrl_z_in_a_root_console_creates_a_shell_child_the_human_performs() {
     quit(&mut session);
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // j. A context switch takes the new context's draft with it
-// ────────────────────────────────────────────────────────────────────────────
 
 /// Row index of a picker row naming `label` — a row below the `ACTIVE`
 /// header, never the `kj fork` output that named the same label in the
@@ -1862,14 +1708,8 @@ fn tabs_to_section(rows: &[String], label: &str) -> usize {
     }
 }
 
-/// Switching through the picker loads the new context's draft, the way
-/// `Ctrl+A <digit>` always has.
-///
-/// The picker's own switch used to watch the new context and make it
-/// current without loading its draft, so the compose line kept the previous
-/// context's text — and `Compose::acked`, which only `load_draft` resets,
-/// then refused the change feed's correction, so it stayed there. Both
-/// paths go through `run.rs`'s `switch_seat` now.
+/// Switching through the picker loads the new context's draft via `switch_seat`,
+/// matching `Ctrl+A <digit>`.
 #[test]
 fn switching_through_the_picker_loads_the_new_contexts_draft() {
     let _serial = serial();
@@ -1926,9 +1766,7 @@ fn switching_through_the_picker_loads_the_new_contexts_draft() {
     );
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// n. Per-context transcripts and the hot set (docs/tui.md, "The buffer")
-// ────────────────────────────────────────────────────────────────────────────
+// n. Per-context transcripts and the hot set
 
 /// The seat digit the status line gives `label` — what `Ctrl+A <digit>`
 /// switches to. The cells read `0 altplace  1 probe*  2 console`
@@ -2097,10 +1935,7 @@ fn the_prefix_pops_over_the_open_picker() {
 }
 
 /// Keys typed into the full-screen editor faster than the kernel answers
-/// reach it in order, backspaces and a paste among them, and the screen
-/// settles on the kernel's buffer as typed. The editor draws only what the
-/// kernel answers (`docs/vi.md`, "Decisions"), so the screen is the kernel's
-/// buffer.
+/// land in order, backspaces and pastes included.
 #[test]
 fn a_burst_into_the_editor_lands_in_order_with_a_paste_in_place() {
     let _serial = serial();
@@ -2132,9 +1967,8 @@ fn a_burst_into_the_editor_lands_in_order_with_a_paste_in_place() {
     assert!(back, "the editor did not close: {}", session.dump("quit"));
 }
 
-/// A `y` in a kernel vi session reaches the clipboard of the terminal that
-/// typed it, over OSC 52, once per yank; a motion and a delete write
-/// nothing (`docs/vi.md`, "Registers").
+/// `y` in kernel vi copies to the terminal clipboard over OSC 52 once per yank;
+/// motions and deletes write nothing.
 #[test]
 fn a_yank_in_a_kernel_vi_session_is_copied_over_osc52() {
     let _serial = serial();
@@ -2179,10 +2013,8 @@ fn a_yank_in_a_kernel_vi_session_is_copied_over_osc52() {
     assert!(back, "the editor did not close ({first}): {}", session.dump("quit"));
 }
 
-/// The prefix pops over the full-screen editor: a seat chord shows the other
-/// context's conversation, the editor stays with the context it was opened
-/// in, and `Ctrl+A Ctrl+A` lands back in it (`docs/tui.md`, "Editor and
-/// diff").
+/// The prefix pops over the full-screen editor, leaving it parked in its context
+/// until `Ctrl+A Ctrl+A` restores it.
 #[test]
 fn the_prefix_leaves_the_editor_parked_and_the_way_back_restores_it() {
     let _serial = serial();
@@ -2270,15 +2102,8 @@ fn switch_to_seat(session: &TuiSession, digit: usize) {
     assert!(drawn, "the switch to seat {digit} drew nothing: {}", session.dump("switch"));
 }
 
-/// A context's scrolled place is its own: scroll the context on screen,
-/// switch away with `Ctrl+A <digit>`, and come back with `Ctrl+A Ctrl+A` —
-/// the reader is on the same row of the same transcript, and the context
-/// switched to opened on its own live tail (`docs/tui.md`, "The buffer").
-///
-/// The switch chords are under the `Ctrl+A` prefix, which the scrolled
-/// transcript does not claim (`keys::Keys::claims`): a chord that leaves the
-/// context must not snap it to the tail on the way out, or there would be
-/// nothing to come back to.
+/// A context keeps its own scroll offset across `Ctrl+A` switches; a newly
+/// visited context opens at its live tail.
 #[test]
 fn a_scrolled_context_comes_back_scrolled_after_a_switch() {
     let _serial = serial();
@@ -2355,13 +2180,8 @@ fn wait_for_watches(log: &std::path::Path, want: usize, timeout: Duration) -> us
     }
 }
 
-/// A context promoted into the ACTIVE ring goes resident on the next
-/// refresh round, with no switch — and a switch to it is then a redraw, not
-/// a hydrate (`docs/tui.md`, "The buffer": *"The ACTIVE ring's contexts stay
-/// resident"*).
-///
-/// The log is what tells the two apart: the screen looks the same either
-/// way, and a timing assertion would measure the box.
+/// A context promoted into ACTIVE goes resident on the next refresh round
+/// without needing a switch; log lines verify hydrate vs. redraw.
 #[test]
 fn a_promoted_context_goes_resident_before_any_switch_to_it() {
     let _serial = serial();
@@ -2424,15 +2244,10 @@ fn a_promoted_context_goes_resident_before_any_switch_to_it() {
     );
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// o. A chord never locks the keyboard (docs/issues.md, "Ctrl+A a")
-// ────────────────────────────────────────────────────────────────────────────
+// o. Chords don't lock the keyboard (`Ctrl+A a`)
 
-/// `Ctrl+A` then any key must hand control back to compose — an unbound
-/// chord, a later-lane chord, and `Ctrl+A a` alike. This is the harness probe
-/// `docs/issues.md` called for: `Ctrl+A a` "locked the client once," and the
-/// disarm (`self.armed = false` before the match in `keys::Keys::interpret`)
-/// looks correct in today's code, so this is how we find out.
+/// `Ctrl+A` followed by any key hands control back to compose (including `Ctrl+A a`
+/// and unbound keys).
 #[test]
 fn a_chord_never_locks_the_keyboard() {
     let _serial = serial();
@@ -2475,11 +2290,7 @@ fn a_chord_never_locks_the_keyboard() {
     );
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// e2. A task panic ends the client instead of tearing the screen out from
-// under a still-running loop (docs/issues.md, "The panic hook restores the
-// terminal under a still-running loop")
-// ────────────────────────────────────────────────────────────────────────────
+// e2. Task panics exit cleanly via the main loop instead of restoring under a live loop
 
 /// `KAIJUTSU_TUI_PROBE_PANIC=task` makes `F12` `spawn_local` a task that
 /// panics — the shape of `Feeds::pump`'s forwarder or a hydrate round, whose
@@ -2521,16 +2332,9 @@ fn a_panic_inside_a_task_ends_the_client_and_restores_the_terminal() {
     );
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// p. The kitty keyboard protocol: on by request, never by probe
-// (docs/tui.md, "What owning the screen lets us use", "Open")
-// ────────────────────────────────────────────────────────────────────────────
+// p. Kitty keyboard protocol: on by `--kitty-keyboard`, not queried
 
-/// Without `--kitty-keyboard`, nothing pushes a keyboard-enhancement flag
-/// stack frame and nothing queries for the protocol either — this client's
-/// zero-terminal-query invariant covers the kitty query
-/// (`CSI ? u`, `supports_keyboard_enhancement`) the same way it covers the
-/// cursor-position query.
+/// Without `--kitty-keyboard`, neither enhancement flags nor `CSI ? u` queries are sent.
 #[test]
 fn the_kitty_keyboard_is_off_unless_asked() {
     let _serial = serial();
@@ -2625,12 +2429,7 @@ fn the_kitty_keyboard_is_taken_with_the_screen_and_given_back() {
     );
 }
 
-/// `Shift+Enter` is reserved under the protocol: the terminal encodes it as
-/// `CSI 13;2u`, crossterm 0.29 decodes that to `Enter` with the shift bit
-/// (`parse_csi_u_encoded_key_code`), and compose leaves it unbound — it
-/// must neither submit a half-written draft nor be lost as a plain
-/// newline (`docs/tui.md`, "Open"). The ephemeral kernel has no performer,
-/// so a submit would show as a refused-submit notice.
+/// `Shift+Enter` (`CSI 13;2u`) is reserved under kitty keyboard and does not submit.
 #[test]
 fn shift_enter_is_reserved_under_the_kitty_protocol() {
     let _serial = serial();
@@ -2664,16 +2463,7 @@ fn shift_enter_is_reserved_under_the_kitty_protocol() {
     quit(&mut session);
 }
 
-/// The kitty-encoded lone `Esc` (`CSI 27 u`) is unambiguous, unlike a bare
-/// `0x1b` byte, which crossterm holds to see whether an `Alt+<key>` sequence
-/// follows. `Ctrl+I` (`CSI 9;5 u`) rides the same protocol but is not tested
-/// here for a draft-level effect: `Tab` is already a no-op on the draft in
-/// normal mode (verified directly against `Compose::press` — no `EditOp`,
-/// text unchanged), which is the mode this probe's `Ctrl+I` lands in, so
-/// there is no "the way Tab would" contrast to observe from this sequence.
-/// The real contrast — `Tab` inserts a literal tab character in insert mode
-/// while `Ctrl+I` there is a no-op — is a `compose.rs` question, outside
-/// this probe's territory.
+/// Kitty-encoded `Esc` (`CSI 27 u`) leaves insert mode unambiguously.
 #[test]
 fn a_lone_escape_leaves_insert_mode_under_the_kitty_protocol() {
     let _serial = serial();
@@ -2699,9 +2489,7 @@ fn a_lone_escape_leaves_insert_mode_under_the_kitty_protocol() {
 
 
 
-// ────────────────────────────────────────────────────────────────────────────
-// Registers: yy/dd/p across clients (`docs/vi.md`, "A kernel-owned register store")
-// ────────────────────────────────────────────────────────────────────────────
+// Registers: yy/dd/p across clients
 
 /// What the kernel holds in the unnamed register for the root principal,
 /// polled for up to `timeout` until `want` is true of it.

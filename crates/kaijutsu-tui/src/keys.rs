@@ -1,11 +1,6 @@
-//! Key events → intents, including the `Ctrl+A` prefix.
-//!
-//! The prefix table is `docs/input.md`, "The prefix table", ported verbatim;
-//! this lane answers the chords a skeleton can honestly answer and names the
-//! rest in the status line rather than swallowing them.
-//!
-//! Pure: no clock, no terminal. The double-tap windows live in
-//! [`crate::app`], which is where the `Instant` is handed in.
+//! Key events → intents, including the `Ctrl+A` prefix (`docs/input.md`).
+//! Unimplemented chords report in the status line rather than being swallowed.
+//! Pure: no clock, no terminal.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -37,38 +32,25 @@ pub enum Intent {
     /// `crossterm::event::KeyEvent`) and because what `Enter` or `Esc` means
     /// depends on the vi mode, which this module deliberately does not know.
     InputKey(KeyEvent),
-    /// `Ctrl+Z` — toggle between a root context and its shell child. The
-    /// caller's double tap makes the second press within the window suspend
-    /// the process instead (`crate::ctrl_z`, `docs/tui.md`, "Keys").
+    /// `Ctrl+Z` — toggle between a root context and its shell child, or suspend
+    /// on double-tap (`crate::ctrl_z`).
     CtrlZ,
-    /// `Ctrl+A r` / `A` / `'` — open the `:` bar typed up to the verb's
-    /// argument, cursor at the end (`docs/input.md`, "The prefilled-`kj`
-    /// prompt pattern"). The text is the bar's body, no `:` prefix. `Enter`
-    /// runs it and `Esc` abandons it.
+    /// `Ctrl+A r` / `A` / `'` — prefill the `:` bar up to the argument.
     PrefillKj(&'static str),
-    /// A chord a later lane owns. The text names the chord's future meaning,
-    /// so a key is never swallowed silently.
+    /// Reserved chord not yet wired; carries a status-line notice.
     NotYet(&'static str),
-    /// A chord under the prefix nothing binds. The key rides along so the
-    /// status line can name exactly what was pressed.
+    /// Unbound chord under the prefix.
     Unbound(KeyCode),
     /// The prefix was armed or cancelled; the legend line changed.
     LegendChanged,
-    /// `Ctrl+A v` — open the diff viewer on the diff at or above the
-    /// reader's line, the newest on the live tail (`docs/tui.md`, "The
-    /// reader's block"). The app's `v`-on-a-focused-block gesture, ported:
-    /// nothing on the wire opens a diff view, so this is a local decision
-    /// about a block the context already holds (`docs/tui.md`, "Editor and
-    /// diff").
+    /// `Ctrl+A v` — open the diff viewer on the diff at or above the reader's line.
     OpenDiff,
     /// `Ctrl+A s` — open the ABC sheet music score viewer on the score at or
     /// above the reader's line, the newest on the live tail.
     OpenScore,
-    /// `Ctrl+A l` — open the ledger view (`docs/tui.md`, "The ledger").
+    /// `Ctrl+A l` — open the ledger view.
     OpenLedger,
-    /// Bare `Tab`. Completes the verb when the `:` bar holds `kj ` and a
-    /// partial verb (`crate::completion`); the caller decides that, not this module —
-    /// `Keys::interpret` has no view of the compose line.
+    /// Bare `Tab` (triggers `kj` subcommand completion or passes through to compose).
     Tab,
     /// `Ctrl+A "` / `Ctrl+A w` — open or close the full-screen context browser.
     TogglePicker,
@@ -76,15 +58,9 @@ pub enum Intent {
     ToggleBoards,
     /// `Ctrl+A m` — open or close the full-screen live music / stage surface.
     ToggleStage,
-    /// `Ctrl+A [` — tmux's own copy-mode chord: leave the transcript's live
-    /// tail without moving the view, which is where vi motions, `v`, `y` and
-    /// a search take over (`docs/tui.md`, "Scrolling is copy mode"). `Up`,
-    /// `PageUp` and the wheel reach the same state.
+    /// `Ctrl+A [` — enter copy mode without moving the view.
     CopyMode,
-    /// `Ctrl+O` — open or close the fold nearest the reader: the last
-    /// block with a fold at or above the reader's line, which on the live
-    /// tail is the context's newest (`docs/tui.md`, "The reader's block"). It never snaps a
-    /// scrolled view back to the tail.
+    /// `Ctrl+O` — toggle the fold at or above the reader's line without snapping.
     ToggleFold,
 }
 
@@ -116,16 +92,8 @@ impl Keys {
         self.armed
     }
 
-    /// Whether this key belongs to the prefix: the prefix itself, or any
-    /// key while it is armed.
-    ///
-    /// The scrolled transcript asks before it claims a key. Every other key
-    /// snaps it back to the tail (`docs/tui.md`, "Scrolling is copy mode"),
-    /// but a chord that switches seats must not — a context left scrolled is
-    /// still scrolled on return, which is the whole of per-context
-    /// transcripts, and the switch chords are all under the prefix. tmux
-    /// draws the line the same way: copy mode is the pane's, the prefix is
-    /// never the pane's.
+    /// Whether this key belongs to the `Ctrl+A` prefix so copy mode doesn't
+    /// snap to the tail before a seat-switch chord can run.
     pub fn claims(&self, key: &KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
@@ -184,9 +152,7 @@ impl Keys {
                 KeyCode::Char('A') => Intent::PrefillKj("kj context rename "),
                 KeyCode::Char('r') => Intent::PrefillKj("kj context rotate "),
                 KeyCode::Char('q') => Intent::CloseAndDemote,
-                // The app already has this one (`docs/input.md`, "The prefix
-                // table"); this lane has not built it, so the notice names
-                // what it will do rather than reading as a plain unbound key.
+                // Reserved chords (`docs/input.md`).
                 KeyCode::Char('d') => Intent::NotYet("Ctrl+A d will detach; not built yet"),
                 KeyCode::Char('k') => Intent::NotYet("Ctrl+A k opens the heroic view; not built yet"),
                 KeyCode::Esc => Intent::LegendChanged,
@@ -201,8 +167,7 @@ impl Keys {
             }
             KeyCode::Char('c') if ctrl => Intent::Interrupt,
             KeyCode::Char('z') if ctrl => Intent::CtrlZ,
-            // vim's jump back is given up in the draft (`docs/tui.md`,
-            // "Folds").
+            // `Ctrl+O` toggles folds (gives up vim jump-back in the draft).
             KeyCode::Char('o') if ctrl => Intent::ToggleFold,
             // Everything else belongs to the input region. Control chords go
             // too: `<C-w>` and `<C-r>` are vi keys, and the ones this client
@@ -353,8 +318,7 @@ mod tests {
         assert_eq!(keys.interpret(press(KeyCode::Char('l'))), Intent::OpenLedger);
     }
 
-    /// tmux's own copy-mode chord (`.tmux.conf`'s `bind [ copy-mode`),
-    /// `docs/tui.md` "Scrolling is copy mode".
+    /// tmux copy-mode chord (`Ctrl+A [`).
     #[test]
     fn ctrl_a_bracket_leaves_the_live_tail() {
         let mut keys = Keys::new();
@@ -369,9 +333,7 @@ mod tests {
         assert_eq!(keys.interpret(press(KeyCode::Tab)), Intent::Tab);
     }
 
-    /// `Ctrl+O` toggles the fold nearest the reader, and compose never sees
-    /// it: vim's jump-list meaning is given up in the draft
-    /// (`docs/tui.md`, "Folds").
+    /// `Ctrl+O` toggles folds before compose sees it.
     #[test]
     fn ctrl_o_toggles_a_fold_before_compose_sees_it() {
         let mut keys = Keys::new();
@@ -433,9 +395,7 @@ mod tests {
         assert!(!keys.armed());
     }
 
-    /// A chord the app already has but this lane has not built yet names its
-    /// future meaning rather than pretending it is simply unbound
-    /// (`docs/input.md`, "The prefix table").
+    /// Unimplemented chords from `docs/input.md` report their planned action.
     #[test]
     fn a_later_lane_chord_names_its_future_meaning() {
         let mut keys = Keys::new();

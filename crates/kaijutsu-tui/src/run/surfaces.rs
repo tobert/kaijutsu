@@ -16,24 +16,14 @@ use kaijutsu_client::{PeerConfig, PeerInvocation};
 
 use crate::editor::{self, EditorOpen, ScreenMode};
 
-// ────────────────────────────────────────────────────────────────────────────
-// The full-screen surfaces: editor and diff (docs/tui.md, "Editor and diff")
-// ────────────────────────────────────────────────────────────────────────────
+// Full-screen surfaces: editor and diff
 
-/// The nick this client attaches to the kernel's peer registry under.
-///
-/// Not `kaijutsu-app`: that nick is the fallback the kernel signals when the
-/// submitter principal owns no window, and taking it would put a terminal
-/// between the app and a headless `vi`.
+/// Peer registry nick (distinct from `kaijutsu-app`, which acts as fallback
+/// when no principal peer is attached).
 const PEER_NICK: &str = "kaijutsu-tui";
 
-/// One answer from the editor outbox. A state is drawn on whichever screen
-/// holds its session, on screen or parked; a lost session gives the
-/// conversation back. Returns whether the screen changed.
-///
-/// A yank in the keys' reply goes to the system clipboard over OSC 52, as a
-/// yank in the draft does. Only this client's own keys carry one; a session
-/// it merely watches never writes its clipboard (`docs/vi.md`, "Registers").
+/// Apply an answer from the editor outbox; forwards this client's yanks over OSC 52
+/// (watched sessions do not write to the local clipboard).
 pub(super) fn land_editor_answer(app: &mut App, landed: editor_outbox::Landed, term_lock: &TermLock) -> bool {
     land_editor_answer_with(app, landed, |text| write_osc52(term_lock, text))
 }
@@ -73,17 +63,8 @@ fn land_editor_answer_with(
 }
 
 /// Attach as a peer so `vi <path>` and `kj vi` reach this terminal.
-///
-/// This is the **only** notification that an editor session opened. The
-/// `subscribeEditor` push channel carries state changes and closes; the kernel
-/// publishes neither at open (`Kernel::editor_open_as`), so a client watching
-/// that stream alone never learns a session exists. `signal_open_editor` fans
-/// the `open_editor` invoke out to the submitter principal's attached peers,
-/// which is why this attaches rather than polling.
-///
-/// The fan-out is by principal, so a `vi` run by a *model's* principal in a
-/// sibling context does not reach here — it reaches the `kaijutsu-app`
-/// fallback instead. Exact-window targeting is `docs/vi.md`'s open item.
+/// `open_editor` invoke is the only open notification (`subscribeEditor` only
+/// carries state changes and closes) and fans out by submitter principal.
 pub(super) async fn attach_editor_peer(bridge: &KernelBridge, tx: mpsc::Sender<EditorOpen>) -> Result<()> {
     let (invocation_tx, invocation_rx) = std::sync::mpsc::channel::<PeerInvocation>();
     bridge

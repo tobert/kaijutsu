@@ -52,12 +52,10 @@ use self::signals::StopSignals;
 use self::surfaces::{attach_editor_peer, land_editor_answer, open_kj_diff};
 use self::terminal::{KITTY_GRAPHICS_ACTIVE, KITTY_REQUESTED, TermLock, enter_terminal, leave_terminal, spawn_key_reader};
 
-/// How often the rank, the cache figures and the pending-ask count are
-/// refreshed. Slow on purpose: none of them is an interaction-rate fact.
+/// Refresh cadence for rank, cache figures, and pending ask count.
 const REFRESH: Duration = Duration::from_secs(5);
 
-/// The redraw tick. Fast enough that a stream looks live, slow enough that a
-/// terminal over ssh is not the bottleneck.
+/// Redraw tick. Fast enough that streaming looks live, slow enough not to bottleneck SSH.
 const TICK: Duration = Duration::from_millis(80);
 
 /// The loop's wake sources, bundled so the event loop takes one handle
@@ -87,12 +85,8 @@ struct Wires {
     register_failed: mpsc::UnboundedReceiver<crate::register_outbox::Failed>,
 }
 
-/// Run the client until it quits, restoring the terminal on the way out.
-///
-/// `kitty_keyboard` is `--kitty-keyboard`: the kitty keyboard protocol is on
-/// by request only, never by probe (`docs/tui.md`, "Open" — this client's
-/// pinned zero-terminal-query invariant rules out `supports_keyboard_
-/// enhancement`, which asks `CSI ? u`).
+/// Run the client until it quits, restoring the terminal on exit.
+/// `kitty_keyboard` enables the kitty keyboard protocol on request without probing (`CSI ? u`).
 pub async fn run(
     bridge: KernelBridge,
     start: ContextInfo,
@@ -109,9 +103,7 @@ pub async fn run(
         app.kitty = crate::kitty::KittyStore::enabled(crate::kitty::query_cell_pixels());
     }
     app.set_contexts(bridge.list_contexts().await?);
-    // Best-effort: a kernel that cannot answer this yet just means slash
-    // completion offers nothing until a later poll fills it in, never a
-    // failure to start.
+    // Best-effort: slash completion starts empty until a later poll fills it in.
     app.kj_catalog = bridge.kj_command_catalog(start.id).await.unwrap_or_default();
     match bridge.actor().get_config("theme.toml".to_string()).await {
         Ok(theme_toml) => match crate::present::Palette::try_from_theme_toml(&theme_toml) {
@@ -168,19 +160,10 @@ pub async fn run(
     let (register_puts, register_failed) = crate::register_outbox::spawn(bridge.actor().clone());
     app.register_puts = register_puts;
 
-    // A panic on this thread, outside any task, past this point unwinds
-    // through the screen without reaching `leave_terminal`. The hook
-    // restores the terminal first, so the panic message prints on a cooked
-    // main screen and the shell that follows reads keys. No terminal lock
-    // here: the panicking thread may hold it.
-    //
-    // A panic that does *not* unwind the loop this way — inside a
-    // `spawn_local` task nobody joins, or on a background thread — must not
-    // restore here: the loop is still drawing, and tearing the screen out
-    // from under it leaves the client painting onto the shell's own screen
-    // (`docs/issues.md` before this fix; `panic_unwinds_the_loop`). It goes
-    // into `TASK_PANIC` instead, for `event_loop` to notice and end the loop
-    // with, which reaches `leave_terminal` the normal way.
+    // Unhandled panics on this thread unwind through the alternate screen, so
+    // restore_terminal runs in the panic hook (without taking term_lock, which
+    // may be held). Panics in detached tasks or background threads record into
+    // TASK_PANIC so event_loop can exit cleanly via leave_terminal.
     *LOOP_THREAD.lock() = Some(std::thread::current().id());
     let default_panic = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -391,12 +374,8 @@ async fn event_loop(
             Some((context_id, hydrated)) = wires.hydrated_rx.recv() => {
                 on_hydrated(app, &mut wires.feeds, &mut ls.frame, context_id, hydrated);
             }
-            // The beat-driven redraw: armed at the playing track's predicted
-            // next onset, re-armed at `scheduled + period` inside the arm
-            // body — never `actual_wake + period` (`docs/tui.md`, "Timing to
-            // music"; `docs/midi.md`, "The one timebase"). The `if` guard
-            // skips this arm entirely while nothing is playing, so it never
-            // busy-polls a zero sleep.
+            // Beat-driven redraw: re-armed from scheduled onset + period (not
+            // actual_wake + period) so late wakes don't drift; skipped when idle.
             _ = tokio::time::sleep(ls.beat.wake.map(|t| t.saturating_duration_since(Instant::now())).unwrap_or_default()), if ls.beat.wake.is_some() => {
                 if let Some(scheduled) = ls.beat.wake {
                     ls.beat.wake = Some(picker::rearm(scheduled, ls.beat.tempo_bps));
@@ -521,34 +500,10 @@ mod tests {
         Some(&rest[..rest.find('(')?])
     }
 
-    /// The loop's own kernel calls live on their own tasks — the refresh
-    /// round in `refresh::fetch`, the hot set's hydrate in `start_hydrate`,
-    /// an ask's record in `spawn_ask_read` — and land through a select arm. Inside the loop they would hold every
-    /// key until a busy kernel answered (`docs/tui.md`, "Keys").
-    ///
-    /// A violation can hide one hop down: `event_loop`'s own text calls
-    /// `apply_feed` (in the `feed_rx` arm), and `apply_feed` is where a
-    /// `Resubscribed` delivery decides it needs a rehydrate and where an
-    /// ordinary `Changed` delivery reconciles the draft — both places a
-    /// straight-through kernel call has lived before. Scanning
-    /// `event_loop`'s literal body alone misses that, so this also scans the
-    /// named `HELPERS` below — the feed-apply path's own helpers — for the
-    /// same forbidden names. It stays a short, explicit list rather than a
-    /// full call-graph walk on purpose: the key path legitimately awaits the
-    /// kernel directly for a keystroke's own round trip (`switch_seat`
-    /// awaiting `read_input`, reached through `act`'s intent dispatch), and
-    /// walking the whole graph would flag that too. `act` itself is in
-    /// `HELPERS`: an ask key only records its work (`App::ask_work`), and
-    /// `spawn_ask_work` runs it, so no ask call may appear in its body. `start_rehydrate` and
-    /// `start_hydrate` are deliberately NOT in `HELPERS`: both hand their
-    /// kernel call to `tokio::spawn`, as `spawn_ask_read` does, so scanning
-    /// their bodies would flag
-    /// the exact off-loop pattern this test exists to require. Add a name to
-    /// `HELPERS` when the feed-apply chain grows another synchronous hop.
-    ///
-    /// The larger arms of `event_loop` run in the `on_*` functions of
-    /// `run/arms.rs`, so they are in `HELPERS` too: the arm bodies stay under
-    /// the same scan.
+    /// Background kernel calls belong on spawned tasks, never awaited on the
+    /// event loop or feed-apply path (`HELPERS` covers synchronous hops).
+    /// `start_rehydrate` and `start_hydrate` are omitted because they spawn via
+    /// `tokio::spawn`.
     #[test]
     fn the_event_loop_never_awaits_the_kernel_for_background_work() {
         const HELPERS: &[&str] = &[
@@ -594,17 +549,8 @@ mod tests {
         }
     }
 
-    /// The literal source of a top-level `fn name(` or `async fn name(` in
-    /// the `run` module: from the `fn` keyword to its closing brace at column zero —
-    /// the same heuristic [`the_event_loop_never_awaits_the_kernel_for_background_work`]
-    /// has always used for `event_loop` itself, which holds because this
-    /// module's inner blocks stay indented.
-    ///
-    /// Panics when `name` is not found. A watched helper is named because it
-    /// sits on the loop's feed-apply path; a silent `None` for a renamed or
-    /// removed one would drop it out of the scan without saying so, which is
-    /// exactly the failure mode `HELPERS` exists to prevent one level up —
-    /// the whole point is that this test cannot go quiet on its own.
+    /// Extract a top-level `fn name(` body from the `run` module (panics if
+    /// missing so renamed helpers don't silently drop out of `HELPERS`).
     fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
         let start = source
             .find(&format!("fn {name}("))

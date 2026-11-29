@@ -232,9 +232,8 @@ fn direct_switch_target(argv: &[String]) -> Option<ContextId> {
     }
 }
 
-/// Dispatch one submitted `:` line (`docs/tui.md`, "The `:` line"). The tui
-/// parses it itself (`cmdline::parse`) — the core's own `:w`/`:q` ex-command
-/// dialect answers the alternate-screen editor, not this bar.
+/// Dispatch one submitted `:` line via `cmdline::parse` (`:w`/`:q` inside the
+/// alternate-screen vi editor go to the kernel editor, not this bar).
 pub(super) async fn handle_colon_line(bridge: &KernelBridge, app: &mut App, ctx: ContextId, line: String, feeds: &mut Feeds) {
     match cmdline::parse(&line) {
         ColonVerb::Kj(argv) => {
@@ -291,10 +290,7 @@ pub(super) async fn handle_colon_line(bridge: &KernelBridge, app: &mut App, ctx:
     }
 }
 
-/// `Ctrl+C`: the escalation ladder (`docs/tui.md`, "Ctrl+C reclaimed"). The
-/// call is fire-and-forget the way the app's own `handle_interrupt` treats
-/// it — the notice already says what was asked for, and a failed RPC here
-/// would just repeat what `interrupt_context`'s own `Err` already logs.
+/// `Ctrl+C` escalation ladder (best-effort RPC; the notice reports what was sent).
 pub(super) async fn interrupt_ctrl_c(bridge: &KernelBridge, app: &mut App, ladder: &mut interrupt::Ladder) {
     let Some(ctx) = app.current else {
         app.note("no context attached");
@@ -319,10 +315,7 @@ pub(super) async fn interrupt_ctrl_c(bridge: &KernelBridge, app: &mut App, ladde
     }
 }
 
-/// The 3rd `Ctrl+C` press: clear the draft both locally and on the kernel's
-/// copy — one edit deletes the whole text, queued behind the keystrokes
-/// that wrote it, then `reset` puts compose back in its fresh-draft shape
-/// (`docs/tui.md`, "Ctrl+C reclaimed").
+/// 3rd `Ctrl+C` press: clear the draft locally and on the kernel, then reset compose.
 fn clear_draft(app: &mut App, ctx: ContextId) {
     let len = app.compose.text().chars().count();
     if len > 0 {
@@ -435,12 +428,7 @@ mod tests {
         assert!(note.contains("context has no binding: edit_input is denied"), "{note}");
     }
 
-    /// The place the reader scrolled to belongs to the context, not to the
-    /// screen: switching away and back finds it where it was, and a context
-    /// at its tail is still at its tail (`docs/tui.md`, "The buffer").
-    ///
-    /// The page height fingerprints the view, so this reads the same
-    /// `Scrolled` back rather than merely some scrolled state.
+    /// Per-context scroll state survives switching away and back.
     #[test]
     fn switching_seats_keeps_each_contexts_own_place() {
         let (a, b) = (ContextId::new(), ContextId::new());

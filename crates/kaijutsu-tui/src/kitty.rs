@@ -1,16 +1,9 @@
 //! Kitty graphics protocol encoder, Unicode placeholder renderer, and SVG rasterizer.
 //!
-//! Zero-terminal-query invariant: this module NEVER writes a query escape
-//! (`a=q`, `CSI ? u`, DSR) to stdout. Support is decided from environment
-//! variables (or explicit CLI flags), and cell pixel dimensions come from
-//! the local `TIOCGWINSZ` ioctl (zero bytes on the wire).
-//!
-//! Images are transmitted once with `a=t,q=2` (`q=2` suppresses all terminal
-//! replies so Kitty never injects responses into crossterm's key reader) and
-//! placed via Unicode placeholders (`a=p,U=1` + `U+10EEEE` cells). Because
-//! placeholders live in ratatui's normal cell buffer, scrolling, viewport
-//! clipping, overlays, and full-screen surfaces work without cursor-escape
-//! conflicts.
+//! Sends no terminal queries (`a=q`, `CSI ? u`, DSR): support comes from env/CLI
+//! flags and cell size from local `TIOCGWINSZ` ioctl. Images upload via `a=t,q=2`
+//! (`q=2` suppresses replies) and render via Unicode placeholders (`a=p,U=1` +
+//! `U+10EEEE`) inside ratatui's normal cell buffer.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock};

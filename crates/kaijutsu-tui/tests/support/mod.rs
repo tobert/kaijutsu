@@ -1,15 +1,9 @@
-//! Terminal-fit integration harness support: an ephemeral kaijutsu-server
-//! plus a real `kaijutsu-tui` binary running inside a pty, parsed with a
-//! second terminal emulator (`vt100`).
+//! Terminal-fit integration harness support: an ephemeral `kaijutsu-server`
+//! plus a real `kaijutsu-tui` binary running inside a pty parsed with `vt100`.
 //!
-//! `EphemeralServer` boots the server on its own thread with its own
-//! current-thread runtime and `LocalSet` (Cap'n Proto RPC is `!Send`, so it
-//! cannot share the test's own runtime the way an in-process kernel test
-//! does — this one talks real SSH over a real socket to a real subprocess).
-//! `TuiSession` spawns the binary into a pty, answers any cursor-position
-//! request (`ESC [ 6 n`) and counts them: the client owns the alternate
-//! screen for the session and must never send one
-//! (`the_client_never_asks_where_the_cursor_is`).
+//! `EphemeralServer` runs the server on its own thread/runtime/`LocalSet`.
+//! `TuiSession` counts cursor-position queries (`ESC [ 6 n`) and terminal modes
+//! so probes can verify invariants without hanging on un-answered queries.
 
 #![allow(dead_code)]
 
@@ -32,9 +26,7 @@ pub fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // The ephemeral server
-// ────────────────────────────────────────────────────────────────────────────
 
 /// A `kaijutsu-server` bound to an ephemeral loopback port, running on its
 /// own OS thread for the life of this handle. Dropping it cancels the
@@ -307,9 +299,7 @@ pub fn drift_into_a_root_console(server: &EphemeralServer, text: &str) {
     })
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // The pty session
-// ────────────────────────────────────────────────────────────────────────────
 
 /// The real `kaijutsu-tui` binary, running inside a pty, with its output
 /// parsed live by a `vt100::Parser`.
@@ -642,10 +632,8 @@ impl TuiSession {
         self.cursor_queries.load(Ordering::SeqCst)
     }
 
-    /// Keyboard-enhancement queries (`ESC [ ? u`, kitty's
-    /// `supports_keyboard_enhancement`) the client has sent so far. Always
-    /// zero: the protocol is requested with `--kitty-keyboard`, never
-    /// probed for (`docs/tui.md`, "Open").
+    /// Keyboard-enhancement queries (`ESC [ ? u`) sent so far (expected 0:
+    /// requested via `--kitty-keyboard` rather than probed).
     pub fn keyboard_queries(&self) -> usize {
         self.keyboard_queries.load(Ordering::SeqCst)
     }

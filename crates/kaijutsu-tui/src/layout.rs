@@ -1,16 +1,8 @@
-//! Width-aware layout for kaish's structured tool output (`OutputData`).
+//! Width-aware layout for kaish's structured tool output (`OutputData`),
+//! rendering tables, `ls -C` grids, indented trees, or JSON with `ratatui`.
 //!
-//! `kaish` owns the data; the tui owns the layout (`docs/tui.md`, guidance
-//! 7). [`layout_output`] is the formatter that guidance names as a later
-//! lane: given the same `OutputData` the kaish REPL lays out in columns at
-//! its own terminal width, this module does the same job with `ratatui`
-//! rather than by shelling out to a binary crate that reads the terminal
-//! itself.
-//!
-//! Pure: no RPC, no I/O, no clock — the same discipline [`crate::present`]
-//! holds. [`layout_output`] returns `None` when `data` has no shape better
-//! than its own text; the caller keeps its existing wrap-and-color path for
-//! that case (`kaijutsu_present::format::format_output_data`).
+//! Pure: returns `None` when `data` is plain text so the caller uses its
+//! normal wrap-and-color path (`kaijutsu_present::format::format_output_data`).
 
 use kaijutsu_present::format::BlockTone;
 use kaijutsu_present::markdown::SpanTone;
@@ -231,8 +223,7 @@ fn layout_flat_list(data: &OutputData, width: usize, palette: &Palette) -> Vec<L
 
 // ── tree ────────────────────────────────────────────────────────────────
 
-/// An indented tree: two spaces per level, no box-drawing glyphs — nothing
-/// pasteable sits inside a box (`docs/tui.md`, "Surfaces").
+/// Indented tree (two spaces per level, no box-drawing glyphs).
 fn layout_tree(data: &OutputData, palette: &Palette) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for node in &data.root {

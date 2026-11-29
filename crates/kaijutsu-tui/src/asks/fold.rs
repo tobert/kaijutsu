@@ -10,11 +10,8 @@ use crate::app::App;
 
 use super::state::{AnsweredRow, AskCardState, AskWork, LedgerRow, LedgerViewState, Offer, PendingRow, RedeemedMark};
 
-/// A context's label and performer, defaulting to its short id and
-/// [`crate::app::NO_PERFORMER`] when [`crate::app::App`] has no
-/// [`kaijutsu_client::ContextInfo`] for it (an ask can outlive the context
-/// it named — `docs/gate-resume.md`, "Archived contexts are inert") or the
-/// context has no performer.
+/// Context label and performer, defaulting to short id and
+/// [`crate::app::NO_PERFORMER`] when missing (e.g. an archived context).
 pub fn context_facts(app: &crate::app::App, ctx: kaijutsu_types::ContextId) -> (String, String) {
     match app.info(ctx) {
         Some(info) => (
@@ -529,9 +526,7 @@ mod tests {
         assert_eq!(fold_ledger(&mut app, &state(&[])).unwrap().answered, None);
     }
 
-    /// An answer goes through the ledger and nowhere else, and the notice
-    /// says what the ledger did with it: a lost race is ordinary, not an
-    /// error (`docs/tui.md`, "Asks").
+    /// Decision notice reports outcome, race, or refusal.
     #[test]
     fn a_decision_notice_reports_the_answer_the_race_and_the_refusal() {
         use kaijutsu_types::{AskAnswerFailure, AskAnswerFailureKind, AskAnswered, AskStatus, RememberResult};

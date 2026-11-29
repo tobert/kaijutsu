@@ -1,16 +1,10 @@
 //! ABC sheet music engraving, inline transcript scores, and the full-screen
 //! score viewer (`ScreenMode::Score`, `Ctrl+A s`).
 //!
-//! Mirrors `diff.rs`:
-//! - **Openable detection** (`openable_abc`): `ContentType::Abc` is
-//!   authoritative; `Plain`/`Markdown` blocks with a ```` ```abc ```` fence or
-//!   bare `X:` + `K:` ABC headers are sniffed.
-//! - **Freeze on open**: `ScoreScreen` parses once on open and holds the
-//!   frozen tune + raw source for its lifetime.
-//! - **Graceful fallback**: in plain Kitty (`kitty.enabled`), renders crisp
-//!   engraved staves via `kaijutsu-abc` → `resvg` → Kitty `U=1` placeholders.
-//!   In `screen`, plain SSH, or `vt100` tests (`!kitty.enabled`), renders
-//!   structured metadata + raw ABC text.
+//! `ContentType::Abc` is authoritative; `Plain`/`Markdown` blocks with
+//! ```` ```abc ```` fences or bare `X:` + `K:` headers are sniffed. `ScoreScreen`
+//! freezes on open. Uses `kaijutsu-abc` → `resvg` → Kitty `U=1` placeholders
+//! when `kitty.enabled`, falling back to metadata + raw ABC text otherwise.
 
 use std::collections::{HashMap, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
@@ -552,10 +546,8 @@ fn build_inline_entry(
     })
 }
 
-/// Render an ABC block inline for the conversation transcript (Slice 2).
-///
-/// Convenience helper for direct unit tests; `render.rs` uses [`InlineScoreCache`]
-/// so measurement never triggers rasterization or off-screen uploads.
+/// Render an ABC block inline for the conversation transcript.
+/// Convenience helper for unit tests; `render.rs` uses [`InlineScoreCache`].
 pub fn inline_abc_lines(
     content_type: ContentType,
     text: &str,
@@ -582,7 +574,7 @@ struct ScoreEngraveCache {
     total_rows: usize,
 }
 
-/// Full-screen ABC score viewer (`ScreenMode::Score`, Slice 1).
+/// Full-screen ABC score viewer (`ScreenMode::Score`).
 pub struct ScoreScreen {
     pub title: String,
     pub raw_abc: String,

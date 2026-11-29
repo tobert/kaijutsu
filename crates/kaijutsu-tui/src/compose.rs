@@ -1,21 +1,7 @@
-//! Compose — a modalkit `VimMachine` over the kernel-owned input block.
+//! Compose — modalkit `VimMachine` over the kernel-owned draft block.
 //!
-//! ```text
-//!   ❯ and getattr? _                                                -- INSERT --
-//! ```
-//!
-//! The draft is a shared block, not a local line: every keystroke becomes an
-//! `edit_input` against the context's draft, and the text drawn here is what
-//! the change feed says that block holds. A sibling typing into the same
-//! draft shows up on this line (`docs/tui.md`, "Compose").
-//!
-//! The vi engine is [`kaijutsu_editor::EditorCore`] — the same pure modalkit
-//! core the kernel's vi sessions run on. Its `EditOp`s are char-indexed,
-//! which is exactly `edit_input`'s `(pos, insert, delete)` addressing, so
-//! nothing translates between the two.
-//!
-//! Pure: no RPC, no terminal, and the only clock is the `Instant` a caller
-//! hands to [`Compose::press`].
+//! Uses [`kaijutsu_editor::EditorCore`], whose char-indexed `EditOp`s match
+//! `edit_input` directly. Pure (no RPC or terminal; caller supplies clock).
 
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -28,46 +14,27 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::app::App;
 use crate::present::Palette;
 
-/// The compose prompt, drawn while the draft has the row (`docs/tui.md`,
-/// "The `:` line").
+/// Prompt drawn while the draft has focus.
 pub const PROMPT: &str = "❯ ";
-/// The prompt while the `:` bar is open: the typed `:` itself, with the
-/// line drawn directly after it as vim draws its own — `:kj con`,
-/// `:!git status`. There is no shell glyph; `:!` is drawn as typed.
+/// Prompt while the `:` bar is open (`:kj con`, `:!git status`).
 pub const COLON_PROMPT: &str = ":";
 
 /// What one keystroke asked the rest of the client to do.
-///
-/// A keystroke produces edits *or* a submit *or* an unfocus *or* a `:` line,
-/// never a mix: a submit is `Enter` in normal mode and a `:` line is `Enter`
-/// with the bar focused, which the vi engine never sees as a submit.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ComposeAction {
-    /// Edits to mirror onto the draft block, in order, through `edit_input`.
+    /// Edits to mirror onto the draft block via `edit_input`.
     pub ops: Vec<EditOp>,
     /// `Enter` in normal mode — submit the draft as a chat turn.
     pub submit: bool,
-    /// `Esc Esc` in normal mode — compose releases the keyboard.
-    /// A `:` line submitted from the bar, `:` prefix included (`":kj fork"`,
-    /// `":!ls"`, `":q"`). Compose stays pure and hands the raw text back —
-    /// `run.rs` (`cmdline::parse`) decides what it means and runs it
-    /// (`docs/tui.md`, "The `:` line").
+    /// Raw `:` command submitted from the bar (including `:` prefix) for `cmdline::parse`.
     pub command: Option<String>,
-    /// Text this key yanked (`y`, never a delete), for the caller to offer
-    /// to the system clipboard.
+    /// Text yanked (`y`, not delete), for offering to the system clipboard.
     pub yanked: Option<String>,
-    /// A failed `/` or `?` search (`n` and `N` included), for the caller to
-    /// show. A `:` line's error is never reported here: the caller parses
-    /// that line itself.
+    /// Failed `/` or `?` search notice.
     pub notice: Option<String>,
 }
 
-/// Local `:` line history — modalkit's command bar surfaces no history hook
-/// (`kaijutsu-editor::EditorCore` has no accessor for one), so this keeps
-/// the same shape `shell.rs` kept before the `Ctrl+Z` shell surface retired
-/// in favor of `:!` (`docs/tui.md`, "The `:` line"). `:kj` and `:!` lines
-/// share one history — every line submitted from the bar is recorded here,
-/// valid or not, the way vim's own `:` history works.
+/// Local `:` line history (shared by `:kj` and `:!`).
 #[derive(Debug, Default)]
 pub struct ColonHistory {
     entries: Vec<String>,
@@ -120,8 +87,7 @@ impl ColonHistory {
     }
 }
 
-/// The terminal cursor's shape, one per vi mode, as vim shapes it in a
-/// terminal (`docs/tui.md`, "Compose").
+/// Terminal cursor shape per vi mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorShape {
     /// Normal mode, and every surface that reads rather than types.
@@ -194,10 +160,7 @@ impl Compose {
         compose
     }
 
-    /// Load a new draft in place — a context switch, or the fresh line
-    /// [`Self::reset`] leaves behind — keeping the `:` line's history and the
-    /// vi registers, which are this session's, not this draft's
-    /// (`docs/tui.md`, "Compose").
+    /// Load a new draft in place, keeping session-scoped `:` history and vi registers.
     pub fn load_draft(&mut self, text: &str) {
         // The old core's record of writes goes with it otherwise.
         self.drain_core_writes();
@@ -219,12 +182,7 @@ impl Compose {
         self.editor.cursor()
     }
 
-    /// The draft's **visual** row the cursor is on at `width`, and how many
-    /// visual rows the draft has — what `Up` and `Down` are measured
-    /// against, since the draft wraps and the arrows move by drawn row the
-    /// way vim's `gj`/`gk` do (`docs/tui.md`, "The mouse stays the
-    /// terminal's"). A logical line is the wrong unit: a one-line draft
-    /// wider than the screen has rows above and below the cursor.
+    /// Visual row of the cursor and total wrapped visual rows at `width` (for `Up`/`Down`).
     pub fn cursor_visual_row(&mut self, width: u16) -> (usize, usize) {
         let (row, _) = self.cursor_cell(width);
         let avail = wrap_width(width);
@@ -490,10 +448,7 @@ impl Compose {
             return action;
         }
 
-        // Plain `Enter` submits in normal mode; `Esc Enter` is the way out
-        // of insert mode and into a submit. `Shift+Enter` is reserved: only
-        // the kitty keyboard protocol can deliver it apart from `Enter`, and
-        // it is not bound to anything yet (`docs/tui.md`, "Open").
+        // Plain `Enter` submits in normal mode; `Shift+Enter` is reserved (kitty protocol only).
         if key.code == KeyCode::Enter && self.editor.mode().is_none() {
             return ComposeAction {
                 submit: true,
@@ -577,11 +532,7 @@ pub fn input_lines(app: &App, width: u16, palette: &Palette) -> Vec<Line<'static
     compose_lines(&app.compose, width, palette)
 }
 
-/// The `❯` line, one row per visual row of the draft: a logical line wraps
-/// at the width the way vim's does, and continuation rows indent under the
-/// prompt — or, while the `:` bar is focused, the bar itself as vim draws
-/// it: `:kj con`, `:!echo hi` (`docs/tui.md`, "The `:` line"). The mode is
-/// the status line's figure, not this row's.
+/// The `❯` line (wrapped to `width`) or the `:` command bar while focused.
 pub fn compose_lines(compose: &Compose, width: u16, palette: &Palette) -> Vec<Line<'static>> {
     if let Some(cmdline) = compose.command_line() {
         let (glyph, body) = bar_prompt(&cmdline);
@@ -683,8 +634,7 @@ mod tests {
         compose.press(press(KeyCode::Char('i')));
     }
 
-    /// A fresh draft rests in normal mode, as vim opens a buffer; `i` starts
-    /// typing (Amy: *"default it to normal mode instead of insert"*).
+    /// Fresh draft starts in normal mode; `i` enters insert mode.
     #[test]
     fn a_fresh_draft_opens_in_normal_mode() {
         let mut compose = Compose::new();
@@ -753,10 +703,6 @@ mod tests {
         assert!(compose.press(press(KeyCode::Enter)).submit);
     }
 
-    /// `Shift+Enter` is reserved, not a submit: it only reaches compose
-    /// apart from `Enter` under the kitty keyboard protocol, and until it
-    /// is bound it must not send a half-written draft (`docs/tui.md`,
-    /// "Open").
     #[test]
     fn shift_enter_does_not_submit_from_insert_mode() {
         let mut compose = Compose::new();
@@ -1141,10 +1087,7 @@ mod tests {
         assert_eq!(compose.mode_banner(), "-- INSERT --");
     }
 
-    /// A long line wraps at the width by character, continuation rows
-    /// indent under the prompt, and the cursor lands on the wrapped row —
-    /// vim's own wrap, so a long prompt is never cut off at the right edge
-    /// (Amy: "the prompt doesn't seem to wrap if I type a longer prompt").
+    /// Long lines wrap at width with continuation indent; cursor follows.
     #[test]
     fn a_long_line_wraps_at_the_width_and_the_cursor_follows() {
         let mut compose = Compose::new();
@@ -1183,9 +1126,7 @@ mod tests {
         }
     }
 
-    // ────────────────────────────────────────────────────────────────────
-    // The `:` bar (docs/tui.md, "The `:` line")
-    // ────────────────────────────────────────────────────────────────────
+    // `:` command bar
 
     /// `:` in normal mode focuses the bar; typing there never reaches the
     /// draft, and the bar's own text is `command_line()`, not `text()`.

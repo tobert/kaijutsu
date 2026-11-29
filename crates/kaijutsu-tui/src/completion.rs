@@ -1,13 +1,5 @@
-//! `:kj ` completion: once `kj` is typed in the `:` bar (`compose.rs`),
-//! `Tab` completes over the `kj` command catalog
-//! (`kaijutsu_client::rpc::KjCommandInfo`, `get_kj_command_catalog`).
-//!
-//! Pure: [`complete`] takes the text typed after `:kj ` and the catalog and
-//! returns candidates; nothing here reaches the kernel or draws a cell. The
-//! catalog itself is one RPC round trip the bridge fetches and caches at
-//! connect (`docs/tui.md`, "What is reused, what is new" — the
-//! `KjCommandInfo` catalog every client reads the same way); `Tab` drives
-//! [`KjCompletion`] from `run.rs`, reading `Compose::kj_typed`.
+//! `:kj ` command completion over `kaijutsu_client::rpc::KjCommandInfo`.
+//! Pure: takes typed text and the catalog fetched at connect.
 
 use kaijutsu_client::rpc::KjCommandInfo;
 use ratatui::text::{Line, Span};
