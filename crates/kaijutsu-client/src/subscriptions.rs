@@ -99,14 +99,8 @@ pub enum ServerEvent {
         block_id: BlockId,
         after_id: Option<BlockId>,
     },
-    /// The kernel TERMINATED this client's block subscription because the
-    /// client could not drain it fast enough (the 2026-08-05 backpressure
-    /// rework). The view is incomplete as of `delivered`; the connection drops
-    /// immediately after, and the actor reconnects with a full resync.
-    ///
-    /// This is not a resumable gap — do not try to patch forward. It exists so
-    /// a UI can say "you were disconnected for falling behind" instead of
-    /// silently showing a stale turn forever.
+    /// Kernel terminated this subscription because the client fell behind.
+    /// Not resumable; the connection drops immediately after and reconnects with a full resync.
     SubscriptionTerminated {
         /// Why the subscription ended.
         reason: SubscriptionEndReason,
@@ -128,47 +122,24 @@ pub enum ServerEvent {
     EditorStateChanged { state: EditorState },
     /// An in-app editor session closed (`ZQ`/quit). Renderers drop it.
     EditorClosed { session_id: u64 },
-    /// The kernel accepted a write into this connection's principal's vi
-    /// registers, from another connection or a kernel vi session. An editor
-    /// applies it to its `Registers` between keys (`Registers::apply`) and
-    /// does not send it back. `seq` orders the principal's writes. See
-    /// `docs/vi.md`, "A kernel-owned register store".
+    /// Kernel accepted a write into this connection's principal's vi registers
+    /// from another connection or kernel vi session (`seq` orders writes).
     RegisterWrite { seq: u64, write: kaijutsu_types::editor::RegisterWrite },
-    /// The reconnect FSM re-established a dropped connection — a `Connected` that
-    /// follows a drop, not the first connect. The re-subscribed block stream
-    /// missed everything the kernel published during the outage, so renderers
-    /// should re-sync their active view. Emitted by the actor itself, which owns
-    /// the FSM and so is the natural place to know a reconnect happened (rather
-    /// than re-deriving it downstream from the `ConnectionStatus` stream).
-    ///
-    /// This is the *coarse* signal: it marks every cached doc stale so a
-    /// non-joined context re-syncs when next viewed. The finer-grained catch-up
-    /// for the context the client was actively on rides `subscribe_context`'s
-    /// change feed instead (`FeedEvent::Resubscribed` — docs/change-feed.md).
+    /// Reconnect FSM re-established a dropped connection. Renderers should
+    /// re-sync their active view (coarse signal; joined contexts also get
+    /// `FeedEvent::Resubscribed`).
     Reconnected,
-    /// Render a cue (`kj play`, later the track render seam; docs/pcm.md,
-    /// docs/midi.md "Render is a wire cue"). A kernel directive, not a
-    /// block-log event — it names no block. A render sink (the Bevy app today)
-    /// dispatches on `cue.mime` and schedules at `receipt + cue.lead`; this
-    /// crate only decodes the wire shape, it never touches audio hardware.
+    /// Render a cue (`kj play` / track render). Dispatched by the render sink at `receipt + cue.lead`.
     RenderCue {
         context_id: ContextId,
         cue: kaijutsu_audio::RenderCue,
     },
-    /// A low-rate beat reference for a sink's continuous timebase (the metronome
-    /// phasor; docs/midi.md "The relative-lead timebase, analyzed"). A kernel
-    /// directive, not a block change — emitted while a track's clock rolls.
-    /// `context_id` is the track's score context (the same key `RenderCue` uses).
-    /// This crate only decodes the wire shape; the phasor lives at the sink.
+    /// Low-rate beat reference for a sink's phasor while a track clock rolls.
     BeatSync {
         context_id: ContextId,
         beat_ref: kaijutsu_audio::BeatRef,
     },
-    /// A VFS activity digest tick (Lane K, FSN slice-1, `docs/scenes/vfs.md`).
-    /// `entries` are the directories whose activity total has changed since
-    /// the server-side cursor's last delivered digest — ABSOLUTE totals, not
-    /// deltas, so a missed tick self-heals on the next one. Heat is
-    /// decorative (world-rendering signal), never a control input.
+    /// VFS activity digest tick (absolute monotonic counts per changed directory).
     VfsActivity {
         entries: Vec<VfsActivityEntry>,
         global_total: u64,
@@ -225,13 +196,7 @@ pub enum ServerEvent {
     },
 }
 
-/// Why a turn stopped — client-owned mirror of the wire `TurnStopReason` enum
-/// (kaijutsu-client deliberately doesn't depend on kaijutsu-kernel, the same
-/// reason [`crate::rpc::FileType`] is mirrored rather than re-exported).
-///
-/// Maps 1:1 onto ACP v1's `stopReason`, which is what this event exists to feed:
-/// `EndTurn` → `end_turn`, both cancels → `cancelled`, `MaxTokens` →
-/// `max_tokens`, `MaxIterations` → `max_turn_requests`.
+/// Why a turn stopped — client mirror of wire `TurnStopReason` (maps 1:1 to ACP `stopReason`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TurnCompletedStopReason {
     /// The model finished its phrase and asked for nothing more.
@@ -313,23 +278,11 @@ pub enum ConnectionStatus {
 /// callback into a `broadcast::Sender<ServerEvent>`.
 pub(crate) struct BlockEventsForwarder {
     pub event_tx: broadcast::Sender<ServerEvent>,
-    /// Last `subSeq` seen on the ordered (content) lane, and on the musical-time
-    /// lane. The kernel's bus is lossless per subscriber, so a gap on the
-    /// ordered lane can only mean "this subscription was terminated or
-    /// restarted" — never silent loss. If we ever see one WITHOUT a
-    /// termination, that is a kernel bug and we say so rather than papering
-    /// over it with a resync (docs: the 2026-08-05 backpressure rework).
-    ///
-    /// A gap on the timing lane is legitimate and expected: a missed beat is
-    /// missed on purpose (docs/midi.md "The one timebase").
+    /// Last `subSeq` on the ordered (content) lane; gaps indicate a bug since the bus is lossless-or-terminated.
+    /// Gaps on the timing lane are expected (missed beats are dropped on purpose).
     pub last_ordered_seq: std::sync::atomic::AtomicU64,
     pub last_timing_seq: std::sync::atomic::AtomicU64,
-    /// Where an `exchange` call is run (`docs/midi-next.md` "SysEx: the
-    /// exchange pattern"). Late-bindable and shared: a MIDI-capable client
-    /// installs its hardware worker whenever that worker is ready, with no
-    /// re-subscribe. Empty on every client that holds no MIDI hardware, which
-    /// is most of them — and an empty slot REFUSES loudly rather than
-    /// pretending the device was silent.
+    /// Shared hardware exchange worker slot; empty on clients without MIDI hardware.
     pub midi_exchange: std::sync::Arc<crate::midi_exchange::MidiExchangeSlot>,
     /// Set once [`Self::forward`] sees `event_tx` with no receivers.
     /// Suppresses per-event warnings while `receiver_count() == 0`; if a new
@@ -507,12 +460,8 @@ impl editor_events::Server for EditorEventsForwarder {
     }
 }
 
-// ============================================================================
-// VFS Activity Events Forwarder (Lane K, FSN slice-1, docs/scenes/vfs.md)
-// ============================================================================
+// VFS Activity Events Forwarder
 
-/// Implements the Cap'n Proto `VfsActivityEvents::Server` trait, forwarding
-/// each digest tick into the shared `broadcast::Sender<ServerEvent>`.
 pub(crate) struct VfsActivityEventsForwarder {
     pub event_tx: broadcast::Sender<ServerEvent>,
 }
@@ -1388,15 +1337,7 @@ impl block_events::Server for BlockEventsForwarder {
         Promise::ok(())
     }
 
-    /// The one CALL on this otherwise push-only interface: run a bounded MIDI
-    /// request/reply on this client's hardware and answer with the bytes
-    /// (`docs/midi-next.md` "SysEx: the exchange pattern").
-    ///
-    /// Everything else here forwards into a broadcast and returns
-    /// immediately; this one holds the kernel's promise open until the local
-    /// sink answers. Failures are `Promise::err` — the kernel turns each into
-    /// a named `kj` error — because an empty reply and a hang are the two
-    /// things an exchange must never be.
+    /// Bounded MIDI request/reply on this client's hardware.
     fn exchange(
         self: Rc<Self>,
         params: block_events::ExchangeParams,
@@ -2036,23 +1977,8 @@ mod turn_events_tests {
 
 #[cfg(test)]
 mod block_forwarder_closed_channel_tests {
-    //! Pins `BlockEventsForwarder::forward`'s latch: a closed `event_tx`
-    //! (no receivers) must warn once and stop attempting further sends,
-    //! not warn — and try to send — once per callback. Before this fix,
-    //! every `on_block_*` callback independently logged "Event channel
-    //! closed, dropping <Kind> event" on a failed send, which is what let
-    //! ~15 identical lines through in one ACP run (2026-09-18 benchmark
-    //! notes): the run's receiver had already been dropped, and several
-    //! more block-events callbacks still arrived afterward.
-    //!
-    //! There is no log-capture harness in this crate (grep confirms no
-    //! `tracing-test`/`tracing_subscriber::fmt::TestWriter` dependency), so
-    //! this asserts the OBSERVABLE STATE the fix introduces — `closed`
-    //! latches after exactly the first drop, and `dropped_since_closed`
-    //! still counts every one of the follow-on pushes — rather than
-    //! inventing a logging harness. The warning text itself
-    //! ("Event channel closed — no receivers; dropping...") is verified by
-    //! reading `BlockEventsForwarder::forward`, not by a test assertion.
+    //! Pins `BlockEventsForwarder::forward`'s closed-channel latch: warns once
+    //! when no receivers exist and counts subsequent drops until a new receiver attaches.
 
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

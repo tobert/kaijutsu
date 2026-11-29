@@ -46,26 +46,18 @@ impl Drop for RpcSystemGuardInner {
 }
 
 /// One block to author over RPC (`authorBlock @106`).
-///
-/// A struct rather than fifteen positional arguments, and every optional
-/// field is genuinely optional: `None` parent = root, `None` after = append,
-/// `None` tool fields = not a tool block. Constructors cover the two shapes
-/// that actually occur; build one by hand for anything else.
 #[derive(Debug, Clone)]
 pub struct AuthorBlock {
     pub context_id: ContextId,
-    /// The authoring identity. Callers pass their agent-session principal
-    /// (`PrincipalId::for_agent_session`) so a block names the agent that
-    /// caused it, and keeps naming it across process restarts.
+    /// Agent-session principal (`PrincipalId::for_agent_session`) so block attribution survives restarts.
     pub principal_id: PrincipalId,
     pub role: Role,
     pub kind: BlockKind,
     pub status: Status,
     pub content: String,
-    /// MIME hint; `None` = let the kernel's heuristic decide.
+    /// MIME hint; `None` lets the kernel heuristic decide.
     pub content_type: Option<String>,
-    /// For a ToolResult this is REQUIRED and is the ToolCall's id — the
-    /// server refuses an unlinked result rather than orphaning the pair.
+    /// Required for `ToolResult` (must be the `ToolCall`'s id).
     pub parent_id: Option<BlockId>,
     pub after_id: Option<BlockId>,
     pub tool_name: Option<String>,
@@ -97,12 +89,7 @@ impl AuthorBlock {
         }
     }
 
-    /// A tool call, reserved at `Status::Running`.
-    ///
-    /// Running is the honest default: the tool has not finished, and under
-    /// reserve-then-flow the result arrives later on its own schedule. A
-    /// ToolCall sitting at Running is a pending state, not an orphan —
-    /// completing it is [`RpcClient::complete_block`]'s job.
+    /// A tool call, reserved at `Status::Running` (completed later via [`RpcClient::complete_block`]).
     pub fn tool_call(
         context_id: ContextId,
         principal_id: PrincipalId,
@@ -270,8 +257,6 @@ impl RpcClient {
         Ok(Identity {
             username: identity.get_username()?.to_string()?,
             display_name: identity.get_display_name()?.to_string()?,
-            // The server always stamps principalId now; an empty/invalid one is
-            // a protocol error, not a thing to paper over with a wrong default.
             principal_id: PrincipalId::try_from_slice(identity.get_principal_id()?).ok_or_else(
                 || RpcError::ServerError("whoami: missing/invalid principalId".to_string()),
             )?,
@@ -292,11 +277,8 @@ impl RpcClient {
         Ok(result)
     }
 
-    /// Bind to the server's kernel — handshake getter that returns the
-    /// shared kernel capability and its server-assigned ID. Despite the
-    /// historical name `attachKernel`, no per-client state is attached;
-    /// this is purely a capability handout. Real attach lifecycle lives
-    /// at the rc-verb layer (`kj attach <ctx>`) and at `attach_peer`.
+    /// Bind to the server's kernel, returning the shared kernel capability and ID.
+    /// No per-client state is attached; attach lifecycle lives at `kj attach` and `attach_peer`.
     #[tracing::instrument(skip(self), name = "rpc_client.bind_kernel")]
     pub async fn bind_kernel(&self) -> Result<(KernelHandle, KernelId), RpcError> {
         let mut request = self.world.bind_kernel_request();
@@ -310,12 +292,7 @@ impl RpcClient {
         let response = request.send().promise.await?;
         let reader = response.get()?;
 
-        // Symmetric check: the kernel already refuses a mismatched client
-        // (an old-client-vs-new-kernel bind fails at the server and surfaces
-        // as a Capnp error above). This covers the other direction — a new
-        // client against an old kernel that doesn't know the `wireVersion`
-        // field at all sends capnp's UInt32 default (0) in its results, so
-        // it reads as a mismatch here too.
+        // Check wire_version symmetrically: an older kernel without the field sends 0.
         let kernel_wire_version = reader.get_wire_version();
         if kernel_wire_version != kaijutsu_types::WIRE_VERSION {
             return Err(RpcError::Other(kaijutsu_types::wire_version_mismatch_message(
@@ -331,17 +308,11 @@ impl RpcClient {
     }
 }
 
-// ============================================================================
-// Types
-// ============================================================================
-
 #[derive(Debug, Clone)]
 pub struct Identity {
     pub username: String,
     pub display_name: String,
-    /// The authenticated principal (server-stamped). Lets a client know *its
-    /// own* PrincipalId — needed e.g. to register a peer under its principal
-    /// for principal-scoped kernel→app addressing.
+    /// Authenticated principal (server-stamped).
     pub principal_id: PrincipalId,
 }
 
@@ -354,21 +325,13 @@ pub struct KernelInfo {
     pub contexts: Vec<ContextInfo>,
 }
 
-/// An attached peer, as reported by `listPeers`.
-///
-/// Mirrors the wire `PeerInfo` struct (kaijutsu.capnp), which currently
-/// carries only `nick`/`attachedAt` — no `instance`, so two windows sharing a
-/// nick are indistinguishable here.
+/// An attached peer reported by `listPeers` (no `instance`, so windows sharing a nick are indistinguishable).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerInfo {
     pub nick: String,
     /// Unix timestamp ms when the peer attached.
     pub attached_at: u64,
 }
-
-// ============================================================================
-// Context Membership
-// ============================================================================
 
 /// Lightweight context membership — tracks what context we joined and as whom.
 #[derive(Debug, Clone)]
@@ -379,12 +342,7 @@ pub struct ContextMembership {
     pub instance: String,
 }
 
-/// Context within a kernel (rich info from ContextHandleInfo wire type)
-///
-/// `PartialEq` only, not `Eq` — `context_used_pct` is an `Option<f32>` and
-/// `f32` isn't `Eq` (NaN isn't reflexive under `==`); the wire never
-/// produces NaN here (only the `-1.0` sentinel or a real division), so
-/// `PartialEq` is exact in practice.
+/// Context within a kernel (`PartialEq` only because `context_used_pct` is `Option<f32>`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextInfo {
     pub id: ContextId,
@@ -397,126 +355,64 @@ pub struct ContextInfo {
     pub trace_id: [u8; 16],
     /// How this context was forked (e.g. "full", "filtered", "compact").
     pub fork_kind: Option<String>,
-    /// Whether this context has been archived.
     pub archived: bool,
-    /// Unix-millis of the explicit `conclude` act, or `None` if still open.
-    /// Drives the time-well's lifecycle banding (recent-concluded vs haystack).
+    /// Unix-millis of explicit `conclude`, or `None` if still open.
     pub concluded_at: Option<u64>,
     /// Synthesis keywords (empty if not yet synthesized).
     pub keywords: Vec<String>,
-    /// Preview of the most representative block (empty if none).
+    /// Preview of the most representative block.
     pub top_block_preview: Option<String>,
-    /// Live activity, derived kernel-side from the context's block statuses:
-    /// `Running` = actively working, `Error` = its most recent turn failed, else
-    /// `Pending` (idle). Drives the time-well card pulse. Defaults to `Pending`.
+    /// Live activity derived kernel-side (`Running`, `Error`, or `Pending`).
     pub live_status: Status,
-    /// Unix-millis of the most recent block append/mutation, or `None` if
-    /// never set (0 on the wire). Drives the time-well's activity-recency
-    /// ordering and idle-age bands (Stage 1).
+    /// Unix-millis of most recent block append/mutation (0 on wire -> `None`).
     pub last_activity_at: Option<u64>,
-    /// The track this context is attached to (docs/tracks.md), or `None` when
-    /// unattached (empty on the wire — TrackIds are never empty). Drives the
-    /// time-well's track rays + per-card beat lanes (Stage 3).
+    /// Attached track name, or `None` when unattached (empty on wire).
     pub track_id: Option<String>,
-    /// Unix-millis of the explicit ring-0 ("active") promote, or `None` if
-    /// never promoted (0 on the wire). First-write-wins server-side, so this
-    /// stays stable across re-promotes. Drives the time-well's ring-0
-    /// hand-curated seat row.
+    /// Unix-millis of explicit ring-0 promote (first-write-wins server-side; 0 on wire -> `None`).
     pub promoted_at: Option<u64>,
-    /// Unix-millis of the explicit push to the demoted ring, or `None` if
-    /// never demoted (0 on the wire).
+    /// Unix-millis of explicit push to demoted ring (0 on wire -> `None`).
     pub demoted_at: Option<u64>,
-    /// Unix-millis of the explicit "suspend activity" flag, or `None` if not
-    /// paused (0 on the wire). Design-only for now — no behavioral gating is
-    /// wired yet.
+    /// Unix-millis of suspend-activity flag (design-only; no behavioral gating wired yet).
     pub paused_at: Option<u64>,
-    /// Configured context-window size for the model that served the last
-    /// completed call, or `None` when unconfigured (0 on the wire) — never a
-    /// guessed denominator standing in for an unknown one.
+    /// Configured context-window size for the last completed call's model (0 on wire -> `None`).
     pub context_window: Option<u64>,
-    /// Tokens filled by the LAST completed call (input + output), NOT a
-    /// running total across turns. `None` when this context has never
-    /// completed an LLM call (0 on the wire).
+    /// Tokens filled by the last completed call (input + output; 0 on wire -> `None`).
     pub context_used_tokens: Option<u64>,
-    /// Percentage of `context_window` used by the last call (0-100+, never
-    /// clamped), kernel-derived via the same helper `kj context info --json`
-    /// uses. `None` when the window is unconfigured OR there's no usage yet
-    /// (wire sentinel -1.0) — decoded here so no code above this boundary
-    /// has to remember what -1.0 means.
+    /// Percentage of `context_window` used by the last call (0-100+, unclamped; `-1.0` sentinel -> `None`).
     pub context_used_pct: Option<f32>,
-    /// Shell operations currently
-    /// `Running` in this context. `0` when none — the honest "nothing
-    /// running" state, not a sentinel (kernel:
-    /// `ShellOperationRegistry::summary_by_context`).
+    /// Shell operations currently `Running` in this context.
     pub background_running_count: u32,
-    /// Unix-millis `started_at` of the longest-running currently-`Running`
-    /// background process, or `None` when nothing is running (0 on the
-    /// wire) — the elapsed-time anchor the dock's "how long" formatting
-    /// subtracts `now` from.
+    /// Unix-millis `started_at` of the longest-running `Running` background process (0 on wire -> `None`).
     pub background_oldest_running_started_at: Option<u64>,
-    /// Unix-millis the most-recently-finished background process ended, or
-    /// `None` when nothing has finished yet — including one that finished
-    /// more than the kernel's `DEFAULT_RETENTION` ago and has since been
-    /// reaped (the registry's own forgetting is this field's natural TTL,
-    /// no separate expiry tracked on the wire).
+    /// Unix-millis the most-recently-finished background process ended (reaped after `DEFAULT_RETENTION`).
     pub background_last_finished_at: Option<u64>,
-    /// `"exited"` or `"killed"` for the process `background_last_finished_at`
-    /// describes; `None` when nothing has finished (empty string on the
-    /// wire).
+    /// `"exited"` or `"killed"` for `background_last_finished_at` (empty on wire -> `None`).
     pub background_last_finished_status: Option<String>,
-    /// Exit code for an `"exited"` finish; `None` for a `"killed"` finish or
-    /// when nothing has finished (-1 sentinel on the wire — real exit
-    /// codes, including the `128 + signal` convention, are never negative).
+    /// Exit code for `"exited"` (`-1` sentinel on wire -> `None`).
     pub background_last_exit_code: Option<i32>,
-    /// Advisory hostname the registering client self-reported at creation
-    /// (`ContextRow::origin_host`), or `None` when unknown (old client, a
-    /// creation path with nothing to report, or a pre-migration row). Set
-    /// once via `setContextOriginHost`; never overwritten by a later
-    /// resume/attach from a different machine.
+    /// Advisory hostname self-reported at creation; set once via `setContextOriginHost`.
     pub origin_host: Option<String>,
-    /// Durable working directory (`context_shell.cwd`), or `None` when
-    /// nothing has ever set one (empty on the wire) — the same fact
-    /// `get_context_cwd` reads, carried here so a listing caller never has
-    /// to loop a per-context RPC just to learn it (`ContextHandleInfo.cwd`).
+    /// Durable working directory (`context_shell.cwd`, empty on wire -> `None`).
     pub cwd: Option<std::path::PathBuf>,
-    /// Cache health (docs/tui.md "Cache health"): Unix MILLISECONDS of the
-    /// last completed LLM call's usage snapshot (`context_usage.updated_at`),
-    /// or `None` when this context has never completed a call (0 on the wire).
+    /// Unix-millis of last completed LLM call's usage snapshot (0 on wire -> `None`).
     pub last_call_at: Option<u64>,
-    /// Cache read tokens on the last completed call, or `None` when it never
-    /// completed a call (0 on the wire) — same absent-vs-genuinely-zero
-    /// ambiguity as `context_used_tokens`: a call that reported real zero
-    /// cache accounting is indistinguishable from no call at all on this
-    /// field alone.
+    /// Cache read tokens on the last completed call (0 on wire -> `None`).
     pub cache_read_tokens: Option<u64>,
-    /// Cache write (creation) tokens on the last completed call, or `None`
-    /// on the same 0-on-the-wire convention as `cache_read_tokens`.
+    /// Cache write tokens on the last completed call (0 on wire -> `None`).
     pub cache_write_tokens: Option<u64>,
-    /// TTL the last call's cache breakpoints actually chose, in seconds
-    /// (300 ephemeral, 3600 extended, longest wins when mixed), or `None`
-    /// when the provider/request declared none (0 on the wire) — DeepSeek, a
-    /// local model, or a request with no breakpoints configured.
+    /// Cache breakpoint TTL in seconds (e.g. 300 or 3600; 0 on wire -> `None`).
     pub cache_ttl_secs: Option<u64>,
-    /// The last completed call's whole prompt, cache reads and writes
-    /// included, or `None` when unknown (0 on the wire). The cache share's
-    /// denominator; `context_used_tokens` is this plus the completion.
+    /// Prompt tokens (including cache reads/writes) of the last completed call (0 on wire -> `None`).
     pub input_tokens: Option<u64>,
-    /// What the context's turns have cost, or `None` when it has recorded no
-    /// calls. Unpriced calls are counted apart, never as free.
+    /// Cost over recorded calls (`None` when no calls recorded; unpriced calls counted separately).
     pub cost: Option<ContextCost>,
-    /// The performer's name, or `None` for a context with no performer
-    /// (empty on the wire).
+    /// Performer name (empty on wire -> `None`).
     pub performer: Option<String>,
-    /// The performer is a person (a root character): the context runs no
-    /// model turns and its draft runs as shell.
+    /// Performer is a person (runs no model turns; draft runs as shell).
     pub performed_by_person: bool,
-    /// Some character's root console (`characters.root_ctx`).
     pub is_root_console: bool,
-    /// Some character's console (`characters.console_ctx`).
     pub is_console: bool,
-    /// An MCP session: its parent is some character's MCP hub.
     pub is_mcp_session: bool,
-    /// Live context HUD telemetry and posture (`kaijutsu_types::ContextHud`).
     pub hud: kaijutsu_types::ContextHud,
 }
 
@@ -582,19 +478,16 @@ pub struct KjLatch {
     pub message: String,
 }
 
-/// Live state of one track (wire `TrackInfo`; docs/tracks.md) — read from the
-/// beat scheduler's in-memory truth via `listTracks`.
+/// Live state of one track, read from the beat scheduler via `listTracks`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackInfo {
-    /// The track's name (`[a-z0-9_-]`, never empty).
+    /// Track name (`[a-z0-9_-]`, non-empty).
     pub id: String,
-    /// The track's score context — a real, browsable context.
     pub score_context_id: ContextId,
-    /// Whether the clock is rolling.
     pub playing: bool,
     /// Musical time (event-counted; freezes on pause).
     pub playhead_tick: i64,
-    /// Beat period (the tempo knob), microseconds.
+    /// Beat period in microseconds.
     pub period_us: u64,
     pub beats_per_phrase: u64,
     /// Beats elapsed while playing (resets on kernel restart).
@@ -649,18 +542,13 @@ pub struct MountSpec {
     pub writable: bool,
 }
 
-/// One `ping` answer: liveness plus the kernel's wallclock at the moment it
-/// answered (`docs/midi.md` "The one timebase" — the kernel's clock is the
-/// timebase, and this is how a node learns its offset to it).
+/// `ping` answer: kernel id plus the kernel's wallclock (`docs/time.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PingReply {
-    /// Which kernel answered. A change means the server restarted under us.
+    /// Which kernel answered; a change means the server restarted.
     pub kernel_id: KernelId,
-    /// The kernel's wallclock in ms since UNIX_EPOCH.
     pub server_time_ms: u64,
-    /// The kernel's wallclock in ns since UNIX_EPOCH. `0` from a kernel that
-    /// predates the field — use [`Self::server_epoch_ns`], which falls back
-    /// to the ms field.
+    /// Wallclock in ns (`0` from older kernels; use [`Self::server_epoch_ns`]).
     pub server_time_ns: u64,
 }
 
@@ -698,14 +586,7 @@ impl KernelHandle {
         parse_kernel_info(&info)
     }
 
-    /// Cheap liveness probe, and the client's one sample of the kernel's
-    /// clock.
-    ///
-    /// Used by the reconnect FSM's background liveness pinger. The handler
-    /// is documented as "must not take per-context locks" so a wedge in
-    /// LLM / drift / context machinery doesn't mask itself as ping success.
-    /// A `kernel_id` mismatch vs. what the actor bound to means the server
-    /// restarted under us — the FSM treats that as a hard reconnect signal.
+    /// Cheap liveness probe and clock sample; a `kernel_id` mismatch triggers reconnect.
     #[tracing::instrument(skip(self), name = "rpc_client.ping")]
     pub async fn ping(&self) -> Result<PingReply, RpcError> {
         let mut request = self.kernel.ping_request();
@@ -724,11 +605,7 @@ impl KernelHandle {
         })
     }
 
-    // =========================================================================
-    // Context management
-    // =========================================================================
-
-    /// List all contexts in this kernel (includes drift info).
+    /// List all contexts in this kernel.
     #[tracing::instrument(skip(self), name = "rpc_client.list_contexts")]
     pub async fn list_contexts(&self) -> Result<Vec<ContextInfo>, RpcError> {
         let mut request = self.kernel.list_contexts_request();
@@ -748,8 +625,7 @@ impl KernelHandle {
         Ok(result)
     }
 
-    /// List every track's live state (docs/tracks.md). Empty when no tracks
-    /// exist or the kernel runs without a beat scheduler.
+    /// List every track's live state. Empty when no tracks exist or no beat scheduler is running.
     #[tracing::instrument(skip(self), name = "rpc_client.list_tracks")]
     pub async fn list_tracks(&self) -> Result<Vec<TrackInfo>, RpcError> {
         let mut request = self.kernel.list_tracks_request();
@@ -852,14 +728,7 @@ impl KernelHandle {
         Ok(out)
     }
 
-    /// Resolve a label straight against `KernelDb` — bypassing the
-    /// DriftRouter that `list_contexts` reads. `None` means no context
-    /// currently holds this label. See the capnp doc comment on
-    /// `resolveContextLabel` for why this exists as a separate call rather
-    /// than reusing `list_contexts`: an indexed single-row lookup instead of
-    /// a kernel-wide scan, and it also reaches the one real registry gap
-    /// (an archived context whose restart-time registration recovery skips
-    /// it) that `list_contexts` can miss.
+    /// Resolve a label directly against `KernelDb` (indexed lookup; reaches archived contexts too).
     #[tracing::instrument(skip(self), name = "rpc_client.resolve_context_label")]
     pub async fn resolve_context_label(&self, label: &str) -> Result<Option<ContextInfo>, RpcError> {
         let mut request = self.kernel.resolve_context_label_request();
@@ -1136,12 +1005,7 @@ impl KernelHandle {
         Ok(())
     }
 
-    // =========================================================================
-    // Block document compaction
-    // =========================================================================
-
-    /// No-op today — per-block storage needs no compaction. Kept for wire
-    /// compatibility; returns new size and sync generation, both always zero.
+    /// No-op kept for wire compatibility; returns `(0, 0)`.
     #[tracing::instrument(skip(self), name = "rpc_client.compact_context")]
     pub async fn compact_context(&self, context_id: ContextId) -> Result<(u64, u64), RpcError> {
         let mut request = self.kernel.compact_context_request();
@@ -1157,17 +1021,8 @@ impl KernelHandle {
         Ok((r.get_new_size(), r.get_generation()))
     }
 
-    // =========================================================================
-    // Block Queries
-    // =========================================================================
-
-    /// Fetch blocks by query (all, byIds, or byFilter).
-    ///
-    /// Drops the version the kernel answered with. A caller that is joining
-    /// this snapshot to a live subscription must use
-    /// [`Self::get_blocks_versioned`] instead — without the version it cannot
-    /// tell whether a buffered append is already included here, and applying
-    /// one twice corrupts the text (docs/change-feed.md rule 24).
+    /// Fetch blocks by query, dropping the context version.
+    /// Callers joining a snapshot to a live subscription must use [`Self::get_blocks_versioned`].
     #[tracing::instrument(skip(self), name = "rpc_client.get_blocks")]
     pub async fn get_blocks(
         &self,
@@ -1179,9 +1034,7 @@ impl KernelHandle {
             .map(|(blocks, _version)| blocks)
     }
 
-    /// Fetch blocks by query together with the context version they were read
-    /// at — the snapshot half of the change feed's recovery protocol
-    /// (docs/change-feed.md rules 21-26).
+    /// Fetch blocks by query together with the context version they were read at.
     #[tracing::instrument(skip(self), name = "rpc_client.get_blocks_versioned")]
     pub async fn get_blocks_versioned(
         &self,
@@ -1286,17 +1139,12 @@ impl KernelHandle {
         Ok(())
     }
 
-    /// Subscribe to one context's change feed (docs/change-feed.md).
+    /// Subscribe to one context's change feed.
     ///
-    /// Subscribe **before** fetching a snapshot with
-    /// [`Self::get_blocks_versioned`], buffer what arrives meanwhile, and let
-    /// [`ContextMirror`](crate::ContextMirror) sort out the overlap — fetching
-    /// first loses whatever lands in the gap.
-    ///
-    /// The feed ends when the observer capability is dropped. This wire call
-    /// carries no unsubscribe of its own; a caller done with a context's feed
-    /// uses `ActorHandle::unsubscribe_context` instead, which stops the actor
-    /// from re-issuing this call for that context on the next reconnect.
+    /// Subscribe **before** fetching a snapshot with [`Self::get_blocks_versioned`],
+    /// buffer what arrives meanwhile, and let [`ContextMirror`](crate::ContextMirror)
+    /// reconcile the overlap. Drop the observer capability (or call
+    /// `ActorHandle::unsubscribe_context`) to end the feed.
     #[tracing::instrument(skip(self, observer), name = "rpc_client.subscribe_context")]
     pub async fn subscribe_context(
         &self,
@@ -1347,9 +1195,7 @@ impl KernelHandle {
         Ok(())
     }
 
-    // =========================================================================
-    // In-app editor sessions (the vi builtin; see docs/vi.md)
-    // =========================================================================
+    // In-app editor sessions (vi builtin)
 
     /// Open an editor session on `path`, binding to the kernel block that owns its
     /// text. Returns the initial state (carrying the new session id).
@@ -1395,10 +1241,7 @@ impl KernelHandle {
         })
     }
 
-    /// Insert `text` at the session's cursor — a paste, not keystrokes
-    /// (`editor_keys` reads `<` as the start of a key token). Leaves the
-    /// session's mode untouched; refuses with the state unchanged while the
-    /// `:` command line is open (`docs/vi.md`).
+    /// Insert `text` at the cursor (raw paste, not key tokens). Refuses while `:` command line is open.
     #[tracing::instrument(skip(self), name = "rpc_client.editor_insert")]
     pub async fn editor_insert(&self, session_id: u64, text: &str) -> Result<EditorState, RpcError> {
         let mut request = self.kernel.editor_insert_request();
@@ -1414,10 +1257,7 @@ impl KernelHandle {
         parse_editor_state(response.get()?.get_state()?)
     }
 
-    /// Send the register writes a key made in this client's editor to the
-    /// caller's registers on the kernel, in order. The kernel sends each to
-    /// the caller's other connections (`ServerEvent::RegisterWrite`), never
-    /// back to this one. See `docs/vi.md`, "A kernel-owned register store".
+    /// Send local editor register writes to the kernel; broadcast to other connections only.
     #[tracing::instrument(skip(self, writes), name = "rpc_client.registers_put")]
     pub async fn registers_put(&self, writes: &[kaijutsu_types::editor::RegisterWrite]) -> Result<(), RpcError> {
         let mut request = self.kernel.registers_put_request();
@@ -1527,15 +1367,7 @@ impl KernelHandle {
         Ok(())
     }
 
-    /// Subscribe to turn-outcome pushes — the server streams every turn's
-    /// terminal event (completed, with its structured stop reason, or failed)
-    /// to `callback` until the connection drops.
-    ///
-    /// Kernel-wide, following `subscribe_editor`: the event names its own
-    /// context, so one subscription covers every context this client watches.
-    /// See [`crate::subscriptions::turn_events_channel`] for building the
-    /// callback client. This is what replaces inferring turn completion from
-    /// block-status polling.
+    /// Subscribe to kernel-wide turn-outcome pushes (completed or failed) until disconnect.
     #[tracing::instrument(skip(self, callback), name = "rpc_client.subscribe_turn_events")]
     pub async fn subscribe_turn_events(
         &self,
@@ -1855,13 +1687,7 @@ impl KernelHandle {
         Ok(())
     }
 
-    /// Set (or clear, on `""`) a context's advisory `origin_host` — the
-    /// registering client's own hostname. Called once, right after context
-    /// creation, by a client that knows its own host (e.g.
-    /// `register_session` on the kaijutsu-mcp side); every other creation
-    /// path (fork, root context bootstrap, `kj context create`) is
-    /// unaffected and simply never calls this. Shared-trust model: advisory
-    /// metadata, not auth.
+    /// Set (or clear on `""`) a context's advisory `origin_host`. Set once after creation.
     #[tracing::instrument(skip(self), name = "rpc_client.set_context_origin_host")]
     pub async fn set_context_origin_host(
         &self,
@@ -2240,10 +2066,7 @@ impl KernelHandle {
         self.execute_kj_impl(context_id, argv, false).await
     }
 
-    /// Run `argv` authoring no blocks. For a client's own bookkeeping
-    /// (polling the ledger), never for a player's command — see `quiet` on
-    /// `executeKj` in kaijutsu.capnp. `command_block_id` on the result is
-    /// always `None`.
+    /// Run `argv` authoring no blocks (for client bookkeeping only; `command_block_id` is `None`).
     #[tracing::instrument(skip(self, argv), name = "rpc_client.execute_kj_quiet")]
     pub async fn execute_kj_quiet(
         &self,
@@ -2288,11 +2111,7 @@ impl KernelHandle {
                 message: result.get_latch_message()?.to_string()?,
             })
         } else { None };
-        // "empty string = none", same convention as `richJson` in
-        // `parse_output_data` above — the server is the sole encoder, so
-        // malformed JSON here means corruption or version-skew, not a
-        // routine condition. Log loud, but don't fail the whole call over a
-        // sideband field.
+        // Empty string = none; log malformed JSON rather than failing the call over a sideband field.
         let data_text = result.get_data()?.to_str()?;
         let data = if data_text.is_empty() {
             None
@@ -2394,9 +2213,7 @@ impl KernelHandle {
         Ok(result)
     }
 
-    // =========================================================================
-    // Per-client durable view state (docs/shared-state.md "Retiring KV")
-    // =========================================================================
+    // Per-client durable view state
 
     /// Record `context_id` as the last-viewed context for `client_id` (upsert).
     #[tracing::instrument(skip(self), name = "rpc_client.set_last_context")]
@@ -2412,8 +2229,7 @@ impl KernelHandle {
         Ok(())
     }
 
-    /// Read back the last-viewed context for `client_id`. Returns `None` if
-    /// this client has never recorded one.
+    /// Read back the last-viewed context for `client_id`, if any.
     #[tracing::instrument(skip(self), name = "rpc_client.get_client_view")]
     pub async fn get_client_view(&self, client_id: &str) -> Result<Option<ContextId>, RpcError> {
         let mut request = self.kernel.get_client_view_request();
@@ -2505,11 +2321,8 @@ impl KernelHandle {
             .await
     }
 
-    /// Submit the input document, attaching the player's edge of context at
-    /// submit time (docs/prompts.md, "The submit verb"): the newest block
-    /// the client had shown, and how
-    /// much of it if it was still streaming. `None` when the client cannot
-    /// say — the kernel never guesses one.
+    /// Submit the input document, optionally attaching the client's edge of
+    /// seen context (`None` when unknown).
     #[tracing::instrument(skip(self), name = "rpc_client.submit_input_with_edge")]
     pub async fn submit_input_with_edge(
         &self,
@@ -2554,13 +2367,8 @@ impl KernelHandle {
         }
     }
 
-    /// Commit a captured-MIDI batch (`docs/midi.md` M2 — the ear's push half,
-    /// the structural reverse of a `RenderCue`). `payload` is a
-    /// `MIDI_CAPTURE_MIME` JSON batch record; the kernel quantizes it to the
-    /// grid of whatever track `context_id` is attached to and returns the
-    /// score-context block id it landed. The CAS payload arm is reserved
-    /// (`casHash` rides empty until the client→kernel CAS write surface
-    /// lands).
+    /// Commit a captured-MIDI batch (`MIDI_CAPTURE_MIME` JSON); the kernel quantizes it to the
+    /// attached track's grid and returns the score-context block id.
     #[tracing::instrument(skip(self, payload), name = "rpc_client.commit_capture")]
     pub async fn commit_capture(
         &self,
@@ -2590,10 +2398,7 @@ impl KernelHandle {
         }
     }
 
-    /// Ship one clock reference from the local observer (`docs/midi.md` M3
-    /// — the reverse of the `BeatSync` push). Fire-and-forget semantics on
-    /// a ~2 Hz stream; the kernel slaves the sender's track only when its
-    /// clock is `modeled`.
+    /// Ship a local clock reference (~2 Hz); the kernel slaves the track when its clock is `modeled`.
     #[tracing::instrument(skip(self), name = "rpc_client.report_clock_estimate")]
     pub async fn report_clock_estimate(
         &self,
@@ -2619,10 +2424,7 @@ impl KernelHandle {
         Ok(())
     }
 
-    /// Report one profile-matched device's presence to the kernel
-    /// (`docs/midi-next.md` "Presence is sink-fed" — the app matches, the
-    /// kernel records). Not context-scoped: presence is a fact about the rig.
-    /// `present = false` is a first-class report (unplug), never an omission.
+    /// Report a profile-matched MIDI device's presence (`present = false` on unplug). Not context-scoped.
     #[tracing::instrument(skip(self, ports), name = "rpc_client.report_midi_presence")]
     pub async fn report_midi_presence(
         &self,
@@ -2660,11 +2462,7 @@ impl KernelHandle {
         Ok(())
     }
 
-    /// Report one audio daemon's full inventory (`docs/audio-daemon.md` "One
-    /// inventory owner" — the daemon observes, the kernel records and
-    /// projects it at `/run/audio/<node-dir>/inventory.json`). `report` is
-    /// the daemon's already-serialized JSON body; the kernel re-stamps
-    /// `received_epoch_ns`/`stale` and re-serializes on the way out.
+    /// Report an audio daemon's inventory JSON (projected at `/run/audio/<node-dir>/inventory.json`).
     #[tracing::instrument(skip(self, report), name = "rpc_client.report_audio_inventory")]
     pub async fn report_audio_inventory(
         &self,
@@ -2705,16 +2503,9 @@ impl KernelHandle {
         Ok(())
     }
 
-    // =========================================================================
-    // VFS (FSN world stage-0/1 plumbing, docs/scenes/vfs.md)
-    // =========================================================================
+    // VFS
 
-    /// Recursive snapshot listing with generation stamps. All walking,
-    /// depth/cap clamping, generation stamping, and gitignore classification
-    /// happen kernel-side (thin client, smart kernel) — this returns the
-    /// finished tree. `depth`/`max_entries` are server-clamped regardless of
-    /// what's asked (see the kernel's `MountTable::snapshot` doc for the
-    /// exact ceilings and the generation/`ignored` policy).
+    /// Recursive snapshot listing with kernel-clamped depth/cap and generation stamps.
     #[tracing::instrument(skip(self), name = "rpc_client.vfs_snapshot")]
     pub async fn vfs_snapshot(
         &self,
@@ -2742,11 +2533,7 @@ impl KernelHandle {
         })
     }
 
-    /// Attributes only, no data (`docs/issues.md`, "The wire `FileAttr`
-    /// carries no `generation`") — lets a poller compare `attr.generation`
-    /// against a cached value and skip a `vfs_read_all` entirely when it
-    /// hasn't moved. See `FileAttr::generation`'s doc comment
-    /// (kaijutsu-kernel) for the coherence contract.
+    /// Attributes only (compare `attr.generation` to skip redundant `vfs_read_all`).
     #[tracing::instrument(skip(self), name = "rpc_client.vfs_getattr")]
     pub async fn vfs_getattr(&self, path: &str) -> Result<FileAttr, RpcError> {
         let vfs_response = self.kernel.vfs_request().send().promise.await?;
@@ -2761,16 +2548,7 @@ impl KernelHandle {
         parse_file_attr(response.get()?.get_attr()?)
     }
 
-    /// Read a whole VFS file over the existing `Vfs` capability — no new wire
-    /// method. Chunked at [`VFS_READ_CHUNK`] and stopping on the documented
-    /// zero-length-read EOF signal, so it works against every backend
-    /// (`LocalBackend`, `MemoryBackend`, `MidiPresenceFs`, a share) without
-    /// asking any of them for a size first.
-    ///
-    /// The app's device-profile fetch rides this: a sink reads
-    /// `/config/midi/devices/<name>` for its match strings the same way any
-    /// other config reaches a client (`docs/midi-next.md` "Presence is
-    /// sink-fed": *profiles reach the app the same way any config does*).
+    /// Read a whole VFS file in [`VFS_READ_CHUNK`] pieces, stopping on a zero-length read (EOF).
     #[tracing::instrument(skip(self), name = "rpc_client.vfs_read_all")]
     pub async fn vfs_read_all(&self, path: &str) -> Result<Vec<u8>, RpcError> {
         let vfs_response = self.kernel.vfs_request().send().promise.await?;
@@ -2787,9 +2565,7 @@ impl KernelHandle {
             }
             let response = request.send().promise.await?;
             let reply = response.get()?;
-            // Check the verdict before the data: on a refusal `data` is
-            // empty, which would otherwise read as EOF and hand the caller
-            // a successful empty file (`docs/error-chain.md`).
+            // Check error before data: on refusal `data` is empty and would look like EOF.
             let kind = vfs_error_kind_from_capnp(reply.get_error()?);
             if let Some(kind) = kind {
                 return Err(RpcError::Vfs {
@@ -2809,10 +2585,7 @@ impl KernelHandle {
         Ok(out)
     }
 
-    /// Thin wrapper over `Vfs.create` — needed by the vfs-activity e2e test
-    /// to mint a file under a mounted path before writing to it. The
-    /// resulting `FileAttr` is discarded (nothing here needs it yet); callers
-    /// that do can extend this later.
+    /// Create a file at `path` (discards the returned `FileAttr`).
     #[tracing::instrument(skip(self), name = "rpc_client.vfs_create")]
     pub async fn vfs_create(&self, path: &str, mode: u32) -> Result<(), RpcError> {
         let vfs_response = self.kernel.vfs_request().send().promise.await?;
@@ -2827,10 +2600,7 @@ impl KernelHandle {
         Ok(())
     }
 
-    /// Thin wrapper over `Vfs.write` — needed by the vfs-activity e2e test to
-    /// generate content-mutation heat (`MountTable::bump_activity`) without
-    /// going through the normal block-edit path. Returns the byte count the
-    /// backend reports written.
+    /// Write `data` to `path` at `offset`; returns bytes written.
     #[tracing::instrument(skip(self, data), name = "rpc_client.vfs_write")]
     pub async fn vfs_write(&self, path: &str, offset: u64, data: &[u8]) -> Result<u32, RpcError> {
         let vfs_response = self.kernel.vfs_request().send().promise.await?;
@@ -2846,13 +2616,7 @@ impl KernelHandle {
         Ok(response.get()?.get_written())
     }
 
-    /// Subscribe to the VFS activity digest push channel (Lane K, FSN
-    /// slice-1, `docs/scenes/vfs.md`). `interval_ms = 0` requests the
-    /// server's default tick period; the server floors anything requested
-    /// below its minimum rather than rejecting it. The server streams
-    /// `onActivityDigest` callbacks to `callback` until the connection drops
-    /// — see [`crate::subscriptions::vfs_activity_events_channel`] for
-    /// building the callback client.
+    /// Subscribe to VFS activity digests (`interval_ms = 0` uses server default, floored below min).
     #[tracing::instrument(skip(self, callback), name = "rpc_client.subscribe_vfs_activity")]
     pub async fn subscribe_vfs_activity(
         &self,
@@ -2870,13 +2634,7 @@ impl KernelHandle {
     }
 }
 
-// ============================================================================
-// VFS types
-// ============================================================================
-
-/// File type of a [`SnapshotNode`] — client-owned mirror of the wire
-/// `FileType` enum (kaijutsu-client deliberately doesn't depend on
-/// kaijutsu-kernel; see the crate layering note in CLAUDE.md).
+/// File type of a [`SnapshotNode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VfsFileType {
     File,
@@ -2884,14 +2642,8 @@ pub enum VfsFileType {
     Symlink,
 }
 
-/// Result of [`KernelHandle::vfs_getattr`] — owned mirror of the wire
-/// `FileAttr` struct. `generation` is the coherence primitive: a
-/// strictly-advancing content version a caller can cache and compare
-/// against a later `vfs_getattr` to tell whether a `vfs_read_all` would see
-/// new content, without doing the read. `mtime_*` is display-only (`ls -l`,
-/// SFTP attrs) — never use it for that comparison, see `FileAttr::generation`'s
-/// doc comment (kaijutsu-kernel) for why. `0` means unknown / never observed
-/// a write.
+/// Result of [`KernelHandle::vfs_getattr`]. `generation` is the coherence
+/// primitive (`0` = unknown / no writes observed); `mtime_*` is display-only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileAttr {
     pub size: u64,
@@ -2984,12 +2736,8 @@ fn parse_snapshot_node(
     })
 }
 
-/// One directory's entry in a VFS activity digest tick (Lane K, FSN slice-1,
-/// `docs/scenes/vfs.md`). `total` is an ABSOLUTE monotonic count since kernel
-/// boot, never a delta — see `kaijutsu-kernel::vfs::activity` for the
-/// lossy-safe reasoning. `generation` mirrors the directory's current
-/// listing-generation (same field `SnapshotNode` carries) so a consumer can
-/// tell whether its cached listing for this path is stale.
+/// One directory entry in a VFS activity digest tick.
+/// `total` is an absolute monotonic count since kernel boot (safe across dropped ticks).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VfsActivityEntry {
     pub path: String,
@@ -3049,13 +2797,7 @@ fn write_shell_value(
     }
 }
 
-// ============================================================================
-// Helper Functions
-// ============================================================================
-
-// ============================================================================
-// Block Query Builder Helpers
-// ============================================================================
+// Block query builders
 
 fn set_block_query_builder(
     mut builder: crate::kaijutsu_capnp::block_query::Builder<'_>,
@@ -3285,14 +3027,8 @@ fn parse_output_node(
     for i in 0..children_reader.len() {
         children.push(parse_output_node(children_reader.get(i))?);
     }
-    // Builders, not a struct literal: `OutputNode` is `#[non_exhaustive]`
-    // because it grows, and it grew a `line` field. `text` stays conditional
-    // — `None` (a named entry) and `Some("")` (a text node that is empty) are
-    // different things to kaish.
-    //
-    // `line` is deliberately unset: the wire carries no line number for an
-    // output node. See docs/issues.md, "The wire drops kaish's output line
-    // anchor".
+    // `OutputNode` is `#[non_exhaustive]`; `text` stays conditional (`None` vs `Some("")` matters).
+    // `line` is unset because the wire carries no line number (see docs/issues.md).
     let mut node = kaijutsu_types::OutputNode::new(name)
         .with_entry_type(entry_type)
         .with_cells(cells)
@@ -3373,18 +3109,12 @@ pub(crate) fn parse_output_data(
     for i in 0..root_reader.len() {
         root.push(parse_output_node(root_reader.get(i))?);
     }
-    // `OutputData` is `#[non_exhaustive]` upstream — build it through the
-    // constructors rather than a struct literal. `nodes` sets `rich_json:
-    // None`; headers are attached only when present.
+    // `OutputData` is `#[non_exhaustive]`.
     let mut data = kaijutsu_types::OutputData::nodes(root);
     if let Some(headers) = headers {
         data = data.with_headers(headers);
     }
-    // richJson is "empty string = none" on the wire (see kaijutsu.capnp).
-    // The server is the sole encoder, so malformed JSON here means
-    // corruption or version-skew, not a routine condition — log loud, but
-    // still leave rich_json unset rather than failing the whole snapshot
-    // parse over a display-hint field.
+    // richJson: empty string = none. Malformed JSON logs loud without failing the snapshot.
     let rich_json_text = reader.get_rich_json()?.to_str()?;
     if !rich_json_text.is_empty() {
         match serde_json::from_str::<serde_json::Value>(rich_json_text) {
@@ -3515,7 +3245,7 @@ fn parse_context_info(
         ts => Some(ts),
     };
 
-    // Empty on the wire = unattached (TrackIds are never empty by construction).
+    // Empty on the wire = unattached.
     let track_id = if reader.has_track_id() {
         let s = reader.get_track_id()?.to_str().unwrap_or("");
         if s.is_empty() { None } else { Some(s.to_string()) }
@@ -3544,10 +3274,7 @@ fn parse_context_info(
         0 => None,
         t => Some(t),
     };
-    // -1.0 is the dedicated "unknown" sentinel (0.0 is a legitimate value —
-    // a fresh context is genuinely 0% used — so it can't double as the
-    // sentinel the way 0 does for the fields above). Decoded once here so
-    // no caller above this boundary has to remember the wire convention.
+    // -1.0 is the "unknown" sentinel (0.0 is a valid 0%-used context).
     let context_used_pct = match reader.get_context_used_pct() {
         pct if pct < 0.0 => None,
         pct => Some(pct),
@@ -3570,19 +3297,12 @@ fn parse_context_info(
     } else {
         Some(background_last_finished_status_str.to_string())
     };
-    // -1 is the dedicated "no exit code" sentinel (a killed process, or
-    // nothing finished yet) — real exit codes (including the `128 + signal`
-    // shell exit convention) are never negative, so there is
-    // no collision the way there would be with a plain 0-means-none scheme.
+    // -1 is the "no exit code" sentinel (killed or nothing finished).
     let background_last_exit_code = match reader.get_background_last_exit_code() {
         -1 => None,
         code => Some(code),
     };
 
-    // Empty = uncast (Track D) — same "absence is the wire sentinel"
-    // convention as `track_id` above.
-    // Empty = unknown (old client, no client to ask, or pre-migration row) —
-    // the "absence is the wire sentinel" convention.
     let origin_host_str = reader.get_origin_host()?.to_str().unwrap_or("");
     let origin_host = if origin_host_str.is_empty() {
         None
@@ -3590,8 +3310,6 @@ fn parse_context_info(
         Some(origin_host_str.to_string())
     };
 
-    // Empty = no durable cwd recorded yet — same "absence is the wire
-    // sentinel" convention as `origin_host` above.
     let cwd_str = reader.get_cwd()?.to_str().unwrap_or("");
     let cwd = if cwd_str.is_empty() {
         None
@@ -3599,9 +3317,6 @@ fn parse_context_info(
         Some(std::path::PathBuf::from(cwd_str))
     };
 
-    // Cache health (docs/tui.md "Cache health") — 0 on the wire = None for
-    // all four; none is a legitimate non-absent zero the way
-    // `context_used_pct`'s 0.0% is, so no dedicated sentinel is needed.
     let last_call_at = match reader.get_last_call_at() {
         0 => None,
         ts => Some(ts),
@@ -3774,13 +3489,7 @@ pub(crate) fn parse_block_id(
     Ok(BlockId::new(context_id, principal_id, reader.get_seq()))
 }
 
-/// The wire's `(kind, value)` color pair → [`kaijutsu_types::StyleColor`]:
-/// 0 = none, 1 = indexed (value is the palette slot), 2 = rgb (value is
-/// `0x00RRGGBB`). The encoder lives in `kaijutsu-server`'s `set_style_spans`.
-///
-/// A kind this build does not know, or an indexed slot that does not fit a
-/// `u8`, is corruption or a newer writer: warn and fall back to "no color"
-/// rather than fabricate one — the same choice `track` makes above.
+/// Wire `(kind, value)` color pair -> [`kaijutsu_types::StyleColor`] (0 = none, 1 = indexed, 2 = rgb).
 fn style_color_from_wire(kind: u8, value: u32) -> Option<kaijutsu_types::StyleColor> {
     match kind {
         0 => None,
@@ -3803,8 +3512,7 @@ fn style_color_from_wire(kind: u8, value: u32) -> Option<kaijutsu_types::StyleCo
     }
 }
 
-/// Decode a `List(StyleSpan)` (docs/ansi-and-beyond.md). Shared by the
-/// snapshot decoder and the change feed's `spansChanged` arm.
+/// Decode a `List(StyleSpan)`. Shared by snapshot decode and change-feed `spansChanged`.
 pub(crate) fn parse_style_spans(
     list: capnp::struct_list::Reader<'_, crate::kaijutsu_capnp::style_span::Owned>,
 ) -> Vec<kaijutsu_types::StyleSpan> {
@@ -3887,21 +3595,7 @@ pub(crate) fn parse_block_snapshot(
     builder = builder.content(reader.get_content()?.to_str()?);
     builder = builder.collapsed(reader.get_collapsed());
 
-    // created_at (kaijutsu.capnp:207, "Unix timestamp in milliseconds").
-    // BlockSnapshotBuilder::new() defaults this to now_millis(), correct for
-    // a block being authored locally right now — but wrong for one being
-    // reconstructed off the wire, where the server always sends the real
-    // creation time (kaijutsu-server/src/rpc.rs set_block_snapshot,
-    // unconditional builder.set_created_at). We propagate the wire value
-    // faithfully, including 0, rather than treating 0 as "unset" and
-    // falling back to now_millis(): the server never omits this field, so a
-    // 0 here means the sender's own created_at was genuinely 0 (a bug
-    // upstream, or a malformed/ancient peer) — and an obviously-bogus
-    // 1970 timestamp is far easier to notice and debug (e.g. a context
-    // parked at the extreme end of the time well) than silently
-    // substituting "now", which would make a real upstream defect
-    // indistinguishable from a correctly-timestamped fresh block. That
-    // masking is exactly the shape of bug this fix exists to close.
+    // Propagate wire `created_at` verbatim (including 0) rather than defaulting to `now_millis()`.
     builder = builder.created_at(reader.get_created_at());
 
     // Tool-specific fields
@@ -4042,8 +3736,7 @@ pub(crate) fn parse_block_snapshot(
         builder = builder.summary(s);
     }
 
-    // The player's edge at submit time (docs/prompts.md, "The submit verb") — set only on a user block
-    // promoted from a draft that carried one.
+    // Submit-time edge, set on user blocks promoted from a draft.
     if reader.get_has_edge_block_id() {
         builder = builder.edge_block(parse_block_id(&reader.get_edge_block_id()?)?);
     }
@@ -4051,9 +3744,6 @@ pub(crate) fn parse_block_snapshot(
         builder = builder.edge_shown(reader.get_edge_shown());
     }
 
-    // Styled spans + ingest provenance (docs/ansi-and-beyond.md). A writer
-    // that never set either leaves an absent list and an empty transform,
-    // which decode to "no spans" / "no tag" — the builder's own defaults.
     if reader.has_style_spans()
         && let Ok(spans) = reader.get_style_spans()
     {
@@ -4070,29 +3760,18 @@ pub(crate) fn parse_block_snapshot(
         builder = builder.provenance(tag);
     }
 
-    // Ephemeral flag (human-only, excluded from LLM hydration)
     if reader.get_ephemeral() {
         builder = builder.ephemeral(true);
     }
 
-    // Excluded flag (user-curated staging curation, toggled by `block exclude`;
-    // decides whether the block is dropped at the next conversation hydrate
-    // boundary). Unlike `ephemeral` above (system-managed, always hidden from
-    // hydration), `excluded` is an explicit user decision — see
-    // kaijutsu.capnp:215-219.
     if reader.get_excluded() {
         builder = builder.excluded(true);
     }
 
-    // Hyoushigi timeline coordinate (Some only for materialized timeline cells)
     if reader.get_has_tick() {
         builder = builder.tick(Tick::new(reader.get_tick()));
     }
 
-    // Hyoushigi track / lane identity (Some only for materialized timeline cells).
-    // A malformed track string on the wire is corruption: warn loudly and drop to
-    // None rather than fabricate a lane (no silent normalization). hasTrack=false
-    // ⇔ None — old writers leave it false.
     if reader.get_has_track()
         && let Ok(s) = reader.get_track()
         && let Ok(s) = s.to_str()
@@ -4324,26 +4003,15 @@ pub struct HistoryEntry {
     pub timestamp: u64,
 }
 
-// ============================================================================
-// Timeline Types
-// ============================================================================
-
 /// A version snapshot in document history.
 #[derive(Debug, Clone)]
 pub struct VersionSnapshot {
-    /// Version number
     pub version: u64,
-    /// Unix timestamp (ms) when this version was created
+    /// Unix timestamp (ms) when this version was created.
     pub timestamp: u64,
-    /// Number of blocks at this version
     pub block_count: u32,
-    /// What changed ("block_added", "block_edited", etc.)
     pub change_kind: String,
 }
-
-// ============================================================================
-// Drift Types
-// ============================================================================
 
 /// Info about a staged drift operation.
 #[derive(Debug, Clone)]
@@ -4365,17 +4033,11 @@ pub enum ShellValue {
     Int(i64),
     Float(f64),
     String(String),
-    /// JSON-serialized structured data.
     Json(serde_json::Value),
-    /// Inline binary data (kaish 0.9 `Value::Bytes`).
     Bytes(Vec<u8>),
 }
 
-// ============================================================================
-// Block Types
-// ============================================================================
-
-/// Result from submitting the input document (submitInput @78).
+/// Result from submitting the input document (`submitInput @78`).
 #[derive(Debug, Clone)]
 pub struct SubmitResult {
     pub block_id: BlockId,
@@ -4385,15 +4047,12 @@ pub struct SubmitResult {
 #[derive(Debug, Clone)]
 pub struct InputState {
     pub content: String,
-    /// Legacy wire field kept for schema compatibility with the retired
-    /// oplog; no longer populated with meaningful data.
+    /// Legacy wire field kept for schema compatibility; no longer populated.
     pub ops: Vec<u8>,
     pub version: u64,
 }
 
-/// Renderer-facing snapshot of an in-app editor session (the vi builtin).
-/// The client form of the kernel's `EditorState` (see docs/vi.md). `mode` is
-/// `None` when the wire `mode` is empty.
+/// Client snapshot of an in-app editor session (`mode` is `None` when empty on wire).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditorState {
     pub session: u64,
@@ -4401,34 +4060,28 @@ pub struct EditorState {
     pub cursor: u64,
     pub mode: Option<String>,
     pub dirty: bool,
-    /// The `:`-line a renderer draws while command mode is active (`":wq"`);
-    /// `None` when the bar is unfocused. (docs/vi.md → Command mode.)
+    /// Active `:` command line, or `None` when unfocused.
     pub command_line: Option<String>,
-    /// A transient status/error line (vim `E492`), e.g. an unknown `:command` or
-    /// a bad `:s` regex; `None` when there's nothing to report. Drawn read-only.
+    /// Transient status/error line (e.g. `E492`).
     pub message: Option<String>,
-    /// The visual-mode selection as char spans to highlight; `None` outside
-    /// visual mode. (docs/vi.md → Selection rects.)
+    /// Visual-mode selection spans, or `None` outside visual mode.
     pub selection: Option<kaijutsu_types::editor::EditorSelection>,
-    /// The current file of the session's argument list.
+    /// Current file of the session's argument list.
     pub path: String,
-    /// The current file's 0-based position in the argument list.
+    /// 0-based position in the argument list.
     pub arg_index: u32,
-    /// How many files the argument list holds.
     pub arg_count: u32,
 }
 
-/// Text a key batch yanked into the unnamed register, for the caller's system
-/// clipboard (docs/vi.md, "Registers"). `linewise` text ends in a newline.
+/// Text yanked into the unnamed register (`linewise` text ends in `\n`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditorYank {
     pub text: String,
     pub linewise: bool,
 }
 
-/// The answer to `editor_keys`: the session's state, and the yank the keys
-/// made. Only the caller that sent the keys gets the yank; the state pushes
-/// to other watchers never carry one.
+/// Reply to `editor_keys`: new state plus any yank the key batch made (only the
+/// caller receives `yank`; broadcasts to other watchers omit it).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditorKeysReply {
     pub state: EditorState,
@@ -4577,13 +4230,7 @@ pub struct McpResource {
     pub mime_type: Option<String>,
 }
 
-// ============================================================================
-// Errors
-// ============================================================================
-
-/// Read a VFS verdict off the wire. `None` means the call succeeded — `ok`
-/// is the only value that is not an error, so a caller must branch on this
-/// before trusting the payload.
+/// Read a VFS verdict off the wire (`None` means `Ok`). Must be checked before trusting `data`.
 fn vfs_error_kind_from_capnp(
     kind: crate::kaijutsu_capnp::VfsErrorKind,
 ) -> Option<kaijutsu_types::VfsErrorKind> {
@@ -4608,10 +4255,7 @@ fn vfs_error_kind_from_capnp(
     })
 }
 
-/// Read a gate/capability verdict off the wire (`docs/gate-resume.md`). A
-/// total match over both enums, so a new `RefusalKind` or `AskStatus`
-/// variant fails to compile here rather than silently reading as its
-/// neighbour.
+/// Read a gate/capability verdict off the wire. Total match over both enums.
 fn refusal_from_capnp(
     r: crate::kaijutsu_capnp::refusal::Reader<'_>,
 ) -> Result<kaijutsu_types::Refusal, RpcError> {
@@ -4629,8 +4273,7 @@ fn refusal_from_capnp(
     };
     let reason = r.get_reason()?.to_string()?;
     let subject = r.get_subject()?.to_string()?;
-    // Present only when the gate got far enough to commit a durable row —
-    // never synthesize an id when the wire left this pointer null.
+    // Present only when the gate committed a durable row.
     let ask = if r.has_ask() {
         let a = r.get_ask()?;
         let status = match a.get_status()? {
@@ -4695,30 +4338,21 @@ pub enum RpcError {
     CapabilityLost,
     #[error("Server error: {0}")]
     ServerError(String),
-    /// The VFS refused, and said why. A verdict, not a fault — branch on
-    /// the kind rather than reading this message (`docs/error-chain.md`).
+    /// The VFS refused, and said why. Branch on `kind` rather than parsing the message.
     #[error("{path}: {kind:?}")]
     Vfs {
         kind: kaijutsu_types::VfsErrorKind,
         path: String,
     },
-    /// A gate or a capability refused one of the seven gate-shape-B calls,
-    /// and said why. A verdict, not a fault — branch on `.kind` rather than
-    /// reading this message (`docs/gate-resume.md`).
+    /// A gate or capability refused the call. Branch on `.kind` rather than parsing the message.
     #[error("{0}")]
     Refused(kaijutsu_types::Refusal),
     #[error("{0}")]
     Other(String),
 }
 
-// ============================================================================
-// PeerCommands capnp server (client-side callback)
-// ============================================================================
-
-/// Implements the `PeerCommands` Cap'n Proto interface on the client side.
-///
-/// Lives in `spawn_local` (is `!Send`). Forwards invocations to the caller
-/// via an mpsc channel so they can be processed on any thread.
+/// Client-side `PeerCommands` Cap'n Proto server (`!Send`, runs in `spawn_local`).
+/// Forwards invocations via `std::sync::mpsc` so any executor can process them.
 struct PeerCommandsImpl {
     tx: std::sync::mpsc::Sender<crate::actor::PeerInvocation>,
 }
@@ -4779,10 +4413,7 @@ mod tests {
     use super::*;
     use capnp::message::Builder as MessageBuilder;
 
-    /// `write_shell_value` → `read_shell_value` round-trip — the client mirror of
-    /// the kaish 0.9 `Value::Blob` → `Value::Bytes` migration. Locks in that
-    /// inline binary survives the wire byte-for-byte and a legacy `blob` from an
-    /// older peer decodes to a String path. (Server-side has the symmetric test.)
+    /// `write_shell_value` -> `read_shell_value` round-trip.
     fn roundtrip_shell_value(value: &ShellValue) -> ShellValue {
         let mut message = MessageBuilder::new_default();
         write_shell_value(
@@ -4808,8 +4439,6 @@ mod tests {
 
     #[test]
     fn shell_value_legacy_blob_decodes_to_string() {
-        // kaish 0.9 never produces `blob`; an older peer's path string must
-        // survive as a String, never mis-typed as binary or dropped.
         let mut message = MessageBuilder::new_default();
         message
             .init_root::<crate::kaijutsu_capnp::shell_value::Builder>()
@@ -4823,12 +4452,6 @@ mod tests {
         );
     }
 
-    /// `OutputData::rich_json` — the kj / builtin structured-payload channel
-    /// wired through in the OutputData capnp round-trip fix — must survive
-    /// build → wire → `parse_output_data` intact. Manually sets the fields
-    /// `build_output_data` (kaijutsu-server/src/rpc.rs, private to that
-    /// crate) would set, then decodes through the real production
-    /// `parse_output_data`, mirroring `roundtrip_snapshot` below.
     #[test]
     fn parse_output_data_rich_json_round_trip() {
         let mut message = MessageBuilder::new_default();
@@ -4851,9 +4474,6 @@ mod tests {
         assert!(data.root.is_empty(), "root was never set on the wire");
     }
 
-    /// The "empty string = none" wire convention (kaijutsu.capnp comment on
-    /// `richJson`): a message that never touched `richJson` must decode to
-    /// `rich_json: None`, not `Some("")`.
     #[test]
     fn parse_output_data_no_rich_json_stays_none() {
         let mut message = MessageBuilder::new_default();
@@ -4868,12 +4488,6 @@ mod tests {
         assert_eq!(data.rich_json, None);
     }
 
-    /// `parse_file_attr` — the wire `FileAttr` → owned client `FileAttr`
-    /// mapping, including the `generation` field (docs/issues.md, "The wire
-    /// `FileAttr` carries no `generation`"). The kernel-side `set_file_attr`
-    /// → wire mapping is covered server-side
-    /// (`kaijutsu-server::rpc::vfs_getattr_generation_tests`); this is the
-    /// symmetric client-side half of the same wire struct.
     #[test]
     fn parse_file_attr_round_trip_carries_generation() {
         let mut message = MessageBuilder::new_default();
@@ -4906,11 +4520,7 @@ mod tests {
         );
     }
 
-    /// Helper: build a BlockSnapshot capnp message, set fields, then parse it back
-    /// through `parse_block_snapshot` to verify roundtrip fidelity.
-    /// The encoder's half of the color mapping, written out here rather than
-    /// reused from `style_color_from_wire`'s inverse: a test that shares the
-    /// decoder's own table would agree with it even if both were wrong.
+    /// Encode `Option<StyleColor>` as `(kind, value)` for roundtrip tests.
     fn wire_color(color: Option<kaijutsu_types::StyleColor>) -> (u8, u32) {
         match color {
             None => (0, 0),
@@ -5234,9 +4844,6 @@ mod tests {
         assert_eq!(roundtrip_snapshot(&plain).tick, None);
     }
 
-    /// T18 (design §8 Phase 5) — track survives Rust→capnp→Rust; hasTrack=false ⇔
-    /// None. A materialized block's lane identity crosses the wire verbatim; an
-    /// ordinary block's absent track stays None (old writers leave hasTrack=false).
     #[test]
     fn track_capnp_roundtrip() {
         let id = BlockId {
@@ -5280,15 +4887,6 @@ mod tests {
         assert_eq!(roundtrip_snapshot(&plain).signature, None);
     }
 
-    /// `excluded` (kaijutsu.capnp:219) is the user-curated staging-exclusion
-    /// flag `block exclude` toggles — distinct from `ephemeral` (system-managed,
-    /// hidden from LLM hydration). The server always writes it
-    /// (`set_block_snapshot`, kaijutsu-server/src/rpc.rs), but until this fix
-    /// `parse_block_snapshot` never called `get_excluded()`, so every
-    /// capnp-decoded block silently reported `excluded = false` regardless of
-    /// its real value — a latent bug that becomes real data loss once clients
-    /// migrate from `getContextSync` (CBOR, unaffected) onto projected
-    /// `getBlocks` queries.
     #[test]
     fn test_parse_block_snapshot_excluded_roundtrip() {
         let id = BlockId {
@@ -5314,15 +4912,7 @@ mod tests {
         );
     }
 
-    /// Pins the wire-carried / internal-only split documented at
-    /// `kaijutsu-types/src/block.rs:1578`: `order_key` is deliberately absent
-    /// from `kaijutsu.capnp` — internal bookkeeping, not conversation-visible
-    /// state, and `parse_block_snapshot` has no wire field to read it from.
-    /// That is by design, not a gap to "fix" the way `excluded` above was.
-    /// Wire-carried flags (`excluded`, `ephemeral`, `tick`) and the styled
-    /// spans / provenance tag must still survive the same round trip that
-    /// drops the internal one — spans are conversation-visible state, not
-    /// bookkeeping.
+    /// `order_key` is internal-only and omitted from the wire; wire-carried fields survive.
     #[test]
     fn test_parse_block_snapshot_drops_internal_fields_by_design() {
         let id = BlockId {
@@ -5370,16 +4960,6 @@ mod tests {
         assert_eq!(round_tripped.order_key, None, "order_key is not on the wire");
     }
 
-    /// `created_at` (kaijutsu.capnp:207) is written unconditionally by the
-    /// server (`set_block_snapshot`, kaijutsu-server/src/rpc.rs) but until
-    /// this fix `parse_block_snapshot` never called `get_created_at()`, so
-    /// `BlockSnapshotBuilder::new`'s `now_millis()` default silently stood in
-    /// for every capnp-decoded block's real creation time. Pins a fixed,
-    /// unmistakably-not-"now" timestamp so a regression back to the
-    /// `now_millis()` default fails loudly rather than plausibly (a
-    /// regression that swapped in the current wallclock would otherwise
-    /// still look like "some recent timestamp" and could slip past a casual
-    /// read of a failing assertion).
     #[test]
     fn test_parse_block_snapshot_created_at_roundtrip() {
         let id = BlockId {
@@ -5388,8 +4968,7 @@ mod tests {
             seq: 1,
         };
 
-        // 2000-01-01T00:00:00Z in ms — decades before "now" by construction,
-        // so a fallback to now_millis() cannot masquerade as this value.
+        // Fixed historical timestamp (not `now_millis()`).
         const FIXED_PAST_MS: u64 = 946_684_800_000;
 
         let snap = BlockSnapshotBuilder::new(id, BlockKind::Text)
@@ -5518,8 +5097,7 @@ mod tests {
         assert_eq!(roundtrip_snapshot(&plain).summary, None);
     }
 
-    /// The player's edge (docs/prompts.md, "The submit verb") survives Rust→capnp→Rust; absence decodes
-    /// as `None`, not a zeroed `BlockId`.
+    /// Submit-time edge survives round-trip; absence decodes as `None`.
     #[test]
     fn test_edge_capnp_roundtrip() {
         let id = BlockId {
@@ -5550,11 +5128,7 @@ mod tests {
         assert_eq!(round_tripped_plain.edge_shown, None);
     }
 
-    /// Styled spans + provenance survive the wire intact (Stage 2C of the
-    /// ANSI arc, docs/ansi-and-beyond.md). Both color encodings are covered
-    /// deliberately: `Indexed` and `Rgb` share one `(kind, value)` pair on
-    /// the wire, so a mapping that dropped the kind byte would still look
-    /// right for one of them.
+    /// Styled spans + provenance survive round-trip (covers both `Indexed` and `Rgb` colors).
     #[test]
     fn test_style_spans_capnp_roundtrip() {
         let id = BlockId {
@@ -5621,10 +5195,6 @@ mod tests {
         assert_eq!(round_tripped.content, "hello world!");
     }
 
-    /// A writer that never set the fields (every block before the ANSI arc,
-    /// and every ordinary block after it) must decode as "no spans, no tag" —
-    /// the "empty = unset" convention `content_type` and `task_status`
-    /// already use, not a decode error and not a fabricated tag.
     #[test]
     fn test_style_spans_absent_decodes_as_empty() {
         let id = BlockId {
@@ -5715,25 +5285,7 @@ mod tests {
         assert_eq!(parsed.tool_kind, Some(ToolKind::Mcp));
     }
 
-    // ── Phase 2: NotificationPayload capnp roundtrip (D-36) ───────────────
-    //
-    // Capnp wire maps use two fragile patterns for optional fields:
-    //   (a) explicit `has_<field>` flags paired with a value slot
-    //       (level, count) — forgetting the flag-setter on encode silently
-    //       drops the value; forgetting the flag-check on decode reads
-    //       whatever garbage was in the slot.
-    //   (b) empty-string sentinels for Option<String> (tool, detail) —
-    //       the encoder omits a None, the decoder filters "" back to None.
-    //
-    // A pure-Rust unit test can't catch either failure. These roundtrips
-    // encode into a capnp builder, re-read through `parse_block_snapshot`,
-    // and compare the payload structurally. Coverage split across three
-    // tests so a failure pinpoints which axis broke (kind variants, flag
-    // pairs, or None-sentinel handling) instead of failing one fat assert.
-    //
-    // `roundtrip_snapshot` was extended above to include the notification
-    // encoder branch; these tests exercise that branch + the decoder in
-    // `parse_block_snapshot`.
+    // NotificationPayload capnp roundtrip tests
 
     fn notif_ctx_id() -> BlockId {
         BlockId {
@@ -5937,9 +5489,6 @@ mod tests {
         }
     }
 
-    /// Stage 1 (time-well) wire spine: `lastActivityAt` on `ContextHandleInfo`
-    /// round-trips through `parse_context_info`, and an unset field (0 on the
-    /// wire) normalizes to `None` — same sentinel convention as `concluded_at`.
     #[test]
     fn test_parse_context_info_last_activity_at_roundtrip() {
         let mut message = MessageBuilder::new_default();
@@ -5965,15 +5514,7 @@ mod tests {
         assert_eq!(parsed2.last_activity_at, None);
     }
 
-    /// Bottom-dock gauge wire spine: `contextWindow` / `contextUsedTokens` /
-    /// `contextUsedPct` on `ContextHandleInfo` round-trip through
-    /// `parse_context_info`. The whole point of the `-1.0` sentinel is that
-    /// it must NOT collide with a real 0% — this pins both directions: an
-    /// unset/unknown window decodes as `None`, and a KNOWN window with a
-    /// genuinely empty context (0 tokens used, 0.0%) decodes as `Some(0.0)`,
-    /// never confused with "unknown". If someone "simplified" the sentinel
-    /// back to a plain 0-means-unknown convention, the second block here
-    /// would start failing.
+    /// `contextUsedPct`: `-1.0` sentinel decodes as `None`, distinct from a real `0.0%`.
     #[test]
     fn test_parse_context_info_usage_sentinel_roundtrip() {
         // Unknown window: nothing set on the wire (old server, or the
@@ -6030,12 +5571,6 @@ mod tests {
         assert_eq!(parsed3.context_used_pct, Some(25.0));
     }
 
-    /// Cache health (docs/tui.md "Cache health"): `lastCallAt`/
-    /// `cacheReadTokens`/`cacheWriteTokens`/`cacheTtlSecs` round-trip through
-    /// `parse_context_info`, with the same "0 on the wire = None" convention
-    /// as `context_window`/`context_used_tokens` above — no dedicated
-    /// sentinel needed since 0 is never a legitimate non-absent value for
-    /// any of these four fields (unlike `context_used_pct`'s 0.0%).
     #[test]
     fn test_parse_context_info_cache_health_roundtrip() {
         // Unset: an old server, or a context that never completed a call.
@@ -6098,14 +5633,7 @@ mod tests {
         assert_eq!(parse(900, 2, 1), Some(ContextCost { micros: 900, priced_calls: 2, unpriced_calls: 1 }));
     }
 
-    /// Background-process ambient-state wire spine (`ContextHandleInfo`
-    /// `background*` fields @23-@27, `kaijutsu_kernel::shell_operations`).
-    /// Two sentinels to pin down here, mirroring the `contextUsedPct`
-    /// coverage above: (1) an unset/no-history context decodes every field
-    /// as `None`/`0`, never a fabricated "0 running"-that-looks-intentional;
-    /// (2) a genuinely successful `exited(0)` must survive as `Some(0)`,
-    /// never collapsing into the `-1` "no exit code" sentinel a killed
-    /// process uses.
+    /// `background*` sentinels: unset -> `None`/`0`, `exited(0)` -> `Some(0)`, killed(`-1`) -> `None`.
     #[test]
     fn test_parse_context_info_background_sentinel_roundtrip() {
         // Nothing ever backgrounded in this context: every field must
@@ -6180,9 +5708,6 @@ mod tests {
         assert_eq!(parsed4.background_last_exit_code, None);
     }
 
-    /// Stage 3 (time-well) wire spine: `trackId` on `ContextHandleInfo`
-    /// round-trips, and unset/empty normalizes to `None` (TrackIds are never
-    /// empty by construction, so the empty-string sentinel is unambiguous).
     #[test]
     fn test_parse_context_info_track_id_roundtrip() {
         let mut message = MessageBuilder::new_default();
@@ -6247,10 +5772,6 @@ mod tests {
         );
     }
 
-    /// `PeerInfo` round-trips through `parse_peer_info` — the decode helper
-    /// `list_peers` uses. No live kernel needed: builds the capnp message
-    /// directly, same shape `set_peer_info` (kaijutsu-server/src/rpc.rs)
-    /// would produce.
     #[test]
     fn test_parse_peer_info_roundtrip() {
         let mut message = MessageBuilder::new_default();

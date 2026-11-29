@@ -1,17 +1,8 @@
-//! Client-side share server — the reverse-SFTP half of `/r` client shares
-//! (`docs/slash-r.md`, slice 1).
+//! Client-side read-only reverse-SFTP share server.
 //!
-//! A `russh_sftp::server::Handler` over real host files, serving N
-//! caller-configured directories as top-level shares plus a synthesized
-//! `/index` manifest. This is the easy half of the reverse-SFTP design: real
-//! files, no VFS underneath — the one part that must be right is the jail,
-//! because the machine running this is **outside** the kernel's shared-trust
-//! unix boundary (`docs/slash-r.md` "Client side: a jailed, trivial file
-//! server").
-//!
-//! Read-only in this slice: every mutating op refuses with `PermissionDenied`
-//! regardless of a share's advertised `rw` flag (`docs/slash-r.md` slice 1
-//! scope; slice 3 is writable shares).
+//! Serves caller-configured directories as top-level shares plus a synthesized
+//! `/index` manifest, jailed to canonicalized share roots. Every mutating op
+//! refuses with `PermissionDenied`.
 
 use std::collections::HashMap;
 use std::io;
@@ -55,14 +46,8 @@ const INDEX_NAME: &str = "index";
 #[derive(Debug, Clone)]
 struct ShareRoot {
     name: String,
-    /// Canonicalized at construction (symlinks resolved) — "the root is what
-    /// it resolves to" (`docs/slash-r.md`).
+    /// Canonicalized at construction (symlinks resolved).
     root: PathBuf,
-    // `rw` is intentionally NOT carried here: the only place it matters this
-    // slice is the manifest (`ShareServerConfig::manifest`, built once from
-    // the same `ShareArg`s below) — every mutating Handler method refuses
-    // unconditionally regardless of the flag, so this struct has no use for
-    // it yet.
 }
 
 /// Immutable per-session configuration: the shares offered, the client's
@@ -172,10 +157,7 @@ pub fn parse_share_arg(raw: &str) -> Result<ShareArg, String> {
     Ok(ShareArg { name, path, rw })
 }
 
-/// Cross-arg validation `parse_share_arg` can't express on its own:
-/// `--share a/x --share b/x` both default to name `x` — reject rather than
-/// silently letting the second shadow the first (`docs/slash-r.md` "Open
-/// questions" — the lean answer is to make the collision a parse error).
+/// Reject duplicate share names across `--share` args (e.g. `a/x` and `b/x`).
 pub fn validate_unique_names(shares: &[ShareArg]) -> Result<(), String> {
     let mut seen = std::collections::HashSet::new();
     for s in shares {
@@ -247,15 +229,9 @@ fn io_status(e: &io::Error) -> StatusReply {
     code.with_message(e.to_string())
 }
 
-/// Resolve `root/rel`, **following** the full chain (the "open"/"descend"
-/// case, `docs/slash-r.md`): canonicalize the whole candidate and verify it
-/// stays under `root`. Catches escapes at ANY component, not just the leaf —
-/// an intermediate symlink pointing outside the jail is refused here just as
-/// much as a leaf one. Used by `open` (content), `opendir`, and `stat`
-/// (follow semantics). The canonicalize→open gap is the documented residual
-/// TOCTOU (`docs/slash-r.md`: "a local process swapping a symlink
-/// mid-serve... outside this design's threat model") for every caller except
-/// [`open_file_beneath`], which closes it atomically via `openat2` on Linux.
+/// Resolve `root/rel`, following symlinks and verifying the result stays under `root`.
+/// Non-`openat2` paths carry the usual canonicalize-then-open TOCTOU; [`open_file_beneath`]
+/// closes it via `openat2(RESOLVE_BENEATH)` on Linux.
 fn resolve_follow(root: &Path, rel: &Path) -> io::Result<PathBuf> {
     let candidate = root.join(rel);
     let real = std::fs::canonicalize(&candidate)?;
@@ -268,12 +244,7 @@ fn resolve_follow(root: &Path, rel: &Path) -> io::Result<PathBuf> {
     Ok(real)
 }
 
-/// Resolve `root/rel` for an **lstat** (the "report, don't descend" case):
-/// canonicalize only the PARENT (validating every intermediate component),
-/// then rejoin the leaf's own name unresolved — so a symlink at the leaf
-/// itself is reported AS a symlink (`docs/slash-r.md`: "A link pointing out
-/// of the jail lists as a symlink but refuses to open"), while a symlink
-/// among the intermediate directories still can't smuggle a listing out.
+/// Resolve `root/rel` for `lstat`: canonicalize parent only, leaving any leaf symlink unresolved.
 fn resolve_lstat(root: &Path, rel: &Path) -> io::Result<PathBuf> {
     let leaf = rel
         .file_name()
@@ -298,11 +269,7 @@ fn resolve_lstat(root: &Path, rel: &Path) -> io::Result<PathBuf> {
     Ok(real_parent.join(leaf))
 }
 
-/// Refuse devices, FIFOs, and sockets — a FIFO served over the wire blocks a
-/// kernel task indefinitely (`docs/slash-r.md`). Regular files and
-/// directories only; symlinks never reach here (both resolvers above return
-/// a real, already-followed-or-preserved path, never a dangling symlink
-/// type).
+/// Refuse devices, FIFOs, and sockets (opening a FIFO over SFTP can block indefinitely).
 #[cfg(unix)]
 fn refuse_special(meta: &std::fs::Metadata) -> io::Result<()> {
     use std::os::unix::fs::FileTypeExt;
@@ -321,13 +288,7 @@ fn refuse_special(_meta: &std::fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
-/// Open a real file for reading, closing the lstat→open race where the OS
-/// lets us: Linux opens through `openat2` with `RESOLVE_BENEATH`, so
-/// resolution and containment happen atomically in the kernel — no window
-/// between the check and the open. Elsewhere (or if the running kernel lacks
-/// `openat2`, pre-5.6), falls back to the portable
-/// [`resolve_follow`]-then-`open` discipline with the residual TOCTOU that
-/// implies, documented and accepted (`docs/slash-r.md`).
+/// Open a file for reading (`openat2` with `RESOLVE_BENEATH` on Linux; fallback otherwise).
 fn open_file_beneath(root: &Path, rel: &Path) -> io::Result<std::fs::File> {
     #[cfg(target_os = "linux")]
     {
@@ -809,8 +770,7 @@ impl Handler for ShareHandler {
         }))
     }
 
-    // ── every mutating op: read-only in this slice, regardless of the
-    // share's advertised `rw` flag (`docs/slash-r.md` slice 1 scope). ──
+    // Mutating ops are read-only in this build regardless of the share's `rw` flag.
 
     async fn write(&mut self, _id: u32, _handle: String, _offset: u64, _data: Vec<u8>) -> Result<Status, Self::Error> {
         Err(StatusCode::PermissionDenied.with_message("shares are read-only in this build"))

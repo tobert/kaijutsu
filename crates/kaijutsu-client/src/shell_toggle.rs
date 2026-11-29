@@ -225,11 +225,7 @@ mod tests {
         assert!(!matches!(shell_toggle(&amy, &contexts, "amy"), ShellToggle::Create { .. }));
     }
 
-    /// A model's context under the root, even one labelled like the shell,
-    /// is not the person's: Ctrl+Z creates the person's own, under a label
-    /// the kernel has free.
-    ///
-    /// Falsified by matching children by label or by parent alone.
+    /// Model child under root is not the person's; creates under a free label.
     #[test]
     fn a_model_s_child_under_the_root_is_not_the_person_s() {
         let amy = root("amy");
@@ -242,10 +238,6 @@ mod tests {
         );
     }
 
-    /// Another person's context under amy's root console, even one labelled
-    /// like her shell, is not amy's: Ctrl+Z creates her own.
-    ///
-    /// Falsified by counting a child any person performs.
     #[test]
     fn another_person_s_child_under_the_root_is_not_the_caller_s() {
         let amy = root("amy");
@@ -258,11 +250,6 @@ mod tests {
         );
     }
 
-    /// A model character attached to a root console or the console is not a
-    /// person: Ctrl+Z refuses, naming it, and creates nothing, so no press
-    /// leaves a stray context it would not recognize next time.
-    ///
-    /// Falsified by creating for any caller.
     #[test]
     fn a_model_caller_on_a_root_console_or_the_console_refuses() {
         let amy = root("amy");
@@ -357,12 +344,6 @@ mod tests {
         assert_eq!(shell_label("amy"), "amy-shell");
     }
 
-    /// The kernel refuses `--name` when a live context holds the label, and
-    /// gives an explicit name no first-free fallback: the decision offers a
-    /// free one. A model's context labelled `amy-shell` is not the person's,
-    /// and holds the label.
-    ///
-    /// Falsified by offering `<parent>-shell` whatever the listing holds.
     #[test]
     fn a_label_a_live_context_holds_is_not_offered() {
         let amy = root("amy");

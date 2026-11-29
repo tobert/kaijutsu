@@ -1,32 +1,8 @@
 //! Multi-context document store.
 //!
-//! Holds a [`ContextMirror`] (the change-feed applier, `context_feed.rs`) per
-//! joined context, enabling instant context switching and LRU eviction. Holds
-//! mirrors and feed receivers; callers still drive snapshot fetching and
-//! recovery after reconnects.
-//!
-//! Bevy-free on purpose: the app wraps this in a `Resource` newtype, but the
-//! store itself is plain Rust so its logic is unit-testable without a world.
-//!
-//! **Migration note (docs/change-feed.md).** The block document used to be a
-//! diamond-types-backed document (`SyncedDocument`), fed by `ServerEvent::BlockTextOps`
-//! and friends. It is now a plain projection (`ContextMirror`) fed by a
-//! per-context change feed (`ActorHandle::subscribe_context` +
-//! `get_blocks_versioned`). The store's job shrank to match: it no longer
-//! decides *when* a document is stale (the feed says so, per context, via
-//! `FeedEvent::Resubscribed`/`Terminated`) — it only holds the mirror, holds
-//! the live feed receiver alongside it, and drains that receiver on request.
-//! The old `generation`/`stale_active`/`mark_synced` staleness tracking is
-//! gone with it; there is nothing left for it to gate.
-//!
-//! **Compose input (Lane C slice 3, retired Lane C slice 4).** The compose
-//! draft used to be a separate `SyncedInput` kernel document, hydrated via
-//! `getInputState` and kept live by `InputTextOps`/`InputCleared` server
-//! events. It is now an ordinary block (`Role::User`, `Status::Draft`,
-//! `ephemeral`, one per `(context, principal)`) that rides the same change
-//! feed as every other block, so it already lands in `mirror.blocks()` — see
-//! [`crate::draft_ledger::draft_of`]. `SyncedInput` and the input-doc wire events
-//! it depended on are deleted (2026-08-16); this store never held one.
+//! Holds a [`ContextMirror`] and change-feed receiver per cached context,
+//! enabling instant context switching and LRU eviction. Plain Rust (no Bevy
+//! dependency) so callers drive snapshot fetching and recovery.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -41,21 +17,12 @@ use crate::{ContextMirror, FeedEvent, MirrorError};
 /// rejecting obsolete async responses, and the bookkeeping the store needs
 /// to pick eviction victims.
 pub struct DocumentEntry {
-    /// The context's projected block state, maintained from the change feed
-    /// (docs/change-feed.md). No text engine lives here.
     pub mirror: ContextMirror,
-    /// The context's live change feed. `None` between a `Terminated` signal
-    /// and the app re-subscribing — draining is a no-op while it's `None`,
-    /// never a panic.
+    /// `None` between a `Terminated` signal and re-subscription.
     pub feed: Option<mpsc::Receiver<FeedEvent>>,
-    /// Monotonic epoch bumped on every install and every recovery signal
-    /// (`Resubscribed`, `Desynced`, `Terminated`). Async snapshot/re-subscribe
-    /// responses carry the epoch they were spawned for so obsolete responses
-    /// are rejected rather than clobbering newer state.
+    /// Monotonic epoch bumped on install and recovery signals to reject stale async responses.
     pub recovery_epoch: u64,
-    /// Context name (e.g. the kernel_id or user-supplied name).
     pub context_name: String,
-    /// When this document was last accessed (for LRU eviction).
     pub last_accessed: Instant,
 }
 
@@ -319,12 +286,8 @@ impl DocumentStore {
         true
     }
 
-    /// Re-hydrate an already-followed context's mirror from a fresh
-    /// snapshot, keeping its existing feed receiver untouched — the
-    /// `Resubscribed`/`Desynced` recovery path (docs/change-feed.md rules
-    /// 21-26, replayed on the buffering mirror `drain_feed` left behind).
-    /// A context that was left or evicted before the fetch completed is a
-    /// no-op, not an error.
+    /// Re-hydrate an already-followed context's mirror from a fresh snapshot.
+    /// No-op if the context was evicted or left before the fetch completed.
     pub fn apply_snapshot(
         &mut self,
         context_id: ContextId,
@@ -494,10 +457,6 @@ mod tests {
         );
     }
 
-    /// The point of the whole migration, proven at the store's own seam: a
-    /// delivery arrives on a plain channel carrying `ContextChange` — never
-    /// storage-engine bytes, never a `ServerEvent::BlockTextOps` — and reaches
-    /// the document's block state via `DocumentStore::drain_feeds` alone.
     #[test]
     fn draining_the_feed_applies_a_text_delivery_with_no_text_engine_involved() {
         let mut store = DocumentStore::default();

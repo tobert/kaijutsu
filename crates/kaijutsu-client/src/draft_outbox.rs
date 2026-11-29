@@ -1,20 +1,6 @@
-//! The draft outbox: compose edits reach the kernel in the order they were
-//! typed, and the key path never waits on one (`docs/tui.md`, "Compose").
-//!
-//! One writer sends each call and waits for its answer before sending the
-//! next, because every edit is addressed against the text the edits before it
-//! left. Edit acks come back to the caller as [`Landed`], where the compose
-//! state folds them in. A submit, or a read of the kernel's draft, goes
-//! through the same queue ([`DraftOutbox::submit`], [`DraftOutbox::read`]), so
-//! the kernel holds every keystroke queued before it, and none queued after
-//! it overtakes it. [`DraftOutbox::flush`] waits for the queue to drain.
-//!
-//! The writer is a future, so each client runs it on its own executor:
-//! [`spawn_local`] puts it on a tokio `LocalSet`, and a client with another
-//! executor (the Bevy app's task pools) spawns the writer from [`channel`]
-//! itself. The writer is `Send` when its sink is, as [`ActorHandle`] is. It
-//! uses only executor-agnostic channels. If the writer is dropped with edits
-//! queued or in flight, each lands as a failure; none vanishes.
+//! Compose draft outbox: serializes draft edits, reads, and submits in FIFO order
+//! without blocking the key path. Drops with queued/in-flight edits report failure
+//! via [`Landed`].
 
 use std::future::Future;
 

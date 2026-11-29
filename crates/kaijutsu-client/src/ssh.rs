@@ -31,12 +31,8 @@ pub enum KeySource {
     /// Use SSH agent (default) - tries all keys in the agent
     #[default]
     Agent,
-    /// Use exactly one SSH agent identity, selected by its OpenSSH
-    /// `SHA256:<base64>` fingerprint (the string `ssh-add -l` prints, and
-    /// the string the server's `credentials` table keys on). Never falls
-    /// back to another identity: a fingerprint the agent doesn't hold fails
-    /// the connection instead of silently authenticating as a different
-    /// principal.
+    /// Use one SSH agent identity selected by OpenSSH `SHA256:<base64>`
+    /// fingerprint (`ssh-add -l`), failing rather than falling back to another key.
     AgentKey { fingerprint: String },
     /// Load key from file, with optional passphrase
     File {

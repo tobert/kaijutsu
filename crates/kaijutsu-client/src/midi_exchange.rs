@@ -1,28 +1,9 @@
-//! The client half of the MIDI **exchange** — how a kernel question reaches
-//! this process's MIDI hardware and comes back (`docs/midi-next.md` "SysEx:
-//! the exchange pattern", slice 1 step 5).
+//! Client half of the MIDI **exchange** pattern (bounded hardware request/reply).
 //!
-//! Every other server-push callback in [`crate::subscriptions`] is
-//! fire-and-forget: it drops a [`ServerEvent`](crate::ServerEvent) into a
-//! broadcast and returns. An exchange can't — the kernel is *awaiting a
-//! promise*, so someone in this process has to actually run the dialogue and
-//! answer.
-//!
-//! ## The slot, and why it isn't a constructor argument
-//!
-//! The callback capability is built during the connect handshake, long before
-//! (and independently of) whatever owns the hardware. So the forwarder holds
-//! an [`MidiExchangeSlot`] — a shared, late-bindable seat — and the sink
-//! installs itself into it whenever it is ready ([`MidiExchangeSlot::install`]).
-//! An empty slot is a *loud refusal*, not a silent success: a client with no
-//! MIDI hardware (the MCP server, a headless tool) says so, and the kernel
-//! reports that rather than reporting "no reply".
-//!
-//! The channel is deliberately the seam: the handler lives on the client's
-//! `!Send` RPC LocalSet, and the real ALSA client lives on its own thread
-//! (`alsa::Seq` is `!Send`, and a blocking hardware wait must never sit on the
-//! RPC executor). A request crosses on an unbounded channel, the answer comes
-//! back on a `oneshot`.
+//! The forwarder holds a shared, late-bindable [`MidiExchangeSlot`] populated
+//! once the MIDI sink initializes (`MidiExchangeSlot::install`); an empty slot
+//! refuses loudly rather than hanging. Requests cross from the `!Send` RPC
+//! LocalSet to the ALSA thread over an unbounded mpsc + oneshot reply.
 
 use std::sync::{Arc, RwLock};
 use std::time::Duration;

@@ -1,18 +1,6 @@
-//! The editor outbox: keys and pastes for a kernel editor session reach the
-//! kernel in the order they were pressed, and the key path never waits on
-//! one (`docs/tui.md`, "Editor and diff").
-//!
-//! The kernel owns the editor's mode and buffer (`docs/vi.md`, "Decisions"),
-//! so nothing is drawn ahead of it: the screen draws each state the kernel
-//! answers with. One writer task keeps one call in flight. Keys that queue
-//! up behind it go out together as one `editor_keys` batch, since vim
-//! notation concatenates. A paste is its own `editor_insert` and keeps its
-//! place in the order. Answers come back to the caller as [`Landed`]. If the
-//! writer is dropped with calls queued or in flight, each lands as a failure.
-//!
-//! The writer is a future, so each client runs it on its own executor, as
-//! `draft_outbox` describes: [`spawn_local`] for a tokio `LocalSet`,
-//! [`channel`] for any other.
+//! Editor outbox: serializes key batches and pastes to a kernel editor session
+//! without blocking the key path. Adjacent key presses for the same session coalesce
+//! into one batch; pastes preserve order. Drops report failure via [`Landed`].
 
 use std::future::Future;
 

@@ -1,10 +1,7 @@
-//! The shared handle around this client's [`KernelClock`] model
-//! (`docs/midi.md` "The one timebase").
+//! Shared handle around this client's [`KernelClock`] model (`docs/time.md`).
 //!
-//! The actor feeds the model from every liveness ping; everything that stamps
-//! or ages a wire timing artifact reads it through this handle. Reads are
-//! synchronous and lock-only, so an ALSA capture thread can take one per
-//! event without an async context or a channel hop.
+//! The actor feeds samples from liveness pings; synchronous lock-only reads let
+//! audio/MIDI threads stamp and age timing artifacts without an async context.
 
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
