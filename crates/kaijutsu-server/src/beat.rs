@@ -1,31 +1,10 @@
-//! The single coalescing beat scheduler — kaijutsu's one active timing thing,
-//! and the musician's **transport**.
+//! Coalescing beat scheduler and transport driver (`docs/time.md`).
 //!
-//! `kaijutsu-hyoushigi` is runtime-agnostic: a `Timeline` advances only when
-//! something drives its playhead. This module is that driver on the kernel side
-//! — the wall-clock timer the doc says is "the kernel/client integrator's job."
-//! It runs **one** task for the whole server (not a timer per context): a
-//! min-heap of `(wake_instant, TrackId, generation)` plus a message ingress,
-//! driven by a single `select!`. The clock is per **track**: a track holds a
-//! heap entry only while it is **playing**; a stopped or paused track (and every
-//! coder, which attaches to none) has none — quiescent, zero cost.
-//!
-//! **The track tick is event-counted.** While playing, each beat advances the
-//! playhead by exactly [`STEP`] via `advance_to(playhead + STEP)` — *not* from
-//! wall-clock elapsed. So a pause freezes musical time and a resume picks up at
-//! +1, with no catch-up: the kernel can run 24×7 and keep its scheduler alive
-//! while a context goes quiescent and later continues "as if nothing happened."
-//! There is **no rewind** — the playhead is forward-only (the write barrier);
-//! revisiting the past is an *export* of committed content, not a transport seek.
-//!
-//! Two switches: the track's **clock** (`playing`) and each attachment's
-//! **OODA-arm** (`ooda_armed`). Every beat the scheduler advances the playhead
-//! and bridges any freshly-committed cells into the score context's block log
-//! (`materialize_track`); every [`Attachment::wakeup`] beats — and only when
-//! `playing && ooda_armed` — it fires the `tick` rc verb to request the next
-//! OODA turn, spawned
-//! fire-and-forget so the single driver never blocks (the model turn runs on the
-//! kernel worker, never here).
+//! Runs a single server-wide `select!` loop over a min-heap of
+//! `(wake_instant, TrackId, generation)` plus a command ingress. Playing tracks
+//! advance their event-counted playhead by [`STEP`] per beat (pause freezes
+//! musical time without catch-up; no rewind), materialize newly committed cells
+//! into the score context, and fire the `tick` rc verb on OODA boundaries.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -55,132 +34,59 @@ use kaijutsu_types::{
 use crate::clock::{ClockSource, ClockSourceKind};
 use crate::rpc::ServerRegistry;
 
-/// The score's source-notation mime (matches `ABC_MIME` in the kernel bridge).
-/// Since R3 (docs/pcm.md, 2026-07-16) the render crossing is mime-agnostic —
-/// every committed cell's mime rides its `RenderCue` — so this const's
-/// remaining job is attach-time rehydration, which rebuilds the committed log
-/// from the score context's **notation** blocks only (a restart drops past
-/// clip cells from the in-memory log; the score context stays the durable
-/// record).
+/// Score source-notation mime used at attach-time rehydration (only notation
+/// blocks are rehydrated into the committed log; render crossing is mime-agnostic).
 const ABC_MIME: &str = "text/vnd.abc";
 
-/// Ticks the playhead advances per beat (PPQ 1: one tick per beat). The tick is
-/// event-counted, so this is a pure increment, never scaled by elapsed time.
+/// Ticks the playhead advances per event-counted beat (PPQ 1).
 const STEP: TickDelta = TickDelta::new(1);
 
-/// How often the beat scheduler emits a `BeatSync` reference for a sink's
-/// continuous timebase (the metronome phasor): every Nth beat, plus the first.
-/// Low by design — the phasor free-runs between references, so a reference every
-/// beat would make it chase per-beat scheduler jitter (audible wobble). On one
-/// machine drift is ~0, so every 8 beats keeps it locked while staying steady.
+/// Emit a `BeatSync` phasor reference every Nth beat (plus the first) so the
+/// sink's continuous timebase stays locked without chasing per-beat jitter.
 const BEAT_SYNC_EVERY: u64 = 8;
 
-/// How many whole periods a track may run late before `fire_due` gives up on
-/// catching the grid back up and re-seeds it at `now` instead (Amy-tunable —
-/// the phasor-slew metrics from Slice 4 are the tuning loop for this). A late
-/// wakeup in `(0, GRID_RESEED_AFTER_PERIODS]` periods pops and re-fires the
-/// SAME while-loop pass (bounded catch-up: the scheduler owes at most this many
-/// beats before it's caught up); beyond it, the missed beats are missed —
-/// re-seeding at the actual wakeup is the metronome's own stance (crash/silence
-/// over corruption: no silent unbounded catch-up burst).
+/// Whole periods a track may run late before `fire_due` re-seeds the grid at
+/// `now` instead of catching up.
 const GRID_RESEED_AFTER_PERIODS: u32 = 2;
 
-/// The local instant at which a committed cell starting at `start` should render,
-/// given the beat's jitter-free scheduled fire instant (`base`), the live beat
-/// `period`, and the current `playhead`. A cell commits AHEAD of
-/// the playhead (the speculation lead), so `start ≥ playhead` → the instant is in
-/// the near future. A late or out-of-order `start` behind the playhead clamps to
-/// `base` (offset 0): a render is NEVER scheduled into the past (the `next_fire`
-/// MONOTONIC contract, applied at the render seam).
+/// Local instant to schedule a committed cell starting at `start`; clamps late
+/// starts to `base` so renders are not scheduled into the past.
 fn render_instant(base: Instant, period: Duration, start: Tick, playhead: Tick) -> Instant {
     let offset_beats = (start - playhead).get().max(0) as u32;
     base + period * offset_beats
 }
 
-/// A track's beat bookkeeping — the **clock domain** (`docs/tracks.md`, "The track entity").
-/// The clock + playhead live HERE now, not on any one context's timeline: the
-/// track persists, contexts attach to be beaten by it and come and go. Keyed by
-/// [`TrackId`] in the scheduler's `tracks` map.
+/// Per-track clock domain and materialization state.
 struct TrackState {
-    /// The track's clock source — what drives *when* it beats. The
-    /// SINGLE source of truth for the live beat period; `set_tempo` mutates it and
-    /// every period read goes through `clock.period()`, so there is no second,
-    /// stale copy. `SystemClock`-only this stage; `Modeled` (MIDI drift) lands at
-    /// M3. See [`crate::clock`].
+    /// Authoritative clock source (`set_tempo` mutates it; `period()` reads live).
     clock: ClockSourceKind,
-    /// Beats per phrase — the only musical chunking knob above the beat. Lives
-    /// here (not on the clock — phrasing is not a clock concern); the live period
-    /// comes from `clock`. [`Self::phrasing`] rebuilds a [`BeatPolicy`] from the
-    /// two for the phrase-math helpers and `transport_vars`.
     beats_per_phrase: u64,
-    /// The clock switch. `false` = stopped/paused: no heap entry (quiescent),
-    /// playhead frozen. A track is created stopped (no surprise tokens).
     playing: bool,
-    /// Monotonic clock-enlistment generation, bumped by every [`play`](BeatScheduler::play).
-    /// Each heap entry carries the generation it was enlisted under; `fire_due` drops a
-    /// popped entry whose generation is stale. This is what makes `stop`/`pause` then
-    /// `play` *within one period* beat exactly once — the pre-`play` entry (still in the
-    /// heap, not yet popped) is invalidated by the bump rather than processed alongside
-    /// `play`'s fresh entry (which would double-beat). Normal beats re-push under the
-    /// same generation, so they stay valid.
+    /// Bumped by `play()` so stale heap entries from before a stop/pause are ignored.
     generation: u64,
-    /// Musical time, **owned by the track** (moved off the per-context Timeline).
-    /// Event-counted: advances one [`STEP`] per beat while playing; a pause freezes
-    /// it and a resume picks up at +1, no wall-clock catch-up. Forward-only. Each
-    /// beat the attached contexts' timelines are slewed to this value.
+    /// Event-counted musical time (forward-only, frozen across pause).
     playhead: Tick,
-    /// Beats elapsed *while playing* — drives the wakeup/phrase/rotate cadences.
-    /// Frozen across a pause, like the playhead.
+    /// Beats elapsed while playing (drives wakeup/phrase/rotate cadences).
     beat_count: u64,
-    /// The wall-clock instant of the track's most recent beat, as nanoseconds since
-    /// the UNIX epoch — latched ONCE per beat in [`process_track`] and read back by
-    /// [`transport_env`] as `KJ_EPOCH_NS`. Latching it on the track (not re-reading
-    /// the clock per context) is what makes every context woken on the SAME beat see
-    /// the IDENTICAL value — the cross-context join key. `0` before the first beat.
+    /// UNIX epoch ns latched once per beat in `process_track` (`KJ_EPOCH_NS`); 0 before first beat.
     last_epoch_ns: u64,
-    /// The track's score context: a real, app-viewable non-producer context whose
-    /// document holds the materialized score. Minted once when the track is created
-    /// (or recovered from the persisted `tracks` row) and never changes. The score
-    /// outlives any producer, which is the point of moving it off the per-context
-    /// timeline. Materialize writes here; `KJ_HEARD` reads it (the band view).
+    /// Non-producer context holding the track's materialized score (`KJ_HEARD` reads it).
     score_context: ContextId,
-    /// The single materialization cursor over the TRACK timeline's committed log:
-    /// how far whole committed cells have crossed the write barrier (`high_water`)
-    /// and how far the in-progress cell's artifact group got. One per track (the
-    /// score is the track's), so N producers' interleaved cells materialize through
-    /// it exactly once each — never per-attachment double-emit.
+    /// Single materialization cursor over the track's committed log.
     cursor: MaterializeCursor,
-    /// Consecutive materialize failures on the SAME poison cell at the track
-    /// cursor's head. Reset to 0 when any cell crosses; at [`MATERIALIZE_RETRY_BUDGET`]
-    /// the bridge skips the poison cell (loudly) so the beat never silently retries.
+    /// Consecutive failures on the head cell; skips at [`MATERIALIZE_RETRY_BUDGET`].
     materialize_failures: u32,
-    /// How far the TRACK timeline's failure ledger has been drained into Error
-    /// blocks. One cursor over the shared ledger; each new event is routed to the
-    /// PRODUCING context (matched by `played_by`) so a producer reads its own
-    /// failures, never a sibling's. Monotone — never re-surfaces a drained event.
+    /// Monotone cursor over the track's failure ledger (routed by `played_by`).
     failure_water: usize,
-    /// Consecutive pulses the event at `failure_water` failed to reach its
-    /// producer. Reset to 0 whenever the cursor advances; at
-    /// [`FAILURE_FEEDBACK_PULSE_BUDGET`] the event moves to lost+found.
+    /// Consecutive pulses the head failure could not reach its producer; moves to lost+found at budget.
     failure_misses: u32,
-    /// The binding set: which contexts are attached and how each rides the beat.
-    /// The track holds this passive view; the *context* drives the bind (entity #3)
-    /// and a forked child re-binds on the way up.
     attached: HashMap<ContextId, AttachedContext>,
-    /// The beat's *scheduled* fire instant (the heap entry's `t`), latched in
-    /// [`fire_due`] right after the pop — BEFORE `process_track`/`materialize_track`
-    /// run. This is the jitter-free reference a render target schedules off: NOT
-    /// the `SystemTime`-derived `last_epoch_ns` (the jittery *actual* wakeup), so
-    /// per-beat scheduler jitter never accumulates into the output.
-    /// Init'd to `now` at create; overwritten on the first beat before any emit.
+    /// Scheduled heap fire instant latched in `fire_due` (jitter-free render reference).
     last_fire_scheduled: Instant,
 }
 
 impl TrackState {
-    /// Rebuild the [`BeatPolicy`] view (live period + phrasing) for the phrase-math
-    /// helpers and `transport_vars`. The period is pulled LIVE from `clock`, so this
-    /// view never goes stale against a `set_tempo` — there is no second period to
-    /// drift. Cheap: `BeatPolicy` is `Copy`.
+    /// Live [`BeatPolicy`] view derived from `clock.period()`.
     fn phrasing(&self) -> BeatPolicy {
         BeatPolicy {
             period: self.clock.period(),
@@ -255,8 +161,7 @@ fn poison_action(failures: u32) -> PoisonAction {
 ///
 /// Pure so the formatting is unit-testable without a live scheduler.
 fn transport_vars(playhead: Tick, beat_count: u64, policy: &BeatPolicy) -> [(String, String); 3] {
-    // Phrases elapsed while playing (0-based). A zero `beats_per_phrase` has no
-    // phrasing → phrase 0, never a divide-by-zero (mirrors `is_phrase_boundary`).
+    // 0 beats_per_phrase means unphrased -> phrase 0.
     let phrase = beat_count.checked_div(policy.beats_per_phrase).unwrap_or(0);
     // BPM from the beat period. Tempos are whole numbers in practice (the
     // `kj transport tempo` verb takes integer BPM); round to the nearest.
@@ -288,16 +193,10 @@ fn cost_vars(
     ]
 }
 
-/// How many phrases of recent committed notation `$HEARD` carries. Covers the
-/// previous OODA cycle (default cadence = 8 phrases) so a player sees the
-/// section it last produced; older notation falls out of the window.
-///
-/// TODO(chameleon batch 2): make this tunable per context (rc-declared and/or a
-/// `kj transport` knob), alongside the cadence/tempo knobs.
+/// Recent committed phrases carried in `$HEARD`.
+/// TODO: make per-context tunable.
 const HEARD_WINDOW_PHRASES: u64 = 8;
 
-/// One recent committed score phrase, as `$HEARD` exposes it: where it sits on
-/// the timeline (`tick`), which lane (`track`), and the notation itself (`abc`).
 #[derive(serde::Serialize)]
 struct HeardEntry {
     tick: i64,
@@ -305,27 +204,9 @@ struct HeardEntry {
     abc: String,
 }
 
-/// Build the `$HEARD` JSON: committed notation from `now - window` through
-/// `now` inclusive, oldest→newest, across all tracks (a band view; solo bass just yields
-/// its own lane). **Why a var at all, solo:** materialized score blocks are
-/// `ephemeral` (hydration-silent), so a player composing its next phrase cannot
-/// see its own prior notation from the conversation — `$HEARD` is the only
-/// channel that shows what was just played.
-///
-/// A JSON *string* (not a kaish array) — models read it natively in the prompt,
-/// and it needs no arrays/hashes support. The derived MIDI sibling is excluded
-/// (`ContentType::Abc` only) so `$HEARD` stays notation-pure, like the
-/// `UseLastGood` pool. Pure for unit-testing.
-///
-/// TODO(chameleon batch 2): this is the pragmatic push stopgap. Two follow-ups
-/// when the kaish arrays/hashes plan lands (Chameleon is its first consumer):
-///   1. Expose `$HEARD` as a real kaish **array of hashes** (one entry per
-///      phrase) instead of a JSON string the script can't index — so a drive
-///      script can `for phrase in $HEARD` / read `${phrase.abc}` natively.
-///   2. Re-shape push → **pull**: a kaish read of the committed past on demand
-///      (`kj`-reachable windowed read) so the script chooses depth/track rather
-///      than the kernel injecting a fixed window every turn. Shares this read
-///      with the RC hydration-marker archive verb (`docs/chameleon.md`).
+/// Build `$HEARD` JSON (`now - window`..=`now`, oldest-first, `ContentType::Abc` only
+/// because materialized score blocks are ephemeral and hydration-silent).
+/// TODO: expose as a kaish array/pull query when kaish supports structured vars.
 fn heard_json(blocks: &[BlockSnapshot], now: Tick, window: TickDelta) -> String {
     let since = now - window;
     let mut entries: Vec<(Tick, HeardEntry)> = blocks
@@ -379,18 +260,11 @@ pub struct BeatScheduler {
     kernel: Arc<Kernel>,
     documents: SharedBlockStore,
     dispatcher: Option<Arc<KjDispatcher>>,
-    /// The wakeup heap, keyed by **track** now — one entry per playing track, not
-    /// per context. A track beats once per pop and wakes its attached contexts.
+    /// One wakeup entry per playing track.
     heap: BinaryHeap<Reverse<(Instant, TrackId, u64)>>,
-    /// The live clock domains, keyed by [`TrackId`]. Replaces the old per-context
-    /// `armed` map: the clock + playhead live on the track now (`docs/tracks.md`).
     tracks: HashMap<TrackId, TrackState>,
-    /// Reverse index context→track, maintained on attach/detach, so the
-    /// turn-completion handler and the env builder can find a context's track
-    /// without scanning every track's `attached` set.
+    /// 1:1 reverse index context -> track.
     context_track: HashMap<ContextId, TrackId>,
-    /// The write-barrier derivation registry (ABC → MIDI). One per scheduler — the
-    /// derivers are stateless and shared across all tracks.
     derivers: DeriverRegistry,
 }
 
@@ -412,15 +286,7 @@ impl BeatScheduler {
         self.context_track.get(&ctx).cloned()
     }
 
-    /// Mint or recover the track's score context — a real, first-class context (so
-    /// it's browsable/viewable in the app like any other) that holds the track's
-    /// materialized score but is a *non-producer*: never armed, driven, or hydrated
-    /// to a model. Built the `lost+found` way (a real row + document + drift handle,
-    /// no rc lifecycle). `existing` is the id persisted on the `tracks` row: `Some`
-    /// on restart recovery (rows/document/handle already persist and are
-    /// re-registered at cold start), `None` for a brand-new track. A creation
-    /// failure is fatal — a track with nowhere to put its score is corruption, not
-    /// a fallback.
+    /// Mint or recover the track's non-producer score context (`existing = Some` on restart).
     fn ensure_score_context(
         &self,
         track_id: &TrackId,
@@ -481,14 +347,8 @@ impl BeatScheduler {
         Ok(score_ctx)
     }
 
-    /// Reconstruct a track's committed cell log from its score context's materialized
-    /// ABC source blocks — so a freshly-(re)armed track
-    /// timeline can rehydrate its `UseLastGood` pool across a restart without a
-    /// separate cell-log table. Only the ABC *source* cells are committed Concrete
-    /// cells (the MIDI sibling is derived at the barrier, never committed); the
-    /// content-derived `ContentRef` hash matches the bytes already in durable CAS, so
-    /// a later fallback resolves them. A fresh track (empty score context) yields an
-    /// empty log — a clean no-op.
+    /// Rebuild committed `ContentType::Abc` cells from the score context for `UseLastGood`
+    /// rehydration on restart (derived MIDI siblings are re-derived at the barrier).
     fn reconstruct_score_cells(&self, score_ctx: ContextId, track_id: &TrackId) -> Vec<Cell> {
         let Ok(blocks) = self.documents.block_snapshots(score_ctx) else {
             return Vec::new();
@@ -529,43 +389,12 @@ impl BeatScheduler {
         self
     }
 
-    /// Attach a context to a track — the context announces its binding
-    /// (`docs/tracks.md`, entity #3: the context drives the bind, the track holds
-    /// the passive set). If the track doesn't exist yet it is created **stopped**
-    /// (no heap entry until `play`), its clock seeded from `policy` and its playhead
-    /// from the track's *durable* history. If the track already exists, `policy` is
-    /// ignored (the track owns its own clock) and this just registers/updates the
-    /// context's [`AttachedContext`]. Idempotent.
+    /// Attach a context to `track_id` (creating the track stopped if new).
     ///
-    /// Two playheads are seeded, and they seed **differently** (the review caught
-    /// this — see `docs/tracks.md`):
-    ///
-    /// - **Track playhead** (only when *creating* the track):
-    ///   `max(persisted tracks-row playhead, attaching context's max committed
-    ///   tick)`. NOT the context's `max_tick` alone — a rotation child has no
-    ///   committed blocks (`max_tick == 0`) and would rewind the whole lane on a
-    ///   restart re-create. The durable `tracks` row + the lane's blocks ARE the
-    ///   track's memory; the clock lives on the track and never leaves, so there is
-    ///   no fork-copied "carried playhead" anymore.
-    /// - **Per-context Timeline playhead** (every attach):
-    ///   `max(this context's max committed tick, the track's current playhead)`.
-    ///   The context's own max stops a context WITH committed history (a cold-restart
-    ///   re-attach) from being seeded behind its log → a `DuplicateBlock` cascade;
-    ///   the track's playhead places a FRESH child joining a running track at current
-    ///   musical time, so its next beat is one `advance_to` step, not a catch-up.
-    ///
-    /// A failed DB read at either seed is **fatal** (`Err`): a rewound seed
-    /// overwrites committed history, so fail loud and let the caller retry (crash
-    /// over corruption, per CLAUDE.md).
-    ///
-    /// Creating a track rehydrates its committed log (the `UseLastGood` pool)
-    /// from the score context's ABC blocks (`reconstruct_score_cells`); each
-    /// restored cell keeps the principal that played it, so last-good stays
-    /// scoped to its performer across a restart.
-    ///
-    /// A track holds one live context per performer: attaching a second live
-    /// context of the same character is refused before any state changes
-    /// (`refuse_a_second_context_of_one_performer`).
+    /// - New track playhead seeds from `max(persisted track row, attaching context's max_tick)`
+    ///   and recovers period/clock_kind from `tracks` when present.
+    /// - Contexts are 1:1 with tracks (attaching to another track moves it) and at most one
+    ///   live context per performer may attach to a given track.
     pub fn attach(
         &mut self,
         track_id: TrackId,
@@ -573,16 +402,8 @@ impl BeatScheduler {
         attachment: Attachment,
         policy: BeatPolicy,
     ) -> Result<(), String> {
-        // Before any state changes: one live context per performer per track.
         self.refuse_a_second_context_of_one_performer(&track_id, context_id)?;
-        // Enforce one track per context (the `context_track` reverse index is 1:1).
-        // If this context is already attached to a DIFFERENT track, MOVE it: detach
-        // from the old track (live) and delete that stale persisted attachment row —
-        // otherwise the reverse index, the `KJ_*` env injection, and a restart
-        // re-attach would all see the context on two lanes (one track's beat firing
-        // with another's facts; `beat_attach_payload` erroring on the ambiguous
-        // `many` case). Rotation is unaffected: a forked child isn't in the index yet,
-        // so this never fires for it.
+        // Enforce 1:1 context -> track; move if already on another track.
         if let Some(old) = self.track_of(context_id)
             && old != track_id
         {
@@ -591,17 +412,12 @@ impl BeatScheduler {
                 let _ = db.lock().delete_attachment(old.as_str(), context_id);
             }
         }
-        // Read the attaching context's committed high-water ONCE — both seeds below
-        // use it, and reading it before the track-create means a read failure aborts
-        // BEFORE we insert a half-created (track-without-attachment) state.
+        // Read max_tick before mutating state so a DB error leaves nothing half-created.
         let ctx_from_log = self
             .documents
             .max_tick(context_id)
             .map_err(|e| format!("beat: attach {context_id}: reading max committed tick: {e}"))?
             .unwrap_or(Tick::ZERO);
-        // Create the track's live clock domain on first attach, seeding its playhead
-        // from the track's DURABLE history (the persisted `tracks` row ∪ the lane's
-        // committed blocks via the attaching context), never the context alone.
         if !self.tracks.contains_key(&track_id) {
             let persisted = match self.documents.db() {
                 Some(db) => db.lock().get_track(track_id.as_str()).map_err(|e| {
@@ -615,14 +431,7 @@ impl BeatScheduler {
             let persisted_playhead = persisted.as_ref().and_then(|t| t.playhead_tick);
             let persisted_score = persisted.as_ref().and_then(|t| t.score_context_id);
             let seed = ctx_from_log.max(persisted_playhead.map(Tick::new).unwrap_or(Tick::ZERO));
-            // The clock lives on the TRACK, so a restart must recover it from the
-            // durable `tracks` row — NOT from the attaching context's `policy` DTO
-            // (which defaults to 120 BPM). `set_tempo` persists `period_ms` precisely
-            // so the saved tempo survives; reverting to the DTO here would silently
-            // discard it on the first re-attach (gemini-pro Stage-3 SEV-1). The DTO
-            // `policy` is the seed ONLY for a genuinely fresh track (no persisted row).
-            // `period_ms`/`beats_per_phrase` are validated non-zero/non-negative on
-            // read (`get_track`), so this can't resurrect a corrupt clock.
+            // Recover persisted clock/tempo on restart; `policy` only seeds a brand-new track.
             let active_policy = match persisted.as_ref() {
                 Some(t) => BeatPolicy {
                     period: Duration::from_millis(t.period_ms),
@@ -630,24 +439,13 @@ impl BeatScheduler {
                 },
                 None => policy,
             };
-            // Reconstruct the clock SOURCE from the persisted `clock_kind` — a track slaved to MIDI
-            // must re-arm as that driver, not silently revert to the system clock.
-            // `from_persisted` restores "system" and "modeled" and fails loud on any
-            // other value. A fresh track defaults to the system clock.
-            // Computed BEFORE any side effect (the score-context mint below) so a
-            // corrupt clock_kind fails the attach clean, with no half-created state.
             let active_clock = match persisted.as_ref() {
                 Some(t) => ClockSourceKind::from_persisted(&t.clock_kind, active_policy.period)?,
                 None => ClockSourceKind::system(active_policy.period),
             };
             let score_context = self.ensure_score_context(&track_id, persisted_score)?;
-            // Arm the TRACK's timeline once, at creation — the clock + open future +
-            // committed score live here now and never leave when a producer rotates out.
             let tl = self.kernel.arm_track_timeline(track_id.clone(), active_policy.clock(), seed);
-            // Rehydrate the committed log from the score's durable blocks (WI 7b) so
-            // `UseLastGood` survives a restart. The materialize cursor starts PAST these
-            // — they're already materialized — so they're never re-emitted. A fresh
-            // track yields an empty log (UseLastGood→Skip until the first good phrase).
+            // Rehydrate committed ABC cells for `UseLastGood`; cursor starts past them.
             let restored = self.reconstruct_score_cells(score_context, &track_id);
             let restored_n = restored.len();
             tl.lock().rehydrate_committed(restored);
@@ -671,12 +469,7 @@ impl BeatScheduler {
                 },
             );
         }
-        // A context whose committed history sits AHEAD of the track (a restart where
-        // the persisted track playhead lagged the lane's blocks) pulls the track up to
-        // that frontier — both the scheduler's `track.playhead` and the track timeline —
-        // so a thick joining producer isn't frozen behind a stale clock. `seed` already
-        // covered this when the track was first created; this only fires when a LATER
-        // joiner exceeds an existing track.
+        // Pull track playhead forward if a joining context's committed log is ahead.
         let track_playhead = self.tracks[&track_id].playhead;
         if ctx_from_log > track_playhead {
             if let Some(t) = self.tracks.get_mut(&track_id) {
@@ -689,7 +482,6 @@ impl BeatScheduler {
                 }
             }
         }
-        // Register/update the binding (re-attach refreshes the announced attachment).
         let track = self.tracks.get_mut(&track_id).expect("track exists");
         track
             .attached
@@ -697,36 +489,14 @@ impl BeatScheduler {
             .and_modify(|ac| ac.attachment = attachment)
             .or_insert_with(|| AttachedContext::new(attachment));
         self.context_track.insert(context_id, track_id.clone());
-        // Mirror to the DB so a restart can recover the track + binding. Loud but not
-        // fatal: the live state is correct; the cold-start re-arm sweep is deferred.
         let _ = self.persist_track(&track_id);
         let _ = self.persist_attachment(&track_id, context_id);
-
-        // Backstop half of the hydration invariant (docs/chameleon.md; the
-        // fork-side half lives in `kj/fork.rs`): a context that gains a
-        // beat-track attachment must carry a hydration-window policy, or an
-        // at-tempo driver hydrates the full, ever-growing history every turn
-        // until the model's context window overflows — the exact crash-loop
-        // this guards (an unwindowed gemma player hit 70k tokens against a
-        // 32k window, retrying every beat). The create-rc lifecycle normally
-        // sets one at musician-create time, but THIS path (`kj transport
-        // attach` run by hand, or any other manual/API attach) bypasses that
-        // lifecycle entirely — so it's the second birth-site of the same gap.
-        // Hydration policy is opt-in (musicians set their own sliding window
-        // via rc `S30-hydrate.kai`); attaching to a track does not install a
-        // default tail window.
 
         Ok(())
     }
 
-    /// Refuse to attach `context_id` while another live context with the same
-    /// performer is attached to `track_id`. Work, measured cost,
-    /// `KJ_OPEN_WORK` and last-good are keyed by performer, so the two would
-    /// be indistinguishable: one's open work would make the other skip its
-    /// tick. Reads the scheduler's live attachments, not the persisted rows: a
-    /// plain detach keeps the row, and the page turn detaches the predecessor
-    /// before its successor (the same performer) attaches. An archived context
-    /// is not live. A context with no performer is not restricted.
+    /// Refuse if another live (non-archived) context with the same performer is already
+    /// attached to `track_id` (work, cost, and last-good are keyed by performer).
     fn refuse_a_second_context_of_one_performer(&self, track_id: &TrackId, context_id: ContextId) -> Result<(), String> {
         let Some(track) = self.tracks.get(track_id) else {
             return Ok(());
@@ -757,12 +527,7 @@ impl BeatScheduler {
         Ok(())
     }
 
-    /// Mirror a track's clock state into the `tracks` row — the durable copy a
-    /// restart reads to recover the clock domain. Unlike the old per-context persist,
-    /// there is **no playhead-snapshot-before-stop dance**: the playhead lives ON the
-    /// track and never leaves, so the row simply mirrors `track.playhead`. A db-less
-    /// store is a clean no-op (`Ok`); a write failure is loud-but-tolerable (the live
-    /// clock is correct; the cold-start re-arm sweep is deferred anyway).
+    /// Mirror a track's clock state into the `tracks` row.
     fn persist_track(&self, track_id: &TrackId) -> Result<(), String> {
         let Some(track) = self.tracks.get(track_id) else {
             return Ok(()); // unknown track: nothing to mirror
@@ -779,8 +544,6 @@ impl BeatScheduler {
             playhead_tick: Some(track.playhead.get()),
             playing: track.playing,
             score_context_id: Some(track.score_context),
-            // MUTABLE: mirror the live driver's kind so a restart reconstructs the
-            // same clock source. M1 only ever writes "system".
             clock_kind: track.clock.kind_str().to_string(),
         };
         db.lock().upsert_track(&row).map_err(|e| {
@@ -819,62 +582,35 @@ impl BeatScheduler {
         })
     }
 
-    /// Start (or resume) a **track's** clock. Pushes one heap entry one period out;
-    /// the playhead resumes at +1 from where it froze (event-counted — no catch-up).
-    ///
-    /// Bumping the **generation** invalidates any pre-existing heap entry (e.g. the one
-    /// re-pushed by the last beat before a `stop`/`pause`), so a `stop`/`pause` then
-    /// `play` *within one period* beats exactly once: the stale entry is dropped on pop
-    /// (its generation no longer matches), and only this `play`'s fresh entry processes.
+    /// Start or resume a track's clock (`generation` bump invalidates stale heap entries).
     pub fn play(&mut self, track_id: &TrackId, now: Instant) {
         let Some(track) = self.tracks.get_mut(track_id) else {
             log::warn!("beat: play on unknown track {} ignored", track_id.as_str());
             return;
         };
         if track.playing {
-            return; // already running — don't stack heap entries
+            return;
         }
         track.playing = true;
-        track.generation += 1; // invalidate any stale in-flight heap entry
+        track.generation += 1;
         let generation = track.generation;
-        // Ask the CLOCK when to fire, not a bare `now + period`. A SystemClock's
-        // `next_fire` ignores `last` and returns exactly `now + period` — byte-
-        // for-byte today's behavior, unchanged (clock.rs). A ModeledClock instead
-        // phase-locks onto the master's next integer beat: `last` is the track's
-        // stale pre-pause `last_fire_scheduled`, which the clock's own
-        // `from = max(last, now)` guard discards in favor of `now` here — a
-        // resume starts fresh from the actual resume instant, it never tries to
-        // catch up on beats missed while paused/stopped.
+        // Ask the clock for `next_fire` (`ModeledClock` phase-locks onto the master beat;
+        // `from = max(last, now)` ensures resume starts from `now` without catch-up).
         let last = track.last_fire_scheduled;
         let next = track.clock.next_fire(last, now);
         self.heap.push(Reverse((next, track_id.clone(), generation)));
         let _ = self.persist_track(track_id);
     }
 
-    /// Hold a track's clock — the playhead freezes. The stale heap entry is dropped
-    /// on its next pop. Per-attachment OODA arm + rotate cadence are preserved.
-    /// Publish a transport flush directive to every attached sink (docs/midi.md
-    /// "Render is a wire cue"): drop the speculation lead's buffered phrase +
-    /// silence sounding notes, so a stop/pause doesn't play on. Keyed by the
-    /// track's score context.
-    ///
-    /// This is a **contentless directive cue** by design — the mime IS the
-    /// message and the payload is deliberately empty. It rides `RenderCue` (not a
-    /// separate `BlockFlow` variant) so it fans out on the exact plumbing the
-    /// render cues use and the sink dispatches it by mime like any other. Not
-    /// gated on `topic_subscribers` like `publish_render_cues`: it's cheap (no CAS
-    /// read) and a late-attaching sink flushing a queue it hasn't filled is a
-    /// harmless no-op.
+    /// Publish a contentless `RENDER_FLUSH_MIME` cue to drop buffered speculation-lead
+    /// events and silence sounding notes on pause/stop.
     fn publish_render_flush(&self, context_id: ContextId) {
         let cue = kaijutsu_audio::RenderCue {
             mime: kaijutsu_audio::RENDER_FLUSH_MIME.to_string(),
             payload: kaijutsu_audio::CuePayload::Inline(Vec::new()),
             lead: Duration::ZERO,
-            // Unstamped: a flush is dispatch-on-receipt by meaning (drop the
-            // queue NOW), there is nothing to back-date against.
+            // Dispatch on receipt; no track/beat association.
             epoch_ns: 0,
-            // No track/beat association — a flush always dispatches
-            // immediately regardless of a sink's clock mode.
             onset_beat: None,
         };
         self.kernel
@@ -882,20 +618,7 @@ impl BeatScheduler {
             .publish(BlockFlow::RenderCue { context_id, cue });
     }
 
-    /// Hold a track's clock — the playhead freezes, forward-only (a later `play`
-    /// resumes where it froze, no rewind, no missed-beat catch-up). Rotation is
-    /// suspended/remembered (attachments keep their `rotate` cadence) and
-    /// per-attachment OODA arm is untouched (re-arm with `SetOoda`). The
-    /// speculation lead means a sink's device queue holds ~a phrase of FUTURE
-    /// events; the clock stopping won't unschedule them, so a flush cue tells
-    /// every attached wire sink to truncate everything after `now` + silence
-    /// sounding notes — otherwise a hold would play out
-    /// the buffered phrase and leave notes hanging.
-    ///
-    /// `pause` and `stop` are the same clock-domain operation under two
-    /// transport-vocabulary names (MIDI idiom: stop = stop the clock only,
-    /// nothing else resets) — kept as separate public verbs so `kj transport`
-    /// can offer both, sharing this one body so they can't drift apart.
+    /// Freeze the track's clock and flush buffered cues; preserves rotate/OODA state.
     fn hold(&mut self, track_id: &TrackId) {
         let mut flush_ctx = None;
         if let Some(track) = self.tracks.get_mut(track_id) {
@@ -918,12 +641,7 @@ impl BeatScheduler {
         self.hold(track_id);
     }
 
-    /// Set a track's beat period (tempo). Takes effect on the next beat. Routes to
-    /// the clock source (the single source of truth for the period) AND re-slaves
-    /// the armed track `Timeline`'s speculation `TickClock` (WI 2) so the lead can't
-    /// go stale against the new firing period — a sped-up clock would otherwise
-    /// under-lead and wedge the fallback. The new `TickClock` is derived from the
-    /// now-updated live period via `phrasing().clock()`.
+    /// Set a track's beat period and re-slave its armed `Timeline`'s `TickClock`.
     pub fn set_tempo(&mut self, track_id: &TrackId, period: Duration) {
         let new_tick_clock = self.tracks.get_mut(track_id).map(|track| {
             track.clock.set_period(period);
@@ -932,12 +650,6 @@ impl BeatScheduler {
         if let Some(tick_clock) = new_tick_clock {
             match self.kernel.track_timeline(track_id) {
                 Some(tl) => tl.lock().set_clock(tick_clock),
-                // A track in `self.tracks` always has an armed timeline today
-                // (attach arms it on create, detach never disarms). If that ever
-                // stops holding, the firing period would advance while the
-                // speculation TickClock stayed stale — a silent divergence that
-                // under-leads and wedges the fallback. Make it observable rather
-                // than let it pass quietly.
                 None => log::warn!(
                     "beat: set_tempo on {} updated the firing clock but found no armed \
                      timeline to re-slave; speculation lead may be stale",
@@ -945,15 +657,10 @@ impl BeatScheduler {
                 ),
             }
         }
-        // Persist the new tempo so a restart recovers it (not the default).
         let _ = self.persist_track(track_id);
     }
 
-    /// Switch the track's beat driver (`docs/midi.md` M3). The current period
-    /// carries over — a track slaved mid-song keeps its tempo until the first
-    /// reference arrives, and un-slaving freezes the last modeled tempo into
-    /// the system clock. Persisted (`clock_kind` is mutable over a track's
-    /// life); a same-kind set is an idempotent no-op.
+    /// Switch the track's beat driver, carrying over the current period.
     pub fn set_clock(&mut self, track_id: &TrackId, kind: ClockKind) {
         if let Some(track) = self.tracks.get_mut(track_id) {
             let period = track.clock.period();
@@ -977,11 +684,7 @@ impl BeatScheduler {
         let _ = self.persist_track(track_id);
     }
 
-    /// Apply one observer clock reference (M3) to the sender's track.
-    /// Ambient-lenient where `commit_capture` is strict: references flow
-    /// before anyone decides to slave, so an unattached sender or a
-    /// system-clock track drops the reference at debug — only a *stale*
-    /// stamp is loud (it means the pipe is backed up or a clock is skewed).
+    /// Apply an observer clock reference to the sender's track (drops stale >5s stamps).
     fn apply_clock_estimate(
         &mut self,
         context_id: ContextId,
@@ -1054,9 +757,7 @@ impl BeatScheduler {
         let _ = self.persist_attachment(track_id, context_id);
     }
 
-    /// Set (or clear, with `None`) one attached context's self-fork rotate cadence
-    /// (in phrases). A `Some(Cadence { every: 0 })` is treated as `None` — never a
-    /// `% 0`.
+    /// Set (or clear) an attached context's rotate cadence in phrases (`0` -> `None`).
     pub fn set_rotate(
         &mut self,
         track_id: &TrackId,
@@ -1068,35 +769,20 @@ impl BeatScheduler {
         {
             ac.attachment.rotate = every.filter(|c| c.every > 0);
         }
-        // Persist so a restart restores the page-turn cadence.
         let _ = self.persist_attachment(track_id, context_id);
     }
 
-    /// Unbind a context from a track — **LIVE-ONLY**. Removes it from the track's
-    /// attached set + the reverse index, but does NOT delete the persisted
-    /// `attachments` row: the rotate page-turn relies on the child inheriting the
-    /// parent's binding via the fork-copy of that row (automatic in
-    /// `insert_forked_context`), so deleting it here would break inheritance.
-    /// The row is removed only by `delete`.
+    /// Unbind a context from a track in memory only.
     ///
-    /// Detach does NOT touch the TRACK timeline — the clock + score live on
-    /// the track and outlive any producer (continuity is free; that's the whole
-    /// point). The track timeline is dropped only on track teardown (`delete`,
-    /// below — the first and only wired teardown path).
+    /// Keeps the persisted `attachments` row so rotation successors inherit it on
+    /// `insert_forked_context`, and keeps the track timeline alive. Only `delete`
+    /// removes persisted rows and disarms the track.
     pub fn detach(&mut self, track_id: &TrackId, context_id: ContextId) {
         if let Some(track) = self.tracks.get_mut(track_id) {
             track.attached.remove(&context_id);
         }
-        // Persist the track's playhead at the moment a context leaves — most
-        // importantly the rotate-horizon handoff, which is the durable record a
-        // 0-block child re-creating the track inherits across a crash (the beat path
-        // deliberately does NOT persist every beat; detach is rare). Without this a
-        // crash in the rotation gap would re-seed the track from a stale row and
-        // rewind the lane (gemini review 2026-06-29).
+        // Persist playhead on detach so a rotation gap crash doesn't re-seed stale.
         let _ = self.persist_track(track_id);
-        // Keep the reverse index honest: if this context still rides another lane,
-        // point it there; otherwise drop it. (No per-context timeline to disarm
-        // anymore — the score is on the track.)
         let other = self
             .tracks
             .iter()
@@ -1111,68 +797,16 @@ impl BeatScheduler {
         }
     }
 
-    /// Delete a track — a **rename-aside tombstone**, not a hard delete
-    /// (`docs/tracks.md` Transport). The first real track-teardown path: until
-    /// now a track's live `Timeline` was armed on first attach and simply
-    /// outlived every producer forever (`detach`, above, deliberately never
-    /// drops it). In order:
+    /// Tombstone-delete a track (leaves the score context intact as durable history).
     ///
-    /// 1. **Stop the clock** (`stop`): `playing = false`, flush the buffered
-    ///    speculation lead to attached sinks, persist. No sense advancing a
-    ///    track that's about to disappear.
-    /// 2. **Detach every attached context** through the exact same `detach`
-    ///    path `BeatCommand::Detach` uses — so playhead persistence and the
-    ///    reverse-index cleanup match byte-for-byte — AND delete each
-    ///    context's persisted `attachments` row. That row-delete is the one
-    ///    thing plain `detach` deliberately skips (rotation needs it to survive
-    ///    for fork-inheritance); a `delete` is permanent, so there is no future
-    ///    re-attach to inherit it for, and it's the same "move to a new track"
-    ///    idiom `attach` already uses when a context switches lanes.
-    ///    `tombstone_track` (step 3) refuses loudly if this is ever skipped —
-    ///    a dangling attachment row would point at a name that no longer
-    ///    resolves.
-    /// 3. **Tombstone the persisted row** (`tombstone_track`): rename aside +
-    ///    stamp `deleted_at`, atomically. The **score context is left
-    ///    untouched** — it's the durable recovery payload — and recovery is
-    ///    sqlite-only by decision (the one-line `UPDATE` is documented on `kj
-    ///    transport delete`'s long help and in `docs/tracks.md`). Attaching
-    ///    `--track <name>` again after a delete finds nothing under that name
-    ///    and creates a genuinely fresh track + score (§5, `docs/tracks.md`).
-    /// 4. **Tear down the live `Timeline`** (`disarm_track_timeline`): drops
-    ///    the open future + committed cell log. Safe — the durable recovery
-    ///    payload is the score CONTEXT's materialized blocks
-    ///    (`reconstruct_score_cells` rebuilds the committed log from them on a
-    ///    future re-attach), never this in-memory `Timeline`.
-    /// 5. **Drop the in-memory `TrackState`** — this is what hides the track
-    ///    from `snapshot_tracks` (the `listTracks` wire surface): it reads
-    ///    `self.tracks` directly. A stale heap entry for this track
-    ///    self-cleans on its next pop (`fire_due`'s "unknown/removed track"
-    ///    arm already drops it) — no explicit heap surgery needed.
-    ///
-    /// The DB writes (steps 2–3) come BEFORE the in-memory teardown (4–5) on
-    /// purpose: a persist failure leaves the track stopped + detached but
-    /// still *listed*, so the verb can simply be retried — removing it from
-    /// memory first would strand a half-deleted track no verb can reach
-    /// (`delete`'s own existence check would answer "nothing to delete").
-    ///
-    /// Refuses (`Err`, no side effects) when the track doesn't exist — mirrors
-    /// `track_ack`'s loud-refusal style for every other clock-domain command.
-    /// `Ok(Some(tombstone_name))` on success, so `kj transport` can report it.
+    /// Persists the attachment purges and tombstone before tearing down in-memory
+    /// state so a DB failure leaves the track listed and retryable.
     pub fn delete(&mut self, track_id: &TrackId) -> BeatAck {
         if !self.tracks.contains_key(track_id) {
-            // No live clock domain — but the track may still be a real
-            // persisted row: the cold-start re-arm sweep is deferred
-            // (docs/tracks.md), so a kernel restart leaves every persisted
-            // track without a `TrackState` until something re-attaches.
-            // Deleting exactly such a leftover is this verb's core accident-
-            // cleanup use (found dogfooding: the first live `delete` ran
-            // right after a restart and refused). Purge + tombstone straight
-            // in the DB; there is nothing in memory to tear down.
             return self.delete_cold(track_id);
         }
         self.stop(track_id);
-        // Collect first: `detach` mutates `self.tracks`/`self.context_track`,
-        // so it can't run while a borrow of `track.attached` is still live.
+        // Collect first so `detach` can mutate `self.tracks` / `self.context_track`.
         let attached: Vec<ContextId> = self
             .tracks
             .get(track_id)
@@ -1180,10 +814,6 @@ impl BeatScheduler {
             .unwrap_or_default();
         for ctx in attached {
             self.detach(track_id, ctx);
-            // Permanent delete cleanup `detach` deliberately skips (rotation's
-            // fork-inheritance needs the row to survive a plain detach). A
-            // failure bubbles — never a swallowed warn — so the operator sees
-            // it while the track is still listed and retryable (fn doc).
             if let Some(db) = self.documents.db()
                 && let Err(e) = db.lock().delete_attachment(track_id.as_str(), ctx)
             {
@@ -1194,13 +824,8 @@ impl BeatScheduler {
                 ));
             }
         }
-        // Sweep persisted attachment rows the in-memory walk above can't see:
-        // a context that plain-`detach`ed earlier left its row behind ON
-        // PURPOSE (rotation's fork-inheritance) and is no longer in
-        // `attached`, so the loop never touches it — and `tombstone_track`'s
-        // dangling-row guard would then refuse forever, wedging the verb (a
-        // manual detach-then-delete is a natural flow; found by the verb's
-        // 4th live use). Same query-and-purge the cold path already does.
+        // Also purge persisted rows from earlier plain `detach`es so `tombstone_track`
+        // finds no dangling attachments.
         if let Some(db) = self.documents.db() {
             let db = db.lock();
             let leftovers = db.list_attachments_for_track(track_id.as_str()).map_err(|e| {
@@ -1222,10 +847,9 @@ impl BeatScheduler {
                 })?;
             }
         }
-        // DB tombstone BEFORE the in-memory teardown — see the fn doc's
-        // retryability note.
+        // Tombstone in DB before removing in-memory state.
         let tombstone = match self.documents.db() {
-            None => None, // db-less store (embedded/test): nothing to tombstone.
+            None => None,
             Some(db) => match db.lock().tombstone_track(track_id.as_str()) {
                 Ok(name) => Some(name),
                 Err(e) => {
@@ -1242,14 +866,7 @@ impl BeatScheduler {
         Ok(tombstone)
     }
 
-    /// The cold half of [`Self::delete`]: tombstone a track that has **no live
-    /// clock domain** — a persisted row orphaned by a kernel restart (the
-    /// deferred cold-start re-arm sweep leaves every persisted track without a
-    /// `TrackState` until re-attach). Same permanence as the warm path — purge
-    /// the persisted attachment rows, then tombstone — with no clock/timeline/
-    /// `TrackState` to tear down. Refuses when there is no persisted row either
-    /// (the track genuinely doesn't exist) or on a db-less store (nothing
-    /// persisted anywhere to delete).
+    /// Tombstone a persisted track that has no live `TrackState` (after restart).
     fn delete_cold(&mut self, track_id: &TrackId) -> BeatAck {
         let Some(db) = self.documents.db() else {
             return Err(format!(
@@ -1298,14 +915,9 @@ impl BeatScheduler {
         self.heap.peek().map(|Reverse((t, _, _))| *t)
     }
 
-    /// Beat every **track** due at or before `now`: advance the track one beat, wake
-    /// its attached contexts (materialize + cadence), and re-arm the track's next
-    /// beat. A popped entry is dropped (not re-armed) when its track is stopped/removed
-    /// OR its generation is stale (a `play` re-enlisted the track after this entry was
-    /// pushed — the generation token, so a stop+play within one period beats once).
+    /// Process every track due at or before `now` and re-arm its next beat.
     pub fn fire_due(&mut self, now: Instant) -> BeatOutcome {
         let mut outcome = BeatOutcome::default();
-        // `TrackId` isn't `Copy`, so clone the peeked key (one short String).
         while let Some(Reverse((t, track_id, generation))) = self.heap.peek().cloned() {
             if t > now {
                 break;
@@ -1316,21 +928,16 @@ impl BeatScheduler {
                 .get(&track_id)
                 .map(|tr| (tr.playing, tr.clock.period(), tr.generation))
             else {
-                continue; // unknown/removed track → drop the stale entry
+                continue;
             };
             if !playing {
-                continue; // stopped/paused → drop the stale entry (no re-arm)
+                continue;
             }
             if generation != cur_gen {
-                continue; // a later `play` re-enlisted the track → this entry is stale
+                continue;
             }
-            // How late the actual wakeup is against the grid's deadline `t`. Within
-            // the cap, the grid stays true: `scheduled` is still `t`, so the re-arm
-            // below and every consumer that reads it (render seam, BeatSync epoch)
-            // never see the scheduler's jitter. Beyond the cap the grid has fallen
-            // too far behind to be worth catching up (an unbounded catch-up burst is
-            // its own failure mode) — re-seed at the actual wakeup instead. Missed
-            // beats are missed; that's the metronome's own stance.
+            // Re-seed at `now` if late beyond `GRID_RESEED_AFTER_PERIODS` instead of
+            // bursting to catch up (`docs/time.md`).
             let late = now.saturating_duration_since(t);
             let scheduled = if late > period * GRID_RESEED_AFTER_PERIODS {
                 log::warn!(
@@ -1345,36 +952,12 @@ impl BeatScheduler {
             } else {
                 t
             };
-            // Latch the SCHEDULED fire instant BEFORE processing — this is the
-            // jitter-free reference the render seam schedules off, not the late
-            // actual wakeup `now`. Lateness within the cap
-            // pops the next entry immediately in this SAME while-loop pass (bounded
-            // catch-up); a re-seed pushes past `now` and breaks the loop.
+            // Latch scheduled instant before processing so render cues stay jitter-free.
             if let Some(tr) = self.tracks.get_mut(&track_id) {
                 tr.last_fire_scheduled = scheduled;
             }
             self.process_track(&track_id, &mut outcome, now);
-            // Re-arm the TRACK's next beat under the SAME generation (a normal beat
-            // doesn't bump it), off the SCHEDULED instant (was `now + period` — that
-            // let scheduler lateness accumulate into the grid beat over beat; anchoring
-            // on `scheduled` keeps the grid at exactly `period` from where it should
-            // have fired, so lateness never compounds). Rotation detaches CONTEXTS
-            // inside `process_track`, never the track — the clock keeps running across
-            // a page-turn (continuity is free; the production gap during the child's
-            // boot is absorbed by the speculation lead downstream, docs/tracks.md).
-            //
-            // Ask the CLOCK for the next beat after `scheduled`, not a bare
-            // `scheduled + period`. Passing `scheduled` for BOTH `next_fire` args
-            // exactly reproduces `scheduled + period` for a SystemClock (its
-            // `next_fire` ignores `last` and returns `now + period`, so this is
-            // byte-for-byte the fix above, unchanged for system-clocked tracks).
-            // For a ModeledClock it instead re-derives the next INTEGER MASTER
-            // BEAT from the anchor — self-correcting any residual phase error
-            // every beat rather than compounding it additively. This was dead
-            // code before: the scheduler always used a flat `+period` step
-            // regardless of clock kind, so a `"modeled"` track's MIDI slaving
-            // updated its TEMPO (`apply_clock_estimate` → `set_period`) but never
-            // actually locked its PHASE to the observed master.
+            // Re-arm off `scheduled` via `clock.next_fire` (`ModeledClock` phase-locks).
             if let Some(tr) = self.tracks.get_mut(&track_id) {
                 let next = tr.clock.next_fire(scheduled, scheduled);
                 self.heap.push(Reverse((next, track_id, cur_gen)));
@@ -1383,23 +966,11 @@ impl BeatScheduler {
         outcome
     }
 
-    /// Beat one track: advance its playhead once (event-counted), latch the beat's
-    /// shared wall-clock epoch, then for EACH attached context slew its Timeline to
-    /// the track playhead, materialize whatever committed, and answer the cadence
-    /// questions. A context at a rotate horizon is detached synchronously this beat
-    /// (the clock keeps running). Called only for a playing track — `fire_due` is
-    /// the single caller, and `now` is its actual-wakeup `Instant` (NOT the
-    /// SCHEDULED one; that's `last_fire_scheduled`, already latched by the caller).
+    /// Advance `track_id` one beat, materialize committed score cells, and evaluate
+    /// attached context cadences (detaching rotating contexts after the loop).
     fn process_track(&mut self, track_id: &TrackId, outcome: &mut BeatOutcome, now: Instant) {
-        // Latch the beat's wall-clock epoch ONCE so every context woken this beat
-        // sees the identical `KJ_EPOCH_NS` (the cross-context join key) — never a
-        // per-context `now()` that would differ by microseconds. The epoch is the
-        // SCHEDULED instant's wallclock, not this read's: back-date the raw
-        // `SystemTime::now()` reading by how late the actual wakeup (`now`) is
-        // against `last_fire_scheduled` (already latched by `fire_due` before this
-        // call). This keeps `KJ_EPOCH_NS` deterministic per beat — consumers see it
-        // at most `wake-lateness` earlier than the old jittery-actual-wakeup stamp,
-        // never later (docs/tracks.md `KJ_EPOCH_NS` row).
+        // Back-date SystemTime to the scheduled beat instant so every context sees
+        // the same deterministic `KJ_EPOCH_NS`.
         let wall_now_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -1410,7 +981,6 @@ impl BeatScheduler {
             .map(|tr| now.saturating_duration_since(tr.last_fire_scheduled))
             .unwrap_or_default();
         let epoch_ns = wall_now_ns.saturating_sub(scheduled_lateness.as_nanos() as u64);
-        // Phase 1: advance the track once (the brief &mut tracks borrow).
         let (beat_count, playhead, policy, attached_ids) = {
             let Some(track) = self.tracks.get_mut(track_id) else {
                 return;
@@ -1422,23 +992,9 @@ impl BeatScheduler {
             (track.beat_count, track.playhead, track.phrasing(), ids)
         };
         kaijutsu_telemetry::record_beat_fired(track_id.as_str());
-        // Phase 2: per attached context — materialize, then answer the cadence. No
-        // &mut tracks borrow is held across `materialize_one` (it re-borrows briefly).
         let mut to_detach: Vec<ContextId> = Vec::new();
-        // Materialize the track's newly-committed score ONCE this beat (gemini: hoist
-        // out of the per-context loop, or N attached contexts would re-emit each cell),
-        // then drain the track's failure ledger to each producer. The score is the
-        // track's; the cadence below is per-context.
+        // Materialize once per track (before per-context loop).
         self.materialize_track(track_id, playhead);
-        // Emit a beat reference for the app's continuous timebase (the metronome
-        // phasor) at a LOW rate while the clock rolls — NOT every beat. The
-        // phasor free-runs at the reference tempo between references and only
-        // gently slews toward each one; a reference every beat would make it
-        // chase the kernel's per-beat scheduler jitter and oscillate (audible
-        // wobble). So anchor promptly on the first beat, then correct every
-        // `BEAT_SYNC_EVERY` (drift is ~0 on one machine, so this stays locked;
-        // it also cuts the wire chatter). The click is the sink's opt-in
-        // (docs/midi.md "The relative-lead timebase, analyzed").
         if beat_count == 1 || beat_count % BEAT_SYNC_EVERY == 0 {
             self.publish_beat_sync(track_id, playhead);
         }
@@ -1453,10 +1009,6 @@ impl BeatScheduler {
                 continue;
             };
             outcome.fired.push(ctx);
-            // Rotate horizon: a phrase boundary whose phrase index is a multiple of
-            // the cadence. NOT gated on `ooda_armed` — a paused-OODA player still owes
-            // its page-turn. A rotating context retires this beat (detached below) and
-            // does NOT also fire ooda/phrase.
             let phrase_due = policy.is_phrase_boundary(beat_count);
             let phrase = beat_count.checked_div(policy.beats_per_phrase).unwrap_or(0);
             let rotate_due = phrase_due
@@ -1470,12 +1022,7 @@ impl BeatScheduler {
             if phrase_due {
                 outcome.phrase_due.push(ctx);
             }
-            // OODA wake: gated on the arm (it drives token spend) and the
-            // per-attachment wakeup divisor (subsumes the old `ooda_every`).
             if att.ooda_armed && att.wakeup.is_due(beat_count) {
-                // Bump the per-attachment monotonic pulse (`KJ_PULSE`, the reliable
-                // ordering key) on the wake — once per THIS attachment's wakeup, so a
-                // sibling waking on other beats can't skip its sequence.
                 if let Some(ac) = self
                     .tracks
                     .get_mut(track_id)
@@ -1486,11 +1033,7 @@ impl BeatScheduler {
                 outcome.ooda_due.push(ctx);
             }
         }
-        // Synchronous detach of rotating contexts — AFTER the iteration so we never
-        // mutate `attached` while iterating it. The clock never pauses across the
-        // handoff: this is the GAP, never the OVERLAP (never two producers; a few
-        // producerless beats while the child boots, covered downstream by the
-        // speculation lead — docs/tracks.md "Rotation handoff").
+        // Detach rotating contexts after iteration (clock keeps running across the handoff).
         for ctx in to_detach {
             self.detach(track_id, ctx);
         }
@@ -1516,20 +1059,8 @@ impl BeatScheduler {
         None
     }
 
-    /// Land a captured-MIDI batch (`docs/midi.md` M2) as ONE data-only block in
-    /// the score context of the track `context_id` is attached to.
-    ///
-    /// Synchronous compute-and-reply like `apply_command` (no awaits). The
-    /// batch is parsed loud (a bad batch is a refusal, never a silent drop),
-    /// annotated with the quantization anchor (`ext.quantize`) so every
-    /// event's grid residual stays derivable from the record forever, and
-    /// inserted ephemeral (a durable score record, not a conversation turn —
-    /// same hydration-silent stance as materialized score blocks). Captured
-    /// events are *past*-stamped, so they bypass the speculation timeline and
-    /// its no-backdating write barrier entirely: this is an observation log
-    /// landing beside the score, not a cell crossing it. Invisible by design
-    /// to `heard_json` and `reconstruct_score_cells` (both filter
-    /// `ContentType::Abc`) — score first, perception later.
+    /// Record a captured-MIDI batch as an ephemeral block in the attached track's
+    /// score context (`ext.quantize` stores the grid anchor).
     fn commit_capture(
         &mut self,
         context_id: ContextId,
@@ -1539,13 +1070,6 @@ impl BeatScheduler {
         let mut batch = kaijutsu_audio::CaptureBatch::parse(&payload)
             .map_err(|e| format!("capture batch rejected: {e}"))?;
 
-        // Exactly one track may claim the capture context. Zero is the
-        // not-attached refusal. More than one is structurally impossible —
-        // `attach` enforces the 1:1 `context_track` reverse index by MOVING a
-        // re-attached context — so the multi-claim branch below is a
-        // defensive invariant guard (loud refusal, never a HashMap coin flip
-        // over which grid quantizes), same stance as materialize's
-        // non-concrete-cell bail.
         let mut claims = self
             .tracks
             .iter()
@@ -1571,15 +1095,7 @@ impl BeatScheduler {
         }
         drop(claims);
 
-        // Quantize against the track's live anchor: the last beat latched
-        // (playhead, last_epoch_ns) as a (tick, wallclock) pair and 1 tick ==
-        // 1 beat (STEP). Before the first beat, or while stopped/paused, there
-        // is no rolling grid — the whole batch lands at the frozen playhead
-        // (ties at a tick are structurally allowed) and the events' raw
-        // epochs stay the only time truth. The anchor is recorded on the
-        // record itself so consumers (the M3 drift model, a future deriver)
-        // can recompute every event's exact grid residual without us storing
-        // per-event ticks.
+        // Quantize against `(playhead, last_epoch_ns)` when rolling; otherwise freeze at playhead.
         let period_ns = period.as_nanos() as i64;
         let rolling = playing && anchor_ns > 0 && period_ns > 0;
         let window_tick = if rolling {
@@ -1666,9 +1182,7 @@ impl BeatScheduler {
                     t.cursor = cursor;
                     t.materialize_failures = 0; // a clean beat clears the poison count
                 }
-                // Publish a wire RenderCue for every cell that just crossed the
-                // write barrier (docs/midi.md "Render is a wire cue"). No-op (and
-                // no CAS reads) when nothing crossed this beat.
+                // Publish wire RenderCue for cells that crossed the write barrier.
                 self.publish_render_cues(track_id, hw_before, cursor.high_water, playhead);
             }
             Err(e) => {
@@ -1758,20 +1272,8 @@ impl BeatScheduler {
         }
     }
 
-    /// Publish a wire `RenderCue` for every cell that crossed the write barrier
-    /// this beat (`[hw_before, hw_after)` in the track's committed log) to the
-    /// track's score context (docs/midi.md "Render is a wire cue"): any attached
-    /// app sink renders it, a track with no sink just makes no sound.
-    /// **Mime-agnostic** (docs/pcm.md R3, 2026-07-16 — was ABC-hardwired): each
-    /// cue carries the cell's own mime plus its **pre-resolved** source bytes
-    /// inline (so a sink never re-hits CAS for the *symbolic* content — a clip
-    /// record's `media` stays a CAS ref the sink resolves) and a `lead` — the
-    /// near-future local instant translated to a duration from now. Committed
-    /// cells are symbolic by construction ("bytes never ride the track"), so
-    /// inlining is safe; sinks dispatch by mime and ignore what isn't theirs.
-    /// Cheap exit (no CAS reads) when nothing crossed this beat. The materialize
-    /// crossing already stored every crossed cell's source bytes in durable CAS,
-    /// so a single `retrieve` per cell here resolves the content once.
+    /// Publish a mime-agnostic wire `RenderCue` (with inlined symbolic bytes and
+    /// relative `lead`) for each newly committed cell when a sink is subscribed.
     fn publish_render_cues(
         &mut self,
         track_id: &TrackId,
@@ -1780,23 +1282,14 @@ impl BeatScheduler {
         playhead: Tick,
     ) {
         if hw_after <= hw_before {
-            return; // nothing crossed this beat
+            return;
         }
-        // Sink-dependent by design (docs/midi.md "Render is a wire cue"): with no
-        // subscriber on the render-cue topic (a headless kernel, no app/edge sink
-        // attached) there is nobody to render, so skip the CAS reads + cue build
-        // entirely. The score is still durable — `materialize_committed` wrote the
-        // blocks into the score context separately; only the ephemeral render is
-        // gated here. (Attach a sink later and replay.)
         if self.kernel.block_flows().topic_subscribers("block.render_cue") == 0 {
             return;
         }
         let Some(timeline) = self.kernel.track_timeline(track_id) else {
             return;
         };
-        // Snapshot the newly-crossed cells' content refs + start ticks under the
-        // lock; resolve the bytes afterwards (the lock is for the committed slice,
-        // not the CAS read).
         let crossed: Vec<(ContentRef, Tick)> = {
             let g = timeline.lock();
             let committed = g.committed();
@@ -1804,16 +1297,10 @@ impl BeatScheduler {
                 .filter_map(|i| committed.get(i))
                 .filter_map(|cell| match &cell.body {
                     Body::Concrete(cref) => Some((cref.clone(), cell.span.start)),
-                    // A committed cell is always concrete (timeline invariant); a
-                    // non-concrete one would already have failed materialize above.
                     Body::Deferred(_) => None,
                 })
                 .collect()
         };
-        // The jitter-free reference + the live period: `at = scheduled fire instant
-        // + (cell.start − playhead) beats × period`. Cells commit AHEAD of the
-        // playhead (the speculation lead), so the offset is ≥ 0 → `at` is in the
-        // near future; clamp at 0 so a render is NEVER scheduled into the past.
         let Some((period, base, score_ctx)) = self
             .tracks
             .get(track_id)
@@ -1822,14 +1309,6 @@ impl BeatScheduler {
             return;
         };
         let cas = self.kernel.cas().clone();
-        // (mime, source bytes, fire instant, onset tick) per crossed cell —
-        // mime-agnostic: the cell's own mime rides the cue and the sink
-        // dispatches on it. No UTF-8 gate here anymore (that was the
-        // ABC-only generation): the wire payload is bytes, and a
-        // text-consuming sink (midi.rs) does its own from_utf8 with a loud
-        // warn. `start` (the cell's committed Tick) rides through to stamp
-        // `onset_beat` below — 1 tick == 1 beat, see `publish_beat_sync`'s
-        // doc comment.
         let mut rendered: Vec<(String, Vec<u8>, Instant, Tick)> = Vec::with_capacity(crossed.len());
         for (cref, start) in crossed {
             let bytes = match cas.retrieve(&cref.hash) {
@@ -1858,16 +1337,8 @@ impl BeatScheduler {
         if rendered.is_empty() {
             return;
         }
-        // Publish a wire `RenderCue` per crossed cell to every attached sink
-        // (the app renders ABC to MIDI, clips to samples). `lead` is relative —
-        // `at` is a near-future local instant on the speculation lead, so `at −
-        // now` is the transfer + schedule budget the sink re-anchors at
-        // `receipt + lead`. `now`/`now_epoch_ns` are ONE paired read shared by
-        // the whole batch (not re-read per cue) so every cue this beat carries
-        // the identical emission stamp — the sink's `backdate_events` folds
-        // `epoch_ns` against its own receipt to kill the per-cue
-        // transfer-latency jump that used to walk the render out of phase with
-        // the click (phase-align Slice 2).
+        // Share one `(now, now_epoch_ns)` read across the batch so the sink's
+        // back-dating cancels per-cue transfer latency jitter.
         let now = Instant::now();
         let now_epoch_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1888,21 +1359,7 @@ impl BeatScheduler {
         }
     }
 
-    /// Publish a low-rate `BeatSync` reference for the app's continuous timebase
-    /// (docs/midi.md "The relative-lead timebase, analyzed") once per beat while
-    /// the track's clock rolls. The sink's phasor slews toward it and clicks the
-    /// beats between; the beat coordinate is the playhead (1 tick == 1 beat) and
-    /// the tempo is `1 / period`. Sink-dependent + gated like
-    /// [`publish_render_cues`](Self::publish_render_cues): with no subscriber on
-    /// `block.beat_sync` (a headless kernel, no sink attached) this emits nothing.
-    ///
-    /// Stamps `epoch_ns` from `last_epoch_ns` — the wallclock this beat's
-    /// [`process_track`](Self::process_track) latched, BEFORE this call, so it is
-    /// never 0 by the time a beat is publishable. Since Slice 1 this is the beat's
-    /// SCHEDULED wallclock (back-dated by however late the actual wakeup ran), not
-    /// the jittery actual-wakeup one — the grid re-arms off the same scheduled
-    /// instant (`fire_due`), so the epoch a phasor locks onto is deterministic per
-    /// beat instead of carrying the scheduler's own jitter into the wire.
+    /// Publish a low-rate `BeatSync` reference using the beat's back-dated `last_epoch_ns`.
     fn publish_beat_sync(&self, track_id: &TrackId, playhead: Tick) {
         if self.kernel.block_flows().topic_subscribers("block.beat_sync") == 0 {
             return;
@@ -2095,16 +1552,9 @@ impl BeatScheduler {
                 .into_iter()
                 .collect();
         vars.insert("KJ_TRACK".into(), track_id.as_str().into());
-        // KJ_PHRASE_BEATS: the length of one phrase window in beats — the amount of
-        // music a musician should compose per turn (the schedule lead is one phrase,
-        // so a turn's phrase tiles the next window). The tick rc precomputes bars
-        // from this (kaish math) and hands the model spelled-out fill targets, so the
-        // model never has to do the arithmetic. 0 means "no phrasing" (compose freely).
+        // 0 means "no phrasing".
         vars.insert("KJ_PHRASE_BEATS".to_string(), track.beats_per_phrase.to_string());
-        // KJ_HEARD: the recent committed notation the player composes against — read
-        // from the TRACK's score context now, so it's the real band view (the whole
-        // lane across every producer + rotation), not just this context's own blocks.
-        // A read failure degrades to an empty list (compose from the chart + now-facts).
+        // Read $HEARD from the track's score context; fall back to "[]" on read error.
         let window = TickDelta::new((HEARD_WINDOW_PHRASES * track.beats_per_phrase) as i64);
         let heard = self
             .documents
@@ -2112,9 +1562,6 @@ impl BeatScheduler {
             .map(|blocks| heard_json(&blocks, playhead, window))
             .unwrap_or_else(|_| "[]".to_string());
         vars.insert("KJ_HEARD".to_string(), heard);
-        // The performer is the principal `kj drive --score-at` stamps on its work: the
-        // context row's performer. One timeline lock reads the measured cost and the
-        // open work together.
         let performer = match self.kernel.kernel_db().lock().get_context(ctx) {
             Ok(row) => row.and_then(|row| row.performer),
             Err(error) => {
@@ -2133,14 +1580,7 @@ impl BeatScheduler {
             _ => (None, 0),
         };
         vars.extend(cost_vars(measured, open, &track.phrasing().clock()));
-        // KJ_PULSE: this attachment's monotonic wakeup counter — the ordering key
-        // *within a run* (`KJ_TICK` can repeat/freeze off-beat). It is NOT persisted,
-        // so it resets to 0 on a kernel restart (like an uptime counter); that is
-        // consistent with the context's conversation being re-hydrated fresh on
-        // restart, so a model never carries a stale pulse across the boundary.
-        // Cross-restart durability is deferred with the cold-start re-arm sweep.
-        // KJ_EPOCH_NS: the beat's shared wall-clock instant, identical for every
-        // context woken on this beat (the human "when" + the cross-context join key).
+        // KJ_PULSE is process-local (resets on restart alongside re-hydrated conversation).
         vars.insert("KJ_PULSE".to_string(), ac.attachment.pulse.to_string());
         vars.insert("KJ_EPOCH_NS".to_string(), track.last_epoch_ns.to_string());
         vars
@@ -2152,12 +1592,7 @@ impl BeatScheduler {
         let Some(dispatcher) = self.dispatcher.clone() else {
             return;
         };
-        // Reserve before `admit_context` mints its `ContextAdmission`
-        // (`docs/resource-admission.md`, rule 1: `beat::fire_lifecycle`'s
-        // work is a named hazard). `reserve_runtime_slot` never waits, so
-        // this stays synchronous for the clock thread (rule 2/6); a refusal
-        // is logged and the tick is skipped, same as any other refused
-        // admission here.
+        // Reserve runtime slot before `admit_context`; synchronous and non-blocking.
         let slot = match self.kernel.reserve_runtime_slot() {
             Ok(slot) => slot,
             Err(error) => {
@@ -2178,39 +1613,19 @@ impl BeatScheduler {
         }
     }
 
-    /// Fire the `tick` rc verb — the OODA hook (`kj drive`). Its kaish only
-    /// admits a turn to the kernel worker and returns before inference ends.
     fn fire_tick(&self, ctx: ContextId) {
         self.fire_lifecycle(ctx, "tick");
     }
 
-    /// Fire the `rotate` rc verb — the page turn (`docs/chameleon.md`). Called for a
-    /// context the scheduler has ALREADY `detach`ed this beat (the synchronous detach
-    /// in `process_track`), so the script's `kj context rotate` runs with the
-    /// predecessor already off the track; the successor's `create` rc attaches it.
-    /// The TRACK's clock keeps running across the handoff (the gap is covered by the
-    /// speculation lead). Absent rc scripts → no-op.
+    /// Fire `rotate` after `process_track` has already detached `ctx`.
     fn fire_rotate(&self, ctx: ContextId) {
         self.fire_lifecycle(ctx, "rotate");
     }
 
-    /// Apply one transport command and report the truthful outcome — `Ok(())`
-    /// when it landed on an armed context, `Err(reason)` when it was a no-op so
-    /// the `kj transport` verb can say so instead of blind-claiming success.
-    /// `Arm` creates the entry (always `Ok`); `Disarm` is idempotent (`Ok`); the
-    /// rest require the context to be armed.
-    ///
-    /// Keep this synchronous and nonblocking. Rc runs on the kernel runtime
-    /// and may await the command's reply; the clock loop must keep serving
-    /// transport requests and pulse deadlines while that work is pending.
+    /// Apply one transport command synchronously (nonblocking; rc runs on the kernel runtime).
     fn apply_command(&mut self, command: BeatCommand) -> BeatAck {
         match command {
             BeatCommand::Attach { track, context_id, attachment, policy } => {
-                // A DB-read failure in `attach` bubbles to the BeatAck so `kj
-                // transport` (and the rc `&&` chain) sees a loud failure, never a
-                // silent poisoned (rewound) timeline reported as success. The
-                // attachment carries wakeup/rotate/ooda, so there is no separate
-                // cadence-restore step (attach persists the binding itself).
                 self.attach(track, context_id, attachment, policy).map(|()| None)
             }
             BeatCommand::Detach { track, context_id } => {
@@ -2330,20 +1745,12 @@ impl BeatScheduler {
                             let _ = reply.send(ack);
                         }
                     }
-                    // Read-only track snapshot (the `listTracks` wire surface):
-                    // same synchronous compute-and-reply contract as commands.
                     Some(BeatRequest::Snapshot { reply }) => {
                         let _ = reply.send(self.snapshot_tracks());
                     }
-                    // Captured-MIDI batch commit (`docs/midi.md` M2): same
-                    // synchronous compute-and-reply contract — parse, quantize
-                    // against the track's in-memory anchor, insert, no awaits.
                     Some(BeatRequest::CommitCapture { context_id, payload, played_by, reply }) => {
                         let _ = reply.send(self.commit_capture(context_id, payload, played_by));
                     }
-                    // One clock reference from an edge observer (M3):
-                    // fire-and-forget, applied to the sender's track when its
-                    // clock is modeled.
                     Some(BeatRequest::ClockEstimate { context_id, beat, tempo_bps, epoch_ns, source }) => {
                         self.apply_clock_estimate(context_id, beat, tempo_bps, epoch_ns, &source);
                     }
@@ -2470,8 +1877,6 @@ mod tests {
         assert_eq!(arr[2]["abc"], "C2");
     }
 
-    /// The window drops notation older than `now - window`, and MIDI siblings
-    /// (non-Abc) never enter — `$HEARD` is notation-pure.
     #[test]
     fn heard_json_excludes_old_and_non_notation() {
         let midi_sibling = BlockSnapshotBuilder::new(
@@ -2524,11 +1929,6 @@ mod tests {
         pairs.into_iter().collect()
     }
 
-    /// The transport heartbeat reports the present-tense now-facts: playhead
-    /// tick, phrases elapsed, and tempo in whole BPM. These are what a player
-    /// composes its next phrase against; `$HEARD` is deliberately absent (a pull,
-    /// not a pushed var — see `transport_vars` docs). Keys are `KJ_`-prefixed
-    /// (the kernel-injection convention from `docs/tracks.md`).
     #[test]
     fn transport_vars_report_now_facts() {
         // musician_default: 500 ms/beat (= 120 BPM), 32 beats/phrase (8 bars).
@@ -2538,12 +1938,8 @@ mod tests {
         assert_eq!(m["KJ_TEMPO"], "120", "500 ms/beat rounds to 120 BPM");
     }
 
-    /// A faster tempo and a mid-phrase playhead: tick is exact, phrase floors,
-    /// BPM rounds. Guards the formatting against off-by-one phrase math.
     #[test]
     fn transport_vars_floor_phrase_and_round_bpm() {
-        // `ooda_every` is gone — it moved onto `Attachment::wakeup`. `BeatPolicy`
-        // is now purely track-level musical knobs (period + beats_per_phrase).
         let policy = BeatPolicy {
             period: Duration::from_millis(300), // 200 BPM
             beats_per_phrase: 16,
@@ -2741,10 +2137,6 @@ mod tests {
         attach(&mut sched, first).expect("an archived context of the performer does not block");
     }
 
-    /// The poison-cell retry budget: the bridge retries the SAME failing cell up to
-    /// the budget, then skips it (loudly) so a swallowed materialize error can never
-    /// become a silent infinite retry loop (design §7 / the F1 blocker fix). Pins
-    /// the boundary exactly.
     #[test]
     fn poison_action_retries_within_budget_then_skips() {
         // The first `BUDGET - 1` consecutive failures stay in Retry (leave the
@@ -2884,13 +2276,7 @@ mod tests {
         }
     }
 
-    /// Stage-2 marker setup: arm `track`'s timeline with the marker clock
-    /// (commit_margin 0 so a cell commits exactly when the playhead reaches its tick)
-    /// and seed `count` marker cells. `arm_track_timeline` is idempotent, so a
-    /// following `attach` (which would arm with `policy.clock()`, commit_margin 1)
-    /// keeps THIS clock. Call after the `track` id is known and BEFORE `attach`. The
-    /// score lives on the track now, so materialized markers land in the score context
-    /// (`sched.score_context(track)`), not the producing context.
+    /// Arm `track` with commit_margin=0 and `count` marker cells (call before `attach`).
     fn arm_track_with_markers(kernel: &Kernel, track: &TrackId, count: i64) {
         let tl = kernel.arm_track_timeline(
             track.clone(),
@@ -2904,9 +2290,6 @@ mod tests {
         }
     }
 
-    /// A 1-second beat policy with a large phrase length (phrase boundaries never
-    /// fire in the span of these tests). `ooda_every` is now on the `Attachment`
-    /// — use `slow_attachment()` alongside this policy.
     fn slow_policy() -> BeatPolicy {
         BeatPolicy {
             period: Duration::from_secs(1),
@@ -2914,10 +2297,6 @@ mod tests {
         }
     }
 
-    /// A matching attachment for `slow_policy()`: wakeup cadence so large that
-    /// OODA never fires in the span of these tests (subsumes the old `ooda_every:
-    /// 1_000_000`). OODA is armed so tests that check it still work; a test that
-    /// explicitly wants OODA off calls `set_ooda` separately.
     fn slow_attachment() -> Attachment {
         Attachment {
             wakeup: Cadence::new(1_000_000),
@@ -3005,11 +2384,6 @@ mod tests {
         batch.to_json_bytes().unwrap()
     }
 
-    /// `commit_capture` (docs/midi.md M2): a batch from an attached capture
-    /// context lands ONE data-only block in the track's score context —
-    /// frozen-playhead tick while stopped, ephemeral, capture mime, annotated
-    /// with the quantization anchor — and stays invisible to the notation
-    /// consumers (`heard_json`, `reconstruct_score_cells`) by design.
     #[tokio::test]
     async fn commit_capture_lands_annotated_block_in_score_context() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
@@ -3122,12 +2496,6 @@ mod tests {
         assert!(documents.block_snapshots(score).unwrap().is_empty());
     }
 
-    /// Multi-track attach is impossible by construction — `attach` enforces
-    /// the 1:1 `context_track` reverse index by MOVING a re-attached context
-    /// to the new track. Capture follows the move: the batch lands on the
-    /// NEW track's score context, and the old track receives nothing. (The
-    /// multi-claim refusal inside `commit_capture` stays as a defensive
-    /// guard on that invariant; this pins the invariant itself.)
     #[tokio::test]
     async fn commit_capture_follows_a_reattach_move() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
@@ -3222,13 +2590,6 @@ mod tests {
         assert_eq!(sched.snapshot_tracks()[0].period, Duration::from_secs(1));
     }
 
-    /// A ModeledClock's `next_fire` phase-locks each beat onto the master's
-    /// integer-beat grid (clock.rs) — but `play` and `fire_due`'s re-arm used
-    /// to bypass it entirely, re-arming every track (system OR modeled) with a
-    /// flat `+period` step off `now`/`scheduled`. That left a `"modeled"` track
-    /// indistinguishable from a system-clocked one: MIDI slaving updated the
-    /// TEMPO (`apply_clock_estimate` → `set_period`) but never actually locked
-    /// the PHASE. Both call sites now delegate to `clock.next_fire`.
     #[tokio::test]
     async fn modeled_clock_play_and_rearm_land_on_the_masters_grid() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
@@ -3316,12 +2677,6 @@ mod tests {
         assert!(out.fired.is_empty(), "detached → context no longer fires");
     }
 
-    // ── Slice 1 (phase-align): the scheduled grid ───────────────────────────
-
-    /// `fire_due` re-arms off the SCHEDULED fire instant, not the late actual
-    /// wakeup: a beat due at `base+1s` fired 300ms late (`base+1.3s`, within the
-    /// catch-up cap) must re-arm at `base+2s`, never `base+2.3s` — otherwise
-    /// scheduler lateness would compound into the grid beat over beat.
     #[tokio::test]
     async fn grid_rearm_anchors_on_scheduled_not_actual_wakeup() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
@@ -3438,11 +2793,6 @@ mod tests {
         );
     }
 
-    /// 5c-2 core: when a committed ABC cell crosses the write barrier, the
-    /// materialize crossing publishes a wire `RenderCue{ text/vnd.abc }` — keyed
-    /// by the track's score context, carrying the resolved ABC inline. This is the
-    /// path the app MIDI sink consumes; it replaced the deleted in-process
-    /// `AlsaMidiOut` emit, so it needs its own regression guard.
     #[tokio::test]
     async fn crossing_an_abc_cell_publishes_a_render_cue() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
@@ -3544,12 +2894,6 @@ mod tests {
         }
     }
 
-    /// R3 core: the materialize crossing is mime-agnostic — a committed CLIP
-    /// cell publishes a wire `RenderCue{ application/vnd.kaijutsu.clip+json }`
-    /// with the record riding inline (the *media* stays CAS — the sink resolves
-    /// it), exactly as an ABC cell does. This is the lift of the old
-    /// `cref.mime != ABC_MIME → skip` filter; the app clip renderer (R1)
-    /// consumes what this publishes.
     #[tokio::test]
     async fn crossing_a_clip_cell_publishes_a_render_cue() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
@@ -3617,11 +2961,6 @@ mod tests {
         }
     }
 
-    /// 5c-2 flush: `stop` (and `pause`) publish a contentless `RENDER_FLUSH_MIME`
-    /// cue keyed by the track's score context, so every wire sink drops its
-    /// buffered phrase + silences — the wire twin of the deleted in-process
-    /// `flush_scheduled_after`. Unlike the render cue this fires even for a track
-    /// that never played (a bare `attach` then `stop`).
     #[tokio::test]
     async fn stop_publishes_a_render_flush_cue() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
@@ -3651,12 +2990,6 @@ mod tests {
         }
     }
 
-    /// The metronome substrate (slice 3): while a track's clock rolls, each beat
-    /// auto-emits a `BeatSync` reference keyed by the score context — the beat
-    /// coordinate is the playhead (1 tick == 1 beat) and the tempo is `1/period`.
-    /// This feeds the app's continuous timebase (the phasor); the audible click is
-    /// the sink's opt-in. Emitted independent of whether any cell crossed (a bare
-    /// rolling clock still ticks), and gated on a subscriber like the render cue.
     #[tokio::test]
     async fn a_rolling_clock_emits_beat_sync_references() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
@@ -4100,9 +3433,7 @@ mod tests {
             "the track clock never pauses across a rotation page-turn"
         );
 
-        // Beat 3+: the parent was detached → it never fires again. No stray
-        // ticks could leak between the rotate decision and a (now unnecessary)
-        // async disarm, because there is no async disarm.
+        // Beat 3+: detached parent does not tick again.
         let b3 = sched.fire_due(base + Duration::from_secs(3));
         assert!(b3.fired.is_empty(), "retired parent does not tick again");
     }
@@ -4172,13 +3503,11 @@ mod tests {
 
         for i in 1..=4 {
             let out = sched.fire_due(base + Duration::from_secs(i));
-            assert!(out.rotate_due.is_empty(), "no rotate cadence → never rotate (beat {i})");
+            assert!(out.rotate_due.is_empty(), "unset rotate cadence must not rotate (beat {i})");
             assert_eq!(out.fired, vec![ctx], "keeps ticking (beat {i})");
         }
     }
 
-    /// Insert a player-authored Model/Text ABC block and return its id. The
-    /// shape the turn stream produces: `Role::Model`, no track, a real author.
     fn insert_player_abc(
         documents: &SharedBlockStore,
         ctx: ContextId,
@@ -4201,13 +3530,6 @@ mod tests {
             .unwrap()
     }
 
-
-
-    /// T20 (design §8 Phase 6) — arming seeds the playhead from the document's
-    /// max committed tick, so musical time stays globally monotone per context
-    /// across restarts. Pre-existing blocks carry ticks to T; arming positions
-    /// the playhead at T; the first beat advances to T+1. Re-arming a LIVE
-    /// timeline must NOT re-seed (seed lands inside `or_insert_with`, virgin-only).
     #[tokio::test]
     async fn arm_seeds_playhead_from_max_committed_tick() {
         use kaijutsu_types::{BlockId, BlockKind, BlockSnapshotBuilder};
@@ -4256,15 +3578,13 @@ mod tests {
             "the first beat advances from the seeded playhead, not from zero"
         );
 
-        // Re-arm of the now-LIVE timeline must NOT re-seed or rewind: the
-        // playhead stays where the beat left it (seed_playhead is virgin-only,
-        // applied inside or_insert_with which never fires on a re-arm).
+        // Re-arm of the live timeline must not re-seed or rewind.
         sched.attach(TrackId::solo(), ctx, slow_attachment(), slow_policy()).unwrap();
         let playhead_after_rearm = sched.track_playhead(&TrackId::solo()).unwrap();
         assert_eq!(
             playhead_after_rearm,
             Tick::new(big_t + 1),
-            "re-arm of a live timeline never re-seeds (or_insert_with is a no-op)"
+            "re-arm of a live timeline must not re-seed"
         );
     }
 
@@ -4478,11 +3798,6 @@ mod tests {
         });
     }
 
-    /// `fire_lifecycle` reserves before `admit_context`
-    /// (`docs/resource-admission.md`, rule 1). With the pool fully admitted
-    /// (`Kernel::fill_runtime_pool_for_test`), that reservation is refused —
-    /// and it never waits (rule 2/6): `fire_tick` is an ordinary synchronous
-    /// call, so returning at all, with no block published, is the proof.
     #[test]
     fn fire_lifecycle_returns_while_the_worker_pool_is_full() {
         run_lifecycle_test(|| async {
@@ -4609,21 +3924,9 @@ mod tests {
         );
     }
 
-    /// The attach-side half of the hydration invariant (docs/chameleon.md; the
-    /// fork-side half lives in `kj/fork.rs`): a context that gains a beat-track
-    /// attachment OUTSIDE the create-rc lifecycle (`kj transport attach` run by
-    /// hand, or any other manual attach) must not be left hydrating its full,
-    /// ever-growing history every turn. Attaching a policy-less, block-bearing
-    /// context installs the shared default window, anchored at the context's
-    /// own tail — the exact crash-loop this guards (an unwindowed gemma player
-    /// hit 70k tokens against a 32k window, retrying every beat).
     #[tokio::test]
     async fn attach_of_context_without_policy_leaves_policy_unset() {
         let (kernel, documents, db, ctx) = db_backed_kernel_and_docs().await;
-        // Give the context at least one block — a real musician always has its
-        // create-turn seed block first, and the guard needs a tail to anchor a
-        // marker on (a blockless context is skipped: nothing to mark, and it
-        // can't be driven anyway).
         let player = PrincipalId::new();
         let tail = insert_player_abc(&documents, ctx, player, "X:1\nT:t\nK:C\nC|\n");
         assert!(
@@ -4644,17 +3947,11 @@ mod tests {
         let _ = tail;
     }
 
-    /// Never override: an operator's explicit `kj context hydrate` (or a
-    /// create-rc window that already ran) must survive a re-attach or restart —
-    /// the backstop only fills an ABSENT policy, it never clobbers one that's
-    /// already there.
     #[tokio::test]
     async fn attach_does_not_override_existing_policy() {
         let (kernel, documents, db, ctx) = db_backed_kernel_and_docs().await;
         let player = PrincipalId::new();
         let existing_marker = insert_player_abc(&documents, ctx, player, "X:1\nT:t\nK:C\nC|\n");
-        // A pre-existing policy with a deliberately non-default window (7, not
-        // DEFAULT_HYDRATION_WINDOW's 16) so an override would be unmistakable.
         db.lock().set_hydration_policy(ctx, existing_marker, 7).unwrap();
 
         let mut sched = BeatScheduler::new(kernel, documents);
@@ -4668,11 +3965,6 @@ mod tests {
         assert_eq!(marker, existing_marker, "attach must not override an existing policy's marker");
     }
 
-    /// Attaching creates the track's SCORE CONTEXT — a real,
-    /// app-viewable context (so it has a `contexts` row + a document) that is a
-    /// NON-producer (never armed for a turn, not attached, not in the reverse
-    /// index). A "restart" (a fresh scheduler over the same DB) reuses the persisted
-    /// score context rather than minting a second one.
     #[tokio::test]
     async fn attach_mints_a_viewable_nonproducer_score_context_reused_on_restart() {
         let (kernel, documents, db, ctx) = db_backed_kernel_and_docs().await;
@@ -4684,9 +3976,6 @@ mod tests {
             .unwrap();
         let score = sched.tracks.get(&track).expect("track exists").score_context;
 
-        // A real, viewable context: it has a `contexts` row (so `kj context list` /
-        // the app can see it), with no performer, so it runs no turns. The app
-        // finds it through `TrackInfo.score_context_id`.
         let row = db.lock().get_context(score).unwrap().expect("score context has a row");
         assert_eq!(row.performer, None, "a score context has no performer");
         assert_eq!(
@@ -4695,10 +3984,8 @@ mod tests {
             "score context is live (not archived)"
         );
 
-        // It is NOT a producer: no timeline is armed for it, it isn't bound to a
-        // track, and it never appears in the reverse index.
-        assert!(kernel.timeline(score).is_none(), "score context never gets a (producer) timeline");
-        assert!(sched.track_of(score).is_none(), "score context is not itself attached to a track");
+        assert!(kernel.timeline(score).is_none(), "score context has no producer timeline");
+        assert!(sched.track_of(score).is_none(), "score context is not attached to a track");
         assert_ne!(score, ctx, "the score context is distinct from the producing context");
 
         // Restart: a fresh scheduler over the same DB recovers the SAME score context
@@ -4714,10 +4001,6 @@ mod tests {
         );
     }
 
-    /// On a (re-)arm the track's committed log is rehydrated from its
-    /// score context's materialized ABC blocks, so `UseLastGood` survives a restart —
-    /// AND the materialize cursor starts PAST the rehydrated cells so they are never
-    /// re-emitted (no duplicate score, no DuplicateBlock).
     #[tokio::test]
     async fn attach_rehydrates_committed_from_persisted_score() {
         use kaijutsu_types::{BlockId, BlockKind, BlockSnapshotBuilder, Role};
@@ -4790,13 +4073,6 @@ mod tests {
         assert_eq!(abc_blocks, 1, "the rehydrated cell is not re-materialized (cursor past it)");
     }
 
-    /// Continuity across a rotation page-turn WITHOUT a carry: the TRACK owns the
-    /// playhead and persists it in the `tracks` row. A child attaching to a track
-    /// whose durable row carries playhead 512 — but which has no committed blocks of
-    /// its own — seeds the (re-created) track AND its Timeline from the track's
-    /// durable playhead, so musical time continues from 512, not 0. This replaces the
-    /// old per-context `beat_state.playhead_tick` carry: the clock stayed on the
-    /// track, so "copy the number" became "the track never left."
     #[tokio::test]
     async fn attach_continues_from_persisted_track_playhead_no_carry() {
         let (kernel, documents, db, ctx) = db_backed_kernel_and_docs().await;
@@ -4832,11 +4108,6 @@ mod tests {
         );
     }
 
-    /// The persisted track playhead can never *hide* committed musical time: the
-    /// track seed is `max(max_tick, persisted track playhead)`, so a lane with real
-    /// committed history (a cold-restart re-attach) trusts its block log even when a
-    /// stale `tracks` row carries a lower playhead. Guards the `max()` direction (no
-    /// carry; the clock is on the track now).
     #[tokio::test]
     async fn committed_max_tick_wins_over_stale_persisted_track_playhead() {
         use kaijutsu_types::{BlockId, BlockKind, BlockSnapshotBuilder};
@@ -4881,12 +4152,6 @@ mod tests {
         );
     }
 
-    /// A DB read failure during `attach` is FATAL, not a seed-from-zero fallback:
-    /// seeding a rewound playhead onto a virgin timeline would overwrite committed
-    /// history (`DuplicateBlock` cascade). A corrupt `tracks` row (here `period_ms =
-    /// 0`, which `get_track` rejects) must fail the attach loudly and leave NO
-    /// timeline behind — never silently seed from zero (CLAUDE.md
-    /// crash-over-corruption).
     #[tokio::test]
     async fn attach_fails_loud_on_corrupt_track_row_never_seeds_zero() {
         let (kernel, documents, db, ctx) = db_backed_kernel_and_docs().await;
@@ -4918,12 +4183,6 @@ mod tests {
         );
     }
 
-    /// Rotation never pauses the clock and never rewinds: at the rotate horizon the
-    /// scheduler detaches the retiring context synchronously, but the TRACK keeps
-    /// beating (the playhead advances right through the page-turn). Replaces the old
-    /// "persist-before-stop defer" test — there is no persist-before-stop anymore
-    /// (the clock lives on the track and never leaves, so there is no horizon race to
-    /// defer; `docs/tracks.md` "the seed/carry logic collapses").
     #[tokio::test]
     async fn rotate_horizon_detaches_context_but_track_keeps_beating() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
@@ -4967,7 +4226,7 @@ mod tests {
         assert_eq!(
             sched.track_playhead(&track_id),
             Some(Tick::new(3)),
-            "the track's clock never paused across the page-turn (continuity is free)"
+            "the track clock keeps advancing across the page turn"
         );
     }
 
@@ -4997,16 +4256,6 @@ mod tests {
         seqs
     }
 
-    /// T18 (design-chameleon-batch1-f2-notation §16, §11.1) — the post-restart
-    /// seq-lane regression, end-to-end through the scheduler. A restart loads
-    /// persisted beat()-authored blocks at seqs 0..=2 but evaporates the
-    /// MaterializeCursor (it counts this-process materialization only; the durable
-    /// cursor is the block-log seq lane). A FRESH scheduler then arms, plays, and
-    /// commits a beat cell. Materialization must mint the new block PAST the
-    /// persisted seqs (≥ 3) off the beat() lane — never re-mint seq 0 →
-    /// `DuplicateBlock` → the known silent poison-retry loop. The lane seed is
-    /// `observe_seq` on the snapshot inserts (F1's structural fix); this pins it
-    /// holds through the real materialize barrier, not just at the store level.
     #[tokio::test]
     async fn track_lane_seq_seeds_from_block_log_no_duplicate_after_rearm() {
         use kaijutsu_types::BlockKind;
@@ -5038,8 +4287,7 @@ mod tests {
         let errors = snaps.iter().filter(|b| b.kind == BlockKind::Error).count();
         assert_eq!(errors, 0, "materialization after re-arm must not error (no DuplicateBlock)");
 
-        // The materialized marker landed on the beat() lane PAST the persisted
-        // seqs — never re-minting seq 0/1/2.
+        // Materialized marker landed on the beat() lane past persisted seqs 0..=2.
         let materialized = snaps
             .iter()
             .find(|b| b.content == "beat-1")
@@ -5087,13 +4335,6 @@ mod tests {
         }
     }
 
-    /// T21 (design-chameleon-batch1-f2-notation §16, §6, §8) — a resolve failure
-    /// surfaces a visible `BlockKind::Error` block. The engine records a
-    /// `FailureEvent` per erring resolve; the scheduler drains the ledger past a
-    /// `failure_water` cursor each `process_one`, inserting exactly ONE Error block
-    /// per event — so the player reads its own failure next turn (the producer-loop
-    /// principle), and never a duplicate on later beats. Two failing cells →
-    /// exactly two Error blocks across the run; advancing further adds none.
     #[tokio::test]
     async fn resolve_failure_surfaces_error_block() {
         use kaijutsu_types::BlockKind;
@@ -5276,12 +4517,6 @@ mod tests {
         assert_eq!(errors_in(lost_found).len(), 1, "the stuck failure moves exactly once");
     }
 
-    /// Two contexts share ONE track timeline, each
-    /// producing under its own principal. When each one's cell fails, the shared
-    /// failure ledger routes the Error block to the PRODUCING context's conversation
-    /// (matched by `played_by`) — a player reads its OWN failure, never a sibling's.
-    /// This is the one real new mechanism behind the "concurrent producers are free"
-    /// claim (the rest is the existing invariants).
     #[tokio::test]
     async fn two_producers_failures_route_to_their_own_conversations() {
         use kaijutsu_kernel::kernel_db::ContextRow;
@@ -5389,12 +4624,6 @@ mod tests {
         }
     }
 
-    /// Design §6 / issues.md poison-cell entry (remaining clause) — when a poison
-    /// cell exhausts `MATERIALIZE_RETRY_BUDGET`, the bounded skip must surface a
-    /// visible `BlockKind::Error` block, not just drop the cell silently from the
-    /// operator's view after the error logs. A committed-but-underivable ABC cell
-    /// wedges materialization every beat; once the budget is spent the scheduler
-    /// skips it AND emits exactly one Error block (deduped — the skip happens once).
     #[tokio::test]
     async fn poison_cell_skip_surfaces_error_block() {
         use kaijutsu_types::BlockKind;
@@ -5402,13 +4631,10 @@ mod tests {
         let (kernel, documents) = fresh_kernel_and_docs().await;
         let ctx = ContextId::new();
         documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
-        // Anchor block for the Error block (parents to the document tail).
         let player = PrincipalId::new();
         insert_player_abc(&documents, ctx, player, "X:1\nK:C\nCDEF|\n");
 
-        // One cell at tick 1 that COMMITS clean but can never DERIVE (garbage ABC).
-        // Scheduled onto the TRACK timeline (the score lives there); the later
-        // `attach` keeps this commit-margin-0 clock (arm is idempotent).
+        // Cell at tick 1 commits clean but fails to derive (garbage ABC).
         let tl = kernel.arm_track_timeline(
             TrackId::solo(),
             TickClock { ticks_per_sec: 1.0, safety_factor: 1.0, commit_margin: TickDelta::new(0) },
@@ -5476,9 +4702,6 @@ mod tests {
         );
     }
 
-    /// The `at` arithmetic in isolation. A cell starting `n` beats
-    /// ahead of the playhead renders `n × period` after the jitter-free base; a
-    /// cell at or behind the playhead clamps to the base (never the past).
     #[test]
     fn render_instant_offsets_by_lead_and_clamps_at_zero() {
         let base = Instant::now();
@@ -5496,11 +4719,6 @@ mod tests {
 
 
 
-    // ── Stage-1 track-model behaviours (the gemini-review TDD targets) ──────────
-
-    /// One beat that wakes TWO contexts on one track gives them the IDENTICAL
-    /// `KJ_EPOCH_NS` (the cross-context join key — latched ONCE per beat, not
-    /// re-read per context) and the same `KJ_TICK`. Pins the epoch-isolation finding.
     #[tokio::test]
     async fn one_beat_shares_epoch_and_tick_across_woken_contexts() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
@@ -5512,7 +4730,6 @@ mod tests {
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         let base = Instant::now();
         let track_id = TrackId::solo();
-        // Both wake every beat (wakeup 1), OODA armed.
         let att = Attachment { wakeup: Cadence::new(1), rotate: None, ooda_armed: true, pulse: 0 };
         sched.attach(track_id.clone(), a, att, slow_policy()).unwrap();
         sched.attach(track_id.clone(), b, att, slow_policy()).unwrap();
@@ -5539,10 +4756,6 @@ mod tests {
         assert_eq!(env_a.get("KJ_TICK"), env_b.get("KJ_TICK"), "same musical tick");
     }
 
-    /// `KJ_PULSE` counts each attachment's OWN wakeups, not the track's beats: a
-    /// probe (wakeup 1) and a musician (wakeup 2) on one track diverge — after 4
-    /// beats the probe pulsed 4 times, the musician 2. Pins the pulse-isolation
-    /// finding (a sibling waking on other beats can't skip another's sequence).
     #[tokio::test]
     async fn pulse_is_per_attachment_not_per_track_beat() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
@@ -5565,10 +4778,8 @@ mod tests {
         for i in 1..=4 {
             sched.fire_due(base + Duration::from_secs(i));
         }
-        // Probe woke on beats 1,2,3,4 → pulse 4. Musician woke on 2,4 → pulse 2.
         assert_eq!(sched.transport_env(probe).get("KJ_PULSE").unwrap(), "4");
         assert_eq!(sched.transport_env(musician).get("KJ_PULSE").unwrap(), "2");
-        // On beat 4 BOTH woke → they share that beat's epoch + tick.
         assert_eq!(
             sched.transport_env(probe).get("KJ_EPOCH_NS"),
             sched.transport_env(musician).get("KJ_EPOCH_NS"),
@@ -5576,10 +4787,6 @@ mod tests {
         assert_eq!(sched.transport_env(probe).get("KJ_TICK").unwrap(), "4");
     }
 
-    /// A FRESH context attached to an already-running track is seeded at the track's
-    /// CURRENT playhead, so its next beat is exactly ONE step — not a giant catch-up
-    /// from zero through a window it was never alive for. Pins the seed-gap finding
-    /// (the "rotation swaps the binding with zero discontinuity" target).
     #[tokio::test]
     async fn fresh_context_attaches_at_track_playhead_no_catchup() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
@@ -5681,11 +4888,6 @@ mod tests {
         );
     }
 
-    /// `stop` (or `pause`) then `play` WITHIN one beat period beats exactly ONCE: the
-    /// generation token invalidates the pre-stop heap entry (re-pushed by the last
-    /// beat) so it doesn't process alongside `play`'s fresh entry — the double-beat the
-    /// old lazy-drop allowed. Without the token both entries are due at `+2` and the
-    /// track would beat twice.
     #[tokio::test]
     async fn stop_then_play_within_one_period_beats_once() {
         let (kernel, documents) = fresh_kernel_and_docs().await;
@@ -5713,10 +4915,6 @@ mod tests {
         assert_eq!(contents(&documents, score).len(), 2, "playhead advanced once: +beat-2");
     }
 
-    /// A context whose committed history is AHEAD of an already-running (stale) track
-    /// pulls the track's playhead UP to its frontier on attach — so the forward-only
-    /// slew guard never freezes a producing context behind a lagging track (the
-    /// restart "thin attaches first, thick attaches later" wedge gemini flagged).
     #[tokio::test]
     async fn thick_context_attach_bumps_a_lagging_track_playhead() {
         use kaijutsu_types::{BlockId, BlockKind, BlockSnapshotBuilder};
@@ -5780,7 +4978,7 @@ mod tests {
         assert_eq!(
             db.lock().get_track("bass").unwrap().unwrap().playhead_tick,
             Some(0),
-            "the beat path does not persist every beat (by design)"
+            "the beat path does not persist every beat"
         );
         // Detach (the rotation handoff) snapshots the live playhead durably.
         sched.detach(&track, ctx);
@@ -5838,15 +5036,6 @@ mod tests {
         assert!(err.contains("nothing to delete"), "{err}");
     }
 
-    /// `delete` must detach EVERY attached context (collect-then-iterate, since
-    /// `detach` mutates the very map being walked), through the SAME `detach`
-    /// path `BeatCommand::Detach` uses — the persisted playhead handoff matches
-    /// byte for byte — AND permanently purge each context's persisted
-    /// `attachments` row (the one thing a plain `detach` deliberately skips, so
-    /// rotation's fork-inheritance still works; a `delete` has no future
-    /// re-attach to inherit for). Also proves the DB half: the row is RENAMED
-    /// (never hard-deleted, `score_context_id` intact) and hidden from both
-    /// `get_track`(original name) and `list_tracks`.
     #[tokio::test]
     async fn delete_detaches_every_context_purges_attachments_and_tombstones_the_row() {
         let (kernel, documents, db, ctx_a) = db_backed_kernel_and_docs().await;
@@ -5951,13 +5140,6 @@ mod tests {
         assert!(kernel.track_timeline(&track).is_none());
     }
 
-    /// A manual detach-then-delete must succeed (found by the verb's 4th live
-    /// use): plain `detach` deliberately leaves the persisted attachment row
-    /// (rotation's fork-inheritance), so the delete's in-memory walk never
-    /// sees that context — without the persisted-row sweep, `tombstone_track`'s
-    /// dangling-row guard refuses FOREVER (retry can't help: the context is
-    /// gone from `attached` on every attempt). The sweep purges leftovers the
-    /// same way the cold path does.
     #[tokio::test]
     async fn delete_after_a_manual_detach_sweeps_the_leftover_row() {
         let (kernel, documents, db, ctx) = db_backed_kernel_and_docs().await;
@@ -5965,14 +5147,12 @@ mod tests {
         let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
         sched.attach(track.clone(), ctx, slow_attachment(), slow_policy()).unwrap();
 
-        // The natural operator flow: detach first (row survives on purpose)…
         sched.detach(&track, ctx);
         assert!(
             db.lock().get_attachment("bass", ctx).unwrap().is_some(),
             "plain detach leaves the persisted row (rotation inheritance)"
         );
 
-        // …then delete. Must sweep the leftover row and tombstone, not wedge.
         let tombstone = sched
             .delete(&track)
             .expect("delete succeeds after a manual detach")
@@ -5982,13 +5162,6 @@ mod tests {
         assert!(db.lock().get_track("bass").unwrap().is_none());
     }
 
-    /// The COLD delete path (found dogfooding the verb live): the cold-start
-    /// re-arm sweep is deferred, so a kernel restart leaves every persisted
-    /// track with no `TrackState` — and the very first live `delete` ran right
-    /// after a restart and refused with "no clock". A fresh scheduler over the
-    /// same DB (= a restarted kernel) must still tombstone the persisted row
-    /// and purge its persisted attachment rows; a name with no row anywhere
-    /// still refuses.
     #[tokio::test]
     async fn delete_cold_tombstones_a_persisted_row_with_no_live_clock() {
         let (kernel, documents, db, ctx) = db_backed_kernel_and_docs().await;

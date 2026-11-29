@@ -1,40 +1,8 @@
-//! The context change feed — one ordered stream of domain facts per context.
+//! Server half of the per-context ordered change feed (`ContextObserver`).
 //!
-//! Canonical design: `docs/change-feed.md`. This module is the server half.
-//!
-//! # What makes it different from the `BlockEvents` bridge
-//!
-//! `BlockEvents` forwards thirteen separate methods. It used to carry
-//! **serialized text-engine operations** on `onBlockTextOpsBatch`, which meant
-//! a client had to link a text engine to learn what happened; that method was
-//! deleted in the 2026-08-15 wire flag day. This feed carries decisions
-//! instead of encodings: the kernel classified an append or a replace while
-//! it held the mutation lock, and this module forwards that classification
-//! without ever looking at operation bytes.
-//!
-//! Three properties follow, and each is load-bearing:
-//!
-//! - **Batching is native.** A delivery is a list, so a burst of streamed
-//!   tokens is one call. The old surface needed a bespoke `onBlockTextOpsBatch`
-//!   to say the same thing, and it could only batch *one block's* text ops.
-//! - **A mutation stays complete.** All events of one accepted mutation ride
-//!   the same call. Separate mutations can land in separate deliveries.
-//! - **One clock.** The context's `version` replaces both the per-context op
-//!   counter and the per-subscription delivery counter.
-//!
-//! # Ordering
-//!
-//! The block store holds the document guard through durable acceptance and
-//! publication. This bridge preserves that order and ends the feed if a
-//! delivery would move its version backward. FlowBus marks complete publish
-//! groups, so neither the batching window nor the size limit splits a mutation.
-//!
-//! # What must never ride this feed
-//!
-//! Render cues and beat sync. A batching window buys fewer messages with
-//! latency, and `docs/midi.md` ("The one timebase") forbids that trade for
-//! anything on the musical timebase: missed beats are missed, never delayed and
-//! never replayed. They keep the directive path they already have.
+//! Each delivery batches complete FlowBus publish groups under the context's
+//! monotonic `version` clock (so bursts coalesce without splitting mutations).
+//! Render cues and beat sync stay off this batched feed (`docs/time.md`).
 
 use std::time::Duration;
 
@@ -45,28 +13,16 @@ use tokio_util::sync::CancellationToken;
 use crate::kaijutsu_capnp::{context_event, context_observer};
 
 /// How long a delivery stays open once its first event arrives.
-///
-/// Coalesces a token burst into one call. Small enough that a lone edit
-/// still feels immediate.
-///
-/// `pub(crate)` so `rpc.rs`'s `subscribe_ledger_events` can reuse the exact
-/// same latency budget rather than defining a second constant that could
-/// drift from this one — the capnp doc comment on `subscribeLedgerEvents`
-/// names this constant by path.
+/// Shared with `rpc.rs`'s `subscribe_ledger_events`.
 pub(crate) const FEED_BATCH_WINDOW: Duration = Duration::from_millis(4);
 
-/// Target cap on one delivery. Finish a started group before closing it.
+/// Target cap on one delivery (finishes any started group first).
 const FEED_BATCH_MAX: usize = 512;
 
-/// How long the observer has to accept one delivery.
+/// Callback acceptance timeout.
 const FEED_CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Run one context's feed until the connection closes or the subscriber is
-/// terminated for falling behind.
-///
-/// `sub` is a FlowBus subscription; the bus is lossless-or-terminated, so this
-/// loop never silently drops an event — it either delivers it or the
-/// subscription ends and the client is told to resubscribe and refetch.
+/// Forward one context's FlowBus subscription until close or slow-subscriber termination.
 pub(crate) async fn run_context_feed(
     observer: context_observer::Client,
     context_id: ContextId,
@@ -258,10 +214,7 @@ async fn terminate_fault(
     }
 }
 
-/// Tell the observer its feed is over, best effort and briefly.
-///
-/// A client that never implements this still recovers through the ordinary
-/// reconnect path; it just does not learn why.
+/// Best-effort termination notice before dropping a lagging subscriber.
 async fn terminate(
     observer: &context_observer::Client,
     delivered_version: u64,
@@ -292,15 +245,8 @@ async fn terminate(
     }
 }
 
-/// Does this event belong on the change feed?
-///
-/// `TextOps` never does — raw operation bytes are the thing being retired, and
-/// a feed that carried them would defeat its own purpose. `SyncReset` never
-/// does either: oplog compaction is server maintenance, and a client holding
-/// materialized text is not affected by it. `ContextSwitched` is a shell
-/// concern rather than a block change (open question 1 in the design), and the
-/// two timing directives are forbidden from a batched path by the timebase
-/// doctrine.
+/// Exclude oplog internals (`TextOps`, `SyncReset`), shell switching, and
+/// unbatched timing directives (`Cue`, `BeatSync`).
 fn carries(flow: &BlockFlow) -> bool {
     matches!(
         flow,
@@ -623,13 +569,7 @@ mod tests {
         assert_eq!(batch.len(), 2, "timing events never enter the delivery");
     }
 
-    /// The encoder half of the span wire mapping (docs/ansi-and-beyond.md).
-    ///
-    /// `Indexed` and `Rgb` share one `(kind, value)` pair, so a mapping that
-    /// forgot the kind byte — or packed the components in the wrong order —
-    /// would still look plausible for one of them. Read back through the
-    /// generated reader rather than through the client's decoder, so this
-    /// pins what the SERVER put on the wire.
+    /// Pin wire color-kind encoding (`Indexed` vs `Rgb`) through the generated reader.
     #[test]
     fn spans_changed_writes_the_wire_color_encoding() {
         let context_id = ContextId::new();

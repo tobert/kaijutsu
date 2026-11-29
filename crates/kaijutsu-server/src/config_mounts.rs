@@ -1,24 +1,7 @@
-//! Where each `/config` tree comes from on the host.
+//! Host directory resolution for `/config` trees (`docs/rc.md`).
 //!
-//! A `/config` path is a well-known *name*; the directory behind it is a
-//! declaration. `docs/config-namespace.md` is canonical.
-//!
-//! Precedence, highest first:
-//!
-//! ```text
-//! kaijutsu-server --mount /config/rc=/home/amy/src/kaijutsu/assets/defaults/rc
-//! <config-root>/mounts.toml
-//! <config-root>/<name>            # the default: an ordinary subdirectory
-//! ```
-//!
-//! There is no bootstrap cycle: the root arrives from a flag or the default,
-//! and `mounts.toml` inside it only ever names its own siblings.
-//!
-//! **Declare nothing and nothing looks special.** Every tree is a
-//! subdirectory of one host directory and this module is invisible; it earns
-//! its keep the first time a tree diverges — pointing `/config/rc` at a
-//! checkout so an edit is live without a rebuild, or a test pointing a tree at
-//! a tempdir through the same mechanism production uses.
+//! Precedence (highest first): `--mount <tree>=<dir>`, `<config-root>/mounts.toml`,
+//! then `<config-root>/<name>`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -52,11 +35,7 @@ impl ConfigMounts {
         kaish_kernel::xdg_config_home().join("kaijutsu").join("config")
     }
 
-    /// Point one tree at a host directory.
-    ///
-    /// `tree_root` must be one of [`CONFIG_TREES`]; an unknown path is a
-    /// typo in a flag or a config file, and reporting it beats silently
-    /// declaring a mount nothing reads.
+    /// Point one tree in [`CONFIG_TREES`] at a host directory; rejects unknown names.
     pub fn set(&mut self, tree_root: &str, host: impl Into<PathBuf>) -> Result<(), String> {
         let known = CONFIG_TREES
             .into_iter()
@@ -82,14 +61,8 @@ impl ConfigMounts {
         self.set(tree.trim(), dir.trim())
     }
 
-    /// Apply `<root>/mounts.toml` if it exists. Returns how many trees it
-    /// repointed; `Ok(0)` when the file is absent, which is the normal case.
-    /// Its `[workspace]` section, if any, sets [`Self::workspace_rw`] and
-    /// [`Self::workspace_creates`].
-    ///
-    /// A malformed file is an error, never a silent skip: it was written on
-    /// purpose, and booting with mounts the operator did not ask for is worse
-    /// than not booting.
+    /// Apply `<root>/mounts.toml` if present; returns repointed tree count (`Ok(0)` if missing).
+    /// Errors on malformed files rather than skipping.
     pub fn load_declarations(&mut self) -> Result<usize, String> {
         let path = self.root.join("mounts.toml");
         let text = match std::fs::read_to_string(&path) {
@@ -248,16 +221,12 @@ mod tests {
         assert!(!m.is_declared(MIDI_ROOT));
     }
 
-    /// An unknown tree is a typo, and a typo that boots is worse than one
-    /// that does not: a silently-ignored declaration means the kernel reads
-    /// a directory the operator believes it does not.
     #[test]
     fn an_unknown_tree_is_refused_and_names_the_valid_ones() {
         let mut m = ConfigMounts::new("/srv/kj");
         let err = m.set("/config/rcc", "/tmp/x").unwrap_err();
         assert!(err.contains("/config/rcc"), "{err}");
         assert!(err.contains(RC_ROOT), "the error must list what IS valid: {err}");
-        // `/etc/rc` is the pre-melt spelling and must not quietly work.
         assert!(m.set("/etc/rc", "/tmp/x").is_err());
     }
 

@@ -172,11 +172,10 @@ enum RcCommand {
 
 #[derive(Subcommand)]
 enum BlocksCommand {
-    /// Find tool results stored before their calls (the order-key bug fixed
-    /// in 855ace8a) in every conversation, archived ones included, and move
-    /// each damaged turn back into tick order by giving its blocks fresh keys. Reports only, read-only,
-    /// unless --apply; --apply refuses while the service holds the kernel
-    /// lock. Exits nonzero while any result stays before its call.
+    /// Find tool results stored before their calls in every conversation
+    /// (archived ones included) and move damaged turns back into tick order.
+    /// Reports only unless --apply; --apply refuses while the service holds
+    /// the kernel lock. Exits nonzero while any result stays before its call.
     RepairOrder {
         /// Only contexts whose hex id starts with this prefix.
         #[arg(long, value_name = "HEX")]
@@ -251,13 +250,7 @@ struct KjCliArgs {
 }
 
 fn main() -> ExitCode {
-    // The default `#[tokio::main]` runtime sizes worker threads at 2 MiB,
-    // which is too small for the console genesis `create` rc chain that boot
-    // runs on this runtime (`run_server` → `SshServer::run` →
-    // `create_shared_kernel`, `rpc.rs`) — the same class of overflow
-    // `spawn_kaish_thread`'s dedicated threads exist to avoid. Size every
-    // worker thread the same way. `kj` boots the same way boot does, on
-    // this same runtime.
+    // Worker threads need KAISH_RC_THREAD_STACK for the console genesis `create` rc chain.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_name("kaijutsu-server-worker")
         .thread_stack_size(kaijutsu_kernel::KAISH_RC_THREAD_STACK)
@@ -268,11 +261,7 @@ fn main() -> ExitCode {
 }
 
 async fn async_main() -> ExitCode {
-    // Parsed before the logging filter: `kj` (`docs/server-cli.md`) boots the
-    // same kernel the serving default boots, but its whole point is one
-    // verb's answer on stdout, not a running service's narration — so it
-    // defaults quieter (`kaijutsu_server::offline::default_log_directive`)
-    // unless the operator set RUST_LOG explicitly.
+    // Parse before configuring tracing so `kj` defaults to `warn` unless RUST_LOG is set.
     let cli = Cli::parse();
     let is_kj = matches!(cli.command, Some(Command::Kj(_) | Command::Bootstrap(_)));
     let filter = EnvFilter::try_from_default_env()
@@ -347,9 +336,7 @@ async fn run_server(
     rw_mount: Vec<PathBuf>,
     mode: KernelMode,
 ) -> ExitCode {
-    // Resolve the config mounts BEFORE announcing a start. A bad declaration
-    // is a refusal to boot, and saying "Starting..." first would report a
-    // server that came up and died rather than one that never began.
+    // Resolve config mounts before announcing startup.
     let mounts = match into_mounts(config_root, &mount) {
         Ok(m) => m,
         Err(e) => {
@@ -379,20 +366,14 @@ async fn run_server(
     ExitCode::SUCCESS
 }
 
-/// `rc reseed` — write the embedded rc scripts into the rc tree.
-///
-/// This runs against a directory, not a kernel: no server, no context, no
-/// capability, and nothing to approve. That is the point — it is what you run
-/// before starting the kernel, and it cannot be blocked by the kernel it is
-/// about to configure.
+/// Write embedded rc scripts into the rc tree (no kernel boot required).
 fn cmd_rc_reseed(
     force: bool,
     dir: Option<PathBuf>,
     config_root: Option<PathBuf>,
     mount: &[String],
 ) -> ExitCode {
-    // Without `--dir`, reseed the rc tree the server itself would mount from
-    // `--config-root`/`--mount` (`docs/config-namespace.md`).
+    // Without `--dir`, reseed the rc tree resolved from `--config-root`/`--mount`.
     let root = match dir {
         Some(dir) => dir,
         None => match into_mounts(config_root, mount) {
@@ -412,9 +393,7 @@ fn cmd_rc_reseed(
                 r.replaced,
                 r.unchanged
             );
-            // Name what was left alone, never just count it. A tree pointed
-            // at a checkout reports every entry here, which is the signal
-            // that the root is not where you thought it was.
+            // List every diverged path so an unexpected checkout mount is obvious.
             if !r.diverged.is_empty() {
                 println!(
                     "\n{} file(s) differ from their defaults and were left alone:",
@@ -565,10 +544,7 @@ fn cmd_init(as_name: Option<String>, key: Option<String>) -> ExitCode {
     }
 }
 
-/// Bind a public key to an existing character. Never mints: the character's
-/// principal id must already exist in `kernel.db` (`kj character create
-/// <name>`), and this only writes `auth.db`
-/// (`docs/character.md`, "Adding a key binds; it never mints").
+/// Bind a public key to an existing character (`docs/character.md`).
 fn cmd_add_key(key_file: String, character: String, rebind: bool) -> ExitCode {
     // Expand path (handle ~)
     let key_path: PathBuf = shellexpand::tilde(&key_file).as_ref().into();
@@ -592,9 +568,7 @@ fn cmd_add_key(key_file: String, character: String, rebind: bool) -> ExitCode {
 
     let comment = extract_comment(key_data.trim());
 
-    // Resolve the character's name to a principal id — a genuine read-only
-    // connection, so this never contends with a live server's write
-    // connection and works whether or not the service is running.
+    // Open read-only so this works alongside a live server without lock contention.
     let kernel_db_path = default_kernel_db_path();
     let kdb = match KernelDb::open_read_only(&kernel_db_path) {
         Ok(db) => db,
@@ -642,9 +616,6 @@ fn cmd_add_key(key_file: String, character: String, rebind: bool) -> ExitCode {
 
     if let Some(existing) = existing {
         if !rebind {
-            // Never a silent move — name the current binding and point at
-            // the escape hatch (`docs/character.md`, "`add-key` never
-            // rebinds silently").
             let current_name = kdb.get_character(existing.principal_id);
             let current_name = match current_name {
                 Ok(Some(row)) => row.name,
@@ -784,18 +755,8 @@ fn cmd_list_characters() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// One-time upgrade of a pre-melt `auth.db`: harvest its usernames into
-/// `kernel.db` as characters, then drop the columns that held them
-/// (`docs/character.md`, "`auth.db` is a keyring";
-/// `kaijutsu_server::migrate_keyring`). Opens both databases read-write at
-/// their default paths — run this with the service stopped. A no-op,
-/// reported as such, when `auth.db` has already been melted.
-///
-/// Unlike `init`, `add-key`, `list-keys`, and `list-characters` — the direct-
-/// database lockout tools, which stay lock-free so they still work when the
-/// kernel refuses to boot — this writes `kernel.db` read-write, so it takes
-/// the same `KernelLock` `kj` and the service take, refusing at once if
-/// either already holds it.
+/// Upgrade a legacy `auth.db` by migrating usernames into `kernel.db` characters
+/// under `KernelLock` (`docs/character.md`, `kaijutsu_server::migrate_keyring`).
 fn cmd_migrate_keyring() -> ExitCode {
     let data_dir = kernel_data_dir();
     let _lock = match kaijutsu_server::offline::KernelLock::acquire(&data_dir) {
@@ -939,7 +900,7 @@ fn bootstrap_options(args: BootstrapArgs) -> Result<kaijutsu_server::bootstrap::
     })
 }
 
-/// Run one `kj` verb against a stopped kernel (`docs/server-cli.md`).
+/// Run one `kj` verb against a stopped kernel.
 async fn cmd_kj(
     args: KjCliArgs,
     config_root: Option<PathBuf>,

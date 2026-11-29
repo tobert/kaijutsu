@@ -1,7 +1,5 @@
 //! Offline administration: the data-directory lock, and `kaijutsu-server kj`
 //! — running one `kj` verb against a stopped kernel.
-//!
-//! `docs/server-cli.md` is canonical.
 
 use std::fs::{File, OpenOptions};
 use std::os::unix::io::AsRawFd;
@@ -14,29 +12,22 @@ use kaijutsu_types::SessionId;
 use crate::config_mounts::ConfigMounts;
 use crate::rpc::SharedKernel;
 
-/// The data directory [`crate::rpc::create_shared_kernel`] resolves: `data_dir`
-/// when given, else the XDG default. The lock and the kernel boot must agree
-/// on this path, or the lock would guard nothing.
+/// The data directory [`crate::rpc::create_shared_kernel`] resolves (`data_dir` or XDG default).
 pub fn resolve_data_dir(data_dir: Option<&Path>) -> PathBuf {
     data_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(crate::rpc::kernel_data_dir)
 }
 
-/// An exclusive advisory lock on `<data_dir>/kernel.lock`, held for the life
-/// of whichever process acquires it. The serving path (`ssh.rs::run_on_listener_inner`)
-/// and `kj` both take it before opening `kernel.db`, so two kernels never run
-/// rc and own the worker pool over one data directory at once. Released when
-/// this value drops — closing the last open file description on the lock
-/// file releases the `flock`.
+/// Exclusive advisory `flock` on `<data_dir>/kernel.lock`, held until drop so
+/// the server and `kj` cannot open `kernel.db` concurrently.
 pub struct KernelLock {
     _file: File,
     path: PathBuf,
 }
 
 impl KernelLock {
-    /// Take the lock, refusing at once — never blocking — when another
-    /// process already holds it.
+    /// Acquire the lock non-blockingly, failing immediately if already held.
     pub fn acquire(data_dir: &Path) -> Result<Self, String> {
         std::fs::create_dir_all(data_dir)
             .map_err(|e| format!("{}: {e}", data_dir.display()))?;
@@ -94,14 +85,8 @@ pub struct KjRunArgs {
     pub argv: Vec<String>,
 }
 
-/// `kj ledger allow|deny` offline would record a durable answer that nothing
-/// delivers: `run_kj` boots no approval-delivery worker
-/// (`Kernel::start_approval_delivery` is a serving-path step), so the answer
-/// sits undelivered until the next serving boot, where
-/// `approval_resume::recover_unpublished_pairs` retires the ask without ever
-/// running the approved statement. Refuse before boot, the way the running
-/// kernel refuses nothing — asks are answered on the running kernel over
-/// SSH, never offline.
+/// Offline `kj ledger allow|deny` would record an answer with no approval-delivery
+/// worker running, so the next boot would retire it unexecuted; require a live server.
 const LEDGER_ANSWER_REFUSAL: &str =
     "kj ledger allow/deny needs a running kernel — asks are answered on the running kernel \
      over SSH; start the service and answer there.";
@@ -111,10 +96,8 @@ fn refuses_ledger_answer(argv: &[String]) -> bool {
         && matches!(argv.get(1).map(String::as_str), Some("allow") | Some("deny"))
 }
 
-/// Run one `kj` verb against a stopped kernel: take the data-directory lock,
-/// boot the same kernel the service boots (minus serving), dispatch, print,
-/// settle, and report an exit code — `docs/server-cli.md`.
-/// Why a model turn driven offline does not wait on its ask.
+/// Run one `kj` verb against a stopped kernel under the data-directory lock.
+/// Refusal message when an offline `kj` turn hits an approval ask.
 pub(crate) const OFFLINE_HOLD_REFUSAL: &str = "This kernel is running offline for one `kj` command, and nobody can answer an ask until it serves again; nothing ran.";
 
 pub async fn run_kj(args: KjRunArgs) -> ExitCode {
@@ -127,10 +110,7 @@ pub async fn run_kj(args: KjRunArgs) -> ExitCode {
         }
     };
 
-    // `--confirm` is extracted from the verb's own argv, the same way the
-    // kaish `kj` builtin does it (`runtime/kj_builtin.rs`): presence of the
-    // flag IS the confirmation, and the dispatcher never sees it as a
-    // subcommand argument.
+    // Strip `--confirm` from argv here (matching `runtime/kj_builtin.rs`) so the dispatcher doesn't see it.
     let confirmed = kaijutsu_kernel::kj::parse::has_flag(&args.argv, &["--confirm"]);
     let mut argv = args.argv;
     kaijutsu_kernel::kj::parse::strip_flag(&mut argv, &["--confirm"]);
@@ -261,10 +241,7 @@ pub(crate) fn resolve_caller(
     Ok(caller)
 }
 
-/// Print `value` as compact JSON. `serde_json::Value`'s own `Display`
-/// happens to serialize too, but going through `to_string` explicitly is
-/// what keeps a bare `Value::String` printing as a quoted JSON string
-/// (`"bob"`) rather than depending on that coincidence.
+/// Encode as JSON via `serde_json::to_string` so bare strings stay quoted.
 fn print_json(value: serde_json::Value) {
     match serde_json::to_string(&value) {
         Ok(encoded) => println!("{encoded}"),
@@ -301,11 +278,7 @@ async fn dispatch_and_report(
             eprintln!("{message}");
             ExitCode::FAILURE
         }
-        // Verbs go straight to the dispatcher, not through a shell, so kj's
-        // own confirmation gate (`kj/mod.rs::KjResult::Latch`) is the only
-        // gate on this path — the approval ledger's asks never fire here.
-        // Exit 2 matches the kaish `kj` builtin's own convention for the
-        // same case (`runtime/kj_builtin.rs::latch_result`).
+        // Direct dispatcher path uses kj's Latch confirmation; exit 2 matches `kj` builtin.
         KjResult::Latch { command, target, message } => {
             let target_line = if target.is_empty() { String::new() } else { format!("\nTarget: {target}") };
             let hint = format!("kj {} --confirm", argv.join(" "));
@@ -315,15 +288,7 @@ async fn dispatch_and_report(
     }
 }
 
-/// Wait until no turn is admitted anywhere on this kernel.
-///
-/// `shutdown_runtime_worker` cancels the runtime pool's token
-/// (`Kernel::stop_runtime_worker`), and an admitted turn treats that
-/// cancellation as a hard interrupt (`runtime/turn_request.rs`). Calling it
-/// while a turn is still in flight would cut that turn short instead of
-/// letting it conclude — so a verb that admits one, such as `kj drive`,
-/// must not reach `shutdown_runtime_worker` until every admitted turn on
-/// this kernel has finished on its own.
+/// Wait until all admitted turns finish so `shutdown_runtime_worker` does not hard-interrupt them.
 async fn await_turns_drained(shared: &SharedKernel) {
     if shared.kernel.turns_in_flight().is_empty() {
         return;
@@ -334,11 +299,7 @@ async fn await_turns_drained(shared: &SharedKernel) {
     }
 }
 
-/// Stop admission, wait for every admitted turn to finish, and settle: the
-/// same join `ssh.rs::spawn_signal_shutdown` performs on SIGTERM, plus the
-/// wait above. A verb that admits a model turn (`kj drive`) holds this until
-/// the turn ends — that is the offline command's whole "holds until the turn
-/// ends" promise, not just the wire admission the verb itself returns after.
+/// Stop admission, await in-flight turns, shut down the worker, and checkpoint WAL.
 pub(crate) async fn settle(shared: &SharedKernel) -> Result<(), String> {
     shared.shutdown.cancel();
     await_turns_drained(shared).await;
@@ -357,13 +318,7 @@ pub(crate) async fn settle(shared: &SharedKernel) -> Result<(), String> {
     result
 }
 
-/// The `RUST_LOG` directive `kaijutsu-server` falls back to when the
-/// operator did not set one. `kj` boots the same kernel the serving default
-/// boots, but its whole point is one verb's answer on stdout — the serving
-/// default's `info` boot narration (every backend, the drift queue, every
-/// recovered context) buries that answer in noise. Every other subcommand
-/// keeps `info`. `kj`'s own errors always print (`eprintln!`, not
-/// `tracing`), so a quieter default never hides a real failure.
+/// Default `RUST_LOG` directive (`warn` for `kj` so boot logs don't bury stdout; `info` otherwise).
 pub fn default_log_directive(is_kj_subcommand: bool) -> &'static str {
     if is_kj_subcommand { "warn" } else { "info" }
 }
@@ -379,13 +334,8 @@ mod default_log_directive_tests {
     }
 }
 
-/// `kaijutsu-server blocks repair-order`: find tool results stored before
-/// their calls in every conversation document, archived ones included, and
-/// with `apply` move them back into tick order
-/// (`kaijutsu_kernel::order_repair`). Without `apply` it opens `kernel.db`
-/// read-only and only reports. With `apply` it takes the kernel lock first,
-/// so it refuses while the service runs. Returns the number of results still
-/// misordered.
+/// Scan conversation documents for tool results stored before their calls and,
+/// when `apply` is true, re-key them into tick order under `KernelLock`.
 pub fn repair_order(data_dir: &Path, context: Option<&str>, apply: bool) -> Result<usize, String> {
     use kaijutsu_kernel::kernel_db::KernelDb;
     use kaijutsu_types::DocKind;
