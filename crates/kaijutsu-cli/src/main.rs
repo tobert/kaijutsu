@@ -2,21 +2,27 @@
 //! print what it returned, and exit with its exit code.
 //!
 //! ```text
-//! kjc --context verify kj block list --tail 3
-//! kjc --host zorak --context verify sh 'git -C ~/src/kaijutsu log -1 --oneline'
+//! kjc kj block list --tail 3
+//! kjc --session deploy sh 'cd ~/src/kaijutsu && git log -1 --oneline'
+//! kjc --context verify kj whoami
 //! ```
 //!
-//! Both run in the named context, as the principal the SSH key binds, through
-//! the same RPCs every client uses: `executeKj` for a verb, and a shell
-//! submission followed by `kj wait --operation` for a command, so the kernel
-//! does the waiting. Commands author blocks in that context like any other
-//! player's, so name a context kept for this rather than a working seat.
+//! kjc is a portal into the kernel, like a remote shell: a command runs in
+//! the kaijutsu context's working directory, never the caller's. With no
+//! `--context` it binds an agent session (`kj session attach --agent kjc`),
+//! `kjc` unless `--session` names another, so every call lands in one
+//! context that the `kjc` character performs and `gate.toml` can address as
+//! `[character.kjc]`. `--context` runs in an existing context instead.
+//!
+//! Both run as the principal the SSH key binds, through the same RPCs every
+//! client uses: `executeKj` for a verb, and a shell submission followed by
+//! `kj wait --operation` for a command, so the kernel does the waiting.
 
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
-use kaijutsu_client::{ActorHandle, KeyArgs, SshConfig, spawn_actor};
+use kaijutsu_client::{ActorHandle, AttachError, KeyArgs, SessionAttach, SshConfig, spawn_actor};
 use kaijutsu_types::{BlockFilter, BlockKind, ContextId, Status};
 
 #[derive(Parser)]
@@ -37,9 +43,22 @@ struct Cli {
     #[command(flatten)]
     key: KeyArgs,
 
-    /// The context to run in, by label. Commands author blocks there.
-    #[arg(long, short = 'c', env = "KJC_CONTEXT")]
-    context: String,
+    /// Run in this existing context, by label, instead of a session.
+    #[arg(long, short = 'c', env = "KJC_CONTEXT", conflicts_with = "session")]
+    context: Option<String>,
+
+    /// The session to bind; each name has its own context.
+    #[arg(long, short = 's', env = "KJC_SESSION", default_value = AGENT)]
+    session: String,
+
+    /// The character that performs a new session context.
+    #[arg(long, env = "KJC_CHARACTER", default_value = AGENT)]
+    character: String,
+
+    /// The root console a new session context answers to, by label. Needed
+    /// only when the kernel has more than one.
+    #[arg(long, env = "KAIJUTSU_PARENT")]
+    parent: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -47,7 +66,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run one kj verb, e.g. `kjc -c verify kj block list --tail 3`.
+    /// Run one kj verb, e.g. `kjc kj block list --tail 3`.
     Kj {
         /// The verb and its arguments, as at a kj prompt.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
@@ -94,14 +113,37 @@ async fn run(cli: Cli) -> Result<u8> {
     };
     let actor = spawn_actor(config, None, "kjc".to_string(), true);
     connected(&actor, &cli.host, cli.port).await?;
-    let context = actor.resolve_context_label(&cli.context).await
-        .with_context(|| format!("resolve context {:?} on {}:{}", cli.context, cli.host, cli.port))?
-        .ok_or_else(|| anyhow!("no context labeled {:?} on {}:{}; create one with \
-            `kj context create <character> --name {}`", cli.context, cli.host, cli.port, cli.context))?
-        .id;
+    let context = match &cli.context {
+        Some(label) => actor.resolve_context_label(label).await
+            .with_context(|| format!("resolve context {label:?} on {}:{}", cli.host, cli.port))?
+            .ok_or_else(|| anyhow!("no context labeled {label:?} on {}:{}; create one with \
+                `kj context create <character> --name {label}`", cli.host, cli.port))?
+            .id,
+        None => bind_session(&actor, &cli).await?,
+    };
     match cli.command {
         Command::Kj { argv } => run_kj(&actor, context, argv).await,
         Command::Sh { code, timeout } => run_sh(&actor, context, &code, timeout).await,
+    }
+}
+
+/// The agent name kjc binds sessions under, and the default session and
+/// character.
+const AGENT: &str = "kjc";
+
+/// Bind `--session` from the root console and return its context. No
+/// `--cwd`: the context keeps its own directory, whatever the caller's is.
+async fn bind_session(actor: &ActorHandle, cli: &Cli) -> Result<ContextId> {
+    let contexts = actor.list_contexts().await.context("list contexts")?;
+    let parent = kaijutsu_client::choose_parent(cli.parent.as_deref(), &contexts).map_err(|e| anyhow!(e))?;
+    let attach = SessionAttach { agent: AGENT, session: &cli.session, character: Some(&cli.character), ..Default::default() };
+    match actor.attach_session(parent.context_id, &attach).await {
+        Ok(attached) => Ok(attached.context_id),
+        Err(AttachError::Refused(message)) if message.contains(&format!("no character named '{}'", cli.character)) => bail!(
+            "{message}\nmake it once: kjc --context {} kj character create {} --rc mcp",
+            parent.label, cli.character,
+        ),
+        Err(e) => Err(e.into()),
     }
 }
 

@@ -23,12 +23,19 @@ fn start_kernel(key_path: &Path) -> u16 {
 }
 
 fn kjc(port: u16, key: &Path, context: &str, args: &[&str]) -> Output {
+    kjc_with(port, key, &[&["--context", context], args].concat())
+}
+
+/// kjc with no `--context`: it binds a session.
+fn kjc_with(port: u16, key: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_kjc"))
         .args(["--insecure", "--host", "127.0.0.1", "--port", &port.to_string(), "--key-file"])
         .arg(key)
-        .args(["--context", context])
         .args(args)
         .env_remove("KJC_CONTEXT")
+        .env_remove("KJC_SESSION")
+        .env_remove("KJC_CHARACTER")
+        .env_remove("KAIJUTSU_PARENT")
         .env_remove("KAIJUTSU_KEY_FILE")
         .env_remove("KAIJUTSU_KEY_FINGERPRINT")
         .output()
@@ -63,4 +70,40 @@ fn kjc_runs_kj_verbs_and_shell_commands_and_returns_their_exit_codes() {
     let missing = kjc(port, &key, "no-such-context", &["kj", "context", "list"]);
     assert_eq!(missing.status.code(), Some(1));
     assert!(text(&missing.stderr).contains("--name no-such-context"), "{}", text(&missing.stderr));
+}
+
+/// With no `--context`, kjc binds the session `kjc` and every call lands in
+/// its one context, performed by the `kjc` character; `--session` names
+/// another. Falsified by a context per call, by binding without the
+/// character, or by a missing character failing without saying how to make it.
+#[test]
+fn kjc_without_a_context_funnels_into_its_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key");
+    let port = start_kernel(&key);
+    let root = SshServerConfig::EPHEMERAL_ROOT;
+
+    let unmade = kjc_with(port, &key, &["kj", "whoami"]);
+    assert_eq!(unmade.status.code(), Some(1));
+    assert!(text(&unmade.stderr).contains("kj character create kjc"), "{}", text(&unmade.stderr));
+
+    let made = kjc(port, &key, root, &["kj", "character", "create", "kjc", "--rc", "mcp"]);
+    assert!(made.status.success(), "character: {}{}", text(&made.stdout), text(&made.stderr));
+
+    let first = kjc_with(port, &key, &["kj", "whoami"]);
+    assert!(first.status.success(), "{}{}", text(&first.stdout), text(&first.stderr));
+    assert!(text(&first.stdout).contains(" in kjc ("), "{}", text(&first.stdout));
+    assert!(text(&first.stdout).contains("mirrors: kjc/kjc"), "{}", text(&first.stdout));
+    let echoed = kjc_with(port, &key, &["sh", "echo again"]);
+    assert_eq!(text(&echoed.stdout), "again\n", "{}", text(&echoed.stderr));
+    let again = kjc_with(port, &key, &["kj", "whoami"]);
+    assert_eq!(text(&again.stdout), text(&first.stdout), "a second call lands in the same context");
+
+    let named = kjc_with(port, &key, &["--session", "deploy", "kj", "whoami"]);
+    assert!(named.status.success(), "{}", text(&named.stderr));
+    assert!(text(&named.stdout).contains(" in kjc-deploy ("), "{}", text(&named.stdout));
+    assert!(text(&named.stdout).contains("mirrors: kjc/deploy"), "{}", text(&named.stdout));
+
+    let both = kjc_with(port, &key, &["--context", root, "--session", "x", "kj", "whoami"]);
+    assert_eq!(both.status.code(), Some(2), "--context and --session conflict: {}", text(&both.stderr));
 }

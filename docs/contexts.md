@@ -160,8 +160,10 @@ the app. The kernel owns the binding: table `agent_sessions` keys
   a root console, the new context's parent is the person's MCP hub
   (`mcp/<name>`) and its senpai is the console. The gate needs no ask for
   this top-level attach from the lineage root's console. The kernel picks the
-  label (`cc-<cwd basename>-<first 8 of the session id>`); it is for reading,
-  not for finding the session. `--host` and `--cwd` apply to a new context.
+  label: `cc-<cwd basename>-<first 8 of the session id>` with a `--cwd`;
+  without one the id is kept whole (`kjc-deploy`), and a session named for
+  its agent is just the agent (`kjc`). The label is for reading, not for
+  finding the session. `--host` and `--cwd` apply to a new context.
 - **Subagents.** `--subagent <id> [--type <t>]` binds a child context whose
   parent and senpai are the live session's context.
 - **`kj session list|show`** read the bindings. A context is an MCP session
@@ -175,7 +177,15 @@ descriptor `~/.claude/sessions/<parent pid>.json`. A script with no agent host
 names its own: `kaijutsu-mcp --connect --session <name>` binds as agent
 `script`, and the same name binds the same context on the next run
 (`contrib/kjmcp.py`). `kj whoami` names the context and the session it
-mirrors. The bridge caches the
+mirrors.
+
+`kjc` (`crates/kaijutsu-cli`) is a portal for occasional work from outside:
+`kjc kj <verb>` or `kjc sh '<command>'`. With no `--context` it binds the
+session `kjc` (agent `kjc`, or `--session <name>`), so every call lands in one
+context performed by the `kjc` character, which `gate.toml` addresses as
+`[character.kjc]`; make it once with `kj character create kjc --rc mcp`. A
+command runs in the context's working directory, never the caller's:
+`kjc sh 'cd ~/src/foo && cat file'`. The bridge caches the
 binding for its connection; a reconnect after a kernel restart attaches again
 and gets the same context, and each prompt asks again so a context archived
 under a live session is replaced.
