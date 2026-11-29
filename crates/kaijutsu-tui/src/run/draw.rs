@@ -62,11 +62,8 @@ pub(super) fn present(
     Ok(())
 }
 
-/// Fold one `ServerEvent::BeatSync` into `app.beats`, the same
-/// fold/touch/drop routing as the app's `time_well::live::ingest_live_events`
-/// (`docs/tui.md`, "TRACKS + beat"). `now_epoch_ns` is the kernel-domain
-/// wallclock (`ActorHandle::kernel_now_ns`), so the age ladder runs on the
-/// one timebase (`docs/midi.md`, "The one timebase").
+/// Fold one `ServerEvent::BeatSync` into `app.beats` using kernel wallclock
+/// (`ActorHandle::kernel_now_ns`) on the shared timebase.
 pub(super) fn observe_beat_sync(
     app: &mut App,
     context_id: ContextId,
@@ -92,10 +89,8 @@ pub(super) struct Beat {
     pub(super) tempo_bps: f64,
 }
 
-/// Whether the beat timer should be armed at all: a track is playing and
-/// someone is looking. Every [`rearm_beat_wake`] goes through it, so the
-/// refresh round cannot re-arm what a `FocusLost` disarmed
-/// (`docs/tui.md`, "What owning the screen lets us use").
+/// Whether the beat timer should be armed (focused and a track is playing),
+/// preventing refresh rounds from re-arming after `FocusLost`.
 fn beat_wake_armed(app: &App) -> bool {
     app.focused && app.playing_track().is_some()
 }

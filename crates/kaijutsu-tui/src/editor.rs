@@ -1,20 +1,8 @@
-//! The editor screen — the alternate screen's vi occupant.
+//! Full-screen vi surface over a kernel-owned editor session.
 //!
-//! The kernel owns the editor session; this module is a renderer and a key
-//! forwarder, exactly as the Bevy app is (`docs/vi.md`, "App renderer"). Every
-//! key travels to `editor_keys` in the kernel's vi notation, batched on the
-//! editor outbox (`kaijutsu_client::editor_outbox`), and the resulting
-//! [`EditorState`] is what gets drawn. There is no local VimMachine, no mode
-//! detection, and no quit detection: `ZZ`/`ZQ`/`:q` are ordinary keys, and the
-//! kernel answers them with an `EditorClosed` push.
-//!
-//! The editor is one of the full-screen surfaces drawn on the screen the
-//! session already owns (`docs/tui.md`, "The owned screen"); the conversation
-//! comes back when the session ends, redrawn from the context's blocks.
-//!
-//! Pure but for the terminal handle in [`enter`]/[`leave`]: the frame builder
-//! takes a state and a width and returns lines, so a `TestBackend` renders the
-//! same frames a real terminal gets.
+//! Forwards keys in kernel vi notation via `kaijutsu_client::editor_outbox`
+//! and renders the pushed [`EditorState`]; `ZZ`/`ZQ`/`:q` close via `EditorClosed`.
+//! Pure frame building except [`enter`]/[`abandon`]/[`take_screen`].
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,18 +13,10 @@ use ratatui::text::{Line, Span};
 
 use crate::present::Palette;
 
-/// What the owned screen is showing.
-///
-/// The closed set: the conversation — the transcript, the band and whatever
-/// overlay is open — or one of the two vim-shaped surfaces that take the
-/// whole screen. Scrolling the transcript is not one of them: it is the
-/// conversation with the view off its tail (`docs/tui.md`, "Scrolling is
-/// copy mode"). A third *kind* of full-screen surface is a design
-/// conversation, not a patch.
+/// Active screen surface: either conversation or a full-screen surface.
 #[derive(Default)]
 pub enum ScreenMode {
-    /// The transcript, the band and any overlay (`docs/tui.md`,
-    /// "Conversation").
+    /// Transcript, band, and overlays.
     #[default]
     Conversation,
     /// A kernel-owned vi session.
@@ -394,22 +374,13 @@ pub fn parse_open_signal(params: &[u8]) -> Result<EditorOpen, String> {
     })
 }
 
-// ────────────────────────────────────────────────────────────────────────────
-// Screen-mode transitions
-// ────────────────────────────────────────────────────────────────────────────
-//
-// Every transition into and out of a full-screen surface is a pure function on
-// [`App`](crate::app::App) so the whole lifecycle — open, close, session lost,
-// connection lost — is testable without a kernel and without a terminal. The
-// event loop calls these; the terminal follows the state on the next frame.
+// Screen-mode transitions (pure on `App`)
 
 /// Where a key goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyRoute {
-    /// The full-screen surface takes it, whole. The `Ctrl+C` double-tap
-    /// never sees it — the editor is the sanctioned raw key reader
-    /// (`docs/input.md`), so `Ctrl+C` there is vim's interrupt. Only a key
-    /// the `Ctrl+A` prefix claims goes the other way.
+    /// The full-screen surface takes the key, including `Ctrl+C`; only claimed
+    /// `Ctrl+A` prefix chords bypass it.
     FullScreen,
     /// The prefix machine and the compose line.
     Prefix,
@@ -505,13 +476,8 @@ pub fn leave_on_session_lost(app: &mut crate::app::App, notice: &str) -> bool {
     true
 }
 
-/// Does an `editor_keys` failure mean the kernel session is gone?
-///
-/// The kernel answers `editor: no such session N` when the id is not in its
-/// registry, which is exactly what a kernel restart produces: the sessions are
-/// in memory, the persisted kernel id is unchanged, and the reconnect looks
-/// ordinary. Matching that verdict and nothing else keeps a momentary RPC
-/// hiccup from evicting a live editor (`docs/vi.md`, restart staleness).
+/// Match `editor: no such session N` so kernel restarts evict stale sessions
+/// without letting transient RPC errors kill a live editor.
 pub fn is_session_lost(error: &str) -> bool {
     error.contains("no such session")
 }
@@ -521,11 +487,7 @@ pub fn is_session_lost(error: &str) -> bool {
 /// from a place that has no handle to it.
 static ENTERED: AtomicBool = AtomicBool::new(false);
 
-/// Take the alternate screen for the session. Raw mode is already on.
-///
-/// The tui owns the screen from here to the exit: every surface is drawn on
-/// it, and only [`abandon`] gives it back (`docs/tui.md`, "The owned
-/// screen").
+/// Enter the alternate screen (raw mode must already be enabled).
 pub fn take_screen() -> io::Result<()> {
     crossterm::execute!(
         io::stdout(),

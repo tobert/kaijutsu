@@ -13,8 +13,7 @@ use super::state::{LedgerRow, Offer, RedeemedMark, filtered_rows};
 /// `ContextInfo`, the rest from [`kaijutsu_types::AskDetail`]).
 pub struct AskCard<'a> {
     pub request_id: &'a str,
-    /// The ledger `tool` column, e.g. `"shell_write"` — `docs/tui.md` calls
-    /// this the ask's "hook" in the figure; the field it reads is `tool`.
+    /// Ledger `tool` column (rendered as the ask's hook).
     pub hook: &'a str,
     pub context_label: &'a str,
     pub performer: &'a str,
@@ -33,10 +32,8 @@ pub struct AskCard<'a> {
 /// color, so it reads the same with `NO_COLOR`.
 pub const ARMING_KEY_LINE: &str = "  arming… keys still go to the draft";
 
-/// `⚠ ask <id>  <hook>  from <context> (<type>)`, the statement flush-left,
-/// then the key lines — `docs/tui.md`'s Asks figure. The key lines wrap by
-/// width, and a disarmed card keeps the armed card's line count so arming
-/// never moves the transcript.
+/// `⚠ ask <id>  <hook>  from <context> (<type>)`, flush-left statement, and
+/// wrapped key lines (preserving line count while disarmed so arming doesn't jump).
 pub fn render_ask_card(card: &AskCard<'_>, width: u16, palette: &Palette) -> Vec<Line<'static>> {
     let width = usize::from(width.max(1));
     let mut lines = Vec::new();
@@ -121,10 +118,7 @@ fn wrap_items(items: &[String], width: usize) -> Vec<String> {
     rows
 }
 
-/// `LEDGER                          pending 2   answered 7` down through the
-/// PENDING and ANSWERED sections and the key line — `docs/tui.md`'s ledger
-/// figure. `answered {N}` stands in for the figure's `answered today {N}`:
-/// every answered row this call is handed counts, not just today's.
+/// `LEDGER` header, PENDING and ANSWERED sections, and the key-hints line.
 pub fn render_ledger(
     rows: &[LedgerRow],
     filter: &str,
@@ -384,10 +378,7 @@ fn truncate_plain(s: &str, width: usize) -> String {
     clip(s, width)
 }
 
-/// Greedy word wrap over plain text, one style throughout — the asks/ledger
-/// surfaces render flush-left text, never a model's markdown
-/// (`docs/tui.md`, "Surfaces"), so this needs none of `present.rs`'s
-/// per-span wrap machinery.
+/// Greedy plain-text word wrap (flush-left, single style).
 fn wrap_plain(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     if text.is_empty() {

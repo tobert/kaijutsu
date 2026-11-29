@@ -124,21 +124,16 @@ pub(super) async fn on_input(
             }
             ls.frame.dirty = true;
         }
-        // Focus reporting (DECSET 1004). Coming back draws a
-        // frame, so what is on screen is current rather than
-        // whatever was there when focus left; leaving disarms
-        // the beat timer, and `render::strip_animating` stops
-        // the spinner (`docs/tui.md`, "What owning the screen
-        // lets us use").
+        // Focus reporting (DECSET 1004). Refocusing redraws current state;
+        // losing focus disarms the beat timer and `render::strip_animating`
+        // pauses spinner redraws.
         Event::FocusGained => {
             app.focused = true;
             rearm_beat_wake(app, &mut ls.beat);
             ls.frame.dirty = true;
         }
-        // The timer is disarmed rather than left armed and
-        // ignored: a missed onset is missed, never replayed, and
-        // `rearm_beat_wake` above re-anchors on the live phasor
-        // (`docs/midi.md`, "The one timebase").
+        // Disarm rather than ignoring wakes: missed onsets drop, and
+        // `rearm_beat_wake` re-anchors on the live phasor on focus gain.
         Event::FocusLost => {
             app.focused = false;
             ls.beat.wake = None;
@@ -198,9 +193,7 @@ pub(super) async fn on_server_event(
             refresh_boards_after_editor(bridge, app).await;
         }
     }
-    // The picker's tail buffer (`docs/tui.md`, "The picker") is
-    // fed ungated, like the app's `ContextTails` — every context,
-    // not just the ones watched.
+    // Picker tail buffer observes every context, not only watched ones.
     if app.tails.observe(&event, kaijutsu_types::now_millis()) {
         frame.dirty = true;
     }
@@ -246,9 +239,7 @@ pub(super) fn on_ledger_changed(bridge: &KernelBridge, app: &mut App, term_lock:
             spawn_ask_read(bridge, &ls.asks.read_tx, request_id, AskReadFor::Answered);
         }
         raise_card(bridge, app, &ls.asks.read_tx, &mut ls.asks.card_read);
-        // An ask that landed while nobody was looking says so to
-        // the desktop; one that landed in front of the player is
-        // the card on screen (`docs/tui.md`, "Asks").
+        // Notify desktop only when unfocused; focused players get the card.
         let seen = asks::NotifySeen {
             focused: app.focused,
             baseline: fold.baseline,

@@ -397,30 +397,24 @@ pub(super) async fn act(
     width: u16,
 ) -> Result<Acted> {
     let KeyState { keys, interrupt_ladder, ctrl_z_tap } = key_state;
-    // The editor is the sanctioned raw key reader (`docs/input.md`): while a
-    // vi surface has the screen every key belongs to it, `Ctrl+C` included,
-    // except the `Ctrl+A` prefix and its chord ([`Keys::claims`]).
+    // Full-screen vi surfaces own all raw keys except `Ctrl+A` prefix chords (`docs/input.md`).
     if editor::route_key(app, keys.claims(&key)) == editor::KeyRoute::FullScreen {
         act_full_screen(app, key, term_lock);
         return Ok(Acted::Continue);
     }
-    // The ledger view captures its own keys while open — j/k/Esc are never
-    // compose text. The `Ctrl+A` prefix pops over it, as it does over the
-    // picker and the ask card (`docs/tui.md`, "Keys").
+    // The ledger overlay captures non-prefix keys while open.
     if app.ledger_view.is_some() && !keys.claims(&key) {
         asks::ledger_key(app, key);
         return Ok(Acted::Continue);
     }
-    // An ask card owns keys only once it is armed; until then every key
-    // goes where it would with no card up, and pushes arming out
-    // (`docs/tui.md`, "Asks"). A key release is never a keystroke.
+    // An ask card owns keys once armed; until then keys go to the underlying surface
+    // and defer arming. Release events don't arm or extend the timer.
     let card_owns_key = if key.kind == crossterm::event::KeyEventKind::Release {
         app.ask_card_armed()
     } else {
         app.ask_card_takes_key(Instant::now())
     };
-    // An armed ask card keeps its own a/A/d/v/Esc: the card is the more
-    // urgent surface, and the scrolled view waits under it.
+    // An armed ask card keeps its own a/A/d/v/Esc; the scrolled view waits under it.
     if scrolled_takes_key(app, card_owns_key, keys, &key) {
         if scrolled_key(app, &key, term_lock, width) == ScrolledKey::Handled {
             return Ok(Acted::Continue);
@@ -428,9 +422,7 @@ pub(super) async fn act(
         app.snap_transcript();
     }
 
-    // The armed ask card owns a/A/d/v/Esc and holds compose text; a
-    // `Ctrl+A` chord, `Ctrl+C` and `Ctrl+Z` act under it as they would under
-    // no card (`docs/tui.md`, "Asks").
+    // Armed ask card holds compose text while letting `Ctrl+A`/`Ctrl+C`/`Ctrl+Z` through.
     let intent = if card_owns_key {
         match asks::route_under_card(key, keys) {
             asks::CardRoute::Card(card_key) => {
@@ -507,8 +499,7 @@ pub(super) async fn act(
             TailKey::Nothing => {}
             TailKey::LeaveTail(step) => leave_tail(app, width, step),
         },
-        // The first press toggles now; a second inside the window suspends
-        // instead, and the toggle it lands on is kept (`docs/tui.md`, "Keys").
+        // First press toggles now; second within the window suspends.
         Intent::CtrlZ => {
             if ctrl_z_tap.press(Instant::now()) {
                 return Ok(Acted::Suspend);
@@ -582,8 +573,7 @@ pub(super) async fn act(
         Intent::TogglePicker => app.open_picker(kaijutsu_types::now_millis()),
         Intent::ToggleBoards => open_boards(bridge, app).await,
         Intent::ToggleStage => open_stage(bridge, app, feeds).await,
-        // A local view change: no RPC, and a scrolled view stays where the
-        // reader is (`docs/tui.md`, "Folds").
+        // Local view change: keeps a scrolled view in place.
         Intent::ToggleFold => match render::toggle_fold(app, width) {
             Ok(_) => app.clear_notice(),
             Err(why) => app.note(why),
@@ -592,33 +582,21 @@ pub(super) async fn act(
     Ok(Acted::Continue)
 }
 
-/// Whether the scrolled transcript takes `key` as one of copy mode's own.
-///
-/// Off the live tail the transcript owns copy mode's keys, and every other
-/// key snaps it back and is then handled as if typed at the tail
-/// (`docs/tui.md`, "Scrolling is copy mode"). Three kinds of key are never
-/// its: one an armed ask card owns; the `Ctrl+A` prefix and its chord
-/// ([`Keys::claims`]), so a seat switch leaves the reader's place where it
-/// was; and `Ctrl+O` ([`Keys::toggles_fold`]), which folds where the reader
-/// is rather than at the tail.
+/// Whether the scrolled transcript claims `key` for copy mode.
+/// Yields to armed ask cards, `Ctrl+A` prefix/chords, and `Ctrl+O` fold toggle.
 fn scrolled_takes_key(app: &App, card_owns_key: bool, keys: &Keys, key: &crossterm::event::KeyEvent) -> bool {
     app.scrolled().is_some() && !card_owns_key && !keys.claims(key) && !Keys::toggles_fold(key)
 }
 
-/// Whether the scrolled transcript took a key, or handed it back to the tail.
+/// Whether the scrolled transcript handled a key or snapped back to the tail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScrolledKey {
     Handled,
     Snap,
 }
 
-/// Act on one key while the transcript is off the live tail
-/// (`docs/tui.md`, "Scrolling is copy mode").
-///
-/// The motions, the mark and the prompt are `copy.rs`'s; the two acts that
-/// need more than the view are this side's — a search reads the whole
-/// transcript to find its row, and a yank renders the marked rows, writes
-/// them over OSC 52 and yanks them into the draft's vi registers.
+/// Act on one key while the transcript is off the live tail.
+/// Search and OSC 52 / register yanks run here because they need full rendered lines.
 fn scrolled_key(
     app: &mut App,
     key: &crossterm::event::KeyEvent,
@@ -698,10 +676,8 @@ enum TailKey {
     LeaveTail(Step),
 }
 
-/// `Up` at the top edge of the draft scrolls the transcript and `Down` at
-/// the live tail does nothing — one rule for a typed arrow and for the wheel,
-/// which the terminal sends as arrow keys and neither vim nor this client can
-/// tell apart (`docs/tui.md`, "The mouse stays the terminal's").
+/// `Up` at the top edge of the draft scrolls the transcript; `Down` at the
+/// live tail does nothing (handles both typed arrows and wheel-as-arrows uniformly).
 fn tail_key(app: &mut App, key: &crossterm::event::KeyEvent, width: u16) -> TailKey {
     use crossterm::event::KeyCode;
     // The `:` bar keeps `Up` and `Down` for its own history.
@@ -855,10 +831,7 @@ async fn compose_key(
             return Ok(());
         }
         tracing::debug!(context = %ctx.short(), "submitting the draft");
-        // The edge as it stood when Enter was pressed — computed before the
-        // submit call, not after `mark_submitted`, which would read the
-        // view after the kernel has already moved it (`docs/prompts.md`,
-        // "The submit verb").
+        // Capture the edge as it stood before `mark_submitted` / `reset`.
         let edge = app.views.get(&ctx).and_then(|view| view.edge());
         // A person's context runs its draft as shell and starts no turn.
         let is_shell = app.current_info().is_some_and(|info| info.performed_by_person);
@@ -869,11 +842,7 @@ async fn compose_key(
                 app.mark_submitted(block_id);
                 app.compose.reset();
                 app.clear_notice();
-                // The partial turn-liveness signal (`docs/tui.md`, "Ctrl+C
-                // reclaimed"): our own submit is one of the two ways this
-                // client learns a turn started, the other being
-                // `ServerEvent::TurnStarted` (`mark_turn_liveness`). A shell
-                // context's submit runs as shell and starts no turn.
+                // Mark running now; `ServerEvent::TurnStarted` or completion events update it.
                 if !is_shell {
                     app.mark_turn_running(ctx);
                 }
@@ -920,9 +889,7 @@ enum OverOverlay {
     CloseAndRun,
 }
 
-/// The prefix pops over the picker and the ledger (`docs/tui.md`, "Keys").
-/// A chord that leaves for another surface takes the overlay down on the way;
-/// one that only changes the legend or posts a notice leaves it up.
+/// The prefix pops over overlays: closing chords dismiss, legend/notices stay.
 fn chord_over_overlay(intent: &Intent, picker: bool, ledger: bool, boards: bool, stage: bool) -> OverOverlay {
     match intent {
         Intent::Ignored | Intent::LegendChanged | Intent::NotYet(_) | Intent::Unbound(_)
@@ -1232,9 +1199,7 @@ mod tests {
         assert!(scrolled_takes_key(&app, false, &keys, &j), "a motion is the view's");
     }
 
-    /// `Up` at the top edge of the draft scrolls the transcript and `Down`
-    /// at the live tail does nothing — one rule for a typed arrow and for
-    /// the wheel (`docs/tui.md`, "The mouse stays the terminal's").
+    /// `Up` at the top edge of the draft scrolls the transcript; `Down` at the live tail does nothing.
     #[test]
     fn up_scrolls_only_once_the_drafts_cursor_is_on_its_first_line() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1272,10 +1237,7 @@ mod tests {
         assert_eq!(tail_key(&mut app, &up, 20), TailKey::Draft, "a continuation row is the draft's");
         assert_eq!(tail_key(&mut app, &down, 20), TailKey::Nothing, "the last row");
 
-        // `0` is what reaches the first drawn row: the draft's own `Up` is
-        // modalkit's logical-line motion, which has nowhere to go inside one
-        // wrapped line — vim's `k` behaves the same, and `gk` is the motion
-        // that would not (`docs/issues.md`).
+        // `0` reaches the first drawn row (modalkit's `Up` is logical-line).
         app.compose.press(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
         assert!(app.compose.cursor_on_first_row(20), "on the first drawn row now");
         assert_eq!(tail_key(&mut app, &up, 20), TailKey::LeaveTail(Step::Line));

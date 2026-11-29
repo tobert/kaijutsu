@@ -1,13 +1,7 @@
 //! The renderer, generic over `ratatui::Backend`.
 //!
-//! The tui owns the screen for the session (`docs/tui.md`, "The owned
-//! screen"). One frame is the transcript — a view over the current
-//! context's blocks, wrapped at the current width and redrawn every frame —
-//! the band under it, and an overlay between the two while one is open.
-//!
-//! Nothing here reaches the kernel, and the only clock it reads is the one a
-//! caller passes in as `now_millis`. That is what lets a `TestBackend` render
-//! the same frames a real terminal gets.
+//! One frame draws the current context's wrapped transcript, the bottom band,
+//! and any active overlay between them. Pure over passed-in `now_millis`.
 
 use chrono::{Local, TimeZone};
 use kaijutsu_types::{BlockSnapshot, Status};
@@ -34,18 +28,13 @@ pub fn band_rows(app: &App, width: u16) -> u16 {
     BAND_ROWS.saturating_sub(1).saturating_add(u16::try_from(draft).unwrap_or(u16::MAX))
 }
 
-/// The compose region's ceiling: a third of the screen, which it grows
-/// toward a row at a time (`docs/tui.md`, "Compose").
+/// The compose region's ceiling: a third of the screen.
 pub fn third_of_screen(app: &App) -> u16 {
     (app.screen_rows / 3).max(1)
 }
 
 /// Whether the in-flight strip has a running entry or active turn to animate
-/// — the event loop redraws on `inflight::PHASE_MILLIS` only while it does.
-///
-/// Never while the terminal is unfocused: a spinner nobody is looking at is
-/// a redraw per phase step over ssh for no one (`docs/tui.md`, "What owning
-/// the screen lets us use").
+/// — the event loop redraws on `inflight::PHASE_MILLIS` only while focused and active.
 pub fn strip_animating(app: &App) -> bool {
     if !app.focused {
         return false;
@@ -86,10 +75,7 @@ pub fn is_settled(block: &BlockSnapshot) -> bool {
     matches!(block.status, Status::Done | Status::Error)
 }
 
-/// Whether a blank row goes above a block's divider: one row of air between
-/// speakers, and none above the first speaker of a transcript or a copy
-/// buffer, where there is nothing to separate from (`docs/tui.md`,
-/// "Conversation").
+/// Whether a blank row goes above a block's divider (between speakers, not at the start).
 pub fn speaker_gap(show_divider: bool, last_speaker: Option<&str>) -> bool {
     show_divider && last_speaker.is_some()
 }
@@ -193,11 +179,8 @@ fn transcript_plan(app: &App) -> Vec<(BlockSnapshot, BlockPlan)> {
     out
 }
 
-/// The reader's block: the block holding the line the scrolled view rests
-/// on, and `None` on the live tail (`docs/tui.md`, "The reader's block").
-/// The view is settled first, so a key that arrived since the last frame
-/// has moved the reader already. Every act that needs a block asks
-/// [`reader_target`], which asks here.
+/// The block holding the line the scrolled view rests on, or `None` on the live tail.
+/// Settles the view first so every act asking [`reader_target`] sees recent moves.
 pub fn reader_block(app: &mut App, width: u16) -> Option<kaijutsu_types::BlockId> {
     app.scrolled()?;
     let index = row_index(app, width);
@@ -221,8 +204,7 @@ pub fn reader_target(
     kaijutsu_present::reader::target(plan.iter().map(|(b, _)| b), reader, |b| fits(view, b))
 }
 
-/// The block `Ctrl+O` acts on: the reader's block, or the nearest block
-/// above it with a fold worth reaching for (`docs/tui.md`, "Folds").
+/// The block `Ctrl+O` acts on: the reader's block, or the nearest foldable block above it.
 pub fn fold_target(app: &mut App, width: u16) -> Option<kaijutsu_types::BlockId> {
     reader_target(app, width, |view, block| {
         kaijutsu_present::fold::has_fold(block, view.is_collapsed(block))
@@ -577,13 +559,8 @@ fn block_view<'a>(
     }
 }
 
-/// Record the player's edge of context: the block that ended the window,
-/// and how many of its characters were actually drawn — `None` when the
-/// window cropped its tail or the block is folded, because the kernel never
-/// guesses one (`ContextView::edge`, `docs/prompts.md`, "The submit verb").
-///
-/// A frame that drew no transcript row records nothing: what the player last
-/// saw is still what they last saw.
+/// Record the player's edge of context: the ending block and drawn char count
+/// (`None` when cropped or folded). Frames that draw no transcript rows leave it unchanged.
 fn record_edge(app: &mut App, block: kaijutsu_types::BlockId, shown: Option<u64>) {
     let Some(context_id) = app.current else {
         return;
@@ -678,9 +655,8 @@ pub fn band_frame(app: &mut App, width: u16, now_millis: u64, armed: bool) -> Ba
         cursor_row = u16::try_from(usize::from(cursor_row) - start).unwrap_or(0);
     }
 
-    // While `Ctrl+A` is pending the legend takes the compose row, not the
-    // status line: the status line's seat digits are what the player is
-    // about to press, and covering them was the bug Amy hit.
+    // While `Ctrl+A` is pending the legend takes the compose row rather than
+    // covering the status line's seat digits.
     let cursor = if armed {
         lines.push(legend_line(width, &palette));
         None
@@ -1042,23 +1018,8 @@ mod tests {
         text_of(&band_lines(app, width, 0, false))
     }
 
-    /// What a frame over a long context costs — the measurement behind the
-    /// decision not to cap rendered lines (`docs/tui.md`, "The buffer":
-    /// *"a cap on rendered lines per transcript is the first thing to add if
-    /// memory says so"*).
-    ///
-    /// A frame is two passes: [`plan_rows`] touches every block, and the
-    /// window renders only the rows it draws. The plan pass is O(blocks) —
-    /// [`transcript_plan`] clones each block and names its speaker — but the
-    /// wrap cache makes its measurement a render key and a hash lookup, not
-    /// a wrap. Over 5,000 blocks a warm frame is 2.4 ms in release and
-    /// 12.9 ms in debug, against an 80 ms redraw tick that only fires when
-    /// something changed. No cap: it would bound the render pass, which is
-    /// already a screenful, and leave the plan pass — where the cost is —
-    /// exactly as it is.
-    ///
-    /// The bound below is a regression tripwire for a frame that started
-    /// wrapping the whole context again, not the measurement itself.
+    /// Regression bound for warm frame cost over 5,000 blocks: the plan pass is
+    /// O(blocks) using the wrap cache, while rendering only draws one screenful.
     #[test]
     fn a_warm_frame_over_five_thousand_blocks_costs_a_screenful_not_a_context() {
         let (mut app, id) = fixture();
@@ -1171,9 +1132,7 @@ mod tests {
         assert!(text.iter().any(|l| l.contains("still going")), "got {text:?}");
     }
 
-    /// The wrap follows the width: the same block takes more rows at half
-    /// the columns, with no cached line surviving the change
-    /// (`docs/tui.md`, "The buffer").
+    /// Narrowing the width invalidates cached wraps and increases row count.
     #[test]
     fn a_narrower_width_rewraps_the_transcript() {
         let (mut app, id) = fixture();
@@ -1189,9 +1148,7 @@ mod tests {
         assert_eq!(transcript_text(&mut app, 80).len(), wide, "and back again");
     }
 
-    /// Following shows the newest rows; leaving the tail holds the view
-    /// where the reader put it while the block keeps streaming
-    /// (`docs/tui.md`, "Scrolling is copy mode").
+    /// Following shows the newest rows; scrolling off the tail holds the view while streaming.
     #[test]
     fn the_view_follows_the_tail_until_it_is_scrolled() {
         let (mut app, id) = fixture();
@@ -1319,9 +1276,7 @@ mod tests {
         assert_eq!(reversed, vec![4], "the reader entered on the last row: {reversed:?}");
     }
 
-    // ────────────────────────────────────────────────────────────────────
-    // The player's edge (docs/prompts.md, "The submit verb")
-    // ────────────────────────────────────────────────────────────────────
+    // Context edge tracking
 
     /// The edge is the block that ended the window, with the count of
     /// characters actually rendered for it.
@@ -1417,10 +1372,7 @@ mod tests {
         vec![call, result]
     }
 
-    /// A long result that nothing follows yet renders whole: it folds only
-    /// once the next block arrives (`docs/tui.md`, "Folds"). There is no
-    /// cap and no footer — the transcript scrolls, so a `cargo build`'s
-    /// worth of output renders every line.
+    /// A trailing tool result renders whole until the next block arrives and folds it.
     #[test]
     fn a_long_tool_result_renders_whole_until_something_follows_it() {
         let (mut app, id) = fixture();
@@ -1490,9 +1442,6 @@ mod tests {
         let status = rows.last().expect("a status line");
         assert!(status.starts_with("0 kaijutsu*"), "got {status:?}");
         assert!(status.contains("-- NORMAL --"), "the vi mode is the status line's figure: {status:?}");
-        // Tokens over window, the cache share, the age in whole minutes —
-        // no icons, the separator left of the mode (`docs/tui.md`, "Status
-        // line").
         assert!(status.contains("│  -- NORMAL --  1.0/1.0k  91%  1m"), "got {status:?}");
         assert!(!status.contains('▮') && !status.contains('⟳') && !status.contains('⏱'), "got {status:?}");
         assert!(status.ends_with("○ offline"), "got {status:?}");
@@ -1526,10 +1475,7 @@ mod tests {
         }
     }
 
-    /// The strip takes a tool call's body out of the transcript and names it
-    /// on one row instead; a running result's output still streams in the
-    /// transcript; and the band is the same height with or without either
-    /// (`docs/tui.md`, "The in-flight strip").
+    /// Unsettled tool calls show in the one-row strip without growing the bottom band.
     #[test]
     fn an_unsettled_tool_call_is_a_strip_entry_and_the_band_does_not_grow() {
         let (mut app, id) = fixture();
@@ -1581,10 +1527,7 @@ mod tests {
         assert_eq!(text, "─".repeat(40), "an idle strip is a full-width horizontal rule");
     }
 
-    /// A tool call and its result render as one unit: the pair header
-    /// (`─ caller · tool ─ arg ─… stamp`), then the result's body with no
-    /// second divider and no gap; the model's next words get their own
-    /// divider again (`docs/tui.md`, "Conversation").
+    /// A tool call and its result render under a single pair header.
     #[test]
     fn a_tool_pair_renders_under_one_header() {
         let (mut app, id) = fixture();
@@ -1682,8 +1625,7 @@ mod tests {
         );
     }
 
-    /// `:` swaps the compose row for the `:` bar, and the prompt glyph
-    /// swaps with it (`docs/tui.md`, "The `:` line").
+    /// `:` swaps the compose row for the `:` bar and prompt glyph.
     #[test]
     fn the_colon_bar_replaces_the_compose_line() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1741,9 +1683,7 @@ mod tests {
         }
     }
 
-    /// An open ask card is an overlay between the transcript and the band:
-    /// the band's own rows — the draft and the status line — stay
-    /// (`docs/tui.md`, "Asks").
+    /// An open ask card overlays the transcript while keeping the compose and status rows.
     #[test]
     fn an_ask_card_is_an_overlay_over_the_transcript() {
         let (mut app, id) = fixture();
@@ -1766,9 +1706,7 @@ mod tests {
         assert!(text.last().unwrap().starts_with("0 kaijutsu*"), "status line still renders: {text:?}");
     }
 
-    /// The overlay keeps its tail when the screen cannot hold it: the
-    /// key-hints line — the only way to answer a pending ask — is the last
-    /// row it has, never the one that drops (kaibo review, 2026-09-03).
+    /// When an ask statement overflows the overlay, the bottom key-hints row stays visible.
     #[test]
     fn a_long_ask_statement_keeps_the_key_hints_line_last() {
         let (mut app, id) = fixture();
@@ -1862,8 +1800,7 @@ mod tests {
         assert!(transcript_all_lines(&mut app, 80).is_empty());
     }
 
-    /// The ledger view is an overlay too, both sections visible
-    /// (`docs/tui.md`, "The ledger").
+    /// The ledger view overlays the transcript with both sections visible.
     #[test]
     fn the_ledger_view_draws_over_the_transcript() {
         let (mut app, _id) = fixture();
@@ -1894,9 +1831,7 @@ mod tests {
         );
     }
 
-    // ────────────────────────────────────────────────────────────────────
-    // Folds (docs/tui.md, "Folds")
-    // ────────────────────────────────────────────────────────────────────
+    // Folds
 
     fn reasoning(id: ContextId, seq: u64, status: Status, lines: usize) -> BlockSnapshot {
         let body = (0..lines).map(|n| format!("thought {n}")).collect::<Vec<_>>().join("\n");
@@ -2091,9 +2026,7 @@ mod tests {
         assert_eq!(text_of(&drawn), text_of(&transcript_window(&mut app, 80, u16::MAX)));
     }
 
-    /// A folded block's text was not shown, so an edge that ends on one
-    /// carries the block and no count (`docs/prompts.md`, "The submit
-    /// verb").
+    /// A folded tail block records the block id without a char count.
     #[test]
     fn a_folded_tail_block_sends_no_count() {
         let (mut app, id) = fixture();
@@ -2105,9 +2038,7 @@ mod tests {
         assert_eq!(edge.shown, None, "a stub is not the text");
     }
 
-    /// An unfocused terminal shows nobody the spinner, so the loop stops
-    /// redrawing for it (`docs/tui.md`, "What owning the screen lets us
-    /// use": focus reporting pauses the pulse and the spinner).
+    /// An unfocused terminal pauses strip spinner animation.
     #[test]
     fn the_strip_stops_animating_while_the_terminal_is_unfocused() {
         let (mut app, id) = fixture();

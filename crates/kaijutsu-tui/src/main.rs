@@ -88,11 +88,8 @@ struct Cli {
     #[arg(long, num_args = 1..=2, value_names = ["A", "B"])]
     diff: Option<Vec<String>>,
 
-    /// Push the kitty keyboard protocol (`DISAMBIGUATE_ESCAPE_CODES`) with
-    /// the alternate screen: a lone `Esc` arrives unambiguous, and `Ctrl+I`
-    /// no longer reads as `Tab`. Off by default — this
-    /// client never queries the terminal, so support is never probed for,
-    /// only requested. A terminal without the protocol ignores the request.
+    /// Request the kitty keyboard protocol (`DISAMBIGUATE_ESCAPE_CODES`) on
+    /// the alternate screen so lone `Esc` and `Ctrl+I` arrive distinctly.
     #[arg(long)]
     kitty_keyboard: bool,
 

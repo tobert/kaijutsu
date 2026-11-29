@@ -1,11 +1,5 @@
-//! The kernel side of the terminal client — everything that speaks Cap'n Proto.
-//!
-//! Deliberately thin, and deliberately not forked from `kaijutsu-acp`: both
-//! bridges consume `kaijutsu-client`'s `ActorHandle` unchanged. The actor owns
-//! the SSH connection, the reconnect FSM, the liveness ping, and the automatic
-//! re-subscribe on reconnect; nothing here reimplements any of that.
-//!
-//! `docs/tui.md`, "Shape: the ACP bridge minus the protocol".
+//! Kernel RPC bridge over `kaijutsu-client`'s `ActorHandle` (shared with
+//! `kaijutsu-acp` without reimplementing SSH, reconnects, pings, or feeds).
 
 use anyhow::{Context, Result, bail};
 use kaijutsu_client::rpc::KjExecutionResult;
@@ -93,11 +87,9 @@ impl KernelBridge {
         drop(client);
         tracing::info!(kernel = %kernel_id, "bound kernel");
 
-        // `scope_blocks_to_context: false` — kernel-wide block events. One
-        // process is the mux (`docs/tui.md`, ruling 2): several contexts are
-        // watched at once and each needs its own stream, so scoping to a
-        // single joined context would starve every context but the last
-        // joined.
+        // Kernel-wide block events (`scope_blocks_to_context = false`): the TUI
+        // watches multiple contexts simultaneously, and scoping would starve
+        // every context except the last joined.
         let actor = spawn_actor_thread(config, None, tui_peer_instance().to_string(), false)
             .context("spawn RPC actor thread")?;
 
@@ -352,9 +344,8 @@ impl KernelBridge {
             .context("shell execute")
     }
 
-    /// `Ctrl+C`'s escalation ladder (`docs/tui.md`, "Ctrl+C reclaimed").
-    /// `immediate = false` lets the in-flight model call finish before the
-    /// agentic loop stops; `immediate = true` aborts mid-stream.
+    /// `Ctrl+C` escalation (`immediate = false` stops after the current tool call;
+    /// `immediate = true` aborts mid-stream).
     pub async fn interrupt_context(&self, context_id: ContextId, immediate: bool) -> Result<bool> {
         self.actor
             .interrupt_context(context_id, immediate)

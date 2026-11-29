@@ -1,18 +1,7 @@
-//! The status line: screen's window list on the left, kaijutsu's facts on the
-//! right.
+//! Status line: seat rank on the left, mode/tokens/cost/cache/track/connection
+//! on the right, or the armed `Ctrl+A` legend while pending.
 //!
-//! ```text
-//! 0 kaijutsu*  1 kaish@  2 scout  3 exo   │  -- NORMAL --  17.3/128k  91%  4m
-//! ```
-//!
-//! Left to right: the rank (seat digits, `*` current, `@` activity, `!` an
-//! ask waiting in that seat, `!n` the pending count across all contexts);
-//! the vi mode; the last call's tokens; cache health; connection trouble.
-//! The armed-prefix legend replaces the whole line while `Ctrl+A` is pending.
-//! `docs/tui.md`, "Status line" and "Cache health".
-//!
-//! Pure: every figure is computed from values a caller hands in, including
-//! `now`. No clock is read here.
+//! Pure: every figure is computed from caller-provided inputs and `now`.
 
 use std::time::Duration;
 
@@ -191,12 +180,9 @@ impl SeatCell {
 #[derive(Debug, Clone, Default)]
 pub struct StatusModel {
     pub seats: Vec<SeatCell>,
-    /// The vi mode the draft is in, as vim spells it: `-- INSERT --`,
-    /// `-- NORMAL --`. The model name used to sit here; the mode is what a
-    /// hand needs to know, the model is `kj context info`'s.
+    /// Vi mode of the draft (`-- INSERT --`, `-- NORMAL --`).
     pub mode: String,
-    /// The last completed call's tokens against the model's window —
-    /// trailing, never an estimate (`docs/tui.md`, "Status line").
+    /// Last completed call's tokens against the model's window.
     pub tokens: Option<TokenFigure>,
     /// What the context's turns have cost (`kj price`). `None` before any
     /// call is recorded.
@@ -205,11 +191,9 @@ pub struct StatusModel {
     /// Pending asks across every context. Rendered `!n`.
     pub pending_asks: usize,
     pub connection: Option<ConnectionStatus>,
-    /// A notice replaces the seat list until the next keystroke — where a
-    /// surface says what it could not do (`docs/tui.md`, "Status line").
+    /// Transient notice replacing the seat list until the next keystroke.
     pub notice: Option<String>,
-    /// `bar.beat` + pulse for the playing track (`docs/tui.md`, "TRACKS +
-    /// beat" / "Status line"). `None` when nothing is playing.
+    /// `bar.beat` + pulse for the playing track, or `None` when stopped.
     pub track: Option<TrackFigure>,
 }
 

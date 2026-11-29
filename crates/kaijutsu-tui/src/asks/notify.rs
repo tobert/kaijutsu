@@ -33,16 +33,11 @@ pub fn notify_target(seen: NotifySeen) -> Option<ContextId> {
     (seen.current == Some(raised_in)).then_some(raised_in)
 }
 
-/// The desktop notification for an ask that landed while nobody was
-/// looking, or `None` while the terminal has focus — an ask you are sitting
-/// in front of is the card on screen, not a toast
-/// (`docs/tui.md`, "What owning the screen lets us use").
+/// Desktop notification bytes for an ask arriving while unfocused, or `None`
+/// when focused (the ask card is already visible).
 ///
-/// Two sequences, because no one escape covers the target terminals: OSC
-/// 777 (`notify`) is wezterm, kitty, foot and rxvt-unicode; OSC 9 is
-/// iTerm2. A terminal that knows neither ignores both. Control bytes are
-/// dropped from `label`: one inside a sequence would end it early and print
-/// the rest onto the screen.
+/// Emits both OSC 777 (wezterm/kitty/foot/rxvt-unicode) and OSC 9 (iTerm2);
+/// control bytes are stripped from `label` so it cannot terminate the escape early.
 pub fn ask_notification(focused: bool, label: &str) -> Option<String> {
     if focused {
         return None;

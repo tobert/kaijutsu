@@ -85,9 +85,7 @@ pub(super) fn spawn_key_reader(term_lock: TermLock, tx: mpsc::Sender<Event>) -> 
     stop
 }
 
-/// The cursor shape a frame of `app` wants: the draft's mode in the
-/// conversation, the buffer's mode in the editor, and a block on the screens
-/// that read rather than type (`docs/tui.md`, "Compose").
+/// Cursor shape for the current screen mode (`Block` for reading surfaces).
 pub(super) fn wanted_cursor_shape(app: &App) -> CursorShape {
     match &app.screen {
         ScreenMode::Conversation => app.compose.cursor_shape(),
@@ -96,10 +94,7 @@ pub(super) fn wanted_cursor_shape(app: &App) -> CursorShape {
     }
 }
 
-/// The window title a frame of `app` wants: the context on screen, named
-/// the way the status line names it (`docs/tui.md`, "What owning the screen
-/// lets us use"). `None` before a context is attached — the shell's own
-/// title stands until there is something to say.
+/// Window title (`<label> — kaijutsu`), or `None` before a context is attached.
 pub(super) fn wanted_title(app: &App) -> Option<String> {
     app.current.map(|id| format!("{} — kaijutsu", app.label_for(id)))
 }
@@ -143,33 +138,22 @@ pub(super) fn set_cursor_shape(sent: &mut Option<CursorShape>, want: CursorShape
     Ok(())
 }
 
-/// Take the screen for the session: raw mode, bracketed paste, the alternate
-/// screen, and one full-screen `Terminal` over it.
-///
-/// One terminal for the whole session. A full-screen viewport is anchored to
-/// nothing, so no frame asks the terminal where the cursor is and a slow hop
-/// never stalls a redraw (`docs/tui.md`, "The owned screen").
+/// Take the alternate screen with raw mode and bracketed paste.
+/// Full-screen viewport avoids cursor-position queries (`ESC [ 6 n`).
 pub(super) fn enter_terminal() -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
     enable_raw_mode()?;
-    // A paste arrives as one `Event::Paste` — text, not keystrokes — so a
-    // newline inside it is a newline in the draft, not an Enter.
     crossterm::execute!(io::stdout(), EnableBracketedPaste)?;
     editor::take_screen()?;
     // Kitty keeps a separate keyboard-enhancement flag stack per screen
-    // buffer, so the push has to land after `?1049h`, not before it
-    // (`docs/tui.md`, "What owning the screen lets us use").
+    // buffer, so the push must land after `?1049h`.
     push_kitty_keyboard();
     crossterm::execute!(io::stdout(), Print(ALTERNATE_SCROLL_ON), EnableFocusChange)?;
     push_title();
     Terminal::new(CrosstermBackend::new(io::stdout()))
 }
 
-/// Alternate scroll, DECSET 1007. With mouse reporting off — which this
-/// client never turns on — a terminal holding the alternate screen turns
-/// each wheel tick into arrow-key presses, which is how the wheel scrolls
-/// the transcript (`docs/tui.md`, "The mouse stays the terminal's"). xterm
-/// needs the mode; kitty and foot do it by default. crossterm has no
-/// constant for it, so the bytes go out as they are.
+/// Alternate scroll (DECSET 1007): turns wheel ticks into arrow keys on the
+/// alternate screen when mouse reporting is off. No crossterm constant exists.
 pub(super) const ALTERNATE_SCROLL_ON: &str = "\x1b[?1007h";
 pub(super) const ALTERNATE_SCROLL_OFF: &str = "\x1b[?1007l";
 
@@ -252,12 +236,7 @@ pub(super) fn pop_kitty_keyboard() {
     }
 }
 
-/// Leave the terminal the way we found it. Best-effort on every step: a
-/// failure here must not mask the error that ended the loop.
-///
-/// Nothing is printed on the way out: leaving the alternate screen restores
-/// the shell's own screen, and `:q` is quiet (`docs/tui.md`, "The owned
-/// screen").
+/// Restore the terminal silently (leaving the alternate screen restores the shell's view).
 pub(super) fn leave_terminal(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     term_lock: &TermLock,
@@ -303,10 +282,7 @@ pub fn restore_terminal() {
     let _ = disable_raw_mode();
 }
 
-/// Write the OSC 52 clipboard sequence (`copy::osc52_sequence`) directly to
-/// stdout, under the same lock every other terminal write takes. A yank
-/// calls it, from the scrolled transcript or the draft (`docs/tui.md`,
-/// "Scrolling is copy mode").
+/// Write the OSC 52 clipboard sequence under the terminal lock.
 pub(super) fn write_osc52(term_lock: &TermLock, text: &str) -> io::Result<()> {
     use std::io::Write as _;
     let _guard = term_lock.lock();
@@ -321,9 +297,7 @@ mod tests {
     use kaijutsu_types::ContextId;
     use crate::run::feeds::tests::watched;
 
-    // ────────────────────────────────────────────────────────────────────
-    // The window title (docs/tui.md, "What owning the screen lets us use")
-    // ────────────────────────────────────────────────────────────────────
+    // Window title
 
     /// The title names the context on screen, so a wezterm tab reads like a
     /// tmux window. Nothing is named before a context is attached.

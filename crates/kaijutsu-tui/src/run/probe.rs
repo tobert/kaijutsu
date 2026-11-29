@@ -66,9 +66,7 @@ pub(super) fn panic_unwinds_the_loop(
 mod tests {
     use super::*;
 
-    // ────────────────────────────────────────────────────────────────────
-    // The panic hook (docs/tui.md, "Every way out restores the terminal")
-    // ────────────────────────────────────────────────────────────────────
+    // The panic hook
 
     /// The design fact the hook's restore-or-not decision rests on:
     /// `tokio::task::try_id()` is `None` for `LocalSet::run_until`'s own
@@ -90,10 +88,8 @@ mod tests {
         assert!(task_id.is_some(), "a spawn_local task carries a task id");
     }
 
-    /// [`panic_unwinds_the_loop`] says yes only for the root panic on the
-    /// loop's own thread — a task sharing that thread, and a panic on any
-    /// other thread, both say no (`docs/issues.md` before this fix named a
-    /// thread-id check alone, which the test above falsifies).
+    /// [`panic_unwinds_the_loop`] returns true only for the root panic on the
+    /// loop's thread, not for tasks on the same thread or panics on other threads.
     #[test]
     fn panic_unwinds_the_loop_only_at_the_root_on_the_loop_thread() {
         let loop_thread = std::thread::current().id();

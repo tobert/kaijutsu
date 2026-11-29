@@ -112,9 +112,7 @@ impl DiffScreen {
         self.top = self.lines.len().saturating_sub(body_h);
     }
 
-    /// The rows to draw into a screen `height` tall: a header, the body, and a
-    /// key line — the same "every grown view renders its own keys" rule the
-    /// picker and the ledger follow (`docs/tui.md`, "Keys").
+    /// Rows to draw into a `height`-tall screen: header, body, and key-hints row.
     pub fn frame(&mut self, height: u16, palette: &Palette) -> Vec<Line<'static>> {
         let body_h = height.saturating_sub(CHROME_LINES).max(1) as usize;
         self.body_h = body_h;

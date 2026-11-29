@@ -1,23 +1,10 @@
-//! The scrolled transcript — scrolling is copy mode (`docs/tui.md`,
-//! "Scrolling is copy mode"). Leaving the live tail enters it; reaching the
-//! tail again leaves it.
+//! Scrolled transcript copy mode. Leaving the live tail enters it; reaching
+//! the tail again leaves it.
 //!
-//! There is no frozen snapshot. The transcript view the render pass already
-//! produces *is* the buffer: a block still streaming grows under the reader,
-//! and the view keeps its place by block and line rather than by row
-//! ([`Anchor`]), so growth above or below does not move what is being read.
-//!
-//! While scrolled the transcript owns copy mode's keys — vi motions, `/` and
-//! `?` with `n`/`N`, `v` marks a line range, `y` or `Enter` copies it, `q`
-//! and `Esc` return to the tail. **Every other key snaps the view to the
-//! tail and is handled as if typed there** ([`Outcome::Snap`]), which is
-//! what makes `Space` the snap key and the draft always reachable.
-//!
-//! Pure: row counts and plain text in, cursor/anchor/search state out. No
-//! terminal, no clock, no kernel — the way `picker.rs` and `compose.rs` stay
-//! pure. The render pass owns the conversion between an [`Anchor`] and a row
-//! ([`RowIndex`]); the caller owns the clipboard write and the full-text
-//! search ([`find`]).
+//! No frozen snapshot: [`Anchor`] tracks a block and line relative to content
+//! rows so streaming growth above or below preserves the reader's position.
+//! Unclaimed keys snap back to the tail and replay there ([`Outcome::Snap`]).
+//! Pure over row counts and plain text; [`RowIndex`] maps rows to anchors.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kaijutsu_types::BlockId;
@@ -26,9 +13,7 @@ use ratatui::text::{Line, Span};
 
 use crate::present::Palette;
 
-// ────────────────────────────────────────────────────────────────────────────
 // Anchoring
-// ────────────────────────────────────────────────────────────────────────────
 
 /// A place in the transcript that survives a re-wrap, a block growing above
 /// or below it, and the block itself going away.
@@ -141,9 +126,7 @@ impl RowIndex {
     }
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // The scrolled view
-// ────────────────────────────────────────────────────────────────────────────
 
 /// What the key path asked the next frame to do. The key path has no row
 /// counts of its own — those are the render pass's — so a move is recorded
@@ -249,8 +232,6 @@ impl Scrolled {
     }
 
     /// The block holding the reader's line, as the last frame settled it.
-    /// It is the block a fold sweep leaves open and the place `Ctrl+O`
-    /// looks from (`docs/tui.md`, "Folds").
     pub fn reader_block(&self) -> Option<BlockId> {
         self.reader.map(|(anchor, _)| anchor.block)
     }
@@ -423,13 +404,8 @@ impl Scrolled {
         }
     }
 
-    /// The band's bottom row while scrolled: the search prompt while one is
-    /// being typed, the position and the keys otherwise — the same "every
-    /// grown view renders its own keys" rule the picker and the ledger
-    /// follow (`docs/tui.md`, "Keys").
-    ///
-    /// The key list shortens to fit `width` so `q leave` is never the part
-    /// that falls off the right edge, the way `status::legend_line` shortens.
+    /// The band's bottom row while scrolled: search prompt when typing,
+    /// position and keys otherwise (shortened to fit `width`, keeping `q leave`).
     pub fn hint_line(&self, width: u16, palette: &Palette) -> Line<'static> {
         if let Some(prompt) = &self.search.prompt {
             return Line::from(Span::styled(
@@ -584,9 +560,7 @@ pub fn find(
         .find(|&row| hit(row))
 }
 
-// ────────────────────────────────────────────────────────────────────────────
 // Keys
-// ────────────────────────────────────────────────────────────────────────────
 
 /// What one key did to the scrolled view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -607,8 +581,7 @@ pub enum Outcome {
     /// text, writes it over OSC 52, yanks it into the vi registers, and
     /// returns to the tail.
     Yank(usize, usize),
-    /// Every other key: snap the view to the tail and handle the key there
-    /// (`docs/tui.md`, "Scrolling is copy mode").
+    /// Every other key: snap the view to the tail and handle the key there.
     Snap,
 }
 
@@ -715,10 +688,7 @@ pub fn handle_key(view: &mut Scrolled, key: &KeyEvent) -> Outcome {
         }
         KeyCode::Char('n') => view.step_match(true),
         KeyCode::Char('N') => view.step_match(false),
-        // `v` marks, the vim spelling. `Space` no longer marks: it snaps,
-        // the habit wezterm calls `scroll_to_bottom_on_input` (Amy: *"live
-        // typing should snap back to the tail, I often hit space just to do
-        // that"*).
+        // `v` marks; `Space` snaps back to the tail via the fallthrough arm.
         KeyCode::Char('v') => {
             view.toggle_mark();
             Outcome::Moved
@@ -731,11 +701,7 @@ pub fn handle_key(view: &mut Scrolled, key: &KeyEvent) -> Outcome {
     }
 }
 
-/// The OSC 52 clipboard sequence for `text` — `ESC ] 52 ; c ; <base64> BEL`,
-/// the only clipboard path over ssh; the targets are iTerm2 and the Linux
-/// terminals (`docs/tui.md`, guidance 7). Pure: the caller writes the bytes
-/// to the terminal, under the same lock every other write takes
-/// (`run.rs`'s `term_lock`); this only encodes them.
+/// Encode the OSC 52 clipboard sequence for `text` (`ESC ] 52 ; c ; <base64> BEL`).
 pub fn osc52_sequence(text: &str) -> String {
     format!("\x1b]52;c;{}\x07", base64_encode(text.as_bytes()))
 }
@@ -1151,9 +1117,7 @@ mod tests {
 
     // ── the snap rule ───────────────────────────────────────────────────
 
-    /// Every key the scrolled view does not claim snaps to the tail and is
-    /// handled there — `Space` most of all (Amy: *"I often hit space just to
-    /// do that"*).
+    /// Every key the scrolled view does not claim snaps to the tail.
     #[test]
     fn an_unclaimed_key_snaps_to_the_tail() {
         let index = rows_index(&[10, 10, 10]);

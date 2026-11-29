@@ -162,14 +162,8 @@ fn hydrate_round(app: &App, in_flight: &std::collections::HashSet<ContextId>) ->
         .collect()
 }
 
-/// Hydrate everything the hot set is missing, in one round.
-///
-/// Off the loop, the way a refresh round runs: the hydrates are kernel round
-/// trips, and a key must never queue behind one (`docs/tui.md`, "Keys"). One
-/// task takes the whole round and asks for each context in turn — the ring
-/// is kernel-capped at ten seats, so this is a bounded burst rather than a
-/// fan-out — and sends each answer as it lands, so a context goes resident
-/// the moment it is ready instead of waiting for the slowest.
+/// Hydrate all missing hot-set contexts sequentially in one background task
+/// so key handling doesn't queue behind kernel round trips.
 pub(super) fn start_hydrate(bridge: &KernelBridge, app: &App, feeds: &mut Feeds) {
     let round = hydrate_round(app, &feeds.hydrating);
     if round.is_empty() {
@@ -300,19 +294,10 @@ pub(super) fn mark_turn_liveness(app: &mut App, event: &ServerEvent) -> bool {
     }
 }
 
-/// Apply one feed event to its mirror: the transcript redraws from the
-/// mirror, so nothing here has to say what a change could not reach.
+/// Apply one feed event to its mirror.
 ///
-/// A `Resubscribed` delivery only asks for a rehydrate ([`start_rehydrate`]);
-/// it never awaits one. Before asking, it puts the EXISTING mirror back into
-/// buffering mode ([`ContextMirror::begin_rehydrate`]) rather than leaving it
-/// open to ordinary deliveries: the loop keeps draining `feed_rx` while the
-/// round is in flight, and a delivery that lands between the kernel's
-/// snapshot and this client's next look at it must wait for that snapshot
-/// instead of applying to — and then being discarded with — the mirror the
-/// round is about to replace. The mirror stays in that state until
-/// `hydrated_rx`'s answer lands, the same wait a cold context's own hydrate
-/// already costs.
+/// `Resubscribed` switches the existing mirror into buffering mode before
+/// starting a background rehydrate so mid-flight deliveries wait for the snapshot.
 pub(super) fn apply_feed(
     bridge: &KernelBridge,
     app: &mut App,
@@ -321,9 +306,6 @@ pub(super) fn apply_feed(
     feeds: &mut Feeds,
 ) {
     if apply_delivery(app, feeds, context_id, event) == Rehydrate::Needed {
-        // `apply_delivery` only returns `Needed` when the context still has
-        // a view (`docs/tui.md`, "The buffer"), so this always finds one;
-        // the guard stays rather than assumed, in case that ever changes.
         if let Some(view) = app.views.get_mut(&context_id) {
             view.mirror.begin_rehydrate();
             start_rehydrate(bridge, context_id, feeds);
@@ -339,14 +321,8 @@ enum Rehydrate {
     Needed,
 }
 
-/// Everything one delivery does that needs no kernel call.
-///
-/// A context with no view was released or its feed ended, and a delivery
-/// still in the loop's channel has nowhere to land: nothing here touches it,
-/// no notice names it, and no arm can resurrect it — including the rehydrate,
-/// which is never asked for. The picker's own tails and activity flags do
-/// not come through here at all; they ride the kernel-wide `ServerEvent`
-/// stream, ungated by what is watched (`docs/tui.md`, "The picker").
+/// Delivery handling that needs no kernel call; drops deliveries for released
+/// contexts (picker activity rides the kernel-wide `ServerEvent` stream).
 fn apply_delivery(
     app: &mut App,
     feeds: &mut Feeds,
@@ -460,12 +436,8 @@ pub(super) fn land_rehydrate(
     match applied {
         Ok(()) => {
             reconcile_draft(app, context_id);
-            // The feed only says `Resubscribed` on a new connection,
-            // so the stream that clears a turn flag was broken. The
-            // status watch coalesces, so a fast reconnect can leave
-            // this the only sign: forget what this client believed
-            // was running rather than carry a flag nothing clears
-            // (`docs/tui.md`, "Turn liveness is a partial signal").
+            // Reset turn liveness on reconnect because the stream carrying
+            // TurnCompleted/TurnFailed was broken.
             app.forget_turn_liveness();
             app.note("reconnected; context rehydrated; turn liveness reset");
         }
@@ -552,9 +524,7 @@ pub(super) mod tests {
         app.views.insert(id, ContextView::new(ContextMirror::new(id)));
     }
 
-    // ────────────────────────────────────────────────────────────────────
-    // Turn liveness (docs/tui.md, "Ctrl+C reclaimed")
-    // ────────────────────────────────────────────────────────────────────
+    // Turn liveness
 
     #[test]
     fn turn_started_marks_the_context_running() {
@@ -626,15 +596,10 @@ pub(super) mod tests {
         (Feeds::new(tx, hydrated_tx, actor), hydrated_rx)
     }
 
-    // ────────────────────────────────────────────────────────────────────
-    // Deliveries for a context that is gone (docs/tui.md, "The buffer")
-    // ────────────────────────────────────────────────────────────────────
+    // Deliveries for a context that is gone
 
-    /// A release stops the forwarder before it drops the view, but a
-    /// delivery already in the loop's channel still arrives. It has nowhere
-    /// to land: nothing changes, nothing is said, and the rehydrate a
-    /// `Resubscribed` would ask for is never asked for — that call would
-    /// resurrect a context this client deliberately let go.
+    /// A release stops the forwarder before dropping the view, so in-flight
+    /// deliveries find no view and trigger no notice or rehydrate.
     #[test]
     fn a_delivery_for_a_context_with_no_view_changes_nothing() {
         let gone = ContextId::new();
@@ -814,9 +779,7 @@ pub(super) mod tests {
         );
     }
 
-    // ────────────────────────────────────────────────────────────────────
-    // The draft after a submit (docs/tui.md, "Compose")
-    // ────────────────────────────────────────────────────────────────────
+    // The draft after a submit
 
     /// One change delivered to `id`'s feed at `version`.
     fn deliver(app: &mut App, feeds: &mut Feeds, id: ContextId, version: u64, change: ContextChange) {
@@ -1006,9 +969,7 @@ pub(super) mod tests {
         assert_eq!(answered, vec![b]);
     }
 
-    /// A round takes on every hot context that is missing, not one of them:
-    /// two seats promoted between rounds both go resident on the next
-    /// round rather than over two of them (`docs/tui.md`, "The buffer").
+    /// One round takes on every missing hot-set context rather than one per tick.
     #[test]
     fn one_round_hydrates_every_missing_hot_context() {
         let (seen, a, b) = (ContextId::new(), ContextId::new(), ContextId::new());

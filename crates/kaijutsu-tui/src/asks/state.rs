@@ -102,8 +102,7 @@ pub struct AnsweredRow {
     pub statement: String,
 }
 
-/// How an answered row's redemption renders — `docs/tui.md`'s "was this
-/// consumed" column.
+/// How an answered row's redemption renders.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RedeemedMark {
     /// This exact ask's decision was never redeemed.
@@ -190,9 +189,8 @@ pub struct AskCardState {
     pub reassigning: bool,
 }
 
-/// The ask card's arming, kept beside the card for the ask it was started
-/// for. `armed` is what the last frame drew, so a key acts on the card
-/// only after the player has seen its keys (`docs/tui.md`, "Asks").
+/// Ask card arming state kept beside the card; `armed` reflects the last frame
+/// drawn so keys act on the card only after its hints have been shown.
 pub struct CardArming {
     pub request_id: String,
     clock: kaijutsu_client::AskArming<std::time::Instant>,

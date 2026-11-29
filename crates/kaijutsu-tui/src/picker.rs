@@ -1,31 +1,10 @@
-//! The picker (`Ctrl+A "`) — the well flattened into ACTIVE / RECENT /
-//! TRACKS sections, drawn as an overlay over the transcript and gone on
-//! dismiss. `docs/tui.md`, "The picker (`Ctrl+A \"`)".
+//! Context/track picker (`Ctrl+A "`) — ACTIVE / RECENT / TRACKS sections.
 //!
-//! [`PickerModel`] is pure: [`PickerModel::build`] takes a `list_contexts`
-//! answer, a `listTracks` answer, and the live-state maps the caller already
-//! tracks (activity, tails), plus the clock as a plain `now_millis` — no RPC,
-//! no I/O, no live clock read here. [`PickerModel::handle_key`] is pure too:
-//! it returns an [`Outcome`] the caller acts on, never touching the kernel
-//! itself. [`render`] is the pure mapper to styled lines, the same three-part
-//! split every other surface in this crate follows.
-//!
-//! Ring placement is [`assign_ring_seats`] — the same pure function
-//! `kaijutsu_client::rank` calls, so the picker's ACTIVE/RECENT split and the
-//! status line's rank agree by construction. This module calls it directly
-//! (rather than going through `kaijutsu_client::ranked_seats`) because it also
-//! needs the horizon list `ranked_seats` does not expose.
-//!
-//! [`PickerTails`] is a picker-local, single-line port of the app's
-//! `time_well::live::ContextTails`: it folds the same kernel-wide
-//! `ServerEvent` stream, but keeps only the newest line per context (the
-//! picker's tail column shows one line, not a scrollback) and does not
-//! resolve a streaming placeholder in place — a model reply that streams in
-//! via `TextAppended` on a context's own feed (not the kernel-wide stream)
-//! updates the picker's tail only when a later kernel-wide event lands for
-//! that context. `next_onset`/`rearm` are the beat-timer's pure re-arm
-//! arithmetic (`docs/tui.md`, "Timing to music"; `docs/midi.md`, "The one
-//! timebase") — the `tokio::select!` arm that calls them lives in `run.rs`.
+//! [`PickerModel`] is pure over `list_contexts`, `listTracks`, activity/tail
+//! maps, and `now_millis`. Ring placement uses [`assign_ring_seats`] so seats
+//! agree with `kaijutsu_client::rank`. [`PickerTails`] keeps only the newest
+//! line per context from `ServerEvent`. `next_onset`/`rearm` handle beat-timer
+//! scheduling for `run.rs`.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -58,9 +37,7 @@ const CHATTER_WINDOW_MS: u64 = 4_000;
 /// intent at a terminal-row scale).
 const TAIL_CHARS: usize = 90;
 
-// ============================================================================
-// ROWS
-// ============================================================================
+// Rows
 
 /// One ACTIVE or RECENT row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,13 +119,9 @@ fn row_from(info: &ContextInfo, digit: Option<usize>, activity: bool, tails: &Pi
     }
 }
 
-// ============================================================================
-// TAILS
-// ============================================================================
+// Tails
 
-/// The context's own last line, fed from the kernel-wide `ServerEvent`
-/// stream — a single-line, single-context-keyed cousin of the app's
-/// `ContextTails` (`docs/tui.md`, "The picker").
+/// Single-line latest tail per context, fed from the kernel-wide `ServerEvent` stream.
 #[derive(Debug, Default)]
 pub struct PickerTails {
     lines: HashMap<ContextId, (String, u64)>,
@@ -219,13 +192,9 @@ fn tail_text(block: &BlockSnapshot) -> Option<String> {
     }
 }
 
-// ============================================================================
-// BEAT TIMER — pure re-arm arithmetic (`docs/tui.md`, "Timing to music")
-// ============================================================================
+// Beat timer re-arm arithmetic
 
-/// The phasor's predicted next onset, from its current unbounded beat
-/// `position` and `tempo_bps` (beats per second) at `now`. Arm a redraw here,
-/// never at a fixed tick — `docs/midi.md`, "The one timebase".
+/// Predicted next onset from current beat `position` and `tempo_bps` at `now`.
 pub fn next_onset(position: f64, tempo_bps: f64, now: Instant) -> Instant {
     if tempo_bps <= 0.0 {
         return now;
@@ -234,9 +203,8 @@ pub fn next_onset(position: f64, tempo_bps: f64, now: Instant) -> Instant {
     now + Duration::from_secs_f64(beats_to_next / tempo_bps)
 }
 
-/// Re-arm rule: the next onset is `scheduled + period`, never
-/// `actual_wake + period` — a late wake must not push every following onset
-/// later, and a missed onset is missed, never replayed.
+/// Re-arm from `scheduled + period` (not `actual_wake + period`) so late wakes
+/// do not drift and missed onsets drop cleanly.
 pub fn rearm(scheduled: Instant, tempo_bps: f64) -> Instant {
     if tempo_bps <= 0.0 {
         return scheduled;
@@ -244,9 +212,7 @@ pub fn rearm(scheduled: Instant, tempo_bps: f64) -> Instant {
     scheduled + Duration::from_secs_f64(1.0 / tempo_bps)
 }
 
-// ============================================================================
-// MODEL
-// ============================================================================
+// Model
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
@@ -507,12 +473,8 @@ impl PickerModel {
         self.pending_confirm = self.last_placement.take();
     }
 
-    /// `p`/`d`/`z`/`a`/`c` on the selected row — `docs/input.md`'s placement
-    /// verbs, mapped to `kj context <verb>` (`kj/context.rs`'s
-    /// `ContextCommand`): `p` promote, `d` demote, `z` pause/resume
-    /// (whichever the row's current `paused` flag calls for), `a` archive,
-    /// `c` conclude. A repeat confirms a press that came back latched: `a`,
-    /// and the `d` step that archives.
+    /// Placement verbs (`p`/`d`/`z`/`a`/`c`) mapped to `kj context <verb>`.
+    /// A repeat confirms a press that came back latched (`a`, or archiving `d`).
     fn placement(&mut self, verb: char) -> Outcome {
         let selected = match self.section {
             Section::Active => self.visible_active().get(self.index).map(|r| (r.context_id, r.paused)),
@@ -693,9 +655,7 @@ impl PickerModel {
     }
 }
 
-// ============================================================================
-// RENDER — pure mapper, `docs/tui.md` "Nothing you would paste is inside a box"
-// ============================================================================
+// Render
 
 fn display_width(s: &str) -> usize {
     s.chars().map(|c| c.width().unwrap_or(0)).sum()
@@ -746,8 +706,7 @@ fn format_age(age_ms: u64) -> String {
     }
 }
 
-/// A 4-dot pulse glyph — `●○○○` at beat 1, `○●○○` at beat 2 — the beat made
-/// visible for one track (`docs/tui.md`, "TRACKS + beat").
+/// A 4-dot pulse glyph (`●○○○` at beat 1, `○●○○` at beat 2).
 fn pulse_glyph(beat: u64, beats_per_bar: u64) -> String {
     let lit = (beat.saturating_sub(1)) % beats_per_bar.max(1);
     (0..beats_per_bar).map(|i| if i == lit { '●' } else { '○' }).collect()

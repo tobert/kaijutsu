@@ -1,15 +1,6 @@
-//! The background refresh: the rank and the tracks.
-//!
-//! The event loop never awaits the kernel for these. On `REFRESH` it spawns
-//! [`fetch`] as its own task and goes back to reading keys; the task's
-//! [`Refreshed`] comes back through a select arm and [`apply`] folds it
-//! into the app without an await. A kernel busy with a coder turn is
-//! exactly when a key must not wait on it (`docs/tui.md`, "Keys"). The open
-//! asks are not polled here: the actor's ledger watch pushes them
-//! (`crate::asks::fold_ledger`).
-//!
-//! Rounds are single-flight: a round still running when the next tick
-//! lands is left to finish, and the tick after starts the next one.
+//! Background refresh for the rank and tracks via spawned [`fetch`] tasks
+//! whose [`Refreshed`] answers land through `select!` without blocking input.
+//! Single-flight; open asks arrive via the actor's ledger watch instead.
 
 use kaijutsu_client::{ContextInfo, TrackInfo};
 
@@ -169,13 +160,8 @@ mod tests {
         }
     }
 
-    /// A round whose listing was read before a newer local listing landed
-    /// (the `Ctrl+Z` create pushes the context it made) leaves the newer one
-    /// alone; a round read after it applies.
-    ///
-    /// Falsified by applying every round's listing: the stale round drops
-    /// the context the create just made, and `Ctrl+Z` back from it finds no
-    /// context on screen.
+    /// A round whose listing predates a newer local listing (e.g. `Ctrl+Z` create)
+    /// leaves the newer listing intact; newer rounds apply.
     #[test]
     fn a_round_older_than_the_local_listing_does_not_overwrite_it() {
         let mut app = App::new("amy");

@@ -1,12 +1,5 @@
-//! `Ctrl+C`'s escalation ladder — the terminal client's port of the app's
-//! `input::interrupt` (`kaijutsu-app/src/input/interrupt.rs`, `TapCounter`
-//! with a 500ms window, max 3), reimplemented rather than pulled in as a
-//! dependency: `kaijutsu-tui` does not otherwise depend on the app's Bevy
-//! stack. `docs/tui.md`, "Ctrl+C reclaimed".
-//!
-//! Pure: no RPC, no terminal. [`Ladder::press`] turns one keystroke into a
-//! [`Step`]; the caller makes the `interrupt_context` call and posts the
-//! notice.
+//! `Ctrl+C` escalation ladder (500ms window, max 3 presses). Pure: [`Ladder::press`]
+//! maps a press to a [`Step`] for the caller to dispatch.
 
 use std::time::Instant;
 
@@ -40,15 +33,9 @@ impl Ladder {
         Self::default()
     }
 
-    /// Record a press at `now` and turn it into a [`Step`]. `running` is
-    /// whether this client currently believes a turn is running in the
-    /// target context (`App::turns_running` — a partial signal,
-    /// `docs/tui.md`, "Ctrl+C reclaimed"): a press that would **start** a
-    /// fresh ladder (no prior press, or the prior one fell outside the
-    /// window) with nothing known running is [`Step::Nothing`] rather than
-    /// step 1 of a ladder with nothing to escalate. A press that continues
-    /// an already-started ladder keeps escalating even if `running` has
-    /// since gone false — the player is already mid-gesture.
+    /// Record a press at `now` and return the [`Step`]. A fresh ladder with
+    /// nothing known running returns [`Step::Nothing`]; an in-progress ladder
+    /// keeps escalating even if `running` flips false mid-gesture.
     pub fn press(&mut self, now: Instant, running: bool) -> Step {
         let within_window = self.last.is_some_and(|prev| now.duration_since(prev) <= DOUBLE_TAP);
         if !within_window {

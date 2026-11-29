@@ -69,8 +69,7 @@ pub enum AskCardKey {
     Aside,
 }
 
-/// `a`/`A`/`d`/`v`/`Esc` on a live ask card (`docs/tui.md`'s Asks figure).
-/// `None` for anything else.
+/// `a`/`A`/`d`/`v`/`Esc` on a live ask card, or `None` for other keys.
 pub fn ask_card_key(key: KeyEvent) -> Option<AskCardKey> {
     if let Some(decision) = ask_key_to_decision(key) {
         return Some(AskCardKey::Decide(decision));
@@ -81,9 +80,7 @@ pub fn ask_card_key(key: KeyEvent) -> Option<AskCardKey> {
     (key.code == KeyCode::Esc && key.modifiers.is_empty()).then_some(AskCardKey::Aside)
 }
 
-/// `a`/`A`/`c`/`C`/`d`/`e`/`t`/`v` on a live ask card (`docs/tui.md`'s Asks figure). `None`
-/// for anything else, including a key-release event — a card key is never
-/// swallowed by acting on both edges of one press.
+/// `a`/`A`/`c`/`C`/`d`/`e`/`t`/`v` on a live ask card, ignoring release events.
 pub fn ask_key_to_decision(key: KeyEvent) -> Option<AskDecision> {
     if key.kind == KeyEventKind::Release {
         return None;
@@ -128,8 +125,7 @@ pub enum LedgerAction {
     Ignored,
 }
 
-/// Interpret one key inside the ledger view. `docs/tui.md`'s ledger key
-/// line, plus `/` to enter filter-typing mode and `Esc`/`Enter` to leave it.
+/// Interpret one key inside the ledger view (or `/` filter mode).
 pub fn ledger_key_to_action(key: KeyEvent, filtering: bool) -> LedgerAction {
     if key.kind == KeyEventKind::Release {
         return LedgerAction::Ignored;

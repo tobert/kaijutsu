@@ -547,9 +547,7 @@ pub fn parse_topic_list(stdout: &str) -> Vec<TopicEntry> {
     out
 }
 
-// ============================================================================
-// RENDER
-// ============================================================================
+// Render
 
 const HINTS_FULL: &str = "Tab pane  j/k move  Enter/e edit in vi  R reply  n new topic  x resolve  p pin  r refresh  q/Esc close";
 const HINTS_SHORT: &str = "Tab pane  j/k move  e edit  R reply  n new  r refresh  q close";
