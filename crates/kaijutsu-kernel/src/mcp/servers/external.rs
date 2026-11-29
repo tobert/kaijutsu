@@ -4,7 +4,13 @@
 //! - subprocess / HTTP transport spawn + handshake (lifted from
 //!   `mcp_pool.rs`)
 //! - `_meta` propagation per §5.4 / D-11 (`io.kaijutsu.v1.*`)
-//! - health flipping to `Down` on transport error; reconnect is a follow-up
+//! - health flipping to `Down` on transport error and `Degraded` while a
+//!   `subscriptions/listen` stream is lost or after it was given up on; a
+//!   `Down` server stays down (`kj mcp reload` leaves a registered server
+//!   untouched), and subscribing to the resource again replaces a given-up
+//!   stream
+//! - `tools/list_changed` marks the cached tool list stale; the next
+//!   `list_tools` fetches it again from the server
 //! - minimal `ClientHandler` that surfaces rmcp notifications as
 //!   `ServerNotification` on the broker-visible broadcast channel (nothing
 //!   subscribes yet — D-32)
@@ -104,6 +110,9 @@ struct BrokerClientHandler {
     info: ClientConfig,
     tx: broadcast::Sender<ServerNotification>,
     elicitation_responder: Arc<PlRwLock<Option<ElicitationResponder>>>,
+    /// Set before `ToolsChanged` is sent: the server's tool list differs from
+    /// the cached one. Shared with [`ExternalMcpServer`].
+    tools_dirty: Arc<AtomicBool>,
 }
 
 impl BrokerClientHandler {
@@ -128,13 +137,13 @@ impl BrokerClientHandler {
         info.capabilities = ClientCapabilities::builder()
             .enable_roots()
             .enable_roots_list_changed()
-            .enable_elicitation()
             .enable_tasks()
             .build();
         Self {
             info,
             tx,
             elicitation_responder,
+            tools_dirty: Arc::default(),
         }
     }
 }
@@ -263,7 +272,9 @@ impl ClientHandler for BrokerClientHandler {
         _context: NotificationContext<RoleClient>,
     ) -> impl std::future::Future<Output = ()> + Send + '_ {
         let tx = self.tx.clone();
+        let dirty = self.tools_dirty.clone();
         async move {
+            dirty.store(true, Ordering::SeqCst);
             let _ = tx.send(ServerNotification::ToolsChanged);
         }
     }
@@ -422,6 +433,57 @@ fn harden_child_command(cmd: &mut Command) {
     }
 }
 
+fn init_error(e: impl std::fmt::Display) -> McpError {
+    McpError::Protocol(format!("init: {e}"))
+}
+
+/// Open the connection `config.transport` names and run the MCP handshake
+/// over it.
+async fn serve_transport(
+    config: &McpServerConfig,
+    handler: BrokerClientHandler,
+) -> McpResult<RunningService<RoleClient, BrokerClientHandler>> {
+    match config.transport {
+        McpTransport::Stdio => {
+            let mut cmd = Command::new(&config.command);
+            cmd.args(&config.args);
+            propagate_host_env(&mut cmd);
+            for (key, value) in &config.env {
+                cmd.env(key, value);
+            }
+            if let Some(cwd) = &config.cwd {
+                cmd.current_dir(cwd);
+            }
+            harden_child_command(&mut cmd);
+            let transport = TokioChildProcess::new(cmd)
+                .map_err(|e| McpError::Protocol(format!("spawn: {e}")))?;
+            handler
+                .serve_with_lifecycle(transport, client_lifecycle_mode())
+                .await
+                .map_err(init_error)
+        }
+        McpTransport::StreamableHttp => {
+            let transport = http_transport(config)?;
+            handler
+                .serve_with_lifecycle(transport, client_lifecycle_mode())
+                .await
+                .map_err(init_error)
+        }
+        #[cfg(unix)]
+        McpTransport::UnixSocket => {
+            let transport = unix_socket_transport(config)?;
+            handler
+                .serve_with_lifecycle(transport, client_lifecycle_mode())
+                .await
+                .map_err(init_error)
+        }
+        #[cfg(not(unix))]
+        McpTransport::UnixSocket => Err(McpError::Protocol(
+            "UnixSocket transport is only supported on Unix platforms".to_string(),
+        )),
+    }
+}
+
 /// Lifecycle mode for external MCP client connections: probe `server/discover`
 /// for `2026-07-28` first, falling back to legacy `initialize` on `2025-11-25`.
 fn client_lifecycle_mode() -> ClientLifecycleMode {
@@ -431,10 +493,40 @@ fn client_lifecycle_mode() -> ClientLifecycleMode {
     }
 }
 
+/// How long to wait on a remote server for work that only tidies up after a
+/// call or a subscription: `tasks/cancel`, and stopping a listen stream.
+/// Past it we warn and move on.
+const REMOTE_TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Attempts to open a lost `subscriptions/listen` stream again before giving up.
+const LISTEN_REESTABLISH_ATTEMPTS: u32 = 5;
+/// First wait before re-opening a lost stream; doubles up to eight times this.
+const LISTEN_BACKOFF_BASE: std::time::Duration = std::time::Duration::from_secs(1);
+/// A stream that stayed up this long before ending is not counted against
+/// [`LISTEN_REESTABLISH_ATTEMPTS`]; a shorter one is, whatever it delivered.
+const LISTEN_STABLE_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+/// Bound on opening one `subscriptions/listen` stream.
+const LISTEN_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Open a `subscriptions/listen` stream, at most [`LISTEN_OPEN_TIMEOUT`].
+async fn open_listen(
+    peer: &Peer<RoleClient>,
+    filter: SubscriptionFilter,
+) -> Result<rmcp::service::Subscription, rmcp::service::ServiceError> {
+    tokio::time::timeout(LISTEN_OPEN_TIMEOUT, peer.listen(filter))
+        .await
+        .map_err(|_| rmcp::service::ServiceError::Timeout {
+            timeout: LISTEN_OPEN_TIMEOUT,
+        })?
+}
+
 /// Active background task driving one `subscriptions/listen` stream.
 struct SubscriptionHandle {
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<()>,
+    /// Why the stream is gone while the task re-establishes it or after it
+    /// gave up; `None` while the stream is live.
+    lost: Arc<PlRwLock<Option<String>>>,
 }
 
 /// Returns true when the connected peer negotiated a protocol version that
@@ -448,6 +540,7 @@ fn uses_subscriptions_listen(peer: &Peer<RoleClient>) -> bool {
 /// the server's broker-visible broadcast channel.
 fn forward_subscription_notification(
     tx: &broadcast::Sender<ServerNotification>,
+    tools_dirty: &AtomicBool,
     notif: rmcp::model::ServerNotification,
 ) {
     match notif {
@@ -455,6 +548,7 @@ fn forward_subscription_notification(
             let _ = tx.send(ServerNotification::ResourceUpdated { uri: n.params.uri });
         }
         rmcp::model::ServerNotification::ToolListChangedNotification(_) => {
+            tools_dirty.store(true, Ordering::SeqCst);
             let _ = tx.send(ServerNotification::ToolsChanged);
         }
         rmcp::model::ServerNotification::PromptListChangedNotification(_) => {
@@ -467,19 +561,54 @@ fn forward_subscription_notification(
     }
 }
 
+/// Cancel one `subscriptions/listen` task and wait for it to finish. A task
+/// stuck on an unresponsive server is abandoned after
+/// [`REMOTE_TEARDOWN_TIMEOUT`] with a warning.
+async fn stop_subscription(uri: &str, handle: SubscriptionHandle) {
+    handle.cancel.cancel();
+    let mut task = handle.task;
+    if tokio::time::timeout(REMOTE_TEARDOWN_TIMEOUT, &mut task)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            uri = %uri,
+            "subscriptions/listen task did not stop within {REMOTE_TEARDOWN_TIMEOUT:?}; abandoning it"
+        );
+        task.abort();
+    }
+}
+
+/// The server's tools as the broker sees them.
+fn kernel_tools(instance: &InstanceId, tools: Vec<rmcp::model::Tool>) -> Vec<KernelTool> {
+    tools
+        .into_iter()
+        .map(|t| KernelTool {
+            instance: instance.clone(),
+            name: t.name.to_string(),
+            description: t.description.map(|s| s.to_string()),
+            input_schema: serde_json::Value::Object(t.input_schema.as_ref().clone()),
+        })
+        .collect()
+}
+
 pub struct ExternalMcpServer {
     instance_id: InstanceId,
-    config: McpServerConfig,
     service: PlRwLock<Option<RunningService<RoleClient, BrokerClientHandler>>>,
     tools_cache: PlRwLock<Vec<KernelTool>>,
     notif_tx: broadcast::Sender<ServerNotification>,
     /// Active `subscriptions/listen` tasks keyed by resource URI.
     subscriptions: PlRwLock<HashMap<String, SubscriptionHandle>>,
-    /// Set to `true` when a transport error occurs. Cleared on successful
-    /// reconnect. Drives `health()`.
+    /// Set to `true` when a transport error occurs or the server shuts down.
+    /// Drives `health()`.
     down: AtomicBool,
-    /// Populated alongside `down = true`.
+    /// Why `down` is set; written before the flag.
     down_reason: PlRwLock<Option<String>>,
+    /// Set once by `shutdown`; no subscription is installed after it.
+    closed: AtomicBool,
+    /// The server announced a tool list change the cache has not caught up
+    /// with. Shared with the notification handler.
+    tools_dirty: Arc<AtomicBool>,
     /// Where this server's images go ([`Self::with_images`]). Without one an
     /// image is refused, never passed on as base64 text.
     images: Option<ImageStore>,
@@ -508,51 +637,10 @@ impl ExternalMcpServer {
         let elicitation_responder = Arc::new(PlRwLock::new(None));
         let handler =
             BrokerClientHandler::with_responder(notif_tx.clone(), elicitation_responder.clone());
+        let tools_dirty = handler.tools_dirty.clone();
 
         let init = async {
-            let service = match config.transport {
-                McpTransport::Stdio => {
-                    let mut cmd = Command::new(&config.command);
-                    cmd.args(&config.args);
-                    propagate_host_env(&mut cmd);
-                    for (key, value) in &config.env {
-                        cmd.env(key, value);
-                    }
-                    if let Some(cwd) = &config.cwd {
-                        cmd.current_dir(cwd);
-                    }
-                    harden_child_command(&mut cmd);
-                    let transport = TokioChildProcess::new(cmd)
-                        .map_err(|e| McpError::Protocol(format!("spawn: {e}")))?;
-                    handler
-                        .serve_with_lifecycle(transport, client_lifecycle_mode())
-                        .await
-                        .map_err(|e| McpError::Protocol(format!("init: {e}")))?
-                }
-                McpTransport::StreamableHttp => {
-                    let transport = http_transport(&config)?;
-                    handler
-                        .serve_with_lifecycle(transport, client_lifecycle_mode())
-                        .await
-                        .map_err(|e| McpError::Protocol(format!("init: {e}")))?
-                }
-                McpTransport::UnixSocket => {
-                    #[cfg(unix)]
-                    {
-                        let transport = unix_socket_transport(&config)?;
-                        handler
-                            .serve_with_lifecycle(transport, client_lifecycle_mode())
-                            .await
-                            .map_err(|e| McpError::Protocol(format!("init: {e}")))?
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        return Err(McpError::Protocol(
-                            "UnixSocket transport is only supported on Unix platforms".to_string(),
-                        ));
-                    }
-                }
-            };
+            let service = serve_transport(&config, handler).await?;
             let tools = service
                 .peer()
                 .list_all_tools()
@@ -570,28 +658,59 @@ impl ExternalMcpServer {
                 ))
             })??;
 
-        let kernel_tools: Vec<KernelTool> = tools
-            .into_iter()
-            .map(|t| KernelTool {
-                instance: instance_id.clone(),
-                name: t.name.to_string(),
-                description: t.description.map(|s| s.to_string()),
-                input_schema: serde_json::Value::Object(t.input_schema.as_ref().clone()),
-            })
-            .collect();
+        let kernel_tools = kernel_tools(&instance_id, tools);
 
         Ok(Self {
             instance_id,
-            config,
             service: PlRwLock::new(Some(service)),
             tools_cache: PlRwLock::new(kernel_tools),
             notif_tx,
             subscriptions: PlRwLock::new(HashMap::new()),
             down: AtomicBool::new(false),
             down_reason: PlRwLock::new(None),
+            closed: AtomicBool::new(false),
+            tools_dirty,
             images: None,
             elicitation_responder,
         })
+    }
+
+    /// Connect to `handler` served over an in-memory pipe, with its tools
+    /// listed once as `connect` does. For tests that need a real rmcp peer.
+    #[cfg(test)]
+    pub(crate) async fn connect_in_memory<H: rmcp::ServerHandler>(
+        instance_id: InstanceId,
+        handler: H,
+    ) -> (Self, tokio::task::JoinHandle<()>) {
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let server_task = tokio::spawn(async move {
+            let running = rmcp::serve_server(handler, server_io)
+                .await
+                .expect("serve_server");
+            let _ = running.waiting().await;
+        });
+        let (notif_tx, _) = broadcast::channel(256);
+        let handler = BrokerClientHandler::new(notif_tx.clone());
+        let tools_dirty = handler.tools_dirty.clone();
+        let service = handler
+            .serve_with_lifecycle(client_io, client_lifecycle_mode())
+            .await
+            .expect("serve_with_lifecycle");
+        let tools = service.peer().list_all_tools().await.expect("list_tools");
+        let server = Self {
+            tools_cache: PlRwLock::new(kernel_tools(&instance_id, tools)),
+            instance_id,
+            service: PlRwLock::new(Some(service)),
+            notif_tx,
+            subscriptions: PlRwLock::new(HashMap::new()),
+            down: AtomicBool::new(false),
+            down_reason: PlRwLock::new(None),
+            closed: AtomicBool::new(false),
+            tools_dirty,
+            images: None,
+            elicitation_responder: Arc::new(PlRwLock::new(None)),
+        };
+        (server, server_task)
     }
 
     /// Attach the images this server returns through `images`.
@@ -612,109 +731,23 @@ impl ExternalMcpServer {
     }
 
     fn mark_down(&self, reason: impl Into<String>) {
-        self.down.store(true, Ordering::Relaxed);
         *self.down_reason.write() = Some(reason.into());
+        self.down.store(true, Ordering::SeqCst);
     }
 
-    /// Cancel and await all active `subscriptions/listen` tasks.
+    /// Cancel all active `subscriptions/listen` tasks and wait for them
+    /// together, at most [`REMOTE_TEARDOWN_TIMEOUT`] in all.
     async fn cancel_all_subscriptions(&self) {
-        let handles: Vec<SubscriptionHandle> = {
+        let handles: Vec<(String, SubscriptionHandle)> = {
             let mut guard = self.subscriptions.write();
-            guard.drain().map(|(_, h)| h).collect()
+            guard.drain().collect()
         };
-        for handle in handles {
-            handle.cancel.cancel();
-            let _ = handle.task.await;
-        }
-    }
-
-    /// Tear down the current service and spin up a fresh one.
-    /// Bounded by `connect_timeout` like `connect()`.
-    pub async fn reconnect(&self, connect_timeout: std::time::Duration) -> McpResult<()> {
-        self.cancel_all_subscriptions().await;
-        // Drop the old service first so the subprocess fully exits.
-        let _ = self.service.write().take();
-
-        let handler = BrokerClientHandler::with_responder(
-            self.notif_tx.clone(),
-            self.elicitation_responder.clone(),
-        );
-        let init = async {
-            let new_service = match self.config.transport {
-                McpTransport::Stdio => {
-                    let mut cmd = Command::new(&self.config.command);
-                    cmd.args(&self.config.args);
-                    propagate_host_env(&mut cmd);
-                    for (k, v) in &self.config.env {
-                        cmd.env(k, v);
-                    }
-                    if let Some(cwd) = &self.config.cwd {
-                        cmd.current_dir(cwd);
-                    }
-                    harden_child_command(&mut cmd);
-                    let transport = TokioChildProcess::new(cmd)
-                        .map_err(|e| McpError::Protocol(format!("spawn: {e}")))?;
-                    handler
-                        .serve_with_lifecycle(transport, client_lifecycle_mode())
-                        .await
-                        .map_err(|e| McpError::Protocol(format!("init: {e}")))?
-                }
-                McpTransport::StreamableHttp => {
-                    let transport = http_transport(&self.config)?;
-                    handler
-                        .serve_with_lifecycle(transport, client_lifecycle_mode())
-                        .await
-                        .map_err(|e| McpError::Protocol(format!("init: {e}")))?
-                }
-                McpTransport::UnixSocket => {
-                    #[cfg(unix)]
-                    {
-                        let transport = unix_socket_transport(&self.config)?;
-                        handler
-                            .serve_with_lifecycle(transport, client_lifecycle_mode())
-                            .await
-                            .map_err(|e| McpError::Protocol(format!("init: {e}")))?
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        return Err(McpError::Protocol(
-                            "UnixSocket transport is only supported on Unix platforms".to_string(),
-                        ));
-                    }
-                }
-            };
-            // Refresh tool cache — list_changed may have fired during the outage.
-            let tools = new_service
-                .peer()
-                .list_all_tools()
-                .await
-                .map_err(|e| McpError::Protocol(format!("list_tools: {e}")))?;
-            McpResult::Ok((new_service, tools))
-        };
-
-        let (new_service, tools) = tokio::time::timeout(connect_timeout, init)
-            .await
-            .map_err(|_| {
-                McpError::Protocol(format!(
-                    "reconnect timeout: spawn+handshake+list_tools exceeded {:?}",
-                    connect_timeout
-                ))
-            })??;
-        let kernel_tools: Vec<KernelTool> = tools
-            .into_iter()
-            .map(|t| KernelTool {
-                instance: self.instance_id.clone(),
-                name: t.name.to_string(),
-                description: t.description.map(|s| s.to_string()),
-                input_schema: serde_json::Value::Object(t.input_schema.as_ref().clone()),
-            })
-            .collect();
-
-        *self.service.write() = Some(new_service);
-        *self.tools_cache.write() = kernel_tools;
-        self.down.store(false, Ordering::Relaxed);
-        *self.down_reason.write() = None;
-        Ok(())
+        futures::future::join_all(
+            handles
+                .into_iter()
+                .map(|(uri, handle)| async move { stop_subscription(&uri, handle).await }),
+        )
+        .await;
     }
 
     fn instance_down_error(&self) -> McpError {
@@ -818,12 +851,10 @@ fn map_rmcp_service_error(
             ))
         }
         ServiceError::Timeout { timeout } => {
-            // A slow call is not a sick server. This matters concretely: a
-            // 5–15 minute kaibo consultation that overruns its `call_timeout`
-            // used to take the whole instance Down, and `mark_down` has no
-            // automatic recovery — `reconnect()` is never called on its own
-            // ("Phase 1 does not invoke this automatically"), so a single slow
-            // consult disabled kaibo until someone ran `kj mcp reload`.
+            // A slow call is not a sick server. A 5–15 minute kaibo
+            // consultation that overruns its `call_timeout` must not take the
+            // whole instance Down: `mark_down` has no automatic recovery, and
+            // only `kj mcp reload` replaces a down server.
             // Genuine unreachability still surfaces as a transport error below.
             let _ = instance;
             McpError::Protocol(format!("call timed out after {timeout:?}"))
@@ -914,13 +945,25 @@ fn decode_head(data: &str) -> Option<Vec<u8>> {
     use base64::Engine as _;
     // 88 characters are 66 bytes, past `kj::cas::SNIFF_LEN`.
     let head: String = data.chars().filter(|c| !c.is_ascii_whitespace()).take(88).collect();
+    // Base64 is ASCII; any other character means the blob is not base64, and
+    // slicing it by bytes could split a character.
+    if !head.is_ascii() {
+        return None;
+    }
     let usable = head.len() / 4 * 4;
     base64::engine::general_purpose::STANDARD.decode(&head[..usable]).ok()
 }
 
-/// The decoded size of base64 `data`, an upper bound read without decoding.
+/// The decoded size of base64 `data`, read without decoding: exact for
+/// well-formed data, padded or not.
 fn decoded_size_bound(data: &str) -> usize {
-    data.bytes().filter(|b| !b.is_ascii_whitespace()).count().div_ceil(4) * 3
+    let mut chars = 0usize;
+    let mut padding = 0usize;
+    for b in data.bytes().filter(|b| !b.is_ascii_whitespace()) {
+        chars += 1;
+        padding = if b == b'=' { padding + 1 } else { 0 };
+    }
+    (chars * 3 / 4).saturating_sub(padding.min(2))
 }
 
 /// Base64 as MCP carries it; line breaks and other whitespace are ignored.
@@ -962,6 +1005,17 @@ fn attach_line(image: ImagePayload<'_>, attach: &mut impl FnMut(&str, &[u8]) -> 
     }
 }
 
+fn json_kind(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::String(_) => "a string",
+        serde_json::Value::Array(_) => "an array",
+        serde_json::Value::Object(_) => "an object",
+    }
+}
+
 /// Bounds for SEP-2663 `tasks/get` polling intervals.
 const MIN_TASK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 const MAX_TASK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -972,6 +1026,68 @@ fn clamp_task_poll_interval(poll_interval_ms: Option<u64>) -> std::time::Duratio
         .map(std::time::Duration::from_millis)
         .unwrap_or(DEFAULT_TASK_POLL_INTERVAL)
         .clamp(MIN_TASK_POLL_INTERVAL, MAX_TASK_POLL_INTERVAL)
+}
+
+/// Send `tasks/cancel` for a remote task, waiting at most
+/// [`REMOTE_TEARDOWN_TIMEOUT`]. Best effort: a failure is logged, since the
+/// caller is already on its way out.
+async fn cancel_remote_task(peer: &Peer<RoleClient>, task_id: &str) {
+    match tokio::time::timeout(
+        REMOTE_TEARDOWN_TIMEOUT,
+        peer.cancel_task(CancelTaskParams::new(task_id)),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::warn!(task_id, "tasks/cancel failed: {err}"),
+        Err(_) => tracing::warn!(
+            task_id,
+            "tasks/cancel got no answer within {REMOTE_TEARDOWN_TIMEOUT:?}"
+        ),
+    }
+}
+
+/// Owns the duty to cancel a remote task. Every way out of the poll loop
+/// except a terminal task state cancels the task: an error return, an
+/// interrupt, and the future being dropped (the broker drops a call at its
+/// timeout or on interrupt, before the loop can react).
+struct RemoteTask {
+    peer: Peer<RoleClient>,
+    task_id: String,
+    running: bool,
+}
+
+impl RemoteTask {
+    /// The remote task reached a terminal state; nothing to cancel.
+    fn finished(&mut self) {
+        self.running = false;
+    }
+
+    /// Cancel the remote task now and wait for the answer.
+    async fn cancel(&mut self) {
+        // One shot: dropping this future mid-cancel must not send a second
+        // `tasks/cancel` from `Drop`.
+        self.running = false;
+        cancel_remote_task(&self.peer, &self.task_id).await;
+    }
+}
+
+impl Drop for RemoteTask {
+    fn drop(&mut self) {
+        if !self.running {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(task_id = %self.task_id, "remote task left running: no runtime to cancel it");
+            return;
+        };
+        let peer = self.peer.clone();
+        let task_id = std::mem::take(&mut self.task_id);
+        tracing::debug!(task_id = %task_id, "dropped while running; cancelling the remote task");
+        // A runtime that is shutting down drops this task unrun, and tokio
+        // does not say so: the remote task may then outlive the call.
+        runtime.spawn(async move { cancel_remote_task(&peer, &task_id).await });
+    }
 }
 
 impl ExternalMcpServer {
@@ -1024,6 +1140,11 @@ impl ExternalMcpServer {
         progress_token: String,
     ) -> McpResult<CallToolResult> {
         let task_id = create_task.task.task_id;
+        let mut remote = RemoteTask {
+            peer: peer.clone(),
+            task_id: task_id.clone(),
+            running: !create_task.task.status.is_terminal(),
+        };
         let mut poll_interval = clamp_task_poll_interval(create_task.task.poll_interval_ms);
         let mut last_status_message = create_task.task.status_message;
         if let Some(msg) = &last_status_message {
@@ -1041,7 +1162,7 @@ impl ExternalMcpServer {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
-                        let _ = peer.cancel_task(CancelTaskParams::new(&task_id)).await;
+                        remote.cancel().await;
                         return Err(McpError::Cancelled);
                     }
                     _ = tokio::time::sleep(poll_interval) => {}
@@ -1052,7 +1173,7 @@ impl ExternalMcpServer {
             let get_result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    let _ = peer.cancel_task(CancelTaskParams::new(&task_id)).await;
+                    remote.cancel().await;
                     return Err(McpError::Cancelled);
                 }
                 res = peer.get_task(GetTaskParams::new(&task_id)) => {
@@ -1079,7 +1200,7 @@ impl ExternalMcpServer {
                     let responses = match self.fulfill_input_requests(input_requests, cancel).await {
                         Ok(responses) => responses,
                         Err(McpError::Cancelled) => {
-                            let _ = peer.cancel_task(CancelTaskParams::new(&task_id)).await;
+                            remote.cancel().await;
                             return Err(McpError::Cancelled);
                         }
                         Err(err) => return Err(err),
@@ -1087,7 +1208,7 @@ impl ExternalMcpServer {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
-                            let _ = peer.cancel_task(CancelTaskParams::new(&task_id)).await;
+                            remote.cancel().await;
                             return Err(McpError::Cancelled);
                         }
                         res = peer.update_task(UpdateTaskParams::new(&task_id, responses)) => {
@@ -1096,6 +1217,7 @@ impl ExternalMcpServer {
                     }
                 }
                 TaskPayload::Completed { result } => {
+                    remote.finished();
                     let call_result: CallToolResult =
                         serde_json::from_value(serde_json::Value::Object(result)).map_err(|e| {
                             McpError::Protocol(format!(
@@ -1105,6 +1227,7 @@ impl ExternalMcpServer {
                     return Ok(call_result);
                 }
                 TaskPayload::Failed { error } => {
+                    remote.finished();
                     let msg = error
                         .get("message")
                         .and_then(|v| v.as_str())
@@ -1112,7 +1235,10 @@ impl ExternalMcpServer {
                         .unwrap_or_else(|| serde_json::Value::Object(error).to_string());
                     return Err(McpError::Protocol(format!("task {task_id} failed: {msg}")));
                 }
-                TaskPayload::Cancelled => return Err(McpError::Cancelled),
+                TaskPayload::Cancelled => {
+                    remote.finished();
+                    return Err(McpError::Cancelled);
+                }
                 _ => {
                     return Err(McpError::Protocol(format!(
                         "unrecognized task payload for task {task_id}"
@@ -1130,6 +1256,25 @@ impl McpServerLike for ExternalMcpServer {
     }
 
     async fn list_tools(&self, _ctx: &CallContext) -> McpResult<Vec<KernelTool>> {
+        if self.tools_dirty.swap(false, Ordering::SeqCst) {
+            let peer = {
+                let guard = self.service.read();
+                match guard.as_ref() {
+                    Some(s) => s.peer().clone(),
+                    None => return Err(self.instance_down_error()),
+                }
+            };
+            match peer.list_all_tools().await {
+                Ok(tools) => *self.tools_cache.write() = kernel_tools(&self.instance_id, tools),
+                Err(e) => {
+                    // The cache is still stale; the next call tries again.
+                    self.tools_dirty.store(true, Ordering::SeqCst);
+                    return Err(map_rmcp_service_error(e, &self.instance_id, |reason| {
+                        self.mark_down(reason);
+                    }));
+                }
+            }
+        }
         Ok(self.tools_cache.read().clone())
     }
 
@@ -1139,7 +1284,7 @@ impl McpServerLike for ExternalMcpServer {
         ctx: &CallContext,
         cancel: CancellationToken,
     ) -> McpResult<KernelToolResult> {
-        if self.down.load(Ordering::Relaxed) {
+        if self.down.load(Ordering::SeqCst) {
             let reason = self
                 .down_reason
                 .read()
@@ -1153,8 +1298,15 @@ impl McpServerLike for ExternalMcpServer {
 
         // Build CallToolRequestParams, attaching _meta and arguments.
         let mut req = CallToolRequestParams::new(params.tool.clone());
-        if let serde_json::Value::Object(map) = params.arguments.clone() {
-            req = req.with_arguments(map);
+        match params.arguments.clone() {
+            serde_json::Value::Object(map) => req = req.with_arguments(map),
+            serde_json::Value::Null => {}
+            other => {
+                return Err(McpError::InvalidParams(serde::de::Error::custom(format!(
+                    "tool arguments must be a JSON object, got {}",
+                    json_kind(&other)
+                ))));
+            }
         }
         let meta = self.build_meta(ctx);
         let progress_token = meta
@@ -1373,7 +1525,7 @@ impl McpServerLike for ExternalMcpServer {
             let filter = SubscriptionFilter::builder()
                 .resource_subscription(uri)
                 .build();
-            let mut sub = peer.listen(filter).await.map_err(|e| {
+            let mut sub = open_listen(&peer, filter.clone()).await.map_err(|e| {
                 map_rmcp_service_error(e, &self.instance_id, |reason| {
                     self.mark_down(reason);
                 })
@@ -1383,38 +1535,106 @@ impl McpServerLike for ExternalMcpServer {
             let task_cancel = cancel.clone();
             let tx = self.notif_tx.clone();
             let uri_for_log = uri.to_string();
+            let lost: Arc<PlRwLock<Option<String>>> = Arc::default();
+            let task_lost = lost.clone();
+            let task_tools_dirty = self.tools_dirty.clone();
             let task = tokio::spawn(async move {
+                // Streams lost without having stayed up for
+                // `LISTEN_STABLE_AFTER`. Past `LISTEN_REESTABLISH_ATTEMPTS`
+                // the task gives up and the server stays degraded until the
+                // resource is subscribed again.
+                let mut failures = 0u32;
+                let mut up_since = tokio::time::Instant::now();
                 loop {
-                    tokio::select! {
-                        biased;
-                        _ = task_cancel.cancelled() => {
-                            let _ = sub.cancel().await;
-                            break;
-                        }
-                        item = sub.next() => {
-                            match item {
-                                Ok(Some(notif)) => forward_subscription_notification(&tx, notif),
-                                Ok(None) => break,
-                                Err(err) => {
-                                    tracing::warn!(
-                                        uri = %uri_for_log,
-                                        "subscriptions/listen stream error: {err}"
-                                    );
-                                    break;
+                    let ended = loop {
+                        tokio::select! {
+                            biased;
+                            _ = task_cancel.cancelled() => {
+                                let _ = sub.cancel().await;
+                                return;
+                            }
+                            item = sub.next() => match item {
+                                Ok(Some(notif)) => {
+                                    forward_subscription_notification(&tx, &task_tools_dirty, notif);
                                 }
+                                Ok(None) => break "the server ended the stream".to_string(),
+                                Err(err) => break format!("stream error: {err}"),
                             }
                         }
+                    };
+                    if up_since.elapsed() >= LISTEN_STABLE_AFTER {
+                        failures = 0;
                     }
+                    let lost_reason = format!("subscriptions/listen stream lost: {ended}");
+                    *task_lost.write() = Some(lost_reason.clone());
+                    sub = loop {
+                        failures += 1;
+                        if failures > LISTEN_REESTABLISH_ATTEMPTS {
+                            tracing::warn!(
+                                uri = %uri_for_log,
+                                "{lost_reason}; gave up after {LISTEN_REESTABLISH_ATTEMPTS} attempts"
+                            );
+                            *task_lost.write() = Some(format!(
+                                "{lost_reason}; not re-established after {LISTEN_REESTABLISH_ATTEMPTS} attempts; subscribe to the resource again to retry"
+                            ));
+                            return;
+                        }
+                        let backoff = LISTEN_BACKOFF_BASE * (1 << (failures - 1).min(3));
+                        tracing::warn!(
+                            uri = %uri_for_log,
+                            "{lost_reason}; re-establishing in {backoff:?} (attempt {failures} of {LISTEN_REESTABLISH_ATTEMPTS})"
+                        );
+                        tokio::select! {
+                            biased;
+                            _ = task_cancel.cancelled() => return,
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                        let opened = tokio::select! {
+                            biased;
+                            _ = task_cancel.cancelled() => return,
+                            opened = open_listen(&peer, filter.clone()) => opened,
+                        };
+                        match opened {
+                            Ok(new_sub) => break new_sub,
+                            Err(err) => tracing::warn!(
+                                uri = %uri_for_log,
+                                "subscriptions/listen re-establish failed: {err}"
+                            ),
+                        }
+                    };
+                    if task_cancel.is_cancelled() {
+                        let _ = sub.cancel().await;
+                        return;
+                    }
+                    up_since = tokio::time::Instant::now();
+                    *task_lost.write() = None;
+                    tracing::info!(uri = %uri_for_log, "subscriptions/listen stream re-established");
+                    // Updates sent while the stream was gone are lost; tell
+                    // the context to read the resource again.
+                    let _ = tx.send(ServerNotification::ResourceUpdated {
+                        uri: uri_for_log.clone(),
+                    });
                 }
             });
 
-            let displaced = self
-                .subscriptions
-                .write()
-                .insert(uri.to_string(), SubscriptionHandle { cancel, task });
-            if let Some(old) = displaced {
-                old.cancel.cancel();
-                let _ = old.task.await;
+            // `shutdown` sets `closed` before it drains; checking under the
+            // same lock the drain takes means a stream is either drained or
+            // never installed.
+            let displaced = {
+                let mut guard = self.subscriptions.write();
+                if self.closed.load(Ordering::SeqCst) {
+                    None
+                } else {
+                    Some(guard.insert(uri.to_string(), SubscriptionHandle { cancel: cancel.clone(), task, lost }))
+                }
+            };
+            match displaced {
+                Some(Some(old)) => stop_subscription(uri, old).await,
+                Some(None) => {}
+                None => {
+                    cancel.cancel();
+                    return Err(self.instance_down_error());
+                }
             }
             return Ok(());
         }
@@ -1447,8 +1667,7 @@ impl McpServerLike for ExternalMcpServer {
         if uses_subscriptions_listen(&peer) {
             let removed = self.subscriptions.write().remove(uri);
             if let Some(handle) = removed {
-                handle.cancel.cancel();
-                let _ = handle.task.await;
+                stop_subscription(uri, handle).await;
             }
             return Ok(());
         }
@@ -1478,20 +1697,34 @@ impl McpServerLike for ExternalMcpServer {
                 .clone()
                 .unwrap_or_else(|| "unknown".to_string());
             Health::Down { reason }
+        } else if let Some(reason) = self
+            .subscriptions
+            .read()
+            .iter()
+            .find_map(|(uri, h)| h.lost.read().as_ref().map(|why| format!("{uri}: {why}")))
+        {
+            Health::Degraded { reason }
         } else {
             Health::Ready
         }
     }
 
     async fn shutdown(&self) -> McpResult<()> {
+        self.closed.store(true, Ordering::SeqCst);
+        self.mark_down("server was shut down");
         self.cancel_all_subscriptions().await;
         // Drop the guard before awaiting — parking_lot guards aren't Send.
         let service = { self.service.write().take() };
         if let Some(service) = service {
-            service
-                .cancel()
-                .await
-                .map_err(|e| McpError::Protocol(format!("shutdown: {e}")))?;
+            match tokio::time::timeout(REMOTE_TEARDOWN_TIMEOUT, service.cancel()).await {
+                Ok(result) => {
+                    result.map_err(|e| McpError::Protocol(format!("shutdown: {e}")))?;
+                }
+                Err(_) => tracing::warn!(
+                    instance = %self.instance_id,
+                    "MCP service did not shut down within {REMOTE_TEARDOWN_TIMEOUT:?}; abandoning it"
+                ),
+            }
         }
         Ok(())
     }
@@ -1510,17 +1743,14 @@ mod tests {
         let (tx, _) = broadcast::channel(16);
         ExternalMcpServer {
             instance_id: InstanceId::new(instance),
-            config: McpServerConfig {
-                name: instance.to_string(),
-                command: String::from("/bin/true"),
-                ..Default::default()
-            },
             service: PlRwLock::new(None),
             tools_cache: PlRwLock::new(Vec::new()),
             notif_tx: tx,
             subscriptions: PlRwLock::new(HashMap::new()),
             down: AtomicBool::new(false),
             down_reason: PlRwLock::new(None),
+            closed: AtomicBool::new(false),
+            tools_dirty: Arc::default(),
             images: None,
             elicitation_responder: Arc::new(PlRwLock::new(None)),
         }
@@ -1788,11 +2018,9 @@ mod tests {
 
     // ---- connect() against a real subprocess ---------------------------
     //
-    // Neither `connect()` nor `reconnect()` had ANY test coverage before
-    // this module gained a caller (`mcp::external_registry`) — the tests
-    // above all construct `ExternalMcpServer` by hand, bypassing the spawn
-    // + rmcp handshake entirely. The two below close the "fails loudly"
-    // half of that gap (no real MCP-speaking process involved — just a
+    // The tests above construct `ExternalMcpServer` by hand, bypassing the
+    // spawn + rmcp handshake. The two below cover the "fails loudly"
+    // half of `connect()` (no real MCP-speaking process involved — just a
     // missing binary and a silent one). The "connects and actually works"
     // half needs `mcp_stub_server`'s `CARGO_BIN_EXE_mcp_stub_server`, which
     // Cargo only defines for *integration* tests, not `--lib` unit tests —
@@ -1852,7 +2080,7 @@ mod tests {
 
     // ---- orphan protection (defect fix) --------------------------------
     //
-    // `connect()`/`reconnect()` route every spawned Command through
+    // `connect()` routes every spawned Command through
     // `harden_child_command`, which sets `setpgid(None, None)` +
     // `PR_SET_PDEATHSIG(SIGKILL)` in `pre_exec`.
     #[test]
@@ -2048,16 +2276,14 @@ mod tests {
 
         let external = ExternalMcpServer {
             instance_id: InstanceId::new("test.sub"),
-            config: McpServerConfig {
-                name: "sub".into(),
-                ..Default::default()
-            },
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(Vec::new()),
             notif_tx,
             subscriptions: PlRwLock::new(HashMap::new()),
             down: AtomicBool::new(false),
             down_reason: PlRwLock::new(None),
+            closed: AtomicBool::new(false),
+            tools_dirty: Arc::default(),
             images: None,
             elicitation_responder: Arc::new(PlRwLock::new(None)),
         };
@@ -2161,16 +2387,14 @@ mod tests {
 
         let external = ExternalMcpServer {
             instance_id: InstanceId::new("test.legacy_sub"),
-            config: McpServerConfig {
-                name: "legacy_sub".into(),
-                ..Default::default()
-            },
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(Vec::new()),
             notif_tx,
             subscriptions: PlRwLock::new(HashMap::new()),
             down: AtomicBool::new(false),
             down_reason: PlRwLock::new(None),
+            closed: AtomicBool::new(false),
+            tools_dirty: Arc::default(),
             images: None,
             elicitation_responder: Arc::new(PlRwLock::new(None)),
         };
@@ -2281,6 +2505,8 @@ mod tests {
 
         let seen_header = std::sync::Arc::new(parking_lot::Mutex::new(None::<String>));
         let seen_header_srv = seen_header.clone();
+        let seen_paths = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let seen_paths_srv = seen_paths.clone();
 
         let mcp_service = std::sync::Arc::new(StreamableHttpService::new(
             || Ok(UnixEchoServer),
@@ -2292,13 +2518,16 @@ mod tests {
             while let Ok((stream, _)) = listener.accept().await {
                 let svc = mcp_service.clone();
                 let header_slot = seen_header_srv.clone();
+                let path_slot = seen_paths_srv.clone();
                 tokio::spawn(async move {
                     let io = hyper_util::rt::TokioIo::new(stream);
                     let hyper_svc = hyper::service::service_fn(
                         move |req: hyper::Request<hyper::body::Incoming>| {
                             let svc = svc.clone();
                             let header_slot = header_slot.clone();
+                            let path_slot = path_slot.clone();
                             async move {
+                                path_slot.lock().push(req.uri().path().to_string());
                                 if let Some(v) = req.headers().get("x-test-client")
                                     && let Ok(s) = v.to_str()
                                 {
@@ -2351,6 +2580,12 @@ mod tests {
         assert!(!result.is_error);
         assert_eq!(texts(&result), vec!["echo:hello-uds"]);
         assert_eq!(seen_header.lock().as_deref(), Some("kaijutsu-test"));
+        let paths = seen_paths.lock().clone();
+        assert!(!paths.is_empty(), "the server saw no request");
+        assert!(
+            paths.iter().all(|p| p == "/mcp"),
+            "every request goes to the default URI path /mcp, saw {paths:?}"
+        );
 
         external.shutdown().await.expect("shutdown");
         server_task.abort();
@@ -2359,13 +2594,13 @@ mod tests {
     // ---- Elicitation, MRTR, and SEP-2663 Tasks --------------------------
 
     #[test]
-    fn client_advertises_elicitation_and_tasks_capabilities() {
+    fn client_advertises_tasks_but_not_elicitation() {
         let (tx, _) = broadcast::channel(4);
         let handler = BrokerClientHandler::new(tx);
         let caps = handler.get_info().capabilities;
         assert!(
-            caps.elicitation.is_some(),
-            "client must advertise elicitation capability"
+            caps.elicitation.is_none(),
+            "client must not advertise elicitation while every request is declined"
         );
         assert!(
             caps.supports_tasks(),
@@ -2458,16 +2693,14 @@ mod tests {
 
         let external = ExternalMcpServer {
             instance_id: InstanceId::new("test.mrtr"),
-            config: McpServerConfig {
-                name: "mrtr".into(),
-                ..Default::default()
-            },
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(Vec::new()),
             notif_tx,
             subscriptions: PlRwLock::new(HashMap::new()),
             down: AtomicBool::new(false),
             down_reason: PlRwLock::new(None),
+            closed: AtomicBool::new(false),
+            tools_dirty: Arc::default(),
             images: None,
             elicitation_responder: Arc::new(PlRwLock::new(None)),
         }
@@ -2522,6 +2755,12 @@ mod tests {
         tasks: rmcp::task_manager::TaskManager,
         started: Arc<tokio::sync::Notify>,
         cancelled: Arc<tokio::sync::Notify>,
+        /// `tasks/get` answers with an error while set.
+        fail_get: Arc<AtomicBool>,
+        /// `tasks/cancel` never answers while set.
+        hang_cancel: Arc<AtomicBool>,
+        /// `tasks/cancel` requests received.
+        cancel_calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl TaskTestServer {
@@ -2530,6 +2769,9 @@ mod tests {
                 tasks: rmcp::task_manager::TaskManager::new(),
                 started: Arc::new(tokio::sync::Notify::new()),
                 cancelled: Arc::new(tokio::sync::Notify::new()),
+                fail_get: Arc::new(AtomicBool::new(false)),
+                hang_cancel: Arc::new(AtomicBool::new(false)),
+                cancel_calls: Arc::default(),
             }
         }
     }
@@ -2621,10 +2863,13 @@ mod tests {
         ) -> impl std::future::Future<Output = Result<rmcp::model::GetTaskResult, rmcp::ErrorData>>
         + Send
         + '_ {
-            let res = self
-                .tasks
-                .get_task(&request.task_id)
-                .map(rmcp::model::GetTaskResult::new);
+            let res = if self.fail_get.load(Ordering::Relaxed) {
+                Err(rmcp::ErrorData::internal_error("get_task refused", None))
+            } else {
+                self.tasks
+                    .get_task(&request.task_id)
+                    .map(rmcp::model::GetTaskResult::new)
+            };
             std::future::ready(res)
         }
 
@@ -2644,9 +2889,397 @@ mod tests {
             request: rmcp::model::CancelTaskParams,
             _context: rmcp::service::RequestContext<rmcp::RoleServer>,
         ) -> impl std::future::Future<Output = Result<(), rmcp::ErrorData>> + Send + '_ {
+            let hang = self.hang_cancel.load(Ordering::Relaxed);
+            self.cancel_calls.fetch_add(1, Ordering::SeqCst);
             let res = self.tasks.cancel_task(&request.task_id);
-            std::future::ready(res)
+            async move {
+                if hang {
+                    std::future::pending::<()>().await;
+                }
+                res
+            }
         }
+    }
+
+    /// An `ExternalMcpServer` on an in-memory connection to a
+    /// [`TaskTestServer`] that advertises `hang_task`.
+    async fn task_external(
+        instance: &str,
+    ) -> (
+        Arc<ExternalMcpServer>,
+        TaskTestServer,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let server_handler = TaskTestServer::new();
+        let handler_for_test = server_handler.clone();
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let server_task = tokio::spawn(async move {
+            let running = rmcp::serve_server(server_handler, server_io)
+                .await
+                .expect("serve_server");
+            let _ = running.waiting().await;
+        });
+        let (notif_tx, _) = broadcast::channel(64);
+        let running_client = BrokerClientHandler::new(notif_tx.clone())
+            .serve_with_lifecycle(client_io, client_lifecycle_mode())
+            .await
+            .expect("serve_with_lifecycle");
+        let tool = KernelTool {
+            instance: InstanceId::new(instance),
+            name: "hang_task".to_string(),
+            description: None,
+            input_schema: serde_json::json!({ "type": "object" }),
+        };
+        let external = Arc::new(ExternalMcpServer {
+            instance_id: InstanceId::new(instance),
+            service: PlRwLock::new(Some(running_client)),
+            tools_cache: PlRwLock::new(vec![tool]),
+            notif_tx,
+            subscriptions: PlRwLock::new(HashMap::new()),
+            down: AtomicBool::new(false),
+            down_reason: PlRwLock::new(None),
+            closed: AtomicBool::new(false),
+            tools_dirty: Arc::default(),
+            images: None,
+            elicitation_responder: Arc::new(PlRwLock::new(None)),
+        });
+        (external, handler_for_test, server_task)
+    }
+
+    fn hang_task_params(instance: &str) -> KernelCallParams {
+        KernelCallParams {
+            instance: InstanceId::new(instance),
+            tool: "hang_task".to_string(),
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    fn broker_policy(call_timeout: std::time::Duration) -> crate::mcp::InstancePolicy {
+        crate::mcp::InstancePolicy {
+            call_timeout,
+            max_result_bytes: 1 << 20,
+            max_concurrency: 4,
+        }
+    }
+
+    /// The broker's call timeout abandons the call; the remote task must
+    /// still receive `tasks/cancel`.
+    #[tokio::test]
+    async fn broker_call_timeout_cancels_the_remote_task() {
+        let (external, server, server_task) = task_external("test.bt").await;
+        let broker = Arc::new(crate::mcp::Broker::new());
+        broker
+            .register(external.clone(), broker_policy(std::time::Duration::from_millis(300)))
+            .await
+            .expect("register");
+
+        let err = broker
+            .call_tool(hang_task_params("test.bt"), &CallContext::test(), CancellationToken::new())
+            .await
+            .expect_err("the call must time out");
+        assert!(
+            matches!(err, McpError::Policy(crate::mcp::PolicyError::Timeout { .. })),
+            "expected a timeout, got {err:?}"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), server.cancelled.notified())
+            .await
+            .expect("the remote task must receive tasks/cancel after the broker timeout");
+
+        external.shutdown().await.expect("shutdown");
+        server_task.abort();
+    }
+
+    /// An interrupt through the broker drops the poll future; the remote
+    /// task must still receive `tasks/cancel`.
+    #[tokio::test]
+    async fn broker_interrupt_cancels_the_remote_task() {
+        let (external, server, server_task) = task_external("test.bi").await;
+        let broker = Arc::new(crate::mcp::Broker::new());
+        broker
+            .register(external.clone(), broker_policy(std::time::Duration::from_secs(60)))
+            .await
+            .expect("register");
+
+        let cancel = CancellationToken::new();
+        let call_cancel = cancel.clone();
+        let broker_for_call = broker.clone();
+        let call = tokio::spawn(async move {
+            broker_for_call
+                .call_tool(hang_task_params("test.bi"), &CallContext::test(), call_cancel)
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), server.started.notified())
+            .await
+            .expect("server task should start");
+        cancel.cancel();
+
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), call)
+            .await
+            .expect("the call returns promptly on interrupt")
+            .expect("join")
+            .expect_err("an interrupted call is an error");
+        assert!(matches!(err, McpError::Cancelled), "expected Cancelled, got {err:?}");
+        tokio::time::timeout(std::time::Duration::from_secs(2), server.cancelled.notified())
+            .await
+            .expect("the remote task must receive tasks/cancel after the interrupt");
+
+        external.shutdown().await.expect("shutdown");
+        server_task.abort();
+    }
+
+    /// A poll that fails leaves the remote task running unless it is cancelled.
+    #[tokio::test]
+    async fn a_failed_poll_cancels_the_remote_task() {
+        let (external, server, server_task) = task_external("test.pf").await;
+        server.fail_get.store(true, Ordering::Relaxed);
+
+        let err = external
+            .call_tool(hang_task_params("test.pf"), &CallContext::test(), CancellationToken::new())
+            .await
+            .expect_err("tasks/get fails");
+        assert!(matches!(err, McpError::Protocol(_)), "expected Protocol, got {err:?}");
+        tokio::time::timeout(std::time::Duration::from_secs(2), server.cancelled.notified())
+            .await
+            .expect("the remote task must receive tasks/cancel after a poll error");
+
+        external.shutdown().await.expect("shutdown");
+        server_task.abort();
+    }
+
+    /// `tasks/cancel` to a server that never answers must not pin the
+    /// cancelled call.
+    #[tokio::test(start_paused = true)]
+    async fn cancel_task_is_bounded() {
+        let (external, server, server_task) = task_external("test.cb").await;
+        server.hang_cancel.store(true, Ordering::Relaxed);
+
+        let cancel = CancellationToken::new();
+        let call_cancel = cancel.clone();
+        let external_for_call = external.clone();
+        let call = tokio::spawn(async move {
+            external_for_call
+                .call_tool(hang_task_params("test.cb"), &CallContext::test(), call_cancel)
+                .await
+        });
+        server.started.notified().await;
+        cancel.cancel();
+
+        let err = tokio::time::timeout(REMOTE_TEARDOWN_TIMEOUT + std::time::Duration::from_secs(1), call)
+            .await
+            .expect("a cancelled call must not wait on an unanswered tasks/cancel")
+            .expect("join")
+            .expect_err("cancelled");
+        assert!(matches!(err, McpError::Cancelled), "expected Cancelled, got {err:?}");
+
+        server_task.abort();
+    }
+
+    fn stuck_subscription() -> SubscriptionHandle {
+        SubscriptionHandle {
+            cancel: CancellationToken::new(),
+            task: tokio::spawn(std::future::pending::<()>()),
+            lost: Arc::default(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_does_not_wait_on_a_stuck_subscription() {
+        let external = fake_server("test.stuck");
+        external.subscriptions.write().insert("kaijutsu://u".into(), stuck_subscription());
+        tokio::time::timeout(REMOTE_TEARDOWN_TIMEOUT + std::time::Duration::from_secs(1), external.shutdown())
+            .await
+            .expect("shutdown must bound the wait on a subscription task")
+            .expect("shutdown");
+        assert!(external.subscriptions.read().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unsubscribe_does_not_wait_on_a_stuck_subscription() {
+        let (update_tx, _) = tokio::sync::broadcast::channel::<String>(16);
+        let server_handler = SubscriptionTestServer {
+            update_tx,
+            cancelled_tx: Arc::new(tokio::sync::Notify::new()),
+        };
+        let (external, server_task) = subscription_external("test.us", server_handler).await;
+        let ctx = CallContext::test();
+        external.subscribe("kaijutsu://u", &ctx).await.expect("subscribe");
+        external
+            .subscriptions
+            .write()
+            .get_mut("kaijutsu://u")
+            .expect("subscribed")
+            .task = tokio::spawn(std::future::pending::<()>());
+
+        tokio::time::timeout(
+            REMOTE_TEARDOWN_TIMEOUT + std::time::Duration::from_secs(1),
+            external.unsubscribe("kaijutsu://u", &ctx),
+        )
+        .await
+        .expect("unsubscribe must bound the wait on a subscription task")
+        .expect("unsubscribe");
+        server_task.abort();
+    }
+
+    /// A blob that is not ASCII is not base64; sniffing it must not slice
+    /// inside a character.
+    #[test]
+    fn a_multibyte_blob_without_a_mime_type_is_not_an_image() {
+        assert!(decode_head(&"\u{20ac}".repeat(2)).is_none());
+    }
+
+    #[derive(Clone)]
+    struct FlakyListenServer {
+        listens: Arc<std::sync::atomic::AtomicUsize>,
+        /// The first this-many `subscriptions/listen` streams end at once.
+        end_first: usize,
+        update_tx: tokio::sync::broadcast::Sender<String>,
+    }
+
+    impl rmcp::ServerHandler for FlakyListenServer {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            let mut info = rmcp::model::ServerConfig::default();
+            info.protocol_version = ProtocolVersion::V_2026_07_28;
+            info.capabilities = rmcp::model::ServerCapabilities::builder()
+                .enable_resources()
+                .enable_resources_subscribe()
+                .build();
+            info
+        }
+
+        fn accepted_subscription_filter(
+            &self,
+            requested: &rmcp::model::SubscriptionFilter,
+        ) -> Option<rmcp::model::SubscriptionFilter> {
+            Some(requested.clone())
+        }
+
+        fn listen(
+            &self,
+            context: rmcp::service::SubscriptionContext,
+        ) -> impl std::future::Future<Output = Result<(), rmcp::ErrorData>> + Send + '_ {
+            let n = self.listens.fetch_add(1, Ordering::SeqCst);
+            let ends = n < self.end_first;
+            let mut rx = self.update_tx.subscribe();
+            async move {
+                if ends {
+                    return Ok(());
+                }
+                loop {
+                    tokio::select! {
+                        _ = context.cancelled() => break,
+                        Ok(uri) = rx.recv() => {
+                            let _ = context.sink().notify_resource_updated(uri).await;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn subscription_external<H: rmcp::ServerHandler>(
+        instance: &str,
+        server_handler: H,
+    ) -> (ExternalMcpServer, tokio::task::JoinHandle<()>) {
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let server_task = tokio::spawn(async move {
+            let running = rmcp::serve_server(server_handler, server_io)
+                .await
+                .expect("serve_server");
+            let _ = running.waiting().await;
+        });
+        let (notif_tx, _) = broadcast::channel(64);
+        let running_client = BrokerClientHandler::new(notif_tx.clone())
+            .serve_with_lifecycle(client_io, client_lifecycle_mode())
+            .await
+            .expect("serve_with_lifecycle");
+        let external = ExternalMcpServer {
+            instance_id: InstanceId::new(instance),
+            service: PlRwLock::new(Some(running_client)),
+            tools_cache: PlRwLock::new(Vec::new()),
+            notif_tx,
+            subscriptions: PlRwLock::new(HashMap::new()),
+            down: AtomicBool::new(false),
+            down_reason: PlRwLock::new(None),
+            closed: AtomicBool::new(false),
+            tools_dirty: Arc::default(),
+            images: None,
+            elicitation_responder: Arc::new(PlRwLock::new(None)),
+        };
+        (external, server_task)
+    }
+
+    /// A listen stream the server ends is opened again; the context is told to
+    /// re-read the resource, and later updates arrive.
+    #[tokio::test(start_paused = true)]
+    async fn an_ended_listen_stream_is_reestablished() {
+        let (update_tx, _) = tokio::sync::broadcast::channel::<String>(16);
+        let listens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (external, server_task) = subscription_external(
+            "test.re",
+            FlakyListenServer { listens: listens.clone(), end_first: 1, update_tx: update_tx.clone() },
+        )
+        .await;
+        let mut rx = external.notifications();
+        external
+            .subscribe("kaijutsu://u", &CallContext::test())
+            .await
+            .expect("subscribe");
+
+        let resync = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+            .await
+            .expect("a re-established stream must tell the context to re-read")
+            .expect("recv");
+        assert!(
+            matches!(&resync, ServerNotification::ResourceUpdated { uri } if uri == "kaijutsu://u"),
+            "expected a resync ResourceUpdated, got {resync:?}"
+        );
+        assert_eq!(listens.load(Ordering::SeqCst), 2);
+
+        update_tx.send("kaijutsu://u".to_string()).expect("send");
+        let live = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("updates flow on the new stream")
+            .expect("recv");
+        assert!(matches!(live, ServerNotification::ResourceUpdated { .. }));
+        assert!(matches!(external.health().await, Health::Ready));
+
+        external.shutdown().await.expect("shutdown");
+        server_task.abort();
+    }
+
+    /// A stream that keeps ending is given up on, and the server reports
+    /// itself degraded instead of looking subscribed.
+    #[tokio::test(start_paused = true)]
+    async fn a_listen_stream_that_cannot_be_kept_marks_the_server_degraded() {
+        let (update_tx, _) = tokio::sync::broadcast::channel::<String>(16);
+        let (external, server_task) = subscription_external(
+            "test.dg",
+            FlakyListenServer {
+                listens: Arc::default(),
+                end_first: usize::MAX,
+                update_tx,
+            },
+        )
+        .await;
+        external
+            .subscribe("kaijutsu://u", &CallContext::test())
+            .await
+            .expect("subscribe");
+
+        let mut degraded = None;
+        for _ in 0..120 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if let Health::Degraded { reason } = external.health().await {
+                degraded = Some(reason);
+                break;
+            }
+        }
+        let reason = degraded.expect("the server must report a lost listen stream");
+        assert!(reason.contains("subscriptions/listen"), "reason: {reason}");
+
+        external.shutdown().await.expect("shutdown");
+        server_task.abort();
     }
 
     #[tokio::test]
@@ -2669,16 +3302,14 @@ mod tests {
 
         let external = ExternalMcpServer {
             instance_id: InstanceId::new("test.task"),
-            config: McpServerConfig {
-                name: "task".into(),
-                ..Default::default()
-            },
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(Vec::new()),
             notif_tx,
             subscriptions: PlRwLock::new(HashMap::new()),
             down: AtomicBool::new(false),
             down_reason: PlRwLock::new(None),
+            closed: AtomicBool::new(false),
+            tools_dirty: Arc::default(),
             images: None,
             elicitation_responder: Arc::new(PlRwLock::new(None)),
         }
@@ -2749,16 +3380,14 @@ mod tests {
 
         let external = Arc::new(ExternalMcpServer {
             instance_id: InstanceId::new("test.cancel"),
-            config: McpServerConfig {
-                name: "cancel".into(),
-                ..Default::default()
-            },
             service: PlRwLock::new(Some(running_client)),
             tools_cache: PlRwLock::new(Vec::new()),
             notif_tx,
             subscriptions: PlRwLock::new(HashMap::new()),
             down: AtomicBool::new(false),
             down_reason: PlRwLock::new(None),
+            closed: AtomicBool::new(false),
+            tools_dirty: Arc::default(),
             images: None,
             elicitation_responder: Arc::new(PlRwLock::new(None)),
         });
@@ -2799,6 +3428,257 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), cancelled.notified())
             .await
             .expect("server task must observe tasks/cancel");
+
+        external.shutdown().await.expect("shutdown");
+        server_task.abort();
+    }
+
+    /// A cancel dropped while waiting on the server has already sent its
+    /// `tasks/cancel`; dropping the task must not send another.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancel_dropped_mid_flight_sends_one_tasks_cancel() {
+        let (external, server, server_task) = task_external("test.c1").await;
+        server.hang_cancel.store(true, Ordering::Relaxed);
+        let peer = external.service.read().as_ref().expect("service").peer().clone();
+        let mut remote = RemoteTask { peer, task_id: "t1".into(), running: true };
+
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_millis(100), remote.cancel()).await;
+        assert!(outcome.is_err(), "the unanswered cancel is still waiting");
+        drop(remote);
+        tokio::time::sleep(REMOTE_TEARDOWN_TIMEOUT + std::time::Duration::from_secs(1)).await;
+        assert_eq!(
+            server.cancel_calls.load(Ordering::SeqCst),
+            1,
+            "one task, one tasks/cancel"
+        );
+
+        external.shutdown().await.expect("shutdown");
+        server_task.abort();
+    }
+
+    /// An image of exactly the limit is attached, padding included.
+    #[test]
+    fn an_image_of_exactly_the_limit_is_attached() {
+        let max = super::super::block::MAX_ATTACHED_IMAGE_BYTES;
+        let mut bytes = PNG_HEAD.to_vec();
+        bytes.resize(max, 0);
+        let attached = std::cell::Cell::new(0);
+        let result = translate_result(
+            CallToolResult::success(vec![ContentBlock::image(b64(&bytes), "image/png")]),
+            |_, got| {
+                attached.set(got.len());
+                Ok("hash".into())
+            },
+        );
+        assert_eq!(attached.get(), max, "{}", texts(&result).join("\n"));
+
+        bytes.push(0);
+        let result = translate_result(
+            CallToolResult::success(vec![ContentBlock::image(b64(&bytes), "image/png")]),
+            |_, _| panic!("one byte over the limit is never attached"),
+        );
+        assert!(texts(&result).join("\n").contains("image limit"));
+    }
+
+    /// Arguments that are not a JSON object are refused, not sent as none.
+    #[tokio::test]
+    async fn non_object_arguments_are_invalid_params() {
+        let external = fake_server("test.args");
+        let err = external
+            .call_tool(
+                KernelCallParams {
+                    instance: InstanceId::new("test.args"),
+                    tool: "t".into(),
+                    arguments: serde_json::json!("not an object"),
+                },
+                &CallContext::test(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("arguments must be an object");
+        assert!(matches!(err, McpError::InvalidParams(_)), "got {err:?}");
+    }
+
+    /// A server that has been shut down is not Ready.
+    #[tokio::test]
+    async fn a_shut_down_server_reports_down() {
+        let external = fake_server("test.sd");
+        external.shutdown().await.expect("shutdown");
+        assert!(
+            matches!(external.health().await, Health::Down { .. }),
+            "got {:?}",
+            external.health().await
+        );
+    }
+
+    /// Stuck subscriptions are stopped together, not one wait after another.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_stops_stuck_subscriptions_concurrently() {
+        let external = fake_server("test.cc");
+        for n in 0..4 {
+            external
+                .subscriptions
+                .write()
+                .insert(format!("kaijutsu://u{n}"), stuck_subscription());
+        }
+        tokio::time::timeout(REMOTE_TEARDOWN_TIMEOUT + std::time::Duration::from_secs(1), external.shutdown())
+            .await
+            .expect("four stuck subscriptions must share one teardown bound")
+            .expect("shutdown");
+        assert!(external.subscriptions.read().is_empty());
+    }
+
+    /// Sends one update on every stream, then ends the stream.
+    #[derive(Clone)]
+    struct ChattyEndingServer;
+
+    impl rmcp::ServerHandler for ChattyEndingServer {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            let mut info = rmcp::model::ServerConfig::default();
+            info.protocol_version = ProtocolVersion::V_2026_07_28;
+            info.capabilities = rmcp::model::ServerCapabilities::builder()
+                .enable_resources()
+                .enable_resources_subscribe()
+                .build();
+            info
+        }
+
+        fn accepted_subscription_filter(
+            &self,
+            requested: &rmcp::model::SubscriptionFilter,
+        ) -> Option<rmcp::model::SubscriptionFilter> {
+            Some(requested.clone())
+        }
+
+        fn listen(
+            &self,
+            context: rmcp::service::SubscriptionContext,
+        ) -> impl std::future::Future<Output = Result<(), rmcp::ErrorData>> + Send + '_ {
+            async move {
+                let _ = context.sink().notify_resource_updated("kaijutsu://u".to_string()).await;
+                Ok(())
+            }
+        }
+    }
+
+    /// A server that sends one update and ends every stream is still a lost
+    /// stream: the task gives up and the server reports it, with the way to
+    /// recover.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_ends_after_each_update_still_degrades() {
+        let (external, server_task) = subscription_external("test.ch", ChattyEndingServer).await;
+        external
+            .subscribe("kaijutsu://u", &CallContext::test())
+            .await
+            .expect("subscribe");
+
+        let mut degraded = None;
+        for _ in 0..120 {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if let Health::Degraded { reason } = external.health().await {
+                if reason.contains("not re-established") {
+                    degraded = Some(reason);
+                    break;
+                }
+            }
+        }
+        let reason = degraded.expect("a stream that always ends must give up");
+        assert!(reason.contains("subscribe to the resource again"), "reason: {reason}");
+
+        external.shutdown().await.expect("shutdown");
+        server_task.abort();
+    }
+
+    /// Ends its first stream; holds the acknowledgment of the second until
+    /// the test opens the gate.
+    #[derive(Clone)]
+    struct GatedListenServer {
+        filters: Arc<std::sync::atomic::AtomicUsize>,
+        listens: Arc<std::sync::atomic::AtomicUsize>,
+        entered: Arc<tokio::sync::Notify>,
+        gate: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl rmcp::ServerHandler for GatedListenServer {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            let mut info = rmcp::model::ServerConfig::default();
+            info.protocol_version = ProtocolVersion::V_2026_07_28;
+            info.capabilities = rmcp::model::ServerCapabilities::builder()
+                .enable_resources()
+                .enable_resources_subscribe()
+                .build();
+            info
+        }
+
+        fn accepted_subscription_filter(
+            &self,
+            requested: &rmcp::model::SubscriptionFilter,
+        ) -> Option<rmcp::model::SubscriptionFilter> {
+            if self.filters.fetch_add(1, Ordering::SeqCst) == 1 {
+                self.entered.notify_one();
+                let _ = self
+                    .gate
+                    .lock()
+                    .expect("gate")
+                    .recv_timeout(std::time::Duration::from_secs(10));
+            }
+            Some(requested.clone())
+        }
+
+        fn listen(
+            &self,
+            context: rmcp::service::SubscriptionContext,
+        ) -> impl std::future::Future<Output = Result<(), rmcp::ErrorData>> + Send + '_ {
+            let first = self.listens.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                if !first {
+                    context.cancelled().await;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// A stream that finishes opening after its subscription was removed is
+    /// dropped quietly: no success log, no resync notification.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stream_opened_after_unsubscribe_is_dropped_quietly() {
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (external, server_task) = subscription_external(
+            "test.gl",
+            GatedListenServer {
+                filters: Arc::default(),
+                listens: Arc::default(),
+                entered: entered.clone(),
+                gate: Arc::new(std::sync::Mutex::new(gate_rx)),
+            },
+        )
+        .await;
+        let external = Arc::new(external);
+        let mut rx = external.notifications();
+        external
+            .subscribe("kaijutsu://u", &CallContext::test())
+            .await
+            .expect("subscribe");
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+            .await
+            .expect("the task re-opens the ended stream");
+
+        let unsub = {
+            let external = external.clone();
+            tokio::spawn(async move { external.unsubscribe("kaijutsu://u", &CallContext::test()).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        gate_tx.send(()).expect("open the gate");
+        unsub.await.expect("join").expect("unsubscribe");
+
+        let resync = rx.try_recv();
+        assert!(
+            resync.is_err(),
+            "an unsubscribed subscription must not resync, got {resync:?}"
+        );
 
         external.shutdown().await.expect("shutdown");
         server_task.abort();

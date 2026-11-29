@@ -312,6 +312,33 @@ fn ctrl_a_b_opens_and_closes_the_boards_browser() {
     assert!(closed, "boards browser never closed: {}", session.dump("boards close"));
 }
 
+/// Browsing boards is a read: it must author no block in the player's
+/// context (`execute_kj_quiet`, not `execute_kj`).
+#[test]
+fn browsing_boards_authors_no_blocks() {
+    let _serial = serial();
+    let (server, _key_dir, session) = spawn_session(24, 96);
+    wait_for_attach(&session);
+    let before = support::kernel_block_count(&server);
+
+    session.send("\x01b");
+    let loaded = session.wait_until(Duration::from_secs(10), |screen| {
+        screen_contains_str(screen, "BOARDS") && !screen_contains_str(screen, "loading boards")
+    });
+    assert!(loaded, "boards never finished loading: {}", session.dump("boards load"));
+    session.send("j");
+    session.send("r");
+    std::thread::sleep(Duration::from_millis(500));
+
+    assert_eq!(
+        support::kernel_block_count(&server),
+        before,
+        "browsing boards authored blocks in the player's context: {}",
+        session.dump("boards browse")
+    );
+}
+
+// ────────────────────────────────────────────────────────────────────────────
 // c2. The ledger view grows the viewport and keeps its key line on screen
 
 /// The ledger keeps its key-hints line (`Enter show ... Esc back`) on screen.

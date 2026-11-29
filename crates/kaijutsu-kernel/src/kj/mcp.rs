@@ -62,7 +62,7 @@ impl KjDispatcher {
         if argv.is_empty() {
             return clap_help_for::<McpArgs>();
         }
-        let parsed = match McpArgs::try_parse_from(argv) {
+        let parsed = match super::try_parse_cached::<McpArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
                 if matches!(

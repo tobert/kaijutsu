@@ -40,6 +40,29 @@ mod tests {
         assert!((srgba.red - expected.red).abs() < 0.01);
     }
 
+    /// The compiled fallback `Theme::default()` is what the app shows from
+    /// boot until the theme RPC arrives; it must equal the shipped theme on
+    /// every field, not just `bg`.
+    #[test]
+    fn compiled_theme_default_matches_the_shipped_theme() {
+        use bevy::reflect::PartialReflect;
+        let shipped = Theme::from(parse_theme_data(DEFAULT_THEME_TOML).unwrap());
+        let compiled = Theme::default();
+        let (shipped_dbg, compiled_dbg) = (
+            format!("{:?}", shipped.as_partial_reflect()),
+            format!("{:?}", compiled.as_partial_reflect()),
+        );
+        if shipped_dbg != compiled_dbg {
+            let differing: Vec<_> = shipped_dbg
+                .split(", ")
+                .zip(compiled_dbg.split(", "))
+                .filter(|(a, b)| a != b)
+                .map(|(a, b)| format!("shipped `{a}` vs compiled `{b}`"))
+                .collect();
+            panic!("Theme::default() drifted from assets/defaults/theme.toml: {differing:#?}");
+        }
+    }
+
     #[test]
     fn test_font_rainbow_param() {
         // Plain user prose receives the flowing color effect.

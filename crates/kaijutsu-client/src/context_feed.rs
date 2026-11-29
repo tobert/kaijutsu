@@ -363,6 +363,10 @@ pub enum MirrorError {
     /// half-applied batch. The mirror refuses everything until a fresh
     /// snapshot replaces them.
     NeedsRehydration,
+    /// Deliveries piled up waiting for a snapshot that never landed. The
+    /// buffer was dropped; the mirror needs a fresh snapshot, which covers
+    /// everything the dropped deliveries held.
+    BufferOverflow { cap: usize },
 }
 
 impl std::fmt::Display for MirrorError {
@@ -378,6 +382,10 @@ impl std::fmt::Display for MirrorError {
             Self::NeedsRehydration => write!(
                 f,
                 "mirror holds a half-applied delivery and needs a fresh snapshot"
+            ),
+            Self::BufferOverflow { cap } => write!(
+                f,
+                "more than {cap} deliveries buffered without a snapshot; buffer dropped"
             ),
         }
     }
@@ -396,6 +404,12 @@ pub enum HydrateError {
     #[error("apply context snapshot: {0}")]
     Mirror(#[from] MirrorError),
 }
+
+/// How many deliveries a mirror holds while it waits for a snapshot. A
+/// snapshot that is still missing after this many deliveries is not coming
+/// soon; the mirror drops the buffer and reports [`MirrorError::BufferOverflow`]
+/// so the caller fetches a new one.
+pub const MAX_BUFFERED_DELIVERIES: usize = 4096;
 
 /// A client's view of one context, maintained from the change feed.
 ///
@@ -500,6 +514,12 @@ impl ContextMirror {
         // is about to receive the snapshot that clears its poison, and the
         // deliveries it buffers meanwhile drain after that.
         if !self.snapshot_applied {
+            if self.buffered.len() >= MAX_BUFFERED_DELIVERIES {
+                self.buffered.clear();
+                return Err(MirrorError::BufferOverflow {
+                    cap: MAX_BUFFERED_DELIVERIES,
+                });
+            }
             self.buffered.push(delivery);
             return Ok(());
         }
@@ -709,6 +729,23 @@ mod tests {
                 assert_eq!(output.rich_json, rich.map(|json| serde_json::from_str(json).unwrap()));
             }
         }
+    }
+
+    #[test]
+    fn a_mirror_without_a_snapshot_stops_buffering_at_the_cap() {
+        let context = ctx();
+        let mut mirror = ContextMirror::new(context);
+        let text = || ContextChange::TextAppended { block_id: BlockId::new(context, PrincipalId::new(), 1), suffix: "x".into() };
+        for version in 1..=MAX_BUFFERED_DELIVERIES as u64 {
+            mirror.receive(delivery(context, version, vec![text()])).unwrap();
+        }
+        assert_eq!(
+            mirror.receive(delivery(context, MAX_BUFFERED_DELIVERIES as u64 + 1, vec![text()])),
+            Err(MirrorError::BufferOverflow { cap: MAX_BUFFERED_DELIVERIES })
+        );
+        assert!(mirror.buffered.is_empty(), "the overflowing buffer is dropped, not kept growing");
+        assert!(mirror.receive(delivery(context, 1, vec![text()])).is_ok(), "buffering resumes for the next snapshot round");
+        assert_eq!(mirror.buffered.len(), 1);
     }
 
     fn block(context_id: ContextId, seq: u64, content: &str) -> BlockSnapshot {

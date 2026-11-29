@@ -248,8 +248,9 @@ pub struct BeatOutcome {
     /// Contexts that hit a rotate horizon this wake. The scheduler has ALREADY
     /// detached each one synchronously (so no further tick can fire for it); the
     /// run loop fires the `rotate` rc lifecycle for them. A rotating context
-    /// appears here and NOT in `ooda_due`/`phrase_due` (it retired this beat).
-    pub rotate_due: Vec<ContextId>,
+    /// appears here and NOT in `ooda_due`/`phrase_due` (it retired this beat),
+    /// with the track whose horizon it hit.
+    pub rotate_due: Vec<(TrackId, ContextId)>,
 }
 
 /// The coalescing beat scheduler / transport. Holds the kernel (timelines +
@@ -266,6 +267,10 @@ pub struct BeatScheduler {
     /// 1:1 reverse index context -> track.
     context_track: HashMap<ContextId, TrackId>,
     derivers: DeriverRegistry,
+    /// What each context held when it last left a track, until it attaches
+    /// there again. An attach never rewinds `KJ_PULSE`, and a page turn that
+    /// cannot run puts its context back with the attachment it left with.
+    departed: HashMap<(TrackId, ContextId), Attachment>,
 }
 
 impl BeatScheduler {
@@ -278,6 +283,7 @@ impl BeatScheduler {
             tracks: HashMap::new(),
             context_track: HashMap::new(),
             derivers: DeriverRegistry::production(),
+            departed: HashMap::new(),
         }
     }
 
@@ -403,16 +409,9 @@ impl BeatScheduler {
         policy: BeatPolicy,
     ) -> Result<(), String> {
         self.refuse_a_second_context_of_one_performer(&track_id, context_id)?;
-        // Enforce 1:1 context -> track; move if already on another track.
-        if let Some(old) = self.track_of(context_id)
-            && old != track_id
-        {
-            self.detach(&old, context_id);
-            if let Some(db) = self.documents.db() {
-                let _ = db.lock().delete_attachment(old.as_str(), context_id);
-            }
-        }
-        // Read max_tick before mutating state so a DB error leaves nothing half-created.
+        // Read the attaching context's committed high-water ONCE — both seeds below
+        // use it, and reading it before the track-create means a read failure aborts
+        // BEFORE we insert a half-created (track-without-attachment) state.
         let ctx_from_log = self
             .documents
             .max_tick(context_id)
@@ -482,12 +481,36 @@ impl BeatScheduler {
                 }
             }
         }
+        // Enforce one track per context (the `context_track` reverse index is 1:1),
+        // after every fallible step above, so a failed attach leaves the old binding.
+        // If this context is already attached to a DIFFERENT track, MOVE it: detach
+        // from the old track (live) and delete that stale persisted attachment row —
+        // otherwise the reverse index, the `KJ_*` env injection, and a restart
+        // re-attach would all see the context on two lanes (one track's beat firing
+        // with another's facts; `beat_attach_payload` erroring on the ambiguous
+        // `many` case). Rotation is unaffected: a forked child isn't in the index yet,
+        // so this never fires for it.
+        if let Some(old) = self.track_of(context_id)
+            && old != track_id
+        {
+            self.detach(&old, context_id);
+            if let Some(db) = self.documents.db() {
+                let _ = db.lock().delete_attachment(old.as_str(), context_id);
+            }
+        }
+        // Register/update the binding (re-attach refreshes the announced attachment).
+        // The pulse only advances: a context that left this track, or that the
+        // track still holds, keeps the highest pulse it has had.
+        let departed_pulse = self.departed.remove(&(track_id.clone(), context_id)).map_or(0, |left| left.pulse);
         let track = self.tracks.get_mut(&track_id).expect("track exists");
         track
             .attached
             .entry(context_id)
-            .and_modify(|ac| ac.attachment = attachment)
-            .or_insert_with(|| AttachedContext::new(attachment));
+            .and_modify(|ac| {
+                let pulse = ac.attachment.pulse.max(attachment.pulse);
+                ac.attachment = Attachment { pulse, ..attachment };
+            })
+            .or_insert_with(|| AttachedContext::new(Attachment { pulse: attachment.pulse.max(departed_pulse), ..attachment }));
         self.context_track.insert(context_id, track_id.clone());
         let _ = self.persist_track(&track_id);
         let _ = self.persist_attachment(&track_id, context_id);
@@ -778,8 +801,8 @@ impl BeatScheduler {
     /// `insert_forked_context`, and keeps the track timeline alive. Only `delete`
     /// removes persisted rows and disarms the track.
     pub fn detach(&mut self, track_id: &TrackId, context_id: ContextId) {
-        if let Some(track) = self.tracks.get_mut(track_id) {
-            track.attached.remove(&context_id);
+        if let Some(left) = self.tracks.get_mut(track_id).and_then(|track| track.attached.remove(&context_id)) {
+            self.departed.insert((track_id.clone(), context_id), left.attachment);
         }
         // Persist playhead on detach so a rotation gap crash doesn't re-seed stale.
         let _ = self.persist_track(track_id);
@@ -824,8 +847,14 @@ impl BeatScheduler {
                 ));
             }
         }
-        // Also purge persisted rows from earlier plain `detach`es so `tombstone_track`
-        // finds no dangling attachments.
+        self.departed.retain(|(track, _), _| track != track_id);
+        // Sweep persisted attachment rows the in-memory walk above can't see:
+        // a context that plain-`detach`ed earlier left its row behind ON
+        // PURPOSE (rotation's fork-inheritance) and is no longer in
+        // `attached`, so the loop never touches it — and `tombstone_track`'s
+        // dangling-row guard would then refuse forever, wedging the verb (a
+        // manual detach-then-delete is a natural flow; found by the verb's
+        // 4th live use). Same query-and-purge the cold path already does.
         if let Some(db) = self.documents.db() {
             let db = db.lock();
             let leftovers = db.list_attachments_for_track(track_id.as_str()).map_err(|e| {
@@ -1016,7 +1045,7 @@ impl BeatScheduler {
                 && att.rotate.is_some_and(|c| c.is_due(phrase));
             if rotate_due {
                 to_detach.push(ctx);
-                outcome.rotate_due.push(ctx);
+                outcome.rotate_due.push((track_id.clone(), ctx));
                 continue;
             }
             if phrase_due {
@@ -1588,38 +1617,71 @@ impl BeatScheduler {
 
     /// Admit a lifecycle and capture its transport variables on the clock thread.
     /// The kernel runtime owns execution and cleanup without blocking the pulse.
-    fn fire_lifecycle(&self, ctx: ContextId, verb: &'static str) {
+    fn fire_lifecycle(&self, ctx: ContextId, verb: &'static str) -> bool {
         let Some(dispatcher) = self.dispatcher.clone() else {
-            return;
+            return false;
         };
         // Reserve runtime slot before `admit_context`; synchronous and non-blocking.
         let slot = match self.kernel.reserve_runtime_slot() {
             Ok(slot) => slot,
             Err(error) => {
                 log::warn!("beat: {verb} lifecycle worker was at capacity for context {ctx}: {error}");
-                return;
+                return false;
             }
         };
         let admission = match self.kernel.admit_context(ctx) {
             Ok(admission) => admission,
             Err(error) => {
                 log::warn!("beat: {verb} lifecycle was not admitted for context {ctx}: {error}");
-                return;
+                return false;
             }
         };
         let vars = self.transport_env(ctx);
         if let Err(error) = kaijutsu_kernel::runtime::rc_lifecycle::submit(dispatcher, admission, slot, verb, vars) {
             log::warn!("beat: accepted {verb} lifecycle for context {ctx} could not start: {error}");
+            return false;
         }
+        true
     }
 
     fn fire_tick(&self, ctx: ContextId) {
         self.fire_lifecycle(ctx, "tick");
     }
 
-    /// Fire `rotate` after `process_track` has already detached `ctx`.
-    fn fire_rotate(&self, ctx: ContextId) {
-        self.fire_lifecycle(ctx, "rotate");
+    /// Fire the `rotate` rc verb — the page turn (`docs/chameleon.md`). Called for a
+    /// context the scheduler has ALREADY `detach`ed this beat (the synchronous detach
+    /// in `process_track`), so the script's `kj context rotate` runs with the
+    /// predecessor already off the track; the successor's `create` rc attaches it.
+    /// The TRACK's clock keeps running across the handoff (the gap is covered by the
+    /// speculation lead). When the lifecycle cannot start, nothing will rotate the
+    /// context, so it goes back on its track with the attachment it left with. A
+    /// lifecycle that starts and does not rotate it is put back by the kernel when
+    /// the verb ends (`rc_lifecycle::submit`).
+    fn fire_rotate(&mut self, track_id: &TrackId, ctx: ContextId) {
+        if self.fire_lifecycle(ctx, "rotate") {
+            return;
+        }
+        let Some(attachment) = self.departed.get(&(track_id.clone(), ctx)).copied() else {
+            return;
+        };
+        // An archived context is not put back: it would log "not admitted" every beat.
+        let row = match self.documents.db() {
+            Some(db) => db.lock().get_context(ctx),
+            None => Ok(None),
+        };
+        match row {
+            Ok(Some(row)) if row.is_archived() => return,
+            Ok(_) => {}
+            Err(error) => {
+                log::error!("beat: {ctx} left track '{}' for a page turn that could not start; reading it to attach it again failed: {error}", track_id.as_str());
+                return;
+            }
+        }
+        let Some(track) = self.tracks.get(track_id) else { return };
+        let policy = BeatPolicy { period: track.clock.period(), beats_per_phrase: track.beats_per_phrase };
+        if let Err(error) = self.attach(track_id.clone(), ctx, attachment, policy) {
+            log::error!("beat: {ctx} left track '{}' for a page turn that could not start and could not be attached again: {error}", track_id.as_str());
+        }
     }
 
     /// Apply one transport command synchronously (nonblocking; rc runs on the kernel runtime).
@@ -1763,8 +1825,8 @@ impl BeatScheduler {
                     }
                     // Rotate-due contexts were already detached synchronously in
                     // fire_due; fire their page-turn lifecycle (rotate + re-attach).
-                    for ctx in outcome.rotate_due {
-                        self.fire_rotate(ctx);
+                    for (track, ctx) in outcome.rotate_due {
+                        self.fire_rotate(&track, ctx);
                     }
                 }
             }
@@ -3415,7 +3477,7 @@ mod tests {
         // Beat 2: phrase 1 horizon → rotate. Reported on rotate_due, and NOT on
         // ooda_due even though beat_count % wakeup_cadence == 0.
         let b2 = sched.fire_due(base + Duration::from_secs(2));
-        assert_eq!(b2.rotate_due, vec![ctx], "horizon reports rotate_due");
+        assert_eq!(b2.rotate_due, vec![(track_id.clone(), ctx)], "horizon reports rotate_due");
         assert!(b2.ooda_due.is_empty(), "rotate suppresses the coincident ooda tick");
         // In the new model, rotation DETACHES the context (not just stops it).
         // The context is removed from the track's attached set and reverse index.
@@ -3767,11 +3829,11 @@ mod tests {
     fn fire_tick_and_fire_rotate_run_their_own_verbs() {
         run_lifecycle_test(|| async {
             for verb in ["tick", "rotate"] {
-                let (scheduler, kernel, ctx) = lifecycle_scheduler("musician", verb,
+                let (mut scheduler, kernel, ctx) = lifecycle_scheduler("musician", verb,
                     &format!("kj block create --role system --kind text --content {verb}-fired")).await;
                 match verb {
                     "tick" => scheduler.fire_tick(ctx),
-                    _ => scheduler.fire_rotate(ctx),
+                    _ => scheduler.fire_rotate(&TrackId::solo(), ctx),
                 }
                 wait_for_lifecycle_marker(&kernel, ctx, &format!("{verb}-fired")).await;
                 kernel.shutdown_runtime_worker().await.unwrap();
@@ -3786,11 +3848,11 @@ mod tests {
     fn companion_type_runs_its_own_tick_and_rotate_rc() {
         run_lifecycle_test(|| async {
             for verb in ["tick", "rotate"] {
-                let (scheduler, kernel, ctx) = lifecycle_scheduler("companion", verb,
+                let (mut scheduler, kernel, ctx) = lifecycle_scheduler("companion", verb,
                     &format!("kj block create --role system --kind text --content companion-{verb}-fired")).await;
                 match verb {
                     "tick" => scheduler.fire_tick(ctx),
-                    _ => scheduler.fire_rotate(ctx),
+                    _ => scheduler.fire_rotate(&TrackId::solo(), ctx),
                 }
                 wait_for_lifecycle_marker(&kernel, ctx, &format!("companion-{verb}-fired")).await;
                 kernel.shutdown_runtime_worker().await.unwrap();
@@ -3928,7 +3990,7 @@ mod tests {
     async fn attach_of_context_without_policy_leaves_policy_unset() {
         let (kernel, documents, db, ctx) = db_backed_kernel_and_docs().await;
         let player = PrincipalId::new();
-        let tail = insert_player_abc(&documents, ctx, player, "X:1\nT:t\nK:C\nC|\n");
+        insert_player_abc(&documents, ctx, player, "X:1\nT:t\nK:C\nC|\n");
         assert!(
             db.lock().get_hydration_policy(ctx).unwrap().is_none(),
             "precondition: no policy yet"
@@ -3944,7 +4006,6 @@ mod tests {
             db.lock().get_hydration_policy(ctx).unwrap().is_none(),
             "attach must leave hydration policy unset when none existed (musicians set their own via rc)"
         );
-        let _ = tail;
     }
 
     #[tokio::test]
@@ -4210,7 +4271,7 @@ mod tests {
 
         // Beat 2: the horizon — the context rotates (is detached) this beat.
         let b2 = sched.fire_due(base + Duration::from_secs(2));
-        assert_eq!(b2.rotate_due, vec![ctx], "the context hits its rotate horizon");
+        assert_eq!(b2.rotate_due, vec![(track_id.clone(), ctx)], "the context hits its rotate horizon");
         assert!(
             sched.track_of(ctx).is_none(),
             "the rotating context is detached synchronously (live-only)"
@@ -4228,6 +4289,123 @@ mod tests {
             Some(Tick::new(3)),
             "the track clock keeps advancing across the page turn"
         );
+    }
+
+    /// `KJ_PULSE` is the ordering key within a run, so an attach never rewinds it:
+    /// not for a context the scheduler still holds (a re-attach after a partial
+    /// detach refreshes the binding), and not for one that left and came back (an
+    /// abandoned rotation puts its predecessor back with the pulse it had).
+    #[tokio::test]
+    async fn an_attach_never_rewinds_the_pulse() {
+        let (kernel, documents) = fresh_kernel_and_docs().await;
+        let ctx = ContextId::new();
+        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+        let base = Instant::now();
+        let track_id = TrackId::solo();
+        let att = Attachment { wakeup: Cadence::new(1), rotate: None, ooda_armed: true, pulse: 0 };
+        sched.attach(track_id.clone(), ctx, att, slow_policy()).unwrap();
+        sched.play(&track_id, base);
+        for i in 1..=3 {
+            sched.fire_due(base + Duration::from_secs(i));
+        }
+        assert_eq!(sched.transport_env(ctx)["KJ_PULSE"], "3");
+
+        sched.attach(track_id.clone(), ctx, att, slow_policy()).unwrap();
+        assert_eq!(sched.transport_env(ctx)["KJ_PULSE"], "3", "a re-attach of a held context keeps its pulse");
+
+        sched.detach(&track_id, ctx);
+        sched.attach(track_id.clone(), ctx, att, slow_policy()).unwrap();
+        assert_eq!(sched.transport_env(ctx)["KJ_PULSE"], "3", "a context that left keeps its pulse when it comes back");
+    }
+
+    /// A page turn that cannot start its `rotate` lifecycle leaves nothing to
+    /// rotate the context, so the scheduler puts it back on its track with the
+    /// attachment it left with.
+    #[tokio::test]
+    async fn a_rotate_lifecycle_that_cannot_start_attaches_the_context_again() {
+        let (kernel, documents) = fresh_kernel_and_docs().await;
+        let ctx = ContextId::new();
+        documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+        let base = Instant::now();
+        let track_id = TrackId::solo();
+        let policy = BeatPolicy { period: Duration::from_secs(1), beats_per_phrase: 2 };
+        let attachment = Attachment { wakeup: Cadence::new(1), rotate: Some(Cadence::new(1)), ooda_armed: true, pulse: 0 };
+        sched.attach(track_id.clone(), ctx, attachment, policy).unwrap();
+        sched.play(&track_id, base);
+        sched.fire_due(base + Duration::from_secs(1));
+        let horizon = sched.fire_due(base + Duration::from_secs(2));
+        assert_eq!(horizon.rotate_due, vec![(track_id.clone(), ctx)]);
+        assert!(sched.track_of(ctx).is_none(), "the horizon detaches the context");
+
+        // The scheduler has no dispatcher, so the lifecycle cannot start.
+        sched.fire_rotate(&track_id, ctx);
+        assert_eq!(sched.track_of(ctx), Some(track_id.clone()), "the context is attached again");
+        assert_eq!(sched.transport_env(ctx)["KJ_PULSE"], "1", "with the pulse it had");
+    }
+
+    /// The page turn that cannot start puts the context back on the track whose
+    /// horizon fired, not on another track it once left.
+    #[tokio::test]
+    async fn a_failed_rotate_attaches_the_context_to_the_track_that_fired() {
+        let policy = BeatPolicy { period: Duration::from_secs(1), beats_per_phrase: 2 };
+        let attachment = Attachment { wakeup: Cadence::new(1), rotate: Some(Cadence::new(1)), ooda_armed: true, pulse: 0 };
+        // The departed map's order is arbitrary per scheduler; repeat so a lookup
+        // by context alone is caught.
+        for _ in 0..24 {
+            let (kernel, documents) = fresh_kernel_and_docs().await;
+            let ctx = ContextId::new();
+            documents.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+            let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+            let (a, b) = (TrackId::new("alpha").unwrap(), TrackId::new("beta").unwrap());
+            sched.attach(a.clone(), ctx, attachment, policy).unwrap();
+            sched.detach(&a, ctx);
+            sched.attach(b.clone(), ctx, attachment, policy).unwrap();
+            sched.detach(&b, ctx);
+            sched.fire_rotate(&b, ctx);
+            assert_eq!(sched.track_of(ctx), Some(b.clone()), "the context returns to the track that fired");
+        }
+    }
+
+    /// A context archived between its horizon and the lifecycle is not put back.
+    #[tokio::test]
+    async fn a_failed_rotate_leaves_an_archived_context_off_its_track() {
+        let (kernel, documents, db, ctx) = db_backed_kernel_and_docs().await;
+        let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+        let policy = BeatPolicy { period: Duration::from_secs(1), beats_per_phrase: 2 };
+        let attachment = Attachment { wakeup: Cadence::new(1), rotate: Some(Cadence::new(1)), ooda_armed: true, pulse: 0 };
+        let track_id = TrackId::solo();
+        sched.attach(track_id.clone(), ctx, attachment, policy).unwrap();
+        sched.detach(&track_id, ctx);
+        db.lock().archive_context(ctx).unwrap();
+        sched.fire_rotate(&track_id, ctx);
+        assert!(sched.track_of(ctx).is_none(), "an archived context is not attached again");
+    }
+
+    /// A move to a new track that fails leaves the context on its old track,
+    /// with its attachment row.
+    #[tokio::test]
+    async fn a_failed_move_leaves_the_context_on_its_old_track() {
+        let (kernel, documents, db, ctx) = db_backed_kernel_and_docs().await;
+        let mut sched = BeatScheduler::new(kernel.clone(), documents.clone());
+        let old = TrackId::new("old").unwrap();
+        sched.attach(old.clone(), ctx, slow_attachment(), slow_policy()).unwrap();
+        db.lock()
+            .upsert_track(&PersistedTrack {
+                track_id: "keys".to_string(),
+                period_ms: 250,
+                beats_per_phrase: 4,
+                playhead_tick: None,
+                playing: false,
+                score_context_id: None,
+                clock_kind: "quantum-flux".to_string(),
+            })
+            .unwrap();
+        let keys = TrackId::new("keys").unwrap();
+        sched.attach(keys.clone(), ctx, slow_attachment(), slow_policy()).expect_err("an unknown clock_kind fails the attach");
+        assert_eq!(sched.track_of(ctx), Some(old.clone()), "the context stays on its old track");
+        assert!(db.lock().list_attachments_for_context(ctx).unwrap().iter().any(|a| a.track_id == old.as_str()), "its old attachment row survives");
     }
 
     /// Pre-insert `count` beat()-authored blocks at seqs `0..count` carrying ticks

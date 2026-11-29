@@ -41,7 +41,7 @@ async fn kj(kernel: &KernelHandle, context: ContextId, argv: &[&str]) -> (i32, S
 /// always-ask arm: the archive runs at once, with no ask.
 #[test]
 fn a_person_s_archive_of_the_console_asks_and_runs_on_allow() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (handle, _) = client.bind_kernel().await.unwrap();
@@ -93,7 +93,7 @@ fn a_person_s_archive_of_the_console_asks_and_runs_on_allow() {
 /// the console stays live.
 #[test]
 fn an_allowed_ask_runs_its_command_as_confirmed() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (handle, _) = client.bind_kernel().await.unwrap();

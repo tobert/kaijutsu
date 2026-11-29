@@ -1439,4 +1439,24 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&last_gen.body).unwrap();
         assert!(body.get("decisions").is_none_or(|d| d.as_array().is_some_and(Vec::is_empty)));
     }
+
+    /// The vibe ride is optional weather: a server that rejects its spec
+    /// registration must not fail the turn.
+    #[tokio::test]
+    async fn a_rejected_vibe_spec_registration_does_not_fail_the_turn() {
+        let (base, seen) = serve(vec![
+            serving(json!(["generate", "ride"])),
+            http(400, json!({"error": {"type": "invalid_request", "message": "no"}}).to_string()),
+            generation("Hello.", json!([]), 2),
+        ])
+        .await;
+        let c = Client::new("nagaya", &base, Duration::from_secs(5)).unwrap();
+        let mut stream = c.stream(opts(64).with_ride_vibe(true), vec![Message::user("hi")]).await.unwrap();
+        let events = drain(&mut stream).await;
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })), "{events:?}");
+        let requests = seen.lock().unwrap();
+        let gen_req = requests.iter().find(|r| r.path == "/council/v2/generations").expect("generation request");
+        let body: serde_json::Value = serde_json::from_str(&gen_req.body).unwrap();
+        assert!(body.get("decisions").is_none_or(|d| d.as_array().is_some_and(Vec::is_empty)));
+    }
 }

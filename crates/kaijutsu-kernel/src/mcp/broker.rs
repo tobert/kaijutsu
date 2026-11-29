@@ -51,7 +51,14 @@ fn clean_visible_tool_name(raw: &str) -> String {
 /// Default notification channel capacity.
 const NOTIF_CAPACITY: usize = 256;
 
-/// Max `HookAction::Invoke` depth per tokio task.
+/// Bound on the `unsubscribe` calls made when an instance is unregistered.
+const SUBSCRIPTION_TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Max `HookAction::Invoke` depth per tokio task (§4.3, D-29, D-47).
+/// The counter lives in a task-local `Cell<u32>`; `enter_hook_depth`
+/// increments on entry, a drop guard decrements on exit (surviving panic
+/// unwind). Recursion that would exceed this cap returns
+/// `McpError::HookRecursionLimit`.
 pub(crate) const MAX_HOOK_DEPTH: u32 = 4;
 
 tokio::task_local! {
@@ -637,17 +644,31 @@ impl Broker {
             .await
             .retain(|(_, i, _), _| i != instance);
         if let Some(server) = server {
-            for (ctx_id, uri) in to_teardown {
-                let sys = CallContext::system_for_context(ctx_id);
-                if let Err(e) = server.unsubscribe(&uri, &sys).await {
-                    tracing::debug!(
-                        context_id = %ctx_id,
-                        instance = %instance,
-                        uri = %uri,
-                        error = ?e,
-                        "unsubscribe during unregister failed (best-effort)",
-                    );
-                }
+            // Together, under one bound: N unresponsive subscriptions must not
+            // cost N waits.
+            let unsubscribe_all = futures::future::join_all(to_teardown.into_iter().map(
+                |(ctx_id, uri)| async move {
+                    let sys = CallContext::system_for_context(ctx_id);
+                    if let Err(e) = server.unsubscribe(&uri, &sys).await {
+                        tracing::debug!(
+                            context_id = %ctx_id,
+                            instance = %instance,
+                            uri = %uri,
+                            error = ?e,
+                            "unsubscribe during unregister failed (best-effort)",
+                        );
+                    }
+                },
+            ));
+            if tokio::time::timeout(SUBSCRIPTION_TEARDOWN_TIMEOUT, unsubscribe_all)
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    instance = %instance,
+                    "unsubscribing during unregister did not finish within \
+                     {SUBSCRIPTION_TEARDOWN_TIMEOUT:?}; abandoning the rest",
+                );
             }
         }
     }
@@ -2800,7 +2821,10 @@ impl Broker {
         ctx: &CallContext,
     ) -> McpResult<()> {
         let server = self.resolve_instance(instance).await?;
-        server.unsubscribe(uri, ctx).await?;
+        let result = server.unsubscribe(uri, ctx).await;
+        // The context no longer wants updates whether or not the server
+        // could be told: a down server must not keep the row and the parent
+        // block alive.
         if let Some(set) = self.subscriptions.lock().await.get_mut(&ctx.context_id) {
             set.remove(&(instance.clone(), uri.to_string()));
         }
@@ -2808,7 +2832,16 @@ impl Broker {
             .lock()
             .await
             .remove(&(ctx.context_id, instance.clone(), uri.to_string()));
-        Ok(())
+        if let Err(e) = &result {
+            tracing::warn!(
+                context_id = %ctx.context_id,
+                instance = %instance,
+                uri = %uri,
+                error = ?e,
+                "server unsubscribe failed; the subscription is removed from the broker anyway",
+            );
+        }
+        result
     }
 
     /// Access the live hook tables.
@@ -3560,10 +3593,18 @@ async fn handle_tools_changed(broker: &Arc<Broker>, id: &InstanceId) {
     // Fetch the server's current tool list under CallContext::system().
     let server = broker.instances.read().await.get(id).cloned();
     let new_tools = match server {
-        Some(s) => s
-            .list_tools(&CallContext::system())
-            .await
-            .unwrap_or_default(),
+        Some(s) => match s.list_tools(&CallContext::system()).await {
+            Ok(tools) => tools,
+            Err(e) => {
+                // An empty list here would report every tool as removed.
+                tracing::warn!(
+                    instance = %id,
+                    error = ?e,
+                    "tools/list_changed: could not fetch the tool list; keeping the last one",
+                );
+                return;
+            }
+        },
         None => return,
     };
     let old_tools = {
@@ -5838,6 +5879,10 @@ mod tests {
         /// Incremented every time `read_resource` is called. Used by the
         /// N+1-reads regression test to assert flush-side fan-out.
         read_count: std::sync::atomic::AtomicUsize,
+        /// `unsubscribe` answers with an error while set.
+        unsubscribe_fails: std::sync::atomic::AtomicBool,
+        /// `unsubscribe` never answers while set.
+        unsubscribe_hangs: std::sync::atomic::AtomicBool,
         notif_tx: broadcast::Sender<ServerNotification>,
     }
 
@@ -5852,6 +5897,8 @@ mod tests {
                 unsubscribed: std::sync::Mutex::new(Vec::new()),
                 read_fails: std::sync::Mutex::new(false),
                 read_count: std::sync::atomic::AtomicUsize::new(0),
+                unsubscribe_fails: std::sync::atomic::AtomicBool::new(false),
+                unsubscribe_hangs: std::sync::atomic::AtomicBool::new(false),
                 notif_tx,
             }
         }
@@ -5941,10 +5988,149 @@ mod tests {
             Ok(())
         }
         async fn unsubscribe(&self, uri: &str, _ctx: &CallContext) -> McpResult<()> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.unsubscribe_hangs.load(SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            if self.unsubscribe_fails.load(SeqCst) {
+                return Err(McpError::Protocol("simulated unsubscribe failure".to_string()));
+            }
             self.subscribed.lock().unwrap().remove(uri);
             self.unsubscribed.lock().unwrap().push(uri.to_string());
             Ok(())
         }
+    }
+
+    /// A server that cannot be told about an unsubscribe must not keep the
+    /// broker's row or parent block alive.
+    #[tokio::test]
+    async fn unsubscribe_clears_broker_state_when_the_server_errors() {
+        let (broker, _store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let mut call_ctx = CallContext::test();
+        call_ctx.context_id = ctx;
+        let id = InstanceId::new("res");
+        broker.subscribe(&id, "file:///a", &call_ctx).await.unwrap();
+        assert!(!broker.resource_parents.lock().await.is_empty());
+
+        server.unsubscribe_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = broker.unsubscribe(&id, "file:///a", &call_ctx).await;
+        assert!(err.is_err(), "the server's error is still reported");
+
+        assert!(
+            broker.subscriptions.lock().await.get(&ctx).is_none_or(|set| set.is_empty()),
+            "the subscription row must be gone"
+        );
+        assert!(
+            broker.resource_parents.lock().await.is_empty(),
+            "the parent block entry must be gone"
+        );
+    }
+
+    /// Unregistering an instance whose subscriptions cannot be torn down
+    /// waits once, not once per subscription.
+    #[tokio::test(start_paused = true)]
+    async fn unregister_bounds_the_wait_on_unresponsive_unsubscribes() {
+        let (broker, _store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "res").await;
+        let mut mock = ResourceMock::new("res");
+        for n in 0..4 {
+            mock = mock.with_text_resource(&format!("file:///{n}"), "x");
+        }
+        let server = Arc::new(mock);
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let mut call_ctx = CallContext::test();
+        call_ctx.context_id = ctx;
+        let id = InstanceId::new("res");
+        for n in 0..4 {
+            broker.subscribe(&id, &format!("file:///{n}"), &call_ctx).await.unwrap();
+        }
+
+        server.unsubscribe_hangs.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(SUBSCRIPTION_TEARDOWN_TIMEOUT + Duration::from_secs(1), broker.unregister(&id))
+            .await
+            .expect("unregister must bound the wait on unsubscribes")
+            .unwrap();
+    }
+
+    /// An external server whose tool list the test can change.
+    #[derive(Clone, Default)]
+    struct ChangingToolsServer {
+        tools: Arc<std::sync::Mutex<Vec<String>>>,
+        peer: Arc<std::sync::Mutex<Option<rmcp::service::Peer<rmcp::RoleServer>>>>,
+    }
+
+    impl rmcp::ServerHandler for ChangingToolsServer {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            let mut info = rmcp::model::ServerConfig::default();
+            info.capabilities = rmcp::model::ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tool_list_changed()
+                .build();
+            info
+        }
+
+        fn list_tools(
+            &self,
+            _request: Option<rmcp::model::PaginatedRequestParams>,
+            context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> impl Future<Output = Result<rmcp::model::ListToolsResult, rmcp::ErrorData>> + Send + '_ {
+            *self.peer.lock().unwrap() = Some(context.peer.clone());
+            let tools: Vec<rmcp::model::Tool> = self
+                .tools
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|name| {
+                    let schema = json!({ "type": "object" }).as_object().cloned().unwrap();
+                    rmcp::model::Tool::new(name.clone(), "a tool", schema)
+                })
+                .collect();
+            std::future::ready(Ok(rmcp::model::ListToolsResult::with_all_items(tools)))
+        }
+    }
+
+    /// `tools/list_changed` from a real MCP server reaches the broker as a
+    /// tool delta: the broker reads the new list, not the one from connect.
+    #[tokio::test]
+    async fn external_tools_list_changed_emits_a_delta() {
+        let (broker, store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "ext").await;
+        let handler = ChangingToolsServer::default();
+        *handler.tools.lock().unwrap() = vec!["a".into(), "b".into()];
+        let (external, server_task) =
+            crate::mcp::servers::ExternalMcpServer::connect_in_memory(InstanceId::new("ext"), handler.clone())
+                .await;
+        broker
+            .register_silently(Arc::new(external), InstancePolicy::default())
+            .await
+            .unwrap();
+        assert!(notifications_in(&store, ctx).is_empty());
+
+        *handler.tools.lock().unwrap() = vec!["a".into(), "c".into()];
+        let peer = handler.peer.lock().unwrap().clone().expect("the server saw a list request");
+        peer.notify_tool_list_changed().await.expect("notify");
+
+        for _ in 0..50 {
+            sleep(Duration::from_millis(20)).await;
+            if notifications_in(&store, ctx).len() >= 2 {
+                break;
+            }
+        }
+        let notifs = notifications_in(&store, ctx);
+        assert!(
+            notifs.iter().any(|n| n.kind == kaijutsu_types::NotificationKind::ToolAdded
+                && n.tools.iter().any(|t| t == "c")),
+            "expected ToolAdded listing 'c', got {notifs:?}"
+        );
+        assert!(
+            notifs.iter().any(|n| n.kind == kaijutsu_types::NotificationKind::ToolRemoved
+                && n.tools.iter().any(|t| t == "b")),
+            "expected ToolRemoved listing 'b', got {notifs:?}"
+        );
+        server_task.abort();
     }
 
     fn resource_blocks_in(

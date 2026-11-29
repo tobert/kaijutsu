@@ -9,7 +9,7 @@ use kaijutsu_present::markdown::SpanTone;
 use kaijutsu_types::{OutputData, OutputEntryType, OutputNode};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthChar;
+use crate::width::{display_width, ellipsize};
 
 use crate::present::Palette;
 
@@ -260,32 +260,6 @@ fn layout_rich_json(rich: &serde_json::Value, width: usize) -> Vec<Line<'static>
 }
 
 // ── shared width helpers ───────────────────────────────────────────────
-
-fn display_width(s: &str) -> usize {
-    s.chars().map(|c| c.width().unwrap_or(0)).sum()
-}
-
-/// Cut to `width` columns, marking the cut with `…` when anything was lost.
-fn ellipsize(s: &str, width: usize) -> String {
-    if display_width(s) <= width {
-        return s.to_string();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let mut out = String::new();
-    let mut w = 0usize;
-    for ch in s.chars() {
-        let cw = ch.width().unwrap_or(0);
-        if w + cw > width.saturating_sub(1) {
-            break;
-        }
-        out.push(ch);
-        w += cw;
-    }
-    out.push('…');
-    out
-}
 
 /// The width guarantee every shape above shares: whatever the column math
 /// above computed, a line never leaves this module wider than `width`. A

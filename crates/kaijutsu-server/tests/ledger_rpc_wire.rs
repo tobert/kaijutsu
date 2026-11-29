@@ -133,7 +133,7 @@ async fn await_push(rx: &mut Receiver<LedgerPush>, request_id: &str, status: Ask
 
 #[test]
 fn a_reviewer_reads_and_answers_the_ledger_without_a_context() {
-    run_local(async {
+    run_local(|| async {
         let rig = Rig::new().await;
         let request_id = rig.raise("echo typed-ledger").await;
 
@@ -208,7 +208,7 @@ fn a_reviewer_reads_and_answers_the_ledger_without_a_context() {
 /// moved it.
 #[test]
 fn a_takeover_is_a_recorded_reassignment_then_an_answer() {
-    run_local(async {
+    run_local(|| async {
         let rig = Rig::new().await;
         rig.kernel.kernel_db.lock().assign_test_review_recasting(rig.work, Some(rig.coder), Some(rig.lead)).unwrap();
         let request_id = rig.raise("echo take-over").await;
@@ -246,7 +246,7 @@ fn a_takeover_is_a_recorded_reassignment_then_an_answer() {
 /// and included.
 #[test]
 fn a_drift_into_root_waits_on_the_wire_for_the_humans_allow() {
-    run_local(async {
+    run_local(|| async {
         let rig = Rig::new().await;
         let rootbot = PrincipalId::new();
         add_character(&rig.kernel, rootbot, "rootbot");

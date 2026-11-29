@@ -53,7 +53,7 @@ When enabled in `gate.toml`, the gate consults the council for statements left U
 
 ### The guardian
 
-`kj character slot set sol gate chatgpt/gpt-6.2-sol`, `[rc.sol.guardian] enabled = true` in `gate.toml`, then `kj context rotate`: a chat model judges what the rules escalate.
+`kj character slot set 'kohai' gate chatgpt/gpt-6.2-sol`, `[rc.kohai.guardian] enabled = true` in `gate.toml`, then `kj context rotate`: a chat model judges what the rules escalate.
 
 The kind of backend a context's `gate` slot names picks who judges. The two model judges run only when the performer's sections turn on the guardian switch (`[rc.<dir>.guardian]`, `[root.guardian]`, `[character.<name>.guardian]`; the last switch decides). With the switch off, the council judges when enabled. The guardian is modeled on OpenAI Codex's auto-review.
 

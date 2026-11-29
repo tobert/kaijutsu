@@ -5,6 +5,8 @@ use kaijutsu_client::rpc::KjCommandInfo;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use crate::width::clip_cols;
+
 use crate::present::Palette;
 
 /// Maximum number of candidate rows shown in the `:kj ` popup at once.
@@ -78,7 +80,7 @@ pub fn popup_lines(completion: &KjCompletion, width: u16, palette: &Palette) -> 
         format!(":kj ({}/{})  Tab cycles", completion.selected + 1, total)
     };
     lines.push(Line::from(Span::styled(
-        truncate_display(&header, width),
+        clip_cols(&header, width),
         palette.divider(),
     )));
 
@@ -91,7 +93,7 @@ pub fn popup_lines(completion: &KjCompletion, width: u16, palette: &Palette) -> 
         let prefix_w = prefix.width();
         let help_budget = width.saturating_sub(prefix_w + 2);
         let help = if help_budget > 0 && !cand.help.is_empty() {
-            format!("  {}", truncate_display(&cand.help, help_budget))
+            format!("  {}", clip_cols(&cand.help, help_budget))
         } else {
             String::new()
         };
@@ -107,28 +109,11 @@ pub fn popup_lines(completion: &KjCompletion, width: u16, palette: &Palette) -> 
             palette.divider()
         };
         lines.push(Line::from(vec![
-            Span::styled(truncate_display(&prefix, width), name_style),
+            Span::styled(clip_cols(&prefix, width), name_style),
             Span::styled(help, help_style),
         ]));
     }
     lines
-}
-
-fn truncate_display(text: &str, max_width: usize) -> String {
-    if max_width == 0 {
-        return String::new();
-    }
-    let mut out = String::new();
-    let mut used = 0usize;
-    for ch in text.chars() {
-        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if used + w > max_width {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    out
 }
 
 /// Compute the candidates for `typed` — the text after `:kj ` in the bar

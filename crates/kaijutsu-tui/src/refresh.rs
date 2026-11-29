@@ -87,9 +87,9 @@ fn maybe_prime_rotation_switch(app: &mut App, cur: kaijutsu_types::ContextId, la
     };
     app.rotation_primed.insert(cur);
     let can_prime = !app.screen.is_full_screen()
-        && app.picker.is_none()
-        && app.boards.is_none()
-        && app.stage.is_none()
+        && app.overlay.picker().is_none()
+        && app.overlay.boards().is_none()
+        && app.overlay.stage().is_none()
         && app.compose.command_line().is_none()
         && app.compose.text().is_empty();
     if can_prime {

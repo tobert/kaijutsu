@@ -166,8 +166,12 @@ pub enum ContextHydration {
         version: u64,
     },
     /// The initial join's subscribe+hydrate failed. The join still lands —
-    /// against an empty, unfed mirror — rather than blocking on it forever.
+    /// against an empty, unfed mirror — rather than blocking on it forever;
+    /// `view::sync::retry_rehydrates` then recovers that unfed mirror.
     JoinFailed { context_id: ContextId },
+    /// A `Snapshot` or `Terminated` recovery spawned for `epoch` failed.
+    /// `view::sync::drain_context_hydrations` schedules its retry.
+    RehydrateFailed { context_id: ContextId, epoch: u64 },
 }
 
 /// Drain-once channel for [`ContextHydration`] results — see its doc comment
@@ -1197,15 +1201,50 @@ fn poll_bootstrap_results(
     }
 }
 
+/// What one pass over the server-event broadcast found.
+struct DrainedEvents {
+    events: Vec<kaijutsu_client::ServerEvent>,
+    /// Events the broadcast dropped because this receiver fell behind.
+    lagged: u64,
+    closed: bool,
+}
+
+/// Take everything queued on `rx` without waiting.
+fn drain_server_events(rx: &mut broadcast::Receiver<kaijutsu_client::ServerEvent>) -> DrainedEvents {
+    let mut drained = DrainedEvents { events: Vec::new(), lagged: 0, closed: false };
+    loop {
+        match rx.try_recv() {
+            Ok(event) => drained.events.push(event),
+            Err(broadcast::error::TryRecvError::Lagged(n)) => drained.lagged += n,
+            Err(broadcast::error::TryRecvError::Empty) => break,
+            Err(broadcast::error::TryRecvError::Closed) => {
+                drained.closed = true;
+                break;
+            }
+        }
+    }
+    drained
+}
+
 /// Drain server events from ActorHandle's broadcast channel.
 ///
 /// Uses `Local<Option<Receiver>>` to hold the subscription. Re-subscribes
 /// when `RpcActor` changes (new actor after respawn/reconnect).
+///
+/// A lag drops events unseen. The block document has its own per-context feed
+/// and is unaffected; what is lost is whatever else rode the broadcast. The
+/// registers are re-read from the kernel (the TUI does the same); turn
+/// lamps catch up on their next poll (`reconcile_switchboard`); a render cue
+/// is a missed beat and is never replayed (docs/time.md). The loss is
+/// reported to the player.
 fn poll_server_events(
     actor: Option<Res<RpcActor>>,
     mut events: MessageWriter<ServerEventMessage>,
     mut receiver: Local<Option<broadcast::Receiver<kaijutsu_client::ServerEvent>>>,
     event_loop_proxy: Res<EventLoopProxyWrapper>,
+    results: Res<RpcResultChannel>,
+    mut errors: ResMut<crate::view::components::GlobalErrorQueue>,
+    time: Res<Time>,
 ) {
     let Some(actor) = actor else { return };
 
@@ -1220,30 +1259,35 @@ fn poll_server_events(
 
     let Some(rx) = receiver.as_mut() else { return };
 
-    // Drain all available events
-    let mut received_any = false;
-    loop {
-        match rx.try_recv() {
-            Ok(event) => {
-                received_any = true;
-                events.write(ServerEventMessage(event));
-            }
-            Err(broadcast::error::TryRecvError::Lagged(n)) => {
-                log::warn!("Server event broadcast lagged by {n} messages");
-            }
-            Err(broadcast::error::TryRecvError::Empty) => {
-                break;
-            }
-            Err(broadcast::error::TryRecvError::Closed) => {
-                *receiver = None;
-                break;
-            }
-        }
+    let drained = drain_server_events(rx);
+    let received_any = !drained.events.is_empty();
+    for event in drained.events {
+        events.write(ServerEventMessage(event));
+    }
+    if drained.lagged > 0 {
+        let n = drained.lagged;
+        log::warn!("Server event broadcast lagged by {n} messages");
+        errors.push(
+            "events",
+            format!("{n} kernel events were dropped; registers re-read from the kernel"),
+            time.elapsed_secs_f64(),
+        );
+        let handle = actor.handle.clone();
+        let tx = results.sender();
+        bevy::tasks::IoTaskPool::get()
+            .spawn(async move {
+                let result = handle.registers_get().await.map_err(|e| e.to_string());
+                let _ = tx.send(RpcResultMessage::RegistersPulled { result });
+            })
+            .detach();
+    }
+    if drained.closed {
+        *receiver = None;
     }
 
     // Wake the event loop so the next tick runs immediately (reactive mode).
     // Without this, incoming bursts (context join) stall for up to 100ms per batch.
-    if received_any {
+    if received_any || drained.lagged > 0 {
         let _ = event_loop_proxy.send_event(WinitUserEvent::WakeUp);
     }
 }
@@ -1479,4 +1523,44 @@ fn update_connection_state(
 
     // GC old errors (auto-dismiss after 10s)
     error_queue.gc(time.elapsed_secs_f64(), 10.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event() -> kaijutsu_client::ServerEvent {
+        kaijutsu_client::ServerEvent::RegisterWrite {
+            seq: 1,
+            write: kaijutsu_editor::RegisterWrite {
+                kind: kaijutsu_editor::RegisterWriteKind::Yank,
+                text: "x".into(),
+                shape: kaijutsu_editor::RegisterShape::Charwise,
+            },
+        }
+    }
+
+    /// A receiver that fell behind reports how many events it lost, and still
+    /// yields the ones that remain.
+    #[test]
+    fn a_lagged_broadcast_reports_the_loss_and_keeps_the_survivors() {
+        let (tx, mut rx) = broadcast::channel(2);
+        for _ in 0..5 {
+            tx.send(event()).unwrap();
+        }
+        let drained = drain_server_events(&mut rx);
+        assert_eq!(drained.lagged, 3, "five sent into a queue of two loses three");
+        assert_eq!(drained.events.len(), 2);
+        assert!(!drained.closed);
+    }
+
+    #[test]
+    fn a_closed_broadcast_is_reported() {
+        let (tx, mut rx) = broadcast::channel(2);
+        tx.send(event()).unwrap();
+        drop(tx);
+        let drained = drain_server_events(&mut rx);
+        assert_eq!(drained.events.len(), 1);
+        assert!(drained.closed);
+    }
 }

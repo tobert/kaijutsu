@@ -228,7 +228,7 @@ impl KjDispatcher {
     pub(crate) async fn dispatch_wait(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         // A bare `kj wait` is valid — it waits on the current context — so an
         // empty argv is the all-default parse, never a help request.
-        let parsed = match WaitArgs::try_parse_from(argv) {
+        let parsed = match super::try_parse_cached::<WaitArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
                 if matches!(

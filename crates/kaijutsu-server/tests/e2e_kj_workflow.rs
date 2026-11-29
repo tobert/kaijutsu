@@ -93,7 +93,7 @@ async fn get_all_blocks(kernel: &KernelHandle, context_id: ContextId) -> Vec<Blo
 
 #[test]
 fn test_fork_work_drift_merge_e2e() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server_with_mock_llm().await;
         let client = connect_client(addr).await;
 
@@ -242,7 +242,7 @@ fn test_fork_work_drift_merge_e2e() {
 
 #[test]
 fn test_drift_push_flush_between_siblings_e2e() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server_with_mock_llm().await;
         let client = connect_client(addr).await;
 
@@ -293,7 +293,7 @@ fn test_drift_push_flush_between_siblings_e2e() {
 
 #[test]
 fn test_two_clients_same_kernel_e2e() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
 
         // Client A creates and works in root context
@@ -340,7 +340,7 @@ fn test_two_clients_same_kernel_e2e() {
 
 #[test]
 fn test_context_list_e2e() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server_with_mock_llm().await;
         let client = connect_client(addr).await;
 
@@ -381,7 +381,7 @@ fn test_context_list_e2e() {
 
 #[test]
 fn test_shell_echo_e2e() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
 
@@ -426,7 +426,7 @@ fn test_shell_echo_e2e() {
 /// by text-matching block content.
 #[test]
 fn test_shell_propagates_exit_code() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server_with_mock_llm().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -487,7 +487,7 @@ fn test_shell_propagates_exit_code() {
 /// `[output truncated: ...]` line, which names the `/v/cas` path of the rest.
 #[test]
 fn test_shell_truncation_does_not_corrupt_exit_code() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server_with_mock_llm().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -537,7 +537,7 @@ fn test_shell_truncation_does_not_corrupt_exit_code() {
 /// landing cwd (`$HOME`).
 #[test]
 fn test_shell_cd_and_export_persist_across_commands() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -596,7 +596,7 @@ fn test_shell_cd_and_export_persist_across_commands() {
 /// only exist if that whole chain fired. The parent is untouched (POSIX fork).
 #[test]
 fn test_fork_with_prompt_drives_autonomous_turn() {
-    run_local(async {
+    run_local(|| async {
         let (addr, shared_kernel) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -682,7 +682,7 @@ fn test_fork_with_prompt_drives_autonomous_turn() {
 
 #[test]
 fn test_rpc_created_context_runs_rc_create() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server_with_mock_llm().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -726,7 +726,7 @@ fn test_rpc_created_context_runs_rc_create() {
 /// embedded defaults.
 #[test]
 fn test_rpc_created_assistant_context_runs_its_stance() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server_with_mock_llm().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -768,7 +768,7 @@ fn test_rpc_created_assistant_context_runs_its_stance() {
 
 #[test]
 fn test_rpc_plain_context_does_not_get_the_coder_stance() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server_with_mock_llm().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -822,7 +822,7 @@ fn test_coder_stance_is_the_same_for_every_model() {
             .unwrap_or_else(|| panic!("no coder stance for {model}"))
             .content
     };
-    run_local(async move {
+    run_local(move || async move {
         let frontier = stance_for("claude-opus-4-6").await;
         let fast = stance_for("claude-haiku-4-5").await;
         assert_eq!(frontier, fast, "one stance for every model");
@@ -835,7 +835,7 @@ fn test_coder_stance_is_the_same_for_every_model() {
 /// Falsified by reading any model from the row or a registry default.
 #[test]
 fn test_rpc_created_context_runs_its_slots_model() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server_with_mock_llm_model("claude-haiku-4-5").await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -865,7 +865,7 @@ fn test_rpc_created_context_runs_its_slots_model() {
 
 #[test]
 fn test_execute_kj_quiet_authors_no_blocks_e2e() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();

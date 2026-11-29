@@ -424,12 +424,20 @@ impl KernelDb {
         }
         let direct_or_rotated_senpai = match row.senpai_ctx {
             Some(s) if s == seat => true,
-            // A rotation leaves live kohai pointing at the archived predecessor
-            // context; the successor seat played by the same character still
-            // supervises and may archive them.
-            Some(prev) => self
-                .get_context(prev)?
-                .is_some_and(|p| p.is_archived() && p.performer == Some(actor)),
+            // The commit of a rotation moves live kohai to the successor. A
+            // kohai archived then and promoted later still names the archived
+            // predecessor; the seat whose `ROTATED_FROM` names that
+            // predecessor supervises it. No other archived context of the
+            // same character does.
+            Some(prev) => {
+                let rotated_from = self
+                    .get_context_env(seat)?
+                    .into_iter()
+                    .find(|var| var.key == "ROTATED_FROM")
+                    .and_then(|var| ContextId::parse(&var.value).ok());
+                rotated_from == Some(prev)
+                    && self.get_context(prev)?.is_some_and(|p| p.is_archived() && p.performer == Some(actor))
+            }
             None => false,
         };
         if !direct_or_rotated_senpai {

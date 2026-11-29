@@ -159,7 +159,7 @@ impl KjDispatcher {
         if argv.is_empty() {
             return clap_help_for::<CharacterArgs>();
         }
-        let parsed = match CharacterArgs::try_parse_from(argv) {
+        let parsed = match super::try_parse_cached::<CharacterArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
                 if matches!(
@@ -412,6 +412,8 @@ impl KjDispatcher {
     /// Ensure every live root character has a bound root context and MCP hub at startup
     /// (re-running create rc if unbound, and archiving uncommitted rotation successors first).
     pub async fn ensure_root_contexts(&self, requester: PrincipalId) -> Result<Vec<ContextId>, String> {
+        // A rotation that never committed leaves its successor live.
+        self.abandon_unfinished_rotations()?;
         // A root-console rotation that never committed leaves its successor
         // live with no senpai; the predecessor is still the console.
         let abandoned = self.kernel_db().lock().archive_uncommitted_root_successors().map_err(|e| e.to_string())?;
@@ -1894,8 +1896,14 @@ mod tests {
 
     /// Promoting a character sets its rc directory to the root default, unless
     /// `--rc` names one in the same call; demoting leaves it.
-    #[tokio::test]
-    async fn set_root_defaults_the_rc_directory() {
+    ///
+    /// Falsified by dropping the default from `character_set`.
+    #[test]
+    fn set_root_defaults_the_rc_directory() {
+        crate::on_rc_thread(set_root_defaults_the_rc_directory_body);
+    }
+
+    async fn set_root_defaults_the_rc_directory_body() {
         let d = rc_capable_dispatcher().await;
         let caller = test_caller();
         let rc_of = |name: &str| d.kernel_db().lock().get_character_by_name(name).unwrap().unwrap().rc_dir;

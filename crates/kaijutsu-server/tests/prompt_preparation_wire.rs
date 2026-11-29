@@ -39,7 +39,7 @@ fn prompt_replies_once_the_input_commits() {
 /// preparation parked, the reply arrives and its block is already a `Done`
 /// block the client can read. The turn then runs to completion.
 fn replies_before_preparation(path: InputPath) {
-    run_local(async move {
+    run_local(move || async move {
         let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
@@ -80,7 +80,7 @@ fn replies_before_preparation(path: InputPath) {
 
 #[test]
 fn shutdown_joins_submit_lifecycle_before_finishing_the_turn() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::vfs::VfsOps;
         use std::path::Path;
         let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
@@ -125,7 +125,7 @@ fn shutdown_joins_submit_lifecycle_before_finishing_the_turn() {
 }
 
 fn disconnect_during_preparation(path: InputPath) {
-    run_local(async move {
+    run_local(move || async move {
         let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
         let observer_client = connect_client(addr).await;
         let (observer, _) = observer_client.bind_kernel().await.unwrap();

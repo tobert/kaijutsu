@@ -13,6 +13,19 @@ use crate::vfs::error::{VfsError, VfsResult};
 use crate::vfs::ops::{FilePreimage, VfsOps};
 use crate::vfs::types::{DirEntry, FileAttr, FileType, SetAttr, StatFs};
 
+/// Longest file name component the host accepts.
+const NAME_MAX: usize = 255;
+
+/// What identifies a file's contents at one moment: (dev, ino, ctime, len).
+#[derive(Debug, PartialEq, Eq)]
+struct Stamp(u64, u64, i64, i64, u64);
+
+impl Stamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self(meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec(), meta.len())
+    }
+}
+
 // Serialize local VFS mutations to the same resolved name while the
 // replacement samples its preimage and commits. Writers outside the VFS do
 // not share these locks.
@@ -334,7 +347,10 @@ impl LocalBackend {
     /// The blocking body of [`VfsOps::write_all`]; `target` is already
     /// resolved, so a live link has become its target and a link still here
     /// is dangling.
-    fn replace_file(target: &Path, data: &[u8]) -> std::io::Result<()> {
+    ///
+    /// `before_commit` runs once the temporary file is durable, just before
+    /// the rename that makes it the file.
+    fn replace_file(target: &Path, data: &[u8], before_commit: impl FnOnce()) -> std::io::Result<()> {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
 
@@ -347,6 +363,7 @@ impl LocalBackend {
             }
             Ok(meta) if !meta.is_file() => {
                 let mut file = std::fs::OpenOptions::new().write(true).open(target)?;
+                before_commit();
                 return file.write_all(data);
             }
             Ok(meta) => Some(meta.permissions().mode() & 0o7777),
@@ -360,11 +377,15 @@ impl LocalBackend {
             ));
         };
         std::fs::create_dir_all(parent)?;
-        let temp = parent.join(format!(
-            ".{}.kj-{}",
-            name.to_string_lossy(),
-            uuid::Uuid::new_v4().simple()
-        ));
+        // The temporary name must stay within NAME_MAX (255 bytes) even when
+        // the target's name is at the limit: ".", ".kj-", and 32 hex digits
+        // take 37 bytes.
+        let lossy = name.to_string_lossy();
+        let mut keep = lossy.len().min(NAME_MAX - 37);
+        while !lossy.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        let temp = parent.join(format!(".{}.kj-{}", &lossy[..keep], uuid::Uuid::new_v4().simple()));
 
         let written = (|| {
             let mut file = std::fs::OpenOptions::new()
@@ -377,47 +398,73 @@ impl LocalBackend {
             }
             file.write_all(data)?;
             file.sync_all()?;
+            before_commit();
             std::fs::rename(&temp, target)
         })();
         if written.is_err() {
             let _ = std::fs::remove_file(&temp);
         }
         written?;
-        // The rename is durable once the directory is synced.
-        std::fs::File::open(parent)?.sync_all()
+        // The file is replaced and visible. A directory sync that fails only
+        // leaves the rename not yet durable, so the write still succeeded.
+        if let Err(e) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+            tracing::warn!(path = %target.display(), error = %e, "directory sync failed after replacing file");
+        }
+        Ok(())
     }
 
-    // Mounted writes truncate or create in place so aliases to an inode see
-    // the same update. Opening for read is optional even on a writable file.
-    fn write_mounted_file(
-        target: &Path, lexical: &Path, data: &[u8], capture: Option<usize>,
-    ) -> std::io::Result<FilePreimage> {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+    /// Identity and content stamp of a file: `None` when absent.
+    fn stamp(target: &Path) -> Option<Stamp> {
+        let meta = std::fs::symlink_metadata(target).ok()?;
+        Some(Stamp::of(&meta))
+    }
 
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true);
-        let (mut file, before) = if std::fs::symlink_metadata(lexical).is_ok() {
-            let file = opts.open(target)?;
-            let before = if let Some(limit) = capture && let Ok(metadata) = file.metadata() {
-                Self::read_text_preimage(target, &metadata, limit)
-            } else {
-                FilePreimage::Unavailable
-            };
-            file.set_len(0)?;
-            (file, before)
-        } else {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let file = opts.create_new(true).mode(0o644).open(target)?;
-            (file, capture.map_or(FilePreimage::Unavailable, |_| FilePreimage::Missing))
+    // Samples the preimage, then commits. A file with one name is replaced
+    // through `replace_file`, so a failed write leaves the earlier file whole.
+    // A file with other hard links is rewritten in place, so every name sees
+    // the update; that rewrite can leave the file truncated if it fails.
+    // `target` is already resolved: a live link has become its target and a
+    // link still here is dangling, which `replace_file` refuses.
+    //
+    // The returned preimage is `Unavailable` when the file changed between the
+    // sample and the commit, since the sampled text no longer describes what
+    // was replaced. `before_commit` runs after the data is staged, just before
+    // the commit.
+    fn write_mounted_file(
+        target: &Path, data: &[u8], capture: Option<usize>, before_commit: impl FnOnce(),
+    ) -> std::io::Result<FilePreimage> {
+        let meta = std::fs::symlink_metadata(target);
+        let (mut before, sampled) = match (&meta, capture) {
+            (Ok(meta), Some(limit)) if meta.is_file() => Self::read_text_preimage(target, meta, limit),
+            (Err(e), Some(_)) if e.kind() == std::io::ErrorKind::NotFound => (FilePreimage::Missing, None),
+            _ => (FilePreimage::Unavailable, None),
         };
-        file.write_all(data)?;
+        let mut unchanged = true;
+        let commit = || {
+            before_commit();
+            unchanged = Self::stamp(target) == sampled;
+        };
+        match meta {
+            Ok(meta) if meta.is_file() && meta.nlink() > 1 => {
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new().write(true).open(target)?;
+                commit();
+                file.set_len(0)?;
+                file.write_all(data)?;
+                file.sync_all()?;
+            }
+            _ => Self::replace_file(target, data, commit)?,
+        }
+        if !unchanged {
+            before = FilePreimage::Unavailable;
+        }
         Ok(before)
     }
 
-    fn read_text_preimage(path: &Path, expected: &std::fs::Metadata, limit: usize) -> FilePreimage {
+    /// The preimage text with the stamp it was read at, or `Unavailable`.
+    fn read_text_preimage(
+        path: &Path, expected: &std::fs::Metadata, limit: usize,
+    ) -> (FilePreimage, Option<Stamp>) {
         use std::io::Read;
         use rustix::fs::{Mode, OFlags, open};
 
@@ -425,7 +472,7 @@ impl LocalBackend {
             path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty(),
         ) {
             Ok(fd) => fd.into(),
-            Err(_) => return FilePreimage::Unavailable,
+            Err(_) => return (FilePreimage::Unavailable, None),
         };
         let read = || {
             let metadata = file.metadata().ok()?;
@@ -443,9 +490,12 @@ impl LocalBackend {
             {
                 return None;
             }
-            String::from_utf8(bytes).ok()
+            Some((String::from_utf8(bytes).ok()?, Stamp::of(&metadata)))
         };
-        read().map_or(FilePreimage::Unavailable, FilePreimage::Text)
+        match read() {
+            Some((text, stamp)) => (FilePreimage::Text(text), Some(stamp)),
+            None => (FilePreimage::Unavailable, None),
+        }
     }
 
     fn metadata_to_attr(meta: &std::fs::Metadata) -> FileAttr {
@@ -608,7 +658,7 @@ impl VfsOps for LocalBackend {
         let data = data.to_vec();
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            Self::replace_file(&full_path, &data)
+            Self::replace_file(&full_path, &data, || {})
         })
         .await
         .map_err(|e| VfsError::other(format!("write_all: blocking task join failed: {e}")))?
@@ -627,7 +677,7 @@ impl VfsOps for LocalBackend {
         let data = data.to_vec();
         tokio::task::spawn_blocking(move || {
             let _guards = (guard, inode);
-            Self::write_mounted_file(&full_path, &lexical, &data, capture)
+            Self::write_mounted_file(&full_path, &data, capture, || {})
         })
             .await
             .map_err(|e| VfsError::other(format!("write_all: blocking task join failed: {e}")))?
@@ -1723,5 +1773,146 @@ mod workbench_tests {
         assert_eq!(backend.write_all_with_preimage(path, b"new", Some(32)).await.unwrap(), FilePreimage::Unavailable);
         assert_eq!(backend.write_all_with_preimage(path, b"final", Some(2)).await.unwrap(), FilePreimage::Unavailable);
         assert_eq!(backend.read_all(path).await.unwrap(), b"final");
+    }
+
+    /// A preimage-capturing write replaces the file the way `write_all` does:
+    /// a reader holding the old file keeps the old bytes, so a write that
+    /// fails partway cannot leave a truncated file. Falsified by truncating
+    /// and rewriting in place.
+    #[test]
+    fn preimage_is_unavailable_when_the_file_changes_before_the_commit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("f.txt");
+        std::fs::write(&path, "sampled").unwrap();
+
+        let stale = LocalBackend::write_mounted_file(&path, b"new", Some(64), || {
+            std::fs::write(&path, "host edit").unwrap();
+        })
+        .unwrap();
+        assert_eq!(stale, FilePreimage::Unavailable);
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+
+        let steady = LocalBackend::write_mounted_file(&path, b"newer", Some(64), || {}).unwrap();
+        assert_eq!(steady, FilePreimage::Text("new".into()));
+    }
+
+    #[test]
+    fn missing_preimage_is_unavailable_when_the_file_appears_before_the_commit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("f.txt");
+        let before = LocalBackend::write_mounted_file(&path, b"new", Some(64), || {
+            std::fs::write(&path, "raced in").unwrap();
+        })
+        .unwrap();
+        assert_eq!(before, FilePreimage::Unavailable);
+    }
+
+    #[test]
+    fn replacing_a_file_with_a_maximum_length_name_succeeds() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("é".repeat(127) + "x");
+        assert_eq!(path.file_name().unwrap().len(), 255);
+        std::fs::write(&path, "old").unwrap();
+        LocalBackend::replace_file(&path, b"new", || {}).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
+    #[tokio::test]
+    async fn preimage_write_replaces_the_file_instead_of_rewriting_it() {
+        use std::io::{Read, Seek};
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalBackend::new(dir.path()).workspace();
+        std::fs::write(dir.path().join("notes.txt"), b"earlier contents").unwrap();
+        let mut earlier = std::fs::File::open(dir.path().join("notes.txt")).unwrap();
+
+        let before = backend
+            .write_all_with_preimage(Path::new("notes.txt"), b"new", Some(64))
+            .await
+            .unwrap();
+
+        assert_eq!(before, FilePreimage::Text("earlier contents".to_string()));
+        let mut seen = String::new();
+        earlier.rewind().unwrap();
+        earlier.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "earlier contents", "the old file was rewritten in place");
+        assert_eq!(std::fs::read(dir.path().join("notes.txt")).unwrap(), b"new");
+    }
+
+    /// The replacement keeps the mode and leaves no temporary file.
+    #[tokio::test]
+    async fn preimage_write_keeps_the_mode_and_leaves_no_temporary_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalBackend::new(dir.path()).workspace();
+        let script = dir.path().join("run.sh");
+        std::fs::write(&script, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+        backend
+            .write_all_with_preimage(Path::new("run.sh"), b"#!/bin/sh\necho hi\n", Some(64))
+            .await
+            .unwrap();
+
+        let mode = std::fs::metadata(&script).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o750);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("run.sh")]);
+    }
+
+    /// Through a live link the target is replaced and the link stays a link.
+    #[tokio::test]
+    async fn preimage_write_through_a_link_replaces_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalBackend::new(dir.path()).workspace();
+        std::fs::write(dir.path().join("target.txt"), b"old").unwrap();
+        std::os::unix::fs::symlink("target.txt", dir.path().join("link")).unwrap();
+
+        backend
+            .write_all_with_preimage(Path::new("link"), b"new", Some(64))
+            .await
+            .unwrap();
+
+        assert!(std::fs::symlink_metadata(dir.path().join("link")).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(dir.path().join("target.txt")).unwrap(), b"new");
+    }
+
+    /// A file with another hard link is rewritten in place so both names see
+    /// the update.
+    #[tokio::test]
+    async fn preimage_write_updates_every_hard_link_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalBackend::new(dir.path()).workspace();
+        std::fs::write(dir.path().join("a.txt"), b"old").unwrap();
+        std::fs::hard_link(dir.path().join("a.txt"), dir.path().join("b.txt")).unwrap();
+
+        backend.write_all_with_preimage(Path::new("a.txt"), b"new", Some(64)).await.unwrap();
+
+        assert_eq!(std::fs::read(dir.path().join("b.txt")).unwrap(), b"new");
+    }
+
+    /// A dangling final link is refused, and the name it points at is never
+    /// created, inside the root or outside it.
+    #[tokio::test]
+    async fn preimage_write_refuses_a_dangling_final_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink("../outside/evil", root.join("link")).unwrap();
+        std::os::unix::fs::symlink("absent.txt", root.join("inner")).unwrap();
+        let backend = LocalBackend::new(&root).workspace();
+
+        let outer = backend.write_all_with_preimage(Path::new("link"), b"pwned", Some(64)).await;
+        let inner = backend.write_all_with_preimage(Path::new("inner"), b"pwned", Some(64)).await;
+
+        assert!(outer.is_err(), "write through a dangling link must refuse");
+        assert!(inner.is_err(), "write through a dangling link must refuse");
+        assert!(!outside.join("evil").exists());
+        assert!(!root.join("absent.txt").exists());
+        assert!(std::fs::symlink_metadata(root.join("link")).unwrap().file_type().is_symlink());
     }
 }

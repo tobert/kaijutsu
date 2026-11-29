@@ -3471,8 +3471,12 @@ fn shadows_of(rig: &Rig, seat: kaijutsu_types::ContextId) -> Vec<crate::kernel_d
 /// Falsified by leaving the shadow to an rc archive script (the old shadow
 /// stays live, and the successor's shadow cannot take its label), or by
 /// telling a shadow by its model alone.
-#[tokio::test]
-async fn rotating_a_judged_seat_archives_its_shadow_and_the_successor_gets_its_own() {
+#[test]
+fn rotating_a_judged_seat_archives_its_shadow_and_the_successor_gets_its_own() {
+    crate::on_rc_thread(rotating_a_judged_seat_archives_its_shadow_and_the_successor_gets_its_own_body);
+}
+
+async fn rotating_a_judged_seat_archives_its_shadow_and_the_successor_gets_its_own_body() {
     use kaijutsu_types::Role::{Model, User};
     for rc_dir in ["coder", "banto"] {
         let setup = Setup { global: "allow = [\"echo\"]", judge: Some(SlotSpec::chat_judge("judge-model")), chain: true, ..Setup::default() };

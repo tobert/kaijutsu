@@ -127,7 +127,7 @@ impl KjDispatcher {
         if argv.is_empty() {
             return clap_help_for::<ConfigArgs>();
         }
-        let parsed = match ConfigArgs::try_parse_from(argv) {
+        let parsed = match super::try_parse_cached::<ConfigArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
                 if matches!(

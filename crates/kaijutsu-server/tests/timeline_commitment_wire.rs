@@ -54,7 +54,7 @@ async fn work_status(kj: &kaijutsu_client::KernelHandle, context: kaijutsu_types
 
 #[test]
 fn different_producer_paces_share_one_pulse_and_reject_obsolete_output() {
-    common::run_local(async {
+    common::run_local(|| async {
         use kaijutsu_hyoushigi::{Disposition, FallbackReason, Readiness};
 
         let (addr, shared) = common::start_server_with_kernel_handle().await;
@@ -192,7 +192,7 @@ impl Resolver for ControlledProducer {
 
 #[test]
 fn failed_producer_reports_error_and_plays_declared_fallback_once() {
-    common::run_local(async {
+    common::run_local(|| async {
         let (addr, shared) = common::start_server_with_kernel_handle().await;
         let client = common::connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();

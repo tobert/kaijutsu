@@ -190,7 +190,7 @@ fn topic_slug_unique_among_non_archived_and_reusable_after_archive() {
     );
 
     // Bump stats and lock/unlock.
-    db.bump_topic_post_stats(doc2, 5000).unwrap();
+    db.set_topic_post_count(doc2, 2, Some(5000)).unwrap();
     db.set_topic_locked(doc2, true).unwrap();
     let refreshed = db.get_topic(doc2).unwrap().unwrap();
     assert_eq!(refreshed.post_count, 2);

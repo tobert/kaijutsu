@@ -58,7 +58,7 @@ impl KjDispatcher {
         let command = if argv.is_empty() {
             StageCommand::Status
         } else {
-            match StageArgs::try_parse_from(argv) {
+            match super::try_parse_cached::<StageArgs, _, _>(argv) {
                 Ok(p) => p.command,
                 Err(e) => {
                     // `--help` / `-h` requests come through as DisplayHelp

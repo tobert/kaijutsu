@@ -48,7 +48,7 @@ async fn read_inventory(kernel: &kaijutsu_client::KernelHandle, path: &str) -> s
 
 #[test]
 fn a_report_lands_at_the_projected_path_with_kernel_stamped_fields() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -75,7 +75,7 @@ fn a_report_lands_at_the_projected_path_with_kernel_stamped_fields() {
 
 #[test]
 fn a_dropped_connections_node_goes_stale_but_is_not_removed() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
 
         let reporter = connect_client(addr).await;
@@ -113,7 +113,7 @@ fn a_dropped_connections_node_goes_stale_but_is_not_removed() {
 
 #[test]
 fn two_nodes_from_different_reports_are_separate_directories() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();

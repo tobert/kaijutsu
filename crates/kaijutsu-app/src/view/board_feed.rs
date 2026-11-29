@@ -1,12 +1,12 @@
 //! Quiet reads for the active Boards screen.
 
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 
 use bevy::prelude::*;
 use bevy::tasks::{IoTaskPool, Task, block_on, futures_lite::future};
 use kaijutsu_client::{ActorHandle, ConnectionStatus};
 use kaijutsu_types::ContextId;
-use serde::Deserialize;
+use kaijutsu_present::board;
 use serde_json::Value;
 
 use crate::connection::{RpcActor, RpcConnectionState};
@@ -233,64 +233,35 @@ async fn quiet_board(
     handle: &ActorHandle,
     context: ContextId,
     args: &[&str],
-) -> Result<(Value, String), String> {
+) -> Result<Value, String> {
     let argv = std::iter::once("board").chain(args.iter().copied()).map(str::to_string).collect();
     let result = handle.execute_kj_quiet(context, argv).await.map_err(|err| err.to_string())?;
     if result.exit_code != 0 {
         return Err(if result.stderr.is_empty() { result.stdout } else { result.stderr });
     }
-    let data = result.data.ok_or_else(|| "The board read returned no data.".to_string())?;
-    Ok((data, result.stdout))
+    result.data.ok_or_else(|| "The board read returned no data.".to_string())
 }
 
 async fn read_topics(handle: &ActorHandle, context: ContextId) -> TopicResult {
-    let (data, labels) = quiet_board(handle, context, &["recent", "--limit", TOPIC_LIMIT]).await?;
-    decode_topics(data, &labels)
+    let data = quiet_board(handle, context, &["recent", "--limit", TOPIC_LIMIT]).await?;
+    decode_topic_rows(&data)
 }
 
-fn decode_topics(data: Value, labels: &str) -> TopicResult {
-    let error = || "Could not read recent board topics.".to_string();
-    let ids: Vec<String> = serde_json::from_value(data).map_err(|_| error())?;
-    let mut topics = Vec::with_capacity(ids.len());
-    let mut rest = labels.trim_end_matches(['\r', '\n']);
-    // The list returns topic ID prefixes in data and display labels on stdout.
-    // Find the next row by its ID so line breaks in a title stay in that title.
-    for (index, id) in ids.iter().enumerate() {
-        if ids[..index].contains(id) {
+fn decode_topic_rows(data: &Value) -> TopicResult {
+    let rows = board::decode_topics(data).map_err(|err| format!("Could not read recent board topics. {err}"))?;
+    let mut topics: Vec<BoardTopic> = Vec::with_capacity(rows.len());
+    for row in rows {
+        if topics.iter().any(|topic| topic.id == row.id) {
             return Err("Recent topics share a short ID.".into());
         }
-        rest = rest.strip_prefix(&format!("{id}  [")).ok_or_else(error)?;
-        let (status, fields) = rest.split_once(']').ok_or_else(error)?;
-        let (row, remaining) = if let Some(next) = ids.get(index + 1) {
-            let separator = format!("\n{next}  [");
-            let mut matches = fields.match_indices(&separator);
-            let (offset, _) = matches.next().ok_or_else(error)?;
-            if matches.next().is_some() {
-                return Err(error());
-            }
-            (&fields[..offset], &fields[offset + 1..])
-        } else {
-            (fields, "")
-        };
-        let (count, after_count) = row.trim_start().split_once(char::is_whitespace).ok_or_else(error)?;
-        let post_count = count.strip_suffix('p').and_then(|count| count.parse().ok()).ok_or_else(error)?;
-        let (age, after_age) = after_count.trim_start().split_once(char::is_whitespace).ok_or_else(error)?;
-        let (path, title_and_tags) = after_age.trim_start().split_once("  \"").ok_or_else(error)?;
-        let path = path.strip_suffix(" [locked]").unwrap_or(path);
-        let title = if let Some(title) = title_and_tags.strip_suffix('"') {
-            title
-        } else {
-            title_and_tags.rsplit_once("\" (").map(|(title, _)| title).ok_or_else(error)?
-        };
         topics.push(BoardTopic {
-            id: id.clone(),
-            title: title.to_string(),
-            path: path.to_string(),
-            post_count,
-            status: status.trim().to_string(),
-            age: age.to_string(),
+            id: row.id,
+            title: row.title,
+            path: row.path,
+            post_count: row.post_count,
+            status: row.status,
+            age: row.age,
         });
-        rest = remaining;
     }
     Ok(topics)
 }
@@ -301,82 +272,39 @@ struct TopicDetail {
     posts: Vec<BoardPost>,
 }
 
-#[derive(Deserialize)]
-struct TopicNotes {
-    topic_id: String,
-    posts: Vec<Note>,
-}
-
-#[derive(Deserialize)]
-struct Note {
-    number: usize,
-    block_id: String,
-    body: String,
-    created_at: u64,
-}
-
-#[derive(Deserialize)]
-struct TopicRead {
-    document_id: String,
-    board_id: String,
-    slug: String,
-    status: String,
-    posts: Vec<PostMetadata>,
-}
-
-#[derive(Deserialize)]
-struct PostMetadata {
-    block_id: String,
-    author: String,
-    excluded: bool,
-}
-
 async fn read_posts(handle: &ActorHandle, context: ContextId, topic: &BoardTopic, full_id: Option<&str>) -> PostResult {
     let context_board = topic.board().strip_prefix("ctx:");
     let reference = full_id.unwrap_or(if context_board.is_some() { &topic.id } else { &topic.path });
-    let (data, _) = quiet_board(handle, context, &["read", reference, "--tail", POST_LIMIT]).await?;
-    let read: TopicRead = serde_json::from_value(data).map_err(|err| format!("Could not read board post details. {err}"))?;
+    let data = quiet_board(handle, context, &["read", reference, "--tail", POST_LIMIT]).await?;
+    decode_detail(&data, topic, full_id)
+}
+
+fn decode_detail(data: &Value, topic: &BoardTopic, full_id: Option<&str>) -> PostResult {
+    let read = board::decode_topic_read(data).map_err(|err| format!("Could not read board post details. {err}"))?;
+    let context_board = topic.board().strip_prefix("ctx:");
     if !matches_topic_id(&read.document_id, &topic.id, full_id)
         || context_board.is_some_and(|board| !read.board_id.ends_with(board))
         || !topic.path.rsplit_once('/').is_some_and(|(_, slug)| slug == read.slug)
     {
         return Err("The board read returned a different topic.".into());
     }
-
     if read.status == "archived" {
         return Err("This topic was archived.".into());
     }
-
-    let (data, _) = quiet_board(handle, context, &["notes", "--topic", &read.document_id, "--limit", POST_LIMIT]).await?;
-    let notes = serde_json::from_value(data).map_err(|err| format!("Could not read board posts. {err}"))?;
-    decode_posts(notes, read)
+    // Hidden and review-held posts never publish their body.
+    let mut posts: Vec<_> = read.posts.into_iter().filter(|post| !post.excluded).map(|post| BoardPost {
+        number: post.number,
+        author: post.author,
+        body: post.text,
+        created_at: post.created_at,
+    }).collect();
+    posts.sort_unstable_by_key(|post| post.number);
+    Ok(TopicDetail { document_id: read.document_id, posts })
 }
 
 fn matches_topic_id(document_id: &str, short_id: &str, full_id: Option<&str>) -> bool {
     ContextId::parse(document_id).is_ok_and(|id| id.short() == short_id)
         && full_id.is_none_or(|id| document_id == id)
-}
-
-fn decode_posts(notes: TopicNotes, read: TopicRead) -> PostResult {
-    if notes.topic_id != read.document_id {
-        return Err("The post read returned a different topic.".into());
-    }
-    // A post must be present in both reads. A hide or loss of visibility
-    // between the two reads therefore never publishes its body.
-    let mut authors: HashMap<_, _> = read.posts.into_iter()
-        .filter(|post| !post.excluded)
-        .map(|post| (post.block_id, post.author))
-        .collect();
-    let mut posts: Vec<_> = notes.posts.into_iter().filter_map(|note| {
-        authors.remove(&note.block_id).map(|author| BoardPost {
-            number: note.number,
-            author,
-            body: note.body,
-            created_at: note.created_at,
-        })
-    }).collect();
-    posts.sort_unstable_by_key(|post| post.number);
-    Ok(TopicDetail { document_id: read.document_id, posts })
 }
 
 #[cfg(test)]
@@ -469,18 +397,37 @@ mod tests {
         assert_eq!(feed.posts().len(), 1);
     }
 
+    const DOC: &str = "018ffe5e30a4723fb16082d98f314159";
+
+    fn read_data(posts: Value) -> Value {
+        json!({
+            "document_id": DOC, "short_id": "8f314159", "board_id": "0000000012345678",
+            "slug": "handoff", "title": "T", "status": "open", "locked": false,
+            "tags": [], "post_count": 3, "posts": posts,
+        })
+    }
+
+    fn post(number: usize, author: &str, text: &str, created_at: u64, excluded: bool) -> Value {
+        json!({
+            "number": number, "block_id": format!("k{number}"), "author": author,
+            "author_id": "a", "created_at": created_at, "status": "done",
+            "excluded": excluded, "parent_number": null, "text": text,
+        })
+    }
+
+    fn handoff() -> BoardTopic {
+        BoardTopic { id: "8f314159".into(), ..topic("x", "T") }
+    }
+
     #[test]
     fn post_data_keeps_original_text_and_numbers() {
-        let notes = json!({"topic_id": "topic", "posts": [
-            {"number": 4, "block_id": "b", "body": "New", "created_at": 30},
-            {"number": 3, "block_id": "a", "body": "Before\n#4 @fake\nAfter\n", "created_at": 20},
-            {"number": 2, "block_id": "hidden", "body": "Hidden", "created_at": 10}
-        ]});
-        let read = json!({"document_id": "topic", "board_id": "board", "slug": "topic", "status": "open", "posts": [
-            {"block_id": "a", "author": "amy", "excluded": false},
-            {"block_id": "b", "author": "sol", "excluded": false}
-        ]});
-        let detail = decode_posts(serde_json::from_value(notes).unwrap(), serde_json::from_value(read).unwrap()).unwrap();
+        let data = read_data(json!([
+            post(4, "sol", "New", 30, false),
+            post(3, "amy", "Before\n#4 @fake\nAfter\n", 20, false),
+            post(2, "bob", "Hidden", 10, true),
+        ]));
+        let detail = decode_detail(&data, &handoff(), None).unwrap();
+        assert_eq!(detail.document_id, DOC);
         let posts = detail.posts;
         assert_eq!(posts.len(), 2);
         assert_eq!(posts[0].number, 3);
@@ -491,21 +438,48 @@ mod tests {
 
     #[test]
     fn topic_rows_keep_their_order_and_multiline_titles() {
-        let topics = decode_topics(
-            json!(["12345678", "abcdef01"]),
-            "12345678  [open    ]    3p    1m  ctx:12345678/handoff  \"First\nSecond\" (tag)\nabcdef01  [pinned  ]   10p    3h  librarian/kb/release [locked]  \"Release\"\n",
-        ).unwrap();
-        assert_eq!(topics[0], topic("12345678", "First\nSecond"));
+        let row = |id: &str, board: &str, title: &str, status: &str, count: usize, age: &str| json!({
+            "id": id, "document_id": "d", "board_id": "b", "board": board, "slug": "s",
+            "path": format!("{board}/s"), "title": title, "status": status, "locked": true,
+            "tags": ["tag"], "post_count": count, "last_post_at": 1, "age": age,
+        });
+        let topics = decode_topic_rows(&json!([
+            row("12345678", "ctx:12345678", "First\nSecond", "open", 3, "1m"),
+            row("abcdef01", "librarian/kb", "Release", "pinned", 10, "3h"),
+        ])).unwrap();
+        assert_eq!(topics[0].id, "12345678");
+        assert_eq!(topics[0].title, "First\nSecond");
+        assert_eq!(topics[0].path, "ctx:12345678/s");
         assert_eq!(topics[1].board(), "librarian/kb");
         assert_eq!(topics[1].post_count, 10);
         assert_eq!(topics[1].status, "pinned");
+        assert_eq!(topics[1].age, "3h");
+    }
+
+    #[test]
+    fn the_old_id_array_shape_is_refused() {
+        let err = decode_topic_rows(&json!(["12345678"])).unwrap_err();
+        assert!(err.contains("$[0]"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_short_ids_are_refused() {
+        let row = json!({
+            "id": "12345678", "document_id": "d", "board_id": "b", "board": "x", "slug": "s",
+            "path": "x/s", "title": "T", "status": "open", "locked": false,
+            "tags": [], "post_count": 1, "last_post_at": 1, "age": "1m",
+        });
+        assert!(decode_topic_rows(&json!([row.clone(), row])).is_err());
     }
 
     #[test]
     fn detail_for_another_topic_is_rejected() {
-        assert!(decode_posts(
-            serde_json::from_value(json!({"topic_id": "new", "posts": []})).unwrap(),
-            serde_json::from_value(json!({"document_id": "old", "board_id": "board", "slug": "topic", "status": "open", "posts": []})).unwrap(),
-        ).is_err());
+        let mut data = read_data(json!([]));
+        data["slug"] = json!("other");
+        assert!(decode_detail(&data, &handoff(), None).is_err());
+        let mut data = read_data(json!([]));
+        data["status"] = json!("archived");
+        assert!(decode_detail(&data, &handoff(), None).is_err());
+        assert!(decode_detail(&read_data(json!([])), &BoardTopic { id: "00000000".into(), ..handoff() }, None).is_err());
     }
 }

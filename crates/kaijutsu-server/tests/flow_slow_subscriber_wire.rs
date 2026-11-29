@@ -122,7 +122,7 @@ fn a_client_that_cannot_keep_up_is_told_and_disconnected() {
         std::env::set_var("KAIJUTSU_FLOW_QUEUE_DEPTH", TEST_QUEUE_DEPTH);
     }
 
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
 
         // The victim: subscribes, then never answers a push. No capability

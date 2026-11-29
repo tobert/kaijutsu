@@ -13,6 +13,10 @@
 # an explicit exit 0 or exit 1, so nothing falls through to an implicit
 # allow.
 
+# A failed jq must reach the explicit check on its status below, which denies,
+# so this hook runs without errexit.
+set +e
+
 # No plan means kaish refused the text. A parse error is the common case:
 # name it as syntax, with kaish's own message, so a model fixes the syntax or
 # moves the commands into a script file instead of reading it as policy.

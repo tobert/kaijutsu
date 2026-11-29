@@ -10,7 +10,7 @@ use kaijutsu_types::Status;
 
 #[test]
 fn ephemeral_server_denies_host_exec() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -24,7 +24,7 @@ fn ephemeral_server_denies_host_exec() {
 
 #[test]
 fn ephemeral_server_allows_host_exec_only_after_opt_in() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server_with_host_exec().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -49,7 +49,7 @@ fn python_inline_code_passes_the_guard_and_runs_wrapped() {
         eprintln!("SKIP: no python3 on the test process PATH");
         return;
     }
-    run_local(async {
+    run_local(|| async {
         let addr = start_server_with_host_exec().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();

@@ -540,22 +540,22 @@ pub fn sync_notes_and_pads(
     }
 
     if let Ok(mesh_h) = solid_q.single()
-        && let Some(mut mesh) = meshes.get_mut(&mesh_h.0)
+        && meshes.contains(&mesh_h.0)
     {
-        *mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        super::write_mesh(&mut meshes, &mesh_h.0, Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, solid_pos)
             .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, solid_norm)
             .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, solid_col)
-            .with_inserted_indices(Indices::U32(solid_idx));
+            .with_inserted_indices(Indices::U32(solid_idx)));
     }
 
     if let Ok(mesh_h) = wire_q.single()
-        && let Some(mut mesh) = meshes.get_mut(&mesh_h.0)
+        && meshes.contains(&mesh_h.0)
     {
         let idx: Vec<u32> = (0..wire_pos.len() as u32).collect();
-        *mesh = Mesh::new(PrimitiveTopology::LineList, RenderAssetUsages::default())
+        super::write_mesh(&mut meshes, &mesh_h.0, Mesh::new(PrimitiveTopology::LineList, RenderAssetUsages::default())
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, wire_pos)
             .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, wire_col)
-            .with_inserted_indices(Indices::U32(idx));
+            .with_inserted_indices(Indices::U32(idx)));
     }
 }

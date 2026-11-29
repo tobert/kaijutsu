@@ -202,7 +202,7 @@ async fn two_connections(mock_llm: bool) -> TwoConnections {
 /// from anything but the authenticated connection.
 #[test]
 fn the_draft_belongs_to_the_connection_not_the_request() {
-    run_local(async {
+    run_local(|| async {
         let conns = two_connections(true).await;
         let ctx = create_context(&conns.a, "shared-draft").await.unwrap();
         // B's submit below is a chat prompt, which starts a turn and so
@@ -294,7 +294,7 @@ fn seed_turn_identity(server: &SharedKernel, ctx: ContextId) {
 /// while still reaching an ACP frontend waiting on it.
 #[test]
 fn submit_input_authors_the_connection_principal_and_starts_an_interactive_turn() {
-    run_local(async {
+    run_local(|| async {
         let conns = two_connections(true).await;
         let ctx = create_context(&conns.a, "submit-identity").await.unwrap();
         seed_turn_identity(&conns.server, ctx);
@@ -342,7 +342,7 @@ fn submit_input_authors_the_connection_principal_and_starts_an_interactive_turn(
 /// someone answers it.
 #[test]
 fn a_humans_own_shell_command_is_gated_like_a_models_and_user_initiated_grants_no_authority() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let principal = client.whoami().await.unwrap().principal_id;
@@ -462,7 +462,7 @@ fn output_after(server: &SharedKernel, ctx: ContextId, command_block_id: &kaijut
 /// exist.
 #[test]
 fn a_root_humans_own_gated_command_is_a_self_confirmation_she_can_answer() {
-    run_local(async {
+    run_local(|| async {
         let amy = one_credential("amy").await;
         let amy_principal = amy.kj_principal;
         let work = create_context(&amy.kj, "amy-self-review-work").await.unwrap();
@@ -533,7 +533,7 @@ fn a_root_humans_own_gated_command_is_a_self_confirmation_she_can_answer() {
 /// overlap with it.
 #[test]
 fn a_model_credential_that_is_neither_actor_nor_reviewer_cannot_answer() {
-    run_local(async {
+    run_local(|| async {
         let tmp = tempfile::tempdir().unwrap();
         let auth_db_path = tmp.path().join("auth.db");
         let worker_principal = PrincipalId::new();

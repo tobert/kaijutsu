@@ -6,12 +6,11 @@
 //! board activity, then wakes the target through the live-input / turn
 //! admission path.
 
-use std::collections::{HashMap, VecDeque};
-
 use clap::Parser;
 use kaijutsu_types::{BlockKind, ContentType, ContextId, ContextState, PrincipalId, Role, Status, now_millis};
 
 use super::effect::{Classify, Effect};
+use super::rate_limit::RateLimiter;
 use super::refs;
 use super::{KjCaller, KjDispatcher, KjResult};
 
@@ -28,65 +27,7 @@ const BOARD_HINT_WINDOW_MS: i64 = 15 * 60 * 1000;
 const MAX_BOARD_HINTS: usize = 5;
 
 /// Per-`(sender, target)` sliding-window rate limiter for `kj ping`.
-pub(crate) struct PingRateLimiter {
-    inner: parking_lot::Mutex<PingRateState>,
-}
-
-struct PingRateState {
-    limit: usize,
-    window_ms: i64,
-    history: HashMap<(PrincipalId, ContextId), VecDeque<i64>>,
-}
-
-impl Default for PingRateLimiter {
-    fn default() -> Self {
-        Self::new(DEFAULT_PING_RATE_LIMIT, DEFAULT_PING_RATE_WINDOW_MS)
-    }
-}
-
-impl PingRateLimiter {
-    pub(crate) fn new(limit: usize, window_ms: i64) -> Self {
-        Self {
-            inner: parking_lot::Mutex::new(PingRateState {
-                limit,
-                window_ms,
-                history: HashMap::new(),
-            }),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn configure(&self, limit: usize, window_ms: i64) {
-        let mut state = self.inner.lock();
-        state.limit = limit;
-        state.window_ms = window_ms;
-        state.history.clear();
-    }
-
-    pub(crate) fn check_and_record(
-        &self,
-        sender: PrincipalId,
-        target: ContextId,
-        now_ms: i64,
-    ) -> Result<(), String> {
-        let mut state = self.inner.lock();
-        let limit = state.limit;
-        let window_ms = state.window_ms;
-        let cutoff = now_ms.saturating_sub(window_ms);
-        let entries = state.history.entry((sender, target)).or_default();
-        while entries.front().is_some_and(|&ts| ts < cutoff) {
-            entries.pop_front();
-        }
-        if entries.len() >= limit {
-            let secs = (window_ms / 1000).max(1);
-            return Err(format!(
-                "rate limit exceeded: at most {limit} pings per {secs}s to the same target"
-            ));
-        }
-        entries.push_back(now_ms);
-        Ok(())
-    }
-}
+pub(crate) type PingRateLimiter = RateLimiter<(PrincipalId, ContextId)>;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -108,7 +49,7 @@ impl Classify for PingArgs {
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_ping(&self, argv: &[String], caller: &KjCaller) -> KjResult {
-        let parsed = match PingArgs::try_parse_from(argv) {
+        let parsed = match super::try_parse_cached::<PingArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
                 if matches!(
@@ -182,9 +123,12 @@ impl KjDispatcher {
 
         if let Err(e) = self
             .ping_rate_limiter()
-            .check_and_record(caller.actor_id, target, now_millis() as i64)
+            .check_and_record((caller.actor_id, target), now_millis() as i64)
         {
-            return KjResult::Err(format!("kj ping: {e}"));
+            return KjResult::Err(format!(
+                "kj ping: rate limit exceeded: at most {} pings per {}s to the same target",
+                e.limit, e.window_secs
+            ));
         }
 
         // Contexts that cannot run turns (archived, concluded, staging, person,
@@ -218,10 +162,10 @@ impl KjDispatcher {
                     principal: caller.actor_id,
                 },
             };
-            if self.kernel().turns().offer_input(target, live) {
+            if self.kernel().turns().offer_input(target, live.clone()) {
                 return Self::ping_ack(target, &target_name);
             }
-            // The turn finished before accepting the notice; start one if still idle.
+            // The turn finished or is stopping; start one if the context is idle.
             let request = crate::runtime::turn_request::TurnRequest {
                 context_id: target,
                 after_block_id: block,
@@ -230,10 +174,11 @@ impl KjDispatcher {
                 continuation_epoch: None,
                 score: None,
             };
-            if let Err(e) = self.kernel().request_turn_if_idle(request) {
-                return KjResult::Err(format!("kj ping: turn was not admitted: {e}"));
-            }
-            return Self::ping_ack(target, &target_name);
+            return match self.kernel().request_turn_if_idle(request) {
+                Ok(crate::runtime::turn_request::TurnAdmission::Accepted { .. }) => Self::ping_ack(target, &target_name),
+                Ok(crate::runtime::turn_request::TurnAdmission::AlreadyActive) => self.offer_to_running_turn(target, &target_name, live),
+                Err(e) => KjResult::Err(Self::notice_without_turn(&target_name, &e)),
+            };
         }
 
         // Idle path: reserve runtime slot and context admission before writing
@@ -266,20 +211,53 @@ impl KjDispatcher {
         match self.kernel().request_turn_if_idle_admitted(request, slot, admission) {
             Ok(crate::runtime::turn_request::TurnAdmission::Accepted { .. }) => {}
             Ok(crate::runtime::turn_request::TurnAdmission::AlreadyActive) => {
-                // A turn started in the window between our check and admission;
-                // hand the block to its ingress so the wake is never lost.
+                // A turn started in the window between our check and admission.
                 let live = crate::runtime::turn_state::LiveInput {
                     block,
                     wake: crate::runtime::turn_state::Wake::Ping {
                         principal: caller.actor_id,
                     },
                 };
-                let _ = self.kernel().turns().offer_input(target, live);
+                return self.offer_to_running_turn(target, &target_name, live);
             }
-            Err(e) => return KjResult::Err(format!("kj ping: turn was not admitted: {e}")),
+            Err(e) => return KjResult::Err(Self::notice_without_turn(&target_name, &e)),
         }
 
         Self::ping_ack(target, &target_name)
+    }
+
+    /// The error for a notice that is in the target's log while no turn was
+    /// admitted to read it.
+    fn notice_without_turn(target_name: &str, reason: &str) -> String {
+        format!(
+            "kj ping: the notice was written to '{target_name}' but no turn was admitted: {reason}; \
+             it waits in its log until its next turn starts"
+        )
+    }
+
+    /// Hand a written notice to the turn that kept a new one from starting.
+    /// A turn that does not take it leaves it in the log until the target's
+    /// next turn starts, and the ack says so.
+    fn offer_to_running_turn(
+        &self,
+        target: ContextId,
+        target_name: &str,
+        live: crate::runtime::turn_state::LiveInput,
+    ) -> KjResult {
+        if self.kernel().turns().offer_input(target, live) {
+            return Self::ping_ack(target, target_name);
+        }
+        KjResult::Ok {
+            message: format!(
+                "pinged '{target_name}'; the running turn did not take the notice, \
+                 so it waits in its log until its next turn starts"
+            ),
+            content_type: ContentType::Plain,
+            ephemeral: false,
+            data: Some(serde_json::json!({
+                "context_id": target.to_hex(),
+            })),
+        }
     }
 
     fn ping_ack(target: ContextId, target_name: &str) -> KjResult {

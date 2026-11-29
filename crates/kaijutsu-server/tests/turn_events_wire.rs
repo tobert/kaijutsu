@@ -61,6 +61,14 @@ fn assign_turn_identity(
         .unwrap();
 }
 
+/// Bind the read-only shell, the tool these turns call: its builtins run
+/// without the writable shell's approval gate.
+async fn grant_read_only_shell(kj: &kaijutsu_client::KernelHandle, context: ContextId) {
+    let grant = kj.execute_kj_quiet(context,
+        &["binding".into(), "allow".into(), "facade:shell_readonly".into(), context.to_string()]).await.unwrap();
+    assert_eq!(grant.exit_code, 0, "{}", grant.stderr);
+}
+
 /// Drain the turn push channel until a terminal event for `context` arrives.
 ///
 /// A timeout is a hard failure, not a skip: a missing push is exactly the bug
@@ -103,7 +111,7 @@ async fn get_all_blocks(
 /// landing in the same context. The push names the block the turn *produced*.
 #[test]
 fn interactive_turn_pushes_completed_with_its_output_block() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
         // The client connects as the root character, which cannot perform
@@ -174,7 +182,7 @@ fn interactive_turn_pushes_completed_with_its_output_block() {
 /// cancelled turn and a finished turn both look like "blocks stopped changing".
 #[test]
 fn cancelled_turn_pushes_a_cancelled_stop_reason() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
         // The client connects as the root character, which cannot perform
@@ -246,7 +254,7 @@ fn cancelled_turn_pushes_a_cancelled_stop_reason() {
 /// one above, is where `TurnStarted` gets exercised.
 #[test]
 fn autonomous_fork_turn_pushes_started_then_completed_for_the_child() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
         // The client connects as the root character, which cannot perform
@@ -319,7 +327,7 @@ fn autonomous_fork_turn_pushes_started_then_completed_for_the_child() {
 
 #[test]
 fn overlapping_drives_keep_their_admission_ids_through_cancellation() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -372,7 +380,7 @@ fn overlapping_drives_keep_their_admission_ids_through_cancellation() {
 
 #[test]
 fn timed_drives_keep_admission_targets_through_the_client() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_hyoushigi::{Disposition, FallbackReason, TickDelta, WorkId, WorkStatus};
         use kaijutsu_kernel::{hyoushigi::{Attachment, BeatPolicy}, llm::{MockClient, Provider, stream::StreamEvent}};
         use kaijutsu_server::beat::BeatScheduler;
@@ -536,7 +544,7 @@ fn timed_drives_keep_admission_targets_through_the_client() {
 
 #[test]
 fn a_provider_panic_publishes_failure_after_its_open_blocks_settle() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::llm::{MockClient, Provider, stream::StreamEvent};
         use kaijutsu_types::Status;
         let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
@@ -574,7 +582,7 @@ fn a_provider_panic_publishes_failure_after_its_open_blocks_settle() {
 
 #[test]
 fn tool_failure_reaches_the_client_with_its_result_and_error_flag() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::llm::{MockClient, Provider, stream::StreamEvent};
         use kaijutsu_types::{BlockKind, Status};
         let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
@@ -619,7 +627,7 @@ fn tool_failure_reaches_the_client_with_its_result_and_error_flag() {
 /// and the block keeps what was sent when the two differ.
 #[test]
 fn a_shell_result_rehydrates_as_the_model_received_it() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::llm::{MockClient, Provider, stream::StreamEvent};
         let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
@@ -627,9 +635,10 @@ fn a_shell_result_rehydrates_as_the_model_received_it() {
         let context = create_context(&kj, "shell-replay").await.unwrap();
         assign_turn_identity(&server, context, PrincipalId::new());
         kj.join_context(context, "shell-replay").await.unwrap();
+        grant_read_only_shell(&kj, context).await;
         let done = |stop: &str| StreamEvent::Done { stop_reason: Some(stop.into()), input_tokens: None, output_tokens: None, extra: None };
         let (mock, sent) = MockClient::new("").with_scripted_stream(vec![
-            vec![StreamEvent::ToolUse { id: "replay-shell".into(), name: "shell".into(),
+            vec![StreamEvent::ToolUse { id: "replay-shell".into(), name: "shell_readonly".into(),
                 input: serde_json::json!({"command": "echo hello from kaish"}), signature: None }, done("tool_use")],
             vec![StreamEvent::TextStart, StreamEvent::TextDelta("ack".into()), StreamEvent::TextEnd, done("end_turn")],
         ]).recording_sent_messages();
@@ -684,7 +693,7 @@ fn a_shell_result_rehydrates_as_the_model_received_it() {
 /// whose text does not show its data still sends it, on a `[data]` line.
 #[test]
 fn a_model_reads_structured_output_once() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::llm::{ContentBlock, MessageContent, MockClient, Provider, stream::StreamEvent};
         let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
@@ -692,8 +701,9 @@ fn a_model_reads_structured_output_once() {
         let context = create_context(&kj, "data-once").await.unwrap();
         assign_turn_identity(&server, context, PrincipalId::new());
         kj.join_context(context, "data-once").await.unwrap();
+        grant_read_only_shell(&kj, context).await;
         let done = |stop: &str| StreamEvent::Done { stop_reason: Some(stop.into()), input_tokens: None, output_tokens: None, extra: None };
-        let shell = |id: &str, command: &str| StreamEvent::ToolUse { id: id.into(), name: "shell".into(),
+        let shell = |id: &str, command: &str| StreamEvent::ToolUse { id: id.into(), name: "shell_readonly".into(),
             input: serde_json::json!({"command": command}), signature: None };
         let (mock, sent) = MockClient::new("").with_scripted_stream(vec![
             vec![shell("seq-text", "seq 1 3"), shell("seq-json", "seq 1 3 --json"),
@@ -717,8 +727,8 @@ fn a_model_reads_structured_output_once() {
             _ => None,
         }).unwrap_or_else(|| panic!("the request carries the {id} result"));
         assert_eq!(read("seq-text"), "1\n2\n3\n");
-        // kaish's `--json` renders seq's output tree, whose rows are strings.
-        assert_eq!(read("seq-json"), r#"["1","2","3"]"#);
+        // kaish's `--json` renders seq's data, an array of numbers.
+        assert_eq!(read("seq-json"), "[1,2,3]");
         let listed = read("kj-list");
         assert!(listed.contains("\n[data] ["), "the handles the table abbreviates reach the model: {listed}");
         // The record behind what was sent keeps the structured copy.
@@ -735,7 +745,7 @@ fn a_model_reads_structured_output_once() {
 
 #[test]
 fn authored_tool_results_preserve_their_initial_status() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_client::AuthorBlock;
         use kaijutsu_types::{BlockKind, Role, Status};
         let (addr, _server) = start_server_with_mock_llm_kernel_handle().await;
@@ -768,7 +778,7 @@ fn authored_tool_results_preserve_their_initial_status() {
 
 #[test]
 fn context_wait_over_rpc_keeps_waiting_for_overlapping_turns() {
-    run_local(async {
+    run_local(|| async {
         let (addr, shared) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -822,7 +832,7 @@ fn context_wait_over_rpc_keeps_waiting_for_overlapping_turns() {
 /// "What a model turn reads"). Hydration replays the same text.
 #[test]
 fn a_failing_shell_result_marks_stderr_and_sends_no_json() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::llm::{MockClient, Provider, stream::StreamEvent};
         let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
@@ -830,9 +840,10 @@ fn a_failing_shell_result_marks_stderr_and_sends_no_json() {
         let context = create_context(&kj, "shell-stderr").await.unwrap();
         assign_turn_identity(&server, context, PrincipalId::new());
         kj.join_context(context, "shell-stderr").await.unwrap();
+        grant_read_only_shell(&kj, context).await;
         let done = |stop: &str| StreamEvent::Done { stop_reason: Some(stop.into()), input_tokens: None, output_tokens: None, extra: None };
         let (mock, sent) = MockClient::new("").with_scripted_stream(vec![
-            vec![StreamEvent::ToolUse { id: "stderr-shell".into(), name: "shell".into(),
+            vec![StreamEvent::ToolUse { id: "stderr-shell".into(), name: "shell_readonly".into(),
                 input: serde_json::json!({"command": "echo on stdout; cat /no-such-file-zq"}), signature: None }, done("tool_use")],
             vec![StreamEvent::TextStart, StreamEvent::TextDelta("ack".into()), StreamEvent::TextEnd, done("end_turn")],
         ]).recording_sent_messages();
@@ -879,7 +890,7 @@ fn a_failing_shell_result_marks_stderr_and_sends_no_json() {
 /// rc again, and takes over the tick; the predecessor is archived.
 #[test]
 fn the_page_turn_replaces_a_musician_with_a_fully_set_successor_on_the_same_track() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
@@ -1000,7 +1011,7 @@ async fn musician_character(kj: &KernelHandle, name: &str) -> String {
 /// that exist. The page turn keeps the chair and the band.
 #[test]
 fn two_musicians_share_a_band_track_with_their_own_chairs() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
@@ -1084,7 +1095,7 @@ fn two_musicians_share_a_band_track_with_their_own_chairs() {
 /// attachments, so another context of the same character can take its chair.
 #[test]
 fn archiving_an_attached_musician_frees_its_chair_on_the_track() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
@@ -1151,7 +1162,7 @@ async fn wait_until_ready(timeline: &kaijutsu_kernel::hyoushigi::SharedTimeline,
 /// A note refers to the heard phrase even when another turn starts before save.
 #[test]
 fn a_heroic_note_saved_after_a_wakeup_reaches_the_following_musician_prompt() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::{hyoushigi::{Attachment, BeatPolicy}, llm::{MockClient, Provider}};
         use kaijutsu_server::beat::BeatScheduler;
         use kaijutsu_types::TrackId;
@@ -1238,7 +1249,7 @@ fn a_heroic_note_saved_after_a_wakeup_reaches_the_following_musician_prompt() {
 /// a copy of the performer's last phrase.
 #[test]
 fn a_slow_performer_gets_a_later_target_and_no_second_open_phrase() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_hyoushigi::{Disposition, FallbackReason, WorkStatus};
         use kaijutsu_kernel::{hyoushigi::{Attachment, BeatPolicy}, llm::{MockClient, Provider}};
         use kaijutsu_server::beat::BeatScheduler;
@@ -1370,7 +1381,7 @@ fn a_slow_performer_gets_a_later_target_and_no_second_open_phrase() {
 /// at a scratch directory, which receives a `default.sf2` link to it.
 #[test]
 fn kj_listen_renders_the_last_phrase_skips_a_silent_track_and_reports_an_unknown_one() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::{hyoushigi::{Attachment, BeatPolicy}, llm::{MockClient, Provider}};
         use kaijutsu_server::beat::BeatScheduler;
         use kaijutsu_types::TrackId;
@@ -1485,7 +1496,7 @@ fn kj_listen_renders_the_last_phrase_skips_a_silent_track_and_reports_an_unknown
 /// the tick script loudly, naming both, even while work is open.
 #[test]
 fn kj_uncovered_silence_places_no_repeat_and_a_bad_value_fails_loudly() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::{hyoushigi::{Attachment, BeatPolicy}, llm::{MockClient, Provider}};
         use kaijutsu_server::beat::BeatScheduler;
         use kaijutsu_types::TrackId;

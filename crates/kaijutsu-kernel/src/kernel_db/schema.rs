@@ -550,6 +550,15 @@ CREATE TABLE IF NOT EXISTS context_env (
 );
 CREATE INDEX IF NOT EXISTS idx_ctx_env ON context_env(context_id);
 
+-- A rotation whose successor exists and has not taken over yet. The row is
+-- written with the successor and deleted by the commit or by the abandon,
+-- so a row left at start names a rotation that never finished.
+CREATE TABLE IF NOT EXISTS context_rotations (
+    successor_id   BLOB    NOT NULL PRIMARY KEY REFERENCES contexts(context_id) ON DELETE CASCADE,
+    predecessor_id BLOB    NOT NULL REFERENCES contexts(context_id) ON DELETE CASCADE,
+    started_at     INTEGER NOT NULL
+);
+
 -- Which hosts a context's shell may reach over the network. `docs/egress.md`
 -- owns the rule; an empty list reaches nothing.
 CREATE TABLE IF NOT EXISTS context_egress (
