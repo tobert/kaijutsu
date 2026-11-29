@@ -1,16 +1,7 @@
-//! SQLite-backed SSH public key authorization — a keyring.
+//! SQLite-backed SSH public key keyring (`auth.db`).
 //!
-//! `auth.db` answers exactly one question: which principal does this
-//! fingerprint belong to? It carries no name — the given name a player
-//! reads is `characters.name` in `kernel.db`, resolved through
-//! `KernelDb::name_for` (`docs/character.md`, "`auth.db` is a keyring").
-//!
-//! Provides:
-//! - SSH public key storage and lookup by fingerprint, resolving to a
-//!   [`PrincipalId`]
-//! - A bare `principals` bookkeeping row per id that has ever held a key —
-//!   no name, just existence, so `add-key` can record a binding with the
-//!   kernel down
+//! Resolves SSH key fingerprints to `PrincipalId` and stores bare `principals`
+//! bookkeeping rows; character names live in `kernel.db` (`docs/character.md`).
 
 use kaijutsu_types::PrincipalId;
 use rusqlite::{Connection, Result as SqliteResult, params};
@@ -59,15 +50,8 @@ CREATE TABLE IF NOT EXISTS credentials (
 "#;
 
 impl AuthDb {
-    /// Initialize connection with required PRAGMAs.
-    ///
-    /// WAL, so a routine `add-key` against a running server doesn't lock the
-    /// whole file: in the old rollback-journal mode a writer holds an
-    /// exclusive lock, and a connection authenticating meanwhile retries for
-    /// `busy_timeout` and then fails `SQLITE_BUSY`. `kernel.db` has been WAL
-    /// since it was written; this brings `auth.db` to the same footing now
-    /// that binding a character's key is the normal path, not a once-a-machine
-    /// act.
+    /// Use WAL mode so `add-key` against a running server does not fail with
+    /// `SQLITE_BUSY` during concurrent SSH authentication.
     fn init_connection(conn: &Connection) -> SqliteResult<()> {
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
@@ -91,19 +75,9 @@ impl AuthDb {
         })
     }
 
-    /// Open a real, file-backed database under a fresh throwaway directory,
-    /// owned by the returned handle: the directory (and the `.db` file
-    /// inside it) is removed when this `AuthDb` drops.
-    ///
-    /// Never `:memory:` — same rule as `KernelDb::temporary()`: a `:memory:`
-    /// connection is per-connection state that never touches a file, so it
-    /// never exercises real file locking or reopening the way production does.
-    ///
-    /// Unlike `KernelDb::temporary()`, this is **not** gated behind
-    /// `cfg(test)`/`test-util` — `ssh.rs` calls it unconditionally in
-    /// production as the fallback when no `--auth-db` path is configured
-    /// (ephemeral, all-keys-accepted mode), so gating it the way `KernelDb`
-    /// does would remove that mode from a production build. Tests use it too.
+    /// Open a file-backed database in a throwaway temp dir (deleted on drop).
+    /// Also used in production as the fallback when no `--auth-db` path is
+    /// configured, so it is not gated behind `cfg(test)`.
     pub fn temporary() -> SqliteResult<Self> {
         let dir = tempfile::tempdir().expect("create temporary auth db directory");
         let conn = Connection::open(dir.path().join("auth.db"))?;
@@ -122,15 +96,9 @@ impl AuthDb {
             .join("auth.db")
     }
 
-    // =========================================================================
-    // Authentication (hot path)
-    // =========================================================================
+    // Authentication
 
-    /// Look up a principal by SSH key fingerprint.
-    ///
-    /// Returns the principal id if the key is authorized, `None` otherwise.
-    /// Never compares the SSH login username — the fingerprint alone decides
-    /// identity.
+    /// Look up a principal by SSH key fingerprint (ignores login username).
     pub fn authenticate(&self, fingerprint: &str) -> SqliteResult<Option<PrincipalId>> {
         let mut stmt = self
             .conn
@@ -161,9 +129,7 @@ impl AuthDb {
         Ok(())
     }
 
-    // =========================================================================
     // Principal bookkeeping
-    // =========================================================================
 
     /// Check if the database has any credential-holding principal.
     pub fn is_empty(&self) -> SqliteResult<bool> {
@@ -173,11 +139,7 @@ impl AuthDb {
         Ok(count == 0)
     }
 
-    /// Record a principal's bare existence row if it doesn't already have
-    /// one. Never fails on a duplicate — every `add_key`/`rebind_key` call
-    /// runs this first so the row exists before the credential does, with no
-    /// dependency on `kernel.db` being reachable at write time (the id was
-    /// already resolved from a name before this call).
+    /// Insert a bare existence row if missing (no dependency on `kernel.db`).
     fn ensure_principal_row(&self, principal_id: PrincipalId) -> SqliteResult<()> {
         self.conn.execute(
             "INSERT OR IGNORE INTO principals (id) VALUES (?1)",
@@ -186,23 +148,11 @@ impl AuthDb {
         Ok(())
     }
 
-    // =========================================================================
-    // Legacy name migration
-    // =========================================================================
-    //
-    // Before this melt, `principals` carried `username`/`display_name`.
-    // `open()`'s `CREATE TABLE IF NOT EXISTS` is a no-op against an existing
-    // table, so opening a pre-melt `auth.db` with this code leaves those
-    // columns physically in place — and their NOT NULL constraint then
-    // rejects `ensure_principal_row`'s bare `INSERT INTO principals (id)`.
-    // The methods below detect that shape, hand the names to the caller (who
-    // writes them into `kernel.db` as characters — this file never touches
-    // `kernel.db`), and then drop the columns so the table matches `SCHEMA`.
-    // `docs/character.md`, "`auth.db` is a keyring".
+    // Legacy name migration: older `principals` tables carry `username`/`display_name`
+    // with NOT NULL constraints that reject `ensure_principal_row`. Callers harvest
+    // those names into `kernel.db` before dropping the columns (`docs/character.md`).
 
-    /// True when this database still carries the pre-melt `username` column
-    /// — the marker that its `principals` rows have a name nothing has
-    /// harvested into `kernel.db` yet.
+    /// True when `principals` still carries the legacy `username` column.
     pub fn has_legacy_names(&self) -> SqliteResult<bool> {
         let mut stmt = self.conn.prepare("PRAGMA table_info(principals)")?;
         let mut rows = stmt.query([])?;
@@ -234,27 +184,11 @@ impl AuthDb {
         rows.collect()
     }
 
-    /// Drop the pre-melt `username`/`display_name` columns, bringing an
-    /// upgraded table to the shape `SCHEMA` declares. Call only after every
-    /// name `legacy_principal_names` returned has landed in `kernel.db` —
-    /// this is the point of no return for those two columns.
+    /// Drop legacy `username`/`display_name` columns after harvesting into `kernel.db`.
     ///
-    /// `ALTER TABLE ... DROP COLUMN` refuses a column carrying a UNIQUE
-    /// constraint (`username` was `UNIQUE`) — SQLite's autoindex for it
-    /// cannot be dropped independently of the table — so this rebuilds
-    /// `principals` instead: a fresh table in `SCHEMA`'s shape, every
-    /// `(id, created_at)` copied over, the old table replaced.
-    ///
-    /// Foreign keys go off for the rebuild and back on after. `DROP TABLE`
-    /// on a table other rows reference performs an implicit `DELETE FROM`
-    /// first when foreign key enforcement is on — which would fire
-    /// `credentials`'s legacy `ON DELETE CASCADE` and erase every bound key
-    /// the instant `principals` is dropped, taking the very credentials this
-    /// migration exists to preserve. `credentials`'s own schema is otherwise
-    /// untouched; a pre-existing installation's copy keeps its legacy
-    /// `principal_id REFERENCES principals(id) ON DELETE CASCADE` —
-    /// harmless from here on, since every write path ensures the referenced
-    /// row first, and no id changes in this rebuild.
+    /// Rebuilds `principals` because SQLite `ALTER TABLE DROP COLUMN` refuses
+    /// `UNIQUE` columns (`username`). Disables foreign keys during the rebuild so
+    /// `DROP TABLE principals` does not trigger `ON DELETE CASCADE` on `credentials`.
     pub fn drop_legacy_name_columns(&self) -> SqliteResult<()> {
         self.conn.execute_batch(
             "PRAGMA foreign_keys = OFF;
@@ -272,19 +206,10 @@ impl AuthDb {
         Ok(())
     }
 
-    // =========================================================================
     // SSH key management
-    // =========================================================================
 
-    /// Bind a key to an existing principal. Never mints: `principal_id`
-    /// comes from the caller having already resolved a character's name
-    /// (`kj character create`, then `add-key --as <name>`).
-    ///
-    /// Fails on a fingerprint that is already bound — `credentials.fingerprint`
-    /// is the primary key, so this is an ordinary constraint violation, not a
-    /// silent rebind. The caller checks first (`get_key`) so it can name the
-    /// current binding rather than surfacing a raw SQLite error; `rebind_key`
-    /// is the deliberate move.
+    /// Bind a key to an existing `principal_id`. Errors if the fingerprint is already bound
+    /// (use `rebind_key` to move an existing key).
     pub fn add_key(
         &self,
         principal_id: PrincipalId,
@@ -465,8 +390,6 @@ mod tests {
         assert!(db.authenticate(&fingerprint).unwrap().is_none());
     }
 
-    /// A bound key authenticates to the character's principal — the core
-    /// invariant slice 2 exists to prove.
     #[test]
     fn a_bound_key_authenticates_to_its_principal() {
         let db = AuthDb::temporary().unwrap();
@@ -515,9 +438,6 @@ mod tests {
         assert_eq!(all.len(), 2);
     }
 
-    /// Re-adding an already-bound fingerprint refuses — `fingerprint` is the
-    /// credentials primary key, so a second `add_key` on the same key is an
-    /// ordinary constraint violation, never a silent move.
     #[test]
     fn adding_an_already_bound_key_refuses() {
         let db = AuthDb::temporary().unwrap();
@@ -534,9 +454,6 @@ mod tests {
         assert_eq!(db.authenticate(&fingerprint).unwrap(), Some(first));
     }
 
-    /// `rebind_key` is the deliberate move `add_key` refuses to do silently:
-    /// the fingerprint now authenticates to the new principal, and the prior
-    /// binding's `last_used_at` does not survive the move.
     #[test]
     fn rebind_key_moves_the_binding() {
         let db = AuthDb::temporary().unwrap();
@@ -556,12 +473,9 @@ mod tests {
         assert_eq!(rebound.comment.as_deref(), Some("amy@zorak"));
         assert!(rebound.last_used_at.is_none(), "a fresh binding has no prior use");
 
-        // Exactly one credential row survives the move — never two.
         assert_eq!(db.list_all_keys().unwrap().len(), 1);
     }
 
-    /// WAL mode is on: `add-key` against a database another connection has
-    /// open must not block behind a rollback-journal exclusive lock.
     #[test]
     fn opens_in_wal_mode() {
         let db = AuthDb::temporary().unwrap();

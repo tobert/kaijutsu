@@ -1,51 +1,28 @@
-//! Clock sources — what drives a track's beat (`docs/tracks.md`, "Clock sources").
+//! Clock sources driving track beat scheduling.
 //!
-//! The firing schedule (the `BeatScheduler` heap + `run()`'s `sleep_until_opt`
-//! arm) decides *when* a track beats. A [`ClockSource`] holds that decision: the kernel always runs a tight LOCAL clock, generative and
-//! heap-schedulable. A clock you don't own (MIDI) never streams realtime pulses
-//! into the scheduler — an edge node models its tempo/phase/drift and ships
-//! low-rate *estimates* over RPC, and the kernel's modeled clock phase-locks to
-//! that estimate (docs/midi.md, "distribute tempo, not pulses").
-//!
-//! Both variants of [`ClockSourceKind`] are live. `kj transport clock <track>
-//! modeled` selects [`ModeledClock`], and estimates arrive over
-//! `reportClockEstimate` from an edge observer (the producer is
-//! `kaijutsu-audio-runtime`; `BeatRequest::ClockEstimate` →
-//! `beat.rs::apply_clock_estimate` → [`ModeledClock::apply_estimate`]).
+//! Tracks run a local heap-schedulable [`ClockSource`]: [`SystemClock`] for a
+//! fixed wall period, or [`ModeledClock`] phase-locked to low-rate tempo/phase
+//! estimates sent over `reportClockEstimate` (`docs/time.md`, `docs/audio-io.md`).
 
 use std::time::Duration;
 
 use tokio::time::Instant;
 
-/// What drives a track's beat — a *proxy* for a clock that may be remote and
-/// drift-modeled (docs/midi.md). The kernel always runs a tight LOCAL clock; a
-/// source answers "when is the next beat?" locally. We dispatch through the
-/// [`ClockSourceKind`] enum rather than `Box<dyn ClockSource>` (`TrackState` already isn't `Clone`/`Debug`, two known variants, hot loop), so
-/// this trait documents the contract each variant fulfils.
+/// Local beat source for a track (dispatched via [`ClockSourceKind`]).
 pub trait ClockSource {
-    /// The local instant of the next beat after `last`, consulting `now`.
-    /// Heap-schedulable (generative). `last` is the `Instant` previously
-    /// *returned* by `next_fire` (the scheduler's *scheduled* fire time), NOT
-    /// the jittery `now` the heap popped at — a modeled clock measures residual
-    /// drift against it apples-to-apples. SystemClock returns `now + period`,
-    /// byte-for-byte today's re-push (absorbs scheduler jitter into the period).
+    /// Local instant of the next beat after `last` (the previous scheduled fire
+    /// time returned by `next_fire`, not the pop-time `now`, so `ModeledClock`
+    /// measures drift cleanly; `SystemClock` returns `now + period`).
     fn next_fire(&mut self, last: Instant, now: Instant) -> Instant;
 
-    /// The current effective beat period — drives the BPM readback in
-    /// `transport_vars`, the persisted tempo, and the derived speculation
-    /// `TickClock`. Fixed for SystemClock; the modeled estimate for a drift clock.
+    /// Effective beat period (drives BPM readback, persistence, and `TickClock`).
     fn period(&self) -> Duration;
 
-    /// Human/transport tempo override (`kj transport tempo`). SystemClock sets
-    /// its period. A modeled clock MAY honour it as a manual nudge or ignore
-    /// it while slaved. Slaving the new period down to the track's armed
-    /// `Timeline` (the TickClock-desync fix) is the *caller's* job, not the
-    /// clock's — see `BeatScheduler::set_tempo`.
+    /// Manual tempo override (`kj transport tempo`); callers propagate to `Timeline`.
     fn set_period(&mut self, period: Duration);
 }
 
-/// The wall-period system clock: one local timer at a fixed tempo. This is what
-/// `beat.rs` already did before the trait existed (`now + period`), now behind it.
+/// Fixed wall-period local timer (`now + period`).
 #[derive(Debug, Clone, Copy)]
 pub struct SystemClock {
     period: Duration,
@@ -74,33 +51,18 @@ impl ClockSource for SystemClock {
     }
 }
 
-/// Max tempo move per applied estimate (fraction of the current period). A
-/// bad estimate can nudge, never yank — the tempo-step slew limit from the
-/// PLL failure-mode list (docs/midi.md "relative-lead timebase, analyzed").
+/// Max tempo change per estimate (slew limit).
 const TEMPO_STEP_LIMIT: f64 = 0.05;
 
-/// Max phase correction per applied estimate, in beats. Small errors slew
-/// (phase-slew-not-step); an error beyond [`PHASE_SEEK_THRESHOLD`] is a
-/// musical seek (Start / Song Position) and re-anchors outright.
+/// Max phase slew per estimate (beats); larger offsets trigger a seek.
 const PHASE_SLEW_LIMIT: f64 = 0.05;
 const PHASE_SEEK_THRESHOLD: f64 = 0.5;
 
-/// References older than this mean the observer went quiet (unplugged,
-/// stopped app): the clock free-runs at its last tempo — bounded drift is
-/// the design — but says so once (starvation, PLL guard list).
+/// After this duration without estimates, warn once and free-run at last tempo.
 const STARVATION: Duration = Duration::from_secs(10);
 
-/// The drift-modeled clock. Phase-locks the
-/// track's beat to an observed external master via low-rate
-/// `{beat, tempo}` references from the edge's estimator
-/// (`kaijutsu_audio::clockin`), per "distribute tempo, not pulses": the
-/// kernel never sees a pulse, only the model.
-///
-/// Until the first reference arrives it free-runs exactly like
-/// [`SystemClock`] (a `"modeled"` track is immediately usable; slaving
-/// begins when the observer speaks). With an anchor, `next_fire` returns
-/// the wall instant of the next *integer master beat* — the track's grid
-/// lands on the master's grid, not merely at its tempo.
+/// Drift-modeled clock phase-locked to `{beat, tempo}` estimates from an edge
+/// observer; free-runs like [`SystemClock`] until the first estimate arrives.
 #[derive(Debug, Clone, Copy)]
 pub struct ModeledClock {
     /// Effective period (readback, persistence, speculation TickClock).
@@ -240,12 +202,8 @@ impl ClockSourceKind {
         Self::Modeled(ModeledClock::new(period))
     }
 
-    /// Reconstruct a persisted clock source from its `clock_kind` discriminator
-    /// (the `tracks.clock_kind` column) and the persisted period. A `"modeled"`
-    /// row restarts free-running at the persisted tempo and re-locks when its
-    /// observer speaks again (the anchor is process-local and cannot persist).
-    /// An unknown kind still **crashes loud** rather than silently downgrading
-    /// the track's clock (CLAUDE.md: silent fallbacks are often a mistake).
+    /// Reconstruct from `tracks.clock_kind` and persisted period; `"modeled"`
+    /// starts free-running until its observer speaks again. Rejects unknown kinds.
     pub fn from_persisted(kind: &str, period: Duration) -> Result<Self, String> {
         match kind {
             "system" => Ok(Self::system(period)),

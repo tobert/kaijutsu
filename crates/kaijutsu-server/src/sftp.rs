@@ -1,21 +1,9 @@
 //! SFTP adapter over the kernel VFS.
 //!
 //! Bridges `russh_sftp::server::Handler` onto the kernel's [`VfsOps`] mount
-//! tree, so any off-the-shelf SFTP client (sshfs, `sftp`, an editor's remote-FS
-//! plugin) reads and writes the unified tree — host FS (including `/config/rc`)
-//! and `/v/...`, and the memory scratch at `/tmp` — over the same SSH server
-//! that carries the Cap'n Proto RPC channel. See `docs/sftp.md`.
-//!
-//! Unlike the RPC channel (capnp is `!Send`, so it needs a dedicated
-//! current-thread runtime + `LocalSet`), an SFTP session's handler futures are
-//! `Send` and run directly on the server's ambient tokio runtime —
-//! `russh_sftp::server::run` spawns the per-connection processing loop itself.
-//! That loop is *sequential* per session (one packet processed to completion
-//! before the next), so the handle map needs no interior mutability.
-//!
-//! This module is built in slices (see `docs/sftp.md` → Implementation slices):
-//! the read path lands first; write, OpenSSH extensions, the TOCTOU
-//! generation-guard, and capability binding follow.
+//! tree over SSH. Unlike Cap'n Proto RPC (`!Send` on a `LocalSet`), SFTP
+//! handler futures are `Send` and run sequentially per session on the ambient
+//! tokio runtime, so `handles` needs no interior mutability.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -53,9 +41,7 @@ const MAX_SYMLINK_HOPS: usize = 16;
 /// large directory and disconnect the client) and the per-call `getattr` cost.
 const READDIR_CHUNK: usize = 64;
 
-/// Cap on simultaneously-open handles per session, so a client that opens
-/// without closing can't exhaust memory. (A coarse stopgap until the slice-4
-/// limits work; per-session because the handle map is per-session.)
+/// Cap on simultaneously-open handles per session.
 const MAX_OPEN_HANDLES: usize = 1024;
 
 /// Wire payload of `posix-rename@openssh.com`: two SSH strings, same layout as
@@ -67,9 +53,7 @@ struct PosixRenameExtension {
     newpath: String,
 }
 
-/// An open file handle: the resolved path plus the access flags. The
-/// `generation` captured at open is the TOCTOU re-verify anchor used by the
-/// write path (later slice).
+/// An open file handle with access mode and open-time `generation` for TOCTOU checks.
 struct OpenFile {
     path: PathBuf,
     /// Whether this handle permits reads (gates `read`).
@@ -84,11 +68,8 @@ struct OpenFile {
     generation: u64,
 }
 
-/// An open directory handle. `readdir` emits the listing in bounded chunks
-/// (one `getattr` per entry, on demand), then signals `Eof` — never one giant
-/// `Name` packet that would blow the SSH channel's max-packet limit and
-/// disconnect the client. The lightweight `DirEntry` list is held; the heavy
-/// per-entry `File`/attrs are built a chunk at a time.
+/// An open directory handle emitted in bounded chunks so a large directory does
+/// not exceed the SSH channel max-packet limit (`DirEntry` cached; attrs fetched per chunk).
 struct OpenDir {
     path: PathBuf,
     entries: Vec<DirEntry>,
@@ -105,12 +86,8 @@ enum HandleEntry {
 
 /// Per-connection SFTP session bound to the authenticated principal.
 pub struct SftpSession {
-    /// The authenticated principal this session acts as. Carried for logging
-    /// and the forthcoming capability binding (slice 3); reads/writes act as
-    /// this `who` once the binding lands.
     principal: PrincipalId,
-    /// Opaque per-session id, stamped on every operation span so a whole sshfs
-    /// session's traces correlate by `sftp.session` in telemetry.
+    /// Opaque per-session id for trace correlation.
     session_id: String,
     vfs: Arc<MountTable>,
     handles: HashMap<String, HandleEntry>,
@@ -147,10 +124,8 @@ impl SftpSession {
         key
     }
 
-    /// Resolve a path to its final target, following symlinks — SFTP `STAT`
-    /// semantics, bounded by [`MAX_SYMLINK_HOPS`]. `VfsOps::getattr` is
-    /// lstat-shaped (it does not follow the final link), so `STAT` must walk the
-    /// chain explicitly; `LSTAT` uses `getattr` directly.
+    /// Follow symlinks (`STAT` semantics, bounded by [`MAX_SYMLINK_HOPS`]);
+    /// `LSTAT` calls `VfsOps::getattr` directly.
     async fn getattr_following(&self, path: &Path) -> VfsResult<FileAttr> {
         let mut cur = path.to_path_buf();
         for _ in 0..MAX_SYMLINK_HOPS {
@@ -171,17 +146,8 @@ impl SftpSession {
     }
 }
 
-/// Lexically canonicalize a client-supplied path into an absolute path rooted
-/// at `/`, the root of the global VFS tree.
-///
-/// This is **lexical** normalization — defense-in-depth, not the real escape
-/// guard. It resolves `.` and `..` *without* string surgery, clamping `..` at
-/// the root (a pop on an empty stack is a no-op) and treating a relative path
-/// as relative to `/`, so `realpath(".")` resolves to `/`. Its job is to hand
-/// `MountTable` a clean absolute path that routes to the right mount; the
-/// authoritative escape check (symlinks resolved, `starts_with(root)`) lives
-/// in the owning backend's own `resolve` (e.g. `LocalBackend::resolve`),
-/// which a lexical normalizer structurally cannot replace.
+/// Lexical path normalization to `/` for routing into `MountTable`.
+/// Authoritative symlink/escape enforcement lives in each backend's `resolve`.
 fn canonicalize(raw: &str) -> PathBuf {
     let mut out: Vec<std::ffi::OsString> = Vec::new();
     for comp in Path::new(raw).components() {
@@ -200,12 +166,7 @@ fn canonicalize(raw: &str) -> PathBuf {
     p
 }
 
-/// Map a [`VfsError`] to the closest SFTP [`StatusCode`].
-///
-/// SFTPv3 has a thin error vocabulary; we lean on `NoSuchFile`,
-/// `PermissionDenied`, and the catch-all `Failure`. Getting `Eof` right matters
-/// for reads (a wrong code hangs clients), so `Eof` is produced explicitly at
-/// the call sites, not derived from a `VfsError`.
+/// Map a [`VfsError`] to an SFTPv3 [`StatusCode`]; `Eof` is returned at read call sites.
 fn status_for(err: &VfsError) -> StatusCode {
     match err {
         VfsError::NotFound(_) | VfsError::NoMountPoint(_) => StatusCode::NoSuchFile,
@@ -397,8 +358,7 @@ impl Handler for SftpSession {
         )
     )]
     async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
-        // Phase 1: under the handle borrow, carve out this chunk and advance the
-        // cursor. We can't hold the &mut borrow across the getattr awaits below.
+        // Carve out chunk and advance cursor before awaiting getattr below.
         let (dir_path, batch, include_dots) = match self.handles.get_mut(&handle) {
             Some(HandleEntry::Dir(dir)) => {
                 let include_dots = !dir.dots_sent;
@@ -418,7 +378,7 @@ impl Handler for SftpSession {
             }
         };
 
-        // Phase 2: build File entries, one getattr per entry (on demand).
+        // Build File entries, one getattr per entry.
         let mut files = Vec::with_capacity(batch.len() + 2);
         if include_dots {
             let dir_attrs = to_attributes(&FileAttr::directory(0o755));
@@ -559,12 +519,7 @@ impl Handler for SftpSession {
         };
         tracing::Span::current().record("sftp.append", append);
 
-        // TOCTOU guard: SFTP clients expect a handle to pin the *file object*,
-        // not the path string. `VfsOps` cannot pin an inode, so we re-verify the
-        // content `generation` captured at open (and refreshed after each of our
-        // own writes). A mismatch means the file was replaced underneath us
-        // (rename-replace) — refuse rather than silently writing the wrong file.
-        // One getattr serves both the guard and the append offset.
+        // TOCTOU check: verify content generation matches open-time value (detects rename-replace).
         let attr = self.vfs.getattr(&path).await.map_err(reply)?;
         if attr.generation != expected {
             return Err(StatusReply::new(StatusCode::Failure).with_message(
@@ -580,15 +535,7 @@ impl Handler for SftpSession {
             .await
             .map_err(reply)?;
 
-        // Our own write advanced the generation; refresh the anchor so the next
-        // write on this handle compares against the right value.
-        //
-        // There is a narrow window between this write and the getattr below: a
-        // concurrent unlink+create at the same path by another principal would
-        // refresh the anchor to the replacement's generation and mask it. The
-        // per-session sequential packet loop makes this exceedingly unlikely,
-        // and the consequence is writing to the path the client explicitly
-        // opened — acceptable in a shared-trust kernel.
+        // Refresh generation after our own write (narrow race with concurrent unlink+create accepted).
         let new_gen = self.vfs.getattr(&path).await.map_err(reply)?.generation;
         if let Some(HandleEntry::File(f)) = self.handles.get_mut(&handle) {
             f.generation = new_gen;
@@ -1209,7 +1156,6 @@ mod tests {
 
     #[test]
     fn canonicalize_clamps_parent_at_root() {
-        // The traversal guard: `..` can never climb above `/`.
         assert_eq!(canonicalize("/.."), PathBuf::from("/"));
         assert_eq!(canonicalize("../../etc/passwd"), PathBuf::from("/etc/passwd"));
         assert_eq!(canonicalize("/../../../etc"), PathBuf::from("/etc"));

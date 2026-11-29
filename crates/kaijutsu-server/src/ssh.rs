@@ -112,33 +112,22 @@ pub struct SshServerConfig {
     pub auth_db_path: Option<PathBuf>,
     /// Config directory override. None = use XDG default (~/.config/kaijutsu).
     pub config_dir: Option<PathBuf>,
-    /// Where every `/config` tree comes from (`crate::config_mounts`,
-    /// `docs/config-namespace.md`). Required, and never `Option`: a missing
-    /// value must not be able to resolve to the user's real config trees,
-    /// which is what a test harness would silently write into.
+    /// Where every `/config` tree comes from (`crate::config_mounts`).
+    /// Required rather than `Option` so tests cannot fall back to user config trees.
     pub config_mounts: crate::config_mounts::ConfigMounts,
     /// Data directory override. None = use XDG default (~/.local/share/kaijutsu/kernel).
     pub data_dir: Option<PathBuf>,
-    /// Extra host directories mounted read-write, each at the same path in
-    /// the kernel namespace: host `/app` is kernel `/app`. These join the
-    /// fixed mounts (`docs/mounts.md`) and are checked by
-    /// [`validate_rw_mounts`] at boot. Empty by default — a kernel decides
-    /// its own perimeter, and widening it is something an operator asks for.
+    /// Extra host directories mounted read-write at the same path in the kernel namespace.
+    /// Checked by [`validate_rw_mounts`] at boot; empty by default.
     pub rw_mounts: Vec<PathBuf>,
-    /// Paths left out of their parents' listings, beside the host's `/proc`
-    /// and `/sys`, so a walk from above never reaches them; naming one still
-    /// does (`docs/mounts.md`, "Unlisted paths"). Checked by
-    /// [`validate_unlisted`] at boot. Empty by default.
+    /// Paths omitted from parent directory listings (still reachable by exact path).
+    /// Checked by [`validate_unlisted`] at boot; empty by default.
     pub unlisted: Vec<PathBuf>,
     /// Interactive or headless (`--headless`). Default: interactive.
     pub mode: KernelMode,
     /// Maximum number of concurrent SSH connections. Default: 100.
     pub max_connections: usize,
-    /// RAII guard for an `ephemeral()` test dir: removes the dir when the config
-    /// (and so the server task that owns it) is dropped, so repeated local test
-    /// runs don't accumulate dirs in `/tmp`. `None` for production / explicit-dir
-    /// configs. `Arc` so the config stays `Clone` (the dir lives until the last
-    /// clone drops).
+    /// RAII guard that removes an `ephemeral()` temp dir on drop (`Arc` preserves `Clone`).
     _cleanup: Option<std::sync::Arc<TempDirGuard>>,
     /// The private key bound to the `ephemeral()` root character. `None` for
     /// production configs.
@@ -164,15 +153,9 @@ pub fn validate_unlisted(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     }).collect()
 }
 
-/// Check the extra read-write host directories and return them ready to
-/// mount, with trailing slashes trimmed and repeats collapsed.
-///
-/// Each is mounted at the same path in the kernel namespace, so the rules are
-/// about that path as much as the directory: it must be absolute, exist, and
-/// be a directory, and it may not be `/` or a reserved root. Every refusal
-/// names the path and the reason and fails the boot. A mount that quietly did
-/// nothing would surface much later as a model's write failing, with nothing
-/// to point at.
+/// Validate extra read-write host directories, trimming trailing slashes and
+/// deduplicating. Each must be absolute, exist, be a directory, and not be `/`
+/// or a reserved kernel root. Fails boot on any refusal.
 pub fn validate_rw_mounts(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut checked: Vec<PathBuf> = Vec::with_capacity(dirs.len());
     for dir in dirs {
@@ -191,8 +174,7 @@ pub fn validate_rw_mounts(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
                     .to_string(),
             );
         }
-        // An extra read-write mount may never take over a tree the kernel
-        // serves itself.
+        // Extra rw mounts cannot shadow a kernel-owned tree.
         if let Some(reserved) = kaijutsu_types::paths::kernel_root_of(trimmed) {
             return Err(format!(
                 "read-write mount '{trimmed}' is at or under '{reserved}', a reserved kernel \
@@ -220,25 +202,17 @@ pub fn validate_rw_mounts(dirs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     Ok(checked)
 }
 
-/// Removes its directory on drop. A tiny owned guard so `ephemeral()` test
-/// configs self-clean (no leaked `/tmp` dirs across repeated local runs)
-/// WITHOUT pulling `tempfile` — a dev-dependency — into the production
-/// dependency tree just for a test-support constructor.
+/// Removes its directory on drop so `ephemeral()` test configs clean up `/tmp`
+/// without pulling `tempfile` into non-dev dependencies.
 struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        // Best-effort: a failed cleanup must never panic a dropping server.
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-/// `~/.config/kaijutsu/config/rc` — the rc tree's default host directory.
-///
-/// Kept as a named function because callers ask for exactly this one, but it
-/// is now derived rather than decided here: the config root is the one place a
-/// default location is chosen (`ConfigMounts::default_root`), and every tree
-/// falls out of it.
+/// `~/.config/kaijutsu/config/rc` — derived from `ConfigMounts::default_root`.
 pub fn default_rc_dir() -> PathBuf {
     crate::config_mounts::ConfigMounts::new(
         crate::config_mounts::ConfigMounts::default_root(),
@@ -246,12 +220,8 @@ pub fn default_rc_dir() -> PathBuf {
     .host_dir(kaijutsu_types::paths::RC_ROOT)
 }
 
-/// Pre-seed `rc_root` from the embedded defaults and deny host execution.
-/// No seed reaches the network (`seed_scripts`, `no_seed_reaches_the_network`),
-/// so a test kernel's create lifecycle stays local. A test that wants a hook
-/// pushes one onto the broker's table directly.
-///
-/// Fails loudly: a half-seeded test tree is a test that lies.
+/// Pre-seed `rc_root` from embedded defaults and deny host execution.
+/// Panics if seeding fails so tests do not run against half-seeded trees.
 fn seed_ephemeral_rc(rc_root: &Path) {
     kaijutsu_kernel::seed_scripts::ensure_rc_seed_files(rc_root)
         .expect("seed the ephemeral rc tree");
@@ -335,14 +305,9 @@ impl SshServerConfig {
 
     /// [`Self::ephemeral`] with the root character named `root_name`.
     pub fn ephemeral_with_root(port: u16, root_name: &str) -> Self {
-        // Use a fresh tempdir so no real configs (mcp.toml etc.) load. The name is
-        // unique by construction: PID (cross-process) + timestamp (cross-run) + a
-        // process-wide atomic counter so two `ephemeral()` calls that land in the
-        // same SystemTime tick (parallel tests in one binary) NEVER share a dir — a
-        // shared data_dir means two kernels open the same SQLite DB and
-        // contend/cross-contaminate. The TempDirGuard removes the dir when this
-        // config (owned by the server task) drops, so repeated local runs don't
-        // pile dirs into /tmp (the inode leak that surfaced as the shell-var flake).
+        // PID + timestamp + atomic counter prevents parallel tests in the same
+        // process from colliding on the same SystemTime tick and SQLite DB.
+        // TempDirGuard cleans up on drop.
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -499,13 +464,7 @@ fn russh_config(host_key: PrivateKey) -> russh::server::Config {
         auth_rejection_time: std::time::Duration::from_millis(100),
         auth_rejection_time_initial: Some(std::time::Duration::from_secs(0)),
         keys: vec![host_key],
-        // Server-side keepalive: emit SSH_MSG_GLOBAL_REQUEST every 30s and
-        // tear down the session if 3 in a row go unanswered. Without this,
-        // a silently-vanished client (TCP half-open after NAT timeout, app
-        // crash without graceful shutdown) leaves the per-connection RPC
-        // thread running and its FlowBus bridge holding subscriptions.
-        // 30s × 3 = ~90s upper bound on dead-peer detection, matched to
-        // the client-side keepalive in kaijutsu-client::constants.
+        // Keepalive ~90s dead-peer detection (30s × 3, matching kaijutsu-client::constants).
         keepalive_interval: Some(std::time::Duration::from_secs(30)),
         keepalive_max: 3,
         // Interactive traffic: one keystroke is one small RPC write, and
@@ -537,21 +496,9 @@ impl SshServer {
         self.run_on_listener_inner(socket, None).await
     }
 
-    /// Like [`Self::run_on_listener`], but hands the constructed
-    /// `SharedKernel` back through `kernel_tx` right after it is built —
-    /// before the server starts accepting connections.
-    ///
-    /// For a caller that hosts the kernel rather than merely connecting to
-    /// it. A process that must settle the kernel at exit the way
-    /// `spawn_signal_shutdown` does for a signal — cancel, await the runtime
-    /// worker, checkpoint — needs the handle to do it. Tests use it to
-    /// inspect the kernel behind a connected client or exercise native broker
-    /// tools; `ledger_events_wire.rs` also publishes `LedgerFlow::Changed` on
-    /// the kernel bus to check the `subscribeLedgerEvents` bridge
-    /// independently of approval decisions.
-    ///
-    /// Not a way to reach past the wire. A client speaks RPC; this hands a
-    /// handle to whoever started the kernel in their own process.
+    /// Like [`Self::run_on_listener`], but sends the constructed `SharedKernel`
+    /// through `kernel_tx` before accepting connections (for in-process callers/tests
+    /// that need to drive shutdown or inspect kernel state).
     #[doc(hidden)]
     pub async fn run_on_listener_with_kernel_sink(
         &self,
@@ -607,11 +554,8 @@ impl SshServer {
 
         let config = russh_config(host_key);
 
-        // One kernel per data directory (`docs/server-cli.md`): held for the
-        // life of this function, which returns only at server shutdown.
-        // `kaijutsu-server kj` takes the same lock before it boots, so the
-        // two never run rc and own the worker pool over one `kernel.db` at
-        // once.
+        // Single-writer lock shared with `kaijutsu-server kj` so two processes
+        // cannot open and run rc/workers over the same `kernel.db`.
         let data_dir = crate::offline::resolve_data_dir(self.config.data_dir.as_deref());
         let _kernel_lock = crate::offline::KernelLock::acquire(&data_dir)
             .map_err(std::io::Error::other)?;
@@ -629,12 +573,10 @@ impl SshServer {
         .await
         .map_err(|e| std::io::Error::other(format!("Failed to create shared kernel: {}", e)))?;
 
-        // Subscribe before publishing the kernel to callers. Startup failure
-        // refuses the host instead of silently leaving approved work undelivered.
+        // Subscribe before publishing the kernel so startup fails rather than leaving approved work undelivered.
         shared_kernel.kernel.start_approval_delivery().map_err(std::io::Error::other)?;
 
-        // Best-effort: a test that asked for the kernel handle but dropped
-        // its receiver (or never awaited it) must not abort server startup.
+        // Best-effort: a caller that dropped its receiver should not abort boot.
         if let Some(kernel_tx) = kernel_tx {
             let _ = kernel_tx.send(shared_kernel.clone());
         }
@@ -643,17 +585,11 @@ impl SshServer {
         // signal cancellation but cannot await the runtime worker.
         spawn_signal_shutdown(Arc::downgrade(&shared_kernel));
 
-        // External MCP servers (mcp.toml — kaibo, bevy_brp, …) start HERE,
-        // not inside `create_shared_kernel`: they need the kernel's VFS
-        // (mounted + frozen) and broker to exist first, which is why this
-        // follows rather than precedes the call above. Keeping it on the
-        // serving path, out of kernel construction, is deliberate — building
-        // a kernel must never spawn host subprocesses as a side effect
-        // (see `rpc::start_external_mcp_servers`).
+        // Start external MCP servers here (after VFS and broker exist) rather than
+        // inside `create_shared_kernel`, so building a kernel does not spawn subprocesses.
         crate::rpc::start_external_mcp_servers(&shared_kernel.kernel).await;
 
-        // Council v2 seats are built and pinned off the startup path, so a
-        // slow or absent council server never holds up serving.
+        // Build/pin council v2 seats off the startup path so a slow server cannot delay serving.
         shared_kernel.kernel.start_council_seats();
 
         let auth_db = Arc::new(Mutex::new(auth_db));
@@ -668,8 +604,7 @@ impl SshServer {
         // ingress on the kernel so the rc lifecycle can arm/disarm musicians.
         crate::beat::spawn_beat_scheduler(registry.clone());
 
-        // The single editor reconciler: pushes merged state to open editor
-        // sessions when a *peer* writes a block one is bound to (see vi.md 1b).
+        // Pushes merged state to open editor sessions when a peer edits a bound block.
         crate::rpc::spawn_editor_reconciler(registry.clone());
 
         let active_connections = Arc::new(AtomicUsize::new(0));
@@ -771,20 +706,11 @@ impl ConnectionHandler {
         }
     }
 
-    /// Spawn the Cap'n Proto RPC handler for a channel on its own OS thread.
+    /// Spawn the Cap'n Proto RPC handler on a dedicated OS thread (capnp-rpc requires
+    /// a current-thread runtime + `LocalSet`). Returns `true` if spawned.
     ///
-    /// capnp-rpc needs a current-thread runtime + `LocalSet`, so each RPC
-    /// channel gets a dedicated thread. Returns `true` if the thread was
-    /// spawned; the caller turns that into the SSH subsystem ack.
-    ///
-    /// Named so wedged threads show up identifiably in `ps -T` / `top -H`. We
-    /// don't keep the `JoinHandle`: a wedged current_thread runtime can't be
-    /// killed from outside safely. We rely on the per-task watchdog in
-    /// `run_rpc` for diagnosability and the `conn_cancel` + per-callback
-    /// timeouts inside `rpc.rs` to prevent the wedge in the first place. A
-    /// panic on the RPC thread is logged but does not take down the server —
-    /// the default panic hook plus this `catch_unwind` boundary contain damage
-    /// to that one connection.
+    /// `JoinHandle` is dropped because a wedged `current_thread` runtime cannot be
+    /// killed safely; panics are caught inside the thread so damage stays per-connection.
     fn spawn_rpc_thread(&self, channel: Channel<Msg>, principal: PrincipalId) -> bool {
         let stream = channel.into_stream();
         let registry = self.registry.clone();
@@ -864,19 +790,9 @@ impl Drop for ConnectionHandler {
 
 /// Run Cap'n Proto RPC over an SSH channel stream.
 ///
-/// Creates per-connection state and hands out a capability to the shared kernel.
-///
-/// Wedge defenses (the SSH/RPC connection from 2026-05-10):
-///   * `ConnectionState::Drop` cancels a per-connection token, so any
-///     `spawn_local` background task (FlowBus bridges, peer-invoke bridge)
-///     observes shutdown via `tokio::select!` rather than pinning the LocalSet.
-///   * `session_contexts` cleanup also lives in that Drop — used to live as
-///     an explicit `remove(&session_id)` here, but that line never ran when
-///     `rpc_system.await` got stuck.
-///   * A liveness watchdog (`run_watchdog`) logs at warning level every
-///     `RPC_WATCHDOG_INTERVAL` while the RPC system has not returned. Without
-///     thread injection there is no safe way to force-kill a wedged
-///     `current_thread` runtime from outside; the watchdog is for diagnosis.
+/// `ConnectionState::Drop` cancels the per-connection token (unblocking `LocalSet`
+/// bridges) and cleans up `session_contexts` even if `rpc_system.await` stalls.
+/// `run_rpc_watchdog` logs idle stalls on the channel.
 async fn run_rpc(
     stream: russh::ChannelStream<Msg>,
     principal: PrincipalId,
@@ -895,12 +811,7 @@ async fn run_rpc(
         session_contexts.clone(),
     )));
     let session_id = connection.borrow().session_id;
-    // Fired by a background task that decides this connection must go — today
-    // only the block bridge, when the client's per-subscriber event queue
-    // overflows. Taking the whole RPC session down (rather than quietly ending
-    // one subscription) is what makes the client's existing
-    // reconnect-with-full-resync path engage, and it works for every client
-    // version, including binaries that predate `onSubscriptionTerminated`.
+    // Fired on slow-subscriber overflow so the client hits reconnect + full resync.
     let disconnect = connection.borrow().disconnect_token();
     let world = WorldImpl::new(registry, connection);
     let client: kaijutsu_capnp::world::Client = capnp_rpc::new_client(world);
@@ -974,16 +885,8 @@ async fn run_rpc(
 /// How often the watchdog wakes to check connection liveness.
 const RPC_WATCHDOG_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Only warn once a connection has been *open but silent* this long.
-///
-/// Sits comfortably above the SSH keepalive's dead-peer detection window
-/// (`keepalive_interval` 30s × `keepalive_max` 3 ≈ 90s, see the server
-/// `Config`): a peer that vanishes is reaped by keepalive — its transport
-/// EOFs, `rpc_system` returns, and the watchdog is cancelled — before it
-/// ever crosses this threshold. So a warn here means the connection is still
-/// open and still passing keepalive yet moving no RPC bytes: a genuine stall
-/// worth surfacing, not the routine long-lived session that the old
-/// "still active" line warned about every minute.
+/// Idle warn threshold; sits above the ~90s SSH keepalive dead-peer window so
+/// dead peers are reaped by transport EOF before warning.
 const RPC_IDLE_WARN_THRESHOLD: Duration = Duration::from_secs(120);
 
 /// Decide whether an idle duration warrants a stall warning. Pulled out so
@@ -992,16 +895,8 @@ fn should_warn_idle(idle: Duration) -> bool {
     idle >= RPC_IDLE_WARN_THRESHOLD
 }
 
-/// Watchdog companion to `run_rpc`. Warns only when the RPC connection is
-/// *open but stalled* — no bytes moving in either direction for
-/// [`RPC_IDLE_WARN_THRESHOLD`].
-///
-/// `last_activity` is stamped by [`ActivityStream`] on every read/write, so a
-/// healthy long-lived session keeps it fresh and never warns; a wedged
-/// `rpc_system` (the failure mode this codebase has hit before) stops moving
-/// bytes and trips the warn. Cancelled by the parent when `rpc_system`
-/// returns. If the LocalSet itself wedges the watchdog goes quiet too — that
-/// silence is itself the signal that the wedge is at the executor level.
+/// Watchdog for `run_rpc`: warns when no bytes move for [`RPC_IDLE_WARN_THRESHOLD`].
+/// If the LocalSet itself wedges, the watchdog stops ticking too.
 async fn run_rpc_watchdog(
     cancel: tokio_util::sync::CancellationToken,
     principal_short_id: String,
@@ -1029,12 +924,8 @@ async fn run_rpc_watchdog(
     }
 }
 
-/// Wraps an `AsyncRead + AsyncWrite` stream, stamping `last_activity` whenever
-/// bytes actually move in either direction. This is the RPC watchdog's
-/// liveness signal: it distinguishes a healthy long-lived connection (traffic
-/// flowing) from one that is open but stalled. A zero-byte poll (EOF, or a
-/// spurious wakeup) is deliberately *not* counted as activity — otherwise a
-/// dead reader spinning on EOF would look alive.
+/// Wraps an `AsyncRead + AsyncWrite` stream, stamping `last_activity` when
+/// non-zero bytes move in either direction (ignoring zero-byte EOF/wakeups).
 struct ActivityStream<S> {
     inner: S,
     last_activity: Rc<Cell<Instant>>,
@@ -1233,18 +1124,10 @@ impl server::Handler for ConnectionHandler {
                     SSH_SHARE_SUBSYSTEM,
                     principal.short(),
                 );
-                // The role swap (`docs/slash-r.md`): the client just opened
-                // this channel and is now serving its own SFTP `Handler` on
-                // it, so the kernel plays the SFTP *client* role
-                // (`RawSftpSession`) instead. Those futures are `Send` too —
-                // same ambient-runtime placement as the forward adapter
-                // above, no dedicated thread. Registration (reading /index,
-                // validating shares, the live-duplicate-client-id check) runs
-                // inside the spawned task, not here — `channel_success` must
-                // fire immediately regardless of whether registration
-                // eventually succeeds, or the client's `request_subsystem`
-                // hangs waiting for an ack that a slow validation would
-                // delay.
+                // Reverse-SFTP share: client serves its own SFTP `Handler` and
+                // the kernel connects as an SFTP client (`RawSftpSession`).
+                // Registration runs inside the spawned task so `channel_success`
+                // fires immediately without waiting on /index reads.
                 let share_registry = self.registry.kernel.kernel.share_registry().clone();
                 tokio::spawn(crate::share::run_share_session(
                     chan.into_stream(),

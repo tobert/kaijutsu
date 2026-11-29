@@ -1,60 +1,9 @@
 //! Cap'n Proto RPC server implementation.
 //!
-//! One shared kernel is created at server startup ([`create_shared_kernel`]),
-//! shared across all SSH connections via `Arc`. Per-connection state
-//! (principal, kaish, command history) lives in [`ConnectionState`]. The
-//! primary RPC surface is [`KernelImpl`], which implements the capnp
-//! `kernel::Server` trait.
-//!
-//! # Why this file is large
-//!
-//! This file is intentionally kept as a single module rather than decomposed
-//! into a `rpc/` directory of per-domain submodules. The `kernel::Server`
-//! trait impl is ~6k lines on its own and must be contiguous — a capnp
-//! constraint — so a mechanical split would produce one thin file of
-//! delegating trait methods plus one-file-per-subject of inherent `impl`
-//! blocks, doubling surface area without gaining real modularity. File-size
-//! ergonomics matter less in an AI-assisted workflow where grep, LSP, and
-//! the editor's outline view handle navigation. Parallel work resolves
-//! cleanly per-hunk: moving methods into separate files doesn't reduce
-//! merge conflict surface, it just reshuffles it.
-//!
-//! If a specific chunk of code grows its own identity (the LLM agentic
-//! loop is the obvious example — see [`kaijutsu_kernel::runtime::llm_stream`]), extract it.
-//! Don't decompose the file just to have smaller files.
-//!
-//! # Navigation
-//!
-//! Section banners use `// ========` and are grep-able with `rg '^// ='`.
-//! Top-level sections, in order:
-//!
-//! - **Server State** — [`ConnectionState`],
-//!   [`SharedKernelState`], execution tracking helpers.
-//! - **Execute Output Dispatch** — background fan-out of `execute()`
-//!   output events to subscribers.
-//! - **Semantic Index Integration** — `BlockSource` adapter for kaijutsu-index.
-//! - **Shared Kernel Creation** — [`create_shared_kernel`] (server startup).
-//! - **World Implementation** — [`WorldImpl`] (top-level capability).
-//! - **Kernel Implementation** — [`KernelImpl`], the main trait impl. Its
-//!   internal subsections group ~80 RPC methods: lifecycle/info, shell
-//!   execution (`execute`/`interrupt`/`complete`), VFS, tools, block store
-//!   ops, prompt/LLM, context ops, MCP, shell execution (kaish), shell
-//!   state, blob placeholders, MCP resources, peer attachment, timeline
-//!   navigation, config, drift, LLM configuration, tool filter
-//!   configuration, per-context tool filter, shell variable introspection,
-//!   input document operations, context interrupt.
-//! - **Shell Value Conversion Helpers** — kaish `Value` ↔ Cap'n Proto.
-//! - **OutputData Build Helpers** — structured command output builders.
-//! - **Peer Helper Functions** — `PeerInfo` capnp converters.
-//! - **Cap'n Proto ↔ Rust Type Helpers** — tool filter (de)serialization.
-//! - **Shell Execution Dispatch** — [`execute_shell_command`], shared by
-//!   the `shell_execute` and `submitInput` RPCs.
-//! - **Utility Functions** — block ID / filter / status converters.
-//! - **VFS Implementation** — [`VfsImpl`] (filesystem capability).
-//! - **Synthesis** — Rhai-driven keyword extraction.
-//!
-//! LLM streaming (`process_llm_stream` and its agentic loop) lives in
-//! [`kaijutsu_kernel::runtime::llm_stream`], not in this file.
+//! One shared kernel is created at startup ([`create_shared_kernel`]) and
+//! shared across all SSH connections via `Arc`. Per-connection state lives in
+//! [`ConnectionState`], and [`KernelImpl`] implements `kernel::Server`.
+//! LLM streaming lives in [`kaijutsu_kernel::runtime::llm_stream`].
 
 #![allow(refining_impl_trait)]
 
@@ -77,10 +26,6 @@ use crate::kaijutsu_capnp::*;
 use kaijutsu_kernel::runtime::shell_state::context_cwd;
 
 use kaijutsu_types::{BlockKind, ContentType, Role, Status, TaskStatus};
-// `derive_context_live_status` moved to kaijutsu-kernel (single source of
-// truth shared with `BlockStore::live_status`'s incremental cache); only
-// `live_status_tests` below still exercises it directly, so the import is
-// test-only in this crate.
 #[cfg(test)]
 use kaijutsu_kernel::block_store::derive_context_live_status;
 use kaijutsu_kernel::kernel_db::{
@@ -102,7 +47,6 @@ use kaijutsu_kernel::{
     SharedBlockFlowBus,
     SharedBlockStore,
     VfsOps,
-    // VFS activity digest stream (Lane K, FSN slice-1)
     ActivityCursor,
     block_store::BlockStore,
     flows::EditorFlow,
@@ -145,77 +89,39 @@ fn extract_rpc_trace(
     named_span
 }
 
-// ============================================================================
-// Server State
-// ============================================================================
+// --- Server State ---
 
-/// One live FlowBus block-event subscription in the per-(principal, instance)
-/// dedupe registry — see [`SharedKernelState::subscription_registry`].
+/// One live FlowBus subscription in the per-(principal, instance) dedupe registry.
 pub struct SubscriptionEntry {
     abort: tokio::task::AbortHandle,
-    /// Which connection (SSH session) registered this subscription. Lets a
-    /// replacement distinguish "this connection re-issuing the RPC" (quiet)
-    /// from "a different connection claimed the same (principal, instance)
-    /// slot" (logged) — see [`register_subscription`].
     session_id: SessionId,
-    /// When this entry was registered. Reported as the replaced
-    /// subscription's age on a cross-connection replacement: a young age
-    /// (both connections live at once) smells like two clients trampling one
-    /// hardcoded instance literal; an old age smells like an ordinary
-    /// reconnect after a dead socket.
     registered_at: std::time::Instant,
-    /// Identifies exactly this registration, distinct from every other one
-    /// ever made (including a same-session, same-key re-subscribe). The
-    /// bridge task captures its own generation before spawning and, on
-    /// natural exit, removes its map entry only if the entry's generation
-    /// still matches — see [`next_subscription_generation`] and the removal
-    /// in `subscribe_blocks_filtered`. `session_id` alone can't do this job:
-    /// a same-connection re-subscribe (`ReplacedSameConnection`) keeps the
-    /// same session id on a brand-new entry, and the old task's natural exit
-    /// must not delete that new entry.
+    /// Monotonic token so a task exiting naturally only removes its own entry
+    /// (same-session re-subscribe keeps `session_id` but bumps `generation`).
     generation: u64,
 }
 
-/// Mint a value that identifies one subscription registration uniquely
-/// across the whole process, so a bridge task can tell "the entry with my
-/// key is still mine" from "someone replaced it" without comparing anything
-/// about *what* replaced it. Monotonic, not reused — a `HashMap` key's
-/// lifetime says nothing about whether two different registrations under it
-/// were the same registration.
 fn next_subscription_generation() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Outcome of [`register_subscription`] inserting a new entry.
 #[derive(Debug, PartialEq, Eq)]
 enum SubscriptionRegistration {
-    /// No prior subscription existed for this (principal, instance).
     Fresh,
-    /// A prior subscription existed but its task had already finished
-    /// naturally (its connection dropped, or `SubscriberHealth` reaped it) —
-    /// nothing live was displaced.
+    /// Prior task already finished naturally; nothing live was displaced.
     ReplacedFinished,
-    /// A prior LIVE subscription from the SAME connection was displaced —
-    /// this connection re-issuing `subscribeBlocksFiltered` (e.g. a changed
-    /// filter). Ordinary; the caller should stay quiet or log at debug.
+    /// Prior live subscription on the same SSH connection was displaced.
     ReplacedSameConnection,
-    /// A prior LIVE subscription from a DIFFERENT connection was displaced.
-    /// Could be a legitimate reconnect (same logical client, new SSH
-    /// session) or two live clients sharing one hardcoded `instance` literal
-    /// — the failure mode this registry exists to catch. The caller should
-    /// warn, including `prior_session_id` and `age` so an operator can tell
-    /// the two apart.
+    /// Prior live subscription on another SSH connection was displaced
+    /// (reconnect or two clients sharing an `instance` ID).
     ReplacedDifferentConnection {
         prior_session_id: SessionId,
         age: std::time::Duration,
     },
 }
 
-/// Insert `entry` for `key` in the dedupe registry, aborting whatever live
-/// task was there before. Pure registry mutation with no tracing calls, so
-/// the replace-vs-coexist decision is unit-testable independent of the RPC
-/// plumbing; the caller logs based on the returned [`SubscriptionRegistration`].
+/// Insert `entry` for `key`, aborting any prior live task.
 fn register_subscription(
     registry: &parking_lot::Mutex<HashMap<(PrincipalId, String), SubscriptionEntry>>,
     key: (PrincipalId, String),
@@ -252,20 +158,9 @@ fn register_subscription(
     }
 }
 
-/// Remove `key`'s registry entry on a subscription bridge task's own natural
-/// exit — but only if that entry is still the one identified by
-/// `generation`. A concurrent reconnect may already have replaced it (same
-/// key, newer generation, possibly even the same `session_id`); that entry
-/// belongs to the live task and must survive this call untouched. Returns
-/// whether an entry was actually removed, purely so the caller can decide
-/// whether to log.
-///
-/// This is what makes a finished subscription's `AbortHandle` transient
-/// instead of permanent: left in place, it keeps the finished task's cell
-/// alive, which keeps that task's `tokio::runtime::Handle` alive, which owns
-/// the connection's io driver — a leaked epoll fd (a registry-duplicated
-/// handle) and waker eventfd per subscription whose `instance` is never
-/// reused (`kaijutsu-audiod`'s per-process instance is exactly that shape).
+/// Remove `key` on task exit only if `generation` still matches, so a finished
+/// `AbortHandle` does not retain the task's `tokio::runtime::Handle` / io driver
+/// fds across per-process instance keys.
 fn remove_subscription_if_current(
     registry: &parking_lot::Mutex<HashMap<(PrincipalId, String), SubscriptionEntry>>,
     key: &(PrincipalId, String),
@@ -282,21 +177,8 @@ fn remove_subscription_if_current(
     }
 }
 
-/// RAII cleanup for one `subscribe_blocks_filtered` bridge task, held across
-/// its own `.await` so `Drop` — not sequenced code after the task's main
-/// future resolves — is what removes its registry entry.
-///
-/// This distinction is required, not stylistic: when `spawn_rpc_thread`'s
-/// `local.block_on` returns (because `run_rpc`'s own future resolved,
-/// typically as `ConnectionState::Drop` fires `conn_cancel`), it does not
-/// then drain the `LocalSet`'s other still-pending spawned tasks — it just
-/// drops `local`. A bridge task parked in `run_block_bridge`'s `tokio::select!`
-/// at that moment is woken by `conn_cancel` but never actually re-polled: the
-/// `LocalSet` drop tears it down mid-`select!`, before it can ever reach code
-/// sequenced after its own `.await`. Only `Drop` glue on locals already live
-/// in the task's state machine is guaranteed to run in that case — the same
-/// reason `ConnectionState`'s own cleanup lives in `Drop` rather than at the
-/// tail of `run_rpc`.
+/// Held across the bridge task's `.await` so `Drop` still runs if the
+/// `LocalSet` is dropped mid-`select!` without re-polling the task.
 struct SubscriptionCleanupGuard {
     registry: Arc<parking_lot::Mutex<HashMap<(PrincipalId, String), SubscriptionEntry>>>,
     key: (PrincipalId, String),
@@ -330,43 +212,12 @@ pub struct SharedKernelState {
     pub kj_dispatcher: Arc<kaijutsu_kernel::KjDispatcher>,
     /// Per-session current-context tracking for the `context` shell command.
     pub session_contexts: kaijutsu_kernel::runtime::context_engine::SessionContextMap,
-    /// Per-(principal, client-instance) registry of live FlowBus subscriptions.
-    ///
-    /// When a client calls `subscribeBlocksFiltered` with the same
-    /// `(principal, instance)` key as a prior live subscription, the old
-    /// task is aborted before the new one starts. Without this, a client
-    /// that reconnects after a silent socket death leaks one bridge task
-    /// per reconnect cycle — the orphan holds the dead callback capability
-    /// and (until the connection's `conn_cancel` finally fires) keeps the
-    /// FlowBus subscriber alive on the kernel side.
-    ///
-    /// `parking_lot::Mutex` because all ops are insert/remove/replace and
-    /// complete in microseconds.
+    /// Per-(principal, client-instance) registry of live FlowBus subscriptions;
+    /// re-subscribing aborts the prior task so dead sockets don't leak orphan bridges.
     pub subscription_registry: Arc<parking_lot::Mutex<HashMap<(PrincipalId, String), SubscriptionEntry>>>,
-    /// The live roster's materialized view (`kaijutsu_kernel::roster`). The
-    /// SAME instance the `/run/roster` mount and `KjDispatcher`'s `kj roster`
-    /// verbs hold — three handles, one store, because a second store would
-    /// carry its own generation counter and silently desync the two readers
-    /// (see `KjDispatcher::new_with_roster`).
-    ///
-    /// Held here so the server owns a handle independent of the dispatcher:
-    /// the scheduled-periodic refresh below needs one, and push-on-peer-
-    /// attach/detach (docs/issues.md, the roster's remaining unwired half)
-    /// will need one from the RPC layer.
+    /// Shared roster store (same instance as `/run/roster` and `KjDispatcher`).
     pub roster: Arc<kaijutsu_kernel::roster::RosterStore>,
-    /// Cancellation for kernel-lifetime background tasks — those whose owner
-    /// is the server process itself rather than a connection (which has
-    /// `conn_cancel`) or a prompt (which gets a fresh interrupt token). The
-    /// roster's scheduled-periodic refresh loop is the first and, today, only
-    /// subscriber.
-    ///
-    /// Fired from `Drop`: it runs when the LAST `Arc<SharedKernelState>`
-    /// drops — a clean process exit or a test teardown — and **not** on
-    /// SIGKILL/SIGTERM, where the process dies without unwinding. That is
-    /// acceptable for a task whose only cost on abrupt death is its own
-    /// tokio task going away with the runtime; it would NOT be acceptable
-    /// for anything that must flush. The WAL checkpoint has its own signal
-    /// handler (`ssh.rs`, `spawn_signal_shutdown`) for that reason.
+    /// Cancellation for kernel-lifetime background tasks (fired on last `Drop`).
     pub shutdown: CancellationToken,
 }
 
@@ -374,21 +225,12 @@ pub type SharedKernel = Arc<SharedKernelState>;
 
 impl Drop for SharedKernelState {
     fn drop(&mut self) {
-        // Stop kernel-lifetime background tasks before the checkpoint below,
-        // so nothing is still touching `kernel_db` while we checkpoint it.
-        // The roster refresh loop holds its own clones of the `Kernel` and
-        // `KernelDb` Arcs — deliberately NOT an `Arc<SharedKernelState>`,
-        // which would be a cycle that kept this `Drop` from ever running.
+        // Cancel background tasks before checkpointing `kernel_db` (tasks hold
+        // `Kernel`/`KernelDb` Arcs, not `SharedKernelState`, to avoid a ref cycle).
         self.shutdown.cancel();
         self.kernel.stop_runtime_worker();
 
-        // Best-effort WAL checkpoint on clean teardown so the main `.db` file
-        // doesn't linger behind committed history after exit. This fires only
-        // when the LAST `Arc<SharedKernelState>` drops — a clean process exit
-        // or test teardown. SIGTERM/SIGINT are covered by the signal handler
-        // in `ssh.rs`; SIGKILL by nothing, which is why the proactive
-        // checkpoint after each compaction (see `BlockStore::compact_*`) is
-        // the primary durability path and this is insurance.
+        // Best-effort WAL checkpoint on clean exit (SIGTERM/SIGINT handled in ssh.rs).
         let db = self.kernel_db.lock();
         match db.checkpoint() {
             Ok((busy, _, _)) if busy != 0 => {
@@ -405,26 +247,13 @@ pub struct ServerRegistry {
     pub kernel: SharedKernel,
 }
 
-/// Spawn the server-lifetime editor reconciler — the remote-merge half of the
-/// editor push channel (docs/vi.md step 1b).
+/// Spawn the server-lifetime editor reconciler.
 ///
-/// It drains the kernel's classified text-change topics
-/// (`block.text_appended` / `block.text_replaced`, docs/change-feed.md — the
-/// wire-deleted `block.text_ops` used to carry this) and, for each edited
-/// block, reconciles any open editor session bound to that block against the
-/// block's merged text and pushes the new state. A session's own mirror write
-/// is a no-op (its buffer already equals the block), so this only fires for
-/// *other* writers — a sibling editor session, an MCP file edit, a streaming
-/// turn.
-///
-/// One reconciler for the whole server: the block flow is a broadcast, so a
-/// per-connection subscriber would reconcile each edit once per connection. The
-/// dedicated thread + LocalSet supports the reconcile path, which
-/// touches the `!Send` editor sessions behind the kernel mutex.
+/// Subscribes to `block.text_appended` / `block.text_replaced` once for the
+/// server and reconciles open editor sessions bound to each edited block.
 pub fn spawn_editor_reconciler(registry: Arc<ServerRegistry>) {
-    // Subscribe synchronously before spawning so early edits are never missed,
-    // and hand only a `Weak<ServerRegistry>` to the background thread so it
-    // never holds a strong reference cycle preventing `Kernel` drop.
+    // Subscribe synchronously before spawning so early edits aren't missed;
+    // hold only Weak<ServerRegistry> so the thread doesn't pin Kernel drop.
     let mut appended_sub = registry
         .kernel
         .kernel
@@ -438,9 +267,7 @@ pub fn spawn_editor_reconciler(registry: Arc<ServerRegistry>) {
     let weak_registry = Arc::downgrade(&registry);
     drop(registry);
 
-    // Not spawned through `spawn_kaish_thread`: the reconcile path only
-    // touches editor session state and never re-enters kaish, so the
-    // default stack is sized correctly here.
+    // Doesn't re-enter kaish, so default stack size is fine.
     let builder = std::thread::Builder::new().name("editor-reconciler".to_string());
     if let Err(e) = builder.spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
@@ -537,57 +364,23 @@ pub struct ConnectionState {
     running_executions: HashMap<u64, RunningExecution>,
     /// Output subscribers registered via subscribe_output().
     output_subscribers: Vec<kernel_output::Client>,
-    /// Elicitation subscribers (M3-D6). The connection registers a
-    /// callback via `subscribeMcpElicitations`; the kernel-side path
-    /// calls `onRequest` on the first registered client when an MCP
-    /// server emits `ServerNotification::Elicitation` (emitter wiring
-    /// follows in the streaming effort).
+    /// Elicitation subscribers registered via `subscribeMcpElicitations`.
     elicitation_subscribers: Vec<crate::kaijutsu_capnp::elicitation_events::Client>,
-    /// Cancelled when the connection's RPC system tears down. Long-running
-    /// spawn_local tasks (FlowBus bridge, etc.) tokio::select! on this so
-    /// they shut down promptly instead of leaking onto the LocalSet.
+    /// Cancelled when the connection's RPC system tears down.
     conn_cancel: CancellationToken,
-    /// The other direction: fired BY a background task to take this whole
-    /// connection down. `run_rpc` selects on it alongside the RpcSystem.
-    ///
-    /// The one caller today is the block bridge, when its per-subscriber queue
-    /// overflows: the client is cut off rather than handed a stream with a hole
-    /// in it (Amy, 2026-08-05: "I'd rather be disconnected"). Dropping the
-    /// connection — not just the subscription — is what makes recovery work for
-    /// EVERY client, including binaries that predate `onSubscriptionTerminated`:
-    /// the actor's existing reconnect-with-full-resync path is already the
-    /// tested route back to a consistent view.
+    /// Fired by a background task (e.g. slow-subscriber overflow) to drop the
+    /// whole connection so the client runs its reconnect-and-resync path.
     disconnect: CancellationToken,
-    /// The kernel's MIDI presence store, attached the first time this
-    /// connection reports presence (`docs/midi-next.md` "Presence is
-    /// sink-fed"). Held so `Drop` can reap what this connection claimed —
-    /// a sink that crashes never sends its unplug, so presence must die with
-    /// the connection rather than outlive it as a lie. `None` on a connection
-    /// that never reported presence, which is most of them.
+    /// Attached on first presence report so `Drop` reaps this connection's entries.
     midi_presence: Option<Arc<kaijutsu_kernel::midi_presence::MidiPresenceStore>>,
-    /// The kernel's audio inventory store, attached the first time this
-    /// connection reports inventory (`docs/audio-daemon.md` "One inventory
-    /// owner"). Held so `Drop` can mark this connection's nodes stale — a
-    /// daemon that crashes never sends a final report, so its inventory must
-    /// not go on claiming a live connection forever. `None` on a connection
-    /// that never reported inventory, which is most of them.
+    /// Attached on first inventory report so `Drop` marks this connection's nodes stale.
     audio_inventory: Option<Arc<kaijutsu_kernel::audio_inventory::AudioInventoryStore>>,
-    /// The kernel's MIDI exchange registry, attached when this connection
-    /// registered a sink bridge (`docs/midi-next.md` "SysEx: the exchange
-    /// pattern"). Held for the same reason as `midi_presence`: a sink that
-    /// crashes never gets to withdraw itself, and a registry entry nobody is
-    /// draining would make every exchange wait for the kernel's deadline
-    /// instead of answering "that sink is gone" at once.
+    /// Attached when this connection registers a sink so `Drop` withdraws it.
     midi_exchange: Option<Arc<kaijutsu_kernel::midi_exchange::MidiExchangeRegistry>>,
-    /// Every peer this connection attached, as `(registry key, attach token)`,
-    /// with the kernel that holds the registry. `Drop` detaches each one by
-    /// token. The peer-invoke bridge task cannot do this itself: it lives on
-    /// the connection's `LocalSet`, which is dropped the moment the RPC
-    /// session returns, so nothing written after its loop ever runs.
+    /// `(registry key, attach token)` pairs detached by `Drop` (the bridge task on
+    /// `LocalSet` is dropped when the session returns without running tail code).
     peer_attachments: Option<(Arc<Kernel>, Vec<(String, u64)>)>,
-    /// The kernel this connection declared context MCP servers on, if it
-    /// declared any. `Drop` withdraws them so a server never outlives every
-    /// connection that declared it.
+    /// Kernel where this connection declared context MCP servers; withdrawn on `Drop`.
     context_mcp: Option<Arc<Kernel>>,
 }
 
@@ -626,12 +419,6 @@ impl ConnectionState {
         }
     }
 
-    /// Remember the presence store this connection is writing into, so
-    /// `Drop` can reap its records. Called from `report_midi_presence` on
-    /// every report (idempotent) rather than at connect time: only a
-    /// connection that actually reported presence has anything to reap, and
-    /// the store handle then arrives from the same path that created the
-    /// obligation.
     fn attach_midi_presence(
         &mut self,
         store: Arc<kaijutsu_kernel::midi_presence::MidiPresenceStore>,
@@ -641,9 +428,6 @@ impl ConnectionState {
         }
     }
 
-    /// Remember the inventory store this connection is writing into, so
-    /// `Drop` can mark its nodes stale. Called from `report_audio_inventory`
-    /// on every report (idempotent), same reasoning as `attach_midi_presence`.
     fn attach_audio_inventory(
         &mut self,
         store: Arc<kaijutsu_kernel::audio_inventory::AudioInventoryStore>,
@@ -653,11 +437,6 @@ impl ConnectionState {
         }
     }
 
-    /// Remember the exchange registry this connection registered a sink in,
-    /// so `Drop` can withdraw it. Idempotent, and called from the subscribe
-    /// path for the same reason `attach_midi_presence` is called from the
-    /// report path: only a connection that actually registered has anything
-    /// to withdraw.
     fn attach_midi_exchange(
         &mut self,
         registry: Arc<kaijutsu_kernel::midi_exchange::MidiExchangeRegistry>,
@@ -750,21 +529,9 @@ impl ConnectionState {
 
 impl Drop for ConnectionState {
     fn drop(&mut self) {
-        // Wake any background tasks (FlowBus bridge, peer-invoke bridge)
-        // that are awaiting on this token so they unwind their loops and
-        // release their references. Without this, a wedged capnp callback
-        // can pin those tasks indefinitely on the LocalSet.
         self.conn_cancel.cancel();
         self.cancel_running_executions();
-        // Un-know whatever this connection told us about the rig
-        // (`docs/midi-next.md` "Presence is sink-fed"). Presence is
-        // connection-bound for the case the sink cannot cover: a crash, a
-        // yanked network, a `kill -9` — no `present=false` report is coming,
-        // so a record that outlives its reporter is a lie the kernel would
-        // keep telling forever. Records go back to *unknown* (removed), never
-        // to a fabricated `present=false`: nobody observed an absence. Same
-        // lifecycle the subscriptions above die on — this Drop is the one
-        // teardown that runs even when `run_rpc`'s tail never does.
+        // Reap presence back to unknown (not fabricated `present=false`).
         if let Some(store) = &self.midi_presence {
             let reaped = store.reap_connection(self.session_id);
             if !reaped.is_empty() {
@@ -776,12 +543,7 @@ impl Drop for ConnectionState {
                 );
             }
         }
-        // Un-know what this connection told us about its audio hardware
-        // (`docs/audio-daemon.md` "One inventory owner"). Unlike presence
-        // above, a stale inventory record is kept rather than removed — an
-        // audio node's last known wiring is still useful once the daemon
-        // disappears — but it must be flagged so a reader never mistakes it
-        // for current.
+        // Keep last-known audio node wiring, flagged stale.
         if let Some(store) = &self.audio_inventory {
             let staled = store.reap_connection(self.session_id);
             if !staled.is_empty() {
@@ -793,11 +555,6 @@ impl Drop for ConnectionState {
                 );
             }
         }
-        // Withdraw this connection's MIDI exchange sink. The bridge task
-        // does this too on its way out, but only Drop is guaranteed to run
-        // when the RPC system is torn down mid-flight — and a registered sink
-        // nobody drains turns every exchange into a full-deadline wait
-        // instead of an immediate, honest "that sink is gone".
         if let Some(registry) = &self.midi_exchange
             && registry.unregister(self.session_id)
         {
@@ -806,10 +563,7 @@ impl Drop for ConnectionState {
                 self.session_id.short()
             );
         }
-        // Detach every peer this connection attached, by attach token, so a
-        // registration never outlives its process. A token that no longer
-        // matches means the peer re-attached over a newer connection; that
-        // entry is the new owner's and stays.
+        // Detach by attach token so a newer reconnect's entry survives.
         if let Some((kernel, attachments)) = self.peer_attachments.take() {
             let mut detached = Vec::new();
             for (key, attach_id) in attachments {
@@ -825,24 +579,14 @@ impl Drop for ConnectionState {
                 );
             }
         }
-        // Withdraw this connection's context MCP servers. Stopping one
-        // awaits its process, so the release runs on the kernel's context
-        // MCP runtime, not this connection's, which is about to drop. A
-        // server another connection still declares keeps running.
+        // Run MCP shutdown on the kernel runtime, not this dropping connection.
         if let Some(kernel) = self.context_mcp.take() {
             kaijutsu_kernel::mcp::ContextMcpServers::release_owner_detached(kernel, self.session_id);
         }
-        // Clean up per-session context tracking. Mirrors the explicit
-        // remove that used to live at the tail of `run_rpc`; the Drop
-        // guard runs even when the RPC system future is dropped mid-flight
-        // (e.g., from a wedge + thread teardown), so the map can't leak.
         self.session_contexts.remove(&self.session_id);
     }
 }
 
-/// Get the stable data directory for kernel persistent storage.
-/// True when `dir` holds no entries. A missing directory counts as empty —
-/// both mean "nothing has been seeded here yet".
 fn dir_is_empty(dir: &Path) -> bool {
     match std::fs::read_dir(dir) {
         Ok(mut entries) => entries.next().is_none(),
@@ -850,12 +594,8 @@ fn dir_is_empty(dir: &Path) -> bool {
     }
 }
 
-/// Creates the directory if it doesn't exist.
-/// Returns: ~/.local/share/kaijutsu/kernel/
-///
-/// `pub`: the server CLI (`main.rs`'s `add-key --as` and `list-characters`)
-/// needs the same default `kernel.db` location this crate's own bootstrap
-/// uses, so there is one answer to "where is kernel.db" rather than two.
+/// Default persistent kernel data directory (`~/.local/share/kaijutsu/kernel/`).
+/// Shared with `main.rs` CLI commands.
 pub fn kernel_data_dir() -> std::path::PathBuf {
     let dir = kaish_kernel::xdg_data_home()
         .join("kaijutsu")
@@ -889,12 +629,7 @@ pub fn kernel_data_dir() -> std::path::PathBuf {
     dir
 }
 
-/// Seed one config tree's host directory from its embedded defaults.
-///
-/// Each tree has its own manifest and rc has its own writer (it is the only
-/// tree with composition symlinks to reconstruct), so this is a `match` rather
-/// than one generic call — an unhandled tree is a compile error the day a
-/// fifth is added, not a directory that silently seeds nothing.
+/// Seed one config tree's host directory from embedded defaults.
 fn seed_config_tree(
     tree: &str,
     host_dir: &Path,
@@ -906,10 +641,6 @@ fn seed_config_tree(
     match tree {
         paths::RC_ROOT => kaijutsu_kernel::seed_scripts::ensure_rc_seed_files(host_dir),
         paths::CONFIG_ROOT => {
-            // `config_dir` is a seed SOURCE, not ongoing ownership: for each
-            // kernel-global file a host file under that dir supplies the body
-            // if present, else the embedded default. Production passes None.
-            // Model config is not here — it is SQL-native (`kj backend`).
             let entries: Vec<(String, &'static str)> = config_seed::config_seed_files();
             let overridden: Vec<(String, String)> = entries
                 .iter()
@@ -982,30 +713,15 @@ fn create_block_store_with_kernel_db(
     Ok(store)
 }
 
-/// One-time seed override for a `/config/kernel/<name>` path: the body of a host
-/// file under `config_dir`, if both the dir and file exist. Returns `None`
-/// (→ caller uses the embedded default) when no dir is given or no host file is
-/// present. This is a bootstrap source only — never read again after seeding.
+/// One-time seed override for `/config/kernel/<name>` from `config_dir` (bootstrap only).
 fn config_seed_override(config_dir: Option<&Path>, canonical: &str) -> Option<String> {
     let dir = config_dir?;
     let name = canonical.strip_prefix(&format!("{}/", paths::CONFIG_ROOT))?;
     std::fs::read_to_string(dir.join(name)).ok()
 }
 
-/// Initialize a kernel's LLM registry from the kernel database.
-///
-/// Model configuration is SQL-native (`backends` / `backend_models` /
-/// `model_aliases` / `embedding_config`). There is no `models.toml`, no kernel config document, and no
-/// host file in this path. A kernel ships no backends: until an operator runs
-/// `kj backend set` and gives a character a model on it, the registry is empty and a
-/// model turn fails with how to configure one.
-///
-/// Returns the embedding config if one is set and enabled.
-///
-/// A build failure here is loud and leaves the registry empty rather than
-/// falling back to some other backend: quietly running a different model than
-/// the operator configured is the exact silent-wrong-answer this project
-/// refuses.
+/// Initialize the kernel's LLM registry from SQL (`backends` / `backend_models` /
+/// `model_aliases` / `embedding_config`) and return any enabled embedding config.
 async fn initialize_kernel_models(
     kernel: &Arc<Kernel>,
     kernel_db: &Arc<parking_lot::Mutex<KernelDb>>,
@@ -1050,22 +766,10 @@ pub struct CommandEntry {
     pub timestamp: u64,
 }
 
-// ============================================================================
-// Execute Output Dispatch
-// ============================================================================
+// --- Execute Output Dispatch ---
 
-/// Dispatch stdout/stderr/exitCode events to all registered output subscribers.
-///
-/// Sends up to 3 `KernelOutputEvent` messages per execution:
-/// - stdout (if non-empty)
-/// - stderr (if non-empty)
-/// - exitCode (always — signals completion)
-///
-/// Removes subscribers whose RPC calls fail (capability revoked / client disconnected).
-///
-/// Each callback send is bounded by `OUTPUT_CALLBACK_TIMEOUT`; a stalled
-/// peer can't pin the LocalSet — the subscriber is dropped and dispatch
-/// continues. Same wedge defense as the FlowBus bridges.
+/// Dispatch stdout/stderr/exitCode events to all registered output subscribers,
+/// dropping any that fail or time out after `OUTPUT_CALLBACK_TIMEOUT`.
 async fn dispatch_output_events(
     exec_id: u64,
     result: &kaish_kernel::interpreter::ExecResult,
@@ -1157,14 +861,10 @@ async fn dispatch_output_events(
     }
 }
 
-// ============================================================================
-// Semantic Index Integration
-// ============================================================================
+// --- Semantic Index Integration ---
 
-/// Adapter: SharedBlockStore → kaijutsu_index::BlockSource
 pub(crate) use kaijutsu_kernel::runtime::synthesis::BlockStoreSource;
 
-/// Adapter: FlowBus<BlockFlow> subscription → kaijutsu_index::StatusReceiver
 struct FlowBusStatusReceiver {
     sub: kaijutsu_kernel::flows::Subscription<BlockFlow>,
 }
@@ -1214,28 +914,13 @@ impl kaijutsu_index::StatusReceiver for FlowBusStatusReceiver {
     }
 }
 
-// ============================================================================
-// Shared Kernel Creation
-// ============================================================================
+// --- Shared Kernel Creation ---
 
-/// Start the external MCP servers configured in `mcp.toml` (kaibo, bevy_brp, …).
+/// Start external MCP servers from `mcp.toml`.
 ///
-/// `ExternalMcpServer` (`mcp/servers/external.rs`) was a complete, tested
-/// `McpServerLike` implementation with no caller from the moment the old
-/// `mcp_pool`/`mcp_config` were deleted; this is that caller.
-///
-/// Deliberately separate from [`create_shared_kernel`] and called only from
-/// the serving path (`SshServer::run_on_listener`). Reconciling here spawns
-/// real host subprocesses, which must not be a side effect of merely
-/// constructing a kernel — that is what every kernel-booting test does, and
-/// folding it in made `cargo test` launch a real kaibo against its live
-/// state DB.
-///
-/// Per-server failures are logged loudly and mirrored onto
-/// `Broker::external_mcp_failures` (for `kj mcp list`) but never abort boot:
-/// a misconfigured kaibo entry must not take the kernel down, while staying
-/// silent would make an absent tool indistinguishable from one that was
-/// never configured.
+/// Separate from [`create_shared_kernel`] so test kernel construction does not
+/// spawn host subprocesses; called from `SshServer::run_on_listener`. Per-server
+/// failures are recorded on `Broker::external_mcp_failures` without aborting boot.
 pub async fn start_external_mcp_servers(kernel: &Arc<kaijutsu_kernel::Kernel>) {
     let report = kaijutsu_kernel::mcp::reconcile_external_mcp_servers(kernel).await;
     if report.is_clean() {
@@ -1256,34 +941,14 @@ pub async fn start_external_mcp_servers(kernel: &Arc<kaijutsu_kernel::Kernel>) {
     }
 }
 
-/// What happened when a BlockStore-discovered conversation was offered to
-/// KernelDb at cold start (see [`bootstrap_discovered_context`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ContextBootstrapOutcome {
-    /// KernelDb had no row for this conversation; a minimal placeholder row
-    /// was created so the discovered blocks are reachable.
     Inserted,
-    /// KernelDb already knew this context. The persisted row is authoritative
-    /// and is left exactly as-is — a placeholder must never overwrite it.
     AlreadyKnown { archived: bool },
 }
 
-/// Offer one BlockStore-discovered Conversation document to KernelDb.
-///
-/// Cold start walks every `DocKind::Conversation` document in the BlockStore
-/// and makes sure KernelDb has a context row for it, so blocks that outlived
-/// their row are still reachable. "Already known" is decided against the WHOLE
-/// `contexts` table, archived rows included: an archived context still owns its
-/// conversation document, so it is *known*, not missing. Re-inserting it would
-/// be a resurrection — a placeholder row (state Live, `created_at` = now,
-/// `created_by` = system) overwriting a real archived one. Today the PK
-/// constraint is what stops that; this function stops it a step earlier, and
-/// the constraint stays as the backstop.
-///
-/// A UNIQUE violation from the INSERT is therefore never expected. If one
-/// happens anyway (another writer won a race), it is re-classified by reading
-/// the row back: the caller asked for something that is already true, which is
-/// not a failed write. Any other error IS a failed write and bubbles.
+/// Ensure a BlockStore-discovered conversation has a `KernelDb` row (checking
+/// archived contexts too so a restart does not try to resurrect them).
 fn bootstrap_discovered_context(
     db: &KernelDb,
     context_id: ContextId,
@@ -1294,7 +959,6 @@ fn bootstrap_discovered_context(
         });
     }
 
-    // A discovered conversation answers to the only live root's console.
     let senpai = db.default_console_for(None)?;
     let row = ContextRow {
         context_id,
@@ -1316,17 +980,10 @@ fn bootstrap_discovered_context(
         origin_host: None,
         performer: None, senpai_ctx: Some(senpai), persona: None, board_id: None,
     };
-    // No `unwrap_or_else(WorkspaceId::new)` here: a fabricated id names no row
-    // in `workspaces`, so the fallback only converts a legible workspace error
-    // into an illegible FK violation on the next statement.
     let default_ws = db.get_or_create_default_workspace(row.created_by)?;
     match db.insert_placed_context(&row, default_ws) {
         Ok(()) => Ok(ContextBootstrapOutcome::Inserted),
         Err(e) => match db.get_context(context_id)? {
-            // Someone inserted between our read and our write. The row we
-            // wanted exists, so the request is satisfied — not a failed write.
-            // Unexpected at cold start (the KernelDb lock is held across the
-            // whole walk), so say so rather than hiding it.
             Some(existing) => {
                 log::warn!(
                     "context {} appeared in KernelDb during cold-start bootstrap \
@@ -1337,15 +994,12 @@ fn bootstrap_discovered_context(
                     archived: existing.archived_at.is_some(),
                 })
             }
-            // Nothing to show for the write: a real persistence failure.
             None => Err(e),
         },
     }
 }
 
-/// The read-write `~/src` mount under `home`, or `None` when `home` has no
-/// `src` directory. A mount over a missing directory lists as `src` and fails
-/// every read of it, so it is skipped with a warning.
+/// Return `~/src` if it exists; skip missing dirs so VFS doesn't list an un-readable entry.
 fn home_src_mount(home: &std::path::Path) -> Option<std::path::PathBuf> {
     let src = home.join("src");
     if src.is_dir() {
@@ -1360,10 +1014,6 @@ fn home_src_mount(home: &std::path::Path) -> Option<std::path::PathBuf> {
 mod home_src_mount_tests {
     use super::*;
 
-    /// `~/src` is mounted read-write only when it exists. A missing one
-    /// would list as `src` under home and fail every read of it.
-    ///
-    /// Falsified by mounting `~/src` whether or not it exists.
     #[test]
     fn home_src_is_mounted_only_when_it_exists() {
         let home = tempfile::tempdir().unwrap();
@@ -1379,15 +1029,10 @@ mod context_bootstrap_tests {
 
     fn db() -> KernelDb {
         let db = KernelDb::temporary().expect("temporary KernelDb");
-        // A discovered conversation answers to the only live root's console.
         db.seed_test_root_console().expect("root console");
         db
     }
 
-    /// A context the way a real one looks on disk: a human label, a real
-    /// principal, a birth timestamp in the past.
-    /// Nothing a cold-start placeholder would ever reproduce — which is the
-    /// point: if bootstrap ever overwrites this row, the difference shows.
     fn persist_real_context(db: &KernelDb, label: &str) -> (ContextId, ContextRow) {
         let context_id = ContextId::new();
         let row = ContextRow {
@@ -1437,10 +1082,6 @@ mod context_bootstrap_tests {
         assert_eq!(row.context_state, kaijutsu_types::ContextState::Live);
         assert_eq!(row.created_by, PrincipalId::system());
 
-        // The workspace rides on the `documents` row (contexts.workspace_id
-        // stays NULL for every path that passes `workspace_id: None`). It must
-        // be the real default workspace, never a fabricated id that names no
-        // row in `workspaces`.
         let doc = db
             .get_document(discovered)
             .expect("read back")
@@ -1463,10 +1104,6 @@ mod context_bootstrap_tests {
         );
     }
 
-    /// The live-caught bug: every restart re-offered the same archived
-    /// contexts and logged `UNIQUE constraint failed: contexts.context_id`.
-    /// An archived context still owns its conversation document, so the
-    /// document walk finds it — but it is *known*, not missing.
     #[test]
     fn archived_context_is_known_not_missing() {
         let db = db();
@@ -1482,12 +1119,8 @@ mod context_bootstrap_tests {
         );
     }
 
-    /// Guards the fix that must NOT be made: idempotent insert-or-replace.
-    /// The placeholder row is strictly poorer than the persisted one, so
-    /// "make the insert idempotent" would silently resurrect an archived
-    /// context as Live and erase its label, owner, type, and birth time.
     #[test]
-    fn bootstrap_never_overwrites_the_persisted_row() {
+    fn bootstrap_does_not_overwrite_persisted_row() {
         let db = db();
         let (id, original) = persist_real_context(&db, "precious");
         db.archive_context(id).expect("archive");
@@ -1497,15 +1130,13 @@ mod context_bootstrap_tests {
         let after = db.get_context(id).expect("read back").expect("row");
         assert!(
             after.archived_at.is_some(),
-            "bootstrap must never resurrect an archived context",
+            "bootstrap must not resurrect an archived context",
         );
         assert_eq!(after.label, original.label, "label must survive bootstrap");
         assert_eq!(after.created_by, original.created_by);
         assert_eq!(after.created_at, original.created_at);
     }
 
-    /// Cold start runs on every restart; the second restart must be as quiet
-    /// as the first was loud.
     #[test]
     fn second_bootstrap_of_the_same_conversation_is_benign() {
         let db = db();
@@ -1592,13 +1223,8 @@ async fn connect_semantic_index(
                     let block_source = Arc::new(BlockStoreSource(documents.clone()));
                     let status_receiver = FlowBusStatusReceiver::new(&flows);
 
-                    // Automatic synthesis is off: `run_synthesis` embeds
-                    // every text block in a context on each call, so one
-                    // appended block costs an embed of the whole history.
-                    // Re-enable by passing a callback here once synthesis
-                    // is incremental — `docs/issues.md`, "Synthesis
-                    // re-embeds the whole context on every block write".
-                    // `kj synth <ctx>` still runs it on demand.
+                    // Automatic synthesis is off until synthesis is incremental
+                    // (docs/issues.md); `kj synth <ctx>` runs it on demand.
                     kaijutsu_index::watcher::spawn_index_watcher(
                         idx.clone(),
                         block_source,
@@ -1645,36 +1271,17 @@ pub async fn create_shared_kernel(
 /// persistence, default context, config backend, block tools, LLM, and MCP.
 /// The returned `SharedKernel` is shared across all connections via `Arc`.
 pub async fn create_shared_kernel_in(
-    // Interactive or headless, fixed for the kernel's lifetime.
     mode: KernelMode,
-    // One-time config seed source on a fresh kernel (see the /config/kernel
-    // mount below). NOT ongoing ownership: production passes None (embedded
-    // defaults; the kernel never reads the user's host config). Tests point it
-    // at a tempdir to inject config seeds.
+    // One-time config seed override dir (None in production; tests pass a tempdir).
     config_dir: Option<&Path>,
-    // Where every `/config` tree comes from. Required, and never `Option`:
-    // a kernel with no config trees has no stance scripts and no system
-    // prompt. `config_dir`'s `None` is a different question — it means "seed
-    // the kernel-global tree from embedded defaults only" — and a second
-    // meaning on one parameter is how a test writes into a real home.
     config_mounts: &crate::config_mounts::ConfigMounts,
     data_dir: Option<&Path>,
-    // Extra host directories to mount read-write, each at the same path in
-    // the kernel namespace (`docs/mounts.md`). Empty for a kernel that keeps
-    // the fixed perimeter below.
     rw_mounts: &[std::path::PathBuf],
-    // Extra paths to leave out of their parents' listings, beside `/proc`
-    // and `/sys` (`docs/mounts.md`, "Unlisted paths").
     unlisted: &[std::path::PathBuf],
 ) -> Result<SharedKernel, capnp::Error> {
-    // Create shared FlowBus instances - shared between Kernel and BlockStore
-    // Per-subscription lossless queue depth (KAIJUTSU_FLOW_QUEUE_DEPTH). The
-    // real server's buses must match the kernel's own sizing, not a smaller
-    // literal that would kick clients sooner here than anywhere else.
     let flow_depth = kaijutsu_kernel::flows::configured_queue_depth();
     let block_flows = shared_block_flow_bus(flow_depth);
 
-    // Resolve stable data directory (used for block store DB, kernel DB, semantic index)
     let resolved_data_dir = match data_dir {
         Some(dir) => {
             if let Err(e) = std::fs::create_dir_all(dir) {
@@ -1685,9 +1292,6 @@ pub async fn create_shared_kernel_in(
         None => kernel_data_dir(),
     };
 
-    // Open KernelDb. Fail loudly if the file is unopenable — silently
-    // falling back to in-memory hides data loss: persisted contexts on disk
-    // become invisible while the server pretends to be a fresh kernel.
     let db_path = resolved_data_dir.join("kernel.db");
     let kernel_db = KernelDb::open(&db_path).map_err(|e| {
         capnp::Error::failed(format!(
@@ -1698,34 +1302,21 @@ pub async fn create_shared_kernel_in(
     })?;
     log::info!("Opened KernelDb at {}", db_path.display());
 
-    // KernelId is the kernel's birth certificate — written once on first
-    // DB open, never changes thereafter. Clients use this to detect that
-    // the DB they're talking to is the one they bound to.
     let id = kernel_db.kernel_id().map_err(|e| {
         capnp::Error::failed(format!("Failed to read kernel identity: {}", e))
     })?;
     log::info!("Kernel ID: {}", id.to_hex());
     let id_str = id.to_hex();
 
-    // Wrap KernelDb in Arc<Mutex> and create auto-workspaces. Built here,
-    // before the kernel, because `Kernel::with_flows` now takes the block
-    // store + db it owns as parameters rather than having them installed
-    // after the fact.
     let kernel_db_arc = Arc::new(parking_lot::Mutex::new(kernel_db));
     let default_ws_id = {
         let mut db = kernel_db_arc.lock();
         let ws = db
             .get_or_create_default_workspace(PrincipalId::system())
             .map_err(|e| capnp::Error::failed(e.to_string()))?;
-        // Seed the reserved factory fork presets (full/window/spawn) — the
-        // floor pattern (insert only if absent). Fail loud on error rather than
-        // ship a kernel where `kj fork --preset` has nothing to recall.
         kaijutsu_kernel::seed_presets::ensure_factory_presets(&mut db, PrincipalId::system())
             .map_err(|e| capnp::Error::failed(e.to_string()))?;
-        // A kernel belongs to a live root character, created by
-        // `kaijutsu-server init` before the first start (`docs/character.md`,
-        // "Bootstrap: the person creates themself"). Refuse before anything
-        // else runs.
+        // A kernel belongs to a live root character (`docs/character.md`).
         let has_root = db
             .list_characters(false)
             .map_err(|e| capnp::Error::failed(e.to_string()))?
@@ -1767,14 +1358,11 @@ pub async fn create_shared_kernel_in(
     .await
     .with_mode(mode);
 
-    // Read-only root — whole system visible (ls /usr/bin, cargo, etc.)
+    // Read-only root
     kernel.mount("/", LocalBackend::read_only("/")).await;
 
-    // The host's process and device-model trees stay out of the root
-    // listing, so a recursive walk from `/` never enters them; naming them
-    // still reaches them (`docs/mounts.md`, "Unlisted paths"). Several of
-    // their files never end in practice: a whole read of
-    // `/proc/<pid>/pagemap` grows until the kernel is killed for memory.
+    // Exclude pseudo-filesystems from root listings (files like /proc/<pid>/pagemap
+    // are unbounded on whole reads).
     for path in ["/proc", "/sys"] {
         kernel.vfs().unlist(path).await;
     }
@@ -1782,12 +1370,7 @@ pub async fn create_shared_kernel_in(
         kernel.vfs().unlist(path).await;
     }
 
-    // /dev is opaque to ambient sweeps (longest-prefix wins over `/`): still
-    // directly browsable, but the FSN backdrop/world walk stops at the node
-    // rather than descending. `/dev/fd` is a live view of the kernel
-    // process's own open file descriptors on macOS/BSD — readdir + per-entry
-    // lstat races fd churn into a stray EBADF that used to fail the whole
-    // root snapshot (live-caught 2026-07-22, fsn view rendering empty).
+    // /dev is opaque to ambient sweeps (/dev/fd readdir+lstat races fd churn into EBADF).
     kernel
         .mount("/dev", LocalBackend::read_only("/dev").opaque(true))
         .await;
@@ -1797,24 +1380,10 @@ pub async fn create_shared_kernel_in(
         kernel.mount(&src_dir, LocalBackend::new(&src_dir).workspace()).await;
     }
 
-    // Read-write /tmp for scratch/interop with external tools.
-    // NOTE: tests/vfs_activity_wire.rs depends on this exact mount (it
-    // creates/writes under a tempdir in /tmp over the wire) — if you unmount
-    // or narrow it, update that test's fixture alongside.
+    // Read-write /tmp (tests/vfs_activity_wire.rs relies on this mount).
     kernel.mount("/tmp", LocalBackend::new("/tmp")).await;
 
-    // Every configuration tree comes from a host directory named by the mount
-    // registry (`config_mounts`, `docs/config-namespace.md`): `/config/<name>`
-    // is a well-known name, and where it lands is a declaration. Longest-prefix
-    // routing puts these ahead of the read-only `/`, and `/config` itself has no
-    // backend — the mount table lists it from these mount points.
-    //
-    // Each tree is seeded from its embedded defaults only when its directory is
-    // still empty (a genuinely fresh install); after that the directory is the
-    // content, so a file you edited survives and one you deleted stays deleted.
-    // Recovery is `kaijutsu-server rc reseed` for rc and `kj config reset` for a
-    // single config file. Seeding failure is fatal — a kernel without its stance
-    // scripts or its system prompt must not come up pretending all is well.
+    // Mount /config/<name> trees (`docs/rc.md`); seed from embedded defaults only if empty.
     for (tree, host_dir) in config_mounts.resolved() {
         std::fs::create_dir_all(&host_dir).map_err(|e| {
             capnp::Error::failed(format!("config tree {tree} at {}: {e}", host_dir.display()))
@@ -1825,89 +1394,42 @@ pub async fn create_shared_kernel_in(
             })?;
             log::info!("seeded {n} file(s) into {tree} at {} (fresh tree)", host_dir.display());
         }
-        // Say where a tree came from when it is NOT the default. A tree read
-        // from an unexpected directory is the fact hardest to reconstruct
-        // later from a running kernel.
         if config_mounts.is_declared(tree) {
             log::info!("{tree} is declared at {}", host_dir.display());
         }
         kernel.mount(tree, LocalBackend::new(&host_dir)).await;
     }
 
-    // The ephemeral other half of a device: sink-fed presence at
-    // /run/midi/<device> (docs/midi-next.md "Presence is sink-fed"). Read-only
-    // by construction over the kernel's in-memory presence store — the ONLY
-    // writer is a `reportMidiPresence` call from a sink, so nothing that
-    // reaches the VFS can invent a presence fact. Deliberately NOT seeded and
-    // deliberately not kernel-owned: a restarted kernel with no sinks connected
-    // knows nothing, and saying so is the honest answer.
+    // Ephemeral sink-fed MIDI presence at /run/midi/<device>.
     let presence_fs =
         kaijutsu_kernel::midi_presence::MidiPresenceFs::new(kernel.midi_presence().clone());
     kernel.mount(paths::MIDI_RUN_ROOT, presence_fs).await;
 
-    // The ephemeral audio-daemon inventory (`docs/audio-daemon.md` "One
-    // inventory owner"): one directory per node at
-    // /run/audio/<node-dir>/inventory.json. Read-only by construction over
-    // the kernel's in-memory inventory store, the same reasoning as
-    // /run/midi above — the ONLY writer is a `reportAudioInventory` call
-    // from a daemon.
+    // Ephemeral audio-daemon inventory at /run/audio/<node-dir>/inventory.json.
     let audio_inventory_fs = kaijutsu_kernel::audio_inventory::AudioInventoryFs::new(
         kernel.audio_inventory().clone(),
     );
     kernel.mount(paths::AUDIO_RUN_ROOT, audio_inventory_fs).await;
 
-    // The live roster (`kaijutsu_kernel::roster` module doc): who's around
-    // right now, agents and humans alike, persisted in kernel.db and read
-    // back through a single generation-stamped view at /run/roster. `/run`
-    // is the right tree even though this one is SQL-backed, not in-memory —
-    // liveness itself is never trusted as a stored fact across a restart
-    // (same module doc), so it is exactly as ephemeral in spirit as
-    // /run/midi. Constructed here (not inside `KjDispatcher::new`, which
-    // doesn't exist yet at this point in boot — mounts freeze before it's
-    // constructed) so the SAME `RosterStore` instance backs both this mount
-    // and the dispatcher's `kj roster` verbs; see `KjDispatcher::
-    // new_with_roster`'s doc for why a second, independently-constructed
-    // store here would silently desync the generation counter.
+    // Live roster at /run/roster; constructed before KjDispatcher so both share one RosterStore.
     let roster_store =
         Arc::new(kaijutsu_kernel::roster::RosterStore::new(kernel_db_arc.clone()));
     let roster_fs = kaijutsu_kernel::vfs::RosterFs::new(roster_store.clone());
     kernel.mount(paths::ROSTER_RUN_ROOT, roster_fs).await;
 
-    // Mount the CAS object pool read-only at /v/cas (docs/slash-v.md track B).
-    // A CasFs over the kernel's FileStore renders every stored object as an
-    // immutable file, sharded on the hash's leading two hex chars to match the
-    // on-disk objects/ layout. This is the substrate for client CAS sync: once
-    // mounted on the kernel MountTable, kaish, the file tools, and SFTP all
-    // reach it for free (no new RPC). Read-only by construction — every write
-    // returns EROFS from the backend, so it sidesteps the SFTP capability gate.
+    // Read-only CAS object pool at /v/cas.
     let cas_fs = kaijutsu_kernel::vfs::CasFs::new(kernel.cas().clone());
     kernel.mount(paths::CAS_ROOT, cas_fs).await;
 
-    // Mount the client-shares registry at /r (docs/slash-r.md, slice 1).
-    // ShareFs routes internally to whichever clients happen to be live —
-    // per-share mounts are impossible once the table freezes below, so this
-    // is the ONE backend that has to exist for the whole `/r` namespace, rows
-    // appearing/vanishing in its registry as `kaijutsu-share` sessions
-    // connect/disconnect (`ssh.rs`'s `SSH_SHARE_SUBSYSTEM` arm). Opaque to
-    // ambient sweeps by construction (`ShareFs::opaque_to_sweeps`) — the FSN
-    // backdrop and any indexer skip it, never crawling a client's disk.
+    // Client-shares registry at /r (opaque to ambient sweeps).
     let share_fs = kaijutsu_kernel::vfs::ShareFs::new(kernel.share_registry().clone());
     kernel.mount(paths::R_ROOT, share_fs).await;
 
-    // The operator's own read-write directories, each at the same path in the
-    // kernel namespace: host /app is kernel /app. Longest-prefix routing puts
-    // each ahead of the read-only `/`, which is what makes a workspace outside
-    // $HOME/src writable. Checked first, and a bad one fails the boot: a mount
-    // the perimeter cannot honor must not look like it worked
-    // (`docs/mounts.md`).
     for dir in crate::ssh::validate_rw_mounts(rw_mounts).map_err(capnp::Error::failed)? {
         log::info!("Read-write mount at {}", dir.display());
         kernel.mount(&dir, LocalBackend::new(&dir).workspace()).await;
     }
 
-    // A walk from `/` enters every mount outside the kernel roots, so a
-    // kernel-served tree must live under one (`docs/mounts.md`, "Where a
-    // walk stops").
     let strays = kernel.vfs().virtual_mounts_outside_kernel_roots().await;
     if !strays.is_empty() {
         return Err(capnp::Error::failed(format!(
@@ -1918,20 +1440,12 @@ pub async fn create_shared_kernel_in(
     }
 
     // Freeze the mount table — security perimeter is now fixed.
-    // No more mount/unmount via RPC after this point.
     kernel.freeze_mounts();
 
     let kernel_arc = Arc::new(kernel);
 
-    // Bind the Claude Code peer inbox (`docs/cc-peer.md` "Order from here":
-    // kernel wiring of the inbox; `kaijutsu_kernel::cc_inbox` module docs).
-    // Named by kernel id, not a fixed name — the id is already this kernel's
-    // unique cross-process identity, and a fixed name would collide with
-    // every other kernel (including test callers of this very function)
-    // sharing one `$XDG_RUNTIME_DIR`. A bind failure is logged loudly and
-    // the kernel boots without an inbox rather than refusing to start: the
-    // inbox has no consumer yet (receive-and-log only, Phase 1), so it is
-    // not load-bearing enough to fail startup over.
+    // Bind Claude Code peer inbox; named by kernel id so multiple kernels don't collide.
+    // Non-fatal on bind error.
     let cc_inbox_dir = kaish_kernel::xdg_runtime_dir().join("kaijutsu").join("cc");
     match kaijutsu_kernel::cc_inbox::CcInboxHandle::bind(&cc_inbox_dir, &format!("{id_str}.sock"))
     {
@@ -1956,14 +1470,7 @@ pub async fn create_shared_kernel_in(
     ));
     let session_contexts = kaijutsu_kernel::runtime::context_engine::session_context_map();
 
-    // Phase 1 M4: register virtual MCP servers on the broker so
-    // dispatch_tool_via_broker has something to route to. This runs
-    // alongside the legacy registry until M5 deletes it.
-    //
-    // The kernel's own file_cache() — built at construction over `documents` —
-    // is the shared instance; sharing it here (rather than building a second
-    // one) is what keeps the kaish MountBackend and the broker's file tools
-    // mapping a real file to the same kernel document.
+    // Share kernel's file_cache() with broker file tools so mounts and tools hit the same documents.
     let file_cache_for_broker = kernel_arc.file_cache().clone();
 
     if let Err(e) = kernel_arc
@@ -1981,23 +1488,13 @@ pub async fn create_shared_kernel_in(
         )));
     }
 
-    // Wire the kernel into the broker so HookBody::Kaish can construct
-    // an EmbeddedKaish at fire time. Stored as Weak; setter must be called
-    // after the kernel is wrapped in Arc (here) but before any kaish hook
-    // can fire.
+    // Wire Weak<Kernel> into broker for HookBody::Kaish after Arc wrapping.
     kernel_arc.broker().set_kernel(&kernel_arc).await;
 
-    // Recover contexts: KernelDb is the primary source, with BlockStore discovery as fallback.
     let all_contexts: Vec<ContextRow> = {
         let db = kernel_db_arc.lock();
 
-        // Step 1: Discover Conversation documents and make sure KernelDb has a
-        // row for each. Only conversations are contexts — code/config/text docs
-        // are internal. `bootstrap_discovered_context` decides "already known"
-        // against the WHOLE contexts table, archived rows included: an archived
-        // context still owns its conversation document, and re-offering it is
-        // not a missing row (that check used to run against the ACTIVE set,
-        // which re-offered every archived context on every single restart).
+        // Ensure every BlockStore conversation document has a KernelDb row.
         let block_store_ids: Vec<ContextId> =
             documents.list_ids_by_kind(kaijutsu_types::DocKind::Conversation);
         for &bs_ctx_id in &block_store_ids {
@@ -2011,11 +1508,6 @@ pub async fn create_shared_kernel_in(
                     bs_ctx_id.short(),
                     if archived { "archived" } else { "live" },
                 ),
-                // A discovered conversation we could not persist would come up
-                // invisible to every context surface while its blocks stay live
-                // in the BlockStore — two stores disagreeing about what exists.
-                // Same stance as the context read below: refuse to start rather
-                // than warn and carry on with a store we know is divergent.
                 Err(e) => {
                     return Err(capnp::Error::failed(format!(
                         "Failed to bootstrap context {} into KernelDb: {}",
@@ -2026,15 +1518,11 @@ pub async fn create_shared_kernel_in(
             }
         }
 
-        // Step 2: Read the active contexts to recover (lock dropped after this
-        // block). A failure here means we cannot know which contexts should be
-        // recovered — refuse to start rather than silently coming up with zero.
         db.list_active_contexts().map_err(|e| {
             capnp::Error::failed(format!("Failed to read contexts from KernelDb: {}", e))
         })?
-    }; // db lock dropped here — safe to await below
+    }; // db lock dropped before DriftRouter / awaits below
 
-    // Register recovered contexts into DriftRouter
     if !all_contexts.is_empty() {
         let mut drift = kernel_arc.drift().write();
         let mut recovered = 0usize;
@@ -2065,26 +1553,7 @@ pub async fn create_shared_kernel_in(
         );
     }
 
-    // Re-adopt the persisted lost+found sink (docs/drifting-dead-letters.md,
-    // slice 1) so a later dead letter reuses it instead of minting a
-    // duplicate. One registry lookup replaces scanning recovered rows for
-    // the old magic label. `all_contexts` above came from
-    // `list_active_contexts()`, so an ARCHIVED lost+found (e.g. the outgoing
-    // half of a rotation) was never registered into the router — if the
-    // registry still names it, that's a real anomaly, not something to
-    // silently proceed past: warn loudly (the kernel can still start; drift
-    // flush will just fail until this is resolved) rather than adopt a
-    // handle that points at nothing.
-    //
-    // Bound to a `let` before the `match` on purpose: a scrutinee expression's
-    // temporaries live for the whole match body, so matching directly on
-    // `kernel_db_arc.lock()....` would hold the KernelDb mutex across the
-    // `drift().write()` below. Every other path in this subsystem takes the
-    // DB lock and releases it before touching the router (see
-    // `KjDispatcher::ensure_lost_found_context`), so that would be the one
-    // site establishing a db→drift hold — a lock-order inversion waiting for
-    // a second thread. Cold start is single-threaded today, which is exactly
-    // why it would go unnoticed until it didn't.
+    // Re-adopt persisted lost+found sink; bind outside match so KernelDb lock drops before drift().write().
     let lost_found = kernel_db_arc.lock().well_known_context(WellKnownRole::LostFound);
     match lost_found {
         Ok(Some(id)) => {
@@ -2106,18 +1575,13 @@ pub async fn create_shared_kernel_in(
         }
     }
 
-    // Execution recovery has already settled retained results and receipts.
-    // Retire remaining unresolved asks before closing receiptless writers;
-    // no model or tool from the previous process can resume. Any failure
-    // refuses startup so an incomplete recovery cannot admit new writers.
+    // Retire unresolved asks and interrupted blocks from the previous process.
     let abandoned = kernel_db_arc.lock().abandon_unresolved_asks_on_restart(
         "the kernel restarted before this was answered; this ask cannot authorize further work",
     ).map_err(|error| capnp::Error::failed(format!("Cannot retire interrupted approvals: {error}")))?;
     if abandoned > 0 {
         log::info!("retired {abandoned} unresolved approval ask(s) after restart; source will not be retried");
     }
-    // A drift into the console that lost its ask, or whose ask closed unanswered,
-    // would stay held forever; it is dismissed and kept in the log.
     let dismissed = kaijutsu_kernel::kj::drift::reconcile_root_held_drifts(&kernel_arc)
         .map_err(|error| capnp::Error::failed(format!("Cannot reconcile the console's held drifts: {error}")))?;
     if dismissed > 0 {
@@ -2130,25 +1594,8 @@ pub async fn create_shared_kernel_in(
         log::info!("closed {swept_blocks} block(s) left Running or Waiting by interrupted writers");
     }
 
-    // Re-adopt the persisted drift queue and rebuild the cursor from it
-    // (docs/drifting-dead-letters.md, slice 3). **Adopt-only, never mint** —
-    // exactly like the lost+found arm above, and for the same reason: a
-    // brand-new kernel has never drifted, so minting the queue context here
-    // would put an infrastructure context in `list_active_contexts` before
-    // anything needed it. That is visible to `kj context list`, to the ring
-    // rank, and to an ACP client's session list. Minting stays lazy, on the
-    // first `stage` that needs somewhere durable to put an item
-    // (`KjDispatcher::ensure_drift_queue_persistence`, mirroring
-    // `ensure_lost_found_context`).
-    //
-    // Ordering matters within this arm: attach, THEN rehydrate.
-    // `rehydrate_from_block_log` REPLACES the cursor wholesale rather than
-    // merging, which is correct for exactly this cold-start call and wrong
-    // anywhere else.
-    //
-    // Bound to a `let` before the `match` for the same lock-ordering reason
-    // the lost+found lookup above documents: matching directly on the guard
-    // would hold the KernelDb mutex across `drift().write()`.
+    // Re-adopt persisted drift queue (adopt-only; lazy-minted on first stage).
+    // Must attach before rehydrate_from_block_log; bind outside match for db->drift lock order.
     let drift_queue = kernel_db_arc.lock().well_known_context(WellKnownRole::DriftQueue);
     match drift_queue {
         Ok(Some(queue_ctx)) => {
@@ -2161,10 +1608,6 @@ pub async fn create_shared_kernel_in(
                     drift.staged_len(),
                     drift.dead_letters().len(),
                 ),
-                // Loud and non-fatal, matching the lost+found arm: a kernel
-                // that cannot rebuild its drift cursor is still worth
-                // starting, but nobody should have to infer the loss from
-                // later symptoms.
                 Err(e) => log::warn!(
                     "drift queue attached to context {} but rehydrate failed — prior staged \
                      items and dead letters are NOT recovered this boot: {}",
@@ -2173,8 +1616,6 @@ pub async fn create_shared_kernel_in(
                 ),
             }
         }
-        // No row yet: nothing has ever drifted on this kernel, so there is
-        // nothing to recover and nothing to mint. The first stage attaches.
         Ok(None) => {}
         Err(e) => {
             log::warn!(
@@ -2185,26 +1626,9 @@ pub async fn create_shared_kernel_in(
         }
     }
 
-    // Initialize LLM registry + embedding config from the kernel DB.
     let embedding_config = initialize_kernel_models(&kernel_arc, &kernel_db_arc).await;
 
-    // External MCP servers (mcp.toml — kaibo, bevy_brp, …) are deliberately
-    // NOT started here. Spawning real subprocesses is a property of
-    // *serving*, not of *constructing a kernel*, and this function is what
-    // every kernel-booting test calls. Starting them here made `cargo test`
-    // spawn a real kaibo, which opens the shared state DB at
-    // `~/.local/state/kaibo/state.db` — a test suite reaching into a sibling
-    // project's live state, and a hard dependency on that project's build
-    // artifact existing. `SshServer::run_on_listener` calls
-    // [`start_external_mcp_servers`] immediately after this returns; a test
-    // that wants the reconcile calls it explicitly
-    // (`kaijutsu-server/tests/mcp_boot.rs`).
-
-    // Create kj dispatcher — shared across all connections. Takes the SAME
-    // `roster_store` the /run/roster mount above uses (`new_with_roster`),
-    // not a freshly constructed one. (Cloned, not moved, because the periodic
-    // refresh loop spawned below needs that same third handle — all three are
-    // one store, which is the whole point of `new_with_roster`.)
+    // External MCP servers start in SshServer::run_on_listener (not here, so tests don't spawn them).
     let kj_dispatcher = Arc::new(kaijutsu_kernel::KjDispatcher::new_with_roster(
         kernel_arc.drift().clone(),
         documents.clone(),
@@ -2212,23 +1636,15 @@ pub async fn create_shared_kernel_in(
         kernel_arc.clone(),
         roster_store.clone(),
     ));
-    // Stash a Weak<Self> on the dispatcher so internal paths (rc
-    // lifecycle, kaish hook bodies) can construct KjBuiltin without
-    // threading an Arc through every method.
     kj_dispatcher.set_self_arc();
-    // Wire the dispatcher into the broker so HookBody::Kaish can
-    // register `kj` as a tool inside hook kaish sessions.
     kernel_arc
         .broker()
         .set_kj_dispatcher(&kj_dispatcher)
         .await;
 
-    // Kernel-lifetime task cancellation; see `SharedKernelState::shutdown`.
     let shutdown = CancellationToken::new();
 
-    // The semantic index attaches when the embedding service answers, never
-    // at boot: an unreachable service would otherwise hold every client for
-    // its connect timeout. Search reports "unavailable" until it arrives.
+    // Connect semantic index asynchronously so slow/absent embedding services don't stall boot.
     if let Some(emb_config) = embedding_config {
         let (dispatcher, documents, flows, data_dir, stop) = (
             kj_dispatcher.clone(), documents.clone(), block_flows_for_index.clone(),
@@ -2250,22 +1666,8 @@ pub async fn create_shared_kernel_in(
         );
     }
 
-    // Drive the roster's scheduled-periodic reconcile (`roster_sources`
-    // module doc). Spawned here rather than left to the read surfaces
-    // because `kj/roster.rs`'s `ensure_refreshed` only self-heals the boot
-    // rule *on a read* — without this loop, staleness between reads grows
-    // unbounded past the ~10s design target, and `/run/roster` would report
-    // presence that stopped being true whenever nobody happened to be
-    // looking.
-    //
-    // `tokio::time::interval` fires its first tick immediately, so this also
-    // satisfies the boot rule proactively: the first `refresh_once` lands at
-    // spawn time, not one interval later. `ensure_refreshed` stays as the
-    // belt-and-braces path for a read that beats this task to the DB.
-    //
-    // Scheduled-periodic, never chase-the-clock — `MissedTickBehavior::Delay`
-    // is set inside `spawn_periodic_refresh`, so a slow refresh delays the
-    // next tick rather than queuing a burst to "catch up" (CLAUDE.md "Time").
+    // Scheduled-periodic roster reconcile (`docs/time.md`); MissedTickBehavior::Delay
+    // is set inside `spawn_periodic_refresh`.
     let roster_refresh = kaijutsu_kernel::roster_sources::spawn_periodic_refresh(
         kernel_arc.clone(),
         kernel_db_arc.clone(),
@@ -2273,8 +1675,6 @@ pub async fn create_shared_kernel_in(
         kaijutsu_kernel::roster_sources::DEFAULT_REFRESH_INTERVAL,
         shutdown.clone(),
     );
-    // The loop only ends via `shutdown` (fired in `Drop`), so nothing joins
-    // this handle; dropping it detaches the task, which is what we want.
     drop(roster_refresh);
 
     let shared = SharedKernelState {
@@ -2292,8 +1692,6 @@ pub async fn create_shared_kernel_in(
 
     shared.kj_dispatcher.warn_unaddressable_backends();
 
-    // Each live root character has a root context: type `root`, labeled
-    // with its name, played by it. Create any that are missing.
     let created = shared
         .kj_dispatcher
         .ensure_root_contexts(PrincipalId::system())
@@ -2306,11 +1704,8 @@ pub async fn create_shared_kernel_in(
     Ok(Arc::new(shared))
 }
 
-// ============================================================================
-// World Implementation
-// ============================================================================
+// --- World Implementation ---
 
-/// World capability implementation
 pub struct WorldImpl {
     registry: Arc<ServerRegistry>,
     connection: Rc<RefCell<ConnectionState>>,
@@ -2332,18 +1727,10 @@ impl world::Server for WorldImpl {
         mut results: world::WhoamiResults,
     ) -> Promise<(), capnp::Error> {
         let conn = self.connection.borrow();
-        // One name, one source: the character sheet, through the same
-        // resolver every other name read uses (`docs/character.md`,
-        // "`auth.db` is a keyring"). The wire still carries `username` and
-        // `displayName` separately — a client can't round-trip per block —
-        // so both get the same resolved name.
         let name = self.registry.kernel.kernel_db.lock().name_for(conn.principal);
         let mut identity = results.get().init_identity();
         identity.set_username(&name);
         identity.set_display_name(&name);
-        // principalId @2 exists on the wire but was never populated — the
-        // canonical principal-population gap. The server is authoritative for
-        // the connection's identity, so stamp it from conn.principal here.
         identity.set_principal_id(conn.principal.as_bytes());
         Promise::ok(())
     }
@@ -2371,11 +1758,7 @@ impl world::Server for WorldImpl {
         let params_reader = pry!(params.get());
         let _span = tracing::info_span!("rpc", method = "bind_kernel").entered();
 
-        // Wire-version handshake: refuse a mismatched client at connect,
-        // loudly, before it can do anything half-working. A client that
-        // predates this field sends capnp's UInt32 default (0), which is
-        // below any real version and is exactly the case we want refused.
-        // See kaijutsu_types::WIRE_VERSION for the flag-day rule.
+        // Refuse mismatched wire versions early (predating clients send capnp default 0).
         let client_wire_version = params_reader.get_wire_version();
         if client_wire_version != kaijutsu_types::WIRE_VERSION {
             let msg = kaijutsu_types::wire_version_mismatch_message(
@@ -2399,9 +1782,7 @@ impl world::Server for WorldImpl {
     }
 }
 
-// ============================================================================
-// Kernel Implementation
-// ============================================================================
+// --- Kernel Implementation ---
 
 struct KernelImpl {
     kernel: SharedKernel,
@@ -2417,18 +1798,8 @@ impl KernelImpl {
     }
 }
 
-/// Fill a `ContextHandleInfo` builder directly from a durable `ContextRow` —
-/// the DB-driven counterpart to `list_contexts`' per-row wire-writing above,
-/// which instead starts from a live `ContextHandle` (registry) and only
-/// *supplements* with `ContextRow` fields. Used by `resolve_context_label`,
-/// where there is no registry entry to start from (that's the whole point —
-/// see the capnp doc comment on `resolveContextLabel`). Deliberately leaves
-/// registry/runtime-only fields (`traceId`, `liveStatus`, `trackId`,
-/// synthesis keywords/preview, usage/background-process summaries) at their
-/// wire defaults: honest absence, not fabricated from data this path never
-/// had. `cwd` is an exception — it is durable (`context_shell`, not
-/// registry-only), so the caller reads it alongside the `ContextRow` and
-/// passes it in here rather than leaving it at the wire default.
+/// Fill `ContextHandleInfo` from a durable `ContextRow` (leaving runtime-only
+/// fields at wire defaults; `cwd` is durable so it's passed in separately).
 fn write_context_row_to_handle_info(
     mut info: context_handle_info::Builder<'_>,
     row: &ContextRow,
@@ -2914,9 +2285,7 @@ impl kernel::Server for KernelImpl {
         )
     }
 
-    // =========================================================================
-    // Block-based operations
-    // =========================================================================
+    // --- Block-based operations ---
 
     fn subscribe_blocks(
         self: Rc<Self>,
@@ -2926,11 +2295,7 @@ impl kernel::Server for KernelImpl {
         let _span = tracing::info_span!("rpc", method = "subscribe_blocks").entered();
         let callback = pry!(pry!(params.get()).get_callback());
 
-        // The same callback the FlowBus bridge pushes events at is the one the
-        // kernel calls BACK for a MIDI exchange (`docs/midi-next.md` "SysEx:
-        // the exchange pattern"). Registered here — where a client first
-        // proves it is holding a sink callback — and keyed by this
-        // connection's SessionId, the same key presence attribution uses.
+        // Register this callback for kernel-initiated MIDI SysEx exchanges.
         {
             let registry = self.kernel.kernel.midi_exchange().clone();
             let connection = {
@@ -2945,12 +2310,6 @@ impl kernel::Server for KernelImpl {
         {
             let block_flows = self.kernel.kernel.block_flows().clone();
             let kernel_id = self.kernel.id;
-            // Connection-lifetime cancellation. Cleared on ConnectionState
-            // Drop, so the bridge unwinds when the RPC system tears down (even
-            // mid-callback). `disconnect` is the other direction: the bridge
-            // fires it to take the whole connection down when this subscriber
-            // falls behind, which is what makes the client reconnect and
-            // resync.
             let (conn_cancel, disconnect) = {
                 let conn = self.connection.borrow();
                 (conn.cancel_token(), conn.disconnect_token())
@@ -2974,12 +2333,7 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
-    /// Subscribe to one context's change feed (docs/change-feed.md).
-    ///
-    /// The replacement for `subscribe_blocks`, which forwards thirteen methods
-    /// and two flavors of raw block operations. Here the client receives
-    /// classified domain facts in ordered batches with the version they bring
-    /// it to, and never links the text engine.
+    /// Subscribe to one context's ordered change feed.
     fn subscribe_context(
         self: Rc<Self>,
         params: kernel::SubscribeContextParams,
@@ -3022,11 +2376,7 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
-    // ── In-app editor sessions (the vi builtin; see docs/vi.md) ────────
-    // Thin wire wrappers over the kernel's `editor_*` primitives. Session ids
-    // are global; the path resolves the owning kernel block. Edits mirror onto
-    // that block — rc/config permission errors surface here loudly.
-
+    // In-app editor sessions (vi builtin)
     fn editor_open(
         self: Rc<Self>,
         params: kernel::EditorOpenParams,
@@ -3069,8 +2419,7 @@ impl kernel::Server for KernelImpl {
                     Ok(reply) => {
                         let mut out = results.get();
                         set_editor_state(out.reborrow().init_state(), session_id, &reply.state);
-                        // Set only when the keys yanked; only this reply
-                        // carries it, never the push to a session's watchers.
+                        // Only this reply carries yank text, not watcher pushes.
                         if let Some(yank) = &reply.yank {
                             let mut wire = out.init_yank();
                             wire.set_text(&yank.text);
@@ -3085,9 +2434,7 @@ impl kernel::Server for KernelImpl {
         )
     }
 
-    /// Paste target: inserts text at the session's cursor rather than
-    /// forwarding it as `editorKeys` notation, which cannot carry a literal
-    /// `<` (`docs/vi.md`). Synchronous — an insert never awaits a fetch.
+    /// Synchronous text paste at the session cursor (bypasses `editorKeys` notation).
     fn editor_insert(
         self: Rc<Self>,
         params: kernel::EditorInsertParams,
@@ -3224,9 +2571,6 @@ impl kernel::Server for KernelImpl {
         )
     }
 
-    /// Push channel: forward `EditorFlow` events to the subscriber's callback.
-    /// Mirrors `subscribe_blocks` — a per-connection bridge task with the same
-    /// cancellation + callback-timeout + health-reaping discipline.
     fn subscribe_editor(
         self: Rc<Self>,
         params: kernel::SubscribeEditorParams,
@@ -3257,12 +2601,6 @@ impl kernel::Server for KernelImpl {
                         Some(ev) = sub.recv_event() => {
                             let msg = match ev {
                                 kaijutsu_kernel::flows::FlowRecv::Message(m) => m,
-                                // Same doctrine as the block bridge: a
-                                // subscriber that cannot keep up is cut off, not
-                                // handed a stream with a hole in it. Editor state
-                                // is a full snapshot per event, so a gap here
-                                // means a renderer silently showing a stale
-                                // buffer — exactly what we refuse to ship.
                                 kaijutsu_kernel::flows::FlowRecv::Terminated(info) => {
                                     tracing::error!(
                                         kernel = %kernel_id,
@@ -3286,9 +2624,7 @@ impl kernel::Server for KernelImpl {
                                     req.get().set_session_id(session_id);
                                     await_editor_callback(req.send().promise, CALLBACK_TIMEOUT, kernel_id).await
                                 }
-                                // A register write goes only to connections of
-                                // the player whose registers took it, and never
-                                // back to the connection that sent it.
+                                // Register writes go only to other connections of the same principal.
                                 EditorFlow::RegisterWrite { principal, origin, .. }
                                     if principal != conn_principal || origin == Some(conn_session) =>
                                 {
@@ -3321,32 +2657,15 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
-    /// Push channel: bridges the kernel's `TurnFlow` bus onto the client's
-    /// `TurnEvents` callback — the wire half of turn lifecycle.
+    /// Forward `TurnFlow` lifecycle events to the subscriber's `TurnEvents` callback.
     ///
-    /// Same shape as `subscribe_editor` (FlowBus subscribe → spawn_local bridge
-    /// → per-callback timeout → health reaping), and kernel-wide for the same
-    /// reason: the event names its own context, so one subscription serves a
-    /// client watching many.
-    ///
-    /// Subscribes to all three `TurnFlow` topics. `turn.completed`/`turn.failed`
-    /// are the outcome and a dropped one is CRITICAL, so `FlowRecv::Terminated`
-    /// disconnects the client to force a resync. `turn.requested` only feeds
-    /// `onTurnStarted` — an early heads-up so a client can widen its block
-    /// subscription before the turn writes anything. A dropped one still
-    /// costs something real: a client that never widens sees none of that
-    /// turn's blocks pushed, and has to read them back from the kernel. It
-    /// does not cost the outcome, which arrives on its own push. Recoverable
-    /// by reading, so its `Terminated` case logs and keeps the connection
-    /// rather than disconnecting.
+    /// Outcome topics (`turn.completed` / `turn.failed`) disconnect on overflow so the
+    /// client resyncs; `turn.requested` logs and continues since the turn outcome still lands.
     fn subscribe_turn_events(
         self: Rc<Self>,
         params: kernel::SubscribeTurnEventsParams,
         _results: kernel::SubscribeTurnEventsResults,
     ) -> Promise<(), capnp::Error> {
-        // Turn/LLM-adjacent spans are 100%-sampled (docs/telemetry.md), unlike
-        // the 10% default for `rpc`: a turn is rare, expensive, and the thing we
-        // most need a complete trace of.
         let _span = tracing::info_span!("rpc", method = "subscribe_turn_events").entered();
         let callback = pry!(pry!(params.get()).get_callback());
         {
@@ -3358,14 +2677,7 @@ impl kernel::Server for KernelImpl {
             };
 
             tokio::task::spawn_local(async move {
-                // Three subscriptions, three independent queues. Turn outcomes
-                // are rare and CRITICAL — a dropped `Completed` is what left an
-                // ACP prompt promise unresolved forever on 2026-08-05 — and the
-                // per-subscription queues mean bulk block/text pressure cannot
-                // evict, delay, or terminate them: those ride a different bus
-                // entirely. `requested` is not in that class (see its arm
-                // below) but still gets its own queue so it can't starve or be
-                // starved by the outcome subscriptions.
+                // Separate subscriptions isolate critical turn outcomes from `requested` bursts.
                 let mut completed = turn_flows.subscribe("turn.completed");
                 let mut failed = turn_flows.subscribe("turn.failed");
                 let mut requested = turn_flows.subscribe("turn.requested");
@@ -3418,11 +2730,6 @@ impl kernel::Server for KernelImpl {
                                         p.set_principal_id(principal_id.as_bytes());
                                         p.set_stop_reason(stop_reason_to_capnp(reason));
                                         p.set_origin(turn_origin_to_capnp(origin));
-                                        // `hasOutputBlock` is the honest signal
-                                        // for "the turn wrote no text" — the id
-                                        // slot stays zeroed and the client is
-                                        // told not to read it, rather than
-                                        // shipping a plausible-looking nil id.
                                         p.set_has_output_block(output_block_id.is_some());
                                         if let Some(id) = output_block_id {
                                             let mut b = p.init_output_block_id();
@@ -3432,9 +2739,6 @@ impl kernel::Server for KernelImpl {
                                     drop(_enter);
                                     await_editor_callback(req.send().promise, CALLBACK_TIMEOUT, kernel_id).await
                                 }
-                                // A wildcard-free bus subscription still delivers
-                                // only its own topic; anything else here is a bug
-                                // in the bus, not something to paper over.
                                 other => {
                                     log::error!(
                                         "turn.completed subscription delivered {}: bus routing bug",
@@ -3498,15 +2802,7 @@ impl kernel::Server for KernelImpl {
                         Some(ev) = requested.recv_event() => {
                             let msg = match ev {
                                 kaijutsu_kernel::flows::FlowRecv::Message(m) => m,
-                                // Unlike `completed`/`failed`, a dropped
-                                // `Requested` does not lose the outcome —
-                                // that arrives on its own push. It costs the
-                                // early widen-my-subscription signal, so a
-                                // client that misses it gets none of that
-                                // turn's blocks pushed and has to read them
-                                // back from the kernel. Recoverable by
-                                // reading, so log and keep the connection
-                                // rather than disconnecting.
+                                // Recoverable by reading; log and keep the connection.
                                 kaijutsu_kernel::flows::FlowRecv::Terminated(info) => {
                                     tracing::warn!(
                                         kernel = %kernel_id,
@@ -3564,17 +2860,7 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
-    /// Push channel: server-ticked timer streams `VfsActivityEvents` digests
-    /// to the subscriber (Lane K, FSN slice-1, `docs/scenes/vfs.md`). Unlike
-    /// `subscribe_editor`/`subscribe_blocks` this is NOT a FlowBus bridge —
-    /// there is no event to react to, only a per-connection interval timer
-    /// calling `MountTable::activity_digest` (pure) and, on send success,
-    /// `ActivityCursor::commit`. Same cancellation + callback-timeout +
-    /// health-reaping discipline as the FlowBus bridges above, reusing
-    /// `await_editor_callback`/`SubscriberHealth` (both generic over the
-    /// callback's payload, despite the "editor" name on the former). No
-    /// fat-stack thread: this never re-enters kaish/rc, just a timer tick and
-    /// a capnp call.
+    /// Server-ticked timer streaming `VfsActivityEvents` digests to the subscriber.
     fn subscribe_vfs_activity(
         self: Rc<Self>,
         params: kernel::SubscribeVfsActivityParams,
@@ -3583,9 +2869,6 @@ impl kernel::Server for KernelImpl {
         let _span = tracing::info_span!("rpc", method = "subscribe_vfs_activity").entered();
         let p = pry!(params.get());
         let callback = pry!(p.get_callback());
-        // 0 requests the server default; anything below the floor is clamped
-        // up rather than rejected — a client asking for a tighter interval
-        // than we're willing to serve still gets a working subscription.
         let requested_ms = p.get_interval_ms();
         let interval_ms = if requested_ms == 0 {
             VFS_ACTIVITY_DEFAULT_INTERVAL_MS
@@ -3616,12 +2899,6 @@ impl kernel::Server for KernelImpl {
                         break;
                     }
                     _ = ticker.tick() => {
-                        // Quiet tick: this subscriber's cursor is fully caught
-                        // up — nothing new anywhere AND no stragglers pending
-                        // from an earlier capped digest (a truncated commit
-                        // holds the cursor's epoch back so the drain continues
-                        // across quiet ticks; see ActivityCursor::commit). No
-                        // callback, no health accounting — nothing to fail at.
                         let Some(digest) = vfs.activity_digest(&cursor, VFS_ACTIVITY_DIGEST_MAX_ENTRIES) else {
                             continue;
                         };
@@ -3639,10 +2916,7 @@ impl kernel::Server for KernelImpl {
                         req.get().set_global_total(digest.global_total);
 
                         let success = await_editor_callback(req.send().promise, CALLBACK_TIMEOUT, kernel_id).await;
-                        // Commit ONLY on a successful send — a failed send
-                        // must be recomputed identically next tick, never
-                        // silently marked delivered (see activity.rs's
-                        // two-phase diff/commit doc).
+                        // Commit cursor only after delivery succeeds.
                         if success {
                             cursor.commit(&digest);
                         }
@@ -3664,9 +2938,7 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
-    // =========================================================================
-    // LLM operations
-    // =========================================================================
+    // --- LLM operations ---
 
     fn prompt(
         self: Rc<Self>,
@@ -3708,9 +2980,7 @@ impl kernel::Server for KernelImpl {
         )
     }
 
-    // =========================================================================
-    // Context operations
-    // =========================================================================
+    // --- Context operations ---
 
     fn list_contexts(
         self: Rc<Self>,
@@ -3727,13 +2997,8 @@ impl kernel::Server for KernelImpl {
         let span = extract_rpc_trace(pry!(params.get()).get_trace(), "list_contexts");
         Promise::from_future(
             async move {
-                // The contexts listed are the drift router's, the runtime
-                // authority for live state; it holds archived contexts too.
                 let contexts: Vec<kaijutsu_kernel::ContextHandle> =
                     kernel_arc.drift().read().list_contexts().into_iter().cloned().collect();
-                // Build KernelDb lookup for fork_kind + archived_at (fields not
-                // on DriftRouter). A read failure fails the listing rather than
-                // list every context with no metadata.
                 let db_map: HashMap<ContextId, ContextRow> = kernel_db_arc
                     .lock()
                     .list_all_contexts()
@@ -3741,19 +3006,11 @@ impl kernel::Server for KernelImpl {
                     .into_iter()
                     .map(|r| (r.context_id, r))
                     .collect();
-                // Context → what it is, from its performer and the character
-                // pointers (one query for the listed contexts). Clients decide
-                // from these facts; a read failure fails the listing rather
-                // than show a person's context as a model's.
                 let listed: Vec<ContextId> = contexts.iter().map(|ctx| ctx.id).collect();
                 let facts_by_ctx: HashMap<ContextId, kaijutsu_kernel::kernel_db::ContextFacts> = kernel_db_arc
                     .lock()
                     .context_facts_for(&listed)
                     .map_err(|e| capnp::Error::failed(format!("list_contexts: context facts unreadable: {e}")))?;
-                // Context → track binding (one query for the whole kernel). The
-                // attachments table is transactional on attach/detach, so —
-                // unlike the playhead — the persisted rows ARE current. A
-                // context attaches to at most one track (docs/tracks.md).
                 let track_of: HashMap<ContextId, String> = {
                     let db = kernel_db_arc.lock();
                     match db.list_all_attachments() {
@@ -3765,9 +3022,6 @@ impl kernel::Server for KernelImpl {
                     }
                 };
 
-                // Context → the model its binding gives its type, and the character
-                // the binding was written from. Resolved ONCE for the whole
-                // listing, never per row, from the binding and nothing else.
                 let bound_by_ctx: HashMap<ContextId, kaijutsu_kernel::ContextModelLookup> = {
                     let db = kernel_db_arc.lock();
                     let mut bound = HashMap::with_capacity(db_map.len());
@@ -3782,10 +3036,6 @@ impl kernel::Server for KernelImpl {
                     bound
                 };
 
-                // Context → last-call usage snapshot (one query for the whole
-                // kernel, same shape as db_map/track_of above). Absent for a
-                // context that has never completed an LLM call — honest
-                // absence, not a fabricated zero (see `ContextUsageRow`).
                 let usage_map: HashMap<ContextId, ContextUsageRow> = {
                     let db = kernel_db_arc.lock();
                     match db.list_all_context_usage() {
@@ -3793,11 +3043,6 @@ impl kernel::Server for KernelImpl {
                         Err(_) => HashMap::new(),
                     }
                 };
-                // Context → what its turns have cost, each turn priced by the
-                // price in force when it started (`kj price`). One query for
-                // the whole kernel. A read failure is logged and leaves every
-                // cost absent, which the client shows as no figure rather than
-                // a wrong one.
                 let cost_map: HashMap<ContextId, kaijutsu_kernel::pricing::ContextCost> = {
                     use kaijutsu_kernel::pricing::InputStyle;
                     let styles: HashMap<String, InputStyle> = kernel_arc
@@ -3817,11 +3062,6 @@ impl kernel::Server for KernelImpl {
                         }
                     }
                 };
-                // Background-process ambient state — one query for the whole
-                // kernel (same batching convention as usage_map/track_of
-                // above). A context absent from the map has no background
-                // history at all; `resolve_background_wire_fields` treats
-                // that identically to `BackgroundSummary::default()`.
                 let bg_by_ctx = kernel_arc.shell_operations().summary_by_context().map_err(capnp::Error::failed)?;
                 let hud_by_ctx = kaijutsu_kernel::hud::build_context_huds(&kernel_arc, &listed, &bound_by_ctx).await;
 
@@ -3831,7 +3071,7 @@ impl kernel::Server for KernelImpl {
                     let mut c = ctx_list.reborrow().get(i as u32);
                     c.set_id(ctx.id.as_bytes());
                     c.set_label(ctx.label.as_deref().unwrap_or(""));
-                    // Wire field is still named `parentId` — Rust side renamed to `forked_from`
+                    // Wire field is `parentId` for `forked_from`.
                     c.set_parent_id(
                         ctx.forked_from
                             .map(|p| *p.as_bytes())
@@ -3846,7 +3086,6 @@ impl kernel::Server for KernelImpl {
                     c.set_trace_id(&ctx.trace_id);
 
                     c.set_context_state(ctx.state.as_str());
-                    // A context with no row has no facts, and every fact stays false.
                     if let Some(facts) = facts_by_ctx.get(&ctx.id) {
                         set_context_facts(c.reborrow(), facts);
                     }
@@ -3854,44 +3093,25 @@ impl kernel::Server for KernelImpl {
                         set_context_hud(c.reborrow(), hud);
                     }
 
-                    // Supplement with KernelDb metadata
                     if let Some(row) = db_map.get(&ctx.id) {
                         c.set_fork_kind(row.fork_kind.as_ref().map(|fk| fk.as_str()).unwrap_or(""));
                         c.set_archived_at(row.archived_at.map(|ts| ts as u64).unwrap_or(0));
                         c.set_concluded_at(row.concluded_at.map(|ts| ts as u64).unwrap_or(0));
-                        // Stage 1 (time-well) kernel truth: last block-op
-                        // recency, stamped by BlockStore::journal_op via
-                        // KernelDb::touch_context_activity. 0 = never/unknown
-                        // (client normalizes 0 -> None, same sentinel as
-                        // concluded_at above).
                         c.set_last_activity_at(
                             row.last_activity_at.map(|ts| ts as u64).unwrap_or(0),
                         );
-                        // Time-well ring placement (docs/timewell.md). 0 = unset,
-                        // same sentinel convention as archived_at/concluded_at.
                         c.set_promoted_at(row.promoted_at.map(|ts| ts as u64).unwrap_or(0));
                         c.set_demoted_at(row.demoted_at.map(|ts| ts as u64).unwrap_or(0));
                         c.set_paused_at(row.paused_at.map(|ts| ts as u64).unwrap_or(0));
-                        // Advisory registering-client hostname (empty = unknown).
-                        // See `ContextHandleInfo.originHost`'s capnp doc comment.
                         c.set_origin_host(row.origin_host.as_deref().unwrap_or(""));
                     }
 
-                    // Include durable cwd in this snapshot; a failed read must
-                    // not masquerade as a context whose cwd is unset.
                     if let Some(cwd) = context_cwd(&kernel_state.kernel, ctx.id).map_err(capnp::Error::failed)? {
                         c.set_cwd(cwd.to_string_lossy().as_ref());
                     }
 
-                    // Context-window usage — the bottom-dock gauge's wire spine
-                    // (kaijutsu.capnp ContextHandleInfo doc comment). No usage
-                    // row = never completed an LLM call: honest sentinels,
-                    // never fabricated. `resolve_usage_wire_fields` is unit
-                    // tested directly (`context_usage_wire_tests` below) —
-                    // sentinel selection lives there, not re-derived here.
                     let usage = usage_map.get(&ctx.id);
-                    // The window belongs to the bound model: usage recorded on
-                    // another model has no window here.
+                    // Only report context_window when usage matches the currently bound model.
                     let window = usage.and_then(|u| match bound_by_ctx.get(&ctx.id) {
                         Some(kaijutsu_kernel::ContextModelLookup::Model(m))
                             if m.backend == u.provider && m.model == u.model => m.context_window,
@@ -3903,10 +3123,6 @@ impl kernel::Server for KernelImpl {
                     c.set_context_used_tokens(wire_used_tokens);
                     c.set_context_used_pct(wire_used_pct);
 
-                    // Cache health (docs/tui.md "Cache health") — same usage
-                    // row, the fields `resolve_usage_wire_fields` above
-                    // doesn't need. `resolve_cache_health_wire_fields` is
-                    // unit tested directly (`cache_health_wire_tests` below).
                     let (last_call_at, cache_read_tokens, cache_write_tokens, cache_ttl_secs, input_tokens) =
                         resolve_cache_health_wire_fields(usage);
                     c.set_last_call_at(last_call_at);
@@ -3921,10 +3137,6 @@ impl kernel::Server for KernelImpl {
                     c.set_cost_priced_calls(cost_priced_calls);
                     c.set_cost_unpriced_calls(cost_unpriced_calls);
 
-                    // Background-process ambient state — app visibility into
-                    // `shell_operations.rs` (kaijutsu.capnp ContextHandleInfo
-                    // doc comment). `resolve_background_wire_fields` is unit
-                    // tested directly (`background_wire_tests` below).
                     let bg_summary = bg_by_ctx.get(&ctx.id).cloned().unwrap_or_default();
                     let (bg_running, bg_oldest, bg_last_at, bg_last_status, bg_last_code) =
                         resolve_background_wire_fields(&bg_summary);
@@ -3934,7 +3146,6 @@ impl kernel::Server for KernelImpl {
                     c.set_background_last_finished_status(bg_last_status);
                     c.set_background_last_exit_code(bg_last_code);
 
-                    // Supplement with synthesis data (keywords + preview)
                     if let Some(ref idx) = semantic_index
                         && let Some(synth) = idx.synthesis_cache().get_any(ctx.id)
                     {
@@ -3944,11 +3155,6 @@ impl kernel::Server for KernelImpl {
                         for (j, kw) in kw_strs.iter().enumerate() {
                             kw_list.set(j as u32, kw);
                         }
-                        // Prefer the sentence-level gist (extractive, scored
-                        // across the top-K blocks) over the old 80-char
-                        // block-head preview; same wire field either way — no
-                        // schema change, just richer content for the well
-                        // card face's gist line.
                         if let Some(gist) = synth.gist.as_deref().filter(|g| !g.is_empty()) {
                             c.set_top_block_preview(gist);
                         } else if let Some((_, _, preview)) = synth.top_blocks.first() {
@@ -3956,15 +3162,9 @@ impl kernel::Server for KernelImpl {
                         }
                     }
 
-                    // Live activity for the time-well pulse (Running = working,
-                    // Error = last turn failed). Stage 1 (time-well): now an
-                    // O(1) cache read (`BlockStore::live_status`), bumped
-                    // incrementally by `journal_op` on every mutating block
-                    // op, instead of a per-poll full block scan + reduce.
                     let live = documents.live_status(ctx.id);
                     c.set_live_status(status_to_capnp(live));
 
-                    // Track binding (empty = unattached; TrackIds are never empty).
                     if let Some(track_id) = track_of.get(&ctx.id) {
                         c.set_track_id(track_id);
                     }
@@ -3976,13 +3176,7 @@ impl kernel::Server for KernelImpl {
         )
     }
 
-    /// Resolve a label straight against `KernelDb` — deliberately bypassing
-    /// the DriftRouter that `listContexts` reads. See the capnp doc comment
-    /// on `resolveContextLabel` for the full rationale (an indexed lookup
-    /// vs. a registry scan, and the one real registry gap — archived
-    /// contexts — this also happens to sidestep). `registerSession`'s
-    /// upsert/attach decision needs this durable truth before it decides
-    /// whether to attach, suffix, or create.
+    /// Resolve a label directly against `KernelDb` (including archived contexts).
     fn resolve_context_label(
         self: Rc<Self>,
         params: kernel::ResolveContextLabelParams,
@@ -4100,23 +3294,16 @@ impl kernel::Server for KernelImpl {
         )
     }
 
-    // =========================================================================
-    // MCP (legacy — removed in Phase 1 M5)
-    // =========================================================================
-
     fn list_mcp_servers(
         self: Rc<Self>,
         _params: kernel::ListMcpServersParams,
         mut results: kernel::ListMcpServersResults,
     ) -> Promise<(), capnp::Error> {
-        // Empty list — no servers registered until Phase 2.
         results.get().init_servers(0);
         Promise::ok(())
     }
 
-    // =========================================================================
-    // Shell execution (kaish REPL)
-    // =========================================================================
+    // --- Shell execution (kaish REPL) ---
 
     fn shell_execute(
         self: Rc<Self>,
@@ -4189,9 +3376,7 @@ impl kernel::Server for KernelImpl {
         )
     }
 
-    // =========================================================================
-    // Shell state (cwd, last result)
-    // =========================================================================
+    // --- Shell state (cwd, last result) ---
 
     fn get_cwd(
         self: Rc<Self>,
@@ -4488,14 +3673,7 @@ impl kernel::Server for KernelImpl {
                         out.set_latch_message("");
                         out.set_has_latch(false);
                     }
-                    // `KjResult::Ok`'s structured data, JSON-encoded — empty string
-                    // when the verb produced none. A `serde_json::Value` never
-                    // itself serializes to the empty string, so this is unambiguous
-                    // and no separate `hasData` bool is needed (see kaijutsu.capnp's
-                    // comment on `executeKj`). `serde_json::to_string` on a `Value`
-                    // we built ourselves cannot fail (its `Number` type structurally
-                    // excludes NaN/Infinity) — `expect` rather than a silent
-                    // fallback to empty string, which would corrupt "none".
+                    // Empty string when no structured data (serde_json::Value never serializes to "").
                     let data_json = executed.data.as_ref().map(|v| {
                         serde_json::to_string(v).expect("serde_json::Value always serializes")
                     }).unwrap_or_default();
@@ -4572,9 +3750,7 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
-    // =========================================================================
-    // MCP Resource Operations (legacy — removed in Phase 1 M5)
-    // =========================================================================
+    // --- MCP Resource Operations (legacy) ---
 
     fn list_mcp_resources(
         self: Rc<Self>,
@@ -4590,10 +3766,7 @@ impl kernel::Server for KernelImpl {
         params: kernel::SubscribeMcpResourcesParams,
         _results: kernel::SubscribeMcpResourcesResults,
     ) -> Promise<(), capnp::Error> {
-        // Accept the `instance` param for wire compatibility with the new
-        // client. No-op handler today (resource events not wired); when this
-        // gains a real bridge task it should plug into
-        // `subscription_registry` like `subscribe_blocks_filtered` does.
+        // No-op stub; accepts `instance` for wire compatibility.
         let _p = pry!(params.get());
         Promise::ok(())
     }
@@ -4605,9 +3778,6 @@ impl kernel::Server for KernelImpl {
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
         let callback = pry!(p.get_callback());
-        // `instance` is read for wire compatibility. Elicitation subscribers
-        // are stored in per-connection state, which is dropped when the
-        // connection tears down — no cross-connection dedupe needed.
         let _instance = pry!(pry!(p.get_instance()).to_str());
         self.connection
             .borrow_mut()
@@ -4615,8 +3785,7 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
-    /// Retired: HookAction::Ask now runs through the approval ledger
-    /// (docs/gate-resume.md) and announces via subscribeLedgerEvents.
+    /// Retired: HookAction::Ask now uses the approval ledger (`subscribeLedgerEvents`).
     fn retired93(
         self: Rc<Self>,
         _params: kernel::Retired93Params,
@@ -4625,27 +3794,8 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
-    /// Push channel: on each `LedgerFlow` change, sends the client every ask
-    /// that changed after its cursor (`approval_ledger::changes`), then moves
-    /// the cursor. The first push catches up from `sinceGeneration` at once,
-    /// so nothing committed between the client's `listAsks` and this call
-    /// is lost.
-    ///
-    /// Kernel-wide, same reasoning as `subscribe_turn_events`: a ledger
-    /// change can originate from any call path.
-    ///
-    /// - **Coalesce before reading.** Once a bus event arrives, hold
-    ///   `context_feed::FEED_BATCH_WINDOW` open and drain everything else
-    ///   ready, then read once. The read returns each ask in its latest
-    ///   state, so coalescing loses nothing.
-    /// - **A push with no asks is skipped.** A rule change bumps the
-    ///   generation without changing an ask; the cursor still moves.
-    /// - **A push that cannot be delivered drops the connection.** A failed
-    ///   read, a failed or timed-out callback, or a bus termination would
-    ///   otherwise leave the client folding from a gap it cannot see. The
-    ///   cursor moves only after a delivered push, and the connection is
-    ///   brought down so the client reconnects, lists, and resubscribes —
-    ///   the block bridge's rule (`kick_slow_subscriber`).
+    /// Forward `LedgerFlow` ask changes since `sinceGeneration` (coalescing across
+    /// `FEED_BATCH_WINDOW`); drops the connection on delivery failure so the client resyncs.
     fn subscribe_ledger_events(
         self: Rc<Self>,
         params: kernel::SubscribeLedgerEventsParams,
@@ -4743,9 +3893,7 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
-    // ========================================================================
-    // Peer Registry (drift navigation transport)
-    // ========================================================================
+    // --- Peer Registry ---
 
     fn attach_peer(
         self: Rc<Self>,
@@ -4760,9 +3908,7 @@ impl kernel::Server for KernelImpl {
             .unwrap_or("unknown")
             .to_owned();
 
-        // Stamp the peer's principal from the authoritative connection identity
-        // — never trusted from the client. The client-supplied `instance` is
-        // just a uniqueness token (no trust claim); empty keys the peer by nick.
+        // Principal comes from the authenticated connection, not the client request.
         let principal = self.connection.borrow().principal;
         let instance = config_reader
             .get_instance()
@@ -4770,8 +3916,6 @@ impl kernel::Server for KernelImpl {
             .and_then(|t| t.to_str().ok())
             .unwrap_or("")
             .to_owned();
-        // The key this peer is stored under — derived the same way the registry
-        // does, so the bridge task can self-detach exactly this entry.
         let detach_key = peer_key(&nick, &instance);
         let config = PeerConfig {
             nick: nick.clone(),
@@ -4779,39 +3923,22 @@ impl kernel::Server for KernelImpl {
             principal: Some(principal),
         };
 
-        // Extract optional PeerCommands callback for reverse invocation.
-        // get_commands() returns Err for null/missing capability pointers —
-        // this is the standard capnp pattern for optional capabilities.
         let commands_callback = params_reader.get_commands().ok();
 
         let kernel_arc = self.kernel.kernel.clone();
-        // Wake the bridge task when this connection drops (Drop fires
-        // conn_cancel), so it stops waiting on rx.recv() with a dead callback
-        // — the same idiom the FlowBus bridges use. The registry entry itself
-        // is detached by `ConnectionState::drop`, never by the task: the
-        // LocalSet that hosts the task is dropped as soon as the RPC session
-        // returns, so code after its loop never runs.
+        // `conn_cancel` wakes the bridge task on teardown; `ConnectionState::drop` detaches.
         let conn_cancel = self.connection.borrow().cancel_token();
         let connection = self.connection.clone();
 
         let span = tracing::info_span!("rpc", method = "attach_peer");
         Promise::from_future(
             async move {
-                // Create invoke channel if callback provided
                 let invoke_sender = if let Some(callback) = commands_callback {
                     let (tx, mut rx) = tokio::sync::mpsc::channel::<InvokeRequest>(32);
                     let nick_for_task = nick.clone();
-                    // Holding our own sender keeps `rx` open, so the task exits
-                    // on conn_cancel, not on a transient sender drop.
+                    // Keep `rx` open so the task exits on `conn_cancel`, not transient drops.
                     let keep_rx_open = tx.clone();
 
-                    // Bridge task: recv InvokeRequest from channel, call capnp callback.
-                    // Middle hop of the peer ladder — see
-                    // `kaijutsu_types::timeout::peer`. Bounded so a peer that
-                    // stops reading can't pin this task on the LocalSet, and
-                    // ordered so the client's own bound fires first.
-                    // (The old comment here claimed it "matches the
-                    // client-side bound (15s)" while reading 20s.)
                     const PEER_INVOKE_TIMEOUT: std::time::Duration =
                         kaijutsu_types::timeout::peer::SERVER_FORWARD;
                     tokio::task::spawn_local(async move {
@@ -4948,11 +4075,7 @@ impl kernel::Server for KernelImpl {
         )
     }
 
-    // ========================================================================
-    // Timeline Navigation
-    // ========================================================================
-
-    // forkFromVersion removed — consolidated to kj fork
+    // --- Timeline Navigation ---
 
     fn cherry_pick_block(
         self: Rc<Self>,
@@ -5100,9 +4223,7 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
-    // =========================================================================
-    // Config Methods
-    // =========================================================================
+    // --- Config Methods ---
 
     fn get_config(
         self: Rc<Self>,
@@ -5151,9 +4272,7 @@ impl kernel::Server for KernelImpl {
         )
     }
 
-    // ========================================================================
-    // Drift: Cross-Context Communication
-    // ========================================================================
+    // --- Drift ---
 
     fn get_context_id(
         self: Rc<Self>,
@@ -5230,18 +4349,7 @@ impl kernel::Server for KernelImpl {
         )
     }
 
-    // listAllContexts was removed — listContexts now reads from kernel's drift router
-
-    // Phase 5 D-54: get/setToolFilter and get/setContextToolFilter retired.
-    // Capnp ordinals 69/70/85/86 renamed to `...Removed` stubs; the
-    // generated trait's default `unimplemented` impls cover them.
-    // See `builtin.bindings` MCP tools for the replacement.
-
-    // forkFiltered removed — consolidated to kj fork
-
-    // =========================================================================
-    // Shell Variable Introspection
-    // =========================================================================
+    // --- Shell Variable Introspection ---
 
     fn get_shell_var(
         self: Rc<Self>,
@@ -5315,9 +4423,7 @@ impl kernel::Server for KernelImpl {
         let span = tracing::info_span!("rpc", method = "set_shell_var");
         Promise::from_future(
             async move {
-                // Durable, context-scoped write to L1. Structured values collapse
-                // to string (env is string-only) — the lossy half of the
-                // shell-var ⇄ env round-trip, accepted by design.
+                // Env is string-only; structured values collapse to string here.
                 let context_id = connection.borrow().require_context()?;
                 kernel
                     .kernel_db
@@ -5371,9 +4477,7 @@ impl kernel::Server for KernelImpl {
         )
     }
 
-    // ========================================================================
-    // Per-client durable view state (docs/shared-state.md "Retiring KV")
-    // ========================================================================
+    // --- Per-client durable view state ---
 
     fn set_last_context(
         self: Rc<Self>,
@@ -5396,15 +4500,8 @@ impl kernel::Server for KernelImpl {
                 .map_err(|e| capnp::Error::failed(format!("failed to persist client view: {}", e)))
         );
 
-        // Auto-promote on visit: the app calls this on every context switch,
-        // and a context with no explicit ring placement yet (never promoted,
-        // demoted, concluded, or archived) rides into ring 0 automatically.
-        // Explicit demotion/conclusion are sticky — only an explicit promote
-        // brings those back. Recording the visit is the primary contract of
-        // this RPC, so a failed auto-promote must never fail the call.
-        // The gap between the persist-view lock above and this second lock is
-        // TOCTOU-harmless: the row is re-read here (and again inside
-        // promote_context) before anything acts on it.
+        // Auto-promote unplaced contexts on visit; sticky demotion/conclusion/archive stay put.
+        // Recording the visit is primary, so auto-promote errors only log.
         {
             let db = self.kernel.kernel_db.lock();
             match db.get_context(context_id) {
@@ -5471,12 +4568,7 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
-    /// Enumerate every track's live state (docs/tracks.md; the time well's
-    /// Stage 3 wire slice). Answered by the beat scheduler from its in-memory
-    /// `TrackState` map — never the persisted row, whose playhead lags. An
-    /// unwired scheduler (embedded/test kernel) answers with an empty list
-    /// rather than an error: "no scheduler" and "no tracks" look the same to a
-    /// viewer, and the well should render either as simply trackless.
+    /// Enumerate live track state from the beat scheduler (empty if unwired).
     fn list_tracks(
         self: Rc<Self>,
         params: kernel::ListTracksParams,
@@ -5533,23 +4625,14 @@ impl kernel::Server for KernelImpl {
             None
         };
 
-        // Per-block DTE stores don't need compaction — each block's DTE
-        // is already minimal. This is intentionally a no-op; sync_generation
-        // stays 0. (The wire event this comment used to say to emit on
-        // reintroduction, `BlockFlow::SyncReset`, was deleted in the
-        // 2026-08-15 flag day — docs/change-feed.md: oplog compaction is
-        // server maintenance and a client holding materialized state is
-        // unaffected by it, so a revived compaction path would not need a
-        // client notification at all.)
+        // Per-block DTE stores are already minimal; no-op.
         let mut r = results.get();
         r.set_new_size(0);
         r.set_generation(0);
         Promise::ok(())
     }
 
-    // =========================================================================
-    // Input document operations (compose scratchpad)
-    // =========================================================================
+    // --- Input document operations (compose scratchpad) ---
 
     fn edit_input(
         self: Rc<Self>,
@@ -5576,9 +4659,7 @@ impl kernel::Server for KernelImpl {
         );
 
         let kernel = self.kernel.clone();
-        // A draft belongs to the principal who is typing it, and `editInput` can
-        // only ever reach the caller's own — the id is taken from the
-        // authenticated connection, never from the request.
+        // Draft ownership always comes from the authenticated connection.
         let principal_id = self.connection.borrow().principal;
         Promise::from_future(
             async move {
@@ -5641,10 +4722,7 @@ impl kernel::Server for KernelImpl {
             Ok(draft) => {
                 let mut r = results.get();
                 r.set_content(draft.as_ref().map(|d| d.content.as_str()).unwrap_or(""));
-                // `ops` is always empty: the draft is a block, and block text
-                // is a plain String — there is no oplog to project into it.
-                // The field stays on the wire until a later commit removes it
-                // from the schema.
+                // Legacy wire field; drafts are plain String blocks with no oplog.
                 r.set_ops(&[]);
                 r.set_version(documents.version(context_id).unwrap_or(0));
                 Promise::ok(())
@@ -5671,9 +4749,6 @@ impl kernel::Server for KernelImpl {
         );
         let is_shell = pry!(p.get_mode()) == InputMode::Shell;
 
-        // The player's edge of context at submit time — a null pointer when
-        // the client sends none (an older client, or one that cannot say).
-        // The kernel never guesses one.
         let edge = if p.has_edge() {
             let e = pry!(p.get_edge());
             let block = pry!(parse_block_id_from_reader(&pry!(e.get_block_id())));
@@ -5799,9 +4874,7 @@ impl kernel::Server for KernelImpl {
 
         log::info!("clear_input: context={}", context_id);
 
-        // Only ever the caller's own draft — the principal comes from the
-        // authenticated connection, so one player cannot discard another's
-        // half-typed message.
+        // Draft ownership always comes from the authenticated connection.
         let principal_id = self.connection.borrow().principal;
 
         match self.kernel.documents.clear_draft(context_id, principal_id) {
@@ -5975,8 +5048,7 @@ impl kernel::Server for KernelImpl {
             _ => {}
         }
 
-        // Blocks and version come from one guard — the atomicity the change
-        // feed's recovery protocol rests on (docs/change-feed.md rules 21-26).
+        // Blocks and version come from one guard for gap-recovery atomicity.
         let (blocks, version) = pry!(
             self.kernel
                 .documents
@@ -6057,13 +5129,7 @@ impl kernel::Server for KernelImpl {
         let p = pry!(params.get());
         let callback = pry!(p.get_callback());
 
-        // Client-supplied instance UUID. Together with the principal it forms
-        // the dedupe key — a reconnect from the same client (same instance)
-        // replaces the prior live subscription instead of stacking. Older
-        // clients that don't set it pass an empty string; those still benefit
-        // from dedupe per-principal but two distinct old clients of the same
-        // principal will trample each other. That's an acceptable degradation
-        // — the alternative (no dedupe for empty instance) leaks tasks again.
+        // Client-supplied instance UUID for per-(principal, instance) subscription dedupe.
         let instance = pry!(pry!(p.get_instance()).to_str()).to_owned();
 
         // Parse the BlockEventFilter from the capnp struct
@@ -6076,10 +5142,6 @@ impl kernel::Server for KernelImpl {
 
         let has_filter = filter.has_active_constraint();
 
-        // Which FlowBus topics to subscribe to, given the event_types filter.
-        // Must stay a superset of what `matches_filter` can pass — directives
-        // (RenderCue) always pass, so the narrow single-topic partition is only
-        // safe for a lone directive filter (see `filtered_subscribe_pattern`).
         let subscribe_pattern = filtered_subscribe_pattern(&filter.event_types);
 
         // Reverse direction on the same callback: see `subscribe_blocks`.
@@ -6110,9 +5172,6 @@ impl kernel::Server for KernelImpl {
             let dedupe_key = (principal_id, instance.clone());
             let wire_filter = if has_filter { Some(filter) } else { None };
 
-            // Minted before the task is spawned so the task can carry its own
-            // identity for the cleanup guard below — see `SubscriptionEntry::
-            // generation`.
             let generation = next_subscription_generation();
             let cleanup_guard = SubscriptionCleanupGuard {
                 registry: registry.clone(),
@@ -6121,10 +5180,7 @@ impl kernel::Server for KernelImpl {
             };
 
             let task = tokio::task::spawn_local(async move {
-                // Held across every `.await` below so its `Drop` — not any
-                // code sequenced after them — removes this subscription's
-                // registry entry. See `SubscriptionCleanupGuard`'s doc
-                // comment for why that distinction matters.
+                // Held across `.await` so `Drop` cleans up even on LocalSet drop.
                 let _cleanup_guard = cleanup_guard;
                 let block_sub = block_flows.subscribe(subscribe_pattern);
                 log::debug!(
@@ -6144,33 +5200,12 @@ impl kernel::Server for KernelImpl {
                     "Filtered FlowBus",
                 )
                 .await;
-                // `_cleanup_guard` drops here — or, if this task is torn down
-                // before reaching this point at all (aborted by a
-                // replacement, or dropped along with the `LocalSet` without
-                // ever being re-polled), wherever the future's state machine
-                // is actually dropped. Either way `SubscriptionCleanupGuard`
-                // removes this registration's entry unless something newer
-                // has already replaced it.
             });
 
-            // Register the AbortHandle. If a prior subscription exists for
-            // this (principal, instance) — typically a reconnect after the
-            // previous TCP connection died silently — abort it before
-            // dropping it from the map. The aborted task's `tokio::select!`
-            // wakes via the cancellation path and unwinds without delivering
-            // any more events; the dead callback held by that task is dropped
-            // with the task frame.
-            //
-            // This entry is removed by the task's own `SubscriptionCleanupGuard`
-            // whenever it is dropped (see above); a REPLACED entry is removed
-            // here instead, synchronously, by aborting the old task outright —
-            // so the map never holds more than one live entry per key, and a
-            // finished one is transient rather than permanent.
+            // Abort any prior live subscription for this `(principal, instance)` on reconnect.
             let new_handle = task.abort_handle();
             match register_subscription(&registry, dedupe_key.clone(), session_id, new_handle, generation) {
                 SubscriptionRegistration::Fresh | SubscriptionRegistration::ReplacedFinished => {}
-                // Same connection re-issuing the RPC (e.g. a changed filter)
-                // — ordinary, not worth an operator's attention.
                 SubscriptionRegistration::ReplacedSameConnection => {
                     log::debug!(
                         "Replacing this connection's own FlowBus subscription for \
@@ -6181,15 +5216,6 @@ impl kernel::Server for KernelImpl {
                         session_id.short(),
                     );
                 }
-                // A different connection claimed this (principal, instance)
-                // slot. Could be a legitimate reconnect (same logical client,
-                // new SSH session) or two live clients sharing one hardcoded
-                // `instance` literal silently stealing the block-event bridge
-                // from each other — we can't fully tell those apart from
-                // here, so surface both the replaced session and its age: a
-                // young age with both
-                // connections still live reads as theft, a multi-second/
-                // minute age reads as an ordinary reconnect.
                 SubscriptionRegistration::ReplacedDifferentConnection {
                     prior_session_id,
                     age,
@@ -6212,9 +5238,7 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
-    // =========================================================================
-    // Context Interrupt
-    // =========================================================================
+    // --- Context Interrupt ---
 
     fn interrupt_context(
         self: Rc<Self>,
@@ -6372,9 +5396,7 @@ impl kernel::Server for KernelImpl {
         );
         let label = pry!(pry!(p.get_label()).to_str()).to_owned();
 
-        // DB is authoritative. A taken label surfaces as the UNIQUE-violation
-        // error rather than silently stealing it — label theft is `kj context
-        // retag`'s explicitly-confirmed job, not this RPC's.
+        // DB is authoritative; a taken label fails with UNIQUE rather than stealing it.
         {
             let db = self.kernel.kernel_db.lock();
             if let Err(e) = db.update_label(context_id, Some(&label)) {
@@ -6391,11 +5413,7 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
-    /// Set (or clear, on empty `originHost`) a context's advisory
-    /// `origin_host` — see `setContextOriginHost`'s capnp doc comment.
-    /// Shared-trust model: this is observability, not auth — the server
-    /// trusts the client's self-reported hostname without validating it
-    /// against the connection's actual peer address.
+    /// Set (or clear, on empty `originHost`) a context's advisory `origin_host`.
     fn set_context_origin_host(
         self: Rc<Self>,
         params: kernel::SetContextOriginHostParams,
@@ -6434,22 +5452,11 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
-    /// Author one block on behalf of a client that never sequences blocks
-    /// itself — the kernel is the sole sequencer.
+    /// Reserve/author one block on behalf of a client (kernel sequences all blocks).
     ///
-    /// The reservation half of Amy's reserve-then-flow model: short, holds
-    /// nothing, returns an id. A ToolCall authored here sits at whatever
-    /// status the caller asked for (normally `running`) until a later,
-    /// independent [`Self::complete_block`] moves it — the result is free to
-    /// arrive whenever it is ready, and concurrent tool calls share nothing
-    /// but their own ids.
-    ///
-    /// `principalId` comes from the caller by design (shared-trust model,
-    /// same as `set_context_origin_host`'s self-reported hostname), and the
-    /// `insert_*_as` family this lands on already takes an explicit
-    /// principal. An unparseable one is refused rather than silently
-    /// defaulting to the kernel's own identity — that default is exactly the
-    /// silent-authorship defect `b356fc45` and `821a16f3` removed.
+    /// ToolCall blocks authored here start at the requested status (usually `running`)
+    /// until [`Self::complete_block`] moves them to a terminal state. `principalId`
+    /// comes from the caller (shared-trust model) and must parse cleanly.
     fn author_block(
         self: Rc<Self>,
         params: kernel::AuthorBlockParams,
@@ -6574,10 +5581,7 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
-    /// Move an already-authored block to a terminal state — the flow half of
-    /// reserve-then-flow. Called whenever the work finishes, with no lock
-    /// held since the reservation and no ordering relationship to any other
-    /// tool call in flight.
+    /// Move an already-authored block to a terminal state.
     fn complete_block(
         self: Rc<Self>,
         params: kernel::CompleteBlockParams,
@@ -6641,26 +5645,16 @@ impl kernel::Server for KernelImpl {
         let mime = pry!(pry!(p.get_mime()).to_str()).to_string();
         let cas_hash = pry!(pry!(p.get_cas_hash()).to_str()).to_string();
         let payload = pry!(p.get_payload()).to_vec();
-        // played_by = the authenticated caller shipping the batch (a probe
-        // context never produces via turns, so the attachment carries no
-        // producer principal to borrow).
         let played_by = self.connection.borrow().principal;
         let kernel = self.kernel.clone();
 
         Promise::from_future(async move {
-            // Same facade gate as the other context-injecting verbs (shell /
-            // edit_input / submit_input): deny-by-default, granted by the
-            // loadout. Broad seats carry `facade:*` (lib binding) so the
-            // ambient ear works from any coder/default/mcp context; narrow
-            // seats (musician, toolie) stay capture-mute by construction.
             if let Err(e) = kernel
                 .kernel
                 .broker()
                 .check_facade(&context_id, "commit_capture")
                 .await
             {
-                // A capability decision is a refusal, not a transport
-                // failure — it travels the same channel as the gate's.
                 let refusal = refusal_or_fault(e, "commit_capture")?;
                 let mut b = results.get().init_outcome().init_refused();
                 set_refusal(&mut b, &refusal);
@@ -6718,17 +5712,7 @@ impl kernel::Server for KernelImpl {
         let epoch_ns = p.get_epoch_ns();
         let source = pry!(pry!(p.get_source()).to_str()).to_string();
 
-        // No facade gate, on purpose (contrast commit_capture): an estimate
-        // is inert sensor data unless the track was *slaved*, and the
-        // authority moment is that slaving — `kj transport clock`, gated on
-        // the Transport capability. Gate the decision, not the sensor.
-        //
-        // Fire-and-forget into the beat scheduler (a ~2 Hz reference stream;
-        // the scheduler decides whether the sender's track is slaved). The
-        // only wire error is "no scheduler at all" — a dropped single
-        // reference is jitter the model rides out, but a missing scheduler
-        // means every reference is going nowhere, which the observer should
-        // hear about once per connection rather than silently.
+        // Ungated sensor input; authority sits on `kj transport clock`.
         if !self.kernel.kernel.send_clock_estimate(context_id, beat, tempo_bps, epoch_ns, source)
         {
             return Promise::err(capnp::Error::failed(
@@ -6753,9 +5737,7 @@ impl kernel::Server for KernelImpl {
         let present = p.get_present();
         let backend = pry!(pry!(p.get_backend()).to_str()).to_string();
         let epoch_ns = p.get_epoch_ns();
-        // Display/provenance only — whatever the sink calls its machine (empty
-        // from a peer too old to say). The reaping key is the connection
-        // below, which the sink neither chooses nor can take with it.
+        // Display/provenance only; reaping is keyed by connection session_id.
         let sink_host = pry!(pry!(p.get_sink_host()).to_str()).to_string();
         let mut ports: Vec<MidiPortFact> = Vec::new();
         for port in pry!(p.get_ports()).iter() {
@@ -6765,14 +5747,7 @@ impl kernel::Server for KernelImpl {
             });
         }
 
-        // No facade gate, on purpose (the report_clock_estimate stance):
-        // presence is inert sensor data about the rig, not a context
-        // injection, and every player is inside the trust boundary.
-        //
-        // Attribution is stamped HERE, from the connection, never from
-        // anything the sink says about itself: this is what makes the record
-        // perishable when the sink dies without an unplug report
-        // (`ConnectionState::drop` → `reap_connection`).
+        // Ungated sensor data; connection attribution lets Drop reap stale presence.
         let store = self.kernel.kernel.midi_presence().clone();
         let connection = {
             let mut conn = self.connection.borrow_mut();
@@ -6825,14 +5800,7 @@ impl kernel::Server for KernelImpl {
         let observed_epoch_ns = p.get_observed_epoch_ns();
         let report = pry!(p.get_report()).to_vec();
 
-        // No facade gate, on purpose (the report_midi_presence stance):
-        // inventory is inert sensor data about the rig, not a context
-        // injection, and every player is inside the trust boundary.
-        //
-        // Attribution is stamped HERE, from the connection, never from
-        // anything the daemon says about itself — the same reasoning that
-        // makes presence perishable when a sink dies without an unplug
-        // report (`ConnectionState::drop` → `reap_connection`).
+        // Ungated sensor data; connection attribution lets Drop mark nodes stale.
         let store = self.kernel.kernel.audio_inventory().clone();
         let connection = {
             let mut conn = self.connection.borrow_mut();
@@ -6972,8 +5940,7 @@ impl kernel::Server for KernelImpl {
 
         let connection = self.connection.clone();
         let session_id = connection.borrow().session_id;
-        // Drop the binding only if it points at the context we're leaving —
-        // never silently leave a different context the session also held.
+        // Drop the binding only if it still points at `context_id`.
         let mut left = false;
         let map = connection.borrow().session_contexts.clone();
         map.remove_if(&session_id, |_, ctx| {
@@ -7025,14 +5992,7 @@ impl kernel::Server for KernelImpl {
         }
     }
 
-    /// Cheap liveness probe. Returns the kernel ID and wall-clock time.
-    ///
-    /// Used by the client's reconnect FSM to detect a wedged RPC system: if
-    /// `ping` doesn't return within the client's per-ping deadline, the
-    /// client transitions to `Closing` and reconnects. The handler must not
-    /// touch any per-context lock, hit the database, or otherwise do work
-    /// that could itself wedge — its purpose is purely to confirm that the
-    /// RPC pipe is being drained and the kernel can produce a reply.
+    /// Cheap liveness probe for the reconnect FSM (touches no DB or context locks).
     fn ping(
         self: Rc<Self>,
         params: kernel::PingParams,
@@ -7052,9 +6012,7 @@ impl kernel::Server for KernelImpl {
 
 }
 
-// ============================================================================
-// Shell Value Conversion Helpers
-// ============================================================================
+// --- Shell Value Conversion Helpers ---
 
 /// Convert kaish `ast::Value` → Cap'n Proto `ShellValue` builder.
 fn value_to_shell_value(mut builder: shell_value::Builder<'_>, value: &kaish_kernel::ast::Value) {
@@ -7095,9 +6053,7 @@ fn shell_value_to_value(
     }
 }
 
-// ============================================================================
-// OutputData Build Helpers
-// ============================================================================
+// --- OutputData Build Helpers ---
 
 fn entry_type_to_capnp(et: kaijutsu_types::OutputEntryType) -> crate::kaijutsu_capnp::EntryType {
     use crate::kaijutsu_capnp::EntryType;
@@ -7156,8 +6112,6 @@ pub(crate) fn build_output_data(
     if let Some(ref rich) = data.rich_json {
         match serde_json::to_string(rich) {
             Ok(s) => builder.set_rich_json(s.as_str()),
-            // Display hint only — never fail the whole block build over a
-            // JSON encode error (should be unreachable for serde_json::Value).
             Err(e) => log::error!("build_output_data: rich_json serialize failed: {e}"),
         }
     }
@@ -7165,11 +6119,6 @@ pub(crate) fn build_output_data(
 
 #[cfg(test)]
 mod build_output_data_tests {
-    //! Encode-side coverage for the OutputData→capnp `richJson` wiring: the
-    //! kj / builtin structured payload (`OutputData::rich_json`) must land on
-    //! the wire as JSON text, and stay unset (empty string, per the
-    //! kaijutsu.capnp "empty = none" convention) when absent. Decode-side
-    //! (`parse_output_data`) has the symmetric test in kaijutsu-client.
     use super::build_output_data;
     use capnp::message::Builder as MessageBuilder;
 
@@ -7208,7 +6157,7 @@ mod build_output_data_tests {
         assert_eq!(
             reader.get_rich_json().unwrap().to_str().unwrap(),
             "",
-            "no rich_json → wire field must stay empty, never a stray value"
+            "no rich_json → wire field must stay empty"
         );
     }
 }
@@ -7236,13 +6185,8 @@ pub(crate) fn build_block_metadata(
     builder.set_summary(meta.summary.as_deref().unwrap_or(""));
 }
 
-/// Fill a Cap'n Proto `RenderCue` builder from the typed cue (docs/pcm.md "The
-/// wire", docs/midi.md "Render is a wire cue"). Shared by both FlowBus bridges
-/// (`subscribe_blocks` and `subscribe_blocks_filtered`) so the union-arm wiring
-/// lives in one place. `lead` is a *relative* nanosecond count — a
-/// process-local `Instant` can't cross the wire; the sink re-anchors at
-/// `receipt + lead`. Saturates rather than truncates on the (implausible) case
-/// of a lead past ~584 years.
+/// Fill a Cap'n Proto `RenderCue` builder. `lead` is relative nanos; the sink
+/// re-anchors at `receipt + lead` (`docs/time.md`).
 fn set_render_cue(mut builder: crate::kaijutsu_capnp::render_cue::Builder<'_>, cue: &kaijutsu_audio::RenderCue) {
     builder.set_mime(&cue.mime);
     builder.set_lead_nanos(u64::try_from(cue.lead.as_nanos()).unwrap_or(u64::MAX));
@@ -7257,29 +6201,12 @@ fn set_render_cue(mut builder: crate::kaijutsu_capnp::render_cue::Builder<'_>, c
     }
 }
 
-/// How much longer this bridge waits for the sink's `exchange` promise than
-/// the sink was told to wait for the device. Sits deliberately BETWEEN the
-/// client-side worker slack (0.5s) and the kernel's outer deadline (1s), so
-/// whichever layer actually wedged is the layer whose error the player reads.
+/// Extra slack over the sink's device timeout; sits between client worker slack (0.5s)
+/// and kernel deadline (1s) so timeouts report the layer that wedged.
 const EXCHANGE_CALL_SLACK: std::time::Duration = std::time::Duration::from_millis(750);
 
-/// Bridge the kernel's [`MidiExchangeRegistry`](kaijutsu_kernel::midi_exchange::MidiExchangeRegistry)
-/// to ONE connection's sink callback (`docs/midi-next.md` "SysEx: the exchange
-/// pattern", slice 1 step 5).
-///
-/// This is the reverse-direction twin of the FlowBus bridges above, and the
-/// two differ in exactly the way the doc says an exchange differs from a cue:
-/// a FlowBus bridge fans an event out to every subscriber and forgets it; this
-/// one carries a *call* to the single connection the kernel addressed, and
-/// carries its answer back. It lives here rather than in the kernel because
-/// the callback capability is `!Send` and pinned to this connection's
-/// `LocalSet` — which is the whole reason the kernel talks to a channel
-/// instead of holding the capability itself.
-///
-/// Exits on connection cancel or when the registration is replaced (its
-/// channel closes), and withdraws only its OWN registration epoch on the way
-/// out so a re-subscribe's live sink is never torn down by the task it
-/// replaced.
+/// Bridge `MidiExchangeRegistry` requests to one connection's `!Send` sink callback.
+/// Withdraws only its own `epoch` on exit so a re-subscribe's sink survives.
 fn spawn_midi_exchange_bridge(
     registry: Arc<kaijutsu_kernel::midi_exchange::MidiExchangeRegistry>,
     connection: SessionId,
@@ -7299,8 +6226,6 @@ fn spawn_midi_exchange_bridge(
                 _ = conn_cancel.cancelled() => break,
                 req = rx.recv() => match req {
                     Some(req) => req,
-                    // Registration replaced (a re-subscribe) or the kernel
-                    // dropped the registry: nothing more will arrive here.
                     None => break,
                 },
             };
@@ -7314,17 +6239,8 @@ fn spawn_midi_exchange_bridge(
             }
             let deadline =
                 std::time::Duration::from_millis(u64::from(req.timeout_ms)) + EXCHANGE_CALL_SLACK;
-            // Cancellation is checked BETWEEN requests, not during one: a
-            // connection that dies mid-exchange is bounded by `deadline`
-            // rather than woken by `conn_cancel`. Deliberate — capnp fails an
-            // outstanding promise on teardown anyway, so the slack is a
-            // backstop for the case it doesn't, and racing a cancel against a
-            // half-sent hardware dialogue buys nothing (the sink's own
-            // timeout still governs the device).
-            // Exchanges are serialized per connection by construction: this
-            // loop awaits each answer before taking the next request. That is
-            // the "serialized per port" rule at its coarsest safe grain — a
-            // sink's own worker enforces it on the hardware side too.
+            // Cancel is checked between requests; an in-flight call is bounded by `deadline`,
+            // which also serializes exchanges per connection.
             let answer = match tokio::time::timeout(deadline, call.send().promise).await {
                 Ok(Ok(response)) => response
                     .get()
@@ -7336,8 +6252,6 @@ fn spawn_midi_exchange_bridge(
                     "the sink did not answer the exchange within {deadline:?}"
                 )),
             };
-            // Nobody to answer = the kernel-side caller gave up first; that
-            // is its own error already, so this is not worth a warning.
             let _ = req.reply.send(answer);
         }
         registry.unregister_epoch(connection, epoch);
@@ -7348,33 +6262,18 @@ fn spawn_midi_exchange_bridge(
     });
 }
 
-/// Fill a Cap'n Proto `BeatRef` builder from the typed reference (docs/midi.md
-/// "The relative-lead timebase, analyzed"). Carries the sender's emission
-/// wallclock (`epochNs`, mirroring `reportClockEstimate`) so the sink can
-/// back-date it to its own emission instant instead of anchoring at receipt —
-/// covers both forward-loop callers (`on_beat_sync_request` above).
+/// Fill a Cap'n Proto `BeatRef` builder (`epochNs` lets the sink back-date to emission).
 fn set_beat_ref(mut builder: crate::kaijutsu_capnp::beat_ref::Builder<'_>, beat_ref: &kaijutsu_audio::BeatRef) {
     builder.set_beat(beat_ref.beat);
     builder.set_tempo_bps(beat_ref.tempo_bps);
     builder.set_epoch_ns(beat_ref.epoch_ns);
 }
 
-/// The FlowBus topic pattern a **filtered** client block-subscription listens on.
+/// FlowBus topic pattern for a filtered block subscription.
 ///
-/// This pattern must be a *superset* of everything `BlockFlow::matches_filter`
-/// can pass: the pattern gates what reaches the bridge, `matches_filter` gates
-/// what is forwarded, and anything the pattern excludes is silently dropped
-/// before `matches_filter` ever runs. `RenderCue` is a directive that
-/// `matches_filter` passes **unconditionally** (docs/pcm.md — "every subscriber
-/// hears it"), so every filtered subscription MUST include `block.render_cue`.
-/// A single FlowBus pattern can't express "block.status OR block.render_cue",
-/// so the narrow single-topic fast path is only safe when the lone requested
-/// type *is* that directive; any other single type widens to `block.*` and lets
-/// `matches_filter` do the gating. (Found by the deepseek review 2026-07-01: the
-/// old inline code narrowed e.g. `[StatusChanged]` → `block.status` and silently
-/// dropped render directives.) If a high-throughput narrow subscriber ever needs
-/// the topic partition back, the fix is a *second* subscription for directive
-/// topics, not re-narrowing here.
+/// Must stay a superset of `BlockFlow::matches_filter`: `RenderCue` passes
+/// unconditionally, so any filter other than lone `RenderCue` or `BeatSync`
+/// widens to `block.*` and lets `matches_filter` gate.
 fn filtered_subscribe_pattern(event_types: &[kaijutsu_types::BlockFlowKind]) -> &'static str {
     match event_types {
         [kaijutsu_types::BlockFlowKind::RenderCue] => "block.render_cue",
@@ -7383,26 +6282,16 @@ fn filtered_subscribe_pattern(event_types: &[kaijutsu_types::BlockFlowKind]) -> 
     }
 }
 
-// ============================================================================
-// Peer Helper Functions
-// ============================================================================
+// --- Peer Helper Functions ---
 
-/// Set PeerInfo fields on a Cap'n Proto builder.
 fn set_peer_info(builder: &mut peer_info::Builder, info: &PeerInfo) {
     builder.set_nick(&info.nick);
     builder.set_attached_at(info.attached_at);
 }
 
-// ============================================================================
-// Shell Execution Dispatch
-// ============================================================================
-//
-/// Render a kaish value as a string for durable `context_env` storage.
-///
-/// `context_env` is string-only (a normalized KV table — defense in depth), so
-/// structured shell values collapse to their scalar/JSON text form on the way
-/// to L1. This is the lossy half of the shell-var ⇄ env round-trip: a value set
-/// via `setShellVar` and read back via `getShellVar` returns as a `String`.
+// --- Shell Execution Dispatch ---
+
+/// Render a kaish value as a string for `context_env` (lossy for structured values).
 fn value_to_env_string(value: &kaish_kernel::ast::Value) -> String {
     use kaish_kernel::ast::Value;
     match value {
@@ -7412,19 +6301,11 @@ fn value_to_env_string(value: &kaish_kernel::ast::Value) -> String {
         Value::Float(f) => f.to_string(),
         Value::String(s) => s.clone(),
         Value::Json(j) => serde_json::to_string(j).unwrap_or_default(),
-        // String-only env is lossy by design; the base64 envelope is the most
-        // faithful (round-trippable) text form for inline binary.
         Value::Bytes(_) => kaish_kernel::interpreter::value_to_json(value).to_string(),
     }
 }
 
-/// The reviewer for a direct RPC in `context_id`, resolved for `actor`
-/// rather than the context's own configured performer. A human's direct shell
-/// command is performed by the CONNECTED human, so that is the identity
-/// the walk excludes — resolving for the context's `played_by` instead
-/// would answer a different question, and in a context with no performer
-/// set would have no actor to walk above (`docs/approval-identity.md`,
-/// "Three identities").
+/// Resolve the approval reviewer for `actor` in `context_id` (`docs/approval-identity.md`).
 async fn context_reviewer_for(
     kernel: &SharedKernelState,
     context_id: ContextId,
@@ -7580,9 +6461,7 @@ mod kj_rpc_tests {
 
 }
 
-// ============================================================================
-// Utility Functions
-// ============================================================================
+// --- Utility Functions ---
 
 /// Parse a BlockId from a Cap'n Proto BlockId reader (binary format).
 fn parse_block_id_from_reader(
@@ -7609,11 +6488,6 @@ pub(crate) fn set_block_id_builder(
     builder.set_seq(block_id.seq);
 }
 
-/// Kernel [`TurnStopReason`] → its wire enumerant.
-///
-/// Total by construction — an exhaustive match, so adding a kernel-side ending
-/// without giving it a wire name is a compile error rather than a stop reason
-/// that silently arrives at every client as `endTurn`.
 fn stop_reason_to_capnp(reason: TurnStopReason) -> crate::kaijutsu_capnp::TurnStopReason {
     use crate::kaijutsu_capnp::TurnStopReason as W;
     match reason {
@@ -7782,9 +6656,6 @@ pub(crate) fn set_block_snapshot(
         builder.set_summary(summary);
     }
 
-    // Set the player's edge (docs/prompts.md, "The submit verb") if
-    // present — a user block promoted from a
-    // draft that carried one.
     if let Some(ref edge_block) = block.edge_block {
         builder.set_has_edge_block_id(true);
         let mut eid = builder.reborrow().init_edge_block_id();
@@ -7795,9 +6666,6 @@ pub(crate) fn set_block_snapshot(
         builder.set_edge_shown(shown);
     }
 
-    // Styled spans + ingest provenance (docs/ansi-and-beyond.md). Both are
-    // skipped when unset — an ordinary block pays nothing for them, and the
-    // decoder's "empty = none" convention restores the same value.
     if !block.style_spans.is_empty() {
         set_style_spans(
             builder
@@ -7811,18 +6679,15 @@ pub(crate) fn set_block_snapshot(
         builder.set_provenance_version(tag.version);
     }
 
-    // Set ephemeral flag
     builder.set_ephemeral(block.ephemeral);
     builder.set_excluded(block.excluded);
 
-    // Set hyoushigi timeline coordinate if present
     if let Some(tick) = block.tick {
         builder.set_has_tick(true);
         builder.set_tick(tick.get());
     }
 
-    // Set hyoushigi track (lane identity) if present — Some only on materialized
-    // timeline cells. The lane, never the author (author stays id.principalId).
+    // Lane identity on materialized timeline cells (distinct from author in id.principalId).
     if let Some(ref track) = block.track {
         builder.set_has_track(true);
         builder.set_track(track.as_str());
@@ -7932,7 +6797,6 @@ pub(crate) fn set_block_snapshot(
         }
     }
 
-    // Set resource payload if present (Phase 3 — D-42).
     if let Some(ref payload) = block.resource {
         builder.set_has_resource_payload(true);
         let mut rp = builder.reborrow().init_resource_payload();
@@ -8053,25 +6917,11 @@ fn tool_kind_to_capnp(tk: kaijutsu_types::ToolKind) -> crate::kaijutsu_capnp::To
     }
 }
 
-/// The 16 `sourceCtx` bytes for a staged drift's origin — empty when there is
-/// no source context to report.
+/// The 16 `sourceCtx` bytes for a staged drift's origin (empty for `DriftOrigin::Peer`).
 ///
-/// Drift slice 2 widened `StagedDrift`'s origin to admit a sender that is not
-/// a kaijutsu context (`DriftOrigin::Peer`), but the wire's `sourceCtx @1
-/// :Data` on `StagedDriftEntry`/the dead-letter row still means "16-byte
-/// ContextId" and nothing else. A peer has no ContextId, so this returns an
-/// empty slice rather than fabricating one — zero-length `Data` is how capnp
-/// spells absence, and a made-up id would smear one sender's identity onto
-/// another (the mistake `hook_listener.rs` already had to walk back).
-///
-/// **This is a known wire gap, and it is currently unreachable.** Nothing in
-/// production constructs a `DriftOrigin::Peer` yet — only tests do — so no
-/// live listing can contain one. The client decodes this field with
-/// `parse_context_id`, which will reject an empty slice, so **the first lane
-/// to add a real peer-origin producer (the cc-inbox / slice 4 work) must give
-/// the wire an honest origin representation in the same change** — appending
-/// origin fields to these two structs is ordinal-safe. Do not let a peer
-/// origin reach these projections before then. Filed in `docs/issues.md`.
+/// TODO(docs/issues.md): `StagedDriftEntry`/dead-letter rows only carry a 16-byte
+/// ContextId today; add an origin representation before producing `DriftOrigin::Peer`
+/// in production.
 fn origin_ctx_bytes(origin: &kaijutsu_kernel::drift::DriftOrigin) -> Vec<u8> {
     match origin.as_context() {
         // `as_context` hands back an owned id, so the bytes are copied out
@@ -8417,47 +7267,18 @@ fn read_register_write(
     Ok(kaijutsu_types::editor::RegisterWrite { kind, text: r.get_text()?.to_string()?, shape })
 }
 
-// ============================================================================
-// Block-event bridge — FlowBus → BlockEvents callback
-// ============================================================================
+// --- Block-event bridge — FlowBus → BlockEvents callback ---
 //
-// One implementation, shared by `subscribe_blocks` and
-// `subscribe_blocks_filtered`, which used to carry two ~250-line copies of the
-// same per-variant dispatch.
-//
-// Two properties it owes the client (2026-08-05 backpressure rework):
-//
-//  1. **Lossless or loud.** The kernel bus hands this task a terminated
-//     subscription rather than a hole; the bridge relays that as
-//     `onSubscriptionTerminated` and then drops the connection, so the client
-//     reconnects and resyncs instead of rendering a stale turn forever.
-//  2. **Musical time is never delayed.** The bus already drains the timing
-//     lane ahead of the ordered one, so a beat or render cue is never stuck
-//     behind a run of ordinary block events.
-//
-// (The per-token text-op coalescing this bridge used to do —
-// `onBlockTextOpsBatch` — was deleted in the 2026-08-15 wire flag day along
-// with the raw-ops event it batched; classified text changes ride the
-// `ContextObserver` change feed instead, which batches natively —
-// docs/change-feed.md.)
+// 1. Lossless or loud: bus termination sends `onSubscriptionTerminated` and
+//    drops the connection so the client resyncs.
+// 2. Timing lane drains ahead of ordered events (`docs/time.md`).
 
-/// Per-callback wall-clock bound for a block bridge.
-///
-/// Capnp callbacks share the SSH socket with all RPC traffic; if the client's
-/// read side has stalled, the server's write buffer fills and `promise.await`
-/// blocks indefinitely, which blocks the capnp RpcSystem from polling reads —
-/// the exact wedge we observed (CLOSE_WAIT, unread bytes). 5s is generous for a
-/// healthy peer and short enough that one stuck callback can't pin the LocalSet.
+/// Per-callback bound so a stalled client socket doesn't pin the RpcSystem.
 const BLOCK_CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Most events pulled off the bus in one drain pass before we start sending.
 const BRIDGE_DRAIN_MAX: usize = 1024;
 
-/// Per-subscription delivery counters handed to the client as `subSeq`.
-///
-/// Two lanes, counted separately, because they promise different things: a gap
-/// in `ordered` can only mean "terminated or resubscribed", while a gap in
-/// `timing` is the honest report that beats were missed (docs/midi.md).
+/// Per-subscription delivery counters (`subSeq`) for ordered and timing lanes.
 #[derive(Default)]
 struct BridgeSeq {
     ordered: u64,
@@ -8506,10 +7327,7 @@ async fn send_block_event(
                 if let Some(after) = after_id {
                     set_block_id_builder(&mut params.reborrow().init_after_id(), after);
                 }
-                // `ops` is always empty: clients never decode storage-engine
-                // operations, and no in-tree client ever read this field. The
-                // field stays on the wire until a later commit removes it from
-                // the schema.
+                // Legacy empty wire field.
                 params.set_ops(&[]);
                 params.set_sub_seq(sub_seq);
                 let mut block_state = params.init_block();
@@ -8664,15 +7482,7 @@ async fn send_block_event(
             }
             await_editor_callback(req.send().promise, BLOCK_CALLBACK_TIMEOUT, kernel_id).await
         }
-        // Unreachable by contract: `bridge_carries` drops the classified text
-        // changes and `SpansChanged` before they ever enter the bridge queue,
-        // because this wire has no method for them (docs/change-feed.md —
-        // spans reach clients on the change feed and in snapshots, never on
-        // the legacy per-event interface). Reported as accepted
-        // rather than panicking — `false` here would tear down a live
-        // subscription over an event nobody was owed — and asserted in debug so
-        // a future path that reaches this arm is found in tests, not in the
-        // field.
+        // Filtered out at ingress by `bridge_carries`; `BlockEvents` has no method for these.
         BlockFlow::TextAppended { .. }
         | BlockFlow::TextReplaced { .. }
         | BlockFlow::SpansChanged { .. } => {
@@ -8686,16 +7496,7 @@ async fn send_block_event(
     }
 }
 
-/// Tell the client its subscription was terminated, then take the connection
-/// down so it reconnects and resyncs.
-///
-/// Best-effort and short-deadline on purpose: the client we are talking to is
-/// by definition not draining well, so we must not spend the full callback
-/// budget explaining ourselves. Dropping the connection is what actually makes
-/// the client recover — the courtesy call only tells it *why*. Every in-repo
-/// client implements `onSubscriptionTerminated` (the flag day removed the
-/// capability-negotiation RPC that used to gate this — docs/change-feed.md),
-/// so the notice is sent unconditionally.
+/// Courtesy termination notice (short deadline) before dropping the connection.
 async fn kick_slow_subscriber(
     callback: &block_events::Client,
     info: &kaijutsu_kernel::flows::FlowTermination,
@@ -8728,13 +7529,7 @@ async fn kick_slow_subscriber(
     }
 }
 
-/// The shared FlowBus→BlockEvents bridge loop.
-///
-/// `filter` is `None` for `subscribe_blocks` (everything) and `Some` for
-/// `subscribe_blocks_filtered`; the two RPCs differ in nothing else.
-// Wire callback, two independent subscriptions, filter config, caller
-// identity/capabilities, and two independent cancellation tokens (per-conn
-// vs. per-subscription) — a shared loop genuinely needs all of it.
+/// Shared FlowBus -> BlockEvents bridge loop (`filter` is None for `subscribe_blocks`).
 #[allow(clippy::too_many_arguments)]
 async fn run_block_bridge(
     callback: block_events::Client,
@@ -8751,15 +7546,8 @@ async fn run_block_bridge(
     let mut seq = BridgeSeq::default();
     let mut pending: Vec<BridgeItem> = Vec::new();
 
-    /// Does this block event have a `BlockEvents` wire method today?
-    ///
-    /// The classified text changes do not: their wire is the
-    /// `ContextObserver` change feed (docs/change-feed.md), not this one.
-    /// They are dropped here, at ingress, rather than at send time, because
-    /// merely sitting in the queue does damage: a `sub_seq` allocated for an
-    /// event that is never sent punches a hole in the ordered lane — which a
-    /// client reports as a kernel bug, correctly, since the bus promises
-    /// lossless-or-terminated.
+    /// Drop events that belong on the `ContextObserver` change feed before
+    /// allocating a `sub_seq` in the ordered lane.
     fn bridge_carries(m: &FlowMessage<BlockFlow>) -> bool {
         !matches!(
             m.payload,
@@ -8795,9 +7583,7 @@ async fn run_block_bridge(
     log::debug!("{label} bridge online for kernel {}", kernel_id.to_hex());
 
     'outer: loop {
-        // 1. Take everything that is already sitting in our queues. Draining
-        //    before awaiting is what makes the `select!` below safe to cancel:
-        //    we never park while our own mailbox has work in it.
+        // Drain already-queued events so `select!` below doesn't park with pending work.
         match drain_ready!() {
             Ok(_) => {}
             Err(info) => {
@@ -8865,10 +7651,7 @@ async fn run_block_bridge(
                 }
             };
 
-            // Tolerate a transient client-executor stall; reap only on
-            // sustained failure (see SubscriberHealth). Breaking on the first
-            // failure was the 2026-06-17 "every shell call times out after
-            // restart" bug — it silently and permanently severed delivery.
+            // Tolerate transient client-executor stalls; reap only on sustained failure.
             if !health.record(success) {
                 log::warn!(
                     "{label} bridge for kernel {} stopping: callback failures \
@@ -8910,56 +7693,19 @@ async fn await_editor_callback<T>(
     }
 }
 
-/// Failure tolerance for a FlowBus→client callback bridge.
+/// Failure tolerance for FlowBus -> client callback bridges.
 ///
-/// The per-callback 5s timeout (see `CALLBACK_TIMEOUT`) is load-bearing: a
-/// stalled client must not pin the server's RpcSystem by blocking
-/// `promise.await` on the shared SSH socket. But a *single* timeout or error
-/// does NOT mean the peer is dead — it usually means the client's
-/// single-threaded executor was transiently busy (e.g. an MCP client mid
-/// `from_sync_state`, or burst-processing a kernel-wide event stream). The old
-/// behavior — `break` on the first failure — turned that transient stall into a
-/// *permanent, silent* loss of the subscription: the bridge task ended, the
-/// client was never told, and every later shell poll timed out forever (the
-/// 2026-06-17 "every external shell call times out after restart" bug).
-///
-/// A *consecutive-strike* counter (3 failures ⇒ reap) fixed that but created a
-/// second bug: a completed shell command fires a burst of ~4 events in quick
-/// succession (TextOps, two MetadataChanged, StatusChanged), each forwarded as
-/// its own callback. ONE transient write stall on the client's socket — busy
-/// decoding a large prior response, say — times out every callback in that
-/// burst, so 3 strikes land in under a second and the bridge is reaped even
-/// though the peer is perfectly healthy (the 2026-07-17 "MCP shell calls time
-/// out ~50% of the time" bug). A strike count can't tell "one blip that
-/// happened to repeat" from "sustained wedge" apart.
-///
-/// So this tracks *streak duration* instead: the timestamp of the first
-/// failure in the current unbroken losing streak, reaping only once a
-/// subsequent failure lands `SUBSCRIBER_FAILURE_STREAK_TIMEOUT` or later after
-/// that first failure. A burst-sized blip (well under a second) can no longer
-/// trip it. A truly wedged/starved peer is still caught — it keeps failing
-/// every callback, so the streak just keeps growing past the threshold,
-/// reaped well before the ~90s SSH keepalive would tear the whole connection
-/// down. A single success resets the streak.
+/// Tracks an unbroken failure streak by both duration (`min_streak_duration`)
+/// and count (`SUBSCRIBER_MIN_STREAK_FAILURES`) so neither a single bursty
+/// client stall nor two sparse blips reaps a healthy subscriber, while a
+/// genuinely wedged peer is caught well inside the ~90s SSH keepalive window.
 #[derive(Debug)]
 struct SubscriberHealth {
-    /// Wall-clock time the current unbroken run of failures started. `None`
-    /// when the last recorded outcome was a success — no streak in progress.
     streak_started_at: Option<std::time::Instant>,
-    /// Failures recorded in the current streak. Duration alone would let a
-    /// sparse subscriber (editor idle between edits) be reaped by just TWO
-    /// failures that happen to straddle the window — one blip, 15s of
-    /// silence, one blip. Requiring a minimum count too keeps the reap
-    /// meaning "kept failing the whole time", not "failed twice, far apart".
     streak_failures: u32,
-    /// How long a losing streak must run, unbroken, before `record` reaps it.
     min_streak_duration: std::time::Duration,
 }
 
-/// Failures a streak must also accumulate before reaping — see
-/// `streak_failures`. A wedged subscriber failing at the 5s
-/// `CALLBACK_TIMEOUT` cadence hits both this and the duration threshold on
-/// the same (fourth) failure, so this changes nothing for genuine wedges.
 const SUBSCRIBER_MIN_STREAK_FAILURES: u32 = 3;
 
 impl SubscriberHealth {
@@ -8971,11 +7717,8 @@ impl SubscriberHealth {
         }
     }
 
-    /// Record a callback outcome. Returns `true` to keep the subscription
-    /// alive, `false` to reap it. A success clears the streak. A failure
-    /// starts the streak (if none is running) or extends it, and reaps once
-    /// the streak has both run continuously for `min_streak_duration` AND
-    /// accumulated `SUBSCRIBER_MIN_STREAK_FAILURES` failures.
+    /// Record a callback outcome. Returns `false` once the failure streak
+    /// exceeds both `min_streak_duration` and `SUBSCRIBER_MIN_STREAK_FAILURES`.
     fn record(&mut self, ok: bool) -> bool {
         if ok {
             self.streak_started_at = None;
@@ -8992,36 +7735,16 @@ impl SubscriberHealth {
     }
 }
 
-/// Minimum duration a FlowBus/editor callback failure streak must run,
-/// unbroken, before its subscriber is reaped. At the 5s per-callback
-/// `CALLBACK_TIMEOUT`, a completed shell command's ~4-event burst can only
-/// burn a few seconds even if every callback in it times out; 15s gives that
-/// generous headroom while still catching a genuinely wedged subscriber well
-/// inside the ~90s SSH keepalive window.
 const SUBSCRIBER_FAILURE_STREAK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Floor on `subscribeVfsActivity`'s requested tick interval (Lane K, FSN
-/// slice-1) — a client asking for anything tighter is silently clamped up
-/// rather than rejected. Heat is decorative, not a control signal; there is
-/// no reason to let a misconfigured client hammer the digest computation
-/// faster than this.
+/// Floor on `subscribeVfsActivity`'s tick interval (tighter requests clamp up).
 const VFS_ACTIVITY_MIN_INTERVAL_MS: u32 = 500;
 
-/// Default tick interval when a client passes `intervalMs = 0` ("use the
-/// server's judgment").
 const VFS_ACTIVITY_DEFAULT_INTERVAL_MS: u32 = 1000;
 
-/// Hard cap on entries per activity digest tick — bounds one push's wire
-/// size the same way `SNAPSHOT_MAX_ENTRIES` bounds a snapshot reply. Entries
-/// beyond the cap aren't lost, just deferred: see `MountTable::
-/// activity_digest`'s largest-delta-first capping and the two-phase
-/// diff/commit that lets a dropped entry return on a later tick.
+/// Cap on entries per activity digest tick (excess entries defer via cursor).
 const VFS_ACTIVITY_DIGEST_MAX_ENTRIES: usize = 256;
 
-/// Convert a `kaijutsu_types` Status to Cap'n Proto Status.
-///
-/// Shared with the change feed's `statusChanged` arm, so the two cannot drift:
-/// one exhaustive mapping, and a new status is a compile error in both places.
 pub(crate) fn status_to_capnp(status: kaijutsu_types::Status) -> crate::kaijutsu_capnp::Status {
     match status {
         kaijutsu_types::Status::Pending => crate::kaijutsu_capnp::Status::Pending,
@@ -9033,16 +7756,8 @@ pub(crate) fn status_to_capnp(status: kaijutsu_types::Status) -> crate::kaijutsu
     }
 }
 
-/// Resolve one context's `(contextWindow, contextUsedTokens, contextUsedPct)`
-/// wire triple (`ContextHandleInfo` in `kaijutsu.capnp`) from its optional
-/// usage snapshot and the window its binding slot holds for the usage's
-/// model.
-///
-/// Pulled out of `list_contexts` so the sentinel selection — 0 = unknown
-/// window/no usage, -1.0 = unknown percentage — is unit-testable
-/// independent of the capnp builder (`context_usage_wire_tests` below).
-/// Never fabricates: no usage row means every field is the honest
-/// "unknown"/"absent" sentinel, never a guessed number.
+/// Resolve `(contextWindow, contextUsedTokens, contextUsedPct)` wire sentinels
+/// (`0` = unknown window/usage, `-1.0` = unknown percentage).
 fn resolve_usage_wire_fields(
     usage: Option<&ContextUsageRow>,
     window: Option<u64>,
@@ -9060,14 +7775,7 @@ fn resolve_usage_wire_fields(
     }
 }
 
-/// Resolve the cache-health wire quadruple (`ContextHandleInfo.lastCallAt`/
-/// `cacheReadTokens`/`cacheWriteTokens`/`cacheTtlSecs`/`inputTokens`,
-/// `kaijutsu.capnp` @31-@35) straight off the usage row — docs/tui.md "Cache health". Unlike
-/// `resolve_usage_wire_fields`, every field here is already a durable
-/// `context_usage` column, so this is a pass-through, not a derived
-/// computation — but it stays a named function so the "no row = every field
-/// 0" sentinel is unit-tested independent of the capnp builder, same as its
-/// sibling above.
+/// Resolve `(lastCallAt, cacheReadTokens, cacheWriteTokens, cacheTtlSecs, inputTokens)`.
 fn resolve_cache_health_wire_fields(usage: Option<&ContextUsageRow>) -> (u64, u64, u64, u64, u64) {
     match usage {
         Some(u) => (
@@ -9110,11 +7818,6 @@ mod cost_wire_tests {
 
 #[cfg(test)]
 mod cache_health_wire_tests {
-    //! `resolve_cache_health_wire_fields` — the exact plumbing `list_contexts`
-    //! uses to fill `ContextHandleInfo.lastCallAt`/`cacheReadTokens`/
-    //! `cacheWriteTokens`/`cacheTtlSecs`. Pins the "no usage row = every
-    //! field is the honest 0, not a guess" sentinel, same convention as
-    //! `resolve_usage_wire_fields`'s `context_usage_wire_tests`.
     use super::{resolve_cache_health_wire_fields, ContextUsageRow};
     use kaijutsu_types::ContextId;
 
@@ -9152,13 +7855,6 @@ mod cache_health_wire_tests {
         );
     }
 
-    /// A completed call that reported no cache accounting at all (e.g. a
-    /// provider extra of `None`) must round-trip as real zeros, not be
-    /// confused with the "no usage row" case above — both decode the same
-    /// way on the wire (0), and that collision is the honest answer: a
-    /// context that completed a call with zero cache hit looks identical to
-    /// one that never completed a call, on this quadruple alone. The
-    /// distinguishing signal is `contextUsedTokens` (0 only in the latter).
     #[test]
     fn zero_cache_accounting_is_zero_not_a_missing_row() {
         let u = usage_with_cache(0, 0, 0, 1);
@@ -9168,11 +7864,6 @@ mod cache_health_wire_tests {
 
 #[cfg(test)]
 mod context_usage_wire_tests {
-    //! `resolve_usage_wire_fields` — the exact plumbing `list_contexts` uses
-    //! to fill `ContextHandleInfo.contextWindow` / `contextUsedTokens` /
-    //! `contextUsedPct`. Pins down the sentinel selection this task's
-    //! `-1.0` convention exists for: a genuinely 0%-used KNOWN window must
-    //! never collide with "window unknown" or "no usage yet".
     use super::{resolve_usage_wire_fields, ContextUsageRow};
     use kaijutsu_types::ContextId;
 
@@ -9206,9 +7897,6 @@ mod context_usage_wire_tests {
         assert_eq!(resolve_usage_wire_fields(Some(&u), None), (0, 50_000, -1.0));
     }
 
-    /// The case the `-1.0` sentinel exists for: a genuinely 0%-used
-    /// context against a KNOWN window must be `Some(0.0)`-shaped
-    /// (`(window, 0, 0.0)`), never confused with the unknown triple above.
     #[test]
     fn zero_usage_known_window_is_real_zero_not_unknown() {
         let u = usage(0, 0);
@@ -9228,14 +7916,8 @@ mod context_usage_wire_tests {
     }
 }
 
-/// Resolve one context's background-process ambient-state wire quintuple
-/// (`ContextHandleInfo.background*`, `kaijutsu.capnp` @23-@27) from its
-/// `ShellOperationSummary` (`kaijutsu_kernel::shell_operations`). Pulled out of
-/// `list_contexts` so the sentinel selection — `0`/empty-string/`-1` for
-/// "nothing running, nothing finished" — is unit-testable independent of
-/// the capnp builder (`background_wire_tests` below). Never fabricates: a
-/// context with no background history at all gets every field's honest
-/// "none" sentinel, same spirit as `resolve_usage_wire_fields` above.
+/// Resolve `(runningCount, oldestRunningStartedAt, lastFinishedAt, lastFinishedStatus, lastExitCode)`
+/// (`0` / `""` / `-1` sentinels when absent).
 fn resolve_background_wire_fields(
     summary: &kaijutsu_kernel::shell_operations::ShellOperationSummary,
 ) -> (u32, u64, u64, &'static str, i32) {
@@ -9254,11 +7936,6 @@ fn resolve_background_wire_fields(
 
 #[cfg(test)]
 mod background_wire_tests {
-    //! `resolve_background_wire_fields` — the exact plumbing `list_contexts`
-    //! uses to fill `ContextHandleInfo.background*`. Pins down the sentinel
-    //! convention: `0`/empty/`-1` mean "nothing to report", and must never
-    //! collide with a real (and legitimately zero-ish) value — mirroring
-    //! `context_usage_wire_tests` above for the `contextUsedPct` sentinel.
     use super::resolve_background_wire_fields;
     use kaijutsu_kernel::shell_operations::{ShellOperationFinishedSummary as BackgroundFinishedSummary, ShellOperationSummary as BackgroundSummary};
 
@@ -9286,9 +7963,6 @@ mod background_wire_tests {
         );
     }
 
-    /// The case the `-1` sentinel exists for: a real exit code of `0` (a
-    /// perfectly ordinary successful exit) must round-trip as `Some(0)`-shaped
-    /// wire data, never confused with "no exit code to report".
     #[test]
     fn exited_zero_is_a_real_zero_not_unknown() {
         let summary = BackgroundSummary {
@@ -9321,8 +7995,6 @@ mod background_wire_tests {
         assert_eq!(resolve_background_wire_fields(&summary), (0, 0, 5_000, "exited", 9));
     }
 
-    /// A killed process has no exit code at all — the wire must carry the
-    /// `-1` "none" sentinel, never a fabricated `0` or a signal number.
     #[test]
     fn killed_has_no_exit_code_wire_sentinel() {
         let summary = BackgroundSummary {
@@ -9341,9 +8013,6 @@ mod background_wire_tests {
         );
     }
 
-    /// Some still running AND a past finish both known at once (a job
-    /// finished while another is still going) — both halves must surface
-    /// together, neither one suppressing the other.
     #[test]
     fn running_and_last_finished_coexist() {
         let summary = BackgroundSummary {
@@ -9362,9 +8031,7 @@ mod background_wire_tests {
     }
 }
 
-// ============================================================================
-// VFS Implementation
-// ============================================================================
+// --- VFS Implementation ---
 
 struct VfsImpl {
     kernel: Arc<Kernel>,
@@ -9376,22 +8043,11 @@ impl VfsImpl {
     }
 }
 
-/// Convert VfsError to capnp Error.
-///
-/// This discards the variant and keeps only its `Display` text, which is
-/// the collapse `docs/error-chain.md` names: a caller is left grepping
-/// prose to tell a refusal from a fault. `read` no longer uses it — it
-/// carries [`VfsErrorKind`] on the result instead. The remaining callers
-/// (`write`, `create`, `snapshot`) still do; they are the rest of this
-/// lane, not an endorsement.
+/// Convert VfsError to capnp Error (legacy string-only error for write/create/snapshot).
 fn vfs_err_to_capnp(e: kaijutsu_kernel::VfsError) -> capnp::Error {
     capnp::Error::failed(format!("{}", e))
 }
 
-/// Project the kernel's VFS error classification onto the wire enum.
-///
-/// A total match, so a new [`kaijutsu_types::VfsErrorKind`] variant fails
-/// to compile here rather than silently becoming `io`.
 fn vfs_kind_to_capnp(kind: kaijutsu_types::VfsErrorKind) -> VfsErrorKind {
     use kaijutsu_types::VfsErrorKind as K;
     match kind {
@@ -9412,15 +8068,7 @@ fn vfs_kind_to_capnp(kind: kaijutsu_types::VfsErrorKind) -> VfsErrorKind {
     }
 }
 
-/// Project a refusal onto the wire.
-///
-/// Both matches are total, so a new [`kaijutsu_types::RefusalKind`] or
-/// [`kaijutsu_types::AskStatus`] variant fails to compile here rather than
-/// silently arriving as a neighbouring one.
-///
-/// An absent `ask` is left uninitialized so `hasAsk` reads false — a
-/// capability refusal asks nobody, and writing an empty id where a handle
-/// belongs is what the structured shape exists to stop.
+/// Project a refusal onto the wire (leaves `ask` uninitialized when absent).
 fn set_refusal(
     builder: &mut crate::kaijutsu_capnp::refusal::Builder<'_>,
     refusal: &kaijutsu_types::Refusal,
@@ -9507,9 +8155,7 @@ impl vfs::Server for VfsImpl {
         let kernel = self.kernel.clone();
 
         Promise::from_future(async move {
-            // A refused read is a result, not a transport fault
-            // (`docs/error-chain.md`). Only a genuine fault throws from here,
-            // and reaching a verdict is not one.
+            // Refused reads return a typed `VfsErrorKind` result rather than throwing.
             match kernel.read(Path::new(&path), offset, size).await {
                 Ok(data) => {
                     results.get().set_data(&data);
@@ -9639,8 +8285,7 @@ impl vfs::Server for VfsImpl {
     }
 }
 
-/// Recursively fill a capnp `SnapshotNode` builder from the owned kernel tree
-/// (`Vfs.snapshot`, FSN world stage-0/1 plumbing — docs/scenes/vfs.md).
+/// Recursively fill a capnp `SnapshotNode` builder.
 fn set_snapshot_node(
     builder: &mut crate::kaijutsu_capnp::snapshot_node::Builder,
     node: &kaijutsu_kernel::SnapshotNode,
@@ -9667,14 +8312,6 @@ fn set_snapshot_node(
 
 #[cfg(test)]
 mod vfs_getattr_generation_tests {
-    //! `Vfs.getattr`'s `generation` field (docs/issues.md, "The wire
-    //! `FileAttr` carries no `generation`") — the coherence primitive a
-    //! poller compares against a cached value to skip a re-`read`. Drives
-    //! `VfsImpl` as a local, in-process capnp-rpc client/server pair (no
-    //! socket, no SSH, no subprocess — the same `capnp_rpc::new_client`
-    //! seam `semantic_search_tests` uses above) against a real `Kernel`
-    //! over a mounted `MemoryBackend`, so the whole kernel-attr → wire-attr
-    //! mapping is exercised, not just `set_file_attr` in isolation.
     use super::*;
     use kaijutsu_kernel::MemoryBackend;
 
@@ -9748,15 +8385,10 @@ mod vfs_getattr_generation_tests {
     }
 }
 
-// ============================================================================
-// Synthesis (Rhai-driven keyword extraction + representative block selection)
-// ============================================================================
+// --- Tests ---
 
 #[cfg(test)]
 mod filtered_subscribe_pattern_tests {
-    //! The filtered block-subscription FlowBus pattern must always be a superset
-    //! of what `matches_filter` passes — in particular it must never narrow away
-    //! `RenderCue` directives (which `matches_filter` passes unconditionally).
     use super::filtered_subscribe_pattern;
     use kaijutsu_types::BlockFlowKind::*;
 
@@ -9767,9 +8399,6 @@ mod filtered_subscribe_pattern_tests {
 
     #[test]
     fn single_non_directive_filter_widens_to_catch_directives() {
-        // The old inline code narrowed these to "block.status" /
-        // "block.text_appended" and silently dropped RenderCue directives —
-        // this is the regression guard.
         assert_eq!(filtered_subscribe_pattern(&[StatusChanged]), "block.*");
         assert_eq!(filtered_subscribe_pattern(&[TextAppended]), "block.*");
         assert_eq!(filtered_subscribe_pattern(&[Inserted]), "block.*");
@@ -9784,9 +8413,6 @@ mod filtered_subscribe_pattern_tests {
 
 #[cfg(test)]
 mod live_status_tests {
-    //! `derive_context_live_status` — the per-context pulse signal the time well
-    //! reads off `listContexts`. Locks in the running-wins / error-only-if-tail /
-    //! non-sticky semantics.
     use super::derive_context_live_status;
     use kaijutsu_types::Status;
 
@@ -9838,30 +8464,17 @@ mod live_status_tests {
 
 #[cfg(test)]
 mod subscriber_health_tests {
-    //! `SubscriberHealth` — tracks *streak duration*, not strike count, so a
-    //! transient client stall can't permanently sever a FlowBus subscription
-    //! (2026-06-17 "every external shell call times out after restart") NOR
-    //! can a completed shell command's ~4-event completion burst — all of
-    //! which can time out from one blip — trip a false reap (2026-07-17 "MCP
-    //! shell calls time out ~50% of the time"). Reaping is for a failure
-    //! streak that runs *continuously* past the threshold; a success resets.
     use super::SubscriberHealth;
     use std::time::Duration;
 
     #[test]
     fn single_failure_does_not_reap() {
         let mut h = SubscriberHealth::new(Duration::from_secs(15));
-        // One transient timeout must NOT kill the subscription — this is the
-        // whole bug: the old code broke here and the MCP went silent forever.
         assert!(h.record(false), "a single failure must keep the bridge alive");
     }
 
     #[test]
     fn burst_of_failures_within_window_does_not_reap() {
-        // A completed shell command fans out ~4 callbacks back-to-back; if a
-        // transient write stall times out all of them, that whole burst lands
-        // in well under a second. None of it should trip a threshold this
-        // much larger than the burst.
         let mut h = SubscriberHealth::new(Duration::from_millis(200));
         for n in 1..=4 {
             assert!(
@@ -9873,10 +8486,6 @@ mod subscriber_health_tests {
 
     #[test]
     fn failures_spanning_past_threshold_reap() {
-        // A genuinely wedged/starved subscriber keeps failing every callback;
-        // once that losing streak has run continuously past the threshold
-        // (and isn't just a pair of blips — see the sparse test below), the
-        // next failure reaps it.
         let threshold = Duration::from_millis(30);
         let mut h = SubscriberHealth::new(threshold);
         assert!(h.record(false), "first failure starts the streak, not a reap");
@@ -9890,12 +8499,6 @@ mod subscriber_health_tests {
 
     #[test]
     fn two_sparse_failures_straddling_the_window_do_not_reap() {
-        // A low-frequency subscriber (editor idle between edits) can go 15s+
-        // between callbacks. One blip, a long quiet stretch, then another
-        // blip technically *spans* the duration threshold — but two isolated
-        // failures are not a wedge, and reaping here would be harsher than
-        // even the old 3-strike rule. The minimum-failure-count guard exists
-        // for exactly this shape (kaibo or-kimi review find, 2026-07-17).
         let threshold = Duration::from_millis(30);
         let mut h = SubscriberHealth::new(threshold);
         assert!(h.record(false), "first blip survives");
@@ -9917,9 +8520,6 @@ mod subscriber_health_tests {
         assert!(h.record(false), "streak starts");
         std::thread::sleep(threshold * 2);
         assert!(h.record(true), "success clears the streak before it reaps");
-        // The streak restarted at the success above, so a fresh failure right
-        // now is well inside the threshold again — even though the *first*
-        // failure was long enough ago that an un-reset streak would reap.
         assert!(
             h.record(false),
             "streak was reset by the success — a fresh failure must not reap"
@@ -9927,7 +8527,7 @@ mod subscriber_health_tests {
     }
 
     #[test]
-    fn steady_success_never_reaps() {
+    fn steady_success_does_not_reap() {
         let mut h = SubscriberHealth::new(Duration::from_secs(15));
         for _ in 0..100 {
             assert!(h.record(true));
@@ -9937,11 +8537,6 @@ mod subscriber_health_tests {
 
 #[cfg(test)]
 mod shell_value_conversion_tests {
-    //! `value_to_shell_value` / `shell_value_to_value` — the kaish `ast::Value`
-    //! ⇄ Cap'n Proto `ShellValue` bridge. Locks in the kaish 0.9 migration where
-    //! `Value::Blob(BlobRef)` became `Value::Bytes(Vec<u8>)`: inline binary must
-    //! survive the wire byte-for-byte (no base64-string fudge, no lossy decode),
-    //! and a legacy `blob` from an older peer must surface as a String path.
     use super::{shell_value_to_value, value_to_shell_value};
     use crate::kaijutsu_capnp::shell_value;
     use kaish_kernel::ast::Value;
@@ -9982,9 +8577,6 @@ mod shell_value_conversion_tests {
 
     #[test]
     fn legacy_blob_decodes_to_string_path() {
-        // kaish 0.9 never produces `blob`, but an older peer might. It carries a
-        // path string, so it must come back as a String — never mis-typed as
-        // binary, never dropped.
         let mut msg = capnp::message::Builder::new_default();
         msg.init_root::<shell_value::Builder>()
             .set_blob("/v/cas/deadbeef");
@@ -10060,10 +8652,6 @@ mod connection_state_tests {
         );
     }
 
-    /// The crashed-sink hole, closed at the seam that actually fires: a sink
-    /// that dies never sends `present=false`, so `ConnectionState::Drop` must
-    /// take its presence records with it. Same lifecycle as the subscription
-    /// and `session_contexts` cleanup above — no separate teardown to forget.
     #[test]
     fn drop_reaps_this_connections_midi_presence() {
         use kaijutsu_kernel::midi_presence::{
@@ -10072,11 +8660,9 @@ mod connection_state_tests {
 
         let store = Arc::new(MidiPresenceStore::new());
         let mut state = ConnectionState::new(test_principal(), session_context_map());
-        // What the report handler does on every report, before it records.
         state.attach_midi_presence(store.clone());
         let session_id = state.session_id;
 
-        // What this connection's sink reported…
         store
             .record(MidiPresenceRecord::from_sink(
                 "keystep-pro",
@@ -10087,7 +8673,6 @@ mod connection_state_tests {
                 SinkAttribution::new(session_id, "moltar"),
             ))
             .unwrap();
-        // …and what a *different* sink reported, which must survive.
         let other = kaijutsu_types::SessionId::new();
         store
             .record(MidiPresenceRecord::from_sink(
@@ -10104,8 +8689,7 @@ mod connection_state_tests {
 
         assert!(
             store.get("keystep-pro").is_none(),
-            "ConnectionState::Drop must un-know what a now-dead sink claimed \
-             (removed → unknown, never a fabricated present=false)",
+            "ConnectionState::Drop must un-know what a now-dead sink claimed"
         );
         assert!(
             store.get("minibrute").is_some(),
@@ -10113,12 +8697,6 @@ mod connection_state_tests {
         );
     }
 
-    /// A connection that never reported presence carries no store handle, so
-    /// its Drop reaps nothing at all — the reap is driven by the handle the
-    /// report path attached, not by a session id fished out of somewhere
-    /// global. (In production the two are inseparable: the handler attaches
-    /// before it records, so a record bearing this session id can only exist
-    /// on an attached connection.)
     #[test]
     fn drop_without_a_presence_report_touches_nothing() {
         use kaijutsu_kernel::midi_presence::{
@@ -10128,8 +8706,6 @@ mod connection_state_tests {
         let store = Arc::new(MidiPresenceStore::new());
         let state = ConnectionState::new(test_principal(), session_context_map());
         let session_id = state.session_id;
-        // A record keyed to this very session, but never attached: an
-        // unattached connection is not a reaper.
         store
             .record(MidiPresenceRecord::from_sink(
                 "keystep-pro",
@@ -10146,8 +8722,6 @@ mod connection_state_tests {
 
     #[test]
     fn cancel_token_is_shared_with_clones() {
-        // Each spawn_local task captures `cancel_token()`; verify all
-        // captured handles fire from a single Drop.
         let session_contexts = session_context_map();
         let state = ConnectionState::new(test_principal(), session_contexts);
         let a = state.cancel_token();
@@ -10157,43 +8731,13 @@ mod connection_state_tests {
     }
 }
 
-/// Pins the `subscribe_blocks_filtered` dedupe contract described at
-/// `SharedKernelState::subscription_registry`:
-/// * a reconnect from the SAME (principal, instance) replaces the prior live
-///   subscription rather than stacking a second one — the design the
-///   registry exists to implement;
-/// * TWO DIFFERENT instances for the same principal must coexist — this is
-///   the regression this file exists to catch. `kaijutsu-mcp`
-///   (`crates/kaijutsu-mcp/src/lib.rs:459`) and `kaijutsu-app`
-///   (`crates/kaijutsu-app/src/connection/actor_plugin.rs:239,633`) used to
-///   pass a hardcoded literal instance ("mcp-server" / "bevy-client"), so
-///   every process of that client claimed the same registry slot and
-///   silently evicted each other's block-event bridge. A test built
-///   directly against `register_subscription` — the exact map mutation the
-///   live RPC path calls — reproduces that failure mode without a live SSH
-///   session: construct it with the *old* buggy call shape (same literal
-///   instance for two "processes") and the coexistence assertion below
-///   fails, because the second insert evicts the first regardless of which
-///   session registered it. That is the theft bug, caught in-process.
-///
-/// Also pins the observability behavior added alongside the fix: a
-/// same-connection replacement is quiet (`ReplacedSameConnection`), a
-/// cross-connection replacement is flagged (`ReplacedDifferentConnection`,
-/// carrying the prior session and the replaced subscription's age) so an
-/// operator can tell a reconnect from a theft.
 #[cfg(test)]
 mod subscription_registry_tests {
     use super::*;
 
-    /// A no-op task standing in for a live FlowBus bridge task: never
-    /// resolves, so `AbortHandle::is_finished()` reads false until aborted —
-    /// matching a subscription bridge that's actually still running.
     fn live_abort_handle() -> tokio::task::AbortHandle {
         let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
         let handle = tokio::spawn(async move {
-            // Never resolves on its own (sender is dropped only when the
-            // whole runtime tears down at test end) — stands in for a live
-            // bridge task blocked in `tokio::select!`.
             let _ = rx.await;
         });
         handle.abort_handle()
@@ -10295,10 +8839,7 @@ mod subscription_registry_tests {
         assert_eq!(
             registry.lock().len(),
             2,
-            "two distinct instances for the same principal must coexist as \
-             two live entries — this is the exact case the pre-fix hardcoded \
-             instance literal collapsed into one, causing the silent \
-             block-event-bridge theft",
+            "two distinct instances for the same principal must coexist"
         );
 
         let a_alive = registry
@@ -10386,12 +8927,6 @@ mod subscription_registry_tests {
         );
     }
 
-    /// A subscription bridge task removes its own registry entry on natural
-    /// exit, but only when that entry is still the one it registered.
-    /// Companion to
-    /// `crates/kaijutsu-server/tests/rpc_connection_fd_leak.rs`'s
-    /// `subscribe_blocks_filtered_fresh_instance_leaks_eventpoll_fds`, at the
-    /// registry-mutation level rather than over a live SSH connection.
     #[tokio::test]
     async fn natural_exit_removes_its_own_still_current_entry() {
         let registry: parking_lot::Mutex<HashMap<(PrincipalId, String), SubscriptionEntry>> =
@@ -10406,15 +8941,10 @@ mod subscription_registry_tests {
         assert!(removed, "a still-current entry must be removed on natural exit");
         assert!(
             registry.lock().is_empty(),
-            "a finished, unreplaced subscription must not linger in the registry \
-             forever — that is the fd leak this fix closes",
+            "a finished, unreplaced subscription must not linger in the registry",
         );
     }
 
-    /// The other half: a natural exit must NOT remove an entry that a
-    /// reconnect already replaced — including a same-session reconnect
-    /// (`ReplacedSameConnection`), where `session_id` alone can't tell the
-    /// old registration from the new one. Only the generation can.
     #[tokio::test]
     async fn natural_exit_does_not_remove_a_replaced_entry() {
         let registry: parking_lot::Mutex<HashMap<(PrincipalId, String), SubscriptionEntry>> =
@@ -10426,21 +8956,12 @@ mod subscription_registry_tests {
         let old_generation = next_subscription_generation();
         register_subscription(&registry, key.clone(), session, live_abort_handle(), old_generation);
 
-        // Same connection re-subscribes (e.g. a changed filter) — same
-        // session id, a NEW generation, and the old task's `AbortHandle` is
-        // aborted by `register_subscription` itself. If the old task's
-        // future still ran its self-removal code (it shouldn't — `abort()`
-        // drops the future without resuming it — but this test does not rely
-        // on that), the generation check must refuse to remove the new entry.
         let new_generation = next_subscription_generation();
         let outcome = register_subscription(&registry, key.clone(), session, live_abort_handle(), new_generation);
         assert_eq!(outcome, SubscriptionRegistration::ReplacedSameConnection);
 
         let removed = remove_subscription_if_current(&registry, &key, old_generation);
-        assert!(
-            !removed,
-            "an outdated generation must never remove a newer live registration",
-        );
+        assert!(!removed);
         assert_eq!(
             registry.lock().len(),
             1,
@@ -10456,20 +8977,8 @@ mod subscription_registry_tests {
 
 #[cfg(test)]
 mod turn_event_wire_mapping_tests {
-    //! The kernel→wire half of the turn-outcome encoding.
-    //!
-    //! The client crate pins the wire→client half (`turn_events_tests` in
-    //! `kaijutsu-client`), so between them the whole chain — kernel
-    //! `TurnStopReason` → capnp enumerant → client `TurnCompletedStopReason` —
-    //! is pinned without needing a live turn to hit every ending. That matters
-    //! because the endings hardest to reach in an e2e test (a cancel winning a
-    //! race against a mock provider, a real token-ceiling truncation) are the
-    //! ones a collapsed mapping would hide.
-
     use super::*;
 
-    /// Each kernel reason gets its own enumerant. A collapsed mapping would
-    /// report a cancelled turn to every client as a clean end of turn.
     #[test]
     fn every_stop_reason_has_its_own_enumerant() {
         use crate::kaijutsu_capnp::TurnStopReason as W;
@@ -10526,20 +9035,11 @@ mod turn_event_wire_mapping_tests {
 
 #[cfg(test)]
 mod status_wire_mapping_tests {
-    //! The Rust↔capnp encoding of block `Status`.
-    //!
-    //! The two enums are deliberately in different orders: the Rust
-    //! declaration order is a comparison rank (`Pending < Running < Waiting <
-    //! Done < Error`) while the capnp ordinals are append-only, so `waiting`
-    //! is `@5` on the wire and third in the rank. Nothing enforces the
-    //! correspondence but these two functions, which is why it is pinned
-    //! here rather than trusted.
+    //! Rust declaration order is a comparison rank while capnp ordinals are append-only
+    //! (`waiting` is `@5` on the wire), so round-trip and identity are pinned here.
 
     use super::*;
 
-    /// Round-trips every variant. A mapping that sent `Waiting` as `Error`
-    /// would compile, pass every other test, and tell a client a gated call
-    /// had failed.
     #[test]
     fn every_status_round_trips_through_the_wire() {
         for status in [
@@ -10577,23 +9077,12 @@ mod status_wire_mapping_tests {
 
 #[cfg(test)]
 mod rc_thread_stack_tests {
-    //! Every thread that can run kaish is spawned through
-    //! `kaijutsu_kernel::spawn_kaish_thread`, which reserves
-    //! `KAISH_RC_THREAD_STACK`; on the default 2 MiB stack, kaish's deep
-    //! re-entry on a create or fork overflows and aborts the server.
-    //!
-    //! This enforces it structurally instead of pinning a fixed list of
-    //! thread names: a bare, unwrapped `std::thread` builder call under
-    //! `crates/*/src` (kernel and server) is either the helper's own
-    //! definition or a named, reasoned exemption below — any other hit is a
-    //! new kaish-reachable thread that forgot to reserve the stack.
+    //! Structural check that kaish-reachable threads spawn via `spawn_kaish_thread`
+    //! (`KAISH_RC_THREAD_STACK`) unless allow-listed in `ALLOWED_NON_KAISH`.
 
     use std::path::{Path, PathBuf};
 
-    /// The exact call-site text every kaish-reachable thread must go through
-    /// `spawn_kaish_thread` instead of writing directly. Built with
-    /// `concat!` so this module's own source — which necessarily talks
-    /// about that text — never matches its own scan.
+    // Built with `concat!` so this file doesn't match its own scan.
     const BARE_BUILDER_CALL: &str = concat!("thread", "::", "Builder::new()");
 
     /// One bare-builder occurrence: its file, 1-based line, and that line's
@@ -10642,10 +9131,7 @@ mod rc_thread_stack_tests {
         hits
     }
 
-    /// Threads that never reach kaish, named so a future addition here is a
-    /// deliberate, reviewed decision rather than a silent exemption. Matched
-    /// against a small window of lines around the bare builder, so a name
-    /// set a line or two away from `.new()` still counts.
+    /// Threads that do not reach kaish.
     const ALLOWED_NON_KAISH: &[(&str, &str)] = &[
         (
             "editor-reconciler",
@@ -10826,11 +9312,7 @@ mod semantic_search_tests {
         tokio::task::LocalSet::new().run_until(async {
             let dir = tempfile::tempdir().unwrap();
             let db = KernelDb::open(dir.path().join("kernel.db")).unwrap();
-            // create_shared_kernel refuses to start without a live root
-            // character (docs/character.md, "Bootstrap: the person creates
-            // themself") — seed one directly, the way `kaijutsu-server init`
-            // would, since this test drives create_shared_kernel straight
-            // off a hand-built kernel.db.
+            // Seed a root character directly (`create_shared_kernel` requires one).
             db.insert_character(&kaijutsu_kernel::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: PrincipalId::new(),
                 name: "tester".to_string(),

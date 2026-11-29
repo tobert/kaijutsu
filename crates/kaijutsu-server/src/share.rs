@@ -1,20 +1,8 @@
-//! `kaijutsu-share` subsystem orchestration — the server-side half of `/r`
-//! client shares (`docs/slash-r.md`, slice 1).
+//! `kaijutsu-share` subsystem orchestration — server half of `/r` client shares.
 //!
-//! Unlike the forward SFTP adapter (kernel plays the SFTP *server* role) or
-//! the capnp RPC channel (`!Send`, pinned to a dedicated thread), this is the
-//! **role swap**: the kernel plays the SFTP *client* role
-//! (`russh_sftp::client::rawsession::RawSftpSession`) against the channel the
-//! remote client just opened and is now serving its own `Handler` on. SFTP
-//! futures are `Send`, so — like the forward adapter — this rides the
-//! server's ambient tokio runtime, never the capnp `LocalSet`.
-//!
-//! This module owns the whole registration lifecycle: validate the freshly
-//! dialed session (the required generation extension, the self-describing
-//! `/index` manifest, each advertised share), hand it to
-//! [`kaijutsu_kernel::ShareRegistry`], then wait for the channel to close and
-//! unregister. [`kaijutsu_kernel::ShareRegistry`] itself stays orchestration-free
-//! — it only stores validated data and serves `VfsOps` calls.
+//! Runs a reverse-SFTP `RawSftpSession` on the server's ambient tokio runtime
+//! (SFTP futures are `Send`, unlike the capnp `LocalSet`), validates `/index`
+//! and registers the session with [`kaijutsu_kernel::ShareRegistry`] until close.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -37,38 +25,13 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 /// buggy client.
 const MAX_MANIFEST_LEN: usize = 64 * 1024;
 
-/// How often an idle registered session is pinged (`ShareRegistry::ping` —
-/// one `LSTAT /index` under `SHARE_OP_TIMEOUT`). [`ClosedSignalStream`]
-/// catches a channel that closes CLEANLY (EOF/write error reach its polls
-/// because the session's internal read loop runs continuously), but a
-/// silently-dead peer (network partition, suspended laptop — no FIN ever
-/// arrives) leaves the read pending forever; only traffic surfaces that, and
-/// an idle session generates none. The keepalive IS that traffic, so a dead
-/// idle client vanishes from `/r` within one interval instead of squatting
-/// until the next VFS op ("Disconnect = unmount, loud", `docs/slash-r.md`).
+/// Keepalive ping interval (`ShareRegistry::ping`) for detecting half-open dead peers.
 ///
-/// Must stay strictly greater than [`SHARE_OP_TIMEOUT`] (10s): the keepalive
-/// loop below awaits one tick, then awaits the ping itself, which is bounded
-/// by `SHARE_OP_TIMEOUT` internally (`ShareRegistry::ping` →
-/// `timeout_op`). If the op bound ever reached or exceeded this interval, a
-/// still-alive-but-slow ping would still be in flight when the next tick
-/// fires — `tokio::time::interval`'s default burst behavior would then fire
-/// that tick immediately once the ping resolves, collapsing the intended
-/// gap between pings and defeating "within one interval" as a bound on
-/// detection latency. This is not a tier from [`kaijutsu_types::timeout::tiers`]
-/// (no fixed tier matches a periodic keepalive interval); the real
-/// dependency is on `SHARE_OP_TIMEOUT`, pinned by
-/// `keepalive_interval_outlasts_the_ping_it_paces` below.
+/// Must exceed [`SHARE_OP_TIMEOUT`] (10s) so a slow ping does not overlap the next
+/// tick and collapse `tokio::time::interval` pacing (see test below).
 pub const SHARE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Wraps a stream, cancelling `cancel` the moment it observes EOF (a
-/// zero-byte read) or a read/write error — the proactive disconnect signal
-/// [`run_share_session`] awaits instead of discovering the channel is dead
-/// only on the next VFS-driven op. `RawSftpSession` (and the free `client::run`
-/// it's built on) expose no "wait until closed" hook of their own, so this is
-/// the seam: same shape as `ConnectionHandler`'s `ActivityStream` in `ssh.rs`
-/// (a transparent read/write passthrough that observes traffic), fed a
-/// `CancellationToken` instead of a liveness timestamp.
+/// Cancels `cancel` on EOF or I/O error since `RawSftpSession` exposes no close hook.
 struct ClosedSignalStream<S> {
     inner: S,
     cancel: CancellationToken,
@@ -121,12 +84,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ClosedSignalStream<S> {
     }
 }
 
-/// Drive one `kaijutsu-share` channel end-to-end: validate + register, then
-/// watch for disconnect (channel-close signal OR failed keepalive) and
-/// unregister. Never returns an error — every failure is logged and the
-/// session simply never (or no longer) appears under `/r`, matching the
-/// fail-loud-but-don't-crash-the-connection posture the rest of the SSH
-/// server uses for a single misbehaving client.
+/// Validate and register one `kaijutsu-share` channel, watch for disconnect/keepalive
+/// failure, then unregister (logs errors instead of propagating).
 pub async fn run_share_session<S>(stream: S, principal: PrincipalId, registry: Arc<ShareRegistry>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -134,10 +93,7 @@ where
     run_share_session_with_keepalive(stream, principal, registry, SHARE_KEEPALIVE_INTERVAL).await
 }
 
-/// [`run_share_session`] with an explicit keepalive interval — public so the
-/// integration suite can drive the keepalive path on a test-scale interval
-/// instead of waiting out [`SHARE_KEEPALIVE_INTERVAL`]; production always
-/// enters through [`run_share_session`].
+/// Test entry point with a configurable keepalive interval.
 pub async fn run_share_session_with_keepalive<S>(
     stream: S,
     principal: PrincipalId,
@@ -163,12 +119,7 @@ pub async fn run_share_session_with_keepalive<S>(
                     _ = cancel.cancelled() => break,
                     _ = tick.tick() => {}
                 }
-                // One cheap wire op; the registry takes the session lock only
-                // for the ping itself, never across this loop's waiting. The
-                // ping is RACED against the close signal: a channel that dies
-                // mid-ping trips `ClosedSignalStream` (the write fails), and
-                // waiting out the ping's full op-timeout after the channel
-                // already declared itself dead would just delay eviction.
+                // Race ping against close signal so a mid-ping write failure evicts immediately.
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     result = registry.ping(&client_id) => {
@@ -305,14 +256,6 @@ mod tests {
     use super::*;
     use kaijutsu_client::{ShareArg, ShareHandler, ShareServerConfig};
 
-    /// [`SHARE_KEEPALIVE_INTERVAL`]'s doc claims it must outlast
-    /// [`SHARE_OP_TIMEOUT`] — the interval paces a loop whose body is one
-    /// ping bounded by that op timeout. If this ever flips, a slow ping can
-    /// still be in flight when the next tick is already due, and
-    /// `tokio::time::interval`'s burst catch-up fires the next ping the
-    /// instant the first one resolves — no gap, and detection latency for a
-    /// dead-but-quiet peer is no longer bounded by "one interval" the way
-    /// the doc above promises.
     #[test]
     fn keepalive_interval_outlasts_the_ping_it_paces() {
         assert!(
