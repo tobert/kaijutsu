@@ -1058,6 +1058,23 @@ impl VfsOps for MountTable {
         fs.read_all(&relative).await
     }
 
+    /// Delegate `write_all` to the owning backend so its own whole-file
+    /// replacement is reached; the trait default would truncate and rewrite
+    /// in place.
+    async fn write_all(&self, path: &Path, data: &[u8]) -> VfsResult<()> {
+        let (fs, relative) = self.find_mount(path).await?;
+        let existed = fs.getattr(&relative).await.is_ok();
+        self.name_refusal(path, fs.write_all(&relative, data).await).await?;
+        let parent = Self::parent_dir(path);
+        if !existed {
+            self.bump_generation(&parent);
+        }
+        // Count the create-or-truncate and the write, as the trait default does.
+        self.bump_activity(&parent);
+        self.bump_activity(&parent);
+        Ok(())
+    }
+
     async fn write_all_with_preimage(
         &self, path: &Path, data: &[u8], limit: Option<usize>,
     ) -> VfsResult<FilePreimage> {
@@ -2138,6 +2155,24 @@ mod tests {
             relative_link(Path::new("top.kai"), Path::new("lib/x.kai")),
             PathBuf::from("lib/x.kai")
         );
+    }
+
+    #[tokio::test]
+    async fn write_all_through_a_plain_mount_replaces_the_file() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("rc.kai"), "old").unwrap();
+        let table = MountTable::new();
+        table.mount("/config", crate::vfs::backends::LocalBackend::new(dir.path())).await;
+
+        let mut held = std::fs::File::open(dir.path().join("rc.kai")).unwrap();
+        table.write_all(Path::new("/config/rc.kai"), b"new").await.unwrap();
+        table.write_all_with_preimage(Path::new("/config/rc.kai"), b"newer", Some(64)).await.unwrap();
+
+        let mut seen = String::new();
+        held.read_to_string(&mut seen).unwrap();
+        assert_eq!(seen, "old", "the held descriptor must still see the replaced file");
+        assert_eq!(std::fs::read(dir.path().join("rc.kai")).unwrap(), b"newer");
     }
 
     #[tokio::test]

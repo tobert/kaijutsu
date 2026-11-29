@@ -82,7 +82,7 @@ pub fn fold_ledger(app: &mut App, state: &LedgerState) -> Option<LedgerFold> {
 /// and whose last card read did not miss. A card is never raised for a seat
 /// you are not looking at.
 pub fn card_candidate(app: &App) -> Option<String> {
-    if app.ask_card.is_some() || app.ledger_view.is_some() {
+    if app.ask_card.is_some() || app.overlay.ledger().is_some() {
         return None;
     }
     let current = app.current?;
@@ -215,7 +215,7 @@ pub fn escalation_notice(request_id: &str, answer: Result<kaijutsu_client::AskAn
 pub fn land_show(app: &mut App, request_id: &str, read: Result<Option<AskDetail>, CallError>) {
     match read {
         Ok(Some(detail)) => {
-            if let Some(view) = app.ledger_view.as_mut() {
+            if let Some(view) = app.overlay.ledger_mut() {
                 view.detail = Some(detail);
             }
         }
@@ -260,7 +260,7 @@ pub fn land_ledger(app: &mut App, reads: Result<LedgerReads, CallError>, now_ms:
     if let Some(card) = app.ask_card.take() {
         app.asks_set_aside.insert(card.request_id);
     }
-    app.ledger_view = Some(LedgerViewState { rows, filter: String::new(), selected: 0, filtering: false, detail: None });
+    app.overlay = crate::app::Overlay::Ledger(LedgerViewState { rows, filter: String::new(), selected: 0, filtering: false, detail: None });
 }
 
 /// One ask's record as the ledger view's PENDING row, its age taken at
@@ -581,7 +581,7 @@ mod tests {
             ("a-1".to_string(), Ok(Some(done))),
         ];
         land_ledger(&mut app, Ok(reads), 0);
-        let rows = &app.ledger_view.as_ref().unwrap().rows;
+        let rows = &app.overlay.ledger().unwrap().rows;
         let shape: Vec<(bool, &str)> =
             rows.iter().map(|row| (matches!(row, LedgerRow::Pending(_)), row.request_id())).collect();
         assert_eq!(shape, vec![(true, "o-1"), (false, "a-1")]);
@@ -655,7 +655,7 @@ mod tests {
         let (mut app, _) = app_with_program_card(|_, _| {});
         let reads = vec![("a-1".to_string(), Ok(Some(detail("a-1", ContextId::new(), "rm"))))];
         land_ledger(&mut app, Ok(reads), 0);
-        assert!(app.ledger_view.is_some());
+        assert!(app.overlay.ledger().is_some());
         assert!(app.ask_card.is_none(), "the card is not drawn under the ledger");
         assert!(app.asks_set_aside.contains("a-1"));
         app.asks_set_aside.clear();

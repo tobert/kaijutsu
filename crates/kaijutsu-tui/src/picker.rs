@@ -17,7 +17,7 @@ use ratatui::layout::{Constraint, Layout};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
-use unicode_width::UnicodeWidthChar;
+use crate::width::{display_width, ellipsize, pad};
 
 use crate::present::Palette;
 
@@ -161,7 +161,7 @@ impl PickerTails {
 /// Head of the first non-empty line, truncated. `None` for nothing visible.
 fn head_line(content: &str) -> Option<String> {
     let line = content.lines().find(|l| !l.trim().is_empty())?;
-    Some(truncate_chars(line.trim(), TAIL_CHARS))
+    Some(ellipsize(line.trim(), TAIL_CHARS))
 }
 
 /// Map one inserted block to a tail line, or `None` for a block with no
@@ -657,40 +657,6 @@ impl PickerModel {
 
 // Render
 
-fn display_width(s: &str) -> usize {
-    s.chars().map(|c| c.width().unwrap_or(0)).sum()
-}
-
-fn truncate_chars(s: &str, width: usize) -> String {
-    if display_width(s) <= width {
-        return s.to_string();
-    }
-    if width == 0 {
-        return String::new();
-    }
-    let mut out = String::new();
-    let mut w = 0usize;
-    for ch in s.chars() {
-        let cw = ch.width().unwrap_or(0);
-        if w + cw > width.saturating_sub(1) {
-            break;
-        }
-        out.push(ch);
-        w += cw;
-    }
-    out.push('…');
-    out
-}
-
-fn pad(s: &str, width: usize) -> String {
-    let w = display_width(s);
-    if w >= width {
-        truncate_chars(s, width)
-    } else {
-        format!("{s}{}", " ".repeat(width - w))
-    }
-}
-
 /// `4s`, `2m`, `41m`, `3h`, `1d` — the picker's compact idle-age column.
 fn format_age(age_ms: u64) -> String {
     let secs = age_ms / 1000;
@@ -733,7 +699,7 @@ fn row_line(row: &Row, selected: bool, label_w: usize, performer_w: usize, width
         format_age(row.age_ms),
     );
     let remaining = width.saturating_sub(display_width(&head));
-    let tail = truncate_chars(row.tail.as_deref().unwrap_or(""), remaining);
+    let tail = ellipsize(row.tail.as_deref().unwrap_or(""), remaining);
     let style = if row.errored { palette.alarm() } else { palette.status() };
     Line::from(Span::styled(format!("{head}{tail}"), style))
 }
@@ -741,7 +707,7 @@ fn row_line(row: &Row, selected: bool, label_w: usize, performer_w: usize, width
 fn horizon_row_line(row: &Row, selected: bool, label_w: usize, width: usize, palette: &Palette) -> Line<'static> {
     let marker = if selected { "› " } else { "  " };
     let text = format!("{marker}{} {}  {}", pad(&row.label, label_w), pad(&row.performer, 10), format_age(row.age_ms));
-    Line::from(Span::styled(truncate_chars(&text, width), palette.status()))
+    Line::from(Span::styled(ellipsize(&text, width), palette.status()))
 }
 
 fn track_row_line(row: &TrackRow, selected: bool, id_w: usize, width: usize, palette: &Palette) -> Line<'static> {
@@ -755,7 +721,7 @@ fn track_row_line(row: &TrackRow, selected: bool, id_w: usize, width: usize, pal
         row.beat,
         pulse_glyph(row.beat, BEATS_PER_BAR),
     );
-    Line::from(Span::styled(truncate_chars(&text, width), palette.status()))
+    Line::from(Span::styled(ellipsize(&text, width), palette.status()))
 }
 
 fn label_width(rows: &[&Row]) -> usize {
@@ -891,7 +857,7 @@ pub fn draw_fullscreen(
     let footer = if armed {
         crate::status::legend_line(area.width, palette)
     } else if let Some(msg) = notice {
-        let clipped = truncate_chars(msg, width);
+        let clipped = ellipsize(msg, width);
         let pad = width.saturating_sub(display_width(&clipped));
         Line::from(vec![
             Span::styled(clipped, palette.status_warning()),
@@ -903,7 +869,7 @@ pub fn draw_fullscreen(
         } else {
             KEY_LINE_SHORT
         };
-        let clipped = truncate_chars(hints, width);
+        let clipped = ellipsize(hints, width);
         let pad = width.saturating_sub(display_width(&clipped));
         Line::from(vec![
             Span::styled(clipped, palette.status_bar()),
@@ -936,7 +902,7 @@ fn fullscreen_header(model: &PickerModel, width: usize, palette: &Palette) -> (L
 
     let right_w = display_width(&right);
     let title_room = width.saturating_sub(right_w + 1);
-    let left = truncate_chars(&title, title_room);
+    let left = ellipsize(&title, title_room);
     let left_w = display_width(&left);
     let gap = width.saturating_sub(left_w + right_w);
 
@@ -949,7 +915,7 @@ fn fullscreen_header(model: &PickerModel, width: usize, palette: &Palette) -> (L
     let line = Line::from(vec![
         Span::styled(left, palette.status_active()),
         Span::styled(" ".repeat(gap), palette.status_bar()),
-        Span::styled(truncate_chars(&right, width.saturating_sub(left_w + gap)), right_style),
+        Span::styled(ellipsize(&right, width.saturating_sub(left_w + gap)), right_style),
     ]);
     (line, cursor_col)
 }
@@ -983,7 +949,7 @@ fn fullscreen_row_line(
         format_age(row.age_ms),
     );
     let remaining = width.saturating_sub(display_width(&head));
-    let tail = truncate_chars(row.tail.as_deref().unwrap_or(""), remaining);
+    let tail = ellipsize(row.tail.as_deref().unwrap_or(""), remaining);
     let full = format!("{head}{tail}");
     let fill = width.saturating_sub(display_width(&full));
     let style = if selected {
@@ -1140,7 +1106,7 @@ fn fullscreen_detail_lines(
         .map(|c| crate::status::cost_figure(c).text)
         .unwrap_or_else(|| "—".to_string());
     let row1 = format!("  {label} ({}) · {performer} · {model_name} · {tokens} · {cost}", info.id.short());
-    lines.push(Line::from(Span::styled(truncate_chars(&row1, width), palette.compose())));
+    lines.push(Line::from(Span::styled(ellipsize(&row1, width), palette.compose())));
 
     let cwd = info
         .cwd
@@ -1148,14 +1114,14 @@ fn fullscreen_detail_lines(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "—".to_string());
     let row2 = format!("  cwd: {cwd}");
-    lines.push(Line::from(Span::styled(truncate_chars(&row2, width), palette.divider())));
+    lines.push(Line::from(Span::styled(ellipsize(&row2, width), palette.divider())));
 
     let preview = model
         .selected_row_tail()
         .or(info.top_block_preview.as_deref())
         .unwrap_or("");
     let row3 = format!("  {preview}");
-    lines.push(Line::from(Span::styled(truncate_chars(&row3, width), palette.status())));
+    lines.push(Line::from(Span::styled(ellipsize(&row3, width), palette.status())));
     lines
 }
 

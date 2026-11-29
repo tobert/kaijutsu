@@ -10,6 +10,7 @@ mod arms;
 mod asks_io;
 mod draw;
 mod feeds;
+mod overlay_io;
 mod probe;
 mod seat;
 mod signals;
@@ -43,7 +44,8 @@ use crate::editor::{self, EditorOpen};
 
 use self::act::KeyState;
 use self::asks_io::AskLanded;
-use self::arms::{join_refresh, on_ask_landed, on_hydrated, on_input, on_ledger_changed, on_refresh_joined, on_server_event, on_status_changed, on_tick};
+use self::overlay_io::{OverlayLanded, spawn_overlay_work};
+use self::arms::{join_refresh, on_ask_landed, on_hydrated, on_input, on_overlay_landed, on_ledger_changed, on_refresh_joined, on_server_event, on_status_changed, on_tick};
 use self::draw::{Beat, Presented, present};
 use self::feeds::{Feeds, Hydrated, TaggedFeed, apply_feed, watch_context};
 use self::probe::{LOOP_THREAD, ProbePanic, TASK_PANIC, panic_unwinds_the_loop};
@@ -225,6 +227,7 @@ struct LoopState {
     /// actor already holds is folded in on the first turn of the loop.
     ledger: tokio::sync::watch::Receiver<kaijutsu_client::LedgerState>,
     asks: AskPlumbing,
+    overlay: OverlayPlumbing,
     stop_signals: StopSignals,
     refresh: Refresh,
     frame: Frame,
@@ -240,6 +243,13 @@ struct AskPlumbing {
     landed: mpsc::UnboundedReceiver<AskLanded>,
     /// The card candidate whose record is being read, so it is read once.
     card_read: Option<String>,
+}
+
+/// The boards browser's and the stage's kernel calls run on their own tasks
+/// and land here (`spawn_overlay_work`).
+struct OverlayPlumbing {
+    tx: mpsc::UnboundedSender<OverlayLanded>,
+    landed: mpsc::UnboundedReceiver<OverlayLanded>,
 }
 
 /// The background refresh round: the cadence, the round in flight and
@@ -274,11 +284,13 @@ impl LoopState {
         let mut ledger = bridge.actor().ledger();
         ledger.mark_changed();
         let (read_tx, landed) = mpsc::unbounded_channel::<AskLanded>();
+        let (overlay_tx, overlay_landed) = mpsc::unbounded_channel::<OverlayLanded>();
         Ok(Self {
             key_state: KeyState::new(),
             status,
             ledger,
             asks: AskPlumbing { read_tx, landed, card_read: None },
+            overlay: OverlayPlumbing { tx: overlay_tx, landed: overlay_landed },
             stop_signals: StopSignals::listen().context("listen for SIGTERM and SIGHUP")?,
             refresh: Refresh { interval: tokio::time::interval(REFRESH), task: None, wanted: false },
             frame: Frame {
@@ -354,6 +366,9 @@ async fn event_loop(
             Some(landed) = ls.asks.landed.recv() => {
                 on_ask_landed(bridge, app, &mut ls, landed);
             }
+            Some(landed) = ls.overlay.landed.recv() => {
+                on_overlay_landed(app, &mut ls.frame, landed);
+            }
             signal = ls.stop_signals.recv() => {
                 // The loop ends as `:q` ends it, so the terminal is
                 // restored on the way out instead of dying in raw mode.
@@ -386,6 +401,9 @@ async fn event_loop(
                 on_tick(terminal, app, &wires.term_lock, &mut ls)?;
             }
         }
+        // Whatever the arm above asked of the boards browser or the stage
+        // goes to the kernel on its own task.
+        spawn_overlay_work(bridge, app, &ls.overlay.tx);
         // Input, and the editor states answering it, are drawn now rather
         // than at the next tick. A burst of keys draws once, after the last
         // key already read.
@@ -410,6 +428,7 @@ mod tests {
             include_str!("run/asks_io.rs"),
             include_str!("run/draw.rs"),
             include_str!("run/feeds.rs"),
+            include_str!("run/overlay_io.rs"),
             include_str!("run/probe.rs"),
             include_str!("run/seat.rs"),
             include_str!("run/signals.rs"),
@@ -516,6 +535,7 @@ mod tests {
             "on_status_changed",
             "on_ledger_changed",
             "on_ask_landed",
+            "on_overlay_landed",
             "join_refresh",
             "on_refresh_joined",
             "on_hydrated",
@@ -549,8 +569,43 @@ mod tests {
         }
     }
 
-    /// Extract a top-level `fn name(` body from the `run` module (panics if
-    /// missing so renamed helpers don't silently drop out of `HELPERS`).
+    /// The boards browser and the stage record their kernel calls
+    /// ([`crate::app::App::overlay_work`]) and `spawn_overlay_work` runs them;
+    /// a key handler that awaited one would hold every key behind a busy
+    /// kernel. Browsing is a read, so `kj board` calls are quiet.
+    #[test]
+    fn the_boards_and_stage_keys_never_call_the_kernel() {
+        const KEY_PATH: &[&str] = &[
+            "handle_boards_key",
+            "open_boards",
+            "apply_boards_outcome",
+            "refresh_boards_after_editor",
+            "handle_stage_key",
+            "open_stage",
+        ];
+        let source = module_source();
+        for name in KEY_PATH {
+            let body = function_body(&source, name);
+            for call in ["execute_kj(", "execute_kj_quiet(", "list_tracks(", "watch_context(", "hydrate_context("] {
+                assert!(!body.contains(call), "`{name}` calls `{call}` on the key path; record overlay work instead");
+            }
+        }
+        let overlay = include_str!("run/overlay_io.rs");
+        let loud = overlay.split("#[cfg(test)]").next().unwrap().matches("bridge.execute_kj(").count();
+        assert_eq!(loud, 1, "only the stage's transport verb is a player's command; every board call is quiet");
+    }
+
+    /// The literal source of a top-level `fn name(` or `async fn name(` in
+    /// the `run` module: from the `fn` keyword to its closing brace at column zero —
+    /// the same heuristic [`the_event_loop_never_awaits_the_kernel_for_background_work`]
+    /// has always used for `event_loop` itself, which holds because this
+    /// module's inner blocks stay indented.
+    ///
+    /// Panics when `name` is not found. A watched helper is named because it
+    /// sits on the loop's feed-apply path; a silent `None` for a renamed or
+    /// removed one would drop it out of the scan without saying so, which is
+    /// exactly the failure mode `HELPERS` exists to prevent one level up —
+    /// the whole point is that this test cannot go quiet on its own.
     fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
         let start = source
             .find(&format!("fn {name}("))

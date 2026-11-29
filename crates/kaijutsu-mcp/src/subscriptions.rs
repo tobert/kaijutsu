@@ -100,6 +100,9 @@ pub struct ContextEventRecord {
     pub detail: Option<serde_json::Value>,
 }
 
+/// Most undelivered drift records kept per context; past it the oldest drop.
+pub const MAX_LOCAL_DRIFTS_PER_CONTEXT: usize = 256;
+
 /// Serializable drift entry returned by `kaijutsu://contexts/{id}/drift`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DriftRecord {
@@ -482,7 +485,17 @@ impl SubscriptionHub {
     pub fn push_local_drift(&self, ctx_id: ContextId, drift: DriftRecord) {
         {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.local_drifts.entry(ctx_id).or_default().push(drift);
+            let queue = state.local_drifts.entry(ctx_id).or_default();
+            queue.push(drift);
+            if queue.len() > MAX_LOCAL_DRIFTS_PER_CONTEXT {
+                let dropped = queue.len() - MAX_LOCAL_DRIFTS_PER_CONTEXT;
+                queue.drain(..dropped);
+                tracing::warn!(
+                    context_id = %ctx_id.to_hex(),
+                    dropped,
+                    "local drift queue over its cap; dropped the oldest records"
+                );
+            }
         }
         self.notify_drift(ctx_id);
     }
@@ -725,5 +738,34 @@ mod tests {
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].content, "live drift content");
         assert_eq!(drained[0].source_ctx, src_ctx.to_hex());
+    }
+
+    /// A context nobody reads must not grow its local drift queue without
+    /// bound: the queue keeps the newest `MAX_LOCAL_DRIFTS_PER_CONTEXT`.
+    ///
+    /// Falsified by an uncapped `push`: the queue holds every record.
+    #[test]
+    fn local_drift_queue_is_capped_keeping_the_newest() {
+        let hub = SubscriptionHub::new();
+        let ctx = ContextId::new();
+        let total = MAX_LOCAL_DRIFTS_PER_CONTEXT as u64 + 10;
+        for id in 0..total {
+            hub.push_local_drift(
+                ctx,
+                DriftRecord {
+                    id,
+                    source_ctx: String::new(),
+                    target_ctx: ctx.to_hex(),
+                    content: format!("drift {id}"),
+                    source_model: String::new(),
+                    drift_kind: "push".to_string(),
+                    created_at: 0,
+                },
+            );
+        }
+        let drained = hub.drain_local_drifts(ctx);
+        assert_eq!(drained.len(), MAX_LOCAL_DRIFTS_PER_CONTEXT);
+        assert_eq!(drained.first().map(|d| d.id), Some(10));
+        assert_eq!(drained.last().map(|d| d.id), Some(total - 1));
     }
 }

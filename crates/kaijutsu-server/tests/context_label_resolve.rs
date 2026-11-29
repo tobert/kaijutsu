@@ -25,7 +25,7 @@ use common::*;
 /// on.
 #[test]
 fn resolve_context_label_is_db_driven_not_registry_driven() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -52,7 +52,7 @@ fn resolve_context_label_is_db_driven_not_registry_driven() {
 /// to resurrect the context and must mint a suffixed label instead.
 #[test]
 fn resolve_context_label_reports_concluded_state() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -93,7 +93,7 @@ async fn simulate_kernel_restart(first: StateDirServer, state_dir: std::path::Pa
 /// this gets caught right here, not misattributed to the heal logic below.
 #[test]
 fn list_contexts_recovers_live_context_after_restart() {
-    run_local(async {
+    run_local(|| async {
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().to_path_buf();
 
@@ -132,7 +132,7 @@ fn list_contexts_recovers_live_context_after_restart() {
 /// `resolveContextLabel` no longer finds it.
 #[test]
 fn join_context_heals_registry_for_an_archived_context_after_restart() {
-    run_local(async {
+    run_local(|| async {
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().to_path_buf();
 
@@ -210,7 +210,7 @@ fn join_context_heals_registry_for_an_archived_context_after_restart() {
 /// permanently for every client that had cached the archived id.
 #[test]
 fn join_context_heals_an_archived_context_whose_label_a_live_context_holds() {
-    run_local(async {
+    run_local(|| async {
         let tmp = tempfile::tempdir().unwrap();
         let state_dir = tmp.path().to_path_buf();
         let label = "restart-heal-reused-label-test".to_string();

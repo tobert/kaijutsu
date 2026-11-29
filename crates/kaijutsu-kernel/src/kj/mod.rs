@@ -8,6 +8,7 @@
 //! All commands go through `KjDispatcher`, which holds Arc refs to shared
 //! kernel state and is constructed once per server.
 
+mod rate_limit;
 mod shadow;
 mod slot;
 pub mod alias;
@@ -364,6 +365,11 @@ pub struct KjDispatcher {
     weak_self: parking_lot::RwLock<Option<std::sync::Weak<KjDispatcher>>>,
     semantic_index: parking_lot::RwLock<Option<Arc<kaijutsu_index::SemanticIndex>>>,
     board_rate_limiter: Arc<board::BoardRateLimiter>,
+    /// Orders board writes against board state changes: a content write
+    /// authorizes and lands under the read side, so a change that holds the
+    /// write side cannot land between the two. Always taken before the
+    /// document guard and the `KernelDb` guard; never held across an await.
+    board_fence: parking_lot::RwLock<()>,
     notes_write: tokio::sync::Mutex<()>,
     ping_rate_limiter: Arc<ping::PingRateLimiter>,
 }
@@ -393,6 +399,54 @@ impl KjDispatcher {
             .lock()
             .kernel_id()
             .expect("KernelDb singleton row must exist");
+        drop(effect::cached_kj_args_command());
+        warm_command::<context::ContextArgs>();
+        warm_command::<alias::AliasArgs>();
+        warm_command::<attach::AttachArgs>();
+        warm_command::<config::ConfigArgs>();
+        warm_command::<kaish::KaishArgs>();
+        warm_command::<price::PriceArgs>();
+        warm_command::<block::BlockArgs>();
+        warm_command::<swap::SwapArgs>();
+        warm_command::<cc::CcArgs>();
+        warm_command::<cas::CasArgs>();
+        warm_command::<backend::BackendArgs>();
+        warm_command::<drive::DriveArgs>();
+        warm_command::<council::CouncilArgs>();
+        warm_command::<db::DbArgs>();
+        warm_command::<cp::CpArgs>();
+        warm_command::<binding::BindingArgs>();
+        warm_command::<policy::PolicyArgs>();
+        warm_command::<diff::DiffArgs>();
+        warm_command::<embedding::EmbeddingArgs>();
+        warm_command::<handoff::HandoffArgs>();
+        warm_command::<cache::CacheArgs>();
+        warm_command::<doc::DocArgs>();
+        warm_command::<character::CharacterArgs>();
+        warm_command::<board::BoardArgs>();
+        warm_command::<roster::RosterArgs>();
+        warm_command::<interrupt::InterruptArgs>();
+        warm_command::<watch::WatchArgs>();
+        warm_command::<midi::MidiArgs>();
+        warm_command::<mcp::McpArgs>();
+        warm_command::<ledger::LedgerArgs>();
+        warm_command::<ping::PingArgs>();
+        warm_command::<drift::DriftArgs>();
+        warm_command::<preset::PresetArgs>();
+        warm_command::<audio::AudioArgs>();
+        warm_command::<rc::RcArgs>();
+        warm_command::<stage::StageArgs>();
+        warm_command::<vi::EditorArgs>();
+        warm_command::<system::SystemArgs>();
+        warm_command::<hook::HookArgs>();
+        warm_command::<search::SearchArgs>();
+        warm_command::<play::PlayArgs>();
+        warm_command::<workspace::WorkspaceArgs>();
+        warm_command::<fork::ForkArgs>();
+        warm_command::<shadow::ShadowArgs>();
+        warm_command::<transport::TransportArgs>();
+        warm_command::<vfs::VfsArgs>();
+        warm_command::<wait::WaitArgs>();
         Self {
             audio_keeps: Arc::new(audio_capture::KeepJobs::default()),
             drift,
@@ -403,15 +457,27 @@ impl KjDispatcher {
             roster,
             weak_self: parking_lot::RwLock::new(None),
             semantic_index: parking_lot::RwLock::new(None),
-            board_rate_limiter: Arc::new(board::BoardRateLimiter::default()),
+            board_rate_limiter: Arc::new(board::BoardRateLimiter::new(
+                board::DEFAULT_BOARD_RATE_LIMIT,
+                board::DEFAULT_BOARD_RATE_WINDOW_MS,
+            )),
+            board_fence: parking_lot::RwLock::new(()),
             notes_write: tokio::sync::Mutex::new(()),
-            ping_rate_limiter: Arc::new(ping::PingRateLimiter::default()),
+            ping_rate_limiter: Arc::new(ping::PingRateLimiter::new(
+                ping::DEFAULT_PING_RATE_LIMIT,
+                ping::DEFAULT_PING_RATE_WINDOW_MS,
+            )),
         }
     }
 
     /// Sliding-window rate limiter for `open` boards.
     pub(crate) fn board_rate_limiter(&self) -> &board::BoardRateLimiter {
         &self.board_rate_limiter
+    }
+
+    /// The fence that orders board writes against board state changes.
+    pub(crate) fn board_fence(&self) -> &parking_lot::RwLock<()> {
+        &self.board_fence
     }
 
     /// Sliding-window rate limiter for `kj ping`.
@@ -482,10 +548,10 @@ impl KjDispatcher {
 
         let cmd = argv[0].as_str();
 
-        // Handlers whose futures exceed 8 KB are awaited through their own
-        // boxed async block: an unoptimized build gives every awaited
-        // handler future a slot in this frame, and `dispatch` is re-entered
-        // from rc scripts, so the slots would stack up on a 2 MB thread.
+        // Async handlers are awaited through `boxed`: an unoptimized build
+        // gives every awaited handler future a slot in this frame, and
+        // `dispatch` is re-entered from rc scripts, so the slots would stack
+        // up on a 2 MB thread.
         // `dispatch_future_stays_small` pins the sizes.
         // Commands that don't strictly require an active context
         if cmd == "help" || cmd == "--help" || cmd == "-h" {
@@ -533,7 +599,7 @@ impl KjDispatcher {
         // Large handler futures are `Box::pin`'d to keep `dispatch`'s stack frame under 8 KB
         // when re-entered from rc scripts (`dispatch_future_stays_small` pins this).
         if cmd == "context" || cmd == "ctx" {
-            return Box::pin(async { self.dispatch_context(&argv[1..], caller).await }).await;
+            return boxed(|| self.dispatch_context(&argv[1..], caller)).await;
         }
         if cmd == "workspace" || cmd == "ws" {
             return self.dispatch_workspace(&argv[1..], caller);
@@ -542,25 +608,25 @@ impl KjDispatcher {
             return self.dispatch_preset(&argv[1..], caller);
         }
         if cmd == "backend" {
-            return self.dispatch_backend(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_backend(&argv[1..], caller)).await;
         }
         if cmd == "price" {
-            return self.dispatch_price(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_price(&argv[1..], caller)).await;
         }
         if cmd == "alias" {
-            return self.dispatch_alias(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_alias(&argv[1..], caller)).await;
         }
         if cmd == "embedding" {
-            return self.dispatch_embedding(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_embedding(&argv[1..], caller)).await;
         }
         if cmd == "character" {
-            return Box::pin(async { self.dispatch_character(&argv[1..], caller).await }).await;
+            return boxed(|| self.dispatch_character(&argv[1..], caller)).await;
         }
         if cmd == "handoff" {
-            return self.dispatch_handoff(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_handoff(&argv[1..], caller)).await;
         }
         if cmd == "board" {
-            return Box::pin(async { self.dispatch_board(&argv[1..], caller).await }).await;
+            return boxed(|| self.dispatch_board(&argv[1..], caller)).await;
         }
         if cmd == "cas" {
             return self.dispatch_cas(&argv[1..], caller);
@@ -569,63 +635,63 @@ impl KjDispatcher {
             return self.dispatch_db(&argv[1..], caller);
         }
         if cmd == "audio" {
-            return self.dispatch_audio(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_audio(&argv[1..], caller)).await;
         }
         if cmd == "midi" {
-            return self.dispatch_midi(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_midi(&argv[1..], caller)).await;
         }
         if cmd == "roster" {
-            return self.dispatch_roster(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_roster(&argv[1..], caller)).await;
         }
         if cmd == "cc" {
-            return Box::pin(async { self.dispatch_cc(&argv[1..], caller).await }).await;
+            return boxed(|| self.dispatch_cc(&argv[1..], caller)).await;
         }
         if cmd == "ledger" {
-            return self.dispatch_ledger(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_ledger(&argv[1..], caller)).await;
         }
         if cmd == "cp" {
-            return self.dispatch_cp(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_cp(&argv[1..], caller)).await;
         }
         if cmd == "vfs" {
-            return self.dispatch_vfs(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_vfs(&argv[1..], caller)).await;
         }
         if cmd == "play" {
             return self.dispatch_play(&argv[1..], caller);
         }
         if cmd == "rc" {
-            return self.dispatch_rc(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_rc(&argv[1..], caller)).await;
         }
         if cmd == "vi" {
-            return self.dispatch_vi(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_vi(&argv[1..], caller)).await;
         }
         if cmd == "swap" {
-            return self.dispatch_swap(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_swap(&argv[1..], caller)).await;
         }
         if cmd == "config" {
-            return self.dispatch_config(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_config(&argv[1..], caller)).await;
         }
         if cmd == "diff" {
-            return self.dispatch_diff(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_diff(&argv[1..], caller)).await;
         }
         if cmd == "block" {
             return self.dispatch_block(&argv[1..], caller);
         }
         if cmd == "shadow" {
-            return Box::pin(async { self.dispatch_shadow(&argv[1..], caller).await }).await;
+            return boxed(|| self.dispatch_shadow(&argv[1..], caller)).await;
         }
         if cmd == "binding" {
-            return self.dispatch_binding(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_binding(&argv[1..], caller)).await;
         }
         if cmd == "policy" {
-            return self.dispatch_policy(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_policy(&argv[1..], caller)).await;
         }
         if cmd == "mcp" {
-            return Box::pin(async { self.dispatch_mcp(&argv[1..], caller).await }).await;
+            return boxed(|| self.dispatch_mcp(&argv[1..], caller)).await;
         }
         // Administers hook tables directly (bypasses `Broker::call_tool`) so a
         // self-inflicted `PreCall Deny("*")` lockout remains recoverable.
         if cmd == "hook" {
-            return self.dispatch_hook(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_hook(&argv[1..], caller)).await;
         }
         if cmd == "search" {
             return self.dispatch_search(&argv[1..], caller);
@@ -634,13 +700,13 @@ impl KjDispatcher {
             return self.dispatch_doc(&argv[1..], caller);
         }
         if cmd == "attach" {
-            return Box::pin(async { self.dispatch_attach(&argv[1..], caller).await }).await;
+            return boxed(|| self.dispatch_attach(&argv[1..], caller)).await;
         }
         if cmd == "transport" {
-            return self.dispatch_transport(&argv[1..], caller).await;
+            return boxed(|| self.dispatch_transport(&argv[1..], caller)).await;
         }
         if cmd == "models" {
-            return self.dispatch_models(&argv[1..]).await;
+            return boxed(|| self.dispatch_models(&argv[1..])).await;
         }
         if cmd == "kaish" {
             return self.dispatch_kaish(&argv[1..]);
@@ -652,17 +718,17 @@ impl KjDispatcher {
         }
 
         match cmd {
-            "fork" => Box::pin(async { self.dispatch_fork(&argv[1..], caller).await }).await,
-            "drive" => self.dispatch_drive(&argv[1..], caller).await,
-            "ping" => self.dispatch_ping(&argv[1..], caller).await,
-            "system" => self.dispatch_system(&argv[1..], caller).await,
-            "wait" => self.dispatch_wait(&argv[1..], caller).await,
-            "interrupt" => self.dispatch_interrupt(&argv[1..], caller).await,
-            "stage" => self.dispatch_stage(&argv[1..], caller).await,
-            "drift" => Box::pin(async { self.dispatch_drift(&argv[1..], caller).await }).await,
+            "fork" => boxed(|| self.dispatch_fork(&argv[1..], caller)).await,
+            "drive" => boxed(|| self.dispatch_drive(&argv[1..], caller)).await,
+            "ping" => boxed(|| self.dispatch_ping(&argv[1..], caller)).await,
+            "system" => boxed(|| self.dispatch_system(&argv[1..], caller)).await,
+            "wait" => boxed(|| self.dispatch_wait(&argv[1..], caller)).await,
+            "interrupt" => boxed(|| self.dispatch_interrupt(&argv[1..], caller)).await,
+            "stage" => boxed(|| self.dispatch_stage(&argv[1..], caller)).await,
+            "drift" => boxed(|| self.dispatch_drift(&argv[1..], caller)).await,
             "cache" => self.dispatch_cache(&argv[1..], caller),
-            "council" => self.dispatch_council(&argv[1..], caller).await,
-            "watch" => self.dispatch_watch(&argv[1..], caller).await,
+            "council" => boxed(|| self.dispatch_council(&argv[1..], caller)).await,
+            "watch" => boxed(|| self.dispatch_watch(&argv[1..], caller)).await,
             other => KjResult::Err(format!(
                 "kj: unknown command '{}'\n\n{}",
                 other,
@@ -1121,8 +1187,70 @@ pub(crate) fn clap_help_for<T: clap::CommandFactory>() -> KjResult {
     KjResult::ok_ephemeral(cmd.render_help().to_string(), ContentType::Plain)
 }
 
-/// Compose the full `kj` clap `Command` tree for schema reflection (`KjBuiltin::schema`);
-/// routing stays in `dispatch`.
+/// Box the future `make` returns, building it in this frame rather than the
+/// caller's.
+///
+/// An unoptimized build gives every awaited future its own slot in the
+/// awaiting frame, so a handler with many large arms pays for all of them
+/// at once. Constructing each through here leaves the caller holding only a
+/// pointer; the slot is freed when this returns.
+#[inline(never)]
+pub(crate) fn boxed<'a, F: std::future::Future + Send + 'a>(
+    make: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = F::Output> + Send + 'a>> {
+    Box::pin(make())
+}
+
+/// `T::try_parse_from(argv)` over a clap `Command` built once per parser type.
+///
+/// Deriving a large `Command` (`kj context`'s is about half a MiB of stack in
+/// one unoptimized frame) on every parse stacks that frame under every rc nest.
+/// Build it once, clone it per parse; [`warm_command`] builds it ahead of time
+/// from a shallow stack.
+pub(crate) fn try_parse_cached<T, I, A>(argv: I) -> Result<T, clap::Error>
+where
+    T: clap::Parser + 'static,
+    I: IntoIterator<Item = A>,
+    A: Into<std::ffi::OsString> + Clone,
+{
+    let cmd = cached_command::<T>();
+    let mut matches = cmd.clone().try_get_matches_from(argv)?;
+    <T as clap::FromArgMatches>::from_arg_matches_mut(&mut matches).map_err(|err| {
+        let mut cmd = cmd;
+        err.format(&mut cmd)
+    })
+}
+
+fn command_cache() -> &'static std::sync::Mutex<std::collections::HashMap<std::any::TypeId, clap::Command>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::any::TypeId, clap::Command>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn cached_command<T: clap::CommandFactory + 'static>() -> clap::Command {
+    let id = std::any::TypeId::of::<T>();
+    if let Some(cmd) = command_cache().lock().unwrap().get(&id) {
+        return cmd.clone();
+    }
+    let cmd = T::command();
+    command_cache().lock().unwrap().insert(id, cmd.clone());
+    cmd
+}
+
+/// Build the cached `Command` for `T` now, so the first parse does not.
+pub(crate) fn warm_command<T: clap::CommandFactory + 'static>() {
+    if !command_cache().lock().unwrap().contains_key(&std::any::TypeId::of::<T>()) {
+        drop(cached_command::<T>());
+    }
+}
+
+/// Compose the full `kj` clap `Command` tree from every subcommand's derived
+/// `*Args`. Used **only** for schema reflection (`KjBuiltin::schema`) — routing
+/// stays in `dispatch`. The single-source guarantee holds at the leaf level
+/// because each `dispatch_*` parses the same `*Args`. The top-level name/alias
+/// list below must mirror `dispatch`'s match arms (see
+/// docs/monday-clap-upgrades.md §2.1). Aliases (`ctx`, `ws`) ride on the
+/// respective `*Args` as `visible_alias` so kaish's leaf-walker matches them.
 pub fn kj_command() -> clap::Command {
     effect::cached_kj_args_command()
 }
@@ -2273,8 +2401,8 @@ mod dispatch_size_tests {
     use super::test_helpers::*;
 
     /// Bound on the `dispatch` future. When this trips, await the new large
-    /// handler through `Box::pin(async { ... })` as `dispatch` does for
-    /// `context` and `fork`, instead of raising the bound.
+    /// handler through `boxed(|| ...)` as `dispatch` does for
+    /// every async verb, instead of raising the bound.
     const DISPATCH_FUTURE_MAX_BYTES: usize = 8 * 1024;
 
     #[tokio::test]
@@ -2287,7 +2415,7 @@ mod dispatch_size_tests {
         assert!(
             size <= DISPATCH_FUTURE_MAX_BYTES,
             "the kj dispatch future is {size} bytes, over {DISPATCH_FUTURE_MAX_BYTES}; \
-             await the new large handler through Box::pin(async {{ ... }}) in dispatch"
+             await the new large handler through boxed(|| ...) in dispatch"
         );
     }
 }

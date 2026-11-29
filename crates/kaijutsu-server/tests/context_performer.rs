@@ -27,7 +27,7 @@ use russh::keys::{Algorithm, PrivateKey};
 /// a context does not make the connected human the model actor.
 #[test]
 fn create_context_records_the_requester_and_the_named_performer() {
-    run_local(async {
+    run_local(|| async {
         let (addr, kernel) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -79,7 +79,7 @@ fn create_context_records_the_requester_and_the_named_performer() {
 /// is a legitimate pre-character state.
 #[test]
 fn create_context_refuses_a_characterless_principal() {
-    run_local(async {
+    run_local(|| async {
         let tmp = tempfile::tempdir().unwrap();
         let auth_db_path = tmp.path().join("auth.db");
         let unmapped = PrincipalId::new();
@@ -155,7 +155,7 @@ fn create_context_refuses_a_characterless_principal() {
 /// performer. Falsified by leaving the facts at their wire defaults.
 #[test]
 fn context_listings_carry_the_person_console_and_session_facts() {
-    run_local(async {
+    run_local(|| async {
         let (addr, _kernel) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _kernel_id) = client.bind_kernel().await.unwrap();

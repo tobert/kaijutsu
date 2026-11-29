@@ -11,7 +11,7 @@ use kaijutsu_server::SshServerConfig;
 
 #[test]
 fn a_context_created_through_kj_is_parented_by_the_context_it_runs_from() {
-    run_local(async {
+    run_local(|| async {
         let (addr, kernel) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
@@ -53,7 +53,7 @@ fn only_backends_that_send_an_output_limit_require_max_tokens() {
     use kaijutsu_kernel::kernel_db::BackendRow;
     use kaijutsu_types::{BackendId, PrincipalId};
 
-    run_local(async {
+    run_local(|| async {
         let (addr, kernel) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
@@ -116,7 +116,7 @@ fn only_backends_that_send_an_output_limit_require_max_tokens() {
 
 #[test]
 fn a_duplicate_label_is_refused_with_a_label_conflict() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();
@@ -132,7 +132,7 @@ fn a_duplicate_label_is_refused_with_a_label_conflict() {
 
 #[test]
 fn contexts_archive_and_restore_without_a_deletion_command() {
-    run_local(async {
+    run_local(|| async {
         let (addr, kernel) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kj, _) = client.bind_kernel().await.unwrap();

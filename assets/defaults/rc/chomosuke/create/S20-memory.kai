@@ -6,7 +6,7 @@ source="${KJ_SUMMARY_CONTEXT:-}"
 kj context set --env "KJ_SUMMARY_CONTEXT=$source"
 board="$who/memory"
 boards="$(kj board list "$who" --json)"
-exists="$(echo "$boards" | jq -r --arg board "$board" 'index($board) != null')"
+exists="$(echo "$boards" | jq -r --arg board "$board" 'map(.handle) | index($board) != null')"
 if test "$exists" = true; then
   true
 else

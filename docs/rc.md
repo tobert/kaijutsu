@@ -42,7 +42,7 @@ character.
   activation (`S00-stance.md`) from Kaijutsu mechanics (`S05-env.md`) and link
   the shared inline model-tuning check (`S08-model-tuning.kai`).
 - `banto/`, `coder/`, `companion/`, `storyteller/`, `musician/`, `toolie/`,
-  `assistant/`, `council/`: other shipped model characters (`banto` and `coder`
+  `assistant/`, `chomosuke/`, `council/`: other shipped model characters (`banto` and `coder`
   remain during the transition to `senpai` and `kohai`).
 - `judge/`: council judge shadow character (runs no chat turns and binds no
   tool loadout).
@@ -61,8 +61,8 @@ The kernel runs `/config/rc/<rc_dir>/<verb>/SXX-name.kai` in lexical order
 | `fork` | `kj fork` | Bind loadout (`S10`), refresh datetime (`S20`), mark cache breakpoint (`S40`), install shell guard (`S45`), build council seats (`S50`). |
 | `attach` | `kj attach` | Per-attach hooks on the target context. |
 | `drift` | `kj drift push` / `flush` / `pull` / `merge` | Prompt-cache maintenance (`S40-cache.kai`) or opt-in turn wake. |
-| `submit` | Before a user prompt turn | Per-turn notifications (e.g., companion one-turn handoff view, storyteller reminders). |
-| `tick` | Beat scheduler tick on an attached track | Musician phrase drive (`S10-drive.kai`) or companion check-in/rotation. |
+| `submit` | Before a turn a person starts by submitting a compose draft; drives (`kj drive`), ticks, and drift wakes run none | Per-turn notifications (e.g., companion one-turn handoff view, storyteller reminders). |
+| `tick` | Beat scheduler tick on an attached track | Musician phrase drive (`S10-drive.kai`), companion check-in/rotation, banto supervision (`S10-watch.kai`). The shell acts as the system principal for the context it serves; filters such as `kj ledger list --answerable` and `kj board recent --others` judge by that context's performer, and `privileged` grants no authority there. |
 | `rotate` | Beat scheduler page-turn | Periodic context rotation. |
 | `archive` | Before `kj context archive` or `kj character retire` commits | Conclude and archive child contexts answered to this context (`S90-children.kai`). |
 | `done` | After an autonomous turn ends | Tell the senpai how it ended and wake it (kohai `S10-notify.kai`). |

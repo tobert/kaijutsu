@@ -8,7 +8,7 @@ use kaijutsu_types::{PrincipalId, Status};
 
 #[test]
 fn shell_redirection_attributes_cached_file_changes_to_the_player() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();

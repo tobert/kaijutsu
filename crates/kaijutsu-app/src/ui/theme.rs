@@ -579,22 +579,22 @@ impl Default for Theme {
 
             // ANSI palette — Synthwave
             ansi: AnsiColors {
-                black: Color::srgb(0.086, 0.071, 0.122),          // #16121f
-                red: Color::srgb(1.000, 0.361, 0.541),            // #ff5c8a
-                green: Color::srgb(0.298, 0.878, 0.702),          // #4ce0b3
-                yellow: Color::srgb(1.000, 0.812, 0.490),         // #ffcf7d
-                blue: Color::srgb(0.643, 0.529, 1.000),           // #a487ff
-                magenta: Color::srgb(1.000, 0.478, 0.851),        // #ff7ad9
-                cyan: Color::srgb(0.490, 0.878, 1.000),           // #7de0ff
-                white: Color::srgb(0.804, 0.776, 0.902),          // #cdc6e6
-                bright_black: Color::srgb(0.271, 0.227, 0.400),   // #453a66
-                bright_red: Color::srgb(1.000, 0.478, 0.635),     // #ff7aa2
-                bright_green: Color::srgb(0.420, 0.941, 0.788),   // #6bf0c9
-                bright_yellow: Color::srgb(1.000, 0.878, 0.631),  // #ffe0a1
-                bright_blue: Color::srgb(0.741, 0.643, 1.000),    // #bda4ff
-                bright_magenta: Color::srgb(1.000, 0.604, 0.894), // #ff9ae4
-                bright_cyan: Color::srgb(0.647, 0.925, 1.000),    // #a5ecff
-                bright_white: Color::srgb(0.925, 0.906, 0.980),   // #ece7fa
+                black: hex_to_color("#16121f"),
+                red: hex_to_color("#ff5c8a"),
+                green: hex_to_color("#4ce0b3"),
+                yellow: hex_to_color("#ffcf7d"),
+                blue: hex_to_color("#a487ff"),
+                magenta: hex_to_color("#ff7ad9"),
+                cyan: hex_to_color("#7de0ff"),
+                white: hex_to_color("#cdc6e6"),
+                bright_black: hex_to_color("#453a66"),
+                bright_red: hex_to_color("#ff7aa2"),
+                bright_green: hex_to_color("#6bf0c9"),
+                bright_yellow: hex_to_color("#ffe0a1"),
+                bright_blue: hex_to_color("#bda4ff"),
+                bright_magenta: hex_to_color("#ff9ae4"),
+                bright_cyan: hex_to_color("#a5ecff"),
+                bright_white: hex_to_color("#ece7fa"),
             },
 
             // Frame configuration

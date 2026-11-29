@@ -41,7 +41,7 @@ async fn recv_digest_containing(rx: &mut Receiver<ServerEvent>, dir: &str) -> (u
 
 #[test]
 fn vfs_activity_digest_streams_over_the_wire_with_absolute_totals() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();

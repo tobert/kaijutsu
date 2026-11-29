@@ -154,9 +154,9 @@ fn draw(
     let size = terminal.size()?;
     let palette = app.palette;
     let prepared = match &mut app.screen {
-        ScreenMode::Conversation if app.picker.is_some() => PreparedFrame::Picker,
-        ScreenMode::Conversation if app.boards.is_some() => PreparedFrame::Boards,
-        ScreenMode::Conversation if app.stage.is_some() => {
+        ScreenMode::Conversation if app.overlay.picker().is_some() => PreparedFrame::Picker,
+        ScreenMode::Conversation if app.overlay.boards().is_some() => PreparedFrame::Boards,
+        ScreenMode::Conversation if app.overlay.stage().is_some() => {
             PreparedFrame::Stage(crate::stage::prepare_stage(app, size.width, size.height, armed))
         }
         ScreenMode::Conversation => PreparedFrame::Conversation(render::prepare_screen(

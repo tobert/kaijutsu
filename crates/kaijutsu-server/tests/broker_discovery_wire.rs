@@ -7,7 +7,7 @@ use kaijutsu_types::Status;
 
 #[test]
 fn qualified_file_tool_maps_positional_arguments_over_ssh() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -31,7 +31,7 @@ fn image_tool_reads_mounted_bytes_through_the_retained_shell() {
     use kaijutsu_cas::{ContentHash, ContentStore};
     use kaijutsu_kernel::VfsOps;
     use kaijutsu_types::{ContentType, Role};
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_kernel_handle().await;
         let path = "/config/rc/pixel.svg";
         let bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1"/></svg>"#;

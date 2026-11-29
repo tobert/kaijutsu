@@ -33,7 +33,7 @@ fn record_turn(
 
 #[test]
 fn cost_reaches_the_client_priced_by_the_price_in_force() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();

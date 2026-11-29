@@ -45,6 +45,11 @@ pub fn submit(
         if let Err(error) = crate::rc::run(&dispatcher, invocation, &caller).await {
             tracing::warn!(context = %context, verb, "scheduled rc lifecycle: {error}");
         }
+        // The scheduler detached the context at its rotate horizon; one that
+        // is still live afterward goes back on its tracks.
+        if verb == crate::rc::VERB_ROTATE {
+            dispatcher.attach_after_rotate_verb(context);
+        }
     })
 }
 

@@ -1689,6 +1689,37 @@ async fn board_list_all_and_empty_hint_and_compact_read_data() {
     assert!(bob_others.message().contains("Hello"), "{}", bob_others.message());
 }
 
+/// An rc tick shell runs as the privileged system principal for the context it
+/// serves; `--others` judges "mine" by that context's performer.
+#[tokio::test]
+async fn recent_others_in_a_tick_shell_follows_the_served_contexts_performer() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let alice_id = create_character(&d, "alice", false).await;
+    let bob_id = create_character(&d, "bob", false).await;
+    let alice_ctx = register_bound_context(&d, "alice-ctx", alice_id, Some(root_ctx), &worker_binding());
+    let bob_ctx = register_bound_context(&d, "bob-ctx", bob_id, Some(root_ctx), &worker_binding());
+    let alice = caller_as(alice_id, Some(alice_ctx));
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &alice).await.is_ok());
+    assert!(
+        d.dispatch(&[s("board"), s("post"), s("alice/notes"), s("--title"), s("Hello"), s("body text")], &alice)
+            .await
+            .is_ok()
+    );
+    let tick = |ctx| {
+        let mut c = caller_as(alice_id, Some(ctx));
+        c.principal_id = kaijutsu_types::PrincipalId::system();
+        c.actor_id = kaijutsu_types::PrincipalId::system();
+        c.privileged = true;
+        c
+    };
+    let recent = [s("board"), s("recent"), s("--board"), s("alice/notes"), s("--others")];
+    let own = d.dispatch(&recent, &tick(alice_ctx)).await;
+    assert!(own.message().contains("(no recent topics)"), "alice's own post is not news to alice: {}", own.message());
+    let other = d.dispatch(&recent, &tick(bob_ctx)).await;
+    assert!(other.message().contains("Hello"), "bob's tick sees alice's post: {}", other.message());
+}
+
 #[test]
 fn notes_commands_accept_track_and_pagination() {
     let args = ["notes", "--track", "bass", "--performer", "alice", "--before", "7", "--limit", "4", "--json"];
@@ -1836,4 +1867,770 @@ async fn track_board_ref_shares_score_context_board_and_keeps_character_refs() {
     assert!(d.dispatch(&[s("board"), s("post"), s("track/band"), s("--title"), s("separate"), s("character")], &track_caller).await.is_ok());
     let separate = d.dispatch(&[s("board"), s("read"), s("track/band/separate")], &a).await;
     assert!(separate.is_ok(), "{}", separate.message());
+}
+
+fn data_str(res: &KjResult, key: &str) -> String {
+    let KjResult::Ok { data: Some(v), .. } = res else {
+        panic!("expected structured data with '{key}', got {res:?}");
+    };
+    v[key].as_str().unwrap_or_else(|| panic!("no '{key}' in {v}")).to_string()
+}
+
+fn topic_row(d: &KjDispatcher, short: &str) -> BoardTopicRow {
+    d.kernel_db().lock().resolve_topic_prefix(short).expect("topic by prefix")
+}
+
+/// Every write verb on a locked board, for each role: only root (or house)
+/// gets through, except that the board's moderators may `unlock`; every
+/// refusal names the lock.
+#[tokio::test]
+async fn locked_board_refuses_every_write_verb_except_root_or_house() {
+    let d = test_dispatcher().await;
+    let (root_id, root_ctx) = seed_root(&d);
+    let owner_id = create_character(&d, "librarian", false).await;
+    let senpai_id = create_character(&d, "senpai", false).await;
+    let creator_id = create_character(&d, "author", false).await;
+    let unrelated_id = create_character(&d, "stranger", false).await;
+
+    let senpai_ctx = register_bound_context(&d, "senpai-ctx", senpai_id, Some(root_ctx), &worker_binding());
+    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(senpai_ctx), &worker_binding());
+    let creator_ctx = register_bound_context(&d, "author-ctx", creator_id, Some(root_ctx), &worker_binding());
+    let unrelated_ctx = register_bound_context(&d, "out-ctx", unrelated_id, Some(root_ctx), &worker_binding());
+
+    let owner = caller_as(owner_id, Some(owner_ctx));
+    let senpai = caller_as(senpai_id, Some(senpai_ctx));
+    let creator = caller_as(creator_id, Some(creator_ctx));
+    let unrelated = caller_as(unrelated_id, Some(unrelated_ctx));
+    let root = caller_as(root_id, Some(root_ctx));
+
+    let ok = |res: KjResult, what: &str| assert!(res.is_ok(), "{what}: {}", res.message());
+    ok(d.dispatch(&[s("board"), s("create"), s("vault")], &owner).await, "create vault");
+    ok(d.dispatch(&[s("board"), s("create"), s("scratch")], &owner).await, "create scratch");
+    ok(d.dispatch(&[s("board"), s("post"), s("librarian/vault"), s("--title"), s("Shared"), s("one")], &creator).await, "post shared");
+    ok(d.dispatch(&[s("board"), s("reply"), s("librarian/vault/shared"), s("two")], &creator).await, "reply two");
+    ok(d.dispatch(&[s("board"), s("reply"), s("librarian/vault/shared"), s("three")], &creator).await, "reply three");
+    ok(d.dispatch(&[s("board"), s("hide"), s("librarian/vault/shared#3")], &owner).await, "hide three");
+    ok(d.dispatch(&[s("board"), s("post"), s("librarian/vault"), s("--title"), s("Pinned"), s("pin me")], &creator).await, "post pinned");
+    ok(d.dispatch(&[s("board"), s("pin"), s("librarian/vault/pinned")], &owner).await, "pin pinned");
+    ok(d.dispatch(&[s("board"), s("post"), s("librarian/scratch"), s("--title"), s("Source"), s("src")], &creator).await, "post source");
+    ok(d.dispatch(&[s("board"), s("set"), s("librarian/vault"), s("--policy"), s("locked")], &owner).await, "lock vault");
+
+    // In this order every verb is valid on its own terms, so root's row
+    // shows that only the lock refuses the others.
+    let verbs: Vec<(&str, Vec<String>)> = vec![
+        ("post", vec![s("post"), s("librarian/vault"), s("--title"), s("Fresh"), s("body")]),
+        ("promote", vec![s("promote"), s("librarian/scratch/source"), s("--to"), s("librarian/vault")]),
+        ("reply", vec![s("reply"), s("librarian/vault/shared"), s("four")]),
+        ("edit", vec![s("edit"), s("librarian/vault/shared#1"), s("one edited")]),
+        ("hide", vec![s("hide"), s("librarian/vault/shared#2")]),
+        ("unhide", vec![s("unhide"), s("librarian/vault/shared#3")]),
+        ("lock", vec![s("lock"), s("librarian/vault/shared")]),
+        ("unlock", vec![s("unlock"), s("librarian/vault/shared")]),
+        ("resolve", vec![s("resolve"), s("librarian/vault/shared")]),
+        ("reopen", vec![s("reopen"), s("librarian/vault/shared")]),
+        ("pin", vec![s("pin"), s("librarian/vault/shared")]),
+        ("unpin", vec![s("unpin"), s("librarian/vault/pinned")]),
+        ("archive", vec![s("archive"), s("librarian/vault/pinned")]),
+        ("set", vec![s("set"), s("librarian/vault"), s("--policy"), s("open")]),
+    ];
+
+    for (role, who) in [("owner", &owner), ("senpai", &senpai), ("creator", &creator), ("unrelated", &unrelated)] {
+        for (verb, args) in &verbs {
+            let mut argv = vec![s("board")];
+            argv.extend(args.iter().cloned());
+            let res = d.dispatch(&argv, who).await;
+            if *verb == "unlock" && matches!(role, "owner" | "senpai") {
+                assert!(res.is_ok(), "{role} may unlock on a locked board: {}", res.message());
+                continue;
+            }
+            assert!(!res.is_ok(), "{role} must not {verb} on a locked board: {}", res.message());
+            assert!(
+                res.message().contains("locked"),
+                "{role} {verb} refusal must name the board lock: {}",
+                res.message()
+            );
+        }
+    }
+
+    {
+        let db = d.kernel_db().lock();
+        let board = db.get_character_board_by_slug(owner_id, "vault").unwrap().unwrap();
+        assert_eq!(board.write_policy, BoardWritePolicy::Locked, "refused set must leave the board locked");
+        let shared = db.get_topic_by_slug(board.board_id, "shared").unwrap().unwrap();
+        assert_eq!(shared.status, TopicStatus::Open);
+        assert!(!shared.locked);
+        let pinned = db.get_topic_by_slug(board.board_id, "pinned").unwrap().unwrap();
+        assert_eq!(pinned.status, TopicStatus::Pinned);
+    }
+
+    for (verb, args) in &verbs {
+        let mut argv = vec![s("board")];
+        argv.extend(args.iter().cloned());
+        let res = d.dispatch(&argv, &root).await;
+        assert!(res.is_ok(), "root must {verb} on a locked board: {}", res.message());
+    }
+}
+
+/// Archived is terminal except a moderator's explicit `reopen`, through
+/// every ref form; `resolve` and `reopen` never drop a pin.
+#[tokio::test]
+async fn archived_topics_stay_archived_and_pins_survive_resolve() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let owner_id = create_character(&d, "librarian", false).await;
+    let creator_id = create_character(&d, "author", false).await;
+    let unrelated_id = create_character(&d, "stranger", false).await;
+    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(root_ctx), &worker_binding());
+    let creator_ctx = register_bound_context(&d, "author-ctx", creator_id, Some(root_ctx), &worker_binding());
+    let unrelated_ctx = register_bound_context(&d, "out-ctx", unrelated_id, Some(root_ctx), &worker_binding());
+    let owner = caller_as(owner_id, Some(owner_ctx));
+    let creator = caller_as(creator_id, Some(creator_ctx));
+    let unrelated = caller_as(unrelated_id, Some(unrelated_ctx));
+
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &owner).await.is_ok());
+    let posted = d
+        .dispatch(&[s("board"), s("post"), s("librarian/notes"), s("--title"), s("Noise"), s("loud")], &creator)
+        .await;
+    assert!(posted.is_ok(), "{}", posted.message());
+    let hex = data_str(&posted, "short_id");
+    let archived = d.dispatch(&[s("board"), s("archive"), s("librarian/notes/noise")], &owner).await;
+    assert!(archived.is_ok(), "{}", archived.message());
+
+    for (who_name, who, verb, target) in [
+        ("creator", &creator, "reopen", hex.clone()),
+        ("creator", &creator, "resolve", hex.clone()),
+        ("unrelated", &unrelated, "reopen", hex.clone()),
+        ("owner", &owner, "resolve", hex.clone()),
+        ("owner", &owner, "pin", hex.clone()),
+        ("owner", &owner, "lock", hex.clone()),
+        ("owner", &owner, "archive", hex.clone()),
+        ("owner", &owner, "hide", format!("{hex}#1")),
+        ("creator", &creator, "reply", hex.clone()),
+    ] {
+        let mut argv = vec![s("board"), s(verb), target];
+        if verb == "reply" {
+            argv.push(s("still here"));
+        }
+        let res = d.dispatch(&argv, who).await;
+        assert!(!res.is_ok(), "{who_name} {verb} on an archived topic must be refused: {}", res.message());
+        assert!(res.message().contains("archived"), "{who_name} {verb}: {}", res.message());
+        let row = topic_row(&d, &hex);
+        assert_eq!(row.status, TopicStatus::Archived, "{who_name} {verb} changed an archived topic");
+        assert!(!row.locked, "{who_name} {verb} locked an archived topic");
+    }
+
+    // A moderator restores it explicitly.
+    let restored = d.dispatch(&[s("board"), s("reopen"), s(&hex)], &owner).await;
+    assert!(restored.is_ok(), "{}", restored.message());
+    assert_eq!(topic_row(&d, &hex).status, TopicStatus::Open);
+
+    // A pin survives resolve and reopen, from the creator and the owner alike.
+    assert!(d.dispatch(&[s("board"), s("pin"), s(&hex)], &owner).await.is_ok());
+    for (who_name, who, verb) in [
+        ("creator", &creator, "resolve"),
+        ("owner", &owner, "resolve"),
+        ("creator", &creator, "reopen"),
+    ] {
+        let res = d.dispatch(&[s("board"), s(verb), s(&hex)], who).await;
+        assert!(!res.is_ok(), "{who_name} {verb} must not drop a pin: {}", res.message());
+        assert!(res.message().contains("pinned"), "{who_name} {verb}: {}", res.message());
+        assert_eq!(topic_row(&d, &hex).status, TopicStatus::Pinned);
+    }
+
+    // Unpinned, the creator resolves and reopens their own topic.
+    assert!(d.dispatch(&[s("board"), s("unpin"), s(&hex)], &owner).await.is_ok());
+    let resolved = d.dispatch(&[s("board"), s("resolve"), s(&hex)], &creator).await;
+    assert!(resolved.is_ok(), "{}", resolved.message());
+    assert_eq!(topic_row(&d, &hex).status, TopicStatus::Resolved);
+    let reopened = d.dispatch(&[s("board"), s("reopen"), s(&hex)], &creator).await;
+    assert!(reopened.is_ok(), "{}", reopened.message());
+    assert_eq!(topic_row(&d, &hex).status, TopicStatus::Open);
+}
+
+/// An edit meets the same `gate.toml` hold decision as the post it edits;
+/// an edit that would be held is refused rather than landing unreviewed.
+#[tokio::test]
+async fn open_board_edit_meets_the_gate_hold_decision() {
+    use crate::vfs::VfsOps;
+
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let lib_id = create_character(&d, "librarian", false).await;
+    let noisy_id = create_character(&d, "noisy", false).await;
+    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(root_ctx), &senpai_binding());
+    let noisy_ctx = register_bound_context(&d, "noisy-ctx", noisy_id, Some(root_ctx), &worker_binding());
+    let lib = caller_as(lib_id, Some(lib_ctx));
+    let noisy = caller_as(noisy_id, Some(noisy_ctx));
+
+    assert!(d.dispatch(&[s("board"), s("create"), s("open-room")], &lib).await.is_ok());
+    let gate_toml = "[character.noisy]\ndeny = [\"kj board post\"]\n";
+    let gate_path = kaijutsu_types::paths::config_path(crate::kj::gate_policy::GATE_CONFIG_FILE);
+    d.kernel()
+        .vfs()
+        .write_all(std::path::Path::new(&gate_path), gate_toml.as_bytes())
+        .await
+        .expect("write gate.toml");
+
+    let held = d
+        .dispatch(&[s("board"), s("post"), s("librarian/open-room"), s("--title"), s("Noisy"), s("reviewed text")], &noisy)
+        .await;
+    assert!(held.is_ok(), "{}", held.message());
+    let ask_id = data_str(&held, "ask_id");
+    assert!(d.dispatch(&[s("ledger"), s("allow"), ask_id], &lib).await.is_ok());
+
+    let sneak = d
+        .dispatch(&[s("board"), s("edit"), s("librarian/open-room/noisy#1"), s("unreviewed text")], &noisy)
+        .await;
+    assert!(!sneak.is_ok(), "a held author's edit must not publish unreviewed: {}", sneak.message());
+    assert!(sneak.message().contains("held for review"), "{}", sneak.message());
+    let read = d.dispatch(&[s("board"), s("read"), s("librarian/open-room/noisy")], &lib).await;
+    assert!(read.message().contains("reviewed text"), "{}", read.message());
+    assert!(!read.message().contains("unreviewed text"), "{}", read.message());
+
+    // A reply is not held for `noisy`, so editing that reply follows the reply's decision.
+    let reply = d
+        .dispatch(&[s("board"), s("reply"), s("librarian/open-room/noisy"), s("reply text")], &noisy)
+        .await;
+    assert!(reply.is_ok(), "{}", reply.message());
+    let reply_edit = d
+        .dispatch(&[s("board"), s("edit"), s("librarian/open-room/noisy#2"), s("reply edited")], &noisy)
+        .await;
+    assert!(reply_edit.is_ok(), "{}", reply_edit.message());
+
+    // The owner is not held and still edits the post.
+    let owner_edit = d
+        .dispatch(&[s("board"), s("edit"), s("librarian/open-room/noisy#1"), s("owner text")], &lib)
+        .await;
+    assert!(owner_edit.is_ok(), "{}", owner_edit.message());
+}
+
+/// A held post whose ask could not be recorded stays held: nothing can
+/// publish it without a review record.
+#[tokio::test]
+async fn held_post_without_an_ask_cannot_be_published_by_unhide() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let lib_id = create_character(&d, "librarian", false).await;
+    let writer_id = create_character(&d, "writer", false).await;
+    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(root_ctx), &senpai_binding());
+    let writer_ctx = register_bound_context(&d, "writer-ctx", writer_id, Some(root_ctx), &worker_binding());
+    let lib = caller_as(lib_id, Some(lib_ctx));
+    let writer = caller_as(writer_id, Some(writer_ctx));
+
+    assert!(d.dispatch(&[s("board"), s("create"), s("kb"), s("--policy"), s("curated")], &lib).await.is_ok());
+    assert!(
+        d.dispatch(&[s("board"), s("post"), s("librarian/kb"), s("--title"), s("Base"), s("base body")], &lib)
+            .await
+            .is_ok()
+    );
+
+    let set_fault = |on: bool| {
+        let mut db = d.kernel_db().lock();
+        let sql = if on {
+            "CREATE TRIGGER fail_board_ask BEFORE INSERT ON approval_board_posts BEGIN SELECT RAISE(ABORT, 'injected ask failure'); END;"
+        } else {
+            "DROP TRIGGER fail_board_ask;"
+        };
+        db.conn_for_test_mut().execute_batch(sql).unwrap();
+    };
+
+    set_fault(true);
+    let post = d
+        .dispatch(&[s("board"), s("post"), s("librarian/kb"), s("--title"), s("Orphan"), s("orphan_post_token")], &writer)
+        .await;
+    let reply = d
+        .dispatch(&[s("board"), s("reply"), s("librarian/kb/base"), s("orphan_reply_token")], &writer)
+        .await;
+    set_fault(false);
+    assert!(!post.is_ok(), "a post with no ask must fail: {}", post.message());
+    assert!(!reply.is_ok(), "a reply with no ask must fail: {}", reply.message());
+
+    for post_ref in ["librarian/kb/orphan#1", "librarian/kb/base#2"] {
+        let res = d.dispatch(&[s("board"), s("unhide"), s(post_ref)], &lib).await;
+        assert!(!res.is_ok(), "unhide must not publish {post_ref} without review: {}", res.message());
+        assert!(res.message().contains("no review ask"), "{post_ref}: {}", res.message());
+    }
+    for topic in ["librarian/kb/orphan", "librarian/kb/base"] {
+        let read = d.dispatch(&[s("board"), s("read"), s(topic)], &lib).await;
+        assert!(!read.message().contains("orphan_post_token"), "{}", read.message());
+        assert!(!read.message().contains("orphan_reply_token"), "{}", read.message());
+    }
+}
+
+/// Authority comes from who the caller is, not from how its shell was built:
+/// an rc-lifecycle caller (`privileged`) with no relation to a board gets
+/// the same answer as any other stranger.
+#[tokio::test]
+async fn privileged_shell_flag_grants_no_board_authority() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let owner_id = create_character(&d, "librarian", false).await;
+    let stranger_id = create_character(&d, "stranger", false).await;
+    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(root_ctx), &worker_binding());
+    let stranger_ctx = register_bound_context(&d, "out-ctx", stranger_id, Some(root_ctx), &worker_binding());
+    let owner = caller_as(owner_id, Some(owner_ctx));
+    let rc = KjCaller { privileged: true, ..caller_as(stranger_id, Some(stranger_ctx)) };
+
+    assert!(d.dispatch(&[s("board"), s("create"), s("vault")], &owner).await.is_ok());
+    let posted = d
+        .dispatch(&[s("board"), s("post"), s("librarian/vault"), s("--title"), s("Seed"), s("one")], &owner)
+        .await;
+    assert!(posted.is_ok(), "{}", posted.message());
+    assert!(
+        d.dispatch(&[s("board"), s("set"), s("librarian/vault"), s("--policy"), s("locked")], &owner)
+            .await
+            .is_ok()
+    );
+
+    let locked_post = d
+        .dispatch(&[s("board"), s("post"), s("librarian/vault"), s("--title"), s("Sneak"), s("body")], &rc)
+        .await;
+    assert!(!locked_post.is_ok(), "a privileged shell must not post to a foreign locked board");
+    assert!(locked_post.message().contains("locked"), "{}", locked_post.message());
+
+    let moderate = d
+        .dispatch(&[s("board"), s("set"), s("librarian/vault"), s("--policy"), s("open")], &rc)
+        .await;
+    assert!(!moderate.is_ok(), "a privileged shell must not moderate a foreign board");
+    assert!(
+        d.kernel_db().lock().get_character_board_by_slug(owner_id, "vault").unwrap().unwrap().write_policy
+            == BoardWritePolicy::Locked
+    );
+}
+
+/// A pinned topic is unpinned before it is archived, like `resolve`.
+#[tokio::test]
+async fn archive_refuses_a_pinned_topic() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let owner_id = create_character(&d, "librarian", false).await;
+    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(root_ctx), &worker_binding());
+    let owner = caller_as(owner_id, Some(owner_ctx));
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &owner).await.is_ok());
+    let posted = d
+        .dispatch(&[s("board"), s("post"), s("librarian/notes"), s("--title"), s("Keep"), s("body")], &owner)
+        .await;
+    let hex = data_str(&posted, "short_id");
+    assert!(d.dispatch(&[s("board"), s("pin"), s(&hex)], &owner).await.is_ok());
+
+    let res = d.dispatch(&[s("board"), s("archive"), s(&hex)], &owner).await;
+    assert!(!res.is_ok(), "a pinned topic must not archive: {}", res.message());
+    assert!(res.message().contains("unpin"), "{}", res.message());
+    assert_eq!(topic_row(&d, &hex).status, TopicStatus::Pinned);
+
+    assert!(d.dispatch(&[s("board"), s("unpin"), s(&hex)], &owner).await.is_ok());
+    let res = d.dispatch(&[s("board"), s("archive"), s(&hex)], &owner).await;
+    assert!(res.is_ok(), "{}", res.message());
+}
+
+/// A topic document is retained like a context: `kj doc delete` refuses it
+/// and leaves the topic row and blocks in place.
+#[tokio::test]
+async fn doc_delete_refuses_a_board_topic() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let owner_id = create_character(&d, "librarian", false).await;
+    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(root_ctx), &worker_binding());
+    let owner = caller_as(owner_id, Some(owner_ctx));
+    // `kj doc` is outside the worker loadout; the rc shell's flag skips that gate only.
+    let doc_caller = KjCaller { confirmed: true, privileged: true, ..owner.clone() };
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &owner).await.is_ok());
+    let posted = d
+        .dispatch(&[s("board"), s("post"), s("librarian/notes"), s("--title"), s("Keep"), s("body")], &owner)
+        .await;
+    let hex = data_str(&posted, "short_id");
+    let doc_id = ContextId::parse(&data_str(&posted, "document_id")).unwrap();
+
+    let res = d.dispatch(&[s("doc"), s("delete"), doc_id.to_hex()], &doc_caller).await;
+    assert!(!res.is_ok(), "a topic document must not delete: {}", res.message());
+    assert!(res.message().contains("kj board archive"), "{}", res.message());
+    assert!(d.block_store().get(doc_id).is_some(), "the topic document must survive");
+    assert_eq!(topic_row(&d, &hex).status, TopicStatus::Open);
+}
+
+/// `set` on a context board that does not exist yet creates nothing for a
+/// caller that may not moderate it.
+#[tokio::test]
+async fn refused_set_does_not_create_a_context_board() {
+    let d = test_dispatcher().await;
+    let (root, root_ctx) = seed_root(&d);
+    let a = create_character(&d, "track-a", false).await;
+    let score_ctx = register_bound_context(&d, "track-score", root, Some(root_ctx), &worker_binding());
+    let a_ctx = register_bound_context(&d, "track-a-work", a, Some(root_ctx), &worker_binding());
+    d.kernel_db().lock().upsert_track(&crate::kernel_db::PersistedTrack {
+        track_id: "band".into(), period_ms: 500, beats_per_phrase: 4, playhead_tick: None,
+        playing: false, score_context_id: Some(score_ctx), clock_kind: "system".into(),
+    }).unwrap();
+    let a = caller_as(a, Some(a_ctx));
+
+    let res = d.dispatch(&[s("board"), s("set"), s("@track/band"), s("--desc"), s("mine")], &a).await;
+    assert!(!res.is_ok(), "a stranger must not moderate a track board: {}", res.message());
+    assert!(
+        d.kernel_db().lock().get_context(score_ctx).unwrap().unwrap().board_id.is_none(),
+        "a refused set must not create the board row"
+    );
+}
+
+/// Replies from many threads each get their own post number.
+#[tokio::test]
+async fn concurrent_replies_report_distinct_post_numbers() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let owner_id = create_character(&d, "librarian", false).await;
+    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(root_ctx), &worker_binding());
+    let owner = caller_as(owner_id, Some(owner_ctx));
+    d.board_rate_limiter().configure(10_000, 60_000);
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &owner).await.is_ok());
+    let posted = d
+        .dispatch(&[s("board"), s("post"), s("librarian/notes"), s("--title"), s("Busy"), s("one")], &owner)
+        .await;
+    let hex = data_str(&posted, "short_id");
+
+    let numbers: Vec<u64> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..16)
+            .map(|worker| {
+                let (d, owner, hex) = (&d, &owner, &hex);
+                scope.spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                    (0..40)
+                        .map(|i| {
+                            let res = rt.block_on(d.dispatch(
+                                &[s("board"), s("reply"), s(hex), format!("w{worker} r{i}")],
+                                owner,
+                            ));
+                            let KjResult::Ok { data: Some(v), .. } = res else { panic!("reply failed: {res:?}") };
+                            v["post_number"].as_u64().unwrap()
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+    });
+    let mut sorted = numbers.clone();
+    sorted.sort_unstable();
+    let duplicates: Vec<u64> = sorted.windows(2).filter(|w| w[0] == w[1]).map(|w| w[0]).collect();
+    assert!(duplicates.is_empty(), "replies reported the same post number: {duplicates:?}");
+    assert_eq!(sorted, (2..=641).collect::<Vec<u64>>(), "every reply must report its own post number");
+}
+
+/// An edit replaces the text it read: a post that grew since the read
+/// refuses the edit and keeps the new text.
+#[tokio::test]
+async fn edit_refuses_a_post_that_changed_since_it_was_read() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let owner_id = create_character(&d, "librarian", false).await;
+    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(root_ctx), &worker_binding());
+    let owner = caller_as(owner_id, Some(owner_ctx));
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &owner).await.is_ok());
+    let posted = d
+        .dispatch(&[s("board"), s("post"), s("librarian/notes"), s("--title"), s("Grow"), s("short")], &owner)
+        .await;
+    let hex = data_str(&posted, "short_id");
+    let topic = topic_row(&d, &hex);
+    let snapshot = d.block_store().non_draft_snapshots(topic.document_id).unwrap().remove(0);
+
+    d.block_store().append_text(topic.document_id, &snapshot.id, " and longer").unwrap();
+
+    let err = d
+        .replace_post_text(&topic, &snapshot, "rewritten", &owner)
+        .expect_err("a changed post must refuse the edit");
+    assert!(err.contains("changed"), "{err}");
+    let now = d.block_store().get_block_snapshot(topic.document_id, &snapshot.id).unwrap().unwrap();
+    assert_eq!(now.content, "short and longer");
+}
+
+/// A content write and a board state change are serialized: a write
+/// that authorized under one board state lands under that state.
+#[tokio::test]
+async fn board_writes_and_state_changes_exclude_each_other() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let owner_id = create_character(&d, "librarian", false).await;
+    let owner_ctx = register_bound_context(&d, "lib-ctx", owner_id, Some(root_ctx), &worker_binding());
+    let owner = caller_as(owner_id, Some(owner_ctx));
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &owner).await.is_ok());
+    let posted = d
+        .dispatch(&[s("board"), s("post"), s("librarian/notes"), s("--title"), s("Busy"), s("one")], &owner)
+        .await;
+    let hex = data_str(&posted, "short_id");
+    let finished = std::sync::atomic::AtomicBool::new(false);
+    let run = |argv: Vec<String>, flag: &std::sync::atomic::AtomicBool| {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let res = rt.block_on(d.dispatch(&argv, &owner));
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        res
+    };
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(250));
+
+    // A state change waits for a write that is mid-flight.
+    let write_in_flight = d.board_fence().read();
+    std::thread::scope(|scope| {
+        let lock = scope.spawn(|| run(vec![s("board"), s("lock"), s(&hex)], &finished));
+        pause();
+        assert!(!finished.load(std::sync::atomic::Ordering::SeqCst), "lock ran while a write was in flight");
+        drop(write_in_flight);
+        assert!(lock.join().unwrap().is_ok());
+    });
+
+    // A write waits for a state change that is mid-flight, then sees its result.
+    finished.store(false, std::sync::atomic::Ordering::SeqCst);
+    let change_in_flight = d.board_fence().write();
+    std::thread::scope(|scope| {
+        let reply = scope.spawn(|| run(vec![s("board"), s("reply"), s(&hex), s("late")], &finished));
+        pause();
+        assert!(!finished.load(std::sync::atomic::Ordering::SeqCst), "reply ran during a state change");
+        drop(change_in_flight);
+        let res = reply.join().unwrap();
+        assert!(!res.is_ok() && res.message().contains("locked"), "{}", res.message());
+    });
+}
+
+fn post_count_of(d: &KjDispatcher, doc: ContextId) -> i64 {
+    d.kernel_db().lock().get_topic(doc).unwrap().unwrap().post_count
+}
+
+/// `post_count` is the number of visible posts, whichever verb changed it.
+#[tokio::test]
+async fn post_count_is_the_visible_post_count_after_every_verb() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let lib_id = create_character(&d, "librarian", false).await;
+    let writer_id = create_character(&d, "writer", false).await;
+    let lib_ctx = register_bound_context(&d, "lib-ctx", lib_id, Some(root_ctx), &senpai_binding());
+    let writer_ctx = register_bound_context(&d, "writer-ctx", writer_id, Some(root_ctx), &worker_binding());
+    let lib = caller_as(lib_id, Some(lib_ctx));
+    let writer = caller_as(writer_id, Some(writer_ctx));
+
+    assert!(
+        d.dispatch(&[s("board"), s("create"), s("kb"), s("--policy"), s("curated")], &lib)
+            .await
+            .is_ok()
+    );
+
+    // A topic whose only post is held has no visible posts.
+    let held = d
+        .dispatch(
+            &[s("board"), s("post"), s("librarian/kb"), s("--title"), s("Held First"), s("body")],
+            &writer,
+        )
+        .await;
+    let doc = ContextId::parse(&data_str(&held, "document_id")).unwrap();
+    let ask = data_str(&held, "ask_id");
+    assert_eq!(post_count_of(&d, doc), 0, "a held-only topic has no visible posts");
+
+    assert!(d.dispatch(&[s("ledger"), s("allow"), ask], &lib).await.is_ok());
+    assert_eq!(post_count_of(&d, doc), 1, "release publishes the first post");
+
+    let reply = d
+        .dispatch(&[s("board"), s("reply"), s("librarian/kb/held-first"), s("second")], &lib)
+        .await;
+    assert!(reply.is_ok(), "{}", reply.message());
+    assert_eq!(post_count_of(&d, doc), 2);
+
+    let hide = d.dispatch(&[s("board"), s("hide"), s("librarian/kb/held-first#2")], &lib).await;
+    assert!(hide.is_ok(), "{}", hide.message());
+    assert_eq!(post_count_of(&d, doc), 1, "hiding a post removes it from the count");
+    let unhide = d.dispatch(&[s("board"), s("unhide"), s("librarian/kb/held-first#2")], &lib).await;
+    assert!(unhide.is_ok(), "{}", unhide.message());
+    assert_eq!(post_count_of(&d, doc), 2, "unhide restores it");
+
+    // A held reply is invisible until released; a released one counts once.
+    let held_reply = d
+        .dispatch(&[s("board"), s("reply"), s("librarian/kb/held-first"), s("third")], &writer)
+        .await;
+    let reply_ask = data_str(&held_reply, "ask_id");
+    assert_eq!(post_count_of(&d, doc), 2, "a held reply is not counted");
+    assert!(d.dispatch(&[s("ledger"), s("allow"), reply_ask], &lib).await.is_ok());
+    assert_eq!(post_count_of(&d, doc), 3, "release counts the reply exactly once");
+}
+
+/// A topic row that cannot be inserted must not leave its document behind.
+#[tokio::test]
+async fn failed_topic_insert_discards_the_new_document() {
+    let d = test_dispatcher().await;
+    let (root_id, root_ctx) = seed_root(&d);
+    let root = caller_as(root_id, Some(root_ctx));
+    let first = d
+        .dispatch(&[s("board"), s("post"), s("."), s("--title"), s("Dup"), s("one")], &root)
+        .await;
+    assert!(first.is_ok(), "{}", first.message());
+    let existing = topic_row(&d, &data_str(&first, "short_id"));
+
+    let doc = ContextId::new();
+    d.block_store()
+        .create_document_with_block(
+            doc,
+            root_id,
+            DocKind::Topic,
+            None,
+            Role::User,
+            BlockKind::Text,
+            "two".to_string(),
+            Status::Done,
+            ContentType::Markdown,
+        )
+        .unwrap();
+    let row = BoardTopicRow { document_id: doc, ..existing };
+    let err = d.insert_topic_or_discard_document(&row).unwrap_err();
+    assert!(err.contains("UNIQUE") || err.to_lowercase().contains("unique") || err.contains("exists"), "{err}");
+    assert!(!d.block_store().contains(doc), "the orphan document must be removed");
+    assert!(d.kernel_db().lock().get_document(doc).unwrap().is_none());
+}
+
+/// A refused `:wq` keeps the draft: the error names a reopened session that
+/// still holds the text, and a later `:wq` publishes it.
+#[tokio::test]
+async fn failed_board_wq_keeps_the_draft_in_a_reopened_session() {
+    let d = std::sync::Arc::new(test_dispatcher().await);
+    d.kernel().broker().set_kj_dispatcher(&d).await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let alice_id = create_character(&d, "alice", false).await;
+    let mut binding = worker_binding();
+    binding.grant(Capability::Editor);
+    let alice_ctx = register_bound_context(&d, "alice-ctx", alice_id, Some(root_ctx), &binding);
+    let alice = caller_as(alice_id, Some(alice_ctx));
+
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &alice).await.is_ok());
+    assert!(
+        d.dispatch(
+            &[s("board"), s("post"), s("alice/notes"), s("--title"), s("Guide"), s("first")],
+            &alice,
+        )
+        .await
+        .is_ok()
+    );
+    let opened = d
+        .dispatch(&[s("board"), s("reply"), s("alice/notes/guide"), s("--vi")], &alice)
+        .await;
+    let KjResult::Ok { data: Some(open_data), .. } = &opened else {
+        panic!("expected a session, got {opened:?}");
+    };
+    let sid = open_data["session"].as_u64().expect("session id");
+    // The topic locks after the session opened, so the commit is refused.
+    let lock = d.dispatch(&[s("board"), s("lock"), s("alice/notes/guide")], &alice).await;
+    assert!(lock.is_ok(), "{}", lock.message());
+
+    let refused = d
+        .dispatch(&[s("vi"), s("keys"), sid.to_string(), s("iprecious draft<Esc>:wq<CR>")], &alice)
+        .await;
+    let message = refused.message().to_string();
+    assert!(!refused.is_ok(), "the refused commit must be reported: {message}");
+    let (_, tail) = message
+        .split_once("kept open as vi session ")
+        .unwrap_or_else(|| panic!("the error must name the session holding the draft: {message}"));
+    let new_sid: u64 = tail
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .unwrap_or_else(|_| panic!("no session id in: {message}"));
+
+    let unlock = d.dispatch(&[s("board"), s("unlock"), s("alice/notes/guide")], &alice).await;
+    assert!(unlock.is_ok(), "{}", unlock.message());
+    let saved = d
+        .dispatch(&[s("vi"), s("keys"), new_sid.to_string(), s(":wq<CR>")], &alice)
+        .await;
+    assert!(saved.is_ok(), "{}", saved.message());
+    let read = d.dispatch(&[s("board"), s("read"), s("alice/notes/guide")], &alice).await;
+    assert!(read.message().contains("precious draft"), "{}", read.message());
+}
+
+fn data_of(res: &KjResult) -> serde_json::Value {
+    let KjResult::Ok { data: Some(v), .. } = res else {
+        panic!("expected structured data, got {res:?}");
+    };
+    v.clone()
+}
+
+fn sorted_keys(v: &serde_json::Value) -> Vec<String> {
+    let mut keys: Vec<String> = v.as_object().expect("an object").keys().cloned().collect();
+    keys.sort();
+    keys
+}
+
+/// The `.data` of `list`, `topics`, `recent` and `read` is what clients decode
+/// (`kaijutsu_present::board`): the exact keys are the contract.
+#[tokio::test]
+async fn board_read_verbs_emit_the_structured_data_clients_decode() {
+    let d = test_dispatcher().await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let alice_id = create_character(&d, "alice", false).await;
+    let alice_ctx = register_bound_context(&d, "alice-ctx", alice_id, Some(root_ctx), &worker_binding());
+    let alice = caller_as(alice_id, Some(alice_ctx));
+    assert!(
+        d.dispatch(&[s("board"), s("create"), s("notes"), s("--desc"), s("scratch")], &alice)
+            .await
+            .is_ok()
+    );
+    let posted = d
+        .dispatch(
+            &[s("board"), s("post"), s("alice/notes"), s("--title"), s("Guide [x]"), s("#2 first body\nline two")],
+            &alice,
+        )
+        .await;
+    assert!(posted.is_ok(), "{}", posted.message());
+    let doc = data_str(&posted, "document_id");
+    let reply = d
+        .dispatch(&[s("board"), s("reply"), s("alice/notes/guide-x"), s("--to"), s("1"), s("second")], &alice)
+        .await;
+    assert!(reply.is_ok(), "{}", reply.message());
+
+    let list = data_of(&d.dispatch(&[s("board"), s("list")], &alice).await);
+    let boards = list.as_array().expect("list is an array of objects");
+    let row = boards.iter().find(|b| b["handle"] == "alice/notes").expect("alice/notes listed");
+    assert_eq!(
+        sorted_keys(row),
+        ["board_id", "description", "handle", "owner", "policy"].map(String::from)
+    );
+    assert_eq!(row["owner"], "alice");
+    assert_eq!(row["policy"], "open");
+    assert_eq!(row["description"], "scratch");
+
+    let topic_keys = [
+        "age", "board", "board_id", "document_id", "id", "last_post_at", "locked", "path",
+        "post_count", "slug", "status", "tags", "title",
+    ]
+    .map(String::from);
+    for argv in [
+        vec![s("board"), s("topics"), s("alice/notes")],
+        vec![s("board"), s("recent"), s("--board"), s("alice/notes")],
+    ] {
+        let data = data_of(&d.dispatch(&argv, &alice).await);
+        let rows = data.as_array().expect("an array of objects");
+        assert_eq!(rows.len(), 1, "{argv:?}");
+        assert_eq!(sorted_keys(&rows[0]), topic_keys, "{argv:?}");
+        assert_eq!(rows[0]["document_id"], doc);
+        assert_eq!(rows[0]["path"], "alice/notes/guide-x");
+        assert_eq!(rows[0]["title"], "Guide [x]");
+        assert_eq!(rows[0]["post_count"], 2);
+        assert_eq!(rows[0]["status"], "open");
+        assert_eq!(rows[0]["id"].as_str().unwrap().len(), 8);
+    }
+
+    let read = data_of(&d.dispatch(&[s("board"), s("read"), s("alice/notes/guide-x")], &alice).await);
+    assert_eq!(
+        sorted_keys(&read),
+        [
+            "board_id", "document_id", "locked", "post_count", "posts", "short_id", "slug",
+            "status", "tags", "title"
+        ]
+        .map(String::from)
+    );
+    let posts = read["posts"].as_array().unwrap();
+    assert_eq!(posts.len(), 2);
+    assert_eq!(
+        sorted_keys(&posts[0]),
+        [
+            "author", "author_id", "block_id", "created_at", "excluded", "number",
+            "parent_number", "status", "text"
+        ]
+        .map(String::from)
+    );
+    assert_eq!(posts[0]["text"], "#2 first body\nline two");
+    assert_eq!(posts[0]["author"], "alice");
+    assert_eq!(posts[0]["status"], "done");
+    assert_eq!(posts[1]["number"], 2);
+    assert_eq!(posts[1]["parent_number"], 1);
 }

@@ -126,7 +126,7 @@ async fn kernel_version(kernel: &KernelHandle, context_id: ContextId) -> u64 {
 /// non-append edit arrives as a whole-text replace. No merge on the client side.
 #[test]
 fn appends_and_an_edit_reproduce_the_kernel_text() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -192,7 +192,7 @@ fn appends_and_an_edit_reproduce_the_kernel_text() {
 /// so model-turn startup cannot hide a feed failure behind unrelated events.
 #[test]
 fn submitted_draft_metadata_reaches_the_mirror_over_ssh() {
-    run_local(async {
+    run_local(|| async {
         let (addr, server) = common::start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -220,7 +220,7 @@ fn submitted_draft_metadata_reaches_the_mirror_over_ssh() {
 /// reads as plausible text rather than as an error.
 #[test]
 fn subscribing_before_the_snapshot_does_not_double_apply() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -270,7 +270,7 @@ fn subscribing_before_the_snapshot_does_not_double_apply() {
 /// without polling — in the same ordered stream as the text it completed.
 #[test]
 fn status_changes_arrive_on_the_same_feed_as_text() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -315,7 +315,7 @@ fn status_changes_arrive_on_the_same_feed_as_text() {
 /// either one meaningless.
 #[test]
 fn a_feed_carries_only_its_own_context() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -381,6 +381,65 @@ fn a_feed_carries_only_its_own_context() {
     });
 }
 
+/// Releasing one context's feed ends that feed and nothing else: the session
+/// stays up and a second context's feed keeps delivering.
+#[test]
+fn a_released_feed_does_not_end_the_session_or_other_feeds() {
+    run_local(|| async {
+        let addr = start_server().await;
+        let client = connect_client(addr).await;
+        let (kernel, _) = client.bind_kernel().await.unwrap();
+
+        let released = create_context(&kernel, "feed-released").await.unwrap();
+        let kept = create_context(&kernel, "feed-kept").await.unwrap();
+        kernel.join_context(kept, "feed-test").await.unwrap();
+        let principal = PrincipalId::for_agent_session("feed-author");
+        let released_block = author_empty_block(&kernel, released, principal).await;
+        let kept_block = author_empty_block(&kernel, kept, principal).await;
+
+        let (released_observer, released_rx) = context_feed_channel(256);
+        kernel
+            .subscribe_context(released, released_observer)
+            .await
+            .unwrap();
+        let (kept_observer, mut kept_rx) = context_feed_channel(256);
+        kernel.subscribe_context(kept, kept_observer).await.unwrap();
+        let (blocks, version) = kernel
+            .get_blocks_versioned(kept, &BlockQuery::All)
+            .await
+            .unwrap();
+        let mut mirror = ContextMirror::new(kept);
+        mirror.apply_snapshot(blocks, version).unwrap();
+
+        // The consumer lets go of one feed, then a change lands in it.
+        drop(released_rx);
+        kj(
+            &kernel,
+            released,
+            &["block", "append", &released_block.to_key(), "--text", "unheard"],
+        )
+        .await;
+        // Give the server time to try the delivery and react to the refusal.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        kj(
+            &kernel,
+            kept,
+            &["block", "append", &kept_block.to_key(), "--text", "still here"],
+        )
+        .await;
+        let kv = kernel_version(&kernel, kept).await;
+        drain_until(&mut mirror, &mut kept_rx, kv).await;
+        assert!(
+            mirror
+                .block(&kept_block)
+                .expect("kept block")
+                .content
+                .contains("still here")
+        );
+    });
+}
+
 /// The classification survives the wire: an append arrives as a suffix, not as
 /// a whole-text replace. Asserted on the delivery itself rather than through
 /// the mirror, because the mirror would produce identical text either way —
@@ -388,7 +447,7 @@ fn a_feed_carries_only_its_own_context() {
 /// exists to avoid.
 #[test]
 fn an_append_crosses_the_wire_as_a_suffix() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
@@ -451,7 +510,7 @@ fn an_append_crosses_the_wire_as_a_suffix() {
 
 #[test]
 fn a_running_shell_write_updates_one_diff_and_reconnect_restores_it() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_types::{ContentType, Status};
 
         let dir = tempfile::tempdir_in("/tmp").unwrap();

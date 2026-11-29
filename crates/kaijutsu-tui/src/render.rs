@@ -39,7 +39,7 @@ pub fn strip_animating(app: &App) -> bool {
     if !app.focused {
         return false;
     }
-    if app.stage.is_some() && app.playing_track().is_some() {
+    if app.overlay.stage().is_some() && app.playing_track().is_some() {
         return true;
     }
     if app.current.is_some_and(|id| {
@@ -688,7 +688,7 @@ pub fn band_frame(app: &mut App, width: u16, now_millis: u64, armed: bool) -> Ba
 /// cursor; a disarmed ask card leaves the keys, and the cursor, to the
 /// draft.
 fn overlay_holds_keys(app: &App) -> bool {
-    app.picker.is_some() || app.boards.is_some() || app.stage.is_some() || app.ask_card_armed() || app.ledger_view.is_some()
+    app.overlay.picker().is_some() || app.overlay.boards().is_some() || app.overlay.stage().is_some() || app.ask_card_armed() || app.overlay.ledger().is_some()
 }
 
 /// The overlay's rows: an ask card, the ledger view, or the `:kj ` completion
@@ -711,7 +711,7 @@ pub fn draw_picker<B: Backend>(
     app: &App,
     armed: bool,
 ) -> Result<(), B::Error> {
-    let Some(picker) = app.picker.as_ref() else {
+    let Some(picker) = app.overlay.picker() else {
         return Ok(());
     };
     let detail = picker.selected_context().and_then(|id| app.info(id));
@@ -730,7 +730,7 @@ pub fn draw_boards<B: Backend>(
     app: &App,
     armed: bool,
 ) -> Result<(), B::Error> {
-    let Some(boards) = app.boards.as_ref() else {
+    let Some(boards) = app.overlay.boards() else {
         return Ok(());
     };
     let palette = app.palette;
@@ -1729,7 +1729,7 @@ mod tests {
     #[test]
     fn a_long_ledger_keeps_the_key_hints_line_last() {
         let (mut app, _id) = fixture();
-        app.ledger_view = Some(ledger_view(10));
+        app.overlay = crate::app::Overlay::Ledger(ledger_view(10));
         let overlay = text_of(&overlay_lines(&mut app, 96));
         assert!(
             overlay.last().is_some_and(|l| l.starts_with("a allow once")),
@@ -1742,7 +1742,7 @@ mod tests {
     #[test]
     fn a_screen_shorter_than_the_overlay_keeps_its_tail() {
         let (mut app, _id) = fixture();
-        app.ledger_view = Some(ledger_view(10));
+        app.overlay = crate::app::Overlay::Ledger(ledger_view(10));
         let mut terminal = Terminal::new(TestBackend::new(96, 6)).expect("test backend builds");
         app.screen_rows = 6;
         draw_screen(&mut terminal, &mut app, 0, false).expect("draw");
@@ -1804,7 +1804,7 @@ mod tests {
     #[test]
     fn the_ledger_view_draws_over_the_transcript() {
         let (mut app, _id) = fixture();
-        app.ledger_view = Some(ledger_view(1));
+        app.overlay = crate::app::Overlay::Ledger(ledger_view(1));
         let overlay = text_of(&overlay_lines(&mut app, 96));
         assert!(overlay[0].starts_with("LEDGER"), "got {overlay:?}");
         assert!(overlay.iter().any(|l| l.contains("p0") && l.contains("shell_write")), "got {overlay:?}");
@@ -1821,7 +1821,7 @@ mod tests {
         let bare = transcript_height(&mut app, 80);
         assert_eq!(bare, 24 - usize::from(band_rows(&app, 80)));
 
-        app.ledger_view = Some(ledger_view(2));
+        app.overlay = crate::app::Overlay::Ledger(ledger_view(2));
         let overlay = overlay_lines(&mut app, 80).len();
         assert!(overlay > 0, "the ledger is open");
         assert_eq!(

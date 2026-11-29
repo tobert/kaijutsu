@@ -1275,6 +1275,40 @@ impl Kernel {
         Ok(msg)
     }
 
+    /// A board commit failed as the session closed: reopen a session on the
+    /// scratch document so the draft survives, and return `error` with the
+    /// new session's id. When no session can open, the scratch document is
+    /// kept and named instead.
+    async fn keep_board_draft(
+        &self,
+        binding: crate::editor::BoardEditorBinding,
+        display_path: &str,
+        error: String,
+    ) -> String {
+        let scratch_doc = binding.scratch_doc;
+        let editor_target = crate::editor::EditorTarget {
+            context_id: scratch_doc,
+            block_id: binding.scratch_block,
+        };
+        let opened = self.editor_sessions.lock().0.open(
+            &[display_path.to_string()],
+            editor_target,
+            self.blocks(),
+            None,
+        );
+        match opened {
+            Ok((id, state)) => {
+                self.board_editors.lock().insert(id, binding);
+                self.signal_open_editor(id, &state, None).await;
+                format!("{error}; the draft is kept open as vi session {}", id.as_u64())
+            }
+            Err(open_err) => format!(
+                "{error}; the draft stays in document {} (could not reopen it: {open_err})",
+                scratch_doc.to_hex()
+            ),
+        }
+    }
+
     async fn commit_board_editor_binding(
         &self,
         binding: &crate::editor::BoardEditorBinding,
@@ -1686,13 +1720,13 @@ impl Kernel {
                     } else {
                         None
                     };
-                    let _ = self.blocks().delete_document(binding.scratch_doc);
                     self.editor_flows.publish(crate::flows::EditorFlow::Closed {
                         session_id: id.as_u64(),
                     });
                     return match flush_err {
-                        Some(e) => Err(e),
+                        Some(e) => Err(self.keep_board_draft(binding, &update.path, e).await),
                         None => {
+                            let _ = self.blocks().delete_document(binding.scratch_doc);
                             let mut state = update.state;
                             state.message = join_notes(state.message.take(), register_error);
                             Ok(EditorBatchEnd::Closed(state, update.yank))

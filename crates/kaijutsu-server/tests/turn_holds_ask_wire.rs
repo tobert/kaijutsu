@@ -263,7 +263,7 @@ impl Held {
 
 #[test]
 fn a_removed_cwd_returns_a_tool_error_without_opening_an_ask() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::runtime::prompt::{PromptSource, submit};
         let h = Held::new("held-missing-cwd").await;
         let removed = h.marker("removed");
@@ -299,7 +299,7 @@ fn a_removed_cwd_returns_a_tool_error_without_opening_an_ask() {
 
 #[test]
 fn file_tools_follow_the_cwd_persisted_by_shell_write() {
-    run_local(Box::pin(async {
+    run_local(|| Box::pin(async {
         let h = Held::new("held-file-cwd").await;
         let new = h.marker("new");
         std::fs::create_dir(&new).unwrap();
@@ -347,7 +347,7 @@ fn file_tools_follow_the_cwd_persisted_by_shell_write() {
 /// with one request sent, and the output arrives later as a seed.
 #[test]
 fn an_allowed_ask_continues_the_same_turn_with_the_real_output() {
-    run_local(async {
+    run_local(|| async {
         let h = Held::new("held-allow").await;
         let marker = h.marker("allowed");
         let command = format!("echo held-ran | tee -a {}", marker.display());
@@ -385,7 +385,7 @@ fn an_allowed_ask_continues_the_same_turn_with_the_real_output() {
 /// A denial is the tool result; nothing runs and the model continues.
 #[test]
 fn a_denied_ask_returns_the_denial_in_the_same_turn() {
-    run_local(async {
+    run_local(|| async {
         let h = Held::new("held-deny").await;
         let marker = h.marker("denied");
         let command = format!("echo must-not-run | tee {}", marker.display());
@@ -419,7 +419,7 @@ fn a_denied_ask_returns_the_denial_in_the_same_turn() {
 /// their order, and sends both results in call order.
 #[test]
 fn parallel_calls_wait_for_every_answer() {
-    run_local(async {
+    run_local(|| async {
         let h = Held::new("held-parallel").await;
         let first = h.marker("first");
         let second = h.marker("second");
@@ -454,7 +454,7 @@ fn parallel_calls_wait_for_every_answer() {
 /// An interrupt ends the hold. The pending ask is abandoned, the pair
 /// settles as an error, and a late answer runs nothing.
 fn interrupt_ends_the_hold(immediate: bool) {
-    run_local(async move {
+    run_local(move || async move {
         let h = Held::new(if immediate { "held-hard" } else { "held-soft" }).await;
         let marker = h.marker("interrupted");
         let (sent, mut events) = h.drive(vec![
@@ -492,7 +492,7 @@ fn a_soft_interrupt_ends_the_hold() { interrupt_ends_the_hold(false) }
 /// timeout still continues with the real output.
 #[test]
 fn a_hold_outlasts_the_tool_call_timeout() {
-    run_local(async {
+    run_local(|| async {
         let h = Held::new("held-long").await;
         h.server.kernel.broker().update_policy(&kaijutsu_kernel::mcp::InstanceId::new("builtin.shell"),
             Some(Duration::from_millis(200)), None).await.unwrap();
@@ -525,7 +525,7 @@ fn background_shell_write(id: &str, command: &str) -> StreamEvent {
 /// asked again before anyone answers.
 #[test]
 fn an_allowed_background_call_returns_a_running_receipt() {
-    run_local(async {
+    run_local(|| async {
         let h = Held::new("held-bg").await;
         let marker = h.marker("background");
         let (sent, mut events) = h.drive(vec![
@@ -553,7 +553,7 @@ fn an_allowed_background_call_returns_a_running_receipt() {
 /// A denied background call returns the denial, like a foreground one.
 #[test]
 fn a_denied_background_call_returns_the_denial() {
-    run_local(async {
+    run_local(|| async {
         let h = Held::new("held-bg-deny").await;
         let marker = h.marker("background-denied");
         let (sent, mut events) = h.drive(vec![
@@ -583,7 +583,7 @@ fn glob(id: &str, dir: &std::path::Path) -> StreamEvent {
 /// while a turn is in flight, so a held turn would wait forever.
 #[test]
 fn an_allowed_hook_ask_on_another_tool_runs_the_call_in_the_same_turn() {
-    run_local(async {
+    run_local(|| async {
         let h = Held::new("held-hook").await;
         h.ask_before("glob").await;
         std::fs::write(h.marker("found-it.txt"), "x").unwrap();
@@ -618,7 +618,7 @@ fn an_allowed_hook_ask_on_another_tool_runs_the_call_in_the_same_turn() {
 /// the rule cannot leave an old answer to authorize a later call.
 #[test]
 fn an_always_allowed_hook_ask_spends_its_answer() {
-    run_local(async {
+    run_local(|| async {
         let h = Held::new("held-hook-always").await;
         h.ask_before("glob").await;
         let cd = common::shell_exec_wait(&h.performer_kj, &format!("cd {}", h.scratch.path().display()), h.context).await;
@@ -642,7 +642,7 @@ fn an_always_allowed_hook_ask_spends_its_answer() {
 /// A denied ask with no stored command returns the denial in the same turn.
 #[test]
 fn a_denied_hook_ask_on_another_tool_returns_the_denial() {
-    run_local(async {
+    run_local(|| async {
         let h = Held::new("held-hook-deny").await;
         h.ask_before("glob").await;
         let (sent, mut events) = h.drive(vec![

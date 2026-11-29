@@ -5,7 +5,7 @@
 //! (`q=2` suppresses replies) and render via Unicode placeholders (`a=p,U=1` +
 //! `U+10EEEE`) inside ratatui's normal cell buffer.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
@@ -309,6 +309,9 @@ pub struct KittyStore {
     next_id: u32,
     cache: HashMap<u64, CachedImage>,
     lru: VecDeque<u64>,
+    /// Keys asked for since the last [`Self::take_pending_wire`]: the frame
+    /// being built draws them, so eviction leaves them alone.
+    in_use: HashSet<u64>,
     pending_wire: Vec<String>,
     max_images: usize,
 }
@@ -328,6 +331,7 @@ impl KittyStore {
             next_id: 1,
             cache: HashMap::new(),
             lru: VecDeque::new(),
+            in_use: HashSet::new(),
             pending_wire: Vec::new(),
             max_images: DEFAULT_MAX_IMAGES,
         }
@@ -354,6 +358,7 @@ impl KittyStore {
         if !self.enabled {
             return None;
         }
+        self.in_use.insert(key);
         if let Some(&hit) = self.cache.get(&key) {
             // True LRU: touch the hit key so hot visible images are never evicted
             // ahead of off-screen images.
@@ -376,8 +381,13 @@ impl KittyStore {
         };
         self.cache.insert(key, entry);
         self.lru.push_back(key);
+        // The oldest image no frame being built uses goes first; a frame that
+        // shows more than the cap runs over it until the frame is drawn.
         while self.lru.len() > self.max_images {
-            if let Some(old_key) = self.lru.pop_front()
+            let Some(pos) = self.lru.iter().position(|k| !self.in_use.contains(k)) else {
+                break;
+            };
+            if let Some(old_key) = self.lru.remove(pos)
                 && let Some(old) = self.cache.remove(&old_key)
             {
                 self.pending_wire.push(encode_delete_image(old.id));
@@ -387,7 +397,9 @@ impl KittyStore {
     }
 
     /// Drain queued Kitty wire commands to flush before `terminal.draw(...)`.
+    /// The frame is built, so the images it used are free to evict again.
     pub fn take_pending_wire(&mut self) -> Vec<String> {
+        self.in_use.clear();
         std::mem::take(&mut self.pending_wire)
     }
 
@@ -398,6 +410,7 @@ impl KittyStore {
         let had_anything = !self.cache.is_empty() || !self.pending_wire.is_empty();
         self.cache.clear();
         self.lru.clear();
+        self.in_use.clear();
         self.pending_wire.clear();
         if self.enabled && had_anything {
             self.pending_wire.push(encode_delete_all().to_string());
@@ -484,6 +497,29 @@ mod tests {
         let _ = store.ensure_svg(3, svg, 20, 10).unwrap();
         let wire = store.take_pending_wire();
         assert!(wire.iter().any(|w| w == "\x1b_Ga=d,d=I,i=1,q=2;\x1b\\"));
+    }
+
+    /// An image a frame already asked for is on screen when the frame is
+    /// drawn: a later `ensure_svg` in the same frame must not delete it.
+    #[test]
+    fn an_image_used_this_frame_is_not_evicted_by_a_later_upload() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="80"><line x1="0" y1="40" x2="200" y2="40" stroke="#ffffff" stroke-width="2"/></svg>"##;
+        let mut store = KittyStore::enabled(CellPixels { width: 10, height: 20 });
+        store.max_images = 2;
+
+        let first = store.ensure_svg(1, svg, 20, 10).unwrap();
+        let _ = store.ensure_svg(2, svg, 20, 10).unwrap();
+        let _ = store.ensure_svg(3, svg, 20, 10).unwrap();
+        let wire = store.take_pending_wire();
+        assert!(
+            !wire.iter().any(|w| w == &encode_delete_image(first.id)),
+            "image 1 was drawn this frame and was deleted before the draw: {wire:?}"
+        );
+
+        // The next frame has room to make: the oldest unused image goes.
+        let _ = store.ensure_svg(4, svg, 20, 10).unwrap();
+        let wire = store.take_pending_wire();
+        assert!(wire.iter().any(|w| w == &encode_delete_image(first.id)));
     }
 
     #[test]

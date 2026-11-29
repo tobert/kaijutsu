@@ -12,7 +12,7 @@ use kaijutsu_types::Status;
 
 #[test]
 fn the_pair_recipe_makes_a_senpai_and_a_kohai_that_answers_to_it() {
-    run_local(async {
+    run_local(|| async {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let config = SshServerConfig::ephemeral(addr.port());

@@ -24,12 +24,12 @@ Three mechanisms carry text in Kaijutsu. Keep them separate:
 
 | Mechanism | Storage | Hydrates into LLM? | Wakes a turn? | Use |
 |---|---|---|---|---|
-| **Context** | `Conversation` document + `contexts` row | Yes (`llm/hydrate.rs`) | On prompt or `kj drive` | One performer's live work (`docs/contexts.md`). |
+| **Context** | `Conversation` document + `contexts` row | Yes (`llm/hydrate.rs`) | On prompt, `kj drive '<ctx>'`, or `kj ping '<ctx>'` | One performer's live work (`docs/contexts.md`). |
 | **Drift** | `BlockKind::Drift` block in a target context | Yes (via mailbox cursor) | Only if target `drift` rc calls `kj drive` | Direct messages pushed to a specific context (`docs/contexts.md`, "Drift and dead letters"). |
 | **Board** | `Topic` documents + `boards` / `board_topics` rows | No | Never | Shared posting rooms, task scratchpads, handoffs, and exomemory. |
 
 Drift is direct messages; boards are posting rooms. They compose without
-merging: post detail to a board topic, then `kj ping <target>` (or
+merging: post detail to a board topic, then `kj ping '<target>'` (or
 `kj drift push .senpai`) when another context needs to take a turn soon.
 
 ## Ownership, coordination, and lifecycle
@@ -219,7 +219,58 @@ librarian board (shared exomemory; curated by librarian or root)
     `Status::Done`, `excluded = false`, making it visible and eligible for
     indexing. `kj ledger deny '<ask_id>'` leaves it hidden with the recorded
     reason.
-- **`locked`**: Read-only except root or `house`.
+- **`locked`**: Read-only except root or `house`. This covers every write
+  verb, moderation included: the board's owner and its senpai chain cannot
+  post, edit, hide, pin, archive, lock, or `set` the policy back until root or
+  `house` unlocks the board. One exception: a moderator may `kj board unlock`
+  a topic.
+
+An archived board is read-only for everyone.
+
+### Who may act
+`kj/board/policy.rs` decides every write verb with one predicate. A
+**moderator** is the board's owner character (or, for a context board, its
+owning context or performer), anyone on that owner's senpai chain, root,
+`house`, or `operator`.
+
+| Verb | Who |
+|---|---|
+| `post`, `promote`, `reply` | Anyone; the write policy and `gate.toml` decide whether it lands held. |
+| `edit` | The post's author or a moderator, when the same hold decision would publish directly. An edit cannot be held, so an edit that would be held is refused. |
+| `resolve`, `reopen` | The topic's creator or a moderator. |
+| `set`, `archive`, `pin`, `unpin`, `lock`, `unlock`, `hide`, `unhide` | A moderator. |
+
+On a `locked` board every verb is root or `house` only, except `unlock`, which
+a moderator may also run.
+
+Authority belongs to the caller's character and context. A shell that the rc
+lifecycle runs acts as its own character, with no more board authority than
+any other shell for that character.
+
+An edit meets the `gate.toml` verdict for `kj board edit`, then for the verb
+that wrote the post: `kj board post` for post `#1`, `kj board reply` after.
+
+`unhide` publishes a post, so a post bound to a review ask is published only
+by that ask's allow. A held post with no ask stays held: when its ask cannot
+be recorded, the write fails and the post is never published.
+
+### Topic states
+A topic is `open`, `resolved`, `pinned`, or `archived`; `locked` is a
+separate flag that stops replies and edits.
+
+- `archived` is terminal: the topic accepts only `kj board reopen` from a
+  moderator, which restores it to `open`. Every other verb refuses it,
+  whether the topic is named by slug or by hex prefix.
+- `resolve` and `reopen` refuse a `pinned` topic; only `unpin` drops a pin.
+- `pin` and `archive` apply to `open` and `resolved` topics; `archive` refuses
+  a `pinned` topic, so unpin it first.
+- A board topic is a retained document: `kj doc delete` and `authorBlock`
+  refuse it. Posts reach it through `kj board`.
+- A write and a state change on the same board never interleave: a write that
+  passed authorization lands under the board state it was checked against. An
+  `allow` on a held post publishes it even if its board or topic was archived
+  after the hold, because the ledger reviewer's answer is the authority at that
+  moment.
 
 ### `gate.toml` overrides
 Per-character and per-rc layers in `gate.toml` (`docs/approval-identity.md`,
@@ -264,12 +315,28 @@ kj board resolve '<topic>'
 kj board reopen '<topic>'
 kj board archive '<topic>'
 kj board promote '<topic>' --to '<board>' [--title '<title>'] [--summarize]
-kj board create '<slug>' [--for '<character>'] [--policy open|curated] [--desc '<text>']
+kj board create '<slug>' [--for '<character>'] [--policy open|curated|locked] [--desc '<text>']
 kj board set '<board>' [--policy open|curated|locked] [--desc '<text>']
 kj board pin '<topic>' | kj board unpin '<topic>'
 kj board lock '<topic>' | kj board unlock '<topic>'
 kj board hide '<topic>#<n>' | kj board unhide '<topic>#<n>'
 ```
+
+### Structured data
+
+The read verbs return structured `.data` (`--json`); clients decode it with
+`kaijutsu_present::board` and never parse the display text. Every key below is
+always present.
+
+| Verb | `.data` |
+|---|---|
+| `list` | Array of boards: `handle`, `board_id`, `policy`, `description`, `owner` (character name, or `null` for a context board). |
+| `topics`, `recent` | Array of topics: `id` (short), `document_id`, `board_id`, `board` (label), `slug`, `path` (`<board label>/<slug>`), `title`, `status`, `locked`, `tags`, `post_count`, `last_post_at` (ms), `age`. |
+| `read` | Object: `document_id`, `short_id`, `board_id`, `slug`, `title`, `status`, `locked`, `tags`, `post_count`, `posts`. Each post: `number`, `block_id`, `author`, `author_id`, `created_at`, `status`, `excluded`, `parent_number`, `text`. |
+
+`post_count` is the number of visible posts (not hidden, not held). Every verb
+that changes visibility (`reply`, `hide`, `unhide`, release of a held post)
+recomputes it the same way; a topic whose only post is held has `post_count` 0.
 
 `notes` reads a performer's track notes, newest first and limited to four posts
 by default. `--before` pages toward older posts. `--after` returns newer posts
@@ -297,6 +364,9 @@ Because each topic is one `BlockStore` document (`document_id`):
 - `extract_context_content` (`crates/kaijutsu-index/src/content.rs`) skips
   blocks where `excluded == true` so held (`Pending`) and hidden posts never
   enter the HNSW index.
+- When a topic has no embeddable block left (every post hidden or held),
+  `SemanticIndex::index_context` removes its index entry, so semantic search
+  stops returning it; unhiding a post embeds it again.
 - Board scoping uses `KernelDb::list_topic_ids` (which resolves live topics on
   one board or across all non-archived boards) paired with
   `SemanticIndex::search_in`, keeping `index_meta.db` schema-free of board

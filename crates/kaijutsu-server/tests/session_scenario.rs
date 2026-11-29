@@ -329,7 +329,7 @@ impl Scenario {
 
 #[test]
 fn kaijutsu_session_scenario() {
-    run_local(async {
+    run_local(|| async {
         let s = boot().await;
 
         // ------------------------------------------------------------
@@ -643,7 +643,10 @@ fn kaijutsu_session_scenario() {
         // Rotation (`docs/prompts.md`, "Rotating a context").
         // ------------------------------------------------------------
         let rotated = s.kj("kj context rotate banto").await;
-        assert!(rotated.contains("rotated banto"), "rotate reports the replacement, got: {rotated}");
+        assert!(
+            rotated.contains("Rotated banto: predecessor") && rotated.contains("archived") && rotated.contains("Successor:"),
+            "rotate reports the archived predecessor and the successor, got: {rotated}"
+        );
         let banto_next_ctx = s.context_by_label("banto");
         assert_ne!(banto_next_ctx, banto_ctx, "the label follows the live successor");
         {

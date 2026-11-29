@@ -6,7 +6,7 @@ use kaijutsu_client::OutputEvent;
 
 #[test]
 fn test_rpc_join_updates_shell() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -36,7 +36,7 @@ fn test_rpc_join_updates_shell() {
 
 #[test]
 fn test_shell_switch_updates_rpc() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
@@ -104,7 +104,7 @@ fn test_shell_switch_updates_rpc() {
 
 #[test]
 fn test_session_isolation_unified() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         
         // 1. Connect Client A and join 'alpha'

@@ -364,8 +364,57 @@ impl KernelDb {
                     params![blob_param(successor.as_bytes()), blob_param(predecessor.as_bytes())],
                 )?;
             }
+            db.conn.execute(
+                "DELETE FROM context_rotations WHERE successor_id = ?1",
+                params![blob_param(successor.as_bytes())],
+            )?;
             Ok(RotationCommit { handoffs_moved: moved, shadows: archived.shadows })
         })
+    }
+
+    /// Record that `successor` replaces `predecessor` once the rotation
+    /// commits. Written in the transaction that inserts the successor;
+    /// [`Self::commit_rotation`] and [`Self::abandon_rotation`] delete it.
+    pub(crate) fn record_rotation_start(&self, predecessor: ContextId, successor: ContextId) -> KernelDbResult<()> {
+        self.conn.execute(
+            "INSERT INTO context_rotations (successor_id, predecessor_id, started_at) VALUES (?1, ?2, ?3)",
+            params![blob_param(successor.as_bytes()), blob_param(predecessor.as_bytes()), now_millis() as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Give up a rotation that stopped before its commit, in one
+    /// transaction: archive `successor` with its shadows and delete the
+    /// rotation's record. A successor that is already archived stays so.
+    /// The predecessor is not touched.
+    pub(crate) fn abandon_rotation(&self, successor: ContextId) -> KernelDbResult<Archived> {
+        self.in_transaction(|db| {
+            db.conn.execute(
+                "DELETE FROM context_rotations WHERE successor_id = ?1",
+                params![blob_param(successor.as_bytes())],
+            )?;
+            db.archive_with_shadows(successor)
+        })
+    }
+
+    /// The successor of the rotation of `predecessor` that started and
+    /// neither committed nor was abandoned, if there is one.
+    pub(crate) fn pending_rotation_successor(&self, predecessor: ContextId) -> KernelDbResult<Option<ContextId>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT successor_id FROM context_rotations WHERE predecessor_id = ?1 ORDER BY started_at, successor_id LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![blob_param(predecessor.as_bytes())], |r| read_context_id(r, 0))?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// The rotations that started and neither committed nor were abandoned,
+    /// as `(predecessor, successor)`, oldest first.
+    pub fn unfinished_rotations(&self) -> KernelDbResult<Vec<(ContextId, ContextId)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT predecessor_id, successor_id FROM context_rotations ORDER BY started_at, successor_id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((read_context_id(r, 0)?, read_context_id(r, 1)?)))?;
+        Ok(rows.collect::<SqliteResult<Vec<_>>>()?)
     }
 
     /// Retire `principal_id` in one transaction: stamp `retired_at`, clear

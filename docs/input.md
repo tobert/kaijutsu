@@ -79,6 +79,20 @@ History names shell calls and results by command. Its markers show the
 selected record and linked call or result. Each panel indexes up to 48
 records from the latest 1,024 blocks in the active context.
 
+## TUI prefix chords
+
+The TUI reads `Ctrl+A` as a prefix and the next key as its chord
+(`crates/kaijutsu-tui/src/keys.rs`). These three open full-screen surfaces.
+
+| Action | Keyboard | Intent |
+|---|---|---|
+| Open the Neo Boards browser; the same chord closes it | `Ctrl+A` then `b` | `ToggleBoards` |
+| Open Live Music / Stage; the same chord closes it | `Ctrl+A` then `m` | `ToggleStage` |
+| Open the ABC sheet music viewer for the nearest ABC score block at or above the reader's line | `Ctrl+A` then `s` | `OpenScore` |
+
+`Ctrl+A s` does not toggle. With no ABC score block in reach, a note says why
+and the screen stays as it was.
+
 ## The vi editor and registers
 
 `vi` opens a real vi-like editor on a file or configuration block. The editor is a kernel-owned session driven through a tool-shaped surface; the Bevy app, a model, and headless tests all act as drivers of the same `EditorCore` engine (`kaijutsu-editor` crate).

@@ -60,8 +60,9 @@ fi
 out="$out
 $line"
 
-# A rotation names its predecessor, like a colleague handing over the desk.
-prev="$(jq -n -r --argjson i "$info" '$i | (.env.ROTATED_FROM // empty) | .[0:8]' || true)"
+# A rotation names its predecessor, like a colleague handing over the desk: a
+# label in full, an id in its short form.
+prev="$(jq -n -r --argjson i "$info" '$i | (.env.ROTATED_FROM // empty) | if test("^[0-9a-f]{32}$") then .[0:8] else . end' || true)"
 if test -n "$prev"; then
   out="$out
 You are taking over from '$prev'."

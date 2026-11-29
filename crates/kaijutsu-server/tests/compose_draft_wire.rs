@@ -97,7 +97,7 @@ async fn bind(client: &RpcClient) -> KernelHandle {
 /// Typing creates a draft block; it is `Draft`, `ephemeral`, and last.
 #[test]
 fn typing_creates_an_ephemeral_draft_block_at_the_end() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let kernel = bind(&client).await;
@@ -121,7 +121,7 @@ fn typing_creates_an_ephemeral_draft_block_at_the_end() {
 /// **The zero-copy claim.** Submit returns the id the draft already had.
 #[test]
 fn chat_submit_promotes_the_draft_rather_than_copying_it() {
-    run_local(async {
+    run_local(|| async {
         // Submit starts a model turn, which needs a performer and a distinct
         // reviewer; client creation leaves the performer unset.
         let (addr, live_kernel) = start_server_with_mock_llm_kernel_handle().await;
@@ -168,7 +168,7 @@ fn chat_submit_promotes_the_draft_rather_than_copying_it() {
 /// user block (docs/prompts.md, "The submit verb").
 #[test]
 fn chat_submit_stores_the_players_edge_on_the_promoted_block() {
-    run_local(async {
+    run_local(|| async {
         let (addr, live_kernel) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
         let kernel = bind(&client).await;
@@ -220,7 +220,7 @@ fn chat_submit_stores_the_players_edge_on_the_promoted_block() {
 /// log, after the user block, before `submitInput` returns.
 #[test]
 fn chat_submit_fires_the_submit_verb_with_the_edge_facts() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::VfsOps;
 
         let (addr, live_kernel) = start_server_with_mock_llm_kernel_handle().await;
@@ -305,7 +305,7 @@ fn chat_submit_fires_the_submit_verb_with_the_edge_facts() {
 /// this shape.
 #[test]
 fn a_submit_script_and_its_turn_reach_a_feed_follower() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::VfsOps;
 
         let (addr, live_kernel) = start_server_with_mock_llm_kernel_handle().await;
@@ -406,7 +406,7 @@ fn facts_for(all: &[BlockSnapshot], input: BlockId) -> String {
 /// arrived, read before this submit's own turn is marked.
 #[test]
 fn chat_submit_reports_a_live_turn() {
-    run_local(async {
+    run_local(|| async {
         let (addr, live_kernel) = start_server_with_mock_llm_kernel_handle().await;
         plant_facts_script(&live_kernel).await;
         let client = connect_client(addr).await;
@@ -435,7 +435,7 @@ fn chat_submit_reports_a_live_turn() {
 /// same block on both sides. Only another player's draft is excluded.
 #[test]
 fn chat_submit_log_tail_counts_ephemeral_blocks_but_not_drafts() {
-    run_local(async {
+    run_local(|| async {
         let (addr, live_kernel) = start_server_with_mock_llm_kernel_handle().await;
         plant_facts_script(&live_kernel).await;
         let client = connect_client(addr).await;
@@ -501,7 +501,7 @@ fn chat_submit_log_tail_counts_ephemeral_blocks_but_not_drafts() {
 /// the message is durable and the turn starts. Rendering is advisory.
 #[test]
 fn chat_submit_survives_a_failing_submit_script() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::VfsOps;
 
         let (addr, live_kernel) = start_server_with_mock_llm_kernel_handle().await;
@@ -544,7 +544,7 @@ fn chat_submit_survives_a_failing_submit_script() {
 /// kaish that reads `kj block read` and `jq` output that this pins.
 #[test]
 fn chat_submit_example_script_renders_the_edge_excerpt() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::VfsOps;
 
         let (addr, live_kernel) = start_server_with_mock_llm_kernel_handle().await;
@@ -608,7 +608,7 @@ fn chat_submit_example_script_renders_the_edge_excerpt() {
 /// The example stays silent when the player was looking at the log tail.
 #[test]
 fn chat_submit_example_script_is_silent_at_the_tail() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::VfsOps;
 
         let (addr, live_kernel) = start_server_with_mock_llm_kernel_handle().await;
@@ -662,7 +662,7 @@ fn chat_submit_example_script_is_silent_at_the_tail() {
 /// neither sends nothing nor destroys what is there.
 #[test]
 fn an_empty_draft_is_refused_and_survives() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let kernel = bind(&client).await;
@@ -710,7 +710,7 @@ fn assert_answer_takes_the_draft(answer: BlockId, draft: BlockId, submitter: kai
 /// submitter's principal and numbered after the draft.
 #[test]
 fn shell_submit_authors_the_command_before_clearing_the_draft() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let kernel = bind(&client).await;
@@ -747,7 +747,7 @@ fn shell_submit_authors_the_command_before_clearing_the_draft() {
 /// turn. Falsified by deciding from anything but the performer.
 #[test]
 fn a_persons_context_chat_submit_runs_the_draft_as_shell() {
-    run_local(async {
+    run_local(|| async {
         let (addr, _server) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
         let kernel = bind(&client).await;
@@ -853,22 +853,22 @@ async fn edit_during_shell_submit(replace: bool, restore_text: bool) {
 
 #[test]
 fn shell_submit_preserves_edits_during_submission() {
-    run_local(edit_during_shell_submit(false, false));
+    run_local(|| edit_during_shell_submit(false, false));
 }
 
 #[test]
 fn shell_submit_preserves_a_replacement_draft_with_identical_text() {
-    run_local(edit_during_shell_submit(true, false));
+    run_local(|| edit_during_shell_submit(true, false));
 }
 
 #[test]
 fn shell_submit_preserves_edits_that_restore_the_original_text() {
-    run_local(edit_during_shell_submit(false, true));
+    run_local(|| edit_during_shell_submit(false, true));
 }
 
 #[test]
 fn refused_shell_submit_keeps_its_draft() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::mcp::{GlobPattern, HookAction, HookEntry, HookId};
 
         let (addr, live_kernel) = start_server_with_mock_llm_kernel_handle().await;
@@ -895,7 +895,7 @@ fn refused_shell_submit_keeps_its_draft() {
 /// submit there runs the draft as shell and starts no model turn.
 #[test]
 fn a_chat_submit_in_the_root_console_runs_the_draft_as_shell() {
-    run_local(async {
+    run_local(|| async {
         let (addr, _live_kernel) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
         let kernel = bind(&client).await;
@@ -919,7 +919,7 @@ fn a_chat_submit_in_the_root_console_runs_the_draft_as_shell() {
 /// refusal, not a fault.
 #[test]
 fn a_chat_submit_with_nobody_above_the_performer_is_refused() {
-    run_local(async {
+    run_local(|| async {
         let (addr, live_kernel) = start_server_with_mock_llm_kernel_handle().await;
         let client = connect_client(addr).await;
         let kernel = bind(&client).await;
@@ -944,7 +944,7 @@ fn a_chat_submit_with_nobody_above_the_performer_is_refused() {
 /// `clearInput` discards the caller's draft.
 #[test]
 fn clearing_removes_the_draft_block() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let kernel = bind(&client).await;
@@ -971,7 +971,7 @@ fn clearing_removes_the_draft_block() {
 /// disagree.
 #[test]
 fn draft_edits_are_character_indexed_through_multibyte_text() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let kernel = bind(&client).await;
@@ -993,7 +993,7 @@ fn draft_edits_are_character_indexed_through_multibyte_text() {
 /// block. A single shared input document could never do this.
 #[test]
 fn the_draft_rides_the_change_feed() {
-    run_local(async {
+    run_local(|| async {
         let addr = start_server().await;
         let client = connect_client(addr).await;
         let kernel = bind(&client).await;
@@ -1050,7 +1050,7 @@ fn the_draft_rides_the_change_feed() {
 /// same block id (`docs/conversation-session.md`, "Input during a turn").
 #[test]
 fn a_draft_submitted_during_a_turn_reaches_its_next_request_with_its_edge() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::VfsOps;
         use kaijutsu_kernel::llm::{MessageContent, MockClient, Provider, Role as WireRole, stream::StreamEvent};
 
@@ -1121,7 +1121,7 @@ fn a_draft_submitted_during_a_turn_reaches_its_next_request_with_its_edge() {
 /// carries the parent's half-typed text. The parent keeps the draft.
 #[test]
 fn a_fork_never_carries_the_parents_unsent_draft() {
-    run_local(async {
+    run_local(|| async {
         use kaijutsu_kernel::llm::{MessageContent, MockClient, Provider, stream::StreamEvent};
 
         const SECRET: &str = "half-typed-secret-do-not-send";

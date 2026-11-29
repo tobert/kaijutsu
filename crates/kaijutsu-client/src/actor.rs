@@ -1110,7 +1110,11 @@ impl ActorHandle {
             command: RpcCommand::UnsubscribeContext { context_id, reply },
             span: tracing::Span::current(),
         };
-        let _ = self.tx.try_send(cmd);
+        if let Err(e) = self.tx.try_send(cmd) {
+            log::warn!(
+                "unsubscribe_context({context_id}) not delivered ({e}); the feed is released when its receiver is dropped"
+            );
+        }
     }
 
     /// Subscribe to a context's change feed and hydrate a fresh
@@ -2676,8 +2680,10 @@ impl RpcActor {
     }
 
     /// Re-issue every context feed on a new connection, telling each consumer
-    /// to rehydrate first.
-    fn resubscribe_context_feeds(&self) {
+    /// to rehydrate first. A feed whose receiver was dropped has no consumer
+    /// to tell and leaves the table instead.
+    fn resubscribe_context_feeds(&mut self) {
+        self.context_feeds.retain(|_, sender| !sender.is_closed());
         for (context_id, sender) in &self.context_feeds {
             self.issue_context_feed(*context_id, sender.clone(), true);
         }
@@ -4412,6 +4418,28 @@ mod tests {
         // candidate: the loop only ever visits what's left in the map.
         actor.resubscribe_context_feeds();
         assert!(!actor.context_feeds.contains_key(&released));
+    }
+
+    /// A feed whose receiver was dropped (an evicted context, or a dropped
+    /// `unsubscribe_context` command) must not be re-issued on a reconnect.
+    #[test]
+    fn resubscribe_prunes_feeds_whose_receiver_is_gone() {
+        let mut actor = test_actor();
+        let gone = ContextId::new();
+        let held = ContextId::new();
+        let (gone_tx, gone_rx) = mpsc::channel(CONTEXT_FEED_QUEUE);
+        let (held_tx, _held_rx) = mpsc::channel(CONTEXT_FEED_QUEUE);
+        actor.context_feeds.insert(gone, gone_tx);
+        actor.context_feeds.insert(held, held_tx);
+        drop(gone_rx);
+
+        actor.resubscribe_context_feeds();
+
+        assert!(
+            !actor.context_feeds.contains_key(&gone),
+            "a feed nobody reads must leave the reconnect table"
+        );
+        assert!(actor.context_feeds.contains_key(&held), "a live feed stays");
     }
 
     /// Subscribing or unsubscribing a context feed while the actor is

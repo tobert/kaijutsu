@@ -90,7 +90,7 @@ impl KjDispatcher {
         if argv.is_empty() {
             return clap_help_for::<HandoffArgs>();
         }
-        let parsed = match HandoffArgs::try_parse_from(argv) {
+        let parsed = match super::try_parse_cached::<HandoffArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
                 if matches!(

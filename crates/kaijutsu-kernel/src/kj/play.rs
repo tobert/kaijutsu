@@ -73,7 +73,7 @@ impl KjDispatcher {
         if argv.is_empty() {
             return clap_help_for::<PlayArgs>();
         }
-        let parsed = match PlayArgs::try_parse_from(argv) {
+        let parsed = match super::try_parse_cached::<PlayArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
                 if matches!(

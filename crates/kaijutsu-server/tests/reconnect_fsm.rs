@@ -25,14 +25,19 @@ use kaijutsu_server::{SshServer, SshServerConfig};
 // Test harness
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Run a test on a current_thread runtime with a LocalSet (capnp-rpc requirement).
-fn run_local<F: std::future::Future<Output = ()>>(f: F) {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let local = LocalSet::new();
-    rt.block_on(local.run_until(f));
+/// Run a test on a current_thread runtime with a LocalSet (capnp-rpc requirement),
+/// on a thread from `kaijutsu_kernel::run_test_on_kaish_thread`; `body` builds
+/// the future on that thread.
+fn run_local<F: std::future::Future<Output = ()>>(body: impl FnOnce() -> F + Send + 'static) {
+    kaijutsu_kernel::run_test_on_kaish_thread(move || {
+        let f = body();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(f));
+    });
 }
 
 /// Handle to a running server task; cancellation drops the listener and
@@ -235,7 +240,7 @@ async fn whoami_with_retry(
 /// `NotReady(Idle)`. (Under the old lazy scheme this test would hang in Idle.)
 #[test]
 fn actor_connects_eagerly_without_a_command() {
-    run_local(async {
+    run_local(|| async {
         let server = start_server_on(None, None).await;
         // Subscribe to status BEFORE the actor task gets a chance to run (the
         // LocalSet only advances when we await), so we can't miss a transition.
@@ -272,7 +277,7 @@ fn actor_connects_eagerly_without_a_command() {
 /// the latest value, readable at any time.
 #[test]
 fn late_observer_reads_connected_as_level() {
-    run_local(async {
+    run_local(|| async {
         let server = start_server_on(None, None).await;
         let actor = spawn_test_actor(server.addr, server.key.clone(), "test-late-observer");
 
@@ -323,7 +328,7 @@ fn late_observer_reads_connected_as_level() {
 /// mode the rewrite exists to fix.
 #[test]
 fn actor_reconnects_after_server_restart() {
-    run_local(async {
+    run_local(|| async {
         // A real restart keeps its durable kernel.db/auth.db; simulate that
         // here by pointing both start_server_on calls at the same state_dir,
         // so the root key `actor` is holding still authenticates against v2.
@@ -404,7 +409,7 @@ fn actor_reconnects_after_server_restart() {
 /// new code must emit at least Connecting and Connected.
 #[test]
 fn status_broadcast_walks_fsm_states() {
-    run_local(async {
+    run_local(|| async {
         let server = start_server_on(None, None).await;
         let actor = spawn_test_actor(server.addr, server.key.clone(), "test-status");
 
@@ -450,7 +455,7 @@ fn status_broadcast_walks_fsm_states() {
 /// (depending on routing-table state would be flaky).
 #[test]
 fn black_hole_address_falls_into_cooldown_quickly() {
-    run_local(async {
+    run_local(|| async {
         // Bind a real listener but never accept. The client's TCP connect
         // succeeds (kernel-level), then SSH banner exchange hangs because
         // no one is reading — this is the closest thing to a real wedge
@@ -496,7 +501,7 @@ fn black_hole_address_falls_into_cooldown_quickly() {
 /// fresh database" and "context was deleted out from under us."
 #[test]
 fn join_context_to_missing_context_settles_terminal() {
-    run_local(async {
+    run_local(|| async {
         let server = start_server_on(None, None).await;
         let actor = spawn_test_actor(server.addr, server.key.clone(), "test-bad-context");
 
@@ -528,7 +533,7 @@ fn join_context_to_missing_context_settles_terminal() {
 /// failure mode Gemini called out in review.
 #[test]
 fn commands_concurrent_with_join_context_do_not_block() {
-    run_local(async {
+    run_local(|| async {
         let server = start_server_on(None, None).await;
         let actor = spawn_test_actor(server.addr, server.key.clone(), "test-concurrent");
 
@@ -580,7 +585,7 @@ fn commands_concurrent_with_join_context_do_not_block() {
 /// wedge the server, which is the load-bearing invariant.
 #[test]
 fn duplicate_instance_subscribes_do_not_wedge() {
-    run_local(async {
+    run_local(|| async {
         let server = start_server_on(None, None).await;
 
         let actor1 = spawn_test_actor(server.addr, server.key.clone(), "shared-instance");
@@ -770,7 +775,7 @@ async fn wait_for_blocks_at_least(
 /// `kaijutsu-app::connection::actor_plugin` + `view::sync`.)
 #[test]
 fn reconnect_resyncs_blocks_appended_during_outage() {
-    run_local(async {
+    run_local(|| async {
         let server = start_server_on(None, None).await;
         let proxy = CuttableProxy::start(server.addr).await;
 

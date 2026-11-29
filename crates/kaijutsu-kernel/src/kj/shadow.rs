@@ -112,7 +112,7 @@ impl KjDispatcher {
         if argv.is_empty() {
             return clap_help_for::<ShadowArgs>();
         }
-        let parsed = match ShadowArgs::try_parse_from(argv) {
+        let parsed = match super::try_parse_cached::<ShadowArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
                 if matches!(

@@ -10,6 +10,8 @@ use kaijutsu_kernel::flows::{BlockFlow, FlowMessage, FlowRecv, FlowTopics, Subsc
 use kaijutsu_types::{ContextId, KernelId};
 use tokio_util::sync::CancellationToken;
 
+use crate::rpc::DisconnectToken;
+
 use crate::kaijutsu_capnp::{context_event, context_observer};
 
 /// How long a delivery stays open once its first event arrives.
@@ -22,14 +24,45 @@ const FEED_BATCH_MAX: usize = 512;
 /// Callback acceptance timeout.
 const FEED_CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Forward one context's FlowBus subscription until close or slow-subscriber termination.
+/// Start one context's feed: subscribe to the bus now, run the feed when the
+/// returned future is polled.
+///
+/// The subscription exists when this function returns, so every event
+/// published after the caller's reply reaches the feed even if the future is
+/// spawned and first polled later. A client's snapshot read follows the reply;
+/// subscribing inside the future would leave a window where an event is in
+/// neither the snapshot nor the feed.
+pub(crate) fn start_context_feed(
+    observer: context_observer::Client,
+    context_id: ContextId,
+    block_flows: &kaijutsu_kernel::flows::SharedBlockFlowBus,
+    kernel_id: KernelId,
+    conn_cancel: CancellationToken,
+    disconnect: DisconnectToken,
+) -> impl std::future::Future<Output = ()> + 'static {
+    // `block.*` is a superset: the feed's own filter decides which event kinds
+    // it carries, while scoping by `context_id` at the bus keeps other
+    // contexts' traffic from waking or overflowing this feed.
+    let sub = block_flows
+        .subscribe_filtered("block.*", move |flow| flow.context_id() == context_id);
+    async move {
+        run_context_feed(observer, context_id, sub, kernel_id, conn_cancel, disconnect).await;
+    }
+}
+
+/// Run one context's feed until the connection closes or the subscriber is
+/// terminated for falling behind.
+///
+/// `sub` is a FlowBus subscription; the bus is lossless-or-terminated, so this
+/// loop never silently drops an event — it either delivers it or the
+/// subscription ends and the client is told to resubscribe and refetch.
 pub(crate) async fn run_context_feed(
     observer: context_observer::Client,
     context_id: ContextId,
     mut sub: Subscription<BlockFlow>,
     kernel_id: KernelId,
     conn_cancel: CancellationToken,
-    disconnect: CancellationToken,
+    disconnect: DisconnectToken,
 ) {
     let mut delivered_version = 0u64;
 
@@ -46,7 +79,7 @@ pub(crate) async fn run_context_feed(
             Some(FlowRecv::Message(m)) => append_message(&mut batch, &mut complete, m),
             Some(FlowRecv::Terminated(info)) => {
                 terminate(&observer, delivered_version, kernel_id, &info).await;
-                disconnect.cancel();
+                disconnect.cancel(format!("the context feed for {context_id} fell too far behind"));
                 break;
             }
         }
@@ -69,7 +102,7 @@ pub(crate) async fn run_context_feed(
                 Ok(None) => {
                     if complete < batch.len() {
                         terminate_fault(&observer, delivered_version, kernel_id, FeedFault::IncompleteGroup).await;
-                        disconnect.cancel();
+                        disconnect.cancel(format!("the context feed for {context_id} ended inside a publish group"));
                         return;
                     }
                     break;
@@ -85,7 +118,7 @@ pub(crate) async fn run_context_feed(
                         delivered_version = v;
                     }
                     terminate(&observer, delivered_version, kernel_id, &info).await;
-                    disconnect.cancel();
+                    disconnect.cancel(format!("the context feed for {context_id} fell too far behind"));
                     return;
                 }
             }
@@ -97,9 +130,20 @@ pub(crate) async fn run_context_feed(
         match deliver(&observer, context_id, &mut batch, kernel_id, delivered_version).await {
             Ok(Some(v)) => delivered_version = v,
             Ok(None) => continue,
+            // The observer answered with an error, or its capability is gone:
+            // the consumer released this feed. That ends this feed only; the
+            // session and the other contexts' feeds are unaffected, and a
+            // consumer that still wants the context resubscribes.
+            Err(FeedFault::CallbackRefused) => {
+                tracing::debug!(
+                    kernel = %kernel_id, %context_id, delivered_version,
+                    "context feed observer refused a delivery; ending this feed only"
+                );
+                break;
+            }
             Err(fault) => {
                 terminate_fault(&observer, delivered_version, kernel_id, fault).await;
-                disconnect.cancel();
+                disconnect.cancel(format!("the context feed for {context_id} ended on {fault:?}"));
                 break;
             }
         }
@@ -435,7 +479,7 @@ mod tests {
             let observer = capnp_rpc::new_client(FailingObserver {
                 timeout, notice_timeout, deliveries, terminations,
             });
-            let disconnect = CancellationToken::new();
+            let disconnect = DisconnectToken::default();
             let feed = tokio::task::spawn_local(run_context_feed(
                 observer, ctx, sub, KernelId::new(), CancellationToken::new(), disconnect.clone(),
             ));
@@ -447,11 +491,50 @@ mod tests {
             tokio::time::timeout(FEED_CALLBACK_TIMEOUT + Duration::from_secs(2), feed).await
                 .expect("a failed callback must end the feed, even if its termination notice fails")
                 .unwrap();
-            assert!(disconnect.is_cancelled(), "disconnect forces snapshot recovery");
-            assert_eq!(ended.recv().await, Some((
-                crate::kaijutsu_capnp::SubscriptionEndReason::InternalFault, 1,
-            )), "only acknowledged deliveries advance the recovery version");
+            if timeout {
+                assert!(disconnect.reason().is_some(), "an unknown acceptance forces snapshot recovery");
+                assert_eq!(ended.recv().await, Some((
+                    crate::kaijutsu_capnp::SubscriptionEndReason::InternalFault, 1,
+                )), "only acknowledged deliveries advance the recovery version");
+            } else {
+                assert!(
+                    disconnect.reason().is_none(),
+                    "a refused callback ends its own feed, not the session"
+                );
+                assert!(ended.try_recv().is_err(), "a refusing observer is not sent a notice");
+            }
             assert_eq!(rx.recv().await, None, "no later append may cross a failed delivery");
+        }).await;
+    }
+
+    /// An event published after `start_context_feed` returns but before its
+    /// future is first polled still reaches the observer.
+    #[tokio::test(start_paused = true)]
+    async fn start_context_feed_subscribes_before_the_future_is_polled() {
+        use kaijutsu_kernel::flows::{OpSource, shared_block_flow_bus};
+
+        tokio::task::LocalSet::new().run_until(async {
+            let ctx = ContextId::new();
+            let id = BlockId::new(ctx, PrincipalId::new(), 1);
+            let bus = shared_block_flow_bus(8);
+            let (deliveries, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let (terminations, _ended) = tokio::sync::mpsc::unbounded_channel();
+            let observer = capnp_rpc::new_client(FailingObserver {
+                timeout: false, notice_timeout: false, deliveries, terminations,
+            });
+            let cancel = CancellationToken::new();
+            let feed = start_context_feed(
+                observer, ctx, &bus, KernelId::new(), cancel.clone(), DisconnectToken::default(),
+            );
+            bus.publish(BlockFlow::TextAppended {
+                context_id: ctx, block_id: id, suffix: "x".into(), version: 1,
+                source: OpSource::Local,
+            });
+            let feed = tokio::task::spawn_local(feed);
+            let first = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+            cancel.cancel();
+            feed.await.unwrap();
+            assert_eq!(first, Ok(Some(1)), "an event published before the feed first ran was lost");
         }).await;
     }
 
@@ -490,7 +573,7 @@ mod tests {
             let target = store.get(ctx).unwrap().version();
             let (observer, mut rx) = context_feed_channel(8);
             let cancel = CancellationToken::new();
-            let disconnect = CancellationToken::new();
+            let disconnect = DisconnectToken::default();
             let feed = tokio::task::spawn_local(run_context_feed(
                 observer.cast_to(), ctx, sub, KernelId::new(), cancel.clone(), disconnect.clone(),
             ));
@@ -538,7 +621,7 @@ mod tests {
                     suffix: "x".into(), version, source: OpSource::Local });
             }
             let (observer, mut rx) = context_feed_channel(8);
-            let disconnect = CancellationToken::new();
+            let disconnect = DisconnectToken::default();
             run_context_feed(observer.cast_to(), ctx, sub, KernelId::new(),
                 CancellationToken::new(), disconnect.clone()).await;
             assert!(disconnect.is_cancelled());

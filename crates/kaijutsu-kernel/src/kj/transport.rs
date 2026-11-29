@@ -282,7 +282,7 @@ impl KjDispatcher {
         if argv.is_empty() {
             return self.transport_list(true, false).await;
         }
-        let parsed = match TransportArgs::try_parse_from(argv) {
+        let parsed = match super::try_parse_cached::<TransportArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
                 if matches!(

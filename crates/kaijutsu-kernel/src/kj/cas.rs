@@ -52,7 +52,7 @@ impl KjDispatcher {
         if argv.is_empty() {
             return clap_help_for::<CasArgs>();
         }
-        let parsed = match CasArgs::try_parse_from(argv) {
+        let parsed = match super::try_parse_cached::<CasArgs, _, _>(argv) {
             Ok(p) => p,
             Err(e) => {
                 if matches!(

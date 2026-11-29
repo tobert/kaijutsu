@@ -4,9 +4,10 @@ use std::time::Instant;
 
 use anyhow::Result;
 
-use crate::app::App;
+use crate::app::{App, Overlay};
 use crate::asks;
-use crate::boards::{self, BoardsModel, BoardsOutcome, RECENT_BOARD};
+use crate::boards::{BoardsModel, BoardsOutcome};
+use crate::overlay_work::{OverlayWork, topic_verb_done};
 use crate::bridge::KernelBridge;
 use crate::ctrl_z;
 use crate::interrupt;
@@ -20,7 +21,7 @@ use crate::copy;
 use crate::diff::{self, DiffKey};
 use crate::editor::{self, ScreenMode};
 
-use super::feeds::Feeds;
+use super::feeds::{Feeds, start_hydrate};
 use super::seat::{apply_kj_completion, close_and_demote, handle_colon_line, interrupt_ctrl_c, mirror_ops, switch_seat, toggle_shell};
 use super::surfaces::act_open_diff;
 use super::terminal::{TermLock, write_osc52};
@@ -37,7 +38,7 @@ pub(super) async fn handle_picker_key(
     armed: bool,
     feeds: &mut Feeds,
 ) -> Result<()> {
-    let Some(picker) = app.picker.as_mut() else {
+    let Some(picker) = app.overlay.picker_mut() else {
         return Ok(());
     };
     let outcome = picker.handle_key(key);
@@ -48,18 +49,18 @@ pub(super) async fn handle_picker_key(
         kind = ?key.kind, armed, surface = "picker", ?outcome, "key");
     match outcome {
         PickerOutcome::None => {}
-        PickerOutcome::Dismiss => app.picker = None,
+        PickerOutcome::Dismiss => app.overlay.close(),
         PickerOutcome::Switch(id) => {
             // The picker comes down first, so the switch's own notice is
             // the one on screen and the band shrinks on the same frame.
-            app.picker = None;
+            app.overlay.close();
             switch_seat(bridge, app, id, feeds).await;
         }
         PickerOutcome::Placement { context_id, argv } => match bridge.execute_kj(context_id, argv).await {
             // A latch exits 2; its message is the command that confirms it.
             Ok(result) if result.latch.is_some() => {
                 let message = result.latch.map(|l| l.message).unwrap_or_default();
-                if let Some(picker) = app.picker.as_mut() {
+                if let Some(picker) = app.overlay.picker_mut() {
                     picker.latched();
                 }
                 app.note(format!("the same key again confirms: {message}"));
@@ -78,286 +79,81 @@ pub(super) async fn handle_picker_key(
     Ok(())
 }
 
-/// Route one key to the open full-screen message board browser and run any
-/// `kj board` verb it requests against the current context.
-pub(super) async fn handle_boards_key(
-    bridge: &KernelBridge,
-    app: &mut App,
-    key: crossterm::event::KeyEvent,
-    armed: bool,
-) -> Result<()> {
-    let Some(boards) = app.boards.as_mut() else {
-        return Ok(());
+/// Route one key to the open full-screen message board browser and record
+/// any `kj board` verb it requests ([`App::overlay_work`]); the loop runs it
+/// off the key path.
+pub(super) fn handle_boards_key(app: &mut App, key: crossterm::event::KeyEvent, armed: bool) {
+    let Some(boards) = app.overlay.boards_mut() else {
+        return;
     };
     let outcome = boards.handle_key(key);
     tracing::trace!(target: "kaijutsu_tui::keys", code = ?key.code, modifiers = ?key.modifiers,
         kind = ?key.kind, armed, surface = "boards", ?outcome, "key");
-    apply_boards_outcome(bridge, app, outcome).await;
-    Ok(())
+    apply_boards_outcome(app, outcome);
 }
 
-/// Open the full-screen message board browser and load the initial boards,
-/// topics, and posts.
-async fn open_boards(bridge: &KernelBridge, app: &mut App) {
-    app.picker = None;
-    app.ledger_view = None;
-    app.boards = Some(BoardsModel::new());
-    apply_boards_outcome(bridge, app, BoardsOutcome::LoadBoards).await;
+/// Open the full-screen message board browser; the boards, topics and posts
+/// load in the background.
+fn open_boards(app: &mut App) {
+    app.overlay = Overlay::Boards(BoardsModel::new());
+    apply_boards_outcome(app, BoardsOutcome::LoadBoards);
 }
 
-async fn apply_boards_outcome(bridge: &KernelBridge, app: &mut App, outcome: BoardsOutcome) {
-    let Some(ctx) = app.current else {
-        if let Some(b) = app.boards.as_mut() {
-            b.status = Some("no context attached".to_string());
+fn apply_boards_outcome(app: &mut App, outcome: BoardsOutcome) {
+    let selected_board = || app.overlay.boards().and_then(|m| m.selected_board()).map(|b| b.handle.clone());
+    let work = match outcome {
+        BoardsOutcome::None => return,
+        BoardsOutcome::Dismiss => {
+            app.overlay.close();
+            return;
         }
-        return;
-    };
-    match outcome {
-        BoardsOutcome::None => {}
-        BoardsOutcome::Dismiss => app.boards = None,
-        BoardsOutcome::LoadBoards => {
-            let argv = vec!["board".into(), "list".into(), "--all".into()];
-            match bridge.execute_kj(ctx, argv).await {
-                Ok(res) if res.exit_code == 0 => {
-                    let parsed = boards::parse_board_list(&res.stdout);
-                    let first_board = parsed.first().map(|b| b.handle.clone());
-                    if let Some(m) = app.boards.as_mut() {
-                        m.set_boards(parsed);
-                    }
-                    if let Some(board) = first_board {
-                        load_board_topics(bridge, app, ctx, &board).await;
-                    }
-                }
-                Ok(res) => {
-                    // Fall back to the virtual `recent` view if the caller has no personal boards.
-                    let fallback = boards::parse_board_list("");
-                    if let Some(m) = app.boards.as_mut() {
-                        m.set_boards(fallback);
-                        let why = res.stderr.lines().next().unwrap_or("").trim();
-                        if !why.is_empty() {
-                            m.status = Some(why.to_string());
-                        }
-                    }
-                    load_board_topics(bridge, app, ctx, RECENT_BOARD).await;
-                }
-                Err(e) => {
-                    if let Some(m) = app.boards.as_mut() {
-                        m.status = Some(format!("board list failed: {e}"));
-                    }
-                }
-            }
-        }
-        BoardsOutcome::LoadTopics { board } => {
-            load_board_topics(bridge, app, ctx, &board).await;
-        }
-        BoardsOutcome::LoadPosts { topic_id } => {
-            load_topic_posts(bridge, app, ctx, &topic_id).await;
-        }
-        BoardsOutcome::EditPostInVi { topic_id, post_number } => {
-            let argv = vec![
-                "board".into(),
-                "edit".into(),
-                format!("{topic_id}#{post_number}"),
-                "--vi".into(),
-            ];
-            run_board_vi_open(bridge, app, ctx, argv, "edit").await;
-        }
+        BoardsOutcome::LoadBoards => OverlayWork::LoadBoards,
+        BoardsOutcome::LoadTopics { board } => OverlayWork::LoadTopics { board },
+        BoardsOutcome::LoadPosts { topic_id } => OverlayWork::LoadPosts { topic_id },
+        BoardsOutcome::EditPostInVi { topic_id, post_number } => OverlayWork::OpenInVi {
+            argv: vec!["board".into(), "edit".into(), format!("{topic_id}#{post_number}"), "--vi".into()],
+            verb: "edit",
+        },
         BoardsOutcome::ReplyInVi { topic_id, to } => {
             let mut argv = vec!["board".into(), "reply".into(), topic_id, "--vi".into()];
             if let Some(n) = to {
                 argv.push("--to".into());
                 argv.push(n.to_string());
             }
-            run_board_vi_open(bridge, app, ctx, argv, "reply").await;
+            OverlayWork::OpenInVi { argv, verb: "reply" }
         }
-        BoardsOutcome::NewTopicInVi { board, title } => {
-            let argv = vec![
-                "board".into(),
-                "post".into(),
-                board,
-                "--title".into(),
-                title,
-                "--vi".into(),
-            ];
-            run_board_vi_open(bridge, app, ctx, argv, "post").await;
-        }
+        BoardsOutcome::NewTopicInVi { board, title } => OverlayWork::OpenInVi {
+            argv: vec!["board".into(), "post".into(), board, "--title".into(), title, "--vi".into()],
+            verb: "post",
+        },
         BoardsOutcome::ToggleResolve { topic_id, currently_resolved } => {
             let verb = if currently_resolved { "reopen" } else { "resolve" };
-            let argv = vec!["board".into(), verb.into(), topic_id];
-            let board = app.boards.as_ref().and_then(|m| m.selected_board()).map(|b| b.handle.clone());
-            match bridge.execute_kj(ctx, argv).await {
-                Ok(res) if res.exit_code == 0 => {
-                    if let Some(board) = board {
-                        load_board_topics(bridge, app, ctx, &board).await;
-                    }
-                    if let Some(m) = app.boards.as_mut() {
-                        m.status = Some(format!("topic {verb}d"));
-                    }
-                }
-                Ok(res) => {
-                    let why = res.stderr.lines().next().unwrap_or("failed").trim().to_string();
-                    if let Some(m) = app.boards.as_mut() {
-                        m.status = Some(why);
-                    }
-                }
-                Err(e) => {
-                    if let Some(m) = app.boards.as_mut() {
-                        m.status = Some(format!("{verb} failed: {e}"));
-                    }
-                }
+            OverlayWork::TopicVerb {
+                argv: vec!["board".into(), verb.into(), topic_id],
+                verb: verb.to_string(),
+                done: topic_verb_done(verb),
+                reload_board: selected_board(),
             }
         }
         BoardsOutcome::TogglePin { topic_id, currently_pinned } => {
             let verb = if currently_pinned { "unpin" } else { "pin" };
-            let argv = vec!["board".into(), verb.into(), topic_id];
-            let board = app.boards.as_ref().and_then(|m| m.selected_board()).map(|b| b.handle.clone());
-            match bridge.execute_kj(ctx, argv).await {
-                Ok(res) if res.exit_code == 0 => {
-                    if let Some(board) = board {
-                        load_board_topics(bridge, app, ctx, &board).await;
-                    }
-                    if let Some(m) = app.boards.as_mut() {
-                        m.status = Some(format!("topic {verb}ned"));
-                    }
-                }
-                Ok(res) => {
-                    let why = res.stderr.lines().next().unwrap_or("failed").trim().to_string();
-                    if let Some(m) = app.boards.as_mut() {
-                        m.status = Some(why);
-                    }
-                }
-                Err(e) => {
-                    if let Some(m) = app.boards.as_mut() {
-                        m.status = Some(format!("{verb} failed: {e}"));
-                    }
-                }
+            OverlayWork::TopicVerb {
+                argv: vec!["board".into(), verb.into(), topic_id],
+                verb: verb.to_string(),
+                done: topic_verb_done(verb),
+                reload_board: selected_board(),
             }
         }
-    }
-}
-
-async fn run_board_vi_open(
-    bridge: &KernelBridge,
-    app: &mut App,
-    ctx: kaijutsu_types::ContextId,
-    argv: Vec<String>,
-    verb: &str,
-) {
-    match bridge.execute_kj(ctx, argv).await {
-        Ok(res) if res.exit_code == 0 => {
-            // The kernel's `open_editor` peer signal switches `app.screen` to `ScreenMode::Editor`.
-            if let Some(m) = app.boards.as_mut() {
-                m.status = None;
-            }
-        }
-        Ok(res) => {
-            let why = res
-                .stderr
-                .lines()
-                .next()
-                .unwrap_or("could not open vi")
-                .trim()
-                .to_string();
-            if let Some(m) = app.boards.as_mut() {
-                m.status = Some(why);
-            }
-        }
-        Err(e) => {
-            if let Some(m) = app.boards.as_mut() {
-                m.status = Some(format!("{verb} in vi failed: {e}"));
-            }
-        }
-    }
+    };
+    app.overlay_work.push(work);
 }
 
 /// Reload the active board's topics and selected topic's posts when a kernel
 /// vi session closes back to the board browser.
-pub(super) async fn refresh_boards_after_editor(bridge: &KernelBridge, app: &mut App) {
-    let Some(ctx) = app.current else {
-        return;
-    };
-    let board = app
-        .boards
-        .as_ref()
-        .and_then(|m| m.selected_board())
-        .map(|b| b.handle.clone());
+pub(super) fn refresh_boards_after_editor(app: &mut App) {
+    let board = app.overlay.boards().and_then(|m| m.selected_board()).map(|b| b.handle.clone());
     if let Some(board) = board {
-        load_board_topics(bridge, app, ctx, &board).await;
-    }
-}
-
-async fn load_board_topics(
-    bridge: &KernelBridge,
-    app: &mut App,
-    ctx: kaijutsu_types::ContextId,
-    board: &str,
-) {
-    let argv = if board == RECENT_BOARD {
-        vec!["board".into(), "recent".into(), "--limit".into(), "50".into()]
-    } else {
-        vec![
-            "board".into(),
-            "topics".into(),
-            board.to_string(),
-            "--status".into(),
-            "all".into(),
-            "--limit".into(),
-            "50".into(),
-        ]
-    };
-    match bridge.execute_kj(ctx, argv).await {
-        Ok(res) if res.exit_code == 0 => {
-            let parsed = boards::parse_topic_list(&res.stdout);
-            let selected_topic = if let Some(m) = app.boards.as_mut() {
-                m.set_topics(parsed);
-                m.selected_topic().map(|t| t.id.clone())
-            } else {
-                None
-            };
-            if let Some(topic_id) = selected_topic {
-                load_topic_posts(bridge, app, ctx, &topic_id).await;
-            }
-        }
-        Ok(res) => {
-            let why = res.stderr.lines().next().unwrap_or("failed to load topics").trim().to_string();
-            if let Some(m) = app.boards.as_mut() {
-                m.set_topics(Vec::new());
-                m.status = Some(why);
-            }
-        }
-        Err(e) => {
-            if let Some(m) = app.boards.as_mut() {
-                m.status = Some(format!("load topics failed: {e}"));
-            }
-        }
-    }
-}
-
-async fn load_topic_posts(
-    bridge: &KernelBridge,
-    app: &mut App,
-    ctx: kaijutsu_types::ContextId,
-    topic_id: &str,
-) {
-    let argv = vec!["board".into(), "read".into(), topic_id.to_string(), "--tail".into(), "100".into()];
-    match bridge.execute_kj(ctx, argv).await {
-        Ok(res) if res.exit_code == 0 => {
-            if let Some(m) = app.boards.as_mut() {
-                m.set_posts(res.stdout);
-            }
-        }
-        Ok(res) => {
-            let why = res.stderr.lines().next().unwrap_or("failed to read topic").trim().to_string();
-            if let Some(m) = app.boards.as_mut() {
-                m.set_posts(String::new());
-                m.status = Some(why);
-            }
-        }
-        Err(e) => {
-            if let Some(m) = app.boards.as_mut() {
-                m.status = Some(format!("read topic failed: {e}"));
-            }
-        }
+        app.overlay_work.push(OverlayWork::LoadTopics { board });
     }
 }
 
@@ -402,8 +198,10 @@ pub(super) async fn act(
         act_full_screen(app, key, term_lock);
         return Ok(Acted::Continue);
     }
-    // The ledger overlay captures non-prefix keys while open.
-    if app.ledger_view.is_some() && !keys.claims(&key) {
+    // The ledger view captures its own keys while open — j/k/Esc are never
+    // compose text. The `Ctrl+A` prefix pops over it, as it does over the
+    // picker and the ask card (`docs/tui.md`, "Keys").
+    if app.overlay.ledger().is_some() && !keys.claims(&key) {
         asks::ledger_key(app, key);
         return Ok(Acted::Continue);
     }
@@ -458,28 +256,16 @@ pub(super) async fn act(
     tracing::trace!(target: "kaijutsu_tui::keys", code = ?key.code, modifiers = ?key.modifiers,
         kind = ?key.kind, armed = keys.armed(), ?intent, "key");
 
-    if app.picker.is_some() || app.ledger_view.is_some() || app.boards.is_some() || app.stage.is_some() {
-        match chord_over_overlay(
-            &intent,
-            app.picker.is_some(),
-            app.ledger_view.is_some(),
-            app.boards.is_some(),
-            app.stage.is_some(),
-        ) {
+    if app.overlay.is_open() {
+        match chord_over_overlay(&intent, &app.overlay) {
             OverOverlay::Keep => {}
             OverOverlay::Hold => return Ok(Acted::Continue),
             OverOverlay::Close => {
-                app.picker = None;
-                app.ledger_view = None;
-                app.boards = None;
-                app.stage = None;
+                app.overlay.close();
                 return Ok(Acted::Continue);
             }
             OverOverlay::CloseAndRun => {
-                app.picker = None;
-                app.ledger_view = None;
-                app.boards = None;
-                app.stage = None;
+                app.overlay.close();
             }
         }
     }
@@ -571,9 +357,10 @@ pub(super) async fn act(
             }
         }
         Intent::TogglePicker => app.open_picker(kaijutsu_types::now_millis()),
-        Intent::ToggleBoards => open_boards(bridge, app).await,
-        Intent::ToggleStage => open_stage(bridge, app, feeds).await,
-        // Local view change: keeps a scrolled view in place.
+        Intent::ToggleBoards => open_boards(app),
+        Intent::ToggleStage => open_stage(bridge, app, feeds),
+        // A local view change: no RPC, and a scrolled view stays where the
+        // reader is (`docs/tui.md`, "Folds").
         Intent::ToggleFold => match render::toggle_fold(app, width) {
             Ok(_) => app.clear_notice(),
             Err(why) => app.note(why),
@@ -756,7 +543,7 @@ fn paste_target(app: &App) -> PasteTarget {
     if editor::route_key(app, false) == editor::KeyRoute::FullScreen {
         return PasteTarget::Refused("paste on the alternate screen is not wired; use the draft");
     }
-    if app.ledger_view.is_some() || app.picker.is_some() || app.boards.is_some() || app.stage.is_some() || app.ask_card_armed() {
+    if app.overlay.is_open() || app.ask_card_armed() {
         return PasteTarget::Refused("paste is not wired into this surface; Esc to the draft first");
     }
     if app.compose.command_line().is_some() { PasteTarget::CommandLine } else { PasteTarget::Draft }
@@ -889,45 +676,29 @@ enum OverOverlay {
     CloseAndRun,
 }
 
-/// The prefix pops over overlays: closing chords dismiss, legend/notices stay.
-fn chord_over_overlay(intent: &Intent, picker: bool, ledger: bool, boards: bool, stage: bool) -> OverOverlay {
+/// The prefix pops over the picker and the ledger (`docs/tui.md`, "Keys").
+/// A chord that leaves for another surface takes the overlay down on the way;
+/// one that only changes the legend or posts a notice leaves it up.
+fn chord_over_overlay(intent: &Intent, overlay: &Overlay) -> OverOverlay {
     match intent {
         Intent::Ignored | Intent::LegendChanged | Intent::NotYet(_) | Intent::Unbound(_)
         | Intent::Interrupt => OverOverlay::Keep,
         Intent::InputKey(_) | Intent::Tab | Intent::Paste => OverOverlay::Hold,
-        Intent::TogglePicker if picker => OverOverlay::Close,
-        Intent::OpenLedger if ledger => OverOverlay::Close,
-        Intent::ToggleBoards if boards => OverOverlay::Close,
-        Intent::ToggleStage if stage => OverOverlay::Close,
+        Intent::TogglePicker if overlay.picker().is_some() => OverOverlay::Close,
+        Intent::OpenLedger if overlay.ledger().is_some() => OverOverlay::Close,
+        Intent::ToggleBoards if overlay.boards().is_some() => OverOverlay::Close,
+        Intent::ToggleStage if overlay.stage().is_some() => OverOverlay::Close,
         _ => OverOverlay::CloseAndRun,
     }
 }
 
-/// Open the full-screen Live Music / Stage surface (`Ctrl+A m`), refresh
-/// tracks immediately, and ensure the selected track's score context is
-/// watched/hydrated so its ABC score renders right away.
-async fn open_stage(bridge: &KernelBridge, app: &mut App, feeds: &mut Feeds) {
-    if let Ok(tracks) = bridge.actor().list_tracks().await {
-        app.tracks = tracks.iter().map(crate::picker::track_row_from).collect();
-        app.track_infos = tracks;
-    }
-    let stage = crate::stage::StageModel::new();
-    let score_ctx = stage.selected_track(&app.track_infos).map(|t| t.score_context_id);
-    app.stage = Some(stage);
-    if let Some(ctx) = score_ctx {
-        ensure_stage_score_watched(bridge, app, ctx, feeds).await;
-    }
-}
-
-/// Ensure a track's score context is hydrated in `app.views` so Stage can read
-/// its latest ABC blocks without switching the active conversation seat.
-async fn ensure_stage_score_watched(
-    bridge: &KernelBridge,
-    app: &mut App,
-    score_ctx: kaijutsu_types::ContextId,
-    feeds: &mut Feeds,
-) {
-    let _ = super::feeds::watch_context(bridge, app, score_ctx, feeds).await;
+/// Open the full-screen Live Music / Stage surface (`Ctrl+A m`). The tracks
+/// refresh and the selected track's score context hydrates in the background,
+/// so its ABC score renders as soon as they land.
+fn open_stage(bridge: &KernelBridge, app: &mut App, feeds: &mut Feeds) {
+    app.overlay = Overlay::Stage(crate::stage::StageModel::new());
+    app.roster_changed = true;
+    start_hydrate(bridge, app, feeds);
 }
 
 /// Handle one keystroke on the full-screen Stage surface (`Ctrl+A m`).
@@ -939,84 +710,51 @@ pub(super) async fn handle_stage_key(
 ) -> Result<()> {
     let tracks = app.track_infos.clone();
     let latest_abc = app
-        .stage
-        .as_ref()
+        .overlay
+        .stage()
         .and_then(|s| s.selected_track(&tracks))
         .and_then(|t| app.views.get(&t.score_context_id))
         .and_then(|v| crate::stage::latest_abc_in_blocks(v.mirror.blocks()));
 
-    let outcome = match app.stage.as_mut() {
+    let outcome = match app.overlay.stage_mut() {
         Some(stage) => stage.handle_key(&key, &tracks, latest_abc),
         None => return Ok(()),
     };
 
-    // Hydrate the newly selected track's score context if needed.
-    let next_score_ctx = app
-        .stage
-        .as_ref()
-        .and_then(|s| s.selected_track(&tracks))
-        .map(|t| t.score_context_id);
-
     match outcome {
-        crate::stage::StageOutcome::None => {
-            if let Some(ctx) = next_score_ctx {
-                ensure_stage_score_watched(bridge, app, ctx, feeds).await;
-            }
-        }
+        // A new selection may need its score context; the hydrate rides its
+        // own task.
+        crate::stage::StageOutcome::None => start_hydrate(bridge, app, feeds),
         crate::stage::StageOutcome::Dismiss => {
-            app.stage = None;
+            app.overlay.close();
         }
         crate::stage::StageOutcome::TogglePlayPause { track_id, playing } => {
             let sub = if playing { "pause" } else { "play" };
-            run_stage_transport(bridge, app, vec!["transport".into(), sub.into(), "--track".into(), track_id]).await;
+            app.overlay_work.push(OverlayWork::Transport {
+                argv: vec!["transport".into(), sub.into(), "--track".into(), track_id],
+            });
         }
         crate::stage::StageOutcome::Stop { track_id } => {
-            run_stage_transport(bridge, app, vec!["transport".into(), "stop".into(), "--track".into(), track_id]).await;
+            app.overlay_work.push(OverlayWork::Transport {
+                argv: vec!["transport".into(), "stop".into(), "--track".into(), track_id],
+            });
         }
         crate::stage::StageOutcome::SetTempo { track_id, bpm } => {
-            run_stage_transport(
-                bridge,
-                app,
-                vec!["transport".into(), "tempo".into(), bpm.to_string(), "--track".into(), track_id],
-            )
-            .await;
+            app.overlay_work.push(OverlayWork::Transport {
+                argv: vec!["transport".into(), "tempo".into(), bpm.to_string(), "--track".into(), track_id],
+            });
         }
         crate::stage::StageOutcome::SwitchContext(ctx) => {
-            app.stage = None;
+            app.overlay.close();
             switch_seat(bridge, app, ctx, feeds).await;
         }
         crate::stage::StageOutcome::OpenFullScore { title, raw_abc } => {
-            app.stage = None;
+            app.overlay.close();
             app.screen = ScreenMode::Score(Box::new(crate::score::ScoreScreen::open(title, raw_abc)));
             app.clear_notice();
         }
     }
     Ok(())
-}
-
-async fn run_stage_transport(bridge: &KernelBridge, app: &mut App, argv: Vec<String>) {
-    let Some(ctx) = app.current else {
-        app.note("no context attached");
-        return;
-    };
-    match bridge.execute_kj(ctx, argv).await {
-        Ok(res) if res.exit_code == 0 => {
-            if let Ok(tracks) = bridge.actor().list_tracks().await {
-                app.tracks = tracks.iter().map(crate::picker::track_row_from).collect();
-                app.track_infos = tracks;
-            }
-            app.roster_changed = true;
-        }
-        Ok(res) => {
-            let msg = res.stderr.trim();
-            app.note(if msg.is_empty() {
-                format!("kj transport exited {}", res.exit_code)
-            } else {
-                msg.to_string()
-            });
-        }
-        Err(e) => app.note(format!("kj transport failed: {e:#}")),
-    }
 }
 
 /// A key while a full-screen surface has the screen.
@@ -1118,7 +856,7 @@ mod tests {
         for field in ["code=Enter", "armed=false", "surface=\"picker\"", "outcome=None"] {
             assert!(line.contains(field), "{field} missing from {line:?}");
         }
-        assert!(app.picker.is_some(), "an Enter that resolved to nothing leaves the picker up");
+        assert!(app.overlay.picker().is_some(), "an Enter that resolved to nothing leaves the picker up");
     }
 
     /// A refused submit leaves the draft as typed and marks nothing, so the
@@ -1167,18 +905,27 @@ mod tests {
     /// overlay's own chord only closes it.
     #[test]
     fn a_chord_over_an_overlay_closes_it_only_when_it_leaves() {
-        assert_eq!(chord_over_overlay(&Intent::LegendChanged, true, false, false, false), OverOverlay::Keep);
-        assert_eq!(chord_over_overlay(&Intent::SwitchSeat(2), true, false, false, false), OverOverlay::CloseAndRun);
-        assert_eq!(chord_over_overlay(&Intent::LastContext, false, true, false, false), OverOverlay::CloseAndRun);
-        assert_eq!(chord_over_overlay(&Intent::TogglePicker, true, false, false, false), OverOverlay::Close);
-        assert_eq!(chord_over_overlay(&Intent::TogglePicker, false, true, false, false), OverOverlay::CloseAndRun);
-        assert_eq!(chord_over_overlay(&Intent::OpenLedger, false, true, false, false), OverOverlay::Close);
-        assert_eq!(chord_over_overlay(&Intent::ToggleBoards, false, false, true, false), OverOverlay::Close);
-        assert_eq!(chord_over_overlay(&Intent::ToggleBoards, true, false, false, false), OverOverlay::CloseAndRun);
-        assert_eq!(chord_over_overlay(&Intent::ToggleStage, false, false, false, true), OverOverlay::Close);
-        assert_eq!(chord_over_overlay(&Intent::ToggleStage, true, false, false, false), OverOverlay::CloseAndRun);
-        assert_eq!(chord_over_overlay(&Intent::Paste, true, false, false, false), OverOverlay::Hold);
-        assert_eq!(chord_over_overlay(&Intent::Unbound(crossterm::event::KeyCode::Char('x')), true, false, false, false), OverOverlay::Keep);
+        let picker = || {
+            let mut app = App::new("amy");
+            app.open_picker(0);
+            std::mem::take(&mut app.overlay)
+        };
+        let ledger = || Overlay::Ledger(Default::default());
+        let boards = || Overlay::Boards(BoardsModel::new());
+        let stage = || Overlay::Stage(crate::stage::StageModel::new());
+
+        assert_eq!(chord_over_overlay(&Intent::LegendChanged, &picker()), OverOverlay::Keep);
+        assert_eq!(chord_over_overlay(&Intent::SwitchSeat(2), &picker()), OverOverlay::CloseAndRun);
+        assert_eq!(chord_over_overlay(&Intent::LastContext, &ledger()), OverOverlay::CloseAndRun);
+        assert_eq!(chord_over_overlay(&Intent::TogglePicker, &picker()), OverOverlay::Close);
+        assert_eq!(chord_over_overlay(&Intent::TogglePicker, &ledger()), OverOverlay::CloseAndRun);
+        assert_eq!(chord_over_overlay(&Intent::OpenLedger, &ledger()), OverOverlay::Close);
+        assert_eq!(chord_over_overlay(&Intent::ToggleBoards, &boards()), OverOverlay::Close);
+        assert_eq!(chord_over_overlay(&Intent::ToggleBoards, &picker()), OverOverlay::CloseAndRun);
+        assert_eq!(chord_over_overlay(&Intent::ToggleStage, &stage()), OverOverlay::Close);
+        assert_eq!(chord_over_overlay(&Intent::ToggleStage, &picker()), OverOverlay::CloseAndRun);
+        assert_eq!(chord_over_overlay(&Intent::Paste, &picker()), OverOverlay::Hold);
+        assert_eq!(chord_over_overlay(&Intent::Unbound(crossterm::event::KeyCode::Char('x')), &picker()), OverOverlay::Keep);
     }
 
     /// `Ctrl+O` is never one of copy mode's keys: it folds where the reader
@@ -1291,7 +1038,7 @@ mod tests {
 
         app.open_picker(0);
         assert!(matches!(paste_target(&app), PasteTarget::Refused(_)), "the picker has no text field");
-        app.picker = None;
+        app.overlay.close();
 
         app.screen = ScreenMode::Diff(crate::diff::DiffScreen::unparsed(
             "probe",
