@@ -98,11 +98,14 @@ reads the drift after its next tool round, and an idle senpai takes a turn.
 
 ## System prompt assembly (`llm/system_prompt.rs`)
 
-On every model turn, the kernel assembles the system prompt fresh from two
-parts:
+At the start of each model turn, the kernel assembles the system prompt and
+reuses it for subsequent requests in that turn.
 
-1. **Runtime `<situation>` block:** Rendered from live kernel state
-   (`SituationalContext::to_xml_addendum`), never stored as a block:
+1. **Stored system instruction blocks.** The kernel joins non-excluded,
+   non-ephemeral, non-draft blocks with `Role::System` and `BlockKind::Text`
+   using `\n\n` in document order.
+2. **Runtime `<situation>` block.** The kernel appends a snapshot of context
+   state and identities from turn start.
    ```xml
    <situation>
      <context id="019abc..." label="lead" state="live"/>
@@ -111,9 +114,6 @@ parts:
      <senpai id="019000..." context="amy" character="amy"/>
    </situation>
    ```
-2. **Stored system instruction blocks:** Every non-excluded, non-ephemeral,
-   non-draft block in the context with `Role::System` and `BlockKind::Text`,
-   joined with `\n\n` in document order.
 
 ### Stance register and live edits
 - Shipped stances (`S00-stance.md`) use direct second-person (`you`) focused on
