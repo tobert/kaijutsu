@@ -1,23 +1,8 @@
-//! The diff viewer's own full-screen MSDF surface.
+//! Full-screen MSDF surface for the diff viewer.
 //!
-//! The editor's surface (`view::editor::render`) with two additions the diff
-//! needs and the editor does not:
-//!
-//! - **Semantic color and background bands.** The same pair the inline preview
-//!   uses — `SpanBrush` per line for the text, `MsdfBlockGeometry` quads for
-//!   the `+`/`-` bands — so the two surfaces cannot drift on what a diff looks
-//!   like. Visual-line selection is one more band layer, which is exactly why
-//!   the viewer's visual mode is line-wise until the multi-rect
-//!   `BlockFxMaterial` extension lands.
-//! - **A row window.** A diff bounded only by `MAX_RENDER_BYTES` is up to a
-//!   megabyte; laying all of it out to draw one screenful would stall the
-//!   frame. The surface lays out a band of rows around the cursor and slides
-//!   it when the cursor leaves — the diff equivalent of the conversation's
-//!   spawn band.
-//!
-//! HiDPI: `ComputedNode` is **physical** px and everything below is logical,
-//! so the size goes through `view::ui_rtt::logical_size` exactly once, at the
-//! top.
+//! Lays out a cursor-centered band of rows (keeping Parley work bounded) with
+//! semantic `SpanBrush` colors and `MsdfBlockGeometry` +/-/selection/minimap
+//! quads. `ComputedNode` is physical px and converts once via `logical_size`.
 
 use bevy::prelude::*;
 use bevy::ui::ComputedNode;
@@ -44,17 +29,7 @@ const TOP_MARGIN: f32 = 52.0;
 /// Inset of the status strip from the page bottom, logical px — enough to
 /// clear the dock's own bottom row.
 const STATUS_BOTTOM_MARGIN: f32 = 72.0;
-/// Extra rows laid out past the visible band, so a partially visible last row
-/// still draws and a wrapped line near the bottom edge is not cut mid-line.
-///
-/// It does **not** widen the range the cursor may roam before the band slides:
-/// the cursor has to stay on screen, and the surface draws from the top with
-/// no scroll offset, so `viewport_rows` is the real bound. Motion *inside* the
-/// band is free (see `DiffSurfaceWindow`); walking off the bottom edge still
-/// re-shapes one band per row, which is what a viewport without a scroll
-/// offset costs. Cheap to improve later — the `Layout` is cached now (the
-/// cursor needs it), so this wants moving the glyph offset instead of
-/// re-collecting — but not worth the complexity until a profile says so.
+/// Extra slack rows laid out past the visible window so wrapped bottom lines aren't clipped.
 const WINDOW_SLACK_ROWS: usize = 24;
 /// Width of the minimap strip down the right edge, logical px.
 const MINIMAP_WIDTH: f32 = 12.0;
@@ -77,15 +52,8 @@ pub struct DiffSurfaceRoot;
 #[derive(Component)]
 pub struct DiffSurface;
 
-/// What the surface has laid out, and what it drew on top of it.
-///
-/// **Two keys, deliberately.** Shaping the window's text is the expensive
-/// half; moving the cursor within it must not pay for that. [`LayoutKey`]
-/// gates the shaping — it changes only when the band, the content, or the
-/// viewport does — while [`CursorKey`] gates the cheap pass (status strip,
-/// selection bands, cursor geometry) that runs on top of the cached layout.
-/// A `j` inside the window is a cheap pass, which is the entire point of
-/// having a window at all.
+/// Cached layout + per-pass keys separating expensive text shaping ([`LayoutKey`])
+/// from cheap overlays ([`CursorKey`]) and O(rows) minimap bucketing ([`MinimapKey`]).
 #[derive(Component, Default)]
 pub struct DiffSurfaceWindow {
     /// First core row in the laid-out band.
@@ -134,14 +102,8 @@ pub struct DiffSurfaceWindow {
     drawn: Option<CursorKey>,
 }
 
-/// The inputs the **text shaping** depends on. Deliberately free of cursor
-/// state: that is what keeps a line move off the Parley path.
-///
-/// Sizes ride as raw f32 bits rather than truncated integers: the surface is
-/// laid out in *logical* px, which a fractional HiDPI scale factor makes
-/// fractional, and a resize that stays inside one integer can still move a
-/// wrap point. Exact bits cannot be too sensitive here — a size that did not
-/// change produces identical bits.
+/// Shaping cache key (omits cursor state so motion inside the window skips Parley).
+/// Sizes use raw f32 bits because fractional DPI logical sizes still move wrap points.
 #[derive(PartialEq, Eq, Clone, Debug)]
 struct LayoutKey {
     content_hash: u64,
@@ -156,11 +118,7 @@ struct LayoutKey {
     font_bits: u32,
 }
 
-/// The inputs the **minimap's document layer** depends on: the whole drawn
-/// document and the box it is compressed into. Deliberately coarser than
-/// [`CursorKey`] — a cursor move slides the viewport band, it does not
-/// re-bucket a hundred thousand rows — and deliberately not part of
-/// [`LayoutKey`], because a strip rebuild must never re-shape text.
+/// Coarse key for the minimap document layer (changes only on diff/fold/box changes).
 #[derive(PartialEq, Eq, Clone, Debug)]
 struct MinimapKey {
     content_hash: u64,

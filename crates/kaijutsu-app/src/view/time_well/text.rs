@@ -1,20 +1,8 @@
-//! Card text — fully GPU, vello-free.
+//! Time-well card and label text layout via Parley + MSDF.
 //!
-//! Card **text** goes through the app's MSDF pipeline: [`card_text_glyphs`] lays
-//! out each field with parley and collects positioned glyphs into the card's
-//! [`MsdfBlockGlyphs`]; the existing (generic) block MSDF render pass clears the
-//! card texture and renders the glyphs text-on-transparent
-//! (`BlockRenderMethod::Msdf`). The card **body** — accent rounded-rect,
-//! selection/lineage rings — is drawn by `well_card.wesl` (SDF), driven by the
-//! `WellCardMaterial` uniforms this module keeps in sync from `Card`. So vello no
-//! longer touches card textures at all (it stays for SVG elsewhere).
-//!
-//! **HUD-melt slice 3** (`docs/timewell.md`): [`reading_card_glyphs`] absorbs
-//! the reference material the retired edge HUD's East (specs) and West
-//! (ancestry) panels used to carry — [`reading_specs_text`]/[`ancestry_text`] are
-//! that content's pure composition, extracted from those panels' own bodies
-//! so both the HUD panels (retired in slice 4) and the reading card rendered
-//! byte-identical text from one place.
+//! Card bodies and rings are rendered by `well_card.wesl` (SDF) from
+//! `WellCardMaterial` uniforms; this module owns the MSDF glyph textures for
+//! rim cards, the reading card, and the horizon count label.
 
 use bevy::prelude::*;
 use peniko::Brush;
@@ -77,35 +65,12 @@ fn panel_needs_redraw(previous: Option<Entity>, current: Entity, content_changed
     previous != Some(current) || content_changed
 }
 
-/// Tail lines shown on the reading card's absorbed tail cut (HUD-melt slice
-/// 3) — deeper than the rim card's live-tail band (`super::live::CARD_TAIL_LINES`
-/// is 3) since the reading card is the surface Enter dollies to for an actual
-/// look, not a passing glance; proportionate to its larger face
-/// ([`READING_TEX_H`] is 2× [`CARD_TEX_H`]). **Amy-tunable.**
+/// Tail lines shown on the reading card (snapshot on selection change).
 const READING_TAIL_LINES: usize = 6;
 
-/// Font size (logical px, scaled by the card's own `s` like every other
-/// field) for a reading-card block's section label ("SPECS"/"LINEAGE") — one
-/// notch above the dim body so the label reads as a header, not more body
-/// text.
-///
-/// Budget note (live-verified 2026-07-12): the reading card shares the rim
-/// card's proportional scale (`s = h / CARD_TEX_H`), so these sizes spend the
-/// same face-fraction budget as rim fields. At the original 11/10 the specs
-/// block alone reached `y_limit` and the overflow guard silently dropped
-/// ancestry + tail — the content slice 3 exists to show. 8/7 fits
-/// title + specs + a short chain + the tail cut with slack. **Amy-tunable.**
 const READING_BLOCK_HEADER_SIZE: f32 = 8.0;
-/// Font size for a reading-card block's body lines — smaller than the gist
-/// line above it (this is reference material, denser and further down the
-/// hierarchy than the card's own summary).
 const READING_BLOCK_BODY_SIZE: f32 = 7.0;
 
-/// Greedy word-wrap: split `text` into lines of at most `line_chars`
-/// characters each, never breaking a word mid-way. A single word longer than
-/// `line_chars` still gets its own (overlong) line rather than being split —
-/// simplicity over exactness, since this only has to bound the *count* of
-/// lines, not lay out pixel-perfect ones (parley does that at render time).
 fn word_wrap(text: &str, line_chars: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut current = String::new();
@@ -151,24 +116,8 @@ fn wrap_gist(text: &str, line_chars: usize, max_lines: usize) -> Option<String> 
     if lines.is_empty() { None } else { Some(lines.join("\n")) }
 }
 
-// ============================================================================
-// HUD-MELT SLICE 3: absorbed panel content (pure text, no Bevy)
-// ============================================================================
-//
-// [`reading_specs_text`] and [`ancestry_text`] are the retired edge HUD's East/West
-// panels' own bodies, extracted so both those panels (retired in slice 4) and
-// the reading card's absorbed content ([`reading_card_glyphs`]) composed from
-// the same pure text, byte-for-byte — the HUD's East/West panels became thin
-// wrappers over these before their own retirement, so their tests (and
-// output) never moved.
-
-/// The reading card's specs block: band, keywords, cluster, and the live
-/// transport line for the track this context rides (`docs/tracks.md`). The
-/// longest line sorts to the top, tapering to the shortest, so the block
-/// nests into its top corner instead of ragging unevenly. The card's own
-/// header (title, model badge, fork badge) sits directly above the block on
-/// that face, so those are not repeated here: they spent vertical budget the
-/// ancestry chain + tail cut need.
+/// Reading card specs block (band, keywords, cluster, and track transport),
+/// sorted longest-line-first to taper into the corner.
 pub fn reading_specs_text(
     d: &super::card::CardData,
     track: Option<&kaijutsu_client::TrackInfo>,
@@ -205,31 +154,8 @@ fn band_label(band: Band) -> &'static str {
     }
 }
 
-/// Ancestry chain as text: walk the fork lineage upward (this ◂ parent ◂ …),
-/// titles from `title_and_parent` — same shape as [`super::card::ancestors`]'s
-/// own `parent_of` closure, paired with a title so the chain prints without a
-/// second lookup.
-///
-/// Unlike the lineage drapes ([`super::drape::sync_lineage_drapes`], slice
-/// 1), which only draw a ribbon to an ancestor with a live `Card` entity,
-/// this has no such requirement: `title_and_parent` returning `None` — an id
-/// with no join entry, i.e. an ancestor past the event horizon
-/// (`sync_time_well` never joins those) — still prints that ancestor's short
-/// id and stops the walk there for lack of further parent info, rather than
-/// silently vanishing. That's the completeness the reading card's ancestry
-/// block (HUD-melt slice 3) leans on: the drapes show topology, this chain
-/// carries the paper trail one generation further.
-///
-/// Stops after 6 generations (guards a pathologically deep chain); an
-/// immediate self-loop (`forked_from == self`) ends the walk on the spot,
-/// and any longer cycle is still bounded by the depth cap, so a malformed
-/// lineage can't hang the card.
-///
-/// `"(root)"` is appended only when the **selected** context itself has no
-/// parent (a one-entry chain) — reaching an ancestor with no further parent
-/// several generations up does not retroactively mark it. Pre-existing
-/// behavior of the retired HUD West panel, kept as-is by this extraction
-/// rather than "fixed".
+/// Ancestry chain (`selected ◂ parent ◂ ...`), capped at 6 generations and cycle-safe.
+/// Appends `"(root)"` only when `selected` itself has no parent.
 pub fn ancestry_text(
     selected: ContextId,
     title_and_parent: impl Fn(ContextId) -> Option<(String, Option<ContextId>)>,
@@ -338,10 +264,7 @@ fn card_header_glyphs(
     collect_field(&title, (pad as f64, y as f64), &title_brush, atlas, font_data_map, out);
     y += title_h + 6.0 * s;
 
-    // ── Paused marker. ── Design-only state (see `CardData::paused`): visuals
-    // only, no placement/behavior effect. Literal text, not the "⏸" glyph —
-    // the MSDF font pipeline's glyph coverage for it is unverified, and the
-    // literal reads correctly everywhere the rest of the card's text does.
+    // Plain text instead of ⏸ / ⑂ glyphs whose MSDF coverage is unverified.
     if data.paused {
         let brush = bevy_color_to_brush(colors.paused);
         let marker = font.layout(
@@ -355,7 +278,6 @@ fn card_header_glyphs(
         y += mh + 4.0 * s;
     }
 
-    // ── Model badge. ──
     if !data.model_badge.is_empty() {
         let brush = bevy_color_to_brush(colors.identity);
         let badge = font.layout(
@@ -369,11 +291,8 @@ fn card_header_glyphs(
         y += bh + 4.0 * s;
     }
 
-    // ── Fork badge. ──
     if let Some(fork) = &data.fork_badge {
         let brush = bevy_color_to_brush(colors.body);
-        // Plain word, not U+2442 ⑂ — the shaping font has no glyph for it
-        // and renders tofu (live-verified 2026-07-12).
         let label = format!("fork {fork}");
         let l = font.layout(
             &label,
@@ -389,13 +308,6 @@ fn card_header_glyphs(
     y
 }
 
-/// Lay out the card's text fields and collect MSDF glyphs (crisp at any zoom).
-/// Each field lands at the same `(pad, y)` origin and color the card used
-/// before. Rim card only (the sole caller is [`build_card_scenes`]) — the
-/// reading/focus card has its own composition as of HUD-melt slice 3,
-/// [`reading_card_glyphs`], which shares [`card_header_glyphs`] with this
-/// function but diverges below it (specs/ancestry/tail-cut instead of
-/// gist/keywords/cluster), so it's a sibling, not a caller, of this one.
 fn card_text_glyphs(
     card: &Card,
     colors: &CardTextColors,
@@ -412,13 +324,6 @@ fn card_text_glyphs(
     let mut out = Vec::new();
     let mut y = card_header_glyphs(card, colors, font, max_advance, s, pad, atlas, font_data_map, &mut out);
 
-    // ── Gist line(s). ── Sentence-level extractive summary (Tier 2,
-    // `kaijutsu-kernel::runtime::synthesis::compute_gist`), riding the same
-    // `CardData.preview` field the old 80-char block-head preview used — no
-    // wire change, just richer content landing here (and, formerly, in the
-    // retired HUD South panel's fallback) for free. Smaller and dimmer than
-    // the badges above it; skips cleanly (no reserved space) when there's
-    // nothing to show.
     if let Some(preview) = data.preview.as_deref()
         && let Some(wrapped) = wrap_gist(preview, GIST_LINE_CHARS, GIST_MAX_LINES)
         && y < h - pad
@@ -435,11 +340,6 @@ fn card_text_glyphs(
         y += lh + 4.0 * s;
     }
 
-    // ── Live-tail band (HUD-melt slice 2, replacing the South HUD panel's
-    // job on the card face itself: `docs/timewell.md`, "Lineage drapes down
-    // the bowl wall" 's sibling slice). `card.tail` is `None` for every
-    // non-selected card and for a selected card with no live lines yet —
-    // same style as the gist line above it (small, dim), one row lower. ──
     if let Some(tail_text) = card.tail.as_deref()
         && y < h - pad
     {
@@ -455,7 +355,6 @@ fn card_text_glyphs(
         y += lh + 4.0 * s;
     }
 
-    // ── Keywords. ──
     let tail = data.keywords.join(" · ");
     if !tail.is_empty() && y < h - pad {
         let brush = bevy_color_to_brush(colors.body);
@@ -468,7 +367,6 @@ fn card_text_glyphs(
         collect_field(&l, (pad as f64, y as f64), &brush, atlas, font_data_map, &mut out);
     }
 
-    // ── Cluster label (haystack only), bottom-anchored. ──
     if let Some(cluster) = &data.cluster_label {
         let brush = bevy_color_to_brush(colors.identity);
         let text = format!("◇ {cluster}");
@@ -486,17 +384,6 @@ fn card_text_glyphs(
     out
 }
 
-/// Lay out one of the reading card's absorbed blocks (specs, ancestry, or the
-/// deeper tail cut — HUD-melt slice 3) at `y`. `has_header` splits a leading
-/// `"HEADER\nbody"` line (the shape [`reading_specs_text`]/[`ancestry_text`] return)
-/// into a brighter [`READING_BLOCK_HEADER_SIZE`] label and a dim
-/// [`READING_BLOCK_BODY_SIZE`] body; `false` renders the whole string as one
-/// dim run (the tail cut carries no such label, same as the rim card's own
-/// live-tail band and HUD South before it). Skips (returns `y` unchanged)
-/// once the flowing content has already reached `y_limit` — the same
-/// overflow guard every block in [`card_text_glyphs`] uses, so a small
-/// selection with a short chain never wastes the reading card's own bottom
-/// margin. Returns the y-cursor after the block.
 fn layout_reading_block(
     text: &str,
     colors: &CardTextColors,
@@ -550,21 +437,11 @@ fn layout_reading_block(
 
 /// The reading (focus) card's own text composition (HUD-melt slice 3): the
 /// shared title/badges header ([`card_header_glyphs`]), then the specs block
-/// ([`reading_specs_text`]), the ancestry chain ([`ancestry_text`]), and a deeper
-/// tail cut ([`READING_TAIL_LINES`]) than the rim card's live-tail band — the
-/// reference material the edge HUD's East/West/South panels carried before
-/// the melt, retired in slice 4.
+/// Render the reading card: specs, ancestry chain, and a deeper tail snapshot
+/// (`READING_TAIL_LINES`).
 ///
-/// No gist/keywords/cluster repeat: the specs block already carries keywords +
-/// cluster, and this card is reference material at reading distance, not a
-/// bigger rim-card face.
-///
-/// `tail` is a **snapshot**, not a live window: [`update_reading_card`]'s own
-/// change-guard only fires on a selection change (the same reasoning the
-/// pre-slice-3 reading card drew from `card_text_glyphs`'s live-tail band —
-/// see `docs/timewell.md`), so a tail that kept updating while the selection
-/// stayed put would go stale here. Acceptable: the reading card is what you
-/// get when you dolly in and look, not a live ticker.
+/// `tail` is a snapshot refreshed only when selection changes in
+/// [`update_reading_card`].
 fn reading_card_glyphs(
     card: &Card,
     colors: &CardTextColors,
@@ -605,24 +482,8 @@ fn reading_card_glyphs(
     out
 }
 
-/// Rebuild a rim card's MSDF text glyphs + sync its material's accent when its
-/// data changes. No vello — the shader draws the body; MSDF owns the text
-/// texture. Shader-param-only state (selection/lineage/drift/status) lives on
-/// the sibling [`CardParams`] component and syncs separately, via
-/// [`sync_card_material_params`] — split out (2026-07-17) so flipping those
-/// flags doesn't also trip *this* system's `Changed<Card>` gate and force a
-/// full glyph re-layout for text that never changed.
-///
-/// Dived-only (Slice C, `lovely-swimming-prism.md`): at room scale the card
-/// text is unreadably small pixels, so this system doesn't even run while
-/// ambient — no point rasterizing MSDF glyphs no one can read. That means a
-/// card's data can change several times while ambient with this system never
-/// observing it; `TimeWellState::card_text_dirty` (armed by `scene::arm_dive`
-/// on every zoom-in) forces a full rebuild of every rim card once dived, not
-/// just the ones `Changed<Card>` would happen to catch — belt-and-braces
-/// alongside Bevy's own per-system change-tick tracking, which mirrors patch
-/// bay's `text_dirty` idiom rather than leaning on a subtler assumption about
-/// how long a gap in this system's own execution can safely be.
+/// Rebuilds rim card MSDF text and accent color when dived (`card_text_dirty`
+/// forces a full rebuild on zoom-in since text systems skip room-scale frames).
 pub fn build_card_scenes(
     theme: Res<crate::ui::theme::Theme>,
     fonts: Res<Assets<VelloFont>>,
@@ -670,20 +531,7 @@ pub fn build_card_scenes(
     }
 }
 
-/// Sync `WellCardMaterial.params` from [`CardParams`] — the shader-uniform-only
-/// half of the material sync [`build_card_scenes`] used to do in one pass.
-/// Split out (2026-07-17) so a selection/lineage/drift/status flip doesn't
-/// route through `build_card_scenes`'s `Changed<Card>` gate and force a full
-/// MSDF glyph re-layout for text that never changed — `card_params` is a few
-/// enum matches, cheap enough to skip that gate entirely. `CardParams`'s own
-/// write sites (`scene::highlight_selection`/`highlight_lineage`/
-/// `highlight_drift`, `sync::sync_time_well`'s status refresh) already guard
-/// their writes to fire only on a real flip, so gating on `Changed<CardParams>`
-/// here is free — no extra staleness, just a narrower rebuild trigger.
-///
-/// Same dived-only cadence as `build_card_scenes` (see its own doc): the rim
-/// card face isn't legible at room scale, so there is no ambient-tier variant
-/// to keep in sync with here either.
+/// Syncs `WellCardMaterial.params` from [`CardParams`] without triggering glyph re-layout.
 pub fn sync_card_material_params(
     mut materials: ResMut<Assets<WellCardMaterial>>,
     query: Query<(&CardParams, &MeshMaterial3d<WellCardMaterial>), Changed<CardParams>>,
@@ -695,18 +543,7 @@ pub fn sync_card_material_params(
     }
 }
 
-/// Render the current selection into the center-bottom focus card (MSDF text +
-/// material body) at the larger reading size. Rebuilds only on selection
-/// change.
-///
-/// HUD-melt slice 3: the reading card's content is [`reading_card_glyphs`],
-/// not the rim card's [`card_text_glyphs`] — it absorbs the specs block, the
-/// ancestry chain, and a deeper tail cut (the reference material the HUD's
-/// East/West/South panels carried). `tracks`/`tails` are new params this
-/// slice adds so that content has a track/tail to read at focus time; both
-/// are read once per selection change (the existing `last` guard below), not
-/// per frame — the tail is a snapshot, not a live-updating window (see
-/// [`reading_card_glyphs`]'s own doc).
+/// Renders the current selection into the focus reading card on selection change.
 pub fn update_reading_card(
     theme: Res<crate::ui::theme::Theme>,
     fonts: Res<Assets<VelloFont>>,
@@ -795,12 +632,8 @@ pub fn update_reading_card(
     commit_panel_glyphs(&mut msdf, glyphs);
 }
 
-/// Lay out a single line of dim, LDR label text for [`build_horizon_label`].
-/// **Landmine avoided**: the brush is passed
-/// explicitly to both `layout` (registers the brush per glyph run) and
-/// `collect_msdf_glyphs` below, or the text renders black
-/// (`docs/timewell.md`, "Landmines"). Empty `text` lays out no glyphs (still a
-/// valid, cleared-to-transparent commit — see the callers).
+/// Lays out dim LDR label text (brush must be passed to both `layout` and
+/// `collect_msdf_glyphs` or text renders black).
 fn layout_label_text(
     text: &str,
     color: Color,
@@ -953,7 +786,7 @@ mod tests {
         assert!(w.ends_with('…'), "overflow past line 1 is elided: {w:?}");
     }
 
-    // ── reading_specs_text (HUD-melt slice 3: formerly the East/West HUD panel's body; panels retired slice 4) ──
+    // reading_specs_text tests
 
     fn card_data(band: Band) -> super::super::card::CardData {
         super::super::card::CardData {
@@ -1005,7 +838,7 @@ mod tests {
         assert!(s.contains("track    ♪ bass ■ stopped"), "stopped: {s}");
     }
 
-    // ── ancestry_text (HUD-melt slice 3: formerly the East/West HUD panel's body; panels retired slice 4) ──
+    // ancestry_text tests
 
     fn ctx(n: u8) -> ContextId {
         ContextId::from_bytes([n; 16])

@@ -1,49 +1,12 @@
-//! Shaped glyph runs, cached per block, and the measurement they feed back
-//! into [`ConversationGeometry`].
+//! Shaped glyph runs cached per block and fed back into [`ConversationGeometry`].
 //!
-//! This is where "render once, re-render on rules" actually lives. Shaping
-//! (parley) is the expensive, freeze-causing step; rasterization is not — the
-//! MSDF atlas is shared and size-independent. So a block is shaped once into
-//! chunk-local [`PositionedGlyph`] runs behind an [`Arc`], and every
-//! subsequent frame that draws it is a buffer upload at worst.
-//!
-//! The re-shape decision is a single equality on [`ShapeKey`]: content
-//! version, wrap width, collapsed, indent level, metrics epoch. Anything not
-//! in that key is, by construction, not a reason to reshape (scroll offset
-//! and atlas version most importantly — the first is a uniform, the second
-//! only re-resolves UVs).
-//!
-//! Four rules sit on top of the key comparison, and each one exists to keep
-//! a different cost off the frame:
-//!
-//! - **Sync only where it shows.** Rows within [`SYNC_SLACK_SCREENS`] of the
-//!   viewport shape on the main thread, because a placeholder there is a
-//!   visible hole. Everything else in the shape band goes to [`ShapeTasks`] on
-//!   `AsyncComputeTaskPool`, nearest-row-first, and lands through
-//!   [`apply_shape_results`]. Off-thread shaping is safe because the parley
-//!   context is per-thread (`text/shaping/context.rs`); the atlas is not, so
-//!   tasks return glyph keys and fonts for the main thread to replay.
-//! - **A streaming block never re-shapes what it already shaped.** Complete
-//!   chunks freeze ([`super::chunk::frozen_chunk_count`]) and their `Arc`s are
-//!   reused by pointer; a content bump re-shapes the open tail chunk only, on
-//!   the main thread, because one chunk is cheap and a streaming block must
-//!   never wait on a task. This is what let the 200-char format debounce die.
-//! - **The cache is bounded.** [`SHAPE_CACHE_MAX_GLYPHS`] worth of glyphs, LRU
-//!   beyond `DESPAWN_MARGIN_SCREENS` screens of the viewport; in-window rows
-//!   and streaming blocks are never evicted, and an evicted row keeps its
-//!   measured height in the geometry, so it re-shapes (async) on approach
-//!   without moving the document.
-//! - **A theme color change is not a shaping event** — for the span-free
-//!   majority. [`recolor_block`] rewrites glyph colors through
-//!   `Arc::make_mut` and does not touch a single position. Spanned blocks
-//!   (markdown) can't take that path and re-shape instead; see
-//!   [`recolor_block`] for why the split is forced rather than chosen.
-//!
-//! Where a block's text sits — its wrap width, its inset inside a border box,
-//! and therefore its row height — is decided by [`super::chrome`], because
-//! the border padding is a layout property of the border. This module asks
-//! for the layout and bakes it into [`ShapedBlock`]; it does not re-derive
-//! it.
+//! Shaping (parley) is expensive, so each block is shaped once into chunk-local
+//! [`PositionedGlyph`] runs behind `Arc`. Rows within [`SYNC_SLACK_SCREENS`] of
+//! the viewport shape synchronously; outer rows in [`SHAPE_SLACK_SCREENS`] go to
+//! [`ShapeTasks`]. Streaming (`Running`) blocks reuse frozen leading chunks by
+//! `Arc` pointer and re-shape only the tail; span-free blocks recolor in place
+//! on theme swaps via `Arc::make_mut`. Eviction is LRU over [`SHAPE_CACHE_MAX_GLYPHS`],
+//! preserving heights in `ConversationGeometry`.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -78,43 +41,18 @@ use super::chunk::{
 };
 use super::content::RichKindInfo;
 
-/// How many screens of slack, on each side of the viewport, get shaped.
-///
-/// Matches the window's slack (`window::WINDOW_SLACK_SCREENS`): shaping a row
-/// the window will never assemble is wasted work, and *not* shaping one it
-/// will assemble is a hole in the drawing.
+/// Screens of slack around the viewport to shape (matches `window::WINDOW_SLACK_SCREENS`).
 pub const SHAPE_SLACK_SCREENS: f32 = 1.0;
 
-/// Screens of slack inside which shaping happens **on the main thread**.
-///
-/// Half a screen either side of the viewport: what is visible now, plus about
-/// one wheel detent's worth of what is about to be. A row in here that is not
-/// shaped is a visible hole (chrome and reserved height, no text), so it is
-/// worth a frame hitch; a row outside it is invisible, so it is worth a task
-/// instead. The rest of [`SHAPE_SLACK_SCREENS`] is the backlog.
+/// Screens of slack around the viewport shaped synchronously on the main thread.
 pub const SYNC_SLACK_SCREENS: f32 = 0.5;
 
-/// Glyphs the shaped cache may hold before LRU eviction starts.
-///
-/// ~1.5M glyphs ≈ 48 MB of `PositionedGlyph` (32 bytes each). That is several
-/// hundred screens of dense text — a budget that only a very long scroll-back
-/// reaches, which is exactly the case the old per-block-texture path could not
-/// survive at all.
+/// LRU glyph budget (~48 MB of `PositionedGlyph` at 32 bytes each).
 pub const SHAPE_CACHE_MAX_GLYPHS: usize = 1_500_000;
 
-/// How many backlog shaping tasks may be in flight at once.
-///
-/// The cap is what makes "visible-first" mean anything: candidates are sorted
-/// by distance from the viewport and only the nearest ones are spawned, so a
-/// jump into the middle of a long document doesn't queue the whole band in
-/// arrival-order and then land the far rows first.
+/// Cap on concurrent backlog shaping tasks so nearest-row-first ordering holds.
 pub const MAX_SHAPE_TASKS_IN_FLIGHT: usize = 24;
 
-// ============================================================================
-// METRICS EPOCH
-// ============================================================================
-
-/// The font/metrics inputs that invalidate every shaped run when they move.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct MetricsFingerprint {
     font_size: f32,
@@ -124,14 +62,8 @@ struct MetricsFingerprint {
     label_font_size: f32,
 }
 
-/// Monotonic token for "text metrics changed, everything shaped is stale".
-///
-/// Its own resource rather than a `Changed<TextMetrics>` filter because
-/// `TextMetrics` also carries `scale_factor`, which changes on a monitor swap
-/// and must **not** invalidate shaping — MSDF glyphs are resolution
-/// independent, so a DPI change costs a texture realloc and nothing else.
-/// Change detection cannot express "this field but not that one"; a
-/// fingerprint can.
+/// Monotonic token bumped when shaping-relevant metrics change (ignores DPI
+/// `scale_factor` changes since MSDF glyphs are resolution-independent).
 #[derive(Resource, Debug, Default)]
 pub struct SurfaceMetricsEpoch {
     epoch: u64,
@@ -144,7 +76,6 @@ impl SurfaceMetricsEpoch {
     }
 }
 
-/// Bump [`SurfaceMetricsEpoch`] when the shaping-relevant metrics move.
 pub fn track_surface_metrics_epoch(
     text_metrics: Res<TextMetrics>,
     theme: Res<Theme>,
@@ -165,23 +96,7 @@ pub fn track_surface_metrics_epoch(
     e.epoch = e.epoch.wrapping_add(1);
 }
 
-/// Monotonic token for "theme colors changed, everything painted is stale".
-///
-/// Deliberately coarser than [`SurfaceMetricsEpoch`]: it moves on **any**
-/// `Theme` mutation rather than on a fingerprint of the colors that matter.
-/// Two reasons, and both are about not lying. First, "the colors that matter"
-/// is a wide, growing set — every block-role color, every markdown token
-/// color, the divider and label colors, plus whatever a future block kind
-/// paints with — and a fingerprint that forgets one fails silently, as text
-/// that keeps the old theme until it happens to re-shape. Second, `Theme` is
-/// written from exactly one place (`connection::actor_plugin`, on a theme
-/// change from the kernel), so "changed" here is a genuine event, not a
-/// per-frame churn: over-triggering costs one recolor pass on a real theme
-/// swap and nothing at all otherwise.
-///
-/// The font-size half of a theme change is still [`SurfaceMetricsEpoch`]'s
-/// job — that one *must* re-shape, and its fingerprint is what keeps a
-/// scale-factor change from being mistaken for it.
+/// Monotonic token bumped on any `Theme` mutation to trigger recoloring/re-shaping.
 #[derive(Resource, Debug, Default)]
 pub struct SurfaceThemeEpoch {
     epoch: u64,
@@ -193,7 +108,6 @@ impl SurfaceThemeEpoch {
     }
 }
 
-/// Bump [`SurfaceThemeEpoch`] whenever the theme resource is written.
 pub fn track_surface_theme_epoch(theme: Res<Theme>, mut epoch: ResMut<SurfaceThemeEpoch>) {
     if !theme.is_changed() {
         return;
@@ -202,99 +116,36 @@ pub fn track_surface_theme_epoch(theme: Res<Theme>, mut epoch: ResMut<SurfaceThe
     e.epoch = e.epoch.wrapping_add(1);
 }
 
-// ============================================================================
-// CACHE TYPES
-// ============================================================================
-
-/// Everything a shaped block depends on. Equality here is the whole
-/// re-shape rule table for slice 1.
+/// Cache key determining whether a block's shaping must be recomputed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShapeKey {
-    /// [`super::content::FormattedBlock::version`] — moves only when the
-    /// block's rendered text/color actually changed.
     pub content_version: u64,
-    /// Wrap width in logical px, as raw bits so the key can be `Eq`. Width is
-    /// derived, not authored, so bit equality is the right comparison: a
-    /// width that recomputed to the same float is the same layout.
     pub wrap_width_bits: u32,
-    /// Read from `GeomRow.collapsed`, which is captured at seed time and
-    /// **not** refreshed for a row the reconcile already knows — so a
-    /// collapse toggle does not move this field. It is kept in the key
-    /// because it is genuinely a shaping input, and because the toggle is
-    /// covered anyway: collapsing rewrites the block's formatted text
-    /// (the fold line, the error stub), which moves
-    /// `content_version`. Do not add a re-shape rule that relies on this
-    /// field alone without fixing the geometry seed first.
+    /// Captured at geometry seed time (not refreshed on existing rows); collapse
+    /// toggles still invalidate via `content_version`.
     pub collapsed: bool,
     pub indent_level: u32,
-    /// [`SurfaceMetricsEpoch::get`].
     pub metrics_epoch: u64,
-    /// [`SurfaceThemeEpoch::get`] — **but only for blocks that bake a theme
-    /// color into a vertex**: the drawn rich kinds
-    /// ([`super::content::RichKindInfo::is_drawn`]) and any block carrying
-    /// ANSI style spans. Zero for everything else.
-    ///
-    /// A diff band is `theme.diff_insert_bg` and a sparkline stroke is
-    /// `theme.sparkline_line_color`: colors that belong to the theme, not to
-    /// the block, and that are baked into vertices no recolor pass can find
-    /// (`recolor_block` knows about glyphs, and a band is not a glyph). So
-    /// for those kinds a theme swap genuinely invalidates the shaping. An
-    /// ANSI block is the same story from the other direction: its *glyphs*
-    /// retheme for free through the GPU style table, but its background quads
-    /// and its underlines are geometry with baked colors, and its inverse
-    /// spans are resolved CPU-side.
-    ///
-    /// It is zero for plain text on purpose, and that zero is load-bearing:
-    /// putting the theme epoch in every block's key would re-shape the whole
-    /// conversation on a theme swap, which is the full-document rebake this
-    /// rewrite exists to delete.
+    /// Non-zero only for blocks that bake theme colors into vertices (drawn rich
+    /// kinds and ANSI style spans); zero for plain/markdown text to avoid full
+    /// document re-shapes on theme swaps.
     pub baked_theme_epoch: u64,
     /// Physical pixels per logical pixel for ABC geometry; zero for other kinds.
     pub abc_raster_scale_bits: u32,
 }
 
-/// One chunk's shaped glyphs, in **chunk-local** coordinates: x from 0 at the
-/// block's text origin, y from 0 at the chunk's top.
-///
-/// Chunk-local is what makes the runs reusable — the extractor adds the
-/// block's document y and indent x at assembly time, so a block that moves
-/// (anything above it resized) costs nothing to re-place. The `Arc` is so
-/// extraction never deep-clones a large block's glyphs.
+/// One chunk's shaped glyphs and geometry in chunk-local coordinates.
 #[derive(Debug, Clone)]
 pub struct ShapedChunk {
-    /// Byte range within the block's text (see `chunk::chunk_ranges`).
     pub byte_range: Range<usize>,
     pub glyphs: Arc<Vec<PositionedGlyph>>,
-    /// Flat-colored triangles drawn **under** this chunk's glyphs: an ABC
-    /// staff, a diff's background bands and word washes, a sparkline plot,
-    /// an image placeholder rect ([`super::rich`]). Same chunk-local
-    /// coordinates as `glyphs`, same `Arc` for the same reason — assembly
-    /// hands the pointer to the render world.
-    ///
-    /// Empty for every text chunk, which is nearly all of them; the shared
-    /// [`empty_geometry`] allocation keeps that case from costing one `Arc`
-    /// per chunk.
+    /// Flat-colored geometry drawn under glyphs (ABC staff, diff bands, sparklines, ANSI bg/rules).
     pub geometry: Arc<Vec<GeometryVertex>>,
-    /// This chunk's layout height — the amount the next chunk stacks down by.
     pub height: f32,
-    /// The chunk is **complete**: `CHUNK_LINES` hard lines closed by a `\n`,
-    /// so appending to the end of the block can never change its bytes
-    /// ([`super::chunk::frozen_chunk_count`]). A streaming block's frozen
-    /// chunks are carried forward by `Arc` clone on every content bump — the
-    /// pointer, not the glyphs.
-    ///
-    /// Frozen is about *bytes*, not about the `Arc`: [`recolor_block`] will
-    /// still `make_mut` a frozen chunk, because repainting doesn't move a
-    /// glyph.
+    /// True for complete `CHUNK_LINES`-sized chunks whose bytes are immutable during streaming.
     pub frozen: bool,
 }
 
-/// The one empty geometry vector every text chunk shares.
-///
-/// `Arc<Vec<_>>` in the struct rather than `Option<Arc<Vec<_>>>` so the
-/// drawing side reads `if !chunk.geometry.is_empty()` symmetrically with the
-/// glyph check right above it; this keeps that symmetry from costing an
-/// allocation on the path that never has geometry.
 pub fn empty_geometry() -> Arc<Vec<GeometryVertex>> {
     static EMPTY: std::sync::OnceLock<Arc<Vec<GeometryVertex>>> = std::sync::OnceLock::new();
     EMPTY.get_or_init(|| Arc::new(Vec::new())).clone()
@@ -305,83 +156,25 @@ pub fn empty_geometry() -> Arc<Vec<GeometryVertex>> {
 pub struct ShapedBlock {
     pub key: ShapeKey,
     pub chunks: Vec<ShapedChunk>,
-    /// The row height the geometry measures: text height **plus** the border
-    /// padding above and below it — `content_height + pad_top + pad_bottom`.
+    /// Text height plus top/bottom border padding.
     pub height: f32,
-    /// Sum of the chunk heights — the text alone.
     pub text_height: f32,
-    /// Horizontal offset of the block's text origin within the surface:
-    /// indent + the border box's margin + its left padding
-    /// (`chrome::BlockLayout::text_x`). Baked at shape time so assembly needs
-    /// no theme access.
+    /// Horizontal offset within the surface (`chrome::BlockLayout::text_x`).
     pub x_offset: f32,
-    /// Vertical offset of the text within the block's row — the border's top
-    /// padding (`chrome::BlockLayout::text_y`).
+    /// Vertical offset within the block row (`chrome::BlockLayout::text_y`).
     pub y_offset: f32,
-    /// Total glyphs held here — the input to the memory budget
-    /// ([`SHAPE_CACHE_MAX_GLYPHS`]).
     pub glyph_count: usize,
-    /// [`ShapedBlockCache::tick`] at the last pass that wanted this block —
-    /// the LRU input. Stamped for every band row the shape pass visits,
-    /// whether or not it re-shaped, which is what makes "least recently
-    /// wanted" and "least recently drawable" the same ordering.
     pub last_used: u64,
-    /// The base color these glyphs were painted with.
-    ///
-    /// Outside [`ShapeKey`] on purpose: color is not a shaping input, so a
-    /// theme swap (or a block going dim on exclusion) must be able to repaint
-    /// without re-shaping. [`shape_visible_blocks`] compares this against the
-    /// formatted block's current color and takes [`recolor_block`] when it
-    /// can.
     pub color: Color,
-    /// Byte length of the text these chunks were shaped from — the monotonic
-    /// guard on the incremental-tail path.
     pub text_len: usize,
-    /// This shaping was produced while the block was `Running`.
-    ///
-    /// It is what licenses [`incremental_prefix`]: a streaming block's text is
-    /// append-only, so a chunk that was complete when it was shaped is still the
-    /// same bytes now. A `Done` block's text can be *edited*, where equal byte
-    /// ranges say nothing about equal bytes — so an edit to a settled block
-    /// always re-shapes whole. The flag survives one frame past the end of the
-    /// stream, which is exactly the final Running→Done reconcile the plan
-    /// calls for.
+    /// Shaped while `Running`; licenses incremental tail shaping on append.
     pub streaming: bool,
-    /// The block's fieldset captions, shaped and
-    /// shared ([`super::labels`]).
-    ///
-    /// # Why they live here and not in a cache of their own
-    ///
-    /// Labels are *glyphs*, so they ride the glyph buffer and a change to one
-    /// must reach the GPU the way any other glyph change does — through
-    /// `ShapedBlockCache::generation`, which `WindowKey` already folds in. Two
-    /// alternatives were rejected:
-    ///
-    /// - **A generation on `BlockChromeCache`.** That cache is rebuilt from
-    ///   the *content band* every frame, so its membership churns with the
-    ///   scroll: putting its generation in `WindowKey` would re-upload the
-    ///   whole window's glyphs on every frame of a drag, which is precisely
-    ///   the cost this rewrite exists to delete. This cache does not churn —
-    ///   it is written on a real re-shape and evicted on an LRU budget.
-    /// - **Folding the label text into [`ShapeKey`].** A tool call finishing
-    ///   would then re-shape its entire body to drop the word "running".
-    ///
-    /// So the shape pass compares the label runs itself
-    /// ([`super::labels::BlockLabels::same_runs`]) and calls
-    /// [`ShapedBlockCache::touch`] when they moved — the same in-place
-    /// mutation path a recolor takes.
-    ///
-    /// **Focus is deliberately not an input.** These are shaped from the
-    /// *unfocused* border style (`chrome::BlockChrome::style`), so moving the
-    /// j/k focus ring recolors the stroke and leaves the captions alone. The
-    /// alternative — re-shaping every label in the focus color — would put
-    /// focus back on the glyph path and re-upload a screenful of glyphs per
-    /// keystroke.
+    /// Fieldset captions shaped from the unfocused border style (kept here so
+    /// label updates ride `ShapedBlockCache::generation` into `WindowKey`).
     pub labels: super::labels::BlockLabels,
 }
 
 impl ShapedBlock {
-    /// Leading chunks whose bytes are settled — see [`ShapedChunk::frozen`].
     fn frozen_chunks(&self) -> usize {
         self.chunks.iter().take_while(|c| c.frozen).count()
     }
@@ -391,23 +184,10 @@ impl ShapedBlock {
 #[derive(Resource, Debug, Default)]
 pub struct ShapedBlockCache {
     blocks: HashMap<BlockId, ShapedBlock>,
-    /// Incremented once per [`shape_visible_blocks`] pass; stamped onto every
-    /// block the pass wanted.
     tick: u64,
-    /// Running sum of `blocks[_].glyph_count`.
-    ///
-    /// Maintained by [`Self::insert`] / [`Self::remove`] rather than summed on
-    /// demand, because the eviction check reads it **every frame** and the
-    /// whole point of the budget is that a cache big enough to need it is also
-    /// big enough that walking it per frame is a cost of its own.
     total_glyphs: usize,
-    /// Bumped on every mutation a drawn frame could differ by: insert,
-    /// removal, an in-place recolor, a placement refresh. This is how a cache
-    /// change REACHES THE GPU — `WindowKey` folds it in, so the window
-    /// re-assembles and re-uploads even when nothing else moved. Without it, a
-    /// recolor (a tool call finishing amber→fg), an async landing whose
-    /// height matched its estimate, or a padding-only placement shift would
-    /// mutate the cache and never repaint (found by review, 2026-08-18).
+    /// Bumped on any visible mutation (insert, remove, recolor, placement shift)
+    /// so `WindowKey` triggers re-assembly and GPU upload.
     generation: u64,
 }
 
@@ -420,26 +200,18 @@ impl ShapedBlockCache {
         self.blocks.len()
     }
 
-    /// Total glyphs held across every cached block — what eviction budgets
-    /// against, and what diagnostics report.
     pub fn total_glyphs(&self) -> usize {
         self.total_glyphs
     }
 
-    /// See the field doc on [`Self::generation`] — a `WindowKey` input.
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
-    /// Record an in-place mutation of an already-cached block (recolor,
-    /// placement refresh) so the window re-uploads it.
     fn touch(&mut self) {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    /// The one write path. Every insert goes through here so `total_glyphs`
-    /// can never drift from the map — a drift would either stall eviction
-    /// forever or evict a cache that fits.
     fn insert(&mut self, id: BlockId, block: ShapedBlock) {
         let added = block.glyph_count;
         if let Some(old) = self.blocks.insert(id, block) {
@@ -456,7 +228,6 @@ impl ShapedBlockCache {
         Some(old)
     }
 
-    /// Drop every block the predicate rejects, keeping the glyph total right.
     fn retain(&mut self, mut keep: impl FnMut(&BlockId) -> bool) {
         let mut freed = 0usize;
         self.blocks.retain(|id, block| {
@@ -473,9 +244,6 @@ impl ShapedBlockCache {
         self.total_glyphs -= freed;
     }
 
-    /// Seed a shaped block directly. Test-only: the production writer is
-    /// [`shape_visible_blocks`], and `window`'s assembly tests need cache
-    /// contents without a font context or an atlas.
     #[cfg(test)]
     pub(crate) fn insert_for_test(&mut self, id: BlockId, block: ShapedBlock) {
         self.insert(id, block);
@@ -486,36 +254,18 @@ impl ShapedBlockCache {
 #[derive(Debug, Clone)]
 pub struct ShapedLabel {
     pub glyphs: Arc<Vec<PositionedGlyph>>,
-    /// Left edge of the label within the header row (from
-    /// `role_divider::compute_role_divider_layout`).
     pub x_offset: f32,
-    /// Top of the label within the header row — the label is vertically
-    /// centered on the divider line.
     pub y_offset: f32,
     pub width: f32,
 }
 
-/// Shaped USER/ASSISTANT/… labels, keyed by `(role, metrics_epoch)`.
-///
-/// Tiny and shared: one entry per role, not per header row. Theme *colors* are
-/// baked into the glyphs here, and rather than widen the key with a theme
-/// epoch — which would ripple a parameter through `assemble_runs` and
-/// `collect_chrome_instances` for five entries — the whole map is dropped when
-/// the theme moves ([`Self::sync_theme`]). Five re-layouts on a theme swap is
-/// not a cost worth designing around.
-///
-/// The map is keyed on [`role_index`] rather than `Role` itself: `Role` is a
-/// wire type in `kaijutsu-types` and does not derive `Hash`, and teaching a
-/// protocol type a trait for one app-side cache is the wrong direction of
-/// dependency.
+/// Shaped USER/ASSISTANT/... labels keyed by `(role_index, metrics_epoch)`.
 #[derive(Resource, Debug, Default)]
 pub struct HeaderLabelCache {
     labels: HashMap<(u8, u64), ShapedLabel>,
     theme_epoch: u64,
 }
 
-/// Dense index for a `Role`, for use as a hash key. Exhaustive on purpose —
-/// a new role must be given an index here rather than silently colliding.
 fn role_index(role: Role) -> u8 {
     match role {
         Role::User => 0,
@@ -536,9 +286,6 @@ impl HeaderLabelCache {
         self.labels.len()
     }
 
-    /// Drop every cached label when the theme moves, so the next pass
-    /// re-shapes them in the new colors. Returns whether anything was
-    /// dropped.
     pub fn sync_theme(&mut self, theme_epoch: u64) -> bool {
         if self.theme_epoch == theme_epoch {
             return false;
@@ -549,34 +296,18 @@ impl HeaderLabelCache {
         had
     }
 
-    /// Seed a shaped label directly — test-only, same reasoning as
-    /// [`ShapedBlockCache::insert_for_test`].
     #[cfg(test)]
     pub(crate) fn insert_for_test(&mut self, role: Role, metrics_epoch: u64, label: ShapedLabel) {
         self.labels.insert((role_index(role), metrics_epoch), label);
     }
 }
 
-// ============================================================================
-// SHAPING
-// ============================================================================
-
-/// The column width available to a block, indent removed.
-///
-/// Derived the same way `sync_conversation_geometry` derives its estimate
-/// columns (`geometry.rs:591-598`): the conversation container's
-/// **content-box width in logical px**, so every unit in this model — row
-/// heights, scroll offsets, wrap widths — comes from one source. Indent
-/// comes off the top.
-///
-/// This is the *column*, not the wrap width: a bordered block also loses its
-/// glow margin and its padding, which `super::chrome::surface_block_layout`
-/// takes off on top of this.
+/// Column width available to a block after removing indent (border padding is
+/// subtracted separately by `super::chrome::surface_block_layout`).
 pub fn surface_wrap_width(container_width: f32, indent_level: u32, indent_width: f32) -> f32 {
     (container_width - indent_level as f32 * indent_width).max(1.0)
 }
 
-/// The block-text style used for a block's plain text.
 pub fn block_text_style(text_metrics: &TextMetrics, brush: Brush) -> VelloTextStyle {
     VelloTextStyle {
         brush,
@@ -590,13 +321,7 @@ pub fn block_text_style(text_metrics: &TextMetrics, brush: Brush) -> VelloTextSt
     }
 }
 
-/// What one shaping pass produced, main-thread effects still owed.
-///
-/// The atlas and [`FontDataMap`] are main-world resources a task cannot
-/// touch, so shaping hands back what it *would* have written into them:
-/// `glyph_keys` to replay through [`MsdfAtlas::request`], and `fonts` to
-/// replay through [`FontDataMap::register`]. Skipping either yields a cache
-/// full of glyphs the atlas can never fill.
+/// Shaping result carrying deferred atlas/font registrations for the main thread.
 #[derive(Debug, Default)]
 pub struct ShapeOutput {
     pub chunks: Vec<ShapedChunk>,
@@ -621,11 +346,7 @@ impl ShapeOutput {
     }
 }
 
-/// Shape one chunk of a block's text into chunk-local glyphs.
-///
-/// Pure: no atlas, no font map, no ECS — so it runs identically on the main
-/// thread and on `AsyncComputeTaskPool` (the parley context is per-thread,
-/// `text/shaping/context.rs`).
+/// Shapes one chunk of a block's text into chunk-local glyphs (pure, thread-safe).
 #[allow(clippy::too_many_arguments)]
 pub fn shape_chunk(
     font: &VelloFont,
@@ -639,18 +360,10 @@ pub fn shape_chunk(
     out: &mut ShapeOutput,
 ) {
     let chunk_text = chunk_shaping_text(text, &range);
-    // Spans clip to the bytes actually shaped — the chunk minus its trailing
-    // hard break — so a span on that break alone clips to nothing rather than
-    // reaching parley as a range past the end of `chunk_text`.
+    // Clip spans to the bytes actually shaped (excluding trailing hard break).
     let shaped = chunk_shaping_range(text, &range);
     let chunk_styled = slice_styled_spans(style_spans, shaped.clone());
 
-    // Three shaping currencies, cheapest first. The plain path skips parley's
-    // run splitting entirely and is what nearly every chunk takes; the
-    // `SpanBrush` path colors a span starting mid-run (markdown, diff); the
-    // ANSI path does that *and* carries the style-table index and MSDF weight
-    // through the brush, which is the only way two spans that differ solely in
-    // bold survive as two runs.
     let (glyphs, keys, layout_height, geometry) = if !chunk_styled.is_empty() {
         let layout = font.layout_styled(
             chunk_text,
@@ -700,24 +413,11 @@ pub fn shape_chunk(
     });
 }
 
-/// Underline / strikethrough stroke width as a fraction of the font size,
-/// floored at one logical pixel so a decoration never thins to nothing.
 const DECORATION_THICKNESS: f32 = 0.06;
-
-/// Where a strikethrough sits, as a fraction of the line's ascent above the
-/// baseline — roughly half the x-height for the text faces the surface ships.
-/// Parley reports ascent per line but not x-height, and a metrics lookup for
-/// one horizontal rule is more machinery than the approximation costs.
 const STRIKETHROUGH_ASCENT_FRACTION: f32 = 0.30;
 
-/// The non-glyph half of an ANSI chunk: background quads, underlines and
-/// strikethroughs, in chunk-local coordinates and in draw order (fills first,
-/// so a decoration is never buried under the next span's background).
-///
-/// Colors here are **baked into vertices** — there is no style table for a
-/// quad to read — which is why an ANSI-spanned block carries the theme epoch
-/// in its [`ShapeKey`]. Getting that wrong is invisible until a retheme leaves
-/// the backgrounds behind.
+/// Builds ANSI background quads, underlines, and strikethroughs in chunk-local space.
+/// Colors are baked into vertices, so ANSI blocks include theme epoch in `ShapeKey`.
 fn ansi_geometry(
     layout: &parley::Layout<StyledBrush>,
     spans: &[StyledSpan],
@@ -838,44 +538,11 @@ pub(crate) fn collect_fonts<B: parley::Brush>(
     }
 }
 
-// ============================================================================
-// INCREMENTAL TAIL
-// ============================================================================
-
-/// How many of `existing`'s chunks a new shaping of `text` can inherit
-/// verbatim, or `None` if the block has to be re-shaped whole.
+/// Returns how many leading frozen chunks `existing` can reuse for `text`, or
+/// `None` if the block must be re-shaped whole.
 ///
-/// This is the streaming fast path's whole decision, and it is deliberately
-/// conservative — every clause below rules out a way the cached glyphs could
-/// describe different bytes than the ones on screen:
-///
-/// - **`existing.streaming`.** The cached shaping was made while the block was
-///   `Running`, so the only edit that can have happened since is an append
-///   (kaijutsu streams by `push_str`; there is no text CRDT and no in-place
-///   mutation of a running block). A settled block's text can be *edited*,
-///   and then equal byte ranges say nothing about equal bytes.
-/// - **Nothing but the content version moved.** Wrap width, indent, collapse
-///   and the metrics epoch all change the line grid, and a frozen chunk's
-///   glyphs are only valid for the grid they were laid out in.
-/// - **The text did not shrink**, and the frozen ranges still tile the same
-///   bytes. A truncation or a regenerate mid-stream fails this and takes the
-///   whole path.
-/// - **The color did not move.** Frozen chunks carry their colors baked into
-///   the glyphs, so inheriting them under a new palette would leave the head
-///   of a streaming block in the old theme while its tail arrived in the new
-///   one. A span-free block never reaches here for a color change (it is
-///   repainted in place instead).
-/// - **The block is not spanned.** Byte-identical frozen ranges do NOT prove
-///   a spanned block's *rendering* is unchanged: markdown re-interprets the
-///   whole text on every append, and an append can recolor bytes that are
-///   already frozen — stream `"Title\n"`, then append `"==="`, and the
-///   frozen line retroactively becomes a heading; an `md_*`-token-only theme
-///   change moves span brushes while the base color (the clause above) holds
-///   still. Bytes + base color are a proof only for span-free text, so a
-///   spanned block always re-shapes whole (found by review, 2026-08-18).
-///
-/// Returns the number of leading chunks to keep — the caller re-shapes
-/// `ranges[n..]` and clones the first `n` `Arc`s by pointer.
+/// Spanned blocks always return `None` because appending (e.g. a setext heading
+/// underline) or theme token changes can alter spans on earlier frozen bytes.
 pub fn incremental_prefix(
     existing: &ShapedBlock,
     key: &ShapeKey,
@@ -908,34 +575,12 @@ pub fn incremental_prefix(
     Some(n)
 }
 
-// ============================================================================
-// RECOLOR
-// ============================================================================
-
-/// Repaint a shaped block's glyphs without moving one of them.
-///
-/// The theme fast path: color is not a shaping property (the same fact
-/// `layout_bridge`'s `spanned_and_plain_layouts_position_glyphs_identically`
-/// pins), so a theme swap is a memory rewrite rather than a parley run.
-/// `Arc::make_mut` clones a chunk's glyphs only if the render world still
-/// holds the previous pointer — the frame after, it writes in place.
-///
-/// **Span-free blocks only, and that split is forced, not chosen.**
-/// [`PositionedGlyph`] carries no byte offset, so there is no way to map a
-/// re-derived span's byte range back onto the glyphs it colored: parley
-/// resolved that mapping during shaping and did not keep it. Carrying a byte
-/// index per glyph to enable it would cost every block memory to make one
-/// rare event cheaper for the minority of blocks that are spanned (markdown,
-/// diff). So a spanned block whose colors moved re-shapes instead — through
-/// the ordinary backlog, visible-first, which is what a content bump on it
-/// would do anyway. Callers must check `spans.is_empty()`; this function does
-/// not know about spans and would happily flatten them.
+/// Repaints a span-free block's glyphs in place via `Arc::make_mut` without
+/// re-shaping. Callers must ensure the block has no spans (`PositionedGlyph`
+/// carries no byte offset to remap span colors).
 pub fn recolor_block(block: &mut ShapedBlock, color: Color) {
     let rgba = color_to_rgba8(color);
     for chunk in &mut block.chunks {
-        // A chunk already in the target color keeps its `Arc` — worth the
-        // scan, because it is what keeps a repaint of an unchanged block from
-        // deep-cloning every glyph the render world is holding.
         if chunk.glyphs.iter().all(|g| g.color == rgba) {
             continue;
         }
@@ -946,30 +591,7 @@ pub fn recolor_block(block: &mut ShapedBlock, color: Color) {
     block.color = color;
 }
 
-// ============================================================================
-// EVICTION
-// ============================================================================
-
-/// Choose least-recently-used blocks to drop until the cache fits `budget`.
-///
-/// `candidates` are the *evictable* entries — `(id, glyph_count, last_used)`
-/// for blocks that are neither in the pinned window nor streaming — and
-/// `total` is the whole cache's glyph count, pinned blocks included. Pinned
-/// glyphs therefore count against the budget without ever being freed, which
-/// is the honest arithmetic: if the pinned window alone exceeds the budget,
-/// this evicts everything it may and stops, rather than pretending it
-/// succeeded or evicting something that is on screen.
-///
-/// Ties on `last_used` fall to `sort_by_key`'s stable order; there is nothing
-/// to prefer between two blocks last wanted on the same pass.
-/// Which cached blocks eviction is even allowed to consider.
-///
-/// Two pins, and they are different kinds of promise. A block in `pinned` is
-/// close enough to the viewport that dropping it would cost a re-shape the
-/// user might see. A **streaming** block is pinned wherever it sits, because
-/// its frozen chunks are the thing the incremental tail is built on — evicting
-/// one turns the next tick's one-chunk update into a whole-block re-shape, and
-/// then the tick after that, for as long as the stream runs.
+/// Evictable `(id, glyph_count, last_used)` entries, excluding pinned and streaming blocks.
 pub fn eviction_candidates(
     shaped: &ShapedBlockCache,
     pinned: &HashSet<BlockId>,
@@ -1004,15 +626,6 @@ pub fn plan_evictions(
     evicted
 }
 
-// ============================================================================
-// BACKLOG SHAPING (OFF-THREAD)
-// ============================================================================
-
-/// Everything one backlog shaping task needs, snapshotted on the main thread.
-///
-/// Owned, not borrowed, all the way down: the task outlives the system that
-/// spawned it, and the caches it read from are `Res` for the length of one
-/// system run. `VelloFont` is a family name, so cloning it is a `String`.
 #[derive(Clone)]
 pub struct ShapeJob {
     pub block: BlockId,
@@ -1020,29 +633,14 @@ pub struct ShapeJob {
     pub font: VelloFont,
     pub text: String,
     pub spans: Vec<SpanBrush>,
-    /// The block's ANSI spans, resolved for the current theme
-    /// (`text::ansi::resolve_style_spans`). Empty for everything that did not
-    /// come through an ingest transform, which is nearly every block.
     pub style_spans: Vec<StyledSpan>,
     pub style: VelloTextStyle,
     pub wrap_width: f32,
     pub chunk_lines: usize,
-    /// The color the glyphs will carry, kept so the landed block can answer
-    /// "do I need a recolor?" without re-deriving it from the brush.
     pub color: Color,
-    /// Where this block sits in the column at spawn time.
-    ///
-    /// Carried through the task so [`apply_shape_results`] can land a block
-    /// that is no longer in the shape band — its height has to reach the
-    /// geometry either way. A padding-only move (a ToolResult joining its
-    /// call) that happens while the task runs is not in [`ShapeKey`] and is
-    /// therefore not detected here; the shape pass refreshes placement for
-    /// every band row on the next frame, which is where that correction has
-    /// always come from.
     pub layout: BlockLayout,
 }
 
-/// One finished backlog shaping, waiting for the main thread.
 pub struct ShapedResult {
     pub block: BlockId,
     pub key: ShapeKey,
@@ -1052,8 +650,6 @@ pub struct ShapedResult {
     pub layout: BlockLayout,
 }
 
-/// Run one shaping job. Pure — the body of the spawned task, called directly
-/// by tests (which have no `AsyncComputeTaskPool`).
 pub fn run_shape_job(job: ShapeJob) -> ShapedResult {
     let output = shape_block(
         &job.font,
@@ -1074,14 +670,7 @@ pub fn run_shape_job(job: ShapeJob) -> ShapedResult {
     }
 }
 
-/// In-flight backlog shaping.
-///
-/// The `in_flight` map is both the duplicate-spawn guard and the staleness
-/// oracle, and it can be both because it holds exactly one key per block: the
-/// key of the **most recently spawned** task. A result whose key doesn't match
-/// the entry is superseded (a newer task, a sync re-shape, or an eviction has
-/// happened since) and is dropped — last-writer-wins, decided by what the main
-/// thread most recently asked for rather than by arrival order.
+/// Tracks in-flight backlog shaping tasks (last-writer-wins per `BlockId`).
 #[derive(Resource, Default)]
 pub struct ShapeTasks {
     tasks: Vec<Task<ShapedResult>>,
@@ -1102,21 +691,14 @@ impl ShapeTasks {
         self.in_flight.len()
     }
 
-    /// Is a task for exactly this `(block, key)` already running?
     pub fn is_pending(&self, block: &BlockId, key: &ShapeKey) -> bool {
         self.in_flight.get(block) == Some(key)
     }
 
-    /// Record a spawn. Overwrites any older key for the block, which is what
-    /// makes the older task's result stale on arrival.
     fn note_spawned(&mut self, block: BlockId, key: ShapeKey) {
         self.in_flight.insert(block, key);
     }
 
-    /// Should a landed result be applied? Clears the entry when it should.
-    ///
-    /// Separate from the task draining so the decision is testable without a
-    /// task pool — the same shape `generator.rs` uses for its retry budget.
     pub fn accept(&mut self, block: &BlockId, key: &ShapeKey) -> bool {
         if self.in_flight.get(block) != Some(key) {
             return false;
@@ -1125,15 +707,10 @@ impl ShapeTasks {
         true
     }
 
-    /// Forget any in-flight task for `block` — its result will be dropped on
-    /// arrival. Called when the main thread shapes the block itself, or drops
-    /// it from the cache.
     pub fn cancel(&mut self, block: &BlockId) {
         self.in_flight.remove(block);
     }
 
-    /// Spawn a job unless one for the same `(block, key)` is already running.
-    /// Returns whether a task was actually spawned.
     pub fn spawn(&mut self, job: ShapeJob) -> bool {
         if self.is_pending(&job.block, &job.key) {
             return false;
@@ -1145,7 +722,6 @@ impl ShapeTasks {
         true
     }
 
-    /// Take every finished task's result, leaving the rest running.
     fn drain_finished(&mut self) -> Vec<ShapedResult> {
         let mut done = Vec::new();
         self.tasks.retain_mut(|task| {
@@ -1160,32 +736,16 @@ impl ShapeTasks {
     }
 }
 
-/// Land finished backlog shapings into the cache.
-///
-/// Runs in [`super::SurfaceSet::Shape`] **before** [`shape_visible_blocks`],
-/// so a block whose backlog result arrives this frame is already in the cache
-/// when the shape pass looks at it — otherwise the pass would see a key
-/// mismatch and shape it a second time, synchronously, which is precisely the
-/// hitch the backlog exists to avoid.
-///
-/// Heights reach `ConversationGeometry` the ordinary way: the landed block's
-/// `height` differs from the row's, [`apply_shaped_measurements`] (next set)
-/// notices, and the anchor compensation it already performs covers async
-/// pop-in above the viewport exactly as it covers any other late measurement.
+/// Lands finished backlog shapings into [`ShapedBlockCache`]; runs before
+/// [`shape_visible_blocks`] so landed blocks don't re-shape synchronously.
 pub fn apply_shape_results(
     mut tasks: ResMut<ShapeTasks>,
     atlas: Option<ResMut<MsdfAtlas>>,
     font_data: Option<ResMut<FontDataMap>>,
     mut shaped: ResMut<ShapedBlockCache>,
 ) {
-    // Without an atlas there is nowhere to request the glyphs, and inserting
-    // the block anyway would stamp a matching `ShapeKey` on a run that can
-    // never be rasterized — the same trap `shape_visible_blocks` guards. The
-    // check comes **before** the drain on purpose: draining here would throw
-    // the results away while leaving their in-flight claims standing, and the
-    // block would then never be spawned for again. Leaving the tasks parked
-    // costs nothing — they are already finished — and they land intact on the
-    // first frame the render world is up.
+    // Wait until the render world initializes atlas/font_data before draining,
+    // so finished results aren't discarded with their in-flight claims left open.
     let (Some(mut atlas), Some(mut font_data)) = (atlas, font_data) else {
         return;
     };
@@ -1197,9 +757,6 @@ pub fn apply_shape_results(
 
     for result in finished {
         if !tasks.accept(&result.block, &result.key) {
-            // Superseded while it ran. Dropping it is the whole point of
-            // last-writer-wins: the cache already holds — or is about to hold
-            // — a shaping of newer text.
             continue;
         }
         result.output.apply_deferred(&mut atlas, &mut font_data);
@@ -1219,24 +776,14 @@ pub fn apply_shape_results(
                 last_used: tick,
                 color: result.color,
                 text_len: result.text_len,
-                // Backlog shaping is never used for a streaming block, so
-                // this shaping can never license the incremental tail path.
                 streaming: false,
-                // Captions are not shaped on the task thread (they need the
-                // atlas and the theme, neither of which crosses). The pass
-                // that runs immediately after this one fills them in on the
-                // same frame — this system is chained before
-                // `shape_visible_blocks` precisely so a landed block is
-                // complete before anything looks at it.
+                // Captions are shaped on the main thread in `shape_visible_blocks`.
                 labels: super::labels::BlockLabels::default(),
             },
         );
     }
 }
 
-/// The caches [`shape_visible_blocks`] reads and writes, bundled so the
-/// system stays under Bevy's parameter-tuple limit — and so the shape pass's
-/// working set is one thing with a name rather than five loose arguments.
 #[derive(bevy::ecs::system::SystemParam)]
 pub struct ShapeCaches<'w> {
     pub content: Res<'w, super::content::BlockContentCache>,
@@ -1247,31 +794,14 @@ pub struct ShapeCaches<'w> {
     pub tasks: ResMut<'w, ShapeTasks>,
 }
 
-/// The two epochs that invalidate shaped runs, bundled for the same reason.
 #[derive(bevy::ecs::system::SystemParam)]
 pub struct ShapeEpochs<'w> {
     pub metrics: Res<'w, SurfaceMetricsEpoch>,
     pub theme: Res<'w, SurfaceThemeEpoch>,
 }
 
-/// Shape the blocks (and role labels) inside the window band.
-///
-/// The pass is one walk of the shape band, and every row it visits takes
-/// exactly one of five outcomes:
-///
-/// 1. **Key matches, color matches** — stamp `last_used`, refresh placement,
-///    done. The common case, and it costs one comparison.
-/// 2. **Key matches, color moved** — [`recolor_block`] in place for a
-///    span-free block; a spanned one falls through to a re-shape.
-/// 3. **Streaming tail** — [`incremental_prefix`] says the frozen chunks
-///    still describe the same bytes, so only the open tail chunk re-shapes.
-///    Always synchronous: a `Running` block must never wait on a task, and
-///    one chunk is bounded work no matter how tall the block grew.
-/// 4. **Inside [`SYNC_SLACK_SCREENS`]** — full re-shape on the main thread,
-///    because an unshaped row this close to the viewport is a visible hole.
-/// 5. **Anything else in the band** — a [`ShapeJob`] queued for the backlog,
-///    nearest row first. The row keeps drawing its chrome and its reserved
-///    height until the result lands.
+/// Shapes blocks and role headers in [`SHAPE_SLACK_SCREENS`] around the viewport
+/// (sync within [`SYNC_SLACK_SCREENS`], streaming, or rich; backlog otherwise).
 #[allow(clippy::too_many_arguments)]
 pub fn shape_visible_blocks(
     entities: Res<EditorEntities>,
@@ -1297,10 +827,7 @@ pub fn shape_visible_blocks(
     let Some(font) = fonts.get(&font_handles.mono) else {
         return;
     };
-    // No atlas / no font map means the render world isn't up yet. Shaping
-    // anyway would fill the cache with glyphs nothing can ever rasterize and
-    // — worse — stamp a matching ShapeKey, so the block would never be
-    // reshaped once it could be. Wait a frame instead.
+    // Wait for atlas/font_data before stamping ShapeKeys that cannot be rasterized.
     let (Some(mut atlas), Some(mut font_data)) = (atlas, font_data) else {
         return;
     };
@@ -1311,9 +838,6 @@ pub fn shape_visible_blocks(
         .map(|c| crate::view::ui_rtt::logical_content_size(c).x)
         .filter(|w| *w > 1.0);
     let Some(container_width) = container_width else {
-        // Before the container is laid out there is no honest wrap width, and
-        // shaping at a guessed one would measure heights the next frame
-        // contradicts.
         return;
     };
     let raster_scale = surface_targets.iter()
@@ -1328,26 +852,16 @@ pub fn shape_visible_blocks(
     };
     let offset = scroll_state.offset;
     let band = geom.visible_rows(offset, vh, SHAPE_SLACK_SCREENS * vh);
-    // The rows close enough that not drawing them would show: shaping these
-    // is worth a frame hitch, shaping the rest is not.
     let sync_band = geom.visible_rows(offset, vh, SYNC_SLACK_SCREENS * vh);
     let metrics_epoch = epochs.metrics.get();
     let theme_epoch = epochs.theme.get();
 
-    // Role labels bake theme colors into their glyphs, and there are five of
-    // them — dropping the lot on a theme swap is cheaper than teaching every
-    // consumer a wider cache key.
     caches.headers.sync_theme(theme_epoch);
-    // Block captions bake colors the same way, and
-    // their advance widths move with `label_font_size` — so both epochs clear
-    // them. Dropped runs are re-shaped by the walk below, in the same pass.
     caches.labels.sync_epochs(metrics_epoch, theme_epoch);
 
     caches.shaped.tick = caches.shaped.tick.wrapping_add(1);
     let tick = caches.shaped.tick;
 
-    // Backlog candidates, paired with their distance from the viewport top so
-    // the nearest ones win the in-flight budget.
     let mut backlog: Vec<(f32, ShapeJob)> = Vec::new();
 
     for (i, row) in geom.rows()[band.clone()].iter().enumerate() {
@@ -1366,25 +880,13 @@ pub fn shape_visible_blocks(
             }
             RowKey::Block(id) => {
                 let Some(formatted) = caches.content.get(&id) else {
-                    // Content sync hasn't reached this row yet (it runs with a
-                    // wider band, so this is a first-frame ordering case, not
-                    // a hole). It will be here next frame.
                     continue;
                 };
-                // Chrome decides the wrap width: a bordered block's text is
-                // laid out inside its padding.
                 let layout =
                     caches
                         .chrome
                         .layout(&id, container_width, row.indent_level, theme.indent_width);
                 let wrap_width = layout.wrap_width;
-                // Captions, shaped from the block's
-                // *unfocused* border style and shared by `(text, color)`. This
-                // happens before the key comparison below because it is
-                // independent of it: a tool call that finishes changes its
-                // captions without changing a byte of its body, and a body
-                // that re-wraps changes no caption at all. See
-                // `ShapedBlock::labels` for why they live on the shaped block.
                 let label_spec = super::labels::block_label_spec(
                     caches.chrome.get(&id).and_then(|c| c.style.as_ref()),
                     formatted.border.excluded,
@@ -1404,10 +906,6 @@ pub fn shape_visible_blocks(
                         theme.label_font_size, &mut atlas, &mut font_data,
                     );
                 }
-                // A drawn rich kind bakes theme colors into vertices, and so
-                // does an ANSI-spanned block (its background quads and its
-                // underlines), so both take the theme epoch in their key and
-                // nobody else does — see `ShapeKey::baked_theme_epoch`.
                 let rich_drawn = formatted.rich.is_some_and(RichKindInfo::is_drawn);
                 let ansi_spanned = !formatted.style_spans.is_empty();
                 let key = ShapeKey {
@@ -1425,10 +923,6 @@ pub fn shape_visible_blocks(
                 };
                 let streaming = formatted.status == Status::Running;
                 let color = formatted.color;
-                // The two kinds of block that can't be repainted in place and
-                // can't inherit a frozen prefix: one because parley resolved
-                // its span→glyph mapping and threw it away, the other because
-                // its drawing is geometry a glyph recolor cannot reach.
                 let complex = !formatted.spans.is_empty() || rich_drawn || ansi_spanned;
 
                 let mut key_match_settled = false;
@@ -1436,13 +930,7 @@ pub fn shape_visible_blocks(
                     && existing.key == key
                 {
                     existing.last_used = tick;
-                    // Padding can move without the wrap width moving — a
-                    // ToolResult that joins the call above it loses half its
-                    // top padding, and nothing horizontal changes. Refresh the
-                    // placement every pass rather than adding a non-shaping
-                    // input to `ShapeKey` and re-shaping for it — but compare
-                    // first: an actual move (like a recolor below) must bump
-                    // the cache generation or the GPU never re-uploads it.
+                    // Padding can change (e.g. ToolResult joining its call) without moving wrap_width.
                     let height = layout.outer_height(existing.text_height);
                     let mut mutated = existing.x_offset != layout.text_x
                         || existing.y_offset != layout.text_y
@@ -1450,10 +938,6 @@ pub fn shape_visible_blocks(
                     existing.x_offset = layout.text_x;
                     existing.y_offset = layout.text_y;
                     existing.height = height;
-                    // A caption that appeared, vanished, or changed shade is
-                    // a glyph change like any other: it has to bump the
-                    // generation or the window never re-assembles and the
-                    // GPU keeps drawing "running" on a finished call.
                     if !existing.labels.same_runs(&labels) {
                         existing.labels = labels.clone();
                         mutated = true;
@@ -1464,19 +948,9 @@ pub fn shape_visible_blocks(
                             recolor_block(existing, color);
                             mutated = true;
                         }
-                        // The incremental-tail licence expires the moment the
-                        // block settles: from here on its text can be *edited*,
-                        // and equal byte ranges would no longer imply equal
-                        // bytes. Cleared only on this arm — the re-shape path
-                        // below still needs the old value to make the final
-                        // Running→Done reconcile incremental.
                         existing.streaming &= streaming;
                         key_match_settled = true;
                     }
-                    // Otherwise: a spanned or drawn block whose colors moved
-                    // cannot be repainted in place (see `recolor_block`, and
-                    // `complex` above); it re-shapes like any other content
-                    // change.
                     if mutated {
                         caches.shaped.touch();
                     }
@@ -1485,9 +959,6 @@ pub fn shape_visible_blocks(
                     continue;
                 }
 
-                // Can the streaming fast path carry most of this block
-                // forward? Only asked of a block that was shaped mid-stream,
-                // so `chunk_ranges` never runs for a settled one.
                 let inherit = match caches.shaped.get(&id) {
                     Some(existing) if existing.streaming => {
                         let ranges = chunk_ranges(&formatted.text, CHUNK_LINES);
@@ -1499,11 +970,6 @@ pub fn shape_visible_blocks(
 
                 let style = block_text_style(&text_metrics, bevy_color_to_brush(color));
 
-                // Everything close enough to see, everything streaming, and
-                // everything the tail path can finish cheaply stays on this
-                // thread. So does every drawn rich kind, which needs the
-                // atlas and the theme — neither of which crosses to a task.
-                // The rest becomes a job.
                 if !sync_band.contains(&row_index) && !streaming && !rich_drawn && inherit.is_none()
                 {
                     if !caches.tasks.is_pending(&id, &key) {
@@ -1527,14 +993,9 @@ pub fn shape_visible_blocks(
                     continue;
                 }
 
-                // Shaping it here supersedes anything in flight for it.
                 caches.tasks.cancel(&id);
 
                 let output = if rich_drawn {
-                    // Detection kept the payload; without it there is nothing
-                    // to draw and shaping the empty string would stamp a
-                    // matching key on an empty block. Skipping leaves the key
-                    // mismatched, so the next frame tries again.
                     let Some(kind) = formatted.rich_content.as_ref().map(|p| p.kind()) else {
                         continue;
                     };
@@ -1549,10 +1010,6 @@ pub fn shape_visible_blocks(
                 } else {
                     match inherit {
                     Some((n, ranges)) => {
-                        // Frozen chunks come across by `Arc` clone — the
-                        // pointer, not the glyphs. This is the whole win of
-                        // chunking: a 5000-line streamed block costs one chunk
-                        // of parley per tick, forever.
                         let inherited: Vec<ShapedChunk> =
                             caches.shaped.blocks[&id].chunks[..n].to_vec();
                         shape_tail(
@@ -1603,7 +1060,6 @@ pub fn shape_visible_blocks(
 
     spawn_backlog(&mut caches.tasks, backlog);
 
-    // Blocks the document dropped keep neither text nor glyphs.
     if caches.shaped.len() > caches.content.len() {
         let content = &caches.content;
         let tasks = &mut caches.tasks;
@@ -1620,12 +1076,6 @@ pub fn shape_visible_blocks(
     evict_shaped_blocks(&mut caches, geom, offset, vh);
 }
 
-/// Spawn the nearest backlog jobs, up to the in-flight cap.
-///
-/// Sorting by distance is what "visible-first" means with a bounded pool: a
-/// jump into the middle of a long document queues the whole band, and without
-/// an ordering the rows that land first would be whichever the map iterated
-/// first — reliably the wrong ones.
 fn spawn_backlog(tasks: &mut ShapeTasks, mut backlog: Vec<(f32, ShapeJob)>) {
     if backlog.is_empty() {
         return;
@@ -1640,11 +1090,6 @@ fn spawn_backlog(tasks: &mut ShapeTasks, mut backlog: Vec<(f32, ShapeJob)>) {
     }
 }
 
-/// Re-shape a streaming block's open tail, inheriting its frozen chunks.
-///
-/// `inherited` is the frozen prefix [`incremental_prefix`] approved, already
-/// `Arc`-cloned; `ranges` is the new chunk plan, whose first `inherited.len()`
-/// entries are byte-for-byte the ranges those chunks were shaped from.
 #[allow(clippy::too_many_arguments)]
 fn shape_tail(
     font: &VelloFont,
@@ -1681,18 +1126,7 @@ fn shape_tail(
     out
 }
 
-/// Drop least-recently-used shaped blocks until the cache fits its budget.
-///
-/// The pinned window is `DESPAWN_MARGIN_SCREENS` on each side, deliberately
-/// much wider than the shape band, so a block does not get evicted and
-/// re-shaped by scrolling one screen back and forth. Streaming blocks are
-/// pinned wherever
-/// they sit: evicting one would throw away the frozen chunks the incremental
-/// tail is built on, and the next tick would re-shape the whole thing.
-///
-/// An evicted row keeps its **measured height** in `ConversationGeometry` —
-/// rows outlive their glyphs there — so eviction never moves the document. The
-/// row re-shapes through the backlog when it comes back within a screen.
+/// Drops LRU blocks outside `DESPAWN_MARGIN_SCREENS` (and never streaming blocks).
 fn evict_shaped_blocks(
     caches: &mut ShapeCaches,
     geom: &ConversationGeometry,
@@ -1716,14 +1150,10 @@ fn evict_shaped_blocks(
     let total = caches.shaped.total_glyphs();
     for id in plan_evictions(&mut candidates, total, SHAPE_CACHE_MAX_GLYPHS) {
         caches.shaped.remove(&id);
-        // An in-flight result for an evicted block would re-insert it only to
-        // be evicted again next frame.
         caches.tasks.cancel(&id);
     }
 }
 
-/// Shape (once per role per metrics epoch) the USER/ASSISTANT/… label a role
-/// header draws.
 fn shape_role_label(
     font: &VelloFont,
     role: Role,
@@ -1790,21 +1220,8 @@ fn shape_role_label(
     );
 }
 
-// ============================================================================
-// MEASUREMENT + SCROLL ANCHORING
-// ============================================================================
-
-/// Apply a batch of row measurements and report the scroll anchor delta.
-///
-/// `anchor_delta` accumulates the height change of every row **fully above
-/// `viewport_top`**, compared against **pre-measure** offsets — the offsets
-/// the current scroll position was itself computed against. The predicate is
-/// `old_y + old_h <= viewport_top`, so a row whose bottom edge lands exactly
-/// on the viewport top counts as above: it is entirely out of sight, and its
-/// resize does move everything the user is looking at.
-///
-/// Offsets are recomputed once at the end, so every row in the batch is
-/// judged against the same pre-batch geometry regardless of order.
+/// Applies row measurements and returns the scroll anchor delta for rows fully
+/// above `viewport_top` against pre-measure offsets.
 pub fn apply_measurements(
     geom: &mut ConversationGeometry,
     measurements: &[(RowKey, f32, f32, u64)],
@@ -1825,7 +1242,6 @@ pub fn apply_measurements(
     anchor_delta
 }
 
-/// Pre-measure `(y_offset, height)` for a row, whichever kind it is.
 fn row_extent(geom: &ConversationGeometry, key: RowKey) -> Option<(f32, f32)> {
     match key {
         RowKey::Block(id) => geom.block_row(&id).map(|r| (r.y_offset, r.height)),
@@ -1833,22 +1249,8 @@ fn row_extent(geom: &ConversationGeometry, key: RowKey) -> Option<(f32, f32)> {
     }
 }
 
-/// Feed shaped heights into the geometry and anchor-compensate the scroll.
-///
-/// The surface path's owner of measurement (the legacy taffy readback is
-/// gone). It runs **after `smooth_scroll`** — see the module docs on
-/// `view::surface` for why the whole chain sits after the ease — so the
-/// `new_blocks_added` / `pending_scroll_anchor` / `content_height`
-/// bookkeeping it maintains is consumed by `smooth_scroll` on the NEXT
-/// frame, the same phase relationship the legacy PostUpdate readback had.
-///
-/// **Margins come from the geometry's own model**, not from a mirrored
-/// per-block computation: `reconcile` already decides them (block
-/// spacing, the zero gap that joins a ToolCall to its ToolResult, role-header
-/// spacing) from the theme, and re-deriving them here would be a second
-/// source of truth for the same number. So each measurement passes the row's
-/// current `margin_bottom` straight back through — `measure` treats an
-/// unchanged margin as unchanged.
+/// Feeds shaped block heights into `ConversationGeometry` and compensates
+/// scroll offset for rows resized above the viewport.
 pub fn apply_shaped_measurements(
     entities: Res<EditorEntities>,
     mut geometries: Query<&mut ConversationGeometry>,
@@ -1864,14 +1266,6 @@ pub fn apply_shaped_measurements(
         return;
     };
 
-    // Stamp `new_blocks_added` from the geometry itself: the surface path has
-    // no separate writer for this field, so without this the reveal-from-top
-    // anchor for tall new blocks was dead under `Surface` — a streamed block
-    // taller than the viewport snapped follow mode to its BOTTOM. A new
-    // last block row means new tail content this frame. The first
-    // observation (cold start / hydrate) only initializes the tracker; a
-    // false positive from tail exclusion is harmless — the anchor degrades
-    // to `min(max, anchor) == max`, exactly the no-anchor behavior.
     let tail_now = geom
         .rows()
         .iter()
@@ -1909,10 +1303,6 @@ pub fn apply_shaped_measurements(
                 ));
             }
             RowKey::Header(_) => {
-                // Role headers are a fixed-height row on this path: the label
-                // is drawn inside the height `reconcile` already reserved, so
-                // there is nothing to correct. Stamp it measured once so the
-                // model stops classifying it as an estimate.
                 if row.measured_version != 0 {
                     continue;
                 }
@@ -1927,8 +1317,6 @@ pub fn apply_shaped_measurements(
     }
 
     if measurements.is_empty() && !scroll_state.new_blocks_added {
-        // Nothing landed and nothing is waiting on the anchor — don't touch
-        // the scroll state's change detection.
         if (scroll_state.content_height - geom.content_height).abs() > 0.5 {
             scroll_state.content_height = geom.content_height;
         }
@@ -1937,9 +1325,6 @@ pub fn apply_shaped_measurements(
 
     let anchor_delta = apply_measurements(&mut geom, &measurements, scroll_state.offset);
 
-    // When new blocks were added this frame, record the pre-update content
-    // height as an anchor; `smooth_scroll` uses `min(max, anchor)` so new
-    // content is revealed from its start rather than jumping to its bottom.
     if scroll_state.new_blocks_added {
         scroll_state.pending_scroll_anchor = Some(scroll_state.content_height);
         scroll_state.new_blocks_added = false;
@@ -1949,10 +1334,6 @@ pub fn apply_shaped_measurements(
         scroll_state.content_height = geom.content_height;
     }
 
-    // Anchor correction: keep the viewport visually pinned when content above
-    // it changed size. Follow mode is exempt — it re-clamps to the bottom
-    // every frame anyway, and correcting under it would fight the clamp
-    // during streaming.
     if anchor_delta.abs() > 0.5 && !scroll_state.following {
         scroll_state.offset = (scroll_state.offset + anchor_delta).max(0.0);
         scroll_state.target_offset = (scroll_state.target_offset + anchor_delta).max(0.0);
@@ -2056,10 +1437,7 @@ mod tests {
         }
     }
 
-    /// A styled span that covers only the newline closing a chunk must not
-    /// reach parley: the chunk is shaped without that byte, and parley asserts
-    /// on the empty style run a past-the-end range clamps to. The crash was
-    /// an ANSI background span on the newline ending a 64-line chunk.
+    /// A styled span covering only a chunk-closing newline must not reach parley.
     #[test]
     fn a_styled_span_on_a_chunk_boundary_newline_shapes_without_panicking() {
         let font = mono();
@@ -2104,10 +1482,6 @@ mod tests {
         }
     }
 
-    /// Every field of the key must be load-bearing: flipping any one of them
-    /// has to read as a mismatch, or a real re-shape trigger silently stops
-    /// firing. The matrix is the test — a field added to `ShapeKey` without a
-    /// line here is a field nobody checked.
     #[test]
     fn every_shape_key_field_forces_a_reshape() {
         let base = key();
@@ -2143,11 +1517,6 @@ mod tests {
 
     // ---- shaped heights --------------------------------------------------
 
-    /// A block's shaped height must be `lines * line_height` for unwrapped
-    /// text — the same shape the geometry estimator assumes, and the property
-    /// the whole prefix-sum model rests on. Pinned against the font's own
-    /// single-line height rather than a hardcoded number, because the line
-    /// height comes from the font's metrics at `TextMetrics::cell_font_size`.
     #[test]
     fn shaped_height_is_line_height_times_lines() {
         let font = mono();
@@ -2166,9 +1535,6 @@ mod tests {
         }
     }
 
-    /// The block height must be exactly the stack of its chunks, or the
-    /// extractor's per-chunk `doc_y` and the geometry's row height describe
-    /// different documents.
     #[test]
     fn block_height_is_the_sum_of_its_chunk_heights() {
         let font = mono();
@@ -2188,10 +1554,6 @@ mod tests {
         );
     }
 
-    /// Chunked shaping must place glyphs exactly where one whole-block layout
-    /// would — the same claim `chunk.rs` pins for the raw helpers, here
-    /// through the production `shape_block` path (chunk-local glyphs stacked
-    /// by chunk height).
     #[test]
     fn shape_block_stacks_chunks_where_a_whole_layout_would_put_them() {
         let font = mono();
@@ -2452,14 +1814,6 @@ mod tests {
             .join("\n")
     }
 
-    /// **The incremental tail's whole point.** Appending to a streaming block
-    /// must reuse its frozen chunks *by pointer* — not re-shape them, not even
-    /// copy them. `Arc::ptr_eq` is the assertion because that is exactly what
-    /// the render world sees: an unchanged pointer is an upload it can skip.
-    ///
-    /// And the result must still be the document: the stacked chunks have to
-    /// agree with a whole re-shape of the grown text, or the fast path is
-    /// drawing something the geometry never measured.
     #[test]
     fn a_tail_append_reuses_the_frozen_chunks_by_pointer() {
         let font = mono();
@@ -2525,10 +1879,6 @@ mod tests {
         }
     }
 
-    /// Appending repeatedly must keep freezing: after enough lines the second
-    /// chunk closes too, and from then on it is carried by pointer as well.
-    /// Without this the "cost per tick is one chunk" claim degrades to "one
-    /// chunk, and then everything after it".
     #[test]
     fn a_chunk_freezes_as_soon_as_it_fills() {
         let font = mono();
@@ -2574,9 +1924,6 @@ mod tests {
         );
     }
 
-    /// Every clause of the incremental gate must actually gate. A block that
-    /// slips through one of these reuses glyphs against different bytes, which
-    /// is the one failure mode of this design that is silent.
     #[test]
     fn the_incremental_gate_rejects_everything_it_should() {
         let font = mono();
@@ -3456,13 +2803,6 @@ mod tests {
         );
     }
 
-    /// An empty document must shape nothing and must not panic — the guard
-    /// on `geom.rows()[band.clone()]` for a zero-row geometry.
-    ///
-    /// Falsified by widening the slice to `geom.rows()[0..1]`: with zero
-    /// rows that is an out-of-bounds slice and the test goes from green to
-    /// a panic, confirming this test would catch a regression in the
-    /// empty-geometry guard.
     #[test]
     fn shaping_an_empty_document_touches_nothing_and_does_not_panic() {
         let mut app = shape_app();
@@ -3494,12 +2834,6 @@ mod tests {
         assert!(block.text_height > 0.0);
     }
 
-    /// A block many times taller than the viewport still shapes end to end
-    /// in one pass — there is no lazy "just the visible lines" path.
-    ///
-    /// Falsified by shaping only `&formatted.text[..formatted.text.len() /
-    /// 2]` at the reshape call site: the chunk tiling assertion catches the
-    /// truncation immediately.
     #[test]
     fn a_block_taller_than_the_viewport_is_still_fully_shaped() {
         let mut app = shape_app();
@@ -3521,14 +2855,6 @@ mod tests {
         );
     }
 
-    /// The shape band's own edges: rows the band covers get touched, rows it
-    /// doesn't are left alone. Every block is `Running` so the sync/backlog
-    /// split (a different boundary, covered separately below) never enters
-    /// the picture — this test is purely about [`SHAPE_SLACK_SCREENS`].
-    ///
-    /// Falsified by computing `band` from `SYNC_SLACK_SCREENS` instead of
-    /// `SHAPE_SLACK_SCREENS`: the band shrinks and rows this test expects
-    /// shaped are left untouched.
     #[test]
     fn only_rows_the_shape_band_actually_covers_get_touched() {
         let mut app = shape_app();
@@ -3568,15 +2894,6 @@ mod tests {
         }
     }
 
-    /// A row inside the shape band but outside [`SYNC_SLACK_SCREENS`] of the
-    /// viewport must queue on the backlog rather than shape on the main
-    /// thread. `bid(19)` sits at exactly that distance for this
-    /// offset/viewport pair (checked against `visible_rows` by hand: inside
-    /// `[800, 1400)`, outside `[900, 1300)`).
-    ///
-    /// Falsified by inverting `!sync_band.contains(&row_index)` to
-    /// `sync_band.contains(&row_index)`: the row then shapes synchronously
-    /// and the "not shaped" assertion fails.
     #[test]
     fn a_row_inside_the_shape_band_but_outside_sync_distance_goes_to_the_backlog() {
         bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
@@ -3611,15 +2928,6 @@ mod tests {
         );
     }
 
-    /// The generation-counter regression this module actually shipped once
-    /// (slice 3, deepseek review): a placement-only refresh (padding moved,
-    /// wrap width didn't) has to bump [`ShapedBlockCache::generation`] or
-    /// `WindowKey` never notices and the GPU keeps drawing the old rect.
-    ///
-    /// Falsified by deleting the `if mutated { caches.shaped.touch(); }`
-    /// call: the placement still lands (`y_offset` assertion still passes)
-    /// but the generation no longer moves, and this test catches exactly
-    /// that split.
     #[test]
     fn a_padding_only_placement_move_bumps_the_cache_generation() {
         let mut app = shape_app();
@@ -3665,12 +2973,6 @@ mod tests {
         );
     }
 
-    /// The negative control for the test above, and the opposite failure
-    /// mode: a pass over an unchanged block must NOT bump the generation
-    /// either, or every frame re-uploads a window that didn't change.
-    ///
-    /// Falsified by touching the cache unconditionally instead of only when
-    /// `mutated`: the generation moves every pass and this test goes red.
     #[test]
     fn two_identical_passes_leave_the_cache_generation_untouched() {
         let mut app = shape_app();
@@ -3688,15 +2990,6 @@ mod tests {
         assert_eq!(gen2, gen1, "an unchanged block must not bump the generation every pass");
     }
 
-    /// The recolor branch's own generation bookkeeping: a span-free block
-    /// whose color moved must repaint in place (not reshape) AND still bump
-    /// the generation, or a theme swap draws the old color until something
-    /// else happens to touch the cache.
-    ///
-    /// Falsified by dropping the `mutated = true;` inside the recolor arm
-    /// (keeping the `recolor_block` call itself): the glyphs still repaint
-    /// correctly, but the generation assertion catches the untracked
-    /// mutation.
     #[test]
     fn recoloring_a_span_free_block_through_the_pass_bumps_the_generation() {
         let mut app = shape_app();
@@ -3726,13 +3019,6 @@ mod tests {
         );
     }
 
-    /// The label branch's own generation bookkeeping: toggling exclusion
-    /// changes the exclusion caption without changing a byte of the
-    /// block's own text, and that has to bump the generation too.
-    ///
-    /// Falsified by dropping the `mutated = true;` inside the
-    /// `!existing.labels.same_runs(&labels)` arm: the caption still
-    /// updates, but untracked, and the generation assertion catches it.
     #[test]
     fn an_exclusion_caption_change_bumps_the_generation() {
         let mut app = shape_app();
@@ -3767,15 +3053,6 @@ mod tests {
         );
     }
 
-    /// The historical review-fix this module shipped with slice 3: a spanned
-    /// block's color move must NOT take the in-place recolor path (it would
-    /// flatten every span to one uniform color), it must fall through to a
-    /// full reshape that re-derives each span's own color.
-    ///
-    /// Falsified by relaxing the recolor guard from `existing.color == color
-    /// || !complex` to always allow recolor: the span's red survives the
-    /// base-color change in this test's expectation, but the perturbed code
-    /// paints every glyph blue, including the spanned ones.
     #[test]
     fn a_spanned_blocks_base_color_change_forces_a_reshape_that_keeps_its_span_colors() {
         let mut app = shape_app();
@@ -3812,15 +3089,6 @@ mod tests {
         assert_eq!(glyphs[3].color, redc, "the span's own color must survive the base-color change");
     }
 
-    /// The HiDPI trap CLAUDE.md warns about: `ComputedNode` is physical px,
-    /// so the wrap width fed to the shaper must come from
-    /// `logical_content_size`, not the raw node size, or a 2x display wraps
-    /// text at twice the width it should.
-    ///
-    /// Falsified by reading `c.size().x` (physical) instead of
-    /// `logical_content_size(c).x` at the container-width call site: the
-    /// wrap width jumps to the 1600-physical-px answer instead of the
-    /// 800-logical-px one this test expects.
     #[test]
     fn container_width_is_derived_from_logical_not_physical_pixels() {
         let mut app = shape_app();
@@ -3842,12 +3110,6 @@ mod tests {
         );
     }
 
-    /// A block the document dropped must not linger in the shaped cache —
-    /// the `shaped.len() > content.len()` retain pass at the end of the
-    /// function.
-    ///
-    /// Falsified by deleting that retain block: the dropped block's glyphs
-    /// (and its claim on the glyph budget) never get freed.
     #[test]
     fn a_block_the_document_drops_is_evicted_from_the_shaped_cache_next_pass() {
         let mut app = shape_app();
@@ -3874,14 +3136,6 @@ mod tests {
         );
     }
 
-    /// The reuse half of the cache/reuse accounting: a pass over an
-    /// unchanged block must not reshape it — the render world is still
-    /// holding these `Arc`s, and a silent reshape would orphan them for no
-    /// visible change.
-    ///
-    /// Falsified by forcing the key-match branch to never fire (`&&
-    /// existing.key == key` becomes `&& false`): the block reshapes every
-    /// pass and the `Arc::ptr_eq` checks fail.
     #[test]
     fn an_unchanged_block_keeps_its_glyph_allocation_across_passes() {
         let mut app = shape_app();

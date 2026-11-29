@@ -1,21 +1,8 @@
-//! MSDF-drawn dock bars (North + South) — no vello.
+//! MSDF-drawn dock bars (North + South).
 //!
-//! Each dock is a single Bevy entity with `MsdfBlockGlyphs` + `UiRttTexture` +
-//! `ImageNode` (the same generic MSDF extract/render pass block cells and
-//! role headers use — `view::block_render::{extract_msdf_blocks,
-//! render_msdf_block_textures}` — since neither is gated on `BlockCell`).
-//! Text collects glyphs into `MsdfBlockGlyphs`; the North dock's two
-//! sparklines are flat-colored triangles in `MsdfBlockGeometry`
-//! (`text::sparkline::build_sparkline_vertices`), drawn into the same dock
-//! texture — they used to be per-piece UI-node children, which respawned
-//! after layout on every data tick and blanked for a frame (the HUD
-//! flicker).
-//!
-//! `DockState` resource holds all widget data. Data-gathering systems write to
-//! `DockState` fields; render systems read `DockState` + `ComputedNode` and
-//! rebuild the glyph + geometry buffers each frame the data changes — both
-//! ride `MsdfBlockGlyphs.version` (fill both, bump once; see
-//! `MsdfBlockGeometry`'s doc comment).
+//! Each dock entity holds `MsdfBlockGlyphs` + `UiRttTexture` + `ImageNode` and
+//! renders via the shared MSDF pass. Data-gathering systems write to `DockState`;
+//! render systems rebuild glyphs and sparkline geometry on change.
 
 use std::collections::VecDeque;
 
@@ -65,10 +52,6 @@ use crate::text::{ShapingFonts, bevy_color_to_brush};
 use crate::connection::drift::DriftState;
 use crate::ui::theme::Theme;
 
-// ============================================================================
-// TYPES
-// ============================================================================
-
 /// A single text item to draw in a dock.
 #[derive(Debug, Clone)]
 pub struct DockText {
@@ -94,18 +77,10 @@ pub struct ContextsState {
     pub notification: Option<(String, String)>, // (source_ctx, preview)
 }
 
-/// The active context's performer, for the North dock's conversation header:
-/// a small identity-colored mark beside the performer's name.
-///
-/// Empty ([`PerformerBadge::default`]) means there is nothing to show — the
-/// screen is not the conversation, or the active context records no performer.
-/// The model and the context label are different facts and are never
-/// substituted: an unrecorded performer gets no mark and no name.
+/// Active context's performer mark and name for the North dock header.
 #[derive(Debug, Clone)]
 pub struct PerformerBadge {
-    /// The performer's name, drawn in the dock's neutral text color.
     pub name: String,
-    /// The mark's identity color; `Color::NONE` when `name` is empty.
     pub mark: Color,
 }
 
@@ -118,21 +93,15 @@ impl Default for PerformerBadge {
     }
 }
 
-/// All dock widget data — the single resource driving both dock renders.
+/// Resource driving both dock renders.
 #[derive(Resource)]
 pub struct DockState {
     // North dock
     pub title: DockText,
     pub event_pulse: DockText,
-    /// Ambient HUD signal for `GlobalErrorQueue` — context-free failures
-    /// (bad `theme.toml`, failed context creation, other RPC errors with no
-    /// conversation to attach to). Empty when the queue is empty; see
-    /// `update_global_errors_badge`.
+    /// Ambient HUD signal for `GlobalErrorQueue` (context-free RPC/config errors).
     pub global_errors: DockText,
     pub connection: DockText,
-    /// The active context's performer — the conversation header's identity
-    /// mark and name (see [`PerformerBadge`]). Empty whenever the screen is
-    /// not the conversation, or the active context records no performer.
     pub performer: PerformerBadge,
 
     // North dock sparklines
@@ -145,31 +114,13 @@ pub struct DockState {
     pub context_usage: DockText,
     pub agent_activity: DockText,
     pub block_activity: DockText,
-    /// Ambient visibility into `background_exec.rs`'s host-process registry
-    /// for the active context — "is anything backgrounded still running,
-    /// and how did the last one end". Empty text = nothing running and
-    /// nothing ever finished, same "hidden when idle" convention as
-    /// `block_activity`.
     pub background_jobs: DockText,
-    /// Who is around, at a glance: `2\u{25cf} 1\u{25d0}` — connections
-    /// observed, plus presence inferred from recent activity
-    /// (`connection::roster`). Ambient, not context-bound, so it survives
-    /// [`DockState::detached`]; empty unless the feed is genuinely fresh,
-    /// because a count is a claim and a stale one is worse than none. The
-    /// panel behind it (`ui::quick_context`) has the honest long form.
+    /// Roster presence summary (`<bound>● <recent>◐`); empty when disconnected or stale.
     pub presence: DockText,
     pub hints: DockText,
     pub contexts: ContextsState,
-    /// True while the active screen is a fleet/world view (`Room`) —
-    /// the HUD *detaches from the active context*: renders skip every
-    /// context-bound widget (model badge, block/agent activity, background
-    /// jobs, context badges, context usage, the activity sparkline) so the
-    /// footer carries only mode/hints and the genuinely ambient app signals.
-    /// The room's own furniture (switchboard embers, radiators, seats) is
-    /// the fleet-level display; a one-context cockpit readout under it was
-    /// contradictory (Amy, 2026-08-10). Editor/Diff stay attached — they are
-    /// surfaces *of* the active context. Data-gathering systems keep
-    /// running; only rendering is gated, so reattaching is instant.
+    /// True on fleet views (`Room`, `Heroic`, `Boards`) to skip rendering
+    /// context-bound widgets while keeping data-gathering running.
     pub detached: bool,
 }
 
@@ -262,21 +213,7 @@ pub struct NorthDock;
 #[reflect(Component)]
 pub struct SouthDock;
 
-// ============================================================================
-// TEXT + SPARKLINE DRAWING HELPERS
-// ============================================================================
-
-/// Collect MSDF glyphs for one run of dock text at `(x, y)`, appending them
-/// into `glyphs`, and return the advance width — same signature/contract as
-/// the vello-drawing function this replaces, so every call site below reads
-/// unchanged.
-///
-/// `y` is the top of the text area; `collect_msdf_glyphs`'s offset does the
-/// same job the old `Affine::translate((x, y))` transform did, since a glyph
-/// run's own `offset()`/`baseline()` are already relative to that top-left
-/// origin. Single-color text — no span brushes, `brush` is the fallback for
-/// every glyph — same as the conversation surface's gutter checkbox glyphs
-/// (`view::surface::chrome`).
+/// Collects MSDF glyphs for one run of dock text at `(x, y)` and returns advance width.
 pub(crate) fn collect_dock_text_glyphs(
     glyphs: &mut Vec<PositionedGlyph>,
     text: &str,
@@ -311,8 +248,6 @@ pub(crate) fn collect_dock_text_glyphs(
     layout.width() as f64
 }
 
-/// Measure text width without drawing. Pure Parley shaping — no vello, no
-/// MSDF; unchanged by the dock's move off vello.
 pub(crate) fn measure_text(text: &str, font_size: f32, font: &VelloFont) -> f64 {
     if text.is_empty() {
         return 0.0;
@@ -325,11 +260,6 @@ pub(crate) fn measure_text(text: &str, font_size: f32, font: &VelloFont) -> f64 
     layout.width() as f64
 }
 
-/// Append a dock sparkline at `(x, y)` as flat-colored triangles — drawn into
-/// the dock's own MSDF texture via `MsdfBlockGeometry`, in the same rebuild
-/// that collects the dock's glyphs, so the sparkline updates atomically with
-/// the text around it (no child entities, no layout round-trip, no
-/// one-frame blank).
 fn append_dock_sparkline(
     vertices: &mut Vec<GeometryVertex>,
     data: &SparklineData,
@@ -351,29 +281,15 @@ fn append_dock_sparkline(
     ));
 }
 
-// ============================================================================
-// PERFORMER HEADER
-// ============================================================================
-
-/// Size of the performer mark in logical px. Fixed: the mark is an identity
-/// chip, not a meter, so it never scales with the data it marks.
 pub(crate) const PERFORMER_MARK_SIZE: f64 = 8.0;
-/// Distance from the mark's right edge to the name's left edge.
 pub(crate) const PERFORMER_MARK_NAME_GAP: f64 = 6.0;
-/// Space between the title and the mark, and the clearance the badge needs
-/// before the right group.
 pub(crate) const PERFORMER_BADGE_GAP: f64 = 16.0;
-/// The name's font size — the same small class as the pulse and connection
-/// text.
 pub(crate) const PERFORMER_NAME_FONT_SIZE: f32 = 13.0;
 
-/// Identity saturation and lightness for the mark, in the UI lane. The hue
-/// rule is shared with every other identity color; the brightness is this
-/// lane's, and it stays below 1.0 so no mark can reach HDR and bloom.
+// UI-lane saturation/lightness (< 1.0 so the mark stays LDR).
 const PERFORMER_MARK_SATURATION: f32 = 0.55;
 const PERFORMER_MARK_LIGHTNESS: f32 = 0.62;
 
-/// The identity color of `name`'s mark, in the UI lane.
 pub(crate) fn performer_mark_color(name: &str) -> Color {
     Color::LinearRgba(crate::view::scene_palette::identity_color_linear(
         name,
@@ -382,12 +298,6 @@ pub(crate) fn performer_mark_color(name: &str) -> Color {
     ))
 }
 
-/// The badge for one frame, from what the data systems resolved.
-///
-/// `performer` is the active context's `ContextInfo::performer`: `None` when
-/// there is no active context, no entry for it, or the entry records nobody —
-/// all three mean "draw nothing". Pure, so the screen, missing-metadata and
-/// identity rules are testable without a running app.
 pub(crate) fn performer_badge(
     screen: crate::ui::screen::Screen,
     performer: Option<&str>,
@@ -406,22 +316,13 @@ pub(crate) fn performer_badge(
     }
 }
 
-/// Where the header badge sits, in logical px from the dock's left edge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PerformerBadgeLayout {
-    /// Left edge of the mark.
     pub mark_x: f64,
-    /// Left edge of the name.
     pub name_x: f64,
 }
 
-/// Place the badge after the title, or return `None` when it does not fit.
-///
-/// `title_right` is the title's right edge (left inset plus its advance) and
-/// `right_limit` is the right group's left edge. The badge is one unit — mark,
-/// gap, name — and it keeps one more gap of clearance before `right_limit`, so
-/// a tight header drops the badge whole rather than squeezing it or letting it
-/// run into the status text.
+/// Places the performer badge after `title_right`, returning `None` if it doesn't fit.
 pub(crate) fn performer_badge_layout(
     title_right: f64,
     name_width: f64,
@@ -435,11 +336,6 @@ pub(crate) fn performer_badge_layout(
     })
 }
 
-// ============================================================================
-// STARTUP SYSTEM
-// ============================================================================
-
-/// Spawn the two dock entities as children of TilingRoot.
 pub fn spawn_docks(
     mut commands: Commands,
     theme: Res<Theme>,
@@ -450,18 +346,8 @@ pub fn spawn_docks(
         return;
     };
 
-    // Both docks composite their RTT texture through a default
-    // BlockFxMaterial (no border, no glow — a pure texture draw) rather than
-    // the ImageNode: the texture content is premultiplied, and only the
-    // material's pipeline declares that blend state. The ImageNode stays as
-    // the handle slot resize_rtt_texture repoints, tinted fully transparent
-    // so the UI image pipeline (straight-alpha) never draws it.
-    // Stretch keeps the RTT's previous dimensions out of intrinsic layout
-    // measurement when the window shrinks.
-
-    // North dock — inserted at index 0 (before ContentArea). Carries
-    // `MsdfBlockGeometry` for its two sparklines (flat triangles in the same
-    // texture as the glyphs); the South dock is text-only and doesn't.
+    // Composite premultiplied RTT textures via BlockFxMaterial; ImageNode is kept
+    // transparent as a handle slot for resize_rtt_texture.
     let north = commands
         .spawn((
             NorthDock,
@@ -1145,9 +1031,6 @@ pub fn update_mode(
             }
             FocusArea::Conversation => (theme.mode_normal, &theme.mode_label_normal),
         },
-        // The editor / diff viewer own the viewport and draw their own vim
-        // mode on their own panels (docs/vi.md steps 4–5; the diff viewer's
-        // status strip) — the dock just stays coherent instead of guessing.
         Screen::Editor | Screen::Diff => (theme.mode_normal, &theme.mode_label_normal),
         // Detached screens: the slot names the place, not a mode.
         Screen::Room => (theme.accent, room_slot_label(room.zoomed)),
@@ -1171,13 +1054,6 @@ fn vim_mode_to_dock<'a>(vim_mode: &Option<String>, theme: &'a Theme) -> (Color, 
     }
 }
 
-/// Map a connection error string to a short, user-facing label.
-///
-/// We considered putting a structured kind on `ConnectionStatus::Error`
-/// instead of substring-matching, but the error already flows through
-/// thiserror Display impls we own (kaijutsu-client SshError) so the strings
-/// are stable. Substring detection here keeps the change localized; if more
-/// callers need this classification later, promote to an enum on the broadcast.
 pub(crate) fn classify_connection_error(msg: &str) -> Option<&'static str> {
     if msg.contains("SSH_AUTH_SOCK") {
         Some("\u{26a0} no SSH agent (set SSH_AUTH_SOCK)")
@@ -1241,26 +1117,6 @@ pub fn update_connection(
     }
 }
 
-/// Render text for the global-error badge — the ambient HUD signal for
-/// context-free failures (bad `theme.toml`, failed context creation, other
-/// RPC errors with no conversation to attach to). These never become
-/// conversation blocks because there's no context to attach them to, so
-/// without this badge they're log-only and invisible in the UI.
-///
-/// `GlobalErrorQueue` already auto-dismisses entries after 10s
-/// (`GlobalErrorQueue::gc`, driven from `update_connection_state`); this is
-/// pure display logic over whatever currently survives that GC — it never
-/// claims more than the queue holds, and returns `None` (nothing to show)
-/// once the queue is empty.
-///
-/// - empty queue -> `None`
-/// - one entry -> the operation + message, truncated to fit the dock
-/// - several -> a count plus the most recent message, so a burst doesn't
-///   just show a stale first error while newer ones silently pile up
-/// - `last_repeat_count > 1` -> a `(×N)` suffix, since `GlobalErrorQueue`
-///   collapses exact repeats into one entry rather than consuming new slots
-///   (a reconnect storm would otherwise read as a single, misleadingly
-///   unremarkable error).
 fn format_global_error_badge(
     count: usize,
     last_operation: &str,
@@ -1283,14 +1139,8 @@ fn format_global_error_badge(
     }
 }
 
-/// Update the global-error badge from `GlobalErrorQueue`.
-///
-/// No `is_changed()` gate: `GlobalErrorQueue::gc` (called every frame from
-/// `update_connection_state`) mutates the resource — and so bumps its
-/// change tick — whether or not it actually removed anything, so gating on
-/// `queue.is_changed()` would not skip any real work. Instead this only
-/// touches `DockState` when the *displayed* text actually differs, which is
-/// what gates the glyph rebuild in `render_north_dock`.
+/// Updates the global-error badge (gates on rendered text diff because
+/// `GlobalErrorQueue::gc` mutates change ticks every frame).
 pub fn update_global_errors_badge(
     queue: Res<crate::view::components::GlobalErrorQueue>,
     theme: Res<Theme>,
@@ -1701,7 +1551,6 @@ mod tests {
         assert_eq!(format_context_usage(Some(45_231), None), "45.2k");
     }
 
-    /// Both known — the fraction Amy asked for ("234k/1M").
     #[test]
     fn format_context_usage_known_window_shows_fraction() {
         assert_eq!(format_context_usage(Some(234_000), Some(1_000_000)), "234k/1M");
@@ -2116,14 +1965,7 @@ mod tests {
         assert_eq!(count_block_activity(&blocks, &Default::default()), (0, 1));
     }
 
-    // ------------------------------------------------------------------
-    // State-derivation proofs — these exercise the REAL join/recovery code
-    // path (docs/change-feed.md): `ContextMirror::apply_snapshot` for a
-    // hydrate, `ContextMirror::receive` for a steady-state delivery. No
-    // `ServerEvent::BlockStatusChanged` is ever constructed; the count is
-    // derived fresh from `mirror.blocks()` every time, proving it cannot
-    // drift from an accumulator that was never built.
-    // ------------------------------------------------------------------
+    // State-derivation tests using ContextMirror::apply_snapshot / receive.
 
     fn mirror_delivery(
         context_id: kaijutsu_types::ContextId,
@@ -2339,14 +2181,7 @@ pub fn update_contexts(
     }
 }
 
-/// The hints line with the waiting-ask marker in front: `!2 \u{2502} i: chat`
-/// for two asks pending anywhere in the kernel, and the line unchanged when
-/// none are (`connection::ledger`).
-///
-/// The marker is plain, not colored: a dock text run takes one brush
-/// (`collect_dock_text_glyphs`), so the count cannot be tinted without
-/// splitting the hints into a widget of its own. `!` is the TUI's own ask
-/// marker (`docs/tui.md`, "Asks").
+/// Prepends the `!N` pending-ask count to `hints` when non-zero.
 pub(crate) fn hints_with_asks(hints: &str, pending_asks: usize) -> String {
     if pending_asks == 0 {
         return hints.to_string();
@@ -2455,12 +2290,7 @@ pub fn update_hints(
         .as_deref()
         .or(notice.current(time.elapsed_secs_f64()));
 
-    // A pending Ctrl+A owns the footer while armed — this IS the prefix
-    // legend (docs/input.md): it appears exactly when you need it and
-    // vanishes with the pending state, so no separate `?` overlay. The
-    // working set only — sized to sit clear of the left badge cluster at
-    // normal window widths (n/p and `a` live in docs/input.md); a reminder,
-    // not the reference.
+    // Ctrl+A prefix legend replaces the hints line while armed.
     if prefix.armed() {
         let hints = "^A: 0-9 seat \u{2502} ^A last \u{2502} q close \u{2502} \
                      w well \u{2502} e spatial \u{2502} E panels \u{2502} ' switch \u{2502} A rename \u{2502} d detach \u{2502} h hold";
@@ -2507,26 +2337,10 @@ pub fn update_hints(
     }
 }
 
-/// How stale a roster read may be before the dock stops asserting a count:
-/// three poll intervals, so two missed polls are tolerated and a genuinely
-/// dead feed goes quiet.
 pub(crate) const PRESENCE_MAX_AGE: f64 =
     crate::connection::roster::ROSTER_POLL_INTERVAL * 3.0;
 
-/// The presence summary, or empty when there is nothing honest to say.
-///
-/// Only a *current* feed on a *live* connection produces a count. "Never
-/// fetched", "this kernel has no roster" and "the read failed" all render as
-/// nothing — and so does a `Fresh` picture nobody has refreshed lately,
-/// which is what a dropped connection looks like from here: the `RpcActor`
-/// resource goes away, `poll_roster_index` stops running, and no error reply
-/// ever arrives to move the state off `Fresh`. The connection flag catches
-/// that immediately and the age catches every other way the poll can go
-/// quiet.
-///
-/// Going silent is the only honest option for this widget specifically: a
-/// number in the dock is a claim, and there is no room beside it to qualify
-/// one. `Ctrl+A` peeks the panel, which does have room and names its state.
+/// Returns the roster presence summary, or empty when disconnected or stale.
 pub(crate) fn format_presence(
     feed: &crate::connection::roster::RosterFeed,
     connected: bool,
@@ -2552,15 +2366,7 @@ pub(crate) fn format_presence(
     out
 }
 
-/// Keep the dock's presence summary in step with the roster feed.
-///
-/// Unlike the other data-gathering systems this cannot be gated purely on
-/// change detection: the badge must expire on its own when nothing arrives
-/// (see [`format_presence`]), and "nothing arrived" is by definition not a
-/// change. A one-second tick drives the expiry — the threshold is
-/// [`PRESENCE_MAX_AGE`], so second granularity is ample — and `DockState` is
-/// still written only when the rendered text actually differs, so an idle
-/// frame never dirties it.
+/// Updates the presence summary on a 1s tick so stale feeds expire.
 pub fn update_presence_badge(
     feed: Res<crate::connection::roster::RosterFeed>,
     conn: Res<RpcConnectionState>,
@@ -2668,14 +2474,7 @@ pub fn update_model_badge(
     }
 }
 
-/// Resolve the active context's performer for the North dock's conversation
-/// header.
-///
-/// `ContextInfo::performer` is the only source: the model name and the context
-/// label are different facts and are never substituted. The badge is rewritten
-/// whenever the screen, the active context, or the context list changes, so a
-/// switch to a context without performer metadata clears the mark and name
-/// instead of leaving the previous identity on screen.
+/// Resolves the active context's performer for the North dock header.
 pub fn update_performer_badge(
     screen: Res<State<crate::ui::screen::Screen>>,
     drift_state: Res<DriftState>,
@@ -2711,12 +2510,6 @@ fn shorten_model_name(model: &str) -> String {
     m.to_string()
 }
 
-/// Update the context-usage badge — "how full is the active context",
-/// Amy's bottom-dock gauge ask. Reads the SAME kernel-derived numbers `kj
-/// context info --json` reports (`ContextInfo::context_window` /
-/// `context_used_tokens` / `context_used_pct`, decoded from the wire's
-/// honest sentinels by `kaijutsu-client::parse_context_info`) — display
-/// only, no interaction.
 pub fn update_context_usage_badge(
     drift_state: Res<DriftState>,
     doc_cache: Res<crate::cell::DocumentCache>,
@@ -2744,13 +2537,6 @@ pub fn update_context_usage_badge(
     }
 }
 
-/// Render text for the context-usage badge — never claims knowledge it
-/// doesn't have:
-/// - no usage yet (context never completed an LLM call) -> em-dash, same
-///   placeholder the model badge uses;
-/// - usage but no configured window for the model -> the raw token count
-///   alone, no fraction/percentage (there's nothing honest to divide by);
-/// - both known -> `used/window` in abbreviated form (e.g. `234k/1M`).
 fn format_context_usage(used_tokens: Option<u64>, window: Option<u64>) -> String {
     match (used_tokens, window) {
         (Some(used), Some(w)) => format!("{}/{}", format_token_count(used), format_token_count(w)),
@@ -2803,17 +2589,6 @@ pub(crate) enum BackgroundActivityLevel {
     Failed,
 }
 
-/// Format the background-jobs dock badge from a context's background-process
-/// ambient-state wire fields (`ContextInfo::background_*`, decoded from
-/// `ContextHandleInfo` @23-@27 by `kaijutsu_client::parse_context_info`) —
-/// display only, no interaction (killing a job stays a model-driven MCP
-/// tool call, not a dock click), same spirit as `format_context_usage`.
-///
-/// Precedence: a still-running process always wins over a past one's
-/// outcome — there IS something to watch right now. Only once nothing is
-/// running does the last-finished outcome surface. Nothing ever
-/// running/finished renders as empty text (`BackgroundActivityLevel::Idle`)
-/// — never a fabricated "0 running".
 pub(crate) fn format_background_activity(
     running_count: u32,
     oldest_running_started_at_unix_ms: Option<u64>,
@@ -2888,14 +2663,6 @@ fn format_elapsed_ms(ms: u64) -> String {
     }
 }
 
-/// Update the background-jobs badge — "is anything backgrounded still
-/// running, and how did the last one end" for the active context, Amy's ask
-/// for app visibility into `background_exec.rs`. Reads the SAME kernel-derived
-/// `ContextInfo.background_*` fields the context-usage badge reads its own
-/// fields from — display only, no interaction. Refreshes on the same
-/// ~5s `DriftState` poll cadence the model badge and context-usage badge
-/// already use (`ui/drift.rs::DRIFT_POLL_INTERVAL`) — the elapsed-time text
-/// is therefore accurate to within one poll interval, not per-frame.
 pub fn update_background_jobs(
     drift_state: Res<DriftState>,
     doc_cache: Res<crate::cell::DocumentCache>,
@@ -2939,66 +2706,18 @@ pub fn update_background_jobs(
     }
 }
 
-/// Cached running/failed counts for the BlockActivity widget, derived from
-/// document STATE rather than accumulated from the event stream.
-///
-/// An earlier version of this counted `ServerEvent::BlockStatusChanged`
-/// transitions incrementally (`running += 1` / `-= 1` as events arrived). A
-/// kaibo review found that accumulator drifts from what's actually on
-/// screen in three ways:
-///
-/// 1. `ContextJoined`'s initial sync and a post-lag `ContextResynced` both
-///    replace document state directly (`view/sync.rs` -> `DocumentCache::
-///    apply_sync`) and emit NO events — so joining a context that already
-///    has Running/Error blocks left the badge blank. Worse for `failed`
-///    than `running`: a stuck Running block eventually gets a correcting
-///    Done/Error event, but a terminal Error never emits again, so the
-///    badge would disagree with the screen for the rest of the session.
-/// 2. `BlockDeleted` / `BlockExcludedChanged` were never matched by the old
-///    event loop — excluding or deleting a failed block left the count
-///    stuck.
-/// 3. A broadcast-lag drop (`connection/actor_plugin.rs`) loses whatever
-///    transitions were in flight, and per (1) the resync that follows
-///    doesn't regenerate them — the counters never recover.
-///
-/// Deriving the counts fresh from `ContextMirror::blocks()` whenever the
-/// mirror's version or the open asks change keeps the counts current:
-/// there is no accumulator to drift out of sync with the document, because
-/// there is no accumulator.
+/// Cached running/failed counts derived directly from `ContextMirror::blocks()`
+/// so snapshot syncs, deletions, exclusions, and lag resyncs never drift.
 #[derive(Default)]
 pub(crate) struct BlockActivityState {
-    /// `(active context, that document's sync version)` at the last
-    /// recompute — the O(blocks) walk runs when the document or ledger changes.
     last_seen: Option<(kaijutsu_types::ContextId, u64)>,
-    /// Cached from the last recompute; read every frame for the sparkline
-    /// sample even on frames the gate above skips recomputation.
     running: u32,
     failed: u32,
     last_spark_sample: f64,
 }
 
-/// Count live Running/Error blocks in a document snapshot.
-///
-/// Excluded blocks are skipped for both counts: user exclusion (`docs`'
-/// remediate-a-poisoned-conversation flow — exclude, then fork) is the
-/// user's "I've dealt with this" gesture, so an excluded Error block should
-/// stop nagging the HUD even though it's still visible (dimmed) in the
-/// transcript. Deleted blocks never appear here at all — `ContextMirror`
-/// removes a deleted block from its list outright (`ContextChange::
-/// BlockDeleted`, docs/change-feed.md), so no explicit check is needed for
-/// those.
-///
-/// One failed tool call mints TWO blocks with `Status::Error`: the
-/// `ToolResult` itself, and a separate `BlockKind::Error` child
-/// (`parent_id` = the ToolResult) carrying structured diagnostics. Counting
-/// `Status::Error` blindly double-counts every tool failure ("36 failed"
-/// meaning 18 real failures). A `BlockKind::Error` child is skipped here
-/// when its parent is itself `Status::Error` and not excluded (the parent
-/// already contributed the count) — a stream error's parent is a `Text`
-/// turn, never `Status::Error`, so it is unaffected and still counts; a
-/// standalone `BlockKind::Error` with no error-status parent (parent
-/// excluded, missing, or simply not an error status) still counts too, so
-/// the failure it represents is never silently dropped.
+/// Counts non-excluded Running/Error blocks, deduplicating `BlockKind::Error`
+/// diagnostic children whose parent `ToolResult` is already `Status::Error`.
 fn count_block_activity(blocks: &[kaijutsu_types::BlockSnapshot], waiting_on: &std::collections::HashMap<kaijutsu_types::BlockId, String>) -> (u32, u32) {
     use kaijutsu_types::{BlockKind, Status};
 
@@ -3123,10 +2842,7 @@ impl Plugin for DockPlugin {
                     update_block_activity,
                     update_background_jobs,
                     update_presence_badge,
-                    // Conversation-only: the dock's ComputedNode/GlobalTransform
-                    // survive Visibility::Hidden, so without the gate a click
-                    // in the dock's footprint would switch contexts UNDER a
-                    // fullscreen scene (input-rework audit, 2026-07-16).
+                    // Gated to Conversation: ComputedNode survives Visibility::Hidden.
                     handle_dock_click
                         .run_if(in_state(crate::ui::screen::Screen::Conversation)),
                 ),

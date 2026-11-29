@@ -44,12 +44,8 @@ pub fn octagon_panel_width(apothem: f32) -> f32 {
 
 // ── Procedural-mesh vertex helpers ─────────────────────────────────────────────
 
-/// Sample a circular arc in the room floor (XZ) at `radius`, from angle `a0`
-/// to `a1` (radians, standard math convention: 0 = +X, +π/2 = +Z), `segments`
-/// spans → `segments + 1` points, all at height `y`. Concentric with the room
-/// center by construction, so an arc trace **bows around the center and never
-/// passes under it** (the open-center rule, `shell.md` "the floor is the
-/// wiring").
+/// Sample a floor-plane circular arc (XZ, `0 = +X`, `+pi/2 = +Z`) concentric
+/// with the room center so traces bow around the keepout zone.
 pub fn arc_points(radius: f32, a0: f32, a1: f32, segments: usize, y: f32) -> Vec<[f32; 3]> {
     let n = segments.max(1);
     (0..=n)
@@ -61,23 +57,8 @@ pub fn arc_points(radius: f32, a0: f32, a1: f32, segments: usize, y: f32) -> Vec
         .collect()
 }
 
-/// Expand a floor polyline into a flat ribbon of `width` (in the XZ plane):
-/// two vertices per input point offset ±half-width along the path's XZ
-/// normal, each carrying a UV — `uv.x` the CUMULATIVE ARCLENGTH fraction
-/// along the polyline (0 at the first point, 1 at the last), `uv.y` 0/1
-/// across the ribbon's width (matching the L/R vertex order below) — plus
-/// the triangle indices. Returns `(positions, uvs, indices)` — the Bevy
-/// `Mesh` wrapper adds up-normals and hands it to `Assets<Mesh>`. Degenerate
-/// input (< 2 points) yields empty buffers.
-///
-/// Arclength, not point INDEX, because a route's own sample density is wildly
-/// uneven: a straight radial run is two points, a bowed arc bend is a dozen
-/// (`route_points`' `arc_segments`). An index-based `t = i/(n-1)` would speed
-/// a `TraceGlowMaterial` traveling-wave crest (`shaders::TraceGlowMaterial`,
-/// mode 0) through the densely-sampled arc and crawl it through the sparse
-/// straight runs — arclength keeps the crest's world-space speed constant
-/// along the whole route regardless of how it was sampled (2026-07-10, the
-/// faint-moving-glow slice).
+/// Expand a floor polyline into a flat ribbon of `width` in XZ with cumulative-arclength
+/// `uv.x` (keeps traveling-wave speed uniform across sparse straights and dense bends).
 pub fn ribbon_vertices(points: &[[f32; 3]], width: f32) -> (Vec<[f32; 3]>, Vec<[f32; 2]>, Vec<u32>) {
     if points.len() < 2 {
         return (Vec::new(), Vec::new(), Vec::new());
@@ -119,21 +100,13 @@ pub fn ribbon_vertices(points: &[[f32; 3]], width: f32) -> (Vec<[f32; 3]>, Vec<[
     for i in 0..(n - 1) {
         let a = (i * 2) as u32;
         let (l0, r0, l1, r1) = (a, a + 1, a + 2, a + 3);
-        // CCW viewed from +Y, matching the injected up-normals — the old
-        // `[l0, r0, l1, …]` order wound clockwise, so the geometric normal
-        // faced −Y and only `unlit + cull_mode: None` hid it (issues.md
-        // ribbon-winding entry, shipped 2026-07-10).
+        // CCW viewed from +Y, matching injected up-normals.
         indices.extend_from_slice(&[l0, l1, r0, r0, l1, r1]);
     }
     (positions, uvs, indices)
 }
 
-/// Vault gradient: linear-rgba vertex colour for a dome vertex whose height
-/// fraction is `t` (0 = horizon rim, 1 = apex overhead). Apex is the darkest
-/// (calm darkness overhead); the rim lifts to a faint cool violet so the vault
-/// reads as an enclosing surface rather than void. All LDR — the dome never
-/// blooms (`shell.md` open question 4: no starfield, no firmament yet).
-/// **Amy-tunable.**
+/// Vault gradient: linear-rgba vertex colour from horizon rim (`t = 0`) to apex (`t = 1`).
 pub fn dome_color(t: f32) -> [f32; 4] {
     const RIM: [f32; 3] = [0.050, 0.048, 0.086];
     const APEX: [f32; 3] = [0.013, 0.017, 0.038];
@@ -159,17 +132,8 @@ pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// Deterministic pseudo-random unit float from an integer seed (a
-/// Murmur3-finalizer-style bit mix — no external RNG crate). The circuit
-/// board must render identically every run, so its keepout invariant is
-/// checkable in a unit test against the actual production seeds: the same
-/// `seed` always yields the same value, in `[0, 1)`.
-///
-/// The mix's top 24 bits become the mantissa: `(z >> 8) / 2^24` is exact in
-/// f32 and tops out at `(2^24 − 1)/2^24 < 1.0`. Dividing the full 32 bits by
-/// `2^32` instead looks equivalent but is NOT — for `z` near `u32::MAX` the
-/// f32 quotient rounds up to exactly 1.0, violating the half-open contract
-/// (kaibo review, 2026-07-10).
+/// Deterministic unit float in `[0, 1)` via Murmur3-style bit mix.
+/// Uses top 24 mantissa bits `(z >> 8) / 2^24` so values never round up to `1.0`.
 pub fn hash01(seed: u32) -> f32 {
     let mut z = seed.wrapping_add(0x9E37_79B9);
     z = (z ^ (z >> 16)).wrapping_mul(0x85EB_CA6B);
@@ -210,11 +174,8 @@ pub fn route_points(
 
     let at = |r: f32, a: f32| [r * a.cos(), y, r * a.sin()];
     let mut pts = vec![at(ring_r, theta), at(lane_r - c, theta)];
-    // A near-zero span degenerates the arc into `arc_segments + 1` identical
-    // points; `ribbon_vertices` then hits its zero-length-tangent fallback and
-    // snaps the ribbon's width onto the world X axis — a visible pinched twist
-    // at the lane radius (both kaibo reviewers, 2026-07-10). Emit one clean
-    // waypoint instead: the route reads as a straight radial stub.
+    // Near-zero spans degenerate the arc into duplicate points that trigger zero-length
+    // tangents in `ribbon_vertices`, so emit a straight radial waypoint instead.
     if (a1 - a0).abs() > 1e-4 {
         pts.extend(arc_points(lane_r, a0, a1, arc_segments.max(1), y));
     } else {
@@ -225,11 +186,7 @@ pub fn route_points(
     pts
 }
 
-/// A cluster of routes fanning from the inscribed ring toward one compass
-/// direction, sharing a hue family and a radius/angle band — the authoring
-/// unit the rainbow board is built from (Amy, `shell.md`: "crimson toward
-/// W/E, green/cyan toward N, violet short stubs toward the diagonals").
-/// [`expand_bundle`] turns one bundle into `count` distinct routes.
+/// A cluster of routes fanning from the inscribed ring toward one compass direction.
 #[derive(Debug, Clone, Copy)]
 pub struct RouteBundle {
     /// Center departure angle (radians) the bundle fans around.
@@ -263,13 +220,7 @@ pub struct BoardRoute {
     pub hue: [f32; 3],
     pub width_scale: f32,
     pub brightness_scale: f32,
-    /// Raw `hash01` draw in `[0, 1)`, this route's one slot in the faint
-    /// moving-glow slice (2026-07-10): `mod.rs` derives BOTH the route's
-    /// `TraceGlowMaterial` phase and its traveling-wave period from this
-    /// single value (the route's 8-wide seed stride has exactly one spare
-    /// slot — see [`expand_bundle`]), and the route's terminal pad reuses it
-    /// too ("the same hash stream" — the pad breathes on its trace's own
-    /// random draw, not a fresh one).
+    /// Unit draw in `[0, 1)` used to derive both trace phase/period and pad breathing phase.
     pub glow_phase01: f32,
 }
 
@@ -367,10 +318,7 @@ pub fn disc_vertices(radius: f32, rings: usize, segments: usize) -> (Vec<[f32; 3
     (positions, indices)
 }
 
-/// Floor radial gradient: linear-rgba vertex colour for a floor vertex whose
-/// radius fraction is `t` (0 = center, under the table's glow; 1 = the rim).
-/// A warm charcoal pool at center fades to the near-black rim — all LDR, the
-/// floor never blooms. **Amy-tunable.**
+/// Floor radial gradient: linear-rgba vertex colour from center (`t = 0`) to rim (`t = 1`).
 pub fn floor_color(t: f32) -> [f32; 4] {
     const CENTER: [f32; 3] = [0.055, 0.042, 0.030];
     const RIM: [f32; 3] = [0.012, 0.015, 0.024];

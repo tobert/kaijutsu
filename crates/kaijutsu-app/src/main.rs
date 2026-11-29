@@ -1,24 +1,5 @@
-//! Kaijutsu App - Cell-based collaborative workspace
-//!
-//! A fresh implementation with cells as the universal primitive.
-//! Vello text rendering.
-//!
-//! ## UI Architecture
-//!
-//! The app starts directly in the tiling conversation view.
-//! Chrome is handled by the tiling WM system (North/South docks).
-//! Connection + context join happens in the background (ActorPlugin bootstrap).
+//! Kaijutsu App — collaborative workspace client.
 
-// Bevy ECS idioms that trigger these lints: system functions take one
-// argument per injected `Res`/`Query`/etc. (too_many_arguments), and query
-// tuples/filters read as deeply nested generic types (type_complexity).
-// Deliberately CRATE-WIDE (an inner `#![allow]` in the binary's root, not a
-// per-function one): it silences every instance of both lints anywhere in
-// this binary, not just the idiomatic ECS cases — a genuinely oversized
-// argument list or an actually-too-complex type elsewhere in the app won't
-// surface as a warning either. That breadth is the accepted tradeoff for
-// not annotating every system function individually; a case that turns out
-// to matter still needs eyes-on review, not a lint, to catch.
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::type_complexity)]
 
@@ -72,10 +53,8 @@ struct Cli {
     agent_control: bool,
 
     /// Share a local directory into `/r/<client-id>/<name>` (repeatable).
-    /// Format: `[name=]path[:rw]` — the name defaults to the path's
-    /// basename; `:rw` labels the share read-write in the manifest (write
-    /// support itself is a later slice — every share is served read-only
-    /// today regardless of this flag). See `docs/slash-r.md`.
+    /// Format: `[name=]path[:rw]` (name defaults to basename; shares are
+    /// currently served read-only).
     #[arg(long = "share", action = clap::ArgAction::Append, value_parser = kaijutsu_client::parse_share_arg)]
     shares: Vec<kaijutsu_client::ShareArg>,
 }
@@ -100,9 +79,7 @@ pub use kaijutsu_client::kaijutsu_capnp;
 fn main() {
     let cli = Cli::parse();
 
-    // Cross-arg validation clap's per-value parser can't express: two shares
-    // defaulting to the same name (`--share a/x --share b/x`) must be a
-    // parse error, not a silent shadow (docs/slash-r.md "Open questions").
+    // Reject duplicate share names before connecting.
     if let Err(e) = kaijutsu_client::validate_unique_names(&cli.shares) {
         use clap::CommandFactory;
         Cli::command()
@@ -127,17 +104,10 @@ fn main() {
         ..SshConfig::default()
     };
 
-    // Stable per-installation client id (docs/kernel-kv.md), loaded once and
-    // reused both as the `ClientId` resource below and (if shares are
-    // configured) as the `/r` share manifest's claimed identity
-    // (docs/slash-r.md — "namespace, not authority": the SSH principal, not
-    // this string, is what the kernel actually trusts).
+    // Stable per-installation client id (reused as `/r` share namespace).
     let client_id = connection::client_id::load_or_seed();
 
-    // Build the share-server config eagerly, before the window even opens:
-    // a bad `--share` path (doesn't exist, not a directory) is a startup
-    // error, not a silently-dropped share discovered later from an empty
-    // `/r/<id>` (fail loud, docs/slash-r.md).
+    // Validate `--share` paths eagerly before opening the window.
     let share_config = if cli.shares.is_empty() {
         None
     } else {
@@ -159,24 +129,10 @@ fn main() {
     let file_appender = tracing_appender::rolling::never(&log_dir, "kaijutsu-app.log");
     let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
 
-    // `icu_provider=error`: parley 0.9 line-breaks through icu_segmenter built
-    // with `LineSegmenter::new_for_non_complex_scripts`, which loads no
-    // dictionary for the unspaced scripts — so every layout containing Japanese
-    // warns `ICU4X data error: No segmentation model ...: ja`, hundreds of lines
-    // a minute with 会術 on screen. It is the *expected* result of parley's
-    // configuration, not a fault we can fix from here.
-    //
-    // This line only bites because `kaijutsu-app`'s Cargo.toml takes a direct
-    // `icu_provider` dependency solely to enable its `logging` feature — see the
-    // comment there. Without that, icu's warning is a bare `eprintln!` in debug
-    // builds and no filter can reach it. Dropped to `error` rather than `off` so
-    // a real ICU data failure still surfaces.
+    // `icu_provider=error` suppresses parley's expected missing-dictionary warnings for Japanese.
     let registry = tracing_subscriber::registry()
         .with(EnvFilter::new(
-            // sctk=info: inert with stock smithay-client-toolkit, but when
-            // the parked hi-res-wheel fork is wired in (docs/issues.md
-            // "Hi-res wheel") it logs the wl_seat bind version — the receipt
-            // that says whether axis_value120 (v8+) can flow this session.
+            // sctk=info logs wl_seat bind version when hi-res wheel support is active.
             "warn,kaijutsu_app=debug,kaijutsu_client=debug,sctk=info,icu_provider=error",
         ))
         .with(fmt::layer().with_writer(non_blocking).with_ansi(false))
@@ -234,148 +190,77 @@ fn main() {
                 })
                 // Disable Bevy's LogPlugin - we set up our own tracing subscriber
                 .disable::<bevy::log::LogPlugin>()
-                // The app owns rodio directly now (docs/pcm.md R5 — audio_sched.rs's
-                // dedicated scheduler thread); bevy_audio never opens a device.
+                // App owns audio directly via rodio (`docs/audio-io.md`).
                 .disable::<bevy::audio::AudioPlugin>(),
         )
-        // 3D mesh picking for constellation node clicks
         .add_plugins(MeshPickingPlugin)
         .insert_resource(MeshPickingSettings {
             require_markers: true,
             ..default()
         })
-        // Remote debugging (BRP) - BrpExtrasPlugin includes RemotePlugin
         .add_plugins(BrpExtrasPlugin)
-        // Text rendering (Parley shaping + MSDF glyphs)
         .add_plugins(text::KjTextPlugin)
-        // Focus-based input dispatch (Phase 1: emits alongside old handlers)
         .add_plugins(input::InputPlugin)
         .add_plugins(agent_control::AgentControlPlugin {
             enabled: cli.agent_control,
         })
-        // Cell editing
         .add_plugins(cell::CellPlugin)
-        // The conversation renderer (docs/conversation-surface.md): draws
-        // block text/chrome/rich content directly into a per-pane RTT — no
-        // Bevy UI node per block. Must come after CellPlugin — its
-        // Update-schedule `.after`/`.before` anchors
-        // (`sync_conversation_geometry`, `smooth_scroll`) are registered
-        // there.
+        // Must come after CellPlugin (anchors to sync_conversation_geometry / smooth_scroll).
         .add_plugins(view::surface::ConversationSurfacePlugin)
-        // MSDF texture rendering for the non-conversation surfaces (editor, diff, dock chrome)
         .add_plugins(view::block_render::BlockRenderPlugin)
-        // Peer transport (drift navigation: kernel → app invocations)
         .add_plugins(peers::PeersPlugin)
-        // Shader effects
         .add_plugins(shaders::ShaderFxPlugin)
-        // Stable per-installation client id, for per-client KV namespacing
-        // (docs/kernel-kv.md). Seeded before the connection plugin's systems run.
         .insert_resource(connection::client_id::ClientId(client_id))
-        // Connection plugin (spawns background thread)
         .add_plugins(connection::ActorPlugin { ssh_config: ssh_config.clone() })
-        // The approval ledger's open asks, mirrored once for every
-        // renderer that shows an ask. After ActorPlugin: its systems read
-        // `RpcActor`, and the switchboard lamps and dock band both take
-        // `Res<LedgerMirror>`.
         .add_plugins(connection::ledger::LedgerMirrorPlugin)
-        // /r client shares (docs/slash-r.md): dials the kaijutsu-share
-        // subsystem on (re)connect and serves any --share directories. A
-        // no-op plugin when no --share flag was given.
         .add_plugins(connection::ShareDialPlugin { ssh_config, share_config })
-        // App screen state management
         .add_plugins(ui::state::AppScreenPlugin)
-        // Screen state machine (single Conversation screen)
         .add_plugins(ui::screen::ScreenPlugin)
-        // Commands (vim-style : commands)
         .add_plugins(commands::CommandsPlugin)
-        // Tiling WM — layout tree, reconciler, and widget update systems
         .add_plugins(ui::tiling::TilingPlugin)
         .add_plugins(ui::tiling_reconciler::TilingReconcilerPlugin)
         .add_plugins(ui::dock::DockPlugin)
-        // The kernel's live roster (`/run/roster/index`) — MUST be added
-        // before the surfaces that read it: DockPlugin's presence badge and
-        // QuickContextPlugin's panel both take `Res<RosterFeed>`, and a
-        // missing resource is a startup panic rather than a quiet blank.
+        // Must come before DockPlugin/QuickContextPlugin consumers of RosterFeed.
         .add_plugins(connection::roster::RosterFeedPlugin)
-        // The Ctrl+A prefix's own overlay — peeks while the prefix is armed,
-        // `Ctrl+A h` holds it (docs/input.md).
         .add_plugins(ui::quick_context::QuickContextPlugin)
-        // Approval review (docs/tui.md "Asks" and "The ledger"): the ask
-        // sheet raises itself on an open ask in the context on screen that
-        // this player may answer, and `Ctrl+A l` opens the ledger ribbon over
-        // it. Both read `LedgerMirror` and send their decisions through it, so they
-        // must come after LedgerMirrorPlugin; the dock's hints line reads
-        // `AskNotice`, which AskSheetPlugin owns.
         .add_plugins(ui::msdf_panel::LayoutViewportPlugin)
         .add_plugins(ui::ask_sheet::AskSheetPlugin)
         .add_plugins(ui::ledger_ribbon::LedgerRibbonPlugin)
-        // Drift state - context list + staged queue polling
         .add_plugins(connection::drift::DriftPlugin)
-        // Attached-peer roster polling (kernel peer registry) — powers the
-        // room's "seats at the table" wisps, one per connected client.
         .add_plugins(connection::peers::PeerRosterPlugin)
-        // Room level + time well (docs/scenes/): dive into a zoomed station
-        // via `RoomState::zoomed`, Ctrl+W to jump straight into the well.
-        // RoomPlugin MUST be added before any zoomable station's plugin:
-        // `room_keyboard` early-returns on `room.zoomed.is_some()`, and a
-        // zoomed station's own keyboard system (`well_keyboard`) clears
-        // `zoomed` on Escape — if the station's plugin ran BEFORE RoomPlugin
-        // in the same Update tick, `room_keyboard` would observe the
-        // just-cleared `zoomed` in the SAME frame and immediately fire its
-        // own Escape-to-Conversation branch too, skipping the room-overview
-        // stop entirely (found live, BRP-driven).
+        // RoomPlugin MUST precede zoomable station plugins so room_keyboard runs
+        // before well_keyboard clears `room.zoomed` on Escape.
         .add_plugins(view::room::RoomPlugin)
-        // Time-well context browser (radial 3D well; Ctrl+W to enter, Esc to leave)
         .add_plugins(view::time_well::TimeWellPlugin)
-        // Full-window 3D heroic view (Ctrl+A k to enter, Esc to leave)
         .add_plugins(view::heroic::HeroicPlugin)
         .add_plugins(view::boards::BoardsPlugin)
         .add_plugins(view::neo::NeoPlugin)
-        // In-app vi editor — screen/landing foundation (open_editor signal → Screen::Editor)
         .add_plugins(view::editor::EditorPlugin)
         .add_plugins(view::diff_view::DiffViewPlugin)
-        // Resources - theme loaded from ~/.config/kaijutsu/theme.toml
         .insert_resource(theme)
         .register_type::<ui::theme::Theme>()
-        // The 3D scene lane's palette ([scene] in theme.toml, docs/color.md):
-        // compiled defaults until the kernel's theme arrives over RPC.
         .init_resource::<view::scene_palette::ScenePalette>()
         .register_type::<view::scene_palette::ScenePalette>()
-        // Startup config errors (drained into GlobalErrorQueue on first frame)
         .insert_resource(startup_errors)
-        // Startup window-geometry choice (--fullscreen / --maximize); read by
-        // adapt_window_to_monitor, which otherwise imposes its 75%×80% resize.
         .insert_resource(StartupWindowArgs {
             fullscreen: cli.fullscreen,
             maximize: cli.maximize,
             sized: cli.window_size.is_some(),
         })
-        // Power management — sleep between events instead of spinning every vsync tick.
-        // Input events (keyboard, mouse, window) wake immediately with zero added latency.
         .insert_resource(WinitSettings {
-            focused_mode: UpdateMode::reactive(std::time::Duration::from_millis(100)), // 10Hz idle
-            unfocused_mode: UpdateMode::reactive_low_power(std::time::Duration::from_millis(500)), // 2Hz background
+            focused_mode: UpdateMode::reactive(std::time::Duration::from_millis(100)),
+            unfocused_mode: UpdateMode::reactive_low_power(std::time::Duration::from_millis(500)),
         })
-        // Startup
         .add_systems(
             Startup,
             (setup_camera, setup_ui, ui::debug::setup_debug_overlay).chain(),
         )
-        // Drain config-load errors into the dock error HUD on first frame
         .add_systems(Update, config::drain_startup_errors)
-        // [scene.post] hot-applies to the camera when the palette changes
         .add_systems(Update, view::scene_palette::apply_scene_post_on_change)
-        // Adapt window to monitor on first frame (Monitor not available at Startup)
         .add_systems(Update, adapt_window_to_monitor)
-        // Update
-        // NOTE: handle_debug_toggle, handle_screenshot, handle_quit
-        // migrated to input::systems — they consume ActionFired now
         .run();
 }
 
-/// The default UI camera draws the well and the conversation to the window.
-/// Heroic and Room share this camera. Neo renders its cards to a UI image
-/// with a separate camera. The window's UI pass runs after bloom and tonemapping.
 fn setup_camera(
     mut commands: Commands,
     theme: Res<ui::theme::Theme>,
@@ -390,17 +275,7 @@ fn setup_camera(
             ..default()
         },
         Hdr,
-        // Thresholded additive bloom: only HDR (>1.0) pixels bloom, so the LDR card
-        // bodies stay crisp and the well's HDR "bling" (selection rim, status
-        // pulse — see `well_card.wesl`) reads as a deliberate glow signal rather
-        // than an all-over wash. (`OLD_SCHOOL` is already additive + thresholded;
-        // we raise the threshold above the body brightness.) The low-frequency
-        // shelf is pulled way down from the preset's 0.7/0.95: that shelf is the
-        // wide sideways scatter — the "fuzzy halo" — and the well wants a tight
-        // rim glow, not a fog. Intensity/boost + the tonemapper come from
-        // `[scene.post]` in theme.toml (ScenePalette; hot-applies on theme
-        // change — docs/color.md). The THRESHOLD stays a literal on purpose:
-        // 1.0 is the HDR-tell boundary contract, not a style knob.
+        // Threshold 1.0 reserves bloom for HDR (>1.0) pixels while keeping LDR bodies crisp.
         Bloom {
             intensity: palette.bloom_intensity,
             low_frequency_boost: palette.bloom_low_frequency_boost,

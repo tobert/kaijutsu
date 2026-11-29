@@ -19,10 +19,7 @@ use crate::ui::screen::Screen;
 use crate::view::scene_geometry;
 use crate::view::scene_palette::{ScenePalette, lin_scaled};
 
-// ── Room geometry (Amy-tunable) ─────────────────────────────────────────────
-// Color/brightness constants moved onto `Res<ScenePalette>`
-// (feat/scene-palette-migration) — see `scene_geometry.rs`'s header. What's left
-// here is geometry only.
+// ── Room geometry ────────────────────────────────────────────────────────────
 
 /// Radius of the floor disc under the well and the Switchboard.
 const FLOOR_RADIUS: f32 = 1300.0;
@@ -32,11 +29,7 @@ const FLOOR_RADIUS: f32 = 1300.0;
 const FLOOR_RINGS: usize = 14;
 const FLOOR_SEGMENTS: usize = 64;
 
-/// Enclosing vault-dome radius. Must exceed **every** camera distance (the
-/// pulled-back overview sits ~2093 out, since `shot::OVERVIEW_POS` was pulled
-/// back alongside the 2026-07-10 evening apothem bump) so the camera stays
-/// *inside* the dome and its far inner surface reads as the vault; the lower
-/// hemisphere hides under the floor disc.
+/// Enclosing vault-dome radius (must exceed max camera distance so camera stays inside).
 const DOME_RADIUS: f32 = 2600.0;
 
 /// Central keep-out radius — every floor trace stays outside it, so no trace
@@ -44,7 +37,7 @@ const DOME_RADIUS: f32 = 2600.0;
 /// `debug_assert` as each trace spawns.
 const KEEPOUT_RADIUS: f32 = 150.0;
 
-// ── Well table (Amy: "MORE SOLIDNESS" — heavy furniture, not hologram) ──────
+// ── Well table ───────────────────────────────────────────────────────────────
 
 /// The table the console rings hover above: a chunky tabletop, a gold rim,
 /// a narrower pedestal, and a wide low plinth grounding it all to the floor.
@@ -70,37 +63,17 @@ const WELL_LIGHT_HEIGHT: f32 = 180.0;
 // gold trim brightness (`ScenePalette::gold` × `ScenePalette::trim`) moved
 // onto the palette resource.
 
-// ── Circuit-board floor (the wiring — static LDR engravings; Amy-tunable) ───
+// ── Circuit-board floor ──────────────────────────────────────────────────────
 
-/// Trace ribbon height above the floor (avoids z-fighting) and base width
-/// (each route scales this by its own `width_scale`, 0.5–1.2). `TRACE_Y` is
-/// `pub(crate)`: it is the room's one answer to "how far off the floor does
-/// floor decoration sit", and the time well's event-horizon disc
-/// (`time_well::scene::RING_DECK_DEPTH`) derives its own clearance from it
-/// rather than inventing a second epsilon.
+/// Trace ribbon height above the floor (avoids z-fighting) and base width;
+/// `TRACE_Y` is shared with `time_well::scene::RING_DECK_DEPTH`.
 pub(crate) const TRACE_Y: f32 = 0.6;
 const TRACE_WIDTH: f32 = 7.0;
-// Etched fabric hues (crimson = MIDI, cyan = PCM, green = VFS, gold = the
-// well) moved onto `ScenePalette::trace_crimson`/`trace_cyan`/`trace_green`/
-// `trace_gold`; the violet stubs read `ScenePalette::violet_glass` directly
-// (`route_bundles`, below). At rest a trace is a dark engraving; it lights
-// HDR only when its flow runs (later slices). One hue family per fabric (the
-// charter's rainbow-board rule).
 
-/// Inscribed gold ring routes depart from (concept 06's gold circle band):
-/// center radius and band width. Clears [`KEEPOUT_RADIUS`] with room to
-/// spare. Was a double-ring; the inner one came out 2026-07-12 (Amy) — with
-/// the well console wearing its own gold at center, three nested gold
-/// circles read as clutter.
+/// Inscribed gold ring routes depart from; clears [`KEEPOUT_RADIUS`].
 const RING_OUTER_R: f32 = 230.0;
 const RING_BAND_WIDTH: f32 = 10.0;
-// The inscribed ring's gold hue used to be its own near-duplicate constant
-// (`RING_GOLD_HUE = [1.00, 0.80, 0.36]`, ~2% off `CONSOLE_GOLD_HUE`'s
-// [1.00, 0.78, 0.34]) — collapsed onto `ScenePalette::gold` (the ONE
-// sanctioned value change in this migration; every gold accent in the room
-// now reads the identical hue, not two eyeballed near-twins).
-/// Slow breathing rate (mode 1, rad/s) for the room's calmest gold glow
-/// accent — the inscribed floor ring: subtle, architectural, unhurried.
+/// Slow breathing rate (rad/s) for the inscribed floor ring.
 const GOLD_GLOW_RATE: f32 = 0.15;
 
 /// Route-generation shared geometry ([`bearing::expand_bundle`]): the radial
@@ -111,15 +84,10 @@ const ROUTE_ARC_SEGMENTS: usize = 14;
 /// Terminal-pad disc radius range (world units).
 const ROUTE_PAD_RADIUS_RANGE: (f32, f32) = (6.0, 14.0);
 
-// ── Faint moving glow (`TraceGlowMaterial`; Amy, 2026-07-10) ────────────────
-// The trace and pad troughs are fractions of the authored route brightness.
-/// `(min, max)` seconds for one crest to cross a whole route (mode 0 period,
-/// `rate = 1 / period`) — jittered per-route from `bearing::BoardRoute`'s
-/// `glow_phase01` so the board doesn't pulse in lockstep.
+// ── Faint moving glow (`TraceGlowMaterial`) ─────────────────────────────────
+/// `(min, max)` seconds for one crest to cross a route, jittered per-route.
 const TRACE_GLOW_PERIOD_RANGE: (f32, f32) = (8.0, 14.0);
-/// Terminal-pad breathing rate (mode 1, rad/s) — slow and uniform; pads
-/// don't jitter their rate the way traces jitter their period; only phase
-/// (from the same hash stream as their trace) varies pad-to-pad.
+/// Terminal-pad breathing rate (rad/s).
 const PAD_GLOW_RATE: f32 = 0.25;
 
 /// Camera follow rate (exponential smoothing) — matches the well's weighty
@@ -320,11 +288,7 @@ fn enter_room(
     )).id();
     switchboard::spawn_switchboard(&mut commands, display, &mut meshes, &mut mats);
 
-    // OPTIONAL lit-chamber mode: one warm key light at the well/console center,
-    // the room's visual heart. A `RoomRoot` child so it despawns with the room;
-    // named so it can be tuned live over BRP (intensity/color/range). Shadows
-    // off for the spike. Off (the default) spawns no light and the shell stays
-    // all-unlit (`docs/scenes/shell.md`, "all-unlit discipline").
+    // Optional key light when `lit_chamber` is enabled.
     if palette.lit_chamber {
         commands.spawn((
             PointLight {
@@ -359,23 +323,14 @@ pub(crate) fn exit_room(
     // from a long-despawned visit.
     room.zoomed = None;
     teardown_room(&mut commands, &theme, &roots, &mut app_camera);
-    // The transient legend, when up, is a `Camera3d` child, NOT a `RoomRoot`
-    // child — `teardown_room`'s recursive despawn above never touches it, so
-    // it must be despawned explicitly here or it survives across room visits,
-    // doubling up on the next `enter_room` (well, it would toggle instead,
-    // but living past its own room visit is still a leak).
+    // The transient legend is parented to Camera3d, not RoomRoot, so despawn it explicitly.
     for e in well_legend.iter() {
         commands.entity(e).despawn();
     }
     info!("room: exited");
 }
 
-/// Tear the room down: despawn `RoomRoot` (recursively — the chamber and all
-/// its furniture) and release the shared camera (drop the [`RoomCamera`]
-/// claim, restore the conversation clear colour).
-/// Kept as its own helper for readability even though [`exit_room`] is its
-/// only caller now (`docs/scenes/shell.md`'s "one shared scene graph" no
-/// longer has a second exit to share it with).
+/// Despawn `RoomRoot` and release [`RoomCamera`].
 pub(crate) fn teardown_room(
     commands: &mut Commands,
     theme: &crate::ui::theme::Theme,
@@ -455,11 +410,8 @@ fn route_bundles(palette: &ScenePalette) -> [bearing::RouteBundle; 9] {
             center_theta: ne,
             spread: 0.22,
             count: 3,
-            // Lane floor ≥ RING_OUTER_R + ROUTE_CHAMFER (248): a lower lane
-            // puts the bend's `lane_r − chamfer` point INSIDE the 230
-            // departure ring — a backward zig-zag spike. The arc floor keeps
-            // one unlucky hash draw from collapsing the stub to a dead-zero
-            // span (kaibo review, 2026-07-10).
+            // Lane floor >= RING_OUTER_R + ROUTE_CHAMFER (248) so bends don't zig-zag
+            // inside the departure ring; arc floor prevents zero-span collapse.
             lane_range: (252.0, 320.0),
             arc_range: (0.02, 0.12),
             pad_range: (300.0, 420.0),
@@ -470,11 +422,8 @@ fn route_bundles(palette: &ScenePalette) -> [bearing::RouteBundle; 9] {
             center_theta: se,
             spread: 0.20,
             count: 2,
-            // Lane floor ≥ RING_OUTER_R + ROUTE_CHAMFER (248): a lower lane
-            // puts the bend's `lane_r − chamfer` point INSIDE the 230
-            // departure ring — a backward zig-zag spike. The arc floor keeps
-            // one unlucky hash draw from collapsing the stub to a dead-zero
-            // span (kaibo review, 2026-07-10).
+            // Lane floor >= RING_OUTER_R + ROUTE_CHAMFER (248) so bends don't zig-zag
+            // inside the departure ring; arc floor prevents zero-span collapse.
             lane_range: (252.0, 320.0),
             arc_range: (0.02, 0.12),
             pad_range: (300.0, 420.0),
@@ -485,11 +434,8 @@ fn route_bundles(palette: &ScenePalette) -> [bearing::RouteBundle; 9] {
             center_theta: sw,
             spread: 0.20,
             count: 2,
-            // Lane floor ≥ RING_OUTER_R + ROUTE_CHAMFER (248): a lower lane
-            // puts the bend's `lane_r − chamfer` point INSIDE the 230
-            // departure ring — a backward zig-zag spike. The arc floor keeps
-            // one unlucky hash draw from collapsing the stub to a dead-zero
-            // span (kaibo review, 2026-07-10).
+            // Lane floor >= RING_OUTER_R + ROUTE_CHAMFER (248) so bends don't zig-zag
+            // inside the departure ring; arc floor prevents zero-span collapse.
             lane_range: (252.0, 320.0),
             arc_range: (0.02, 0.12),
             pad_range: (300.0, 420.0),
@@ -500,11 +446,8 @@ fn route_bundles(palette: &ScenePalette) -> [bearing::RouteBundle; 9] {
             center_theta: nw,
             spread: 0.22,
             count: 3,
-            // Lane floor ≥ RING_OUTER_R + ROUTE_CHAMFER (248): a lower lane
-            // puts the bend's `lane_r − chamfer` point INSIDE the 230
-            // departure ring — a backward zig-zag spike. The arc floor keeps
-            // one unlucky hash draw from collapsing the stub to a dead-zero
-            // span (kaibo review, 2026-07-10).
+            // Lane floor >= RING_OUTER_R + ROUTE_CHAMFER (248) so bends don't zig-zag
+            // inside the departure ring; arc floor prevents zero-span collapse.
             lane_range: (252.0, 320.0),
             arc_range: (0.02, 0.12),
             pad_range: (300.0, 420.0),
@@ -920,13 +863,7 @@ fn dome_mesh(radius: f32) -> Mesh {
             Some(
                 positions
                     .iter()
-                    // t = 0 at the horizon (y = 0), 1 at the apex: the whole
-                    // VISIBLE upper hemisphere spans the gradient. The old
-                    // `y/r * 0.5 + 0.5` remap put dome_color's documented
-                    // "rim" at the hidden south pole and handed the horizon
-                    // only the gradient midpoint — the vault read darker and
-                    // more void-like than the tuned RIM intends (kaibo,
-                    // 2026-07-10).
+                    // Map upper hemisphere [0, radius] -> [0, 1] so rim gradient sits at horizon.
                     .map(|p| bearing::dome_color((p[1] / radius).max(0.0)))
                     .collect(),
             )

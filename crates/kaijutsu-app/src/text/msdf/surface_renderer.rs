@@ -1,38 +1,9 @@
 //! Instanced MSDF glyph renderer for the conversation surface.
 //!
-//! Sibling to [`super::renderer::MsdfBlockRenderer`], with one structural
-//! difference that is the entire point of the conversation-surface rewrite:
-//! **the vertex buffer does not change when you scroll**. Glyph instances
-//! carry *document-space logical* coordinates, uploaded once per window
-//! rebuild; the scroll offset lives in a uniform, so a wheel detent costs one
-//! `write_buffer` of 64 bytes instead of rebuilding every quad on the CPU.
-//!
-//! # What moved into the shader, and why
-//!
-//! `MsdfBlockRenderer::build_vertices` snaps each glyph's baseline to an
-//! integer *physical* pixel row (Y snapped, X left sub-pixel) while building
-//! NDC on the CPU. That doctrine is unchanged — but the snap depends on the
-//! scroll offset, which is only known at draw time here, so it happens in
-//! WGSL instead. [`snap_baseline_phys`] is the Rust mirror of that one line
-//! and is what the tests pin; `assets/shaders/msdf_surface.wgsl` must keep
-//! the identical formula (both sides carry a comment saying so).
-//!
-//! Everything that does *not* depend on the scroll offset stays on the CPU,
-//! at instance-build time: atlas UV resolution, the em-unit anchor offsets,
-//! and the quad size derived from `font_size / MSDF_PX_PER_EM`. That keeps
-//! the shader to "apply scale, subtract scroll, snap, place corner" and
-//! keeps the atlas lookup (a `HashMap` probe that can *fail* — a glyph whose
-//! MSDF hasn't been generated yet is skipped, exactly as `build_vertices`
-//! skips it) on the side that can express failure.
-//!
-//! # Geometry
-//!
-//! Six vertices, non-indexed, `TriangleList` — the same two-triangle winding
-//! `build_vertices` emits — drawn `instance_count` times with a single
-//! instance-stepped vertex buffer. Six vertices rather than four + an index
-//! buffer because it matches the existing pass exactly and costs one extra
-//! vertex invocation per glyph; there is no index buffer to allocate, bind,
-//! or keep in sync.
+//! Glyph instances carry document-space logical coordinates uploaded once per
+//! window rebuild; scrolling updates a 64-byte uniform buffer rather than
+//! rebuilding quads on CPU. Baseline physical-pixel snapping happens in
+//! `assets/shaders/msdf_surface.wgsl` (`snap_baseline_phys` mirrors it for tests).
 
 use bevy::mesh::VertexBufferLayout;
 use bevy::prelude::*;
@@ -92,18 +63,7 @@ pub struct GlyphInstance {
     pub style_index: u32,
 }
 
-/// Per-surface uniforms.
-///
-/// The first four fields are the surface's own; the rest are the MSDF
-/// quality knobs `msdf_block.wgsl` reads, carried verbatim so the fragment
-/// shader could be shared with `msdf_block.wgsl` if the duplication is ever
-/// paid down (a tracked follow-up in the plan's Risks).
-///
-/// Layout is hand-checked against the WGSL `Uniforms` struct: every member is
-/// 4-byte aligned, the three `vec2`s sit at offsets 0, 16 and 56 (8-aligned as
-/// WGSL requires), and the block is 64 bytes so the uniform binding is a
-/// multiple of 16. Both `msdf_surface.wgsl` and `surface_chrome.wgsl` mirror
-/// it — a field added here is added twice.
+/// Per-surface uniforms (64 bytes, mirrored by `msdf_surface.wgsl` and `surface_chrome.wgsl`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable, ShaderType)]
 pub struct SurfaceUniforms {
@@ -164,16 +124,9 @@ impl Default for SurfaceUniforms {
     }
 }
 
-/// One entry in the glyph style table — the storage buffer at `@binding(3)`
-/// of the glyph pipeline (docs/ansi-and-beyond.md "the instance buffer IS
-/// the map", extended: dynamic parameters live HERE, structure lives in the
-/// instance buffer; the split is what keeps a retheme a buffer write).
+/// Entry in the `@binding(3)` glyph style table (`StyleEntry` in `msdf_surface.wgsl`).
 ///
-/// Layout is mirrored by `StyleEntry` in `msdf_surface.wgsl` — 32 bytes,
-/// vec4-aligned. Entry 0 is the identity (no flags, no effect); entries
-/// 1..=256 are the ANSI palette (slot `i - 1`), fg-override entries rebuilt
-/// from the theme whenever it changes. Entry 257 enables the user-prose
-/// rainbow when the theme requests it.
+/// Entry 0 is identity; 1..=256 are the theme's ANSI palette; 257 is user-prose rainbow.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable, ShaderType)]
 pub struct StyleEntry {
@@ -249,34 +202,10 @@ fn premultiplied_target() -> ColorTargetState {
     }
 }
 
-/// The baseline's physical-pixel row for a document-space Y at a given
-/// scroll offset and HiDPI scale.
+/// Baseline physical-pixel Y for a document-space Y, mirroring `msdf_surface.wgsl`.
 ///
-/// **Mirror of `msdf_surface.wgsl`'s vertex shader** — the single line
-///
-/// ```wgsl
-/// let y_base_phys = round((in.baseline_doc.y - u.scroll_offset) * u.scale);
-/// ```
-///
-/// (The shader folds `u.origin_logical.y` into the doc-space Y before this —
-/// a constant document offset, not a change to the formula.)
-///
-/// Snapping happens *after* the scroll subtraction and *in physical space*,
-/// for the reason `MsdfBlockRenderer::build_vertices` documents at length: at
-/// a fractional scale factor a logical-integer baseline is not a physical
-/// scanline, and horizontal stems blur when you snap in the wrong space. X is
-/// deliberately never snapped — sub-pixel advances are what keep kerning and
-/// monospace columns correct.
-///
-/// This also absorbs the chunk-stacking quantization slop that `chunk.rs`
-/// documents (parley re-quantizes baselines per layout, so a chunk stacked at
-/// a fractional offset can sit up to <1 logical px off whole-block shaping):
-/// the snap collapses the difference to whichever physical row is nearest,
-/// and it does not accumulate.
-///
-/// Deliberately has no Rust caller — the GPU does this at draw time. It exists
-/// so the formula is *testable*, which is the only way a shader line that
-/// decides whether text swims can be pinned at all.
+/// X stays sub-pixel for kerning and monospace alignment; baseline Y snaps in
+/// physical space after scroll subtraction to absorb per-chunk rounding variance.
 #[cfg(test)]
 pub fn snap_baseline_phys(doc_y: f32, scroll: f32, scale: f32) -> f32 {
     ((doc_y - scroll) * scale).round()
@@ -504,8 +433,7 @@ impl ConversationSurfaceRenderer {
                 uniform_buffer::<SurfaceUniforms>(false),
                 texture_2d(TextureSampleType::Float { filterable: true }),
                 sampler_binding(SamplerBindingType::Filtering),
-                // The style table (docs/ansi-and-beyond.md) — glyph pipeline
-                // only; chrome/geometry/quads keep their uniform-only layouts.
+                // Style table binding for glyphs; chrome/geometry/quads use uniform-only layouts.
                 storage_buffer_read_only::<StyleEntry>(false),
             ),
         );
@@ -726,24 +654,8 @@ impl ConversationSurfaceRenderer {
         }
     }
 
-    /// Encode one surface's pass into a shared `encoder` (no submit — the
-    /// caller batches every pane for the frame and submits once, the
-    /// `render_msdf_block_textures` pattern).
-    ///
-    /// The pass **always clears** when the target is available, even with
-    /// nothing to draw: the surface owns every pixel of its viewport, so a
-    /// frame that draws no glyphs must still repaint the background rather
-    /// than leave the previous frame's text standing.
-    ///
-    /// **Draw order: chrome → geometry → rasters → glyphs.** Chrome first
-    /// because `block_fx.wesl` composites both the border stroke and its glow
-    /// behind the block's text (see `view::surface::chrome`); geometry next
-    /// because that is the order the legacy path composites it in
-    /// (`render_msdf_block_textures` runs `MusicGeometryRenderer` before the
-    /// glyph pass, so noteheads land on staff lines and diff text on its
-    /// bands); rasters after geometry and before glyphs, where the legacy
-    /// child `ImageNode` sits — above the block's background, below anything
-    /// textual.
+    /// Encode one surface's pass (clears whenever target is ready; draw order:
+    /// chrome -> geometry -> rasters -> glyphs).
     #[allow(clippy::too_many_arguments)]
     pub fn encode_render(
         &self,
@@ -1347,8 +1259,7 @@ mod tests {
     #[test]
     fn instance_layout_matches_the_struct() {
         let layout = ConversationSurfaceRenderer::instance_layout();
-        // Re-pinned 2026-08-19: +4 for `style_index` (Uint32 @location(6),
-        // offset 48) — the style-table indirection, docs/ansi-and-beyond.md.
+        // `style_index` is Uint32 @location(6), offset 48.
         assert_eq!(layout.array_stride, 52);
         assert_eq!(layout.step_mode, VertexStepMode::Instance);
         let offsets: Vec<u64> = layout.attributes.iter().map(|a| a.offset).collect();

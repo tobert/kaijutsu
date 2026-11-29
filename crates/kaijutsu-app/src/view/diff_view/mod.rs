@@ -1,29 +1,10 @@
-//! The full diff viewer — `Screen::Diff` over a **frozen** [`DiffCore`].
+//! Full-screen diff viewer (`Screen::Diff`) over a frozen [`DiffCore`].
 //!
-//! `docs/diff.md` Decision 4/5 and slice 5. The inline preview
-//! (`text::diff` + the `Diff` arm of `view::block_render`) stays exactly as it
-//! is; this is the other surface, reached by `v` or `Ctrl+A v` on the diff under the
-//! reader (`docs/input.md`, "The reader's block"), and
-//! it renders the *whole* diff with vi motions and yank-to-clipboard.
-//!
-//! Three contracts shape everything here:
-//!
-//! - **Freeze-on-open.** Opening parses the block's content *fresh* and binds
-//!   to `(block_id, content hash)` for the viewer's whole life. If the block
-//!   changes underneath, a stale banner appears and `R` rebinds — the viewer
-//!   never re-parses on its own. Cursor position, hunk indices and folds are
-//!   all positions in the frozen model; swapping it out would move the
-//!   reader's place without telling them. Yank reads the frozen core, always.
-//! - **Esc belongs to vi.** `Screen::Diff` declares
-//!   [`KeyboardGrab::DiffView`](crate::input::context::KeyboardGrab), so every
-//!   key that isn't a Global binding or the Ctrl+A prefix reaches `DiffCore`.
-//!   Esc leaves visual mode; `q`/`ZQ`/`:q` leave the screen.
-//! - **A declared diff that does not parse is a visible error**, never an
-//!   empty viewer.
-//!
-//! The state machine is deliberately app-local: `DiffCore` is pure and knows
-//! nothing about blocks, screens, or clipboards. This module is the only place
-//! the three meet.
+//! Opens from `v` or `Ctrl+A v` on the block under the reader (`docs/input.md`).
+//! Freeze-on-open binds `(block_id, content hash)` so live block edits raise a
+//! stale banner (`R` rebinds) rather than shifting cursor/folds/yanks.
+//! `KeyboardGrab::DiffView` forwards keys to `DiffCore`; unparseable diffs
+//! render a visible error rather than an empty viewer.
 
 use bevy::prelude::*;
 
@@ -40,11 +21,7 @@ use crate::ui::screen::Screen;
 
 pub mod render;
 
-/// A hash of block content, the identity half of the freeze-on-open binding.
-///
-/// Any stable content hash would do; this is `DefaultHasher` because the
-/// question it answers is only ever "is this the same bytes I parsed?" — never
-/// "which bytes were they", and never across processes.
+/// `DefaultHasher` fingerprint for freeze-on-open staleness detection.
 pub(super) fn content_hash(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -115,14 +92,8 @@ pub struct ActiveDiffView {
     pub session: Option<DiffViewSession>,
 }
 
-// SAFETY: mirrors `input::compose::ComposeState`, and for the same reason.
-// `DiffCore` holds a modalkit `ModalMachine`, whose only non-Send/Sync member
-// is an internal `Box<dyn Dialog>` for TUI command-line dialogs — a feature
-// this viewer does not use and cannot reach: the box is private to modalkit
-// and no accessor on `DiffCore` exposes it, so nothing here can hand it to a
-// second thread. Bevy's own resource borrow rules do the rest (aliasing XOR
-// mutation across systems), and the two systems that touch this live in
-// different schedules anyway.
+// SAFETY: `DiffCore`'s only non-Send/Sync field is modalkit's private `Box<dyn Dialog>`,
+// unreachable here; Bevy's resource borrow rules prevent concurrent access.
 unsafe impl Send for ActiveDiffView {}
 unsafe impl Sync for ActiveDiffView {}
 

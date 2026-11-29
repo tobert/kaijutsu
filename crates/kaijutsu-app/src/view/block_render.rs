@@ -1,21 +1,8 @@
-//! Shared MSDF render plumbing (GPU texture sizing + the render-world
-//! draw pass) every text surface rides — the conversation surface
-//! (`view::surface`), the compose overlay, the shell dock, the editor, and
-//! the diff viewer. No vello: MSDF glyphs (`text::msdf`) + flat-colored
-//! geometry (ABC engraving, diff bands — `music_geometry_renderer`) render
-//! into each surface's own render-to-texture; the conversation view touches
-//! vello solely for Parley text SHAPING (`VelloFont` layout, `Brush`
-//! colors), never for rasterization.
+//! Shared MSDF render plumbing (texture sizing and render-world draw pass)
+//! used by the compose overlay, shell dock, editor, and diff viewer.
 //!
-//! Content itself — deciding what glyphs/geometry a surface needs — is each
-//! surface's own job (`view::surface::{content,shape_cache,chrome}` for the
-//! conversation; `overlay`/`shell_dock`/`editor`/`diff_view` for the rest).
-//! This module owns only what's common past that point: [`GpuTextureLimits`]
-//! + [`resize_block_textures`] (sizing every [`MsdfSurface`]'s render
-//! target), and the render-world extract/draw pair
-//! ([`extract_msdf_blocks`]/[`render_msdf_block_textures`]) that composites
-//! whatever glyphs/geometry landed in [`MsdfBlockGlyphs`]/[`MsdfBlockGeometry`]
-//! this frame.
+//! Owns [`GpuTextureLimits`], [`resize_block_textures`], and the render-world
+//! extract/draw systems for [`MsdfBlockGlyphs`] / [`MsdfBlockGeometry`].
 
 use std::collections::HashMap;
 
@@ -41,29 +28,12 @@ use crate::text::TextMetrics;
 use crate::ui::theme::Theme;
 use crate::view::ui_rtt::UiRttTexture;
 
-// ============================================================================
-// COMPONENTS
-// ============================================================================
-
-/// Per-surface content + bookkeeping (the build-decision side of an
-/// MSDF-drawn text surface).
-///
-/// Carries no rasterizable scene of its own — this component carries what
-/// each surface's own build system needs to decide when to rebuild (content
-/// version, formatted text, color). Shared by the overlay, shell dock,
-/// editor, and diff-view surfaces, each with its own sync system; the
-/// conversation surface (`view::surface`) is entity-free and keeps the
-/// equivalent state in `content::BlockContentCache` instead. The name is
-/// historical; rename to `BlockContent` is a tracked follow-up.
+/// Per-surface content version and text state for MSDF surfaces.
 #[derive(Component)]
 pub struct BlockScene {
-    /// Content version from the owning surface's sync system.
     pub content_version: u64,
-    /// Content version that was last built into a scene.
     pub last_built_version: u64,
-    /// Formatted text content (set by the owning surface's sync system).
     pub text: String,
-    /// Text color (set by the owning surface's sync system).
     pub color: Color,
 }
 
@@ -78,52 +48,26 @@ impl Default for BlockScene {
     }
 }
 
-/// Marker for every entity `resize_block_textures` must service.
-///
-/// The system used to match surfaces by an `Or<With<Marker1>, With<Marker2>,
-/// ...>` filter, hand-extended one arm per surface type. `Screen::Diff`
-/// missed its arm, so `DiffSurface` kept an `ImageNode::default()` placeholder
-/// with no `RENDER_ATTACHMENT` usage — a fatal wgpu validation error on first
-/// render (2026-08-03, `a4229714`). Attach this marker (via
-/// [`msdf_surface_bundle`], never by hand) instead of adding a filter arm: a
-/// new surface is then visible to the resize system simply by using the
-/// bundle, and the bug class cannot recur by omission.
+/// Marker attached via [`msdf_surface_bundle`] so `resize_block_textures`
+/// discovers every MSDF surface without a per-surface marker list.
 #[derive(Component, Default)]
 pub struct MsdfSurface;
 
-/// The RTT/glyph/material plumbing every hand-rolled MSDF render-texture
-/// surface needs, bundled so a new surface cannot forget a piece of it —
-/// most importantly [`MsdfSurface`], the marker `resize_block_textures`
-/// matches on. Callers add their own extras (`BlockScene`, cursor geometry,
-/// border style, `Node`, `Name`, ...); this covers only the part every
-/// surface shares: an unbuilt [`UiRttTexture`], empty glyphs, the `Msdf`
-/// render method, an `ImageNode` pointing at the un-allocated placeholder,
-/// and the `MaterialNode` binding the resize system repoints once it
-/// allocates a real texture.
+/// Bundle of RTT, glyph, and material components for MSDF UI surfaces.
 pub fn msdf_surface_bundle(material: Handle<BlockFxMaterial>) -> impl Bundle {
     (
         MsdfSurface,
         UiRttTexture::default(),
         MsdfBlockGlyphs::default(),
         BlockRenderMethod::Msdf,
-        // Fully-transparent tint: the ImageNode exists only as the handle
-        // slot resize_rtt_texture repoints — the BlockFxMaterial is the sole
-        // screen compositor for the texture. A visible tint here makes Bevy
-        // draw the texture a second time through the UI image pipeline
-        // (straight-alpha, wrong for our premultiplied content), doubling
-        // every glyph fringe into a dark halo.
+        // Transparent ImageNode serves only as the handle slot for resize_rtt_texture;
+        // BlockFxMaterial composites the premultiplied texture directly.
         ImageNode::default().with_color(Color::NONE),
         MaterialNode(material),
     )
 }
 
-/// Upload a straight-alpha RGBA8 buffer (see
-/// `text::svg_raster::unpremultiply_to_straight_rgba`) as a static sampled
-/// `Image` — `Rgba8UnormSrgb` so the GPU treats the bytes as sRGB-encoded
-/// color (matching what `resvg` produces) and converts to linear when
-/// sampling, same as any asset-loaded PNG/JPEG. Not a render target (contrast
-/// `ui_rtt::create_ui_rtt_texture`) — no `RENDER_ATTACHMENT`/`STORAGE_BINDING`
-/// usage needed, just sampling.
+/// Uploads a straight-alpha RGBA8 buffer as a static sampled `Rgba8UnormSrgb` image.
 pub(crate) fn create_svg_raster_image(
     images: &mut Assets<Image>,
     width: u32,
@@ -146,36 +90,18 @@ pub(crate) fn create_svg_raster_image(
     images.add(image)
 }
 
-/// Dark background for the image placeholder rect (no real CAS→decode
-/// pipeline yet — see the `RichContentKind::Media` arm in
-/// `view::surface::rich`).
-///
-/// `pub(crate)` so the conversation surface draws the identical placeholder
-/// (`view::surface::rich`) instead of picking its own shade of "not an image
-/// yet".
 pub(crate) const IMAGE_PLACEHOLDER_COLOR: Color = Color::srgb(0.2, 0.2, 0.25);
-
-// ============================================================================
-// PLUGIN
-// ============================================================================
 
 pub struct BlockRenderPlugin;
 
 impl Plugin for BlockRenderPlugin {
     fn build(&self, app: &mut App) {
-        // Conservative fallback — finish() will overwrite with the real GPU limit.
         app.insert_resource(GpuTextureLimits {
             max_texture_dim: FALLBACK_MAX_TEXTURE_DIM,
         });
 
-        // Initialize MSDF atlas in main world (needs Assets<Image>)
         app.add_systems(Startup, init_msdf_atlas);
 
-        // Main world: resize textures in PostUpdate after Taffy layout so
-        // ComputedNode.size() is available. Content itself is built by each
-        // surface's own systems (view::surface, overlay, shell_dock,
-        // editor, diff_view) — this plugin owns only the shared texture
-        // sizing + render-world extraction/draw every one of them rides.
         app.add_systems(
             PostUpdate,
             resize_block_textures
@@ -183,17 +109,10 @@ impl Plugin for BlockRenderPlugin {
                 .after(crate::view::overlay::build_overlay_glyphs),
         );
 
-        // Render world: extract and render
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
 
-        // This plugin owns the sole render pass for block cell textures:
-        // flat-colored geometry (ABC engraving, Diff bands) then MSDF glyphs
-        // on top. SVG is a CPU raster (`text::svg_raster`) composited as a
-        // separate child `ImageNode`, never through this texture (borders
-        // are a further separate BlockFxMaterial post-process on top of
-        // both).
         render_app
             .init_resource::<ExtractedMsdfAtlas>()
             .init_resource::<ExtractedMsdfBlockData>()
@@ -211,8 +130,6 @@ impl Plugin for BlockRenderPlugin {
     }
 
     fn finish(&self, app: &mut App) {
-        // Query the actual GPU texture dimension limit from the render device.
-        // RenderDevice isn't available during build(), only after renderer init.
         let gpu_max = app
             .get_sub_app(RenderApp)
             .and_then(|render_app| {
@@ -223,8 +140,6 @@ impl Plugin for BlockRenderPlugin {
             })
             .unwrap_or(FALLBACK_MAX_TEXTURE_DIM);
 
-        // Cap at Vello's internal tile limit — the GPU may support larger
-        // textures but Vello's coarse workgroup dispatch can't handle them.
         let max_dim = gpu_max.min(VELLO_MAX_TEXTURE_DIM);
 
         info!(
@@ -236,7 +151,6 @@ impl Plugin for BlockRenderPlugin {
             max_texture_dim: max_dim,
         });
 
-        // Initialize MSDF renderer in the render world (needs RenderDevice + PipelineCache).
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             let (renderer, geometry_renderer) = {
                 let world = render_app.world();
@@ -255,7 +169,6 @@ impl Plugin for BlockRenderPlugin {
     }
 }
 
-/// Initialize the MSDF atlas resource (requires Assets<Image>).
 fn init_msdf_atlas(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     let dim = crate::text::msdf::MsdfAtlas::INITIAL_DIM;
     let atlas = crate::text::msdf::MsdfAtlas::new(&mut images, dim, dim);
@@ -263,70 +176,24 @@ fn init_msdf_atlas(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     info!("Initialized MSDF atlas ({dim}x{dim})");
 }
 
-// ============================================================================
-// TEXTURE HELPERS
-// ============================================================================
-
-/// Fallback max texture dimension when GPU limits aren't available yet.
 const FALLBACK_MAX_TEXTURE_DIM: u32 = 8192;
-
-/// Vello's tile-based renderer has an internal limit: the product of coarse
-/// workgroup counts (≈ ceil(w/256) * ceil(h/256)) must not exceed 256.
-/// For a typical block width of ~1280px that's ceil(1280/256)=5 horizontal tiles,
-/// leaving 256/5 ≈ 51 vertical tiles → 51*256 ≈ 13056px max height.
-/// Use 8192 as a safe Vello ceiling that works for any reasonable width.
-/// See <https://github.com/linebender/vello/issues/680>.
 const VELLO_MAX_TEXTURE_DIM: u32 = 8192;
 
-/// Runtime GPU texture dimension limit, queried from the actual device.
-///
-/// Populated in `BlockRenderPlugin::finish()` from `RenderDevice::limits()`.
-/// Falls back to `FALLBACK_MAX_TEXTURE_DIM` if the render device isn't available.
-///
-/// # Tall block limitation
-///
-/// Each block renders to a single GPU texture. When a block's pixel height
-/// exceeds this limit (e.g. large `find` output, `cat` of a long file),
-/// the texture is clamped and `render_block_textures` applies a compensating
-/// `Affine::scale_non_uniform` so text displays at correct scale — but with
-/// reduced Y resolution. At 2x HiDPI the threshold halves.
-///
-/// The proper fix is **tiled rendering**: render only the visible portion of
-/// tall blocks into a viewport-sized texture, with shader UV remapping.
-/// See tech_debt.md item 4 for the full design assessment (~1-2 day lift).
 #[derive(Resource, Clone, Copy)]
 pub struct GpuTextureLimits {
     pub max_texture_dim: u32,
 }
 
-// ============================================================================
-// MAIN WORLD SYSTEMS
-// ============================================================================
-
-/// Round a logical-pixel dimension so that `logical * scale` lands exactly
-/// on a physical pixel boundary, then convert back to logical pixels.
-///
-/// `UiRttTexture`'s physical texture is sized by
-/// [`crate::view::ui_rtt::ui_rtt_texture_dims`] as `ceil(logical *
-/// scale)`. A `built_width`/`built_height` that isn't already a multiple of
-/// `1/scale` produces a physical texture whose aspect ratio doesn't quite
-/// match the logical node's — the MSDF vertex builder maps glyph
-/// coordinates into that texture's NDC space assuming an exact match, so
-/// any drift here shows up as sub-pixel stretch. Rounding both dimensions
-/// through this function keeps `ceil` in `ui_rtt_texture_dims` a no-op
-/// (the value is already an integer physical pixel count).
+/// Rounds a logical dimension to a physical pixel boundary so `ui_rtt_texture_dims`'s
+/// `ceil(logical * scale)` matches `built_width * scale` without aspect distortion.
 pub(crate) fn round_to_physical_px(logical: f32, scale: f32) -> f32 {
     (logical * scale).round() / scale
 }
 
-/// Resize block textures to match physical pixel dimensions.
+/// Resizes RTT textures for all [`MsdfSurface`] entities after layout.
 ///
-/// Runs after each surface's own content build (the conversation surface,
-/// the MSDF overlay/shell-dock/editor/diff text surfaces) so
-/// `built_width`/`built_height` are up to date. Every one of those carries
-/// [`MsdfSurface`] (via [`msdf_surface_bundle`]), so one filter covers all
-/// of them by construction; see that marker's docs for why this is no
-/// longer a hand-maintained `Or<With<...>>` list.
+/// Note: Bevy prepares the `GpuImage` one frame after `Image` mutation, so
+/// `render_msdf_block_textures` tolerates that one-frame gap.
 pub fn resize_block_textures(
     mut block_query: Query<
         (&mut UiRttTexture, &MaterialNode<BlockFxMaterial>, &mut ImageNode),
@@ -365,23 +232,8 @@ pub fn resize_block_textures(
     }
 }
 
-// ============================================================================
-// RENDER WORLD SYSTEMS
-// ============================================================================
-
-/// Render MSDF geometry + text glyphs to per-block textures.
-///
-/// This is the sole renderer of block cell texture content — no vello pass
-/// runs before it. Two composited passes run per item, in order: flat-colored
-/// music geometry (staff lines, beams, slurs, ties, repeat dots) first, then
-/// MSDF glyphs on top — reproducing the "lines under glyphs" layering ABC
-/// used to get from vello, now with geometry as the first MSDF-world layer
-/// instead. A block is only considered "settled" (its `version` advances
-/// into `last_rendered`, stopping re-extraction) once EVERY non-empty layer
-/// it has has rendered successfully this frame — a block with geometry ready
-/// but glyphs still atlas-pending must keep re-extracting every frame, not
-/// have its pending glyphs silently forgotten because geometry alone
-/// "counted" as done.
+/// Renders flat-colored geometry then MSDF glyphs into each surface's RTT texture.
+/// Advances `last_rendered` only when all non-empty layers succeed.
 pub fn render_msdf_block_textures(
     msdf_renderer: Option<Res<MsdfBlockRenderer>>,
     geometry_renderer: Option<Res<MusicGeometryRenderer>>,
@@ -593,37 +445,18 @@ pub fn render_msdf_block_textures(
     }
 }
 
-// ============================================================================
-// MSDF EXTRACTION
-// ============================================================================
-
-/// Extracted MSDF block data for the render world.
 struct ExtractedMsdfBlockItem {
     glyphs: Vec<crate::text::msdf::PositionedGlyph>,
-    /// Flat-colored geometry — ABC engraving (staff lines, beams, slurs,
-    /// ties, repeat dots) or Diff background bands; empty for every other
-    /// block kind. See `MsdfBlockGeometry`'s doc comment for why this rides
-    /// the SAME `version` gate as `glyphs` rather than carrying its own.
     geometry: Vec<GeometryVertex>,
     image_handle: Handle<Image>,
-    /// Physical pixel dims of the render target (`ceil(logical * scale)`,
-    /// see `ui_rtt::ui_rtt_texture_dims`) — also what `build_vertices` maps
-    /// glyph coordinates into (Fix 3; `built_width`/`built_height` on
-    /// `UiRttTexture` are logical and no longer needed here).
     width: u32,
     height: u32,
-    /// This surface's own logical→physical mapping (`width / built_width`).
-    /// UI-node surfaces size their texture `ceil(logical * window_scale)` so
-    /// this equals the window scale; world-space MSDF panels (time well
-    /// cards/legend) allocate 1:1 textures so it is 1.0 regardless of DPI —
-    /// the window scale factor must never be assumed here.
+    /// Per-surface `width / built_width` (window scale for UI nodes, 1.0 for world-space panels).
     scale: f32,
     version: u64,
     rainbow: bool,
 }
 
-/// A surface's logical→physical scale from its texture + build-space widths.
-/// Falls back to 1.0 when the build width is degenerate (never-built panel).
 fn msdf_item_scale(tex_width: u32, built_width: f32) -> f32 {
     if built_width > 0.0 {
         tex_width as f32 / built_width
@@ -632,15 +465,10 @@ fn msdf_item_scale(tex_width: u32, built_width: f32) -> f32 {
     }
 }
 
-/// Resource holding extracted MSDF block data.
 #[derive(Resource, Default)]
 pub struct ExtractedMsdfBlockData {
     items: Vec<ExtractedMsdfBlockItem>,
     last_rendered: HashMap<AssetId<Image>, u64>,
-    /// Consecutive frames a texture's MSDF render was skipped (target not
-    /// GPU-prepared yet, pipeline not ready, etc). Used to keep the
-    /// known-benign one-frame `GpuImage` preparation delay at `debug!`
-    /// while still escalating to `warn!` if a texture stays stuck.
     skip_attempts: HashMap<AssetId<Image>, u32>,
 }
 
@@ -765,20 +593,6 @@ fn should_extract_msdf_block(version: u64, _glyphs_empty: bool, last_rendered: u
 mod tests {
     use super::*;
 
-    // -- resize_block_textures marker filter --------------------------------
-
-    /// Every MSDF surface must carry [`MsdfSurface`] (via
-    /// [`msdf_surface_bundle`]) or it keeps its `ImageNode::default()`
-    /// placeholder — which lacks RENDER_ATTACHMENT, so the first render pass
-    /// into it is a fatal wgpu validation error (how `Screen::Diff` crashed
-    /// the app on open, 2026-08-03, before the marker filter grew a
-    /// `DiffSurface` arm). Spawns `marker` through the real
-    /// `msdf_surface_bundle` — the same call every screen's panel-spawn
-    /// function makes — so this exercises production code, not a
-    /// hand-reimplemented copy of it, and generalizes for free: a future
-    /// surface that uses the bundle passes without a new `Or<>` arm
-    /// anywhere; one that hand-rolls its components instead is exactly the
-    /// mistake this test exists to catch.
     fn assert_surface_gets_renderable_texture(marker: impl Bundle) {
         use bevy::ecs::system::RunSystemOnce;
 
@@ -843,21 +657,8 @@ mod tests {
         assert_surface_gets_renderable_texture(crate::view::shell_dock::MsdfShellDockText);
     }
 
-    // -- round_to_physical_px (Fix 2: built_width physical-pixel rounding) -
-    //
-    // `rtt.built_height` was already rounded this way (the NDC-aspect-
-    // mismatch comment above `total_height` predates this fix); `built_width`
-    // stored the raw fractional Taffy width, which `ui_rtt_texture_dims`
-    // (ceil(logical * scale)) and the MSDF vertex builder (divides by the
-    // *stored* built_width/height, not the physical texture size — see Fix 3)
-    // both assume is already physical-pixel-exact.
-
     #[test]
     fn round_to_physical_px_is_exact_at_integer_scale() {
-        // Scale 1.0: every logical pixel is already a physical pixel, so a
-        // fractional Taffy width (e.g. from flex remainder distribution)
-        // still needs the round — this is the exact scale-1.0 HiDPI-off case
-        // the bug report covers.
         assert_eq!(round_to_physical_px(100.0, 1.0), 100.0);
         assert_eq!(round_to_physical_px(100.4, 1.0), 100.0);
         assert_eq!(round_to_physical_px(100.6, 1.0), 101.0);
@@ -865,17 +666,11 @@ mod tests {
 
     #[test]
     fn round_to_physical_px_lands_on_a_physical_pixel_at_fractional_scale() {
-        // The bug this fixes: a fractional `scale` (common HiDPI values
-        // like 1.25, 1.5) turns an un-rounded logical width into a
-        // fractional physical pixel count, which is what corrupted the NDC
-        // aspect ratio (`ui_rtt_texture_dims` then `ceil()`s a non-integer,
-        // and the vertex builder's implicit "built_width*scale ==
-        // texture_width" assumption breaks).
         for &(logical, scale) in &[
             (100.4_f32, 1.25_f32),
             (247.3, 1.5),
             (63.999, 2.0),
-            (1.0, 1.3333334), // 4/3 — a genuinely awkward scale factor
+            (1.0, 1.3333334),
         ] {
             let rounded = round_to_physical_px(logical, scale);
             let physical = rounded * scale;
@@ -887,21 +682,14 @@ mod tests {
         }
     }
 
-    // -- msdf_item_scale ----------------------------------------------------
-
     #[test]
     fn msdf_item_scale_is_window_scale_for_ui_surfaces() {
-        // UI-node surfaces allocate ceil(logical * window_scale) textures,
-        // so the per-item scale recovers the window scale exactly.
         assert_eq!(msdf_item_scale(512, 256.0), 2.0);
         assert_eq!(msdf_item_scale(384, 256.0), 1.5);
     }
 
     #[test]
     fn msdf_item_scale_is_one_for_world_space_panels() {
-        // Time-well cards/legend allocate 1:1 textures (world-space quads):
-        // their glyphs must NOT scale with window DPI — the regression that
-        // made card text overflow its board on the 4k machine.
         assert_eq!(msdf_item_scale(256, 256.0), 1.0);
     }
 
@@ -909,8 +697,6 @@ mod tests {
     fn msdf_item_scale_survives_degenerate_build_width() {
         assert_eq!(msdf_item_scale(256, 0.0), 1.0);
     }
-
-    // -- should_extract_msdf_block -----------------------------------------
 
     #[test]
     fn unallocated_texture_waits_for_resize_before_extraction() {

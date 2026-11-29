@@ -1,69 +1,15 @@
-//! The conversation surface — main-world core.
+//! Entity-free conversation surface renderer (main-world side).
 //!
-//! This is the entity-free half of the conversation-surface rewrite
-//! (`docs/conversation-surface.md`): block text is formatted into a cache
-//! keyed by `BlockId` ([`content`]), given a border and the layout that
-//! border implies ([`chrome`]), shaped once into chunked glyph runs
-//! ([`chunk`] + [`shape_cache`]), measured back into
-//! [`ConversationGeometry`], and finally reduced to a scroll window of
-//! document-space runs and chrome quads the render world will extract
-//! ([`window`] + [`chrome`]). No Bevy UI node, no per-block RTT, no taffy —
-//! a block that scrolls into view costs a binary search and a buffer
-//! re-upload, not a spawn.
+//! Block text is formatted into a cache keyed by `BlockId` ([`content`]), given
+//! a border and layout ([`chrome`]), shaped into chunked glyph runs ([`chunk`]
+//! + [`shape_cache`]), measured back into [`ConversationGeometry`], and reduced
+//! to a scroll window of document-space runs and chrome quads for extraction
+//! ([`window`] + [`chrome`]). Rich content rides the same spine via [`rich`].
 //!
-//! Rich content rides the same spine: [`rich`] turns a detected ABC tune,
-//! diff, sparkline or image placeholder into the geometry that draws under a
-//! block's glyphs, and an SVG into a cached raster the surface draws as a
-//! textured quad. Four pipelines, one pass, in that order — chrome, geometry,
-//! rasters, glyphs (`text::msdf::surface_renderer`).
-//!
-//! This is the only conversation renderer — the legacy Bevy-UI column of
-//! per-block RTT textures (and the `ConversationRenderPath` flag that used to
-//! pick between them) has been deleted. The shared spine —
-//! `sync_conversation_geometry`, `smooth_scroll`, `scroll_render_mode` —
-//! lives in `cell::plugin`/`view::scroll` and is not touched here.
-//!
-//! # Schedule placement
-//!
-//! `cell::plugin::CellPhase` runs `Input → Sync → Spawn → Buffer → Layout` in
-//! `Update`. `sync_conversation_geometry` is the *last* thing in `Spawn`, and
-//! `smooth_scroll` sits in `Layout`. That fixes where the four surface sets
-//! belong:
-//!
-//! - All four sets run **after `sync_conversation_geometry`** (they read row
-//!   structure and write measured heights into it) and **after
-//!   `smooth_scroll`**, chained Content → Shape → Measure → Window. The
-//!   load-bearing part is Shape-after-ease: the shape band must be a
-//!   function of the frame's FINAL offset, or a large ease step (G-jump,
-//!   flick) moves the window past the rows Shape prepared and the frame
-//!   draws a blank band. Anchor compensation in Measure stays same-frame: it
-//!   shifts `offset` and `target_offset` by the same delta after the ease,
-//!   preserving the eased trajectory, and
-//!   extraction (ExtractSchedule, after all of Update) reads the corrected
-//!   value. The ease's `max_offset` clamp sees `content_height` one frame
-//!   stale — the same phase relationship the legacy path's own `PostUpdate`
-//!   height readback once had.
-//! - [`SurfaceSet::Window`] last, because the window is a function of the
-//!   final offset *and* the heights Measure just applied.
-//!
-//! Note these sets deliberately do **not** join `CellPhase`: the surface
-//! path replaced `Buffer`/`Layout`'s legacy occupants rather than extending
-//! them, and `CellPhase` itself now carries no conversation-content systems
-//! at all past `Spawn`. The orderings above are expressed against the two
-//! systems this module anchors to (`sync_conversation_geometry`,
-//! `smooth_scroll`), not against a phase.
-//!
-//! # Dead code
-//!
-//! This module carried a blanket `#![allow(dead_code)]` while it was built in
-//! stages, covering groundwork later stages would consume: `ShapedChunk::byte_range`
-//! (the incremental tail), `ShapedBlock::glyph_count` and
-//! `ShapedBlockCache::total_glyphs` (the eviction budget),
-//! `ShapedBlock::last_used` (the LRU order). All four now have callers, so
-//! the blanket allow is gone.
-//! What is left is allowed **item by item**, each with its reason, which is
-//! the point: a new unused item now shows up as a warning instead of hiding
-//! under a module-wide waiver.
+//! All four `SurfaceSet` stages (`Content -> Shape -> Measure -> Window`) run in
+//! `Update` chained after `sync_conversation_geometry` and `smooth_scroll` so
+//! shaping uses the frame's final scroll offset and anchor compensation adjusts
+//! `offset`/`target_offset` in the same frame.
 
 use std::ops::Range;
 

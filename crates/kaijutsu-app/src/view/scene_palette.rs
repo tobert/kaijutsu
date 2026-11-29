@@ -1,22 +1,9 @@
-//! The 3D scene lane's palette resource — the app-side face of `[scene]` in
-//! theme.toml (docs/color.md).
+//! 3D scene palette resource (`[scene]` in `theme.toml`).
 //!
-//! [`ScenePalette`] carries the scenes' identity hues (linearized for the HDR
-//! pipeline), the brightness tier ladder, live-signal gains, and the camera
-//! post chain. It is initialized from compiled defaults (mirroring
-//! [`SceneData::default()`], tested below) so the app renders correctly
-//! before the kernel answers, and replaced wholesale when a theme arrives
-//! over RPC (`connection::actor_plugin::apply_theme_from_rpc`).
-//!
-//! Apply semantics: `[scene.post]` hot-applies to the live camera via
-//! [`apply_scene_post_on_change`]; hues/tiers/gains are read at *spawn time*,
-//! so a running room re-skins on the next room entry — a documented trade
-//! (materials are built once at spawn), not an accident.
-//!
-//! Color-space contract: theme hues are sRGB hex in the file; everything in
-//! this resource is **linear** (`LinearRgba`), ready to feed unlit/emissive
-//! materials and shader uniforms directly. Don't hand these to the post-
-//! tonemap UI shader lane — that lane wants sRGB (see docs/color.md).
+//! Initialized from compiled defaults matching `SceneData::default()`, hot-updated
+//! over RPC (`ThemeReceived`). Scene materials read hues at spawn time, while
+//! `[scene.post]` hot-applies to the live camera. Everything here is linear
+//! (`LinearRgba`) for HDR/unlit materials — do not pass straight to post-tonemap UI shaders.
 
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::post_process::bloom::Bloom;
@@ -70,9 +57,8 @@ pub struct ScenePalette {
     pub bloom_low_frequency_boost: f32,
     pub tonemapper: Tonemapping,
 
-    // ── Lit-chamber mode (OPTIONAL; off by default — docs/color.md) ──
-    /// Light the chamber shell instead of the all-unlit room. Read at spawn
-    /// time: off spawns no lights and builds every material as the unlit path.
+    // ── Lit-chamber mode (off by default) ──
+    /// Light the chamber shell instead of the all-unlit room (read at spawn time).
     pub lit_chamber: bool,
     /// `perceptual_roughness`/`reflectance` for the lit shell surfaces.
     pub chamber_roughness: f32,
@@ -232,10 +218,7 @@ pub fn tonemapper_by_name(name: &str) -> Option<Tonemapping> {
     })
 }
 
-/// An unlit-material [`Color`] from a linear hue, scaled by a brightness
-/// tier or gain (values may exceed 1.0 — the scene lane's HDR-capable
-/// constructor) — the palette's hue × tier convention (docs/color.md's tier
-/// ladder). Shared by every scene module that reads [`ScenePalette`] hues.
+/// Unlit [`Color`] scaled by an HDR tier/gain factor (`> 1.0` blooms).
 pub(crate) fn lin_scaled(c: LinearRgba, k: f32) -> Color {
     Color::LinearRgba(LinearRgba::rgb(c.red * k, c.green * k, c.blue * k))
 }
@@ -396,10 +379,8 @@ impl HeroicPalette {
     }
 }
 
-/// Hot-apply `[scene.post]` to the shared camera whenever the palette
-/// resource changes (theme RPC, or a live mutation over BRP). Bloom threshold
-/// is deliberately NOT driven from the palette — 1.0 is the HDR-tell
-/// boundary contract (docs/color.md).
+/// Hot-apply `[scene.post]` to the shared camera on palette changes.
+/// Bloom threshold stays pinned at 1.0 (HDR boundary contract).
 pub fn apply_scene_post_on_change(
     palette: Res<ScenePalette>,
     mut cameras: Query<(&mut Bloom, &mut Tonemapping), With<Camera3d>>,

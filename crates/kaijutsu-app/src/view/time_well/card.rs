@@ -1,15 +1,6 @@
-//! Pure `ContextInfo` → card-model mapping, band assignment, layout, and the
-//! `LayoutPos → Vec3` well-lift.
+//! Pure `ContextInfo` -> card-model mapping, band assignment, and ring-seat layout.
 //!
-//! This is the seam between the zero-dependency `kaijutsu-viz` substrate (scales,
-//! join, layout — all pure 2D / no glam) and the Bevy app. Per the substrate
-//! notes in `docs/timewell.md` (appendix), the lift to `glam::Vec3` lives
-//! **here**, on the app side, so the substrate stays free of a `glam` version
-//! lockstep.
-//!
-//! Everything in this module is pure (no Bevy `World`, no GPU) and unit-tested.
-//! The Bevy systems in the sibling modules call these functions; the cards they
-//! produce are written onto entity components by the join system.
+//! Seam between `kaijutsu-viz` (pure 2D layout) and Bevy `Vec3` coordinates.
 
 use bevy::math::{Quat, Vec3};
 use kaijutsu_client::ContextInfo;
@@ -17,45 +8,21 @@ use kaijutsu_types::ContextId;
 use kaijutsu_viz::layout::{ALL_BANDS, Band, ContextLifecycle, WellPlacement, assign_ring_seats};
 
 
-/// Card-model fields derived from a single [`ContextInfo`]. Pure data, no Bevy.
-///
-/// The join system writes one of these onto each card entity (as the
-/// `Card` component in the sibling module). Re-deriving on every data tick is
-/// cheap; nothing here triggers relayout.
+/// Card-model fields derived from a [`ContextInfo`] (pure data, no Bevy).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CardData {
-    /// Display title — the context label, or the short id when unlabeled.
     pub title: String,
-    /// Accent bucket key (the performer's name, e.g. "coder"/"banto") used to
-    /// pick a card accent color. Falls back to `provider` for a context with
-    /// no performer.
+    /// Accent bucket key (performer name, falling back to `provider`).
     pub accent: String,
-    /// Model badge text, "provider/model" (or just one side if the other is
-    /// empty; empty string if both are).
     pub model_badge: String,
-    /// Fork badge ("full"/"filtered"/"compact"), absent if not a fork.
     pub fork_badge: Option<String>,
-    /// Synthesis keywords (may be empty).
     pub keywords: Vec<String>,
-    /// Preview of the most representative block (absent if none).
     pub preview: Option<String>,
-    /// Lifecycle band this card belongs to.
     pub band: Band,
-    /// Parent context for lineage overlay (`None` for a root).
     pub forked_from: Option<ContextId>,
-    /// Kernel-synthesized semantic-cluster label, set only for [`Band::Recent`]
-    /// (the lowest ring that still seats cards — nearest analog to the old
-    /// haystack) cards that belong to a cluster. `None` for `Active` and for
-    /// unclustered `Recent` cards. (Semantic clustering proper is a Stage-3
-    /// concern; this mapping just keeps the one existing field meaningful
-    /// under the explicit-placement scheme. It rode `Demoted` until the ring
-    /// collapse of 2026-08-01 retired that ring — same rule, applied to the
-    /// ring that inherited "deepest with cards".)
+    /// Semantic-cluster label (set only for [`Band::Recent`] cards).
     pub cluster_label: Option<String>,
-    /// Whether `paused_at` is set. **Visuals only** — design-only state for
-    /// now (see `ContextRow::paused_at` in kernel_db.rs): the card shows a
-    /// "PAUSED" marker on its own face, but nothing about placement or
-    /// behavior changes.
+    /// Visual-only "PAUSED" badge flag.
     pub paused: bool,
 }
 
@@ -151,20 +118,8 @@ pub fn assign_placement(contexts: &[ContextInfo]) -> WellPlacement<ContextId> {
     assign_ring_seats(&lifecycles)
 }
 
-/// Dense, collision-free order keys that group same-cluster contexts angularly
-/// adjacent.
-///
-/// **Not called by [`assign_placement`]** — recency (or the explicit
-/// promote/demote stamp) orders every ring instead (see its doc). This is the
-/// Stage-3 grouping primitive (`docs/timewell.md`, "Tracks on the wire, and in
-/// the well"): kept live and reachable via its own tests below so it doesn't
-/// bit-rot before its caller lands.
-///
-/// Contexts are ranked `0..n` after sorting by `(cluster_id, id)`, with
-/// **unclustered** contexts (no entry in `cluster_of`) trailing after all
-/// clusters (sorted among themselves by id). Deterministic: the keys depend
-/// only on cluster membership and id, never on input order.
-#[allow(dead_code)] // Stage-3 grouping primitive; not called until tracks land (see doc above)
+/// Dense, collision-free order keys grouping same-cluster contexts adjacent.
+#[allow(dead_code)] // Stage-3 cluster grouping primitive
 pub fn haystack_order_keys(
     contexts: &[ContextId],
     cluster_of: &std::collections::HashMap<ContextId, ClusterAssignment>,
@@ -188,13 +143,7 @@ pub fn haystack_order_keys(
         .collect()
 }
 
-/// Walk the fork lineage of `start` upward, returning the set of its ancestor
-/// context ids (parents, grandparents, … to the root). Excludes `start` itself.
-///
-/// `parent_of` maps a context to its `forked_from` parent (`None` at a root). The
-/// walk is cycle-safe — a parent already seen ends it — so a malformed lineage
-/// can't hang the overlay. Drives the on-demand lineage highlight: select a card,
-/// its ancestry lights up (the lineage overlay, `docs/timewell.md`).
+/// Returns the fork-lineage ancestor IDs of `start` (excluding `start`, cycle-safe).
 pub fn ancestors(
     start: ContextId,
     parent_of: impl Fn(ContextId) -> Option<ContextId>,
@@ -236,57 +185,17 @@ pub fn well_tilt_quat() -> Quat {
     Quat::from_rotation_x(WELL_TILT)
 }
 
-// ============================================================================
-// STACKED BAND RINGS (one magic-ring per explicit/automatic ring — cards seated on it)
-// ============================================================================
-//
-// The well is a stack of concentric magic-circle rings — `Active` on top,
-// `Recent` a step below it — hanging over the room's table, with the event
-// horizon lying flat on the floor beneath them (`scene::RING_DECK_DEPTH`).
-// Each ring's cards are seated **evenly around its ring**, on the ring line,
-// like slides in a Kodak Carousel tray (see [`ring_seat`]). This SUPERSEDES
-// the earlier spiral-within-terrace layout — cards moved from *between* rings
-// to *on* rings. A card's position keys only on its `(band, within_index)`
-// pair and the ring's card count, so appends spread evenly around a ring
-// without reflowing another ring. See `docs/timewell.md`.
+// Stacked band rings (`Active` on top, `Recent` below) with cards evenly seated around each ring.
 
-/// Outermost ring radius — the `Active` ring at the mouth. Expanded (was ~330)
-/// so the well reads big. **Amy-tunable.**
 const SPIRAL_R_MOUTH: f32 = 500.0;
-/// Radius floor — the **mouth-open invariant**: no ring, in any band, shrinks
-/// below this; the center stays reserved for the ring deck / accretion glow.
 const SPIRAL_R_THROAT: f32 = 48.0;
-/// Each deeper band's ring radius = the previous band's × this — a *modest*
-/// per-band shrink so the rings nest/stack without collapsing toward the axis.
-/// **Amy-tunable.**
 const RING_RADIUS_STEP: f32 = 0.85;
-/// Funnel-local depth (−Z) **step** per lower band: `Active` sits at depth 0
-/// and each colder band steps this much deeper, so the rings stack as distinct
-/// planes (Up/Down reads as moving between them).
-///
-/// Since the rings were laid parallel to the floor
-/// (`scene::STATION_CENTER_PLACEMENT`'s rotation), funnel depth maps 1:1 onto
-/// world height: **`world_y = 160 + 0.5 · depth`** (160 =
-/// `room::TABLE_TOP_Y` + `scene::STATION_CENTER_LIFT`; 0.5 =
-/// `scene::STATION_CENTER_SCALE`). So this step is a *height* knob now, and
-/// −150 puts `Active` at world y=160 and `Recent` at y=85 — the lower ring
-/// hanging just clear of the tabletop (`room::TABLE_TOP_Y` = 70), the
-/// invariant `scene::every_band_ring_hangs_above_the_room_floor_and_its_table`
-/// guards. Steepen it and `Recent` sinks into the table. **Amy-tunable.**
+/// Funnel-local depth (`-Z`) step per lower band; maps to world height via
+/// `Stations` (`Recent` hangs at `y = 85`, above `TABLE_TOP_Y = 70`).
 const RING_DEPTH_STEP: f32 = -150.0;
-/// Per-within-index geometric decay retained for [`spiral_scale`] (the
-/// within-band scale falloff); it no longer positions cards.
 const SPIRAL_DECAY: f32 = 0.93;
-/// Card scale floor at the deepest band (mouth cards are 1.0), used by
-/// [`spiral_scale`]. Kept high so cards stay readable as they recede.
 const SPIRAL_SCALE_THROAT: f32 = 0.52;
 
-/// Number of band rings — one per [`Band`] variant (two, since the ring
-/// collapse of 2026-08-01: `Active` and `Recent`). Exposed for the
-/// ring-centric nav state (array sizes in `scene::TimeWellState`) and read by
-/// [`spiral_scale`] to divide its scale envelope. Was duplicated as a private
-/// `N_TERRACES` — same expression, same value, two names left over from the
-/// four-terrace era.
 pub const N_BANDS: usize = ALL_BANDS.len();
 
 /// The **gate** angle: the seat angle a ring is spun to so the selected card
@@ -457,37 +366,10 @@ pub fn spiral_positions(
     (flat, pos)
 }
 
-// ── Horizon label (the "+N" count; spawned by `scene::spawn_well_furniture`,
-// filled by `text::build_horizon_label`). The per-band ring labels that once
-// shared this column were removed 2026-07-06 (the reading card's SPECS
-// `band` line carries band names). ──
-
-/// Amy-tunable: funnel-local radius the "+N" count parks at, out on the
-/// event-horizon disc itself. Bounded on both sides: it must clear the room's
-/// table plinth (`room::TABLE_PLINTH_RADIUS` = 145 world = 290 funnel-local at
-/// `scene::STATION_CENTER_SCALE` 0.5) so the text lies on the disc rather than
-/// on the plinth, and stay inside the disc's own edge
-/// (`scene::RING_DECK_SIZE` / 2 = 550 local) so it doesn't float off into the
-/// room. `horizon_label_rides_the_horizon_disc` pins both bounds.
 const HORIZON_LABEL_RADIUS: f32 = 400.0;
-
-/// Amy-tunable: how far the label floats above the horizon disc's own plane,
-/// in funnel-local units along the ring axis (which the placement stands up as
-/// world +Y). Deliberately tiny — just enough air to beat z-fighting against
-/// the disc it labels: 8 local = 4 world units.
 const HORIZON_LABEL_LIFT: f32 = 8.0;
 
-/// World position for the event-horizon "+N" label: lying on the horizon disc
-/// ([`super::scene::RING_DECK_DEPTH`], the accretion disc on the room floor),
-/// gate-side so it sits where the camera looks, floated a hair off the disc
-/// plane by [`HORIZON_LABEL_LIFT`], same recline as everything else
-/// ([`well_tilt_quat`]).
-///
-/// Re-anchored 2026-08-01 with the ring collapse: it used to park one more
-/// depth-step past the (now-retired) `Demoted` ring, which — once the rings
-/// went parallel to the floor — meant an unreadable chip hanging in mid-air
-/// below the room floor. It now belongs to the disc, which is what the count
-/// has always been about.
+/// Position for the event-horizon "+N" label on the horizon disc, gate-side.
 pub fn horizon_label_pos() -> Vec3 {
     let a = GATE_ANGLE;
     let r = HORIZON_LABEL_RADIUS;

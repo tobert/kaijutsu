@@ -1,14 +1,7 @@
-//! Document sync — the context change feed → DocumentCache → MainCell.
+//! Document sync: context change feed (`ContextMirror`) -> `DocumentCache` -> `MainCell`.
 //!
-//! docs/change-feed.md is normative here. The block document is a
-//! `ContextMirror` (crates/kaijutsu-client/src/context_feed.rs) fed by a
-//! per-context change feed; the old `ServerEvent::BlockTextOps` wire is gone.
-//! `handle_block_events` still owns `ContextJoined`; `drain_context_feeds`
-//! is the steady-state and recovery driver, replacing the old
-//! `check_cache_staleness` poll. The compose draft (Lane C slice 3) rides
-//! this same mirror as an ordinary `Status::Draft` block — there is no more
-//! separate input-doc hydration or `InputTextOps`/`InputCleared` handling
-//! here; see `kaijutsu_client::draft_ledger::draft_of`.
+//! `drain_context_feeds` drives steady-state updates and per-context resubscribe/rehydrate
+//! recovery. Local compose drafts ride the same mirror as `Status::Draft` blocks.
 
 use bevy::prelude::*;
 
@@ -44,26 +37,8 @@ fn screen_revealing_switched_context(current: Screen) -> Option<Screen> {
 
 /// Handle context-join bookkeeping (`RpcResultMessage::ContextJoined`).
 ///
-/// The block document itself is no longer hydrated here. A `ContextJoined`
-/// carries no document state to apply any more — `drain_context_hydrations`
-/// (below) installs the mirror once the background subscribe+`getBlocks`
-/// finishes, on its own channel (a live `mpsc::Receiver<FeedEvent>` can't
-/// ride `RpcResultMessage`: `MessageReader` hands out shared references, and
-/// a receiver can't be moved out of one — see `ContextHydrationChannel`).
-/// This function only reacts to the join *event* — set active, satisfy a
-/// pending switch. It used to also re-enable scroll-follow whenever the view
-/// was near the bottom and layout advanced (streamed block/text changes ride
-/// the per-context change feed now; see `drain_context_feeds`) — that was
-/// the sticky-follow yank bug: scrolling up within the 50px
-/// `is_at_bottom()` band, pausing one frame, and the next streamed block
-/// silently snapped the view back to the bottom.
-/// Follow is sticky now — once the user scrolls away from the tail it stays
-/// off until they explicitly return (`ScrollToEnd`/`start_following`, or
-/// scrolling target back to true bottom, `ConversationScrollState::scroll_by`)
-/// — so new content arriving is no longer a re-latch trigger. Compose-input
-/// hydration is gone too (Lane C slice 3): the draft is an ordinary block,
-/// so it arrives on the same change feed as everything else — no separate
-/// fetch needed.
+/// Mirrors hydrate asynchronously via `ContextHydrationChannel` (`drain_context_hydrations`);
+/// scroll follow stays sticky off once the user scrolls away from the tail.
 pub fn handle_block_events(
     mut result_events: MessageReader<RpcResultMessage>,
     mut doc_cache: ResMut<crate::cell::DocumentCache>,
@@ -159,13 +134,8 @@ pub fn drain_context_hydrations(
     }
 }
 
-/// Drain every followed context's change feed once per frame, applying
-/// deliveries to their mirrors (`DocumentStore::drain_feeds`) and reacting to
-/// `Resubscribed`/`Terminated`/`Desynced` by re-hydrating in the background
-/// (docs/change-feed.md rules 21-28). This is the change feed's replacement
-/// for the old poll-driven staleness sweep (`check_cache_staleness`, deleted)
-/// — recovery is now driven by the feed itself, per context, instead of a
-/// coarse generation bump on `ServerEvent::Reconnected`.
+/// Drain each followed context's change feed per frame and trigger background
+/// re-hydration on `Resubscribed`, `Terminated`, or `Desynced`.
 pub fn drain_context_feeds(
     mut doc_cache: ResMut<crate::cell::DocumentCache>,
     actor: Option<Res<crate::connection::RpcActor>>,
@@ -314,23 +284,8 @@ pub fn sync_main_cell_to_conversation(
         return;
     }
 
-    // `CellEditor.store` is a `RenderBlockStore` (`view::render_store`) —
-    // the local render buffer every other view system already reads
-    // (block_border.rs, the view systems, diff_view, timeline, …). The change-feed
-    // mirror holds plain `BlockSnapshot`s, so `CellEditor::rebuild_from`
-    // materializes them into a fresh store, folded by the viewer's folds for
-    // this context, and applies the shared auto-fold rule
-    // (`RenderBlockStore::rebuild`). This runs nearly every frame during
-    // live streaming, not just at hydration boundaries.
-    // `ContextMirror::blocks()` is already document order, so a plain
-    // left-to-right insert reproduces it.
-    //
-    // The local principal's own compose draft (Lane C slice 3: an ordinary
-    // `Status::Draft` block riding this same mirror) is skipped here — it
-    // already renders in the compose box, so materializing it into the
-    // transcript too would double-render it. A co-player's draft is left
-    // alone deliberately: watching a neighbor type is a feature, not a bug
-    // (see `block_border.rs`'s `Status::Draft` handling).
+    // Materialize ContextMirror snapshots into RenderBlockStore, skipping our own
+    // `Status::Draft` (rendered in compose box) while keeping co-players' drafts.
     let principal_id = session_principal.0.unwrap_or_else(|| editor.store.principal_id());
     // A fold leaves open the block the reader is on.
     let held = focus.reader_block(&scroll_state, geometries.get(entity).ok());
@@ -593,13 +548,6 @@ mod tests {
         );
     }
 
-    /// The bug this fixes: a switch landing while the room (which owns the
-    /// time well as furniture, zoomed in or not — `Screen::TimeWell` retired
-    /// in Slice D, `lovely-swimming-prism.md`) owns the viewport must reveal
-    /// the conversation, not leave the user staring at the room. Covers both
-    /// the peer `switch_context` action and the server-pushed
-    /// `ContextSwitched` (fork / `kj context switch`) — both funnel through
-    /// `handle_context_switch`, which is where this decision is applied.
     #[test]
     fn switching_while_in_room_reveals_conversation() {
         assert_eq!(

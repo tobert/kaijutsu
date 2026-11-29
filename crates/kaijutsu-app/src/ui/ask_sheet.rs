@@ -1,44 +1,10 @@
-//! The ask sheet — the app's answer to an approval ask waiting on you.
+//! Approval ask sheet popup (`docs/approval-identity.md`).
 //!
-//! An ask is a request the kernel recorded and will not act on until a
-//! reviewer answers it (`docs/approval-identity.md`). The switchboard lamp
-//! and `!n` on the hints line say one is waiting; this is the surface you
-//! answer from.
-//!
-//! ## A popup over the screen, not a widget in it
-//!
-//! One centered MSDF text panel of [`ui::msdf_panel`](super::msdf_panel)'s
-//! kind, `PANEL_WIDTH_FRACTION` of the frame wide, top-anchored under the
-//! north dock — anchored rather than vertically centered so the panel grows
-//! downward as a plan gets longer instead of sliding under the reader's eyes,
-//! and so it sits directly beneath the `!n` marker that announced it.
-//!
-//! ## It raises itself
-//!
-//! An open ask in the context on screen raises the sheet on
-//! `Screen::Conversation` and `Screen::Room`, and never on `Screen::Editor`
-//! or `Screen::Diff` — a vi surface owns the keys wherever it is live
-//! (`docs/input.md`, "Escape — two meanings total"). Someone else's ask
-//! raises it too, read-only: [`AskSummary::answerable_by`] decides only
-//! whether the answer keys are live. Esc puts the ask **aside**: the ask stays open, the `!n` marker stays, and
-//! the sheet re-raises only on a context switch back or when a new ask
-//! arrives.
-//!
-//! ## Decisions are ledger rows
-//!
-//! `a`/`A`/`d` write an [`AskDecisionRequested`] and change nothing here.
-//! The mirror sends it as `decide_ask`, which authors no block in any
-//! transcript. The ledger push that closes the ask is what takes the sheet
-//! down, whichever surface answered — and once the closed ask's record is
-//! read, a notice says what became of it. A refusal, a lost race, or an ask
-//! that is not yours to answer all produce a notice too: a decision key never
-//! does nothing silently.
-//!
-//! ## Honesty
-//!
-//! The PLAN block renders exactly the statements the ledger carries. There
-//! is no plan tree and no per-statement verdict, because the wire has
-//! neither; the block is shaped to take them when it does.
+//! Raises automatically on `Screen::Conversation` and `Screen::Room` for an
+//! open ask in the current context (read-only if not answerable by you; never
+//! steals keys on vi screens `Editor`/`Diff`). Esc puts the ask aside until
+//! context switch or a new ask arrives; `a`/`A`/`c`/`C`/`d`/`e`/`t` submit
+//! ledger decisions/reassignments.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -228,8 +194,7 @@ pub fn screen_allows_sheet(screen: Screen) -> bool {
     matches!(screen, Screen::Conversation | Screen::Room | Screen::Heroic)
 }
 
-/// Whether [`refresh_aside`] would change anything — the guard that keeps
-/// `sync_ask_sheet` from marking the state changed on an idle frame.
+/// Guard that avoids marking `AskSheetState` changed when pending/aside state is unchanged.
 pub fn aside_needs_refresh(
     state: &AskSheetState,
     pending_ids: &[&str],
@@ -241,12 +206,8 @@ pub fn aside_needs_refresh(
         || state.aside.iter().any(|id| !pending_ids.contains(&id.as_str()))
 }
 
-/// Fold one refresh of the pending set into the aside bookkeeping.
-///
-/// The aside set is lifted by either thing that changes the situation: a
-/// context switch (you looked away and came back) or a pending id nobody has
-/// seen before (a new ask arrived). Ids that are no longer pending are
-/// dropped, so `aside` cannot grow without bound.
+/// Update `aside` bookkeeping on a pending-set refresh, clearing `aside` on
+/// context switches or newly arrived ask ids and pruning resolved ids.
 pub fn refresh_aside(state: &mut AskSheetState, pending_ids: &[&str], context_changed: bool) {
     let arrived = pending_ids.iter().any(|id| !state.known.contains(*id));
     if context_changed || arrived {
@@ -299,12 +260,7 @@ pub fn step_showing(showing: Option<&str>, pending_ids: &[&str], delta: isize) -
     Some(pending_ids[next].to_string())
 }
 
-/// The one-line outcome of an ask that left the open set (`docs/tui.md`,
-/// "Asks"): `ask 01a04eb6 allow once by you`, `… by banto`, `… expired`.
-///
-/// The words come from the recorded decision option when there is one and
-/// from the status when there is not — an expired or abandoned ask was never
-/// decided by anyone, and saying "allow" about it would be a lie.
+/// Formats a closed ask's outcome notice (`ask <id> allow once by you`, `... expired`).
 pub fn departure_notice(ask: &AskDetail, me: Option<PrincipalId>) -> String {
     let id = short_request_id(&ask.summary.request_id);
     let decision = ask.decision.as_ref();
@@ -459,12 +415,7 @@ pub fn request_for(
     })
 }
 
-/// The labels of the keys `me` has on this ask, in key-line order. Every key
-/// here is one [`request_for`] would send; a key it would refuse is not
-/// offered (`docs/tui.md`, "Asks").
-///
-/// `bracketed` is the sheet's style (`[a]llow once`); the ribbon's three
-/// older keys are plain (`a allow once`).
+/// Labels of keys `me` can actually send on `ask`, in key-line order.
 pub fn answer_key_labels(ask: &AskSummary, me: Option<PrincipalId>, bracketed: bool) -> Vec<String> {
     let sent = |action: Action| matches!(request_for(&action, ask, me), Some(Ok(_)));
     let performer = who(&ask.performer);
@@ -644,16 +595,8 @@ pub fn sheet_head(ask: &AskDetail, me: Option<PrincipalId>, now_ms: i64, cols: u
     rows
 }
 
-/// The scrolling rows: the plan as the gate recorded it, then the
-/// environment it would run in.
-///
-/// The plan is the ask's `statements`, numbered, one per statement. That is
-/// all the ledger carries today — no tree, no per-statement verdict — and
-/// inventing either would put words in the kernel's mouth.
-///
-/// `gap` is [`LedgerMirror::record_gap`]: while the full record is unread,
-/// the sheet says so where the environment would be, so an empty environment
-/// is never mistaken for one the ask recorded.
+/// Build the scrolling sheet rows: numbered plan statements followed by the
+/// recorded environment (or a `gap` placeholder while unread).
 pub fn sheet_body(ask: &AskDetail, gap: Option<&str>, cols: usize) -> Vec<PanelLine> {
     let summary = &ask.summary;
     let mut rows = vec![PanelLine {
@@ -749,12 +692,7 @@ pub const SHEET_ARMING_LINE: &str = "arming… keys still go where you were typi
 pub const UNSYNCED_LINE: &str =
     "ledger not synced \u{2014} showing the last asks this app read; keys act on what the kernel holds";
 
-/// The key line, always the last rows in the panel.
-///
-/// An ask this player may not answer offers no approval keys \u{2014} the sheet is
-/// then a window onto someone else's decision, and a key that would be
-/// refused has no business being advertised (`docs/tui.md`, "Asks"). A
-/// closed ask offers only the way back.
+/// Key legend at the bottom of the sheet (only offers keys the player may answer).
 pub fn sheet_keys(ask: &AskSummary, me: Option<PrincipalId>, pending_total: usize) -> String {
     if !ask.status.is_open() {
         return "[v]iew ledger  Esc back".to_string();
@@ -1440,8 +1378,6 @@ mod tests {
         app.world().resource::<AskSheetState>().keys_armed()
     }
 
-    /// A freshly raised ask does not own the keys; its keys arm one delay
-    /// after it appears (`docs/input.md`, "The approval surfaces").
     #[test]
     fn a_raised_ask_arms_one_hundred_ms_after_it_appears() {
         let mut app = arming_app();
@@ -1537,8 +1473,6 @@ mod tests {
 
     // ── when the sheet raises ─────────────────────────────────────────────
 
-    /// A vi surface owns the keys where it is live, so the sheet never
-    /// raises over the editor or the diff viewer.
     #[test]
     fn only_the_conversation_and_the_room_raise_the_sheet() {
         assert!(screen_allows_sheet(Screen::Conversation));
@@ -1745,8 +1679,6 @@ mod tests {
         );
     }
 
-    /// An expired ask was never decided by anyone. Saying "allow" about it
-    /// would be a lie, so the status is what gets said.
     #[test]
     fn an_ask_that_expired_says_expired_and_names_nobody() {
         let mut gone = ask("01a04eb6", Some(ctx(1)), principal(1));
@@ -1938,9 +1870,6 @@ mod tests {
         assert!(keys.contains("Esc aside"), "{keys}");
     }
 
-    /// The guidance for an ask that is not yours names every way out the
-    /// ledger offers (`docs/approval-identity.md`), not only the reviewer's
-    /// `allow`.
     #[test]
     fn someone_elses_ask_names_cancel_and_escalate_not_only_allow() {
         let me = principal(1);
@@ -1996,8 +1925,6 @@ mod tests {
         assert!(keys.contains("[a]llow once"), "{keys}");
     }
 
-    /// Every key is gated on `AskSummary`'s own predicate and refuses with a
-    /// notice, never silently.
     #[test]
     fn each_ask_key_is_sent_only_when_its_predicate_holds() {
         let me = principal(1);
@@ -2187,8 +2114,6 @@ mod tests {
 
     // ── the whole sheet ───────────────────────────────────────────────────
 
-    /// The key line is the last row whatever the plan does — that is what
-    /// "the key line never leaves the bottom edge" means.
     #[test]
     fn the_key_line_is_always_the_last_row() {
         let me = principal(1);
@@ -2285,10 +2210,6 @@ mod tests {
         app.world().resource::<AskNotice>().current(now).map(str::to_string)
     }
 
-    /// An ask that arrives in the open set, in the context on screen, for
-    /// this player, raises the sheet; the same ask leaving the open set —
-    /// answered here or anywhere — takes it down, and its closed record
-    /// says what became of it.
     #[test]
     fn the_sheet_rises_with_an_open_ask_and_falls_when_it_closes() {
         let me = principal(1);

@@ -1,20 +1,7 @@
-//! The transient keyboard legend — the last survivor of the retired edge HUD
-//! (HUD melt, `docs/timewell.md`). Pressing `?` while dived into the well
-//! toggles a corner readout of the well's verbs on/off; every other edge-HUD
-//! panel (N/E/W/S) melted into scene-native surfaces in slices 1–3 and the
-//! panel set itself retired in slice 4.
+//! Transient keyboard legend toggled by `?` while dived into the well.
 //!
-//! Like the retired panels, this is an **in-scene MSDF panel** (the shared
-//! [`super::panel`] primitive): a `Mesh3d` quad **parented to the well
-//! camera**, so it rides the frame (screen-stable) yet lives in the scene —
-//! HDR/bloom, depth, and the `WellCardMaterial` accent plate, same visual
-//! language as the cards. Being a camera child it always faces the camera (no
-//! billboard system).
-//!
-//! Unlike the old always-on `Legend` slot, this one is **transient**: spawned
-//! on `?`, despawned on a second `?`, on zoom-out, or on room exit — the
-//! well's mouth stays the open browser space until you ask for the cheat
-//! sheet.
+//! Spawns an in-scene MSDF panel ([`super::panel`]) parented to the well camera
+//! so it stays screen-stable; despawns on `?`, zoom-out, or room exit.
 
 use std::f32::consts::FRAC_PI_4;
 
@@ -93,10 +80,7 @@ fn legend_transform(fov_y: f32, aspect: f32) -> Transform {
 
     let w = half_w * 0.32;
     let h = w / (LEGEND_TEX_W / LEGEND_TEX_H);
-    // Pull IN from the corner anchor: right by half-width, UP by half-height
-    // — dropping a bottom-anchored panel DOWN like a top-anchored one pushes
-    // it half off-screen (the retired South HUD panel's live-caught bug,
-    // 2026-07-04).
+    // Pull inward from bottom-left anchor (+w/2, +h/2) so the panel stays onscreen.
     let center = Vec3::new(anchor.x + w * 0.5, anchor.y + h * 0.5, anchor.z);
     Transform::from_translation(center).with_scale(Vec3::new(w, h, 1.0))
 }

@@ -1,43 +1,9 @@
-//! Block border labels — the chrome that is
-//! *glyphs* rather than quads.
+//! Block border labels rendered as glyphs straddling the border stroke.
 //!
-//! `chrome.rs` draws the border box; this module draws the words on it. A
-//! fieldset label ("TOOL CALL kaish", "thinking", "running") straddles the
-//! stroke: the border moves inward by half the label's ascent, and the stroke
-//! is suppressed across the label's x-range so the two never overlap.
-//!
-//! # Three pieces, and why they are separate
-//!
-//! 1. **Derivation** ([`block_label_spec`]) — which strings and which colors,
-//!    read off the `BlockBorderStyle` `cell::block_border` already computed.
-//!    Pure, so the table (`ToolCall` → top + status-bottom, `Thinking` →
-//!    "thinking", …) is testable without a font. The *strings themselves* are
-//!    not restated here: `compute_border_style` owns them, both paths call it,
-//!    and a second copy is exactly the A/B difference nobody can attribute.
-//! 2. **Placement** ([`top_label_placement`], [`bottom_label_placement`]) —
-//!    pure arithmetic over a measured run and a
-//!    border rect, ported from the deleted per-block-cell renderer's label
-//!    placement (see `docs/conversation-surface.md`). The same
-//!    functions feed *both* consumers: `window::assemble_runs` positions the
-//!    glyphs, `chrome::collect_chrome_instances` cuts the stroke gap. One
-//!    arithmetic, so a label can never sit off its own gap.
-//! 3. **Shaping** ([`LabelRunCache`]) — a small cache keyed by
-//!    `(text, color)`. Labels repeat *heavily*: every tool call in a
-//!    conversation says "TOOL CALL kaish" in the same amber, every thinking
-//!    block says "thinking". One shaped run is shared by `Arc` across all of
-//!    them.
-//!
-//! # Where the shaped runs live
-//!
-//! On [`super::shape_cache::ShapedBlock`], not in a cache of their own. That
-//! is the one per-block cache whose lifecycle already matches what labels
-//! need — populated over the shape band, evicted by LRU budget rather than by
-//! band membership, and folded into `WindowKey` through
-//! `ShapedBlockCache::generation()`. A separate per-block label map would have
-//! to mirror all of that, and a generation that churned with *band membership*
-//! (as the chrome cache's would) would re-upload the whole glyph buffer on
-//! every frame of a scroll. See the invalidation note on
-//! [`super::shape_cache::ShapedBlock::labels`].
+//! 1. **Derivation** ([`block_label_spec`]) reads captions/colors from `BlockBorderStyle`.
+//! 2. **Placement** ([`top_label_placement`], [`bottom_label_placement`]) computes
+//!    positions shared by glyph assembly and stroke gap-cutting.
+//! 3. **Shaping** ([`LabelRunCache`]) shares shaped runs via `Arc` keyed by `(text, color)`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -69,14 +35,9 @@ pub struct BlockLabelSpec<'a> {
     pub bottom: Option<LabelSpec<'a>>,
 }
 
-/// Read a block's label set off its computed border style.
+/// Extract a block's label spec from its unfocused border style.
 ///
-/// Labels retain the border's hue at readable opacity. Exclusion dims them
-/// independently of the stroke. Because the style handed in here is the
-/// **unfocused** one (`chrome::BlockChrome::style`), focusing a block recolors
-/// its stroke and leaves its labels alone; see the invalidation note in
-/// [`super::shape_cache::ShapedBlock::labels`] for why that is deliberate
-/// rather than an oversight.
+/// Focusing recolors the stroke in `chrome` without reshaping label runs.
 pub fn block_label_spec(style: Option<&BlockBorderStyle>, excluded: bool) -> BlockLabelSpec<'_> {
     BlockLabelSpec {
         top: style.and_then(|s| {
@@ -245,28 +206,9 @@ impl BlockLabels {
 /// The most label runs the cache holds before it starts over.
 pub const MAX_RUNS: usize = 512;
 
-/// Shaped label runs, keyed by `(text, color)`.
+/// Shaped label runs, nested by RGBA8 color then caption text to allow `&str` probing.
 ///
-/// **Why color is in the key rather than recolored at placement time.** A
-/// label's color is its border's color, which encodes *status* — a running
-/// tool call is amber, a finished one is dimmed amber, a fatal error is red.
-/// Baking it means one run per distinct caption *and shade*, which is still a
-/// tiny set shared across every block that says the same thing.
-///
-/// **Why the map is never pruned by use.** The key space is nearly closed:
-/// the captions come from a fixed table in `compute_border_style` (plus one
-/// model name, one username per session, and `waiting on ask <short>` for
-/// each ask that holds a call), the colors from the theme palette, and the
-/// whole map is dropped when either epoch moves ([`Self::sync_epochs`]).
-/// The one open-ended caption, the ask id, is why the map is also bounded:
-/// at [`MAX_RUNS`] it is cleared before the next run is stored, and the runs
-/// still on screen reshape on the next frame. A label that interpolates
-/// block content would need an LRU.
-///
-/// **Nested by color, then text** rather than keyed on a `(String, [u8; 4])`
-/// tuple, because the lookup runs for every band block every frame and a tuple
-/// key cannot be probed with a `&str`: it would allocate a `String` per label
-/// per block per frame purely to ask whether the run is already there.
+/// Bounded by `MAX_RUNS` and cleared wholesale when metrics or theme epochs move.
 #[derive(Resource, Debug, Default)]
 pub struct LabelRunCache {
     runs: HashMap<[u8; 4], HashMap<String, LabelRun>>,
@@ -923,13 +865,6 @@ mod tests {
         );
     }
 
-    /// Focus is deliberately *not* a caption input on this path: the labels
-    /// are derived from the unfocused style, so a j/k move recolors the stroke
-    /// (in `collect_chrome_instances`) and re-uploads no glyphs.
-    ///
-    /// This test exists to make the choice visible rather than accidental —
-    /// the focused style really does carry a different color, and we really do
-    /// ignore it here.
     #[test]
     fn focus_recolors_the_stroke_and_leaves_the_captions_alone() {
         use crate::cell::block_border::apply_focus_style;
@@ -949,11 +884,6 @@ mod tests {
         assert_eq!(unfocused_spec.top.unwrap().color, style.color.with_alpha(1.0));
     }
 
-    /// The one border kind that must never get a fieldset inset: the role
-    /// divider's rule has no box to move inward, and legacy's shader takes the
-    /// `CENTER_LINE` branch before it ever reads the insets. This pins the
-    /// derivation side of that — a divider style carries no captions, so
-    /// nothing here can hand one an inset.
     #[test]
     fn a_center_line_style_carries_no_fieldset_labels() {
         let divider = BlockBorderStyle {

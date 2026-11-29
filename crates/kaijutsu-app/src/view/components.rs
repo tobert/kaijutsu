@@ -13,12 +13,7 @@ pub use kaijutsu_types::{ContextId, PrincipalId};
 
 use crate::view::render_store::{ContextFolds, RenderBlockStore, RenderStoreError};
 
-/// Authenticated principal for this app connection.
-///
-/// `None` until `whoami` completes, and again while reconnecting. The app
-/// must not invent an author for a draft: the SSH connection is authoritative.
-/// Once known, this identifies the compose draft among ordinary blocks in a
-/// context's `ContextMirror` (`kaijutsu_client::draft_ledger::draft_of`).
+/// Authenticated principal for this connection (`None` until `whoami` completes).
 #[derive(Resource)]
 pub struct SessionPrincipal(pub Option<PrincipalId>);
 
@@ -45,21 +40,7 @@ pub struct ViewingConversation {
     pub principal_id: Option<PrincipalId>,
 }
 
-// ============================================================================
-// CELL EDITOR COMPONENT
-// ============================================================================
-
-/// Text editor state for a cell.
-///
-/// The `store` field is a `RenderBlockStore` (`view::render_store`) — the
-/// local render buffer for this cell's blocks. Synced content arrives via
-/// `DocumentCache` (a `ContextMirror` per context, docs/change-feed.md —
-/// plain `BlockSnapshot`s) and is materialized into this editor's
-/// store by [`CellEditor::rebuild_from`]
-/// (`view::sync::sync_main_cell_to_conversation`).
-///
-/// Note: Not reflectable due to `RenderBlockStore` lacking Default.
-/// Use query filters to find CellEditor entities instead of BRP inspection.
+/// Text editor state for a cell (backed by `RenderBlockStore`, not reflectable).
 #[derive(Component)]
 pub struct CellEditor {
     /// Block store - local render buffer.
@@ -119,42 +100,27 @@ impl CellEditor {
         self
     }
 
-    // =========================================================================
-    // TEXT ACCESS
-    // =========================================================================
-
-    /// Get the current document version.
     pub fn version(&self) -> u64 {
         self.store.version()
     }
 
-    /// Instance id of the current render store — see
-    /// [`RenderBlockStore::generation`]. Changes exactly when the store was
-    /// replaced wholesale (context switch, re-hydrate), which the document
-    /// version alone can't report.
+    /// Changes when the store was replaced wholesale (context switch, re-hydrate).
     pub fn store_generation(&self) -> u64 {
         self.store.generation()
     }
 
-    /// Get blocks in order.
     pub fn blocks(&self) -> Vec<BlockSnapshot> {
         self.store.blocks_ordered()
     }
 
-    /// Get block IDs in order without constructing full snapshots.
     pub fn block_ids(&self) -> Vec<BlockId> {
         self.store.block_ids_ordered()
     }
 
-    /// Get a single block snapshot (clones one block's content — the
-    /// per-row seed path for `ConversationGeometry`, and the per-entity
-    /// fetch that replaces whole-document `blocks()` clones).
     pub fn block_snapshot(&self, id: &BlockId) -> Option<BlockSnapshot> {
         self.store.get_block_snapshot(id)
     }
 
-    /// Fold or unfold one block, and remember it for the block's context.
-    /// Returns the new fold, or `None` when the store has no such block.
     pub fn toggle_fold(&mut self, block_id: &BlockId) -> Option<bool> {
         let folded = !self.store.get_block_snapshot(block_id)?.collapsed;
         self.store.set_collapsed(block_id, folded).ok()?;
@@ -166,61 +132,24 @@ impl CellEditor {
     }
 }
 
-// ============================================================================
-// LAYOUT AND STATE COMPONENTS
-// ============================================================================
-
-// EditorMode / CurrentMode replaced by input::FocusArea.
-// Shell vs Chat auto-detected from compose text prefix.
-
-// ============================================================================
-// UNIFIED FOCUS RESOURCE
-// ============================================================================
-
-/// Unified focus tracking for keyboard focus and block navigation.
-///
-/// Consolidates the previous `FocusedCell` and `ConversationFocus` into a single
-/// resource, eliminating confusion about which resource to check for focus state.
-///
-/// - `block_id`: Which block is focused for j/k navigation and reply workflows
-///
-/// There is deliberately no `entity` field any more: its only writer died
-/// with the legacy focus plumbing, and the orphaned field cost us a silent
-/// no-op (`handle_collapse_toggle` kept reading it — decapitation review,
-/// 2026-08-18). Focus on the surface path is a block id, full stop.
+/// Focused block for j/k navigation and reply workflows.
 #[derive(Resource, Default, Reflect)]
 #[reflect(Resource)]
 pub struct FocusTarget {
-    /// Block ID for navigation (j/k, reply workflows).
     #[reflect(ignore)]
     pub block_id: Option<BlockId>,
 }
 
 impl FocusTarget {
-    /// Check if a specific block is focused.
     pub fn is_block_focused(&self, block_id: &BlockId) -> bool {
         self.block_id.as_ref() == Some(block_id)
     }
 
-    /// Set focus to a block (for j/k navigation).
     pub fn focus_block(&mut self, block_id: BlockId) {
         self.block_id = Some(block_id);
     }
 
-    /// The reader's block: the block an act on the conversation applies to
-    /// (`docs/input.md`, "The reader's block"), or `None` when the reader is
-    /// on the live tail. Every act that takes a block from the reader asks
-    /// here, then hands the answer to `kaijutsu_present::reader::target`.
-    ///
-    /// The reader's block is what the viewer is looking at:
-    ///
-    /// - While the view follows the tail, the focused block when its row is
-    ///   in the viewport, else `None` (the live tail). Focus is never cleared
-    ///   by following, submitting, or switching context, so an off-screen
-    ///   focus is stale.
-    /// - While the view is scrolled away from the tail, the focused block
-    ///   when its row is in the viewport, else the block containing the
-    ///   viewport's top edge (`ConversationGeometry::block_at`).
+    /// Block the reader is currently acting on (`docs/input.md`), or `None` when on the live tail.
     pub fn reader_block(
         &self,
         scroll: &ConversationScrollState,
@@ -244,22 +173,10 @@ impl FocusTarget {
     }
 }
 
-// ============================================================================
-// CONVERSATION UI LAYOUT COMPONENTS
-// ============================================================================
-
 /// Marker for the focused pane's conversation content node.
-///
-/// Holds the surface-path composite (`view::surface::target`) — the
-/// conversation itself is entity-free, so this marks only the flex node the
-/// surface's RTT composites into, not a scrollable column of children.
 #[derive(Component, Reflect)]
 #[reflect(Component)]
 pub struct ConversationContainer;
-
-// ============================================================================
-// INPUT OVERLAY — Ephemeral input surface
-// ============================================================================
 
 /// Input mode for the overlay — determines submit routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Reflect)]
@@ -463,59 +380,27 @@ impl Default for ConversationScrollState {
 }
 
 impl ConversationScrollState {
-    /// True once `target_offset` has actually reached the TRUE bottom
-    /// (within ~1px). Used everywhere a scroll re-latches follow mode
-    /// (`scroll_by`, `input::systems::scroll_to_rect_visible`) to decide
-    /// whether a downward scroll may opt back in: sticky-follow semantics
-    /// (2026-08-16, scroll-relief slice 0) require actually reaching the
-    /// tail, not merely coming close to it — the invariant has to hold at
-    /// every re-latch site.
-    ///
-    /// This used to coexist with a looser `is_at_bottom()` (a 50px "near the
-    /// bottom" band), and one re-latch site was still built on that looser
-    /// method — the exact backdoor the invariant above warns about (found by
-    /// kaibo/qwen review, 2026-08-16: `scroll_to_rect_visible` block
-    /// navigation landing 40px from the true bottom was re-latching follow).
-    /// `is_at_bottom()` is gone now: once every re-latch site used
-    /// `reached_bottom()`, it had no callers left, and keeping a second,
-    /// looser "at bottom" predicate around is exactly what let the bug
-    /// happen twice.
     pub(crate) fn reached_bottom(&self) -> bool {
         const EPS: f32 = 1.0;
         self.target_offset >= self.max_offset() - EPS
     }
 
-    /// Maximum scroll offset (can't scroll past content)
     pub fn max_offset(&self) -> f32 {
         (self.content_height - self.visible_height).max(0.0)
     }
 
-    /// Clamp a value to valid scroll bounds
     fn clamp_to_bounds(&self, value: f32) -> f32 {
         value.clamp(0.0, self.max_offset())
     }
 
-    /// Clamp target offset to valid bounds
     pub fn clamp_target(&mut self) {
         self.target_offset = self.clamp_to_bounds(self.target_offset);
     }
 
-    /// Scroll by a delta amount (positive = scroll down).
-    /// Moves only the TARGET — `smooth_scroll` eases the visible `offset`
-    /// toward it over subsequent frames, so wheel input glides instead of
-    /// teleporting.
-    ///
-    /// Follow mode is sticky (2026-08-16, scroll-relief slice 0): once the
-    /// user scrolls away from the tail, `following` stays OFF until they
-    /// explicitly return — a downward scroll back to the true bottom here,
-    /// or an explicit `ScrollToEnd`/`start_following` action. New content
-    /// arriving must never re-latch it by itself; `handle_block_events`
-    /// (`view/sync.rs`) used to re-enable follow from a 50px "near the
-    /// bottom" band whenever layout advanced, which was the yank bug: scroll
-    /// up <50px to read, pause a frame, and the next streamed block silently
-    /// snapped the view back to the bottom.
+    /// Scrolls `target_offset` by `delta` (`smooth_scroll` eases `offset`).
+    /// Follow mode stays off once scrolled away until an explicit return or
+    /// downward scroll reaching true bottom (`reached_bottom`).
     pub fn scroll_by(&mut self, delta: f32) {
-        // If scrolling up, disable follow mode
         if delta < 0.0 {
             self.following = false;
         }
@@ -523,91 +408,46 @@ impl ConversationScrollState {
         self.target_offset += delta;
         self.clamp_target();
 
-        // If scrolling DOWN and target lands at the TRUE bottom (within
-        // ~1px — `reached_bottom`, not the 50px `is_at_bottom()` band),
-        // re-enable follow mode. The `delta > 0.0` guard is load-bearing:
-        // without it, a small upward scroll that stays within a "near the
-        // bottom" band would re-enable follow on the very same call that
-        // just disabled it (above), and the next frame would snap back to
-        // the bottom. Only a downward scroll that actually reaches bottom
-        // should re-follow — "8 swipes before it responds; a flick zips"
-        // (MX Master 3, 2026-07-18) is the regression a looser band caused.
         if delta > 0.0 && self.reached_bottom() {
             self.following = true;
             self.clear_stale_scroll_anchor();
         }
     }
 
-    /// Set target to bottom and enable follow mode.
     pub fn scroll_to_end(&mut self) {
         self.target_offset = self.max_offset();
         self.following = true;
         self.clear_stale_scroll_anchor();
     }
 
-    /// Enable follow mode (will smoothly scroll to and track bottom).
     pub fn start_following(&mut self) {
         self.following = true;
         self.clear_stale_scroll_anchor();
     }
 
-    /// Drop a leftover `pending_scroll_anchor` when explicitly (re-)engaging
-    /// follow. `apply_shaped_measurements` unconditionally sets the anchor
-    /// whenever new blocks are added, but `smooth_scroll` only ever drains
-    /// it while `following` is true — so blocks streaming in while the user
-    /// is scrolled away leave a stale anchor sitting here (repeatedly
-    /// overwritten, never consumed). Without this, the *next* time the user
-    /// explicitly returns to the bottom, `smooth_scroll` would consume that
-    /// stale anchor and land them at `anchor.min(max)` — partway through the
-    /// conversation, not the bottom they just asked for (they'd have to
-    /// press it twice). Every site that flips `following` on from an
-    /// explicit user action calls this; the streaming-while-following case
-    /// is unaffected because `smooth_scroll` drains a fresh anchor the same
-    /// frame it's set.
+    /// Clears anchors left over from blocks added while scrolled away.
     fn clear_stale_scroll_anchor(&mut self) {
         self.pending_scroll_anchor = None;
     }
 }
 
-// ============================================================================
-// GLOBAL ERROR QUEUE (context-free RPC errors)
-// ============================================================================
-
-/// Transient error queue for context-free failures (e.g., create_context
-/// failure, kernel attach failure). These can't be synced to the kernel
-/// because there's no context to sync them into.
-///
-/// The dock HUD renders these as toasts that auto-dismiss.
+/// Transient error queue for context-free RPC/config failures (rendered as dock toasts).
 #[derive(Resource, Default)]
 pub struct GlobalErrorQueue {
     pub entries: std::collections::VecDeque<GlobalError>,
 }
 
-/// A single transient error entry for dock HUD display.
 pub struct GlobalError {
     pub operation: String,
     pub message: String,
     pub created_at: f64,
-    /// Number of times this exact `(operation, message)` pair has recurred
-    /// since it first appeared. A reconnect storm (e.g. "no SSH agent" fired
-    /// once per retry) collapses into this counter instead of consuming a
-    /// new slot each time — see `push`.
     pub repeat_count: u32,
 }
 
 impl GlobalErrorQueue {
-    /// Record an error. An exact repeat of an entry already in the queue
-    /// (same `operation` AND `message`, anywhere in the queue, not just the
-    /// most recent) bumps that entry's `repeat_count` and refreshes its
-    /// `created_at` (so a still-recurring problem doesn't quietly age out)
-    /// instead of pushing a new entry.
-    ///
-    /// This exists specifically so a cascade of IDENTICAL errors — a
-    /// reconnect storm hammering the same failure once per attempt — cannot
-    /// evict a distinct, earlier, still-relevant error: duplicates never
-    /// consume a slot. Only genuinely distinct errors compete for the 5
-    /// slots, and among those, oldest-first FIFO is the eviction rule (a
-    /// transient toast queue is not meant to pin the first error forever).
+    /// Records an error, collapsing exact `(operation, message)` repeats into
+    /// `repeat_count` so reconnect storms don't evict earlier distinct errors
+    /// (5-slot FIFO).
     pub fn push(&mut self, operation: impl Into<String>, message: impl Into<String>, time: f64) {
         let operation = operation.into();
         let message = message.into();
@@ -797,15 +637,9 @@ mod tests {
 
     #[test]
     fn test_scroll_by_small_up_near_bottom_still_disables_following() {
-        // Regression (2026-07-18): a SMALL upward scroll while inside the 50px
-        // is_at_bottom() band must break follow. The old code re-enabled follow
-        // unconditionally when is_at_bottom(), so small high-res wheel steps
-        // near the bottom did nothing until ~50px accumulated in one frame
-        // ("8 swipes before it responds; a flick zips"). The big-delta sibling
-        // test (-100) escapes the band and never caught this.
-        let mut state = scroll_state(1000.0, 400.0, 600.0); // at the bottom
+        let mut state = scroll_state(1000.0, 400.0, 600.0);
         state.following = true;
-        state.scroll_by(-10.0); // still within 50px of max
+        state.scroll_by(-10.0);
         assert!(
             !state.following,
             "small upward scroll near the bottom must disable follow"
@@ -822,17 +656,11 @@ mod tests {
         assert_eq!(state.target_offset, 600.0, "clamped to max");
     }
 
-    /// Sticky-follow regression (2026-08-16, scroll-relief slice 0): landing
-    /// merely *inside* the 50px `is_at_bottom()` band must NOT re-enable
-    /// follow — only actually reaching the true bottom (within ~1px) should.
-    /// Before this fix `scroll_by` re-latched off `is_at_bottom()`, so a
-    /// downward nudge that only closed *part* of the gap could silently
-    /// re-arm follow well before the user was really back at the tail.
     #[test]
     fn test_scroll_by_positive_within_band_but_not_at_bottom_stays_off() {
-        let mut state = scroll_state(1000.0, 400.0, 500.0); // max=600, 100px up
+        let mut state = scroll_state(1000.0, 400.0, 500.0);
         state.following = false;
-        state.scroll_by(60.0); // target=560: inside the old 50px band, not at bottom
+        state.scroll_by(60.0);
         assert!(
             !state.following,
             "reaching only 40px from the bottom must not re-latch follow"
@@ -856,14 +684,6 @@ mod tests {
         assert!(state.following);
     }
 
-    /// Stale-anchor regression: `apply_shaped_measurements` sets
-    /// `pending_scroll_anchor` whenever new blocks are added, regardless of
-    /// `following` — but
-    /// `smooth_scroll` only ever drains it while following. Blocks streaming
-    /// in while the user is scrolled away leave a stale anchor sitting here.
-    /// Without clearing it, the next explicit "go to bottom" would have
-    /// `smooth_scroll` consume that stale anchor and land the user
-    /// mid-conversation instead of at the true bottom.
     #[test]
     fn test_scroll_to_end_clears_a_stale_pending_scroll_anchor() {
         let mut state = scroll_state(1000.0, 400.0, 0.0);
@@ -944,10 +764,6 @@ mod tests {
 
     #[test]
     fn global_error_queue_reconnect_storm_of_identical_errors_does_not_evict_a_distinct_earlier_one() {
-        // This is the exact scenario the review flagged: the diagnostic
-        // FIRST error (theme.toml) must survive a burst of many identical
-        // "no SSH agent" retries that would have filled a plain 5-slot FIFO
-        // and evicted it.
         let mut queue = GlobalErrorQueue::default();
         queue.push("config", "theme.toml: bad TOML", 0.0);
         for i in 1..20 {

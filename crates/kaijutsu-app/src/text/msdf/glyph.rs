@@ -108,9 +108,6 @@ pub struct PositionedGlyph {
     /// Semantic importance for weight adjustment — see [`IMPORTANCE_NORMAL`]
     /// and its bold/dim siblings.
     pub importance: f32,
-    /// Index into the surface style table (docs/ansi-and-beyond.md).
-    /// 0 = unstyled (the glyph's own `color` stands); 1..=256 = ANSI palette
-    /// slot `index - 1`, resolved through the theme on the GPU so a retheme
-    /// is a buffer write, not a rebuild. Truecolor spans stay in `color`.
+    /// Index into the surface style table (0 = use `color`, 1..=256 = ANSI palette slot `index - 1`).
     pub style_index: u32,
 }

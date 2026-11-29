@@ -1,20 +1,6 @@
-//! Lineage drapes: on-selection curved ribbons hanging down the bowl wall
-//! from the selected card to each of its fork-ancestors' cards
-//! (`docs/timewell.md`, "The bowl, revisited" — mockup 27's "silk threads
-//! from rim cards to their ancestry below," made spatial instead of only the
-//! West HUD panel's text list). Slice 1 of the HUD-melt plan; the West panel
-//! was retired in slice 4.
-//!
-//! Two layers, same split as every other module here:
-//! - **Pure curve math** ([`drape_points`], [`drape_ribbon_vertices`]) — no
-//!   Bevy `World`, no GPU, unit-tested below. Generalizes
-//!   `room::bearing::ribbon_vertices`'s cumulative-arclength ribbon idiom
-//!   from the room floor's fixed XZ plane to an arbitrary 3D curve (a drape
-//!   isn't floor-bound).
-//! - **The system** ([`sync_lineage_drapes`]) — spawns/updates/despawns one
-//!   ribbon mesh entity per ancestor, reusing [`TraceGlowMaterial`] — the
-//!   same faint-glow binding idiom the room's floor traces and console ring
-//!   already use, not a new material.
+//! Lineage drapes: curved ribbons hanging down the bowl wall from the selected
+//! card to each of its fork-ancestor cards. Uses pure curve math
+//! (`drape_points`, `drape_ribbon_vertices`) and reuses `TraceGlowMaterial`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -34,36 +20,15 @@ use crate::view::scene_palette::ScenePalette;
 /// returns this many + 1).
 const DRAPE_SEGMENTS: usize = 16;
 
-/// How far a drape bulges off the straight chord between two cards, toward
-/// the funnel's central axis — as a fraction of the chord length, so a short
-/// same-ring hop and a long mouth-to-throat one both read proportionate.
-/// **Amy-tunable.**
+/// Chord-fraction bulge toward the funnel's central axis.
 const DRAPE_SAG_FRACTION: f32 = 0.18;
 
-/// Ribbon width (well-local units) — thread-thin next to a card's
-/// [`super::scene::CARD_WIDTH`] (120). **Amy-tunable.**
+/// Ribbon width in well-local units.
 const DRAPE_WIDTH: f32 = 5.0;
 
-/// Sample a curved path from `start` to `end` (well-local space — the same
-/// frame `Card`'s `Transform.translation` lives in, already
-/// [`card::well_tilt_quat`]-tilted; see [`card::ring_seat_rotated`]), bulging
-/// toward the funnel's central axis (`axis`, a unit vector through the local
-/// origin — `well_tilt_quat() * Vec3::Z`) rather than cutting a straight line
-/// through open air outside the bowl's interior surface.
-///
-/// That single "pull toward the axis" does double duty as both "inward" and
-/// "downward": an ancestor on a colder ring sits both at a SMALLER radius and
-/// FARTHER along the axis than the selection's own ring (`card::band_ring`),
-/// so a curve that bows toward the axis reads as draping down the bowl wall,
-/// not just arcing sideways through empty space — no separate world-space
-/// "down" vector needed (and the well's own local frame isn't level with the
-/// room's, so a literal world-down would need the placement rotation threaded
-/// in here for no visual gain).
-///
-/// A sine profile (0 at both ends, peak at the midpoint) stands in for a true
-/// catenary's `cosh` — close enough for a subtle selection ornament, and it
-/// keeps the endpoints exact without a transcendental solve. Returns
-/// [`DRAPE_SEGMENTS`] + 1 points, `start` first and `end` last.
+/// Sample [`DRAPE_SEGMENTS`] + 1 points from `start` to `end` in well-local space,
+/// bowing toward `axis` (`well_tilt_quat() * Vec3::Z`) with a sine profile so it
+/// hugs the bowl wall without cutting across open air.
 pub fn drape_points(start: Vec3, end: Vec3, axis: Vec3) -> Vec<Vec3> {
     let axis = axis.normalize_or_zero();
     let sag = start.distance(end) * DRAPE_SAG_FRACTION;
@@ -89,26 +54,9 @@ fn radial_inward(point: Vec3, axis: Vec3) -> Vec3 {
     (along - point).normalize_or_zero()
 }
 
-/// Build a flat ribbon strip (`width` well-local units across) along a
-/// drape's sampled `points`, generalizing `room::bearing::ribbon_vertices`'
-/// cumulative-arclength idiom (same 2-verts-per-point layout, same `uv.x` =
-/// arclength-fraction convention [`TraceGlowMaterial`]'s mode-0 traveling
-/// wave rides) from the room floor's fixed XZ plane to a `plane_normal` the
-/// caller derives from the curve's own chord + axis. [`drape_points`]'s sag
-/// is a single vector times a scalar profile, so the whole curve is planar —
-/// one CONSTANT normal is enough, no per-vertex tangent frame needed.
-///
-/// Emits BOTH triangle windings per segment (double the room ribbon's
-/// single-sided count): a floor trace is always viewed from above, so
-/// `bearing::ribbon_vertices`'s fixed up-normal winding is always
-/// front-facing and single-sided culling is free there; a drape's plane
-/// tilts with wherever its ancestor sits, and the well's camera dollies
-/// through many framings across rings/hero pose, so a single winding would
-/// vanish from some angles. Doubling the triangles (not disabling culling on
-/// the shared `TraceGlowMaterial` pipeline other single-sided consumers rely
-/// on) keeps this local to the drapes.
-///
-/// `points.len() < 2` (degenerate/empty curve) returns empty vectors.
+/// Build a double-sided flat ribbon strip along planar curve `points` with
+/// cumulative arclength `uv.x`. Emits both triangle windings because drape planes
+/// tilt arbitrarily relative to the camera.
 pub fn drape_ribbon_vertices(
     points: &[Vec3],
     width: f32,
@@ -272,13 +220,7 @@ mod math_tests {
 #[derive(Component)]
 pub struct LineageDrape(pub ContextId);
 
-/// The `(selected, ancestor)` well-local positions a drape's mesh was last
-/// built from — change-guards the mesh rebuild (rewrite only when the
-/// geometry actually moved, not every frame, same discipline as every other
-/// per-frame system in this module). `pub(crate)`, not private: it appears in
-/// [`sync_lineage_drapes`]'s `Query` type, and that system is wired from
-/// `TimeWellPlugin` (`pub(crate) fn build`, reachable crate-wide) — a
-/// `pub(super)` field here would be narrower than its own public signature.
+/// Last built `(selected, ancestor)` well-local positions, guarding mesh rebuilds.
 #[derive(Component)]
 pub(crate) struct DrapeEndpoints(Vec3, Vec3);
 
@@ -338,24 +280,8 @@ fn despawn_all(
     }
 }
 
-/// Build/update/despawn one ribbon mesh per fork-ancestor of the *effective*
-/// selection (see [`effective_selection`] — folds the well's zoom gate in, so
-/// a room-scale or no-selection frame clears every drape).
-///
-/// Ambient, not dived-only, for the same reason
-/// [`super::scene::highlight_lineage`] is: it must react to BOTH zoom
-/// directions — clearing on zoom-OUT, not just building on zoom-in — or a
-/// drape set left over from the last dived frame stays frozen at room scale.
-/// Mesh geometry is only rewritten when an endpoint's `Transform.translation`
-/// actually changed since the last write ([`DrapeEndpoints`]) — while a card
-/// eases toward its `CardTarget` the drape re-drapes every frame with it, and
-/// once the card snaps to rest (`super::scene::move_cards_toward_target`'s
-/// own snap-and-hold) the drape stops touching its mesh too.
-///
-/// An ancestor with no live `Card` entity — past the event horizon
-/// (`docs/timewell.md`'s "no card entity, ever" past a ring's 10 seats) or
-/// archived — has nowhere to draw a drape TO and is silently skipped; the
-/// fork-lineage chain can run deeper than what's currently seated.
+/// Sync one ribbon mesh per seated fork-ancestor of the effective selection,
+/// clearing when unzoomed and skipping archived/horizon ancestors without live cards.
 pub fn sync_lineage_drapes(
     mut commands: Commands,
     room: Res<crate::view::room::RoomState>,

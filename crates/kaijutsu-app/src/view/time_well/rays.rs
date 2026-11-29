@@ -1,28 +1,8 @@
-//! Track rays — tracks as vortex-spiral ribbons down the funnel wall of the
-//! well.
+//! Track rays: vortex-spiral [`TrackRayMaterial`] ribbons down the well wall.
 //!
-//! A track is the durable lane (docs/tracks.md); contexts churn around it.
-//! Each track renders as one thin [`TrackRayMaterial`] ribbon spiraling down
-//! the funnel wall — from the vortex throat out through the magic rings to
-//! the mouth — at a bearing **hashed stably from the track's name** (same FNV
-//! recipe as the card accents): the bearing never moves across restarts or
-//! track churn, so a lane lives at a learnable address. Every ray winds the
-//! SAME rotational direction (drain-swirl), which is why this is a spiral and
-//! not a straight beam: a room-scale view looking down into the mouth once
-//! read several straight chords as an inscribed pentagram, and same-direction
-//! spirals can never cross into a star chord the way independent straight
-//! beams could (placeholder aesthetic — geometry swap only, "we'll glow up
-//! later"). While the track's clock rolls, a pulse rides the ribbon
-//! mouth→throat each beat, driven by the same per-track phasors the cards use
-//! ([`super::live::WellBeats`]).
-//!
-//! Data flow mirrors the cluster poll: [`poll_tracks`] ships `listTracks`
-//! every few seconds while the well is open; [`apply_tracks`] drains the
-//! result into [`WellTracks`] (the roster + derived context→track maps that
-//! also feed the cards' border hue / beat keying and the reading card's
-//! track line); [`sync_track_rays`] reconciles ray entities;
-//! [`animate_track_rays`] pushes the per-frame phasor state into the
-//! material uniforms.
+//! Each track sits at a stable FNV-hashed bearing ([`ray_angle`]) and winds the
+//! same rotational direction so rays stay visually distinct without crossing into
+//! chords. Active tracks drive beat pulses along the ribbon via [`WellBeats`].
 
 use std::collections::HashMap;
 use std::f32::consts::TAU;
@@ -43,45 +23,23 @@ const TRACK_POLL_INTERVAL: f64 = 5.0;
 /// Ray ribbon width (well units) — a filament, not a wall.
 const RAY_WIDTH: f32 = 14.0;
 
-/// Clearance the ribbon's inner end keeps above the event-horizon disc, so it
-/// melts into the disc's glow instead of intersecting it. **Amy-tunable.**
+/// Clearance the ribbon's inner end keeps above the event-horizon disc.
 const RAY_DECK_CLEARANCE: f32 = 10.0;
 
-/// Funnel-local stations every ray's spiral interpolates between: from just
-/// above the **event-horizon disc** (the ribbon melts into its glow) out to
-/// just past the top ring. Radii bracket the ring stack (top ring radius 500,
-/// vortex core well inside 70).
-///
-/// The inner depth is *derived* from [`super::scene::RING_DECK_DEPTH`], never
-/// written down: it used to name −840 against a deck at −850, and when the
-/// deck moved onto the room floor (2026-08-01) that literal would have sent
-/// every track ray plunging 260 world units into the basement
-/// (`the_ribbon_ends_on_the_horizon_disc_never_under_the_room_floor` catches
-/// exactly that). Anchored here, the ribbon follows wherever the horizon is
-/// tuned to.
+/// Funnel-local `(radius, depth)` endpoints bracketing the ring stack; inner
+/// depth derives from `RING_DECK_DEPTH` so tuning the horizon keeps rays above floor.
 const RAY_INNER: (f32, f32) = (70.0, super::scene::RING_DECK_DEPTH + RAY_DECK_CLEARANCE);
 const RAY_OUTER: (f32, f32) = (520.0, 10.0); // (radius, depth) past the top ring
 
-/// How far (radians) the spiral ribbon winds from the mouth back to the
-/// throat. `0.0` would be a straight radial beam (the retired pentagram
-/// look); every ray winds this SAME amount, in this SAME direction — the sign
-/// is picked once, here, and never varies per-ray — so no two rays' spirals
-/// can ever cross into a straight-chord star the way independent straight
-/// beams did. ~2.0 (a bit over a third of a turn) reads as a drain-swirl
-/// without disguising which bearing the ray addresses. **Amy-tunable, first
-/// guess — glow-up later.**
+/// Radians each spiral winds from mouth to throat (same direction across all rays).
 const SPIRAL_SWEEP: f32 = 2.0;
 
 /// Segment count for the baked spiral ribbon mesh — enough to read as a
 /// smooth curl rather than a faceted polygon.
 const SPIRAL_SEGMENTS: usize = 28;
 
-/// Stable angle for a track's ray: FNV-1a over the name → [0, TAU). The same
-/// recipe as [`super::scene::accent_color`] so a track's bearing is as stable
-/// as its hue; collisions just co-locate two rays (acceptable at lane counts,
-/// and both keep their own hue). Deliberately NOT evenly-spaced-by-sort:
-/// even spacing re-bearings every existing lane when a track is created,
-/// and the whole point of a ray is a bearing you learn.
+/// Stable FNV-1a angle `[0, TAU)` for a track's ray (unspaced so adding tracks
+/// doesn't move existing bearings).
 pub fn ray_angle(track_id: &str) -> f32 {
     let mut h: u32 = 2166136261;
     for b in track_id.bytes() {
@@ -270,16 +228,8 @@ impl WellTracks {
         self.tracks.iter().find(|t| &t.id == id)
     }
 
-    /// Reset the id→entity map alone (the roster itself is untouched). Called
-    /// by `scene::arm_well` (`room::enter_room`'s re-arm, so
-    /// `sync_track_rays`'s re-entry count fallback doesn't compare against a
-    /// stale roster of dead entity ids left over from the previous room
-    /// visit — a design-review correction to the time-well/room integration
-    /// plan, since without this the fallback can match by COUNT ALONE and
-    /// silently never respawn a single ray). [`despawn_track_rays`] also
-    /// calls this directly; its own registration on `Screen::TimeWell`'s
-    /// `OnExit` is gone as of Slice D (`lovely-swimming-prism.md`), but a
-    /// test still exercises it standalone (see its own doc).
+    /// Clear the id->entity map without altering the roster, called on well re-arm
+    /// so `sync_track_rays`'s count fallback doesn't compare against dead entity ids.
     pub fn clear_ray_entities(&mut self) {
         self.ray_entities.clear();
     }
@@ -344,20 +294,12 @@ pub fn sync_track_rays(
     mut materials: ResMut<Assets<TrackRayMaterial>>,
     roots: Query<Entity, With<super::scene::TimeWellRoot>>,
 ) {
-    // Run when the roster changed OR when the entity count disagrees with it —
-    // the count fallback covers well re-entry (exit despawned the rays but the
-    // roster survived, and an unchanged re-poll won't dirty the resource) and
-    // dodges the screen-gated change-detection footgun, same as
-    // `sync::sync_time_well` (found by the DeepSeek review, 2026-07-04).
+    // Also reconcile on entity count mismatch for room re-entry with an unchanged roster.
     if !state.is_changed() && state.ray_entities.len() == state.tracks.len() {
         return;
     }
 
-    // Compute the diff through `&state` reads only, and bail before ANY
-    // mutable touch when there is nothing to reconcile: `ResMut`'s `DerefMut`
-    // flags the resource changed even for a no-op write, so an unconditional
-    // `get_or_insert_with` here would re-dirty `WellTracks` every run and the
-    // system would never sleep (found by the Gemini review, 2026-07-04).
+    // Bail before any mutable touch on `ResMut` so Bevy change detection sleeps when idle.
     let live: std::collections::HashSet<&str> =
         state.tracks.iter().map(|t| t.id.as_str()).collect();
     let dead: Vec<String> = state
@@ -423,19 +365,7 @@ pub fn sync_track_rays(
     }
 }
 
-/// Reset the ray roster's id→entity map on exit. The `TrackRay` entities
-/// themselves die with the placement root's own recursive despawn (Slice B
-/// reparenting — every ray is its `ChildOf` descendant; the room's own
-/// `RoomRoot` teardown cascades to it as of Slice C); despawning them again
-/// here would just be racing/duplicating that command. This only clears the
-/// stale map, so re-entry's count fallback (`sync_track_rays`'s
-/// `state.ray_entities.len() == state.tracks.len()` guard) doesn't compare
-/// against dangling entity ids and skip the respawn.
-///
-/// Test-only: `arm_well` covers the same clearing duty on room re-entry via
-/// `clear_ray_entities` directly; the
-/// `rays_respawn_after_exit_even_with_an_unchanged_roster` test calls this to
-/// simulate the old exit path.
+/// Test helper: clear `ray_entities` to simulate room teardown.
 #[cfg(test)]
 pub fn despawn_track_rays(mut state: ResMut<WellTracks>) {
     state.clear_ray_entities();
@@ -705,18 +635,6 @@ mod tests {
         assert_eq!(step(world).0, unsynced, "a stale phasor stops driving the ray");
     }
 
-    /// Regression (DeepSeek review, 2026-07-04): exit despawns the rays but
-    /// the roster survives in `WellTracks`; if the next poll returns the SAME
-    /// roster, nothing dirties the resource — the count fallback must still
-    /// respawn the beams on re-entry.
-    ///
-    /// Updated for Slice B (`ChildOf` reparenting): `sync_track_rays` now
-    /// requires a `TimeWellRoot` placement entity to spawn rays under (a real
-    /// room visit always has one, from `spawn_well_furniture`), and the real
-    /// exit path despawns rays via the ROOT's own recursive despawn
-    /// (`RoomRoot`'s teardown, Slice C), not `despawn_track_rays` directly
-    /// anymore — this test stands in both: spawns a bare placement entity,
-    /// then despawns it to simulate the real exit.
     #[test]
     fn rays_respawn_after_exit_even_with_an_unchanged_roster() {
         use bevy::ecs::system::RunSystemOnce;

@@ -15,7 +15,7 @@ use crate::connection::drift::DriftState;
 use crate::view::scene_geometry;
 use crate::view::scene_palette::ScenePalette;
 
-// ── Tunables (Amy-tunable — first guess, live-tune over BRP) ────────────────
+// ── Tunables ─────────────────────────────────────────────────────────────────
 
 /// Cap on lamps ever shown — the mission brief's number: "most-recently-
 /// active first; if more exist, that's fine, they just don't get lamps yet."
@@ -39,17 +39,10 @@ const RECENCY_TAU_SECS: f32 = 900.0;
 const FLASH_DURATION_SECS: f32 = 2.5;
 const FLASH_PEAK_BOOST: f32 = 1.6;
 
-/// Steady brightness for a sticky red ember — deliberately NOT scaled by
-/// recency (mission: "Bright is fine — Amy wants to be able to notice it
-/// from another screen"); an old, still-unresolved error must read exactly
-/// as loud as a fresh one.
+/// Steady brightness for sticky error embers (unscaled by recency so unresolved errors stay visible).
 const ERROR_BRIGHTNESS: f32 = 1.35;
 
-/// Steady brightness for a context with an approval ask pending — the
-/// waiting tier, above the HDR line so it blooms softly, below
-/// [`ERROR_BRIGHTNESS`] so a failure still reads louder than a question.
-/// Like the ember, it is not scaled by recency: an ask that has waited an
-/// hour is more urgent than a fresh one, not less.
+/// Steady brightness for contexts with pending approval asks.
 const ASK_BRIGHTNESS: f32 = 1.15;
 
 /// `Running`'s breathing modulation — the same sine shape as
@@ -379,13 +372,7 @@ pub(crate) fn reconcile_switchboard(drift: Res<DriftState>, mut state: ResMut<Sw
             })
         })
         .collect();
-    // `entry().or_default()`, NOT `get_mut()`: a context whose FIRST sighting
-    // is already `Status::Error` (cold start while a context errors, or an
-    // error that happened while this app was down) has no signal entry yet —
-    // a bare `get_mut` would drop that error on the floor and the ember
-    // would never light (found by both kaibo review lanes). The transient
-    // entries this creates for healthy contexts are pruned immediately by
-    // `retain_relevant()` below, so the map stays bounded.
+    // Use `entry().or_default()` so a context first seen already in Error gets its ember.
     for c in &drift.contexts {
         state.signals.entry(c.id).or_default().reconcile_status(c.live_status);
     }
@@ -851,10 +838,6 @@ mod tests {
         }
     }
 
-    /// The defect both kaibo review lanes flagged: a context whose FIRST
-    /// sighting is already `Error` (cold start while a context errors) must
-    /// get its ember — `get_mut` instead of `entry().or_default()` in the
-    /// reconcile loop silently dropped it.
     #[test]
     fn reconcile_sets_ember_for_a_context_first_seen_in_error() {
         let mut app = bevy::app::App::new();

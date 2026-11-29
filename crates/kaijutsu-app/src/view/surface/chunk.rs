@@ -1,43 +1,10 @@
-//! Splitting a formatted block into shapeable chunks.
+//! Splitting a formatted block into shapeable chunks on `\n` boundaries.
 //!
-//! A chunk is a run of **complete hard lines**. That is the whole trick: a
-//! chunk boundary only ever lands immediately after a `\n`, and parley never
-//! wraps a line across a hard break, so shaping the chunks separately and
-//! stacking their layouts reproduces the whole block's line grid exactly.
-//! (Brushes are not a shaping property either, which is what
-//! `layout_bridge::spanned_and_plain_layouts_position_glyphs_identically`
-//! already pins; `chunked_and_whole_layouts_position_glyphs_identically`
-//! below is the same claim for hard-line splits.)
-//!
-//! # The one place chunking is not bit-exact: baseline quantization
-//!
-//! `VelloFont::layout` builds with parley's `quantize` flag on
-//! (`text/shaping/font.rs`), so parley **rounds each line's baseline to a
-//! whole logical pixel** while the underlying line height stays fractional
-//! (21.792 px for the shipped mono at 16 px, baselines 16 / 38 / 60 / 81).
-//! The rounding phase restarts at every layout, so a chunk stacked at a
-//! fractional offset lands its baselines up to one pixel away from where the
-//! whole-block layout put them. What *is* exact:
-//!
-//! - **Chunk heights sum to the whole layout's height, to the bit** — the
-//!   line grid, the block height, and every geometry offset derived from it
-//!   are identical whether or not the block was chunked.
-//! - **Every glyph's x is identical**, and every glyph is the same glyph.
-//! - The y difference is bounded below 1 logical px and **does not
-//!   accumulate**: each chunk re-derives its baselines from its own top, so
-//!   the error is two roundings, not N.
-//!
-//! Both facts are pinned by the tests below. Sub-pixel is the right place for
-//! this to land — the surface renderer snaps baselines to *physical* pixels
-//! at draw time, which is where snapping is meaningful on a fractional-DPI
-//! display anyway (see `layout_bridge`'s note on why the collectors leave
-//! baselines raw).
-//!
-//! Chunking buys two things the rewrite needs: a streamed block's tail
-//! re-shapes at chunk granularity instead of whole-block — see
-//! [`frozen_chunk_count`] and `shape_cache::incremental_prefix` — and a giant
-//! block's shaped glyphs live in several right-sized `Arc`s that the extractor
-//! can hand to the GPU without ever deep-cloning the whole thing.
+//! Because Parley never wraps across hard breaks, chunked layouts sum to the
+//! whole-block height with identical glyph X positions and sub-pixel Y variance
+//! (<1 logical px, non-accumulating) that GPU baseline snapping absorbs.
+//! Streaming blocks reuse complete leading chunks by `Arc` and re-shape only
+//! the open trailing chunk.
 
 use std::ops::Range;
 
@@ -96,22 +63,8 @@ pub fn chunk_ranges(text: &str, chunk_lines: usize) -> Vec<Range<usize>> {
     ranges
 }
 
-/// How many **leading** chunks of `ranges` are complete — full at
-/// `chunk_lines` hard lines and closed by the `\n` that ended the last of
-/// them.
-///
-/// This is the freeze predicate (slice 3): a complete chunk's bytes can never
-/// change while text is appended to the end of the block, because
-/// [`chunk_ranges`] is a left-to-right fold that only ever emits a boundary
-/// once it has counted `chunk_lines` newlines. So a complete chunk's shaped
-/// glyphs stay valid for the life of the stream and its `Arc` is reused by
-/// pointer; only the trailing incomplete chunk re-shapes on a content bump.
-///
-/// [`chunk_ranges`] guarantees every range but the last is complete by
-/// construction, so only the last one is actually examined — the check is O(one
-/// chunk), not O(text). The last range is complete exactly when the text ended
-/// on a boundary, which the fold expresses as "there was no remainder", but
-/// `ranges` alone can't say that, hence the newline count.
+/// Number of leading chunks that are full (`chunk_lines` complete lines) and
+/// closed by `\n`, so appends cannot alter their byte ranges.
 pub fn frozen_chunk_count(text: &str, ranges: &[Range<usize>], chunk_lines: usize) -> usize {
     let chunk_lines = chunk_lines.max(1);
     let Some(last) = ranges.last() else {
@@ -180,12 +133,7 @@ pub fn slice_spans(spans: &[SpanBrush], range: Range<usize>) -> Vec<SpanBrush> {
         .collect()
 }
 
-/// [`slice_spans`] for the ANSI currency — same clamp-and-rebase, same
-/// drop-what-clips-to-nothing rule.
-///
-/// A separate function rather than a generic one because the two span types
-/// share no trait and inventing one to hold two five-line loops together would
-/// be more machinery than the duplication costs.
+/// [`slice_spans`] for `StyledSpan`.
 pub fn slice_styled_spans(spans: &[StyledSpan], range: Range<usize>) -> Vec<StyledSpan> {
     spans
         .iter()
@@ -374,10 +322,6 @@ mod tests {
         assert_eq!(frozen_chunk_count("", &[], 64), 0);
     }
 
-    /// The property the whole incremental-tail design rests on: appending to
-    /// the end of a block never disturbs a frozen chunk's byte range. If this
-    /// fails, reusing a frozen chunk's glyphs reuses them against different
-    /// bytes.
     #[test]
     fn appending_never_moves_a_frozen_chunks_range() {
         let mut text = String::new();
@@ -585,13 +529,6 @@ mod tests {
         worst_dy
     }
 
-    /// **The chunking contract.** Splitting a block on hard lines and
-    /// stacking the per-chunk layouts reproduces the whole-block layout: same
-    /// glyphs, same x, same total height to the bit, and y within one
-    /// baseline rounding — including through soft wraps, which is the case a
-    /// naive "one chunk per line" model would get wrong. If this fails,
-    /// chunked shaping is not a valid substitution and the cache is drawing a
-    /// different document than the geometry measured.
     #[test]
     fn chunked_and_whole_layouts_position_glyphs_identically() {
         let font = mono();

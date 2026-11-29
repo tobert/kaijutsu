@@ -1,25 +1,9 @@
-//! Logical geometry model for the conversation column.
+//! Document-order logical height/offset model ([`ConversationGeometry`]) for the conversation column.
 //!
-//! [`ConversationGeometry`] is the document-order height/offset model for
-//! every block and role header in the conversation — including ones with **no
-//! live entity**. It exists so the virtualized column can answer "how tall is
-//! the document and where does block X sit" without spawning entities or
-//! paying a taffy layout for offscreen content:
-//!
-//! - Rows are seeded with an **estimated** height ([`estimate_block_height`])
-//!   when first seen, so first load of a long conversation never pays an
-//!   O(N) layout pass (`measured_version == 0` marks an estimate).
-//! - A row's height is replaced by the **measured** height when its shaping
-//!   lands (`apply_shaped_measurements` calls [`ConversationGeometry::measure`]).
-//!   Measured heights survive cache eviction — scrolling back re-shapes the
-//!   block but the document never moves under the reader.
-//! - Reconciliation is gated on the document version and touches the block
-//!   store only for rows it has never seen (`seed_fn` per NEW id) — never a
-//!   full `editor.blocks()` snapshot clone.
-//!
-//! The unit contract: all heights/offsets here are in the same units as
-//! `ComputedNode` sizes and `ConversationScrollState` offsets (whatever
-//! Bevy UI layout yields — the same source `visible_height` uses).
+//! New rows start with estimated heights ([`estimate_block_height`], `measured_version == 0`)
+//! and refine in place via [`ConversationGeometry::measure`]. Reconciliation runs only on
+//! doc-version or store-generation changes, seeding newly seen block IDs once.
+//! All sizes match `ComputedNode` / `ConversationScrollState` logical units.
 
 use bevy::prelude::*;
 use std::collections::HashMap;
@@ -605,20 +589,8 @@ pub fn sync_conversation_geometry(
         role_header_spacing: theme.role_header_spacing,
     };
 
-    // Reconcile on version change OR id-sequence change: a context switch
-    // can replace the store wholesale at a coincidentally-equal version
-    // (welcome → hydrated context), which stalls a version-only gate on
-    // stale rows and feeds the entity band a dead id forever.
-    //
-    // The id-sequence check is the expensive one — `block_ids()` allocates a
-    // Vec every call — and the swap it guards against is not something a
-    // version comparison can detect. The store's instance generation is: it
-    // is minted per `RenderBlockStore`, and the swap site (`view/sync.rs`'s
-    // `editor.store = store`) can't forget to move it. So gate the walk on
-    // "version moved OR the store under us was replaced" — two u64 compares
-    // on the frame where neither happened — and keep `ids_match` as the
-    // decision it always was for the swap case, since a swap that reproduced
-    // the same document order needs no reconcile.
+    /// Gate on version change OR store replacement (a context switch can replace
+    /// `CellEditor.store` with a coincidentally-equal doc version).
     let doc_version = editor.version();
     let store_generation = editor.store_generation();
     let version_changed = doc_version != geom.last_doc_version;
@@ -984,11 +956,6 @@ mod tests {
         assert_eq!(g.cols, 50);
     }
 
-    /// Regression (live-found on zorak): a context switch can replace the
-    /// editor's store wholesale while the document version coincidentally
-    /// matches the old one. `ids_match` is the second gate that catches it —
-    /// without it, stale rows feed the entity band a dead id and the
-    /// spawn/despawn loop never converges.
     #[test]
     fn ids_match_detects_store_swap_at_equal_version() {
         let mut g = ConversationGeometry::default();
@@ -1037,15 +1004,8 @@ mod tests {
         (store, id)
     }
 
-    /// Regression (live-found on zorak), at the system level: a context
-    /// switch replaces `CellEditor.store` wholesale and the new store can sit
-    /// at the same document version the old one was at (welcome → hydrated
-    /// context). The reconcile gate must still fire, or stale rows feed the
-    /// entity band a dead id and the spawn/despawn loop never converges.
-    ///
-    /// This is the test the per-frame `block_ids()` walk existed to satisfy;
-    /// it now rides `CellEditor::store_generation`, so it fails loudly if
-    /// that signal is dropped or the gate regresses to version-only.
+    /// A context switch replacing `CellEditor.store` at an equal doc version
+    /// must still reconcile via `store_generation`.
     #[test]
     fn store_swap_at_equal_version_still_reconciles() {
         let mut app = gate_app();

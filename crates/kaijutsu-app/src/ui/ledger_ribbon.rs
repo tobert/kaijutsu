@@ -1,29 +1,9 @@
-//! The ledger ribbon (`Ctrl+A l`) — every open ask at once, and the last
-//! few decisions.
+//! Ledger ribbon (`Ctrl+A l`): open asks and recent decisions across all contexts.
 //!
-//! The ask sheet answers the ask in front of you. This is the view you work
-//! from between them: one row per open ask across every context, then the
-//! decisions the mirror still holds, with the redemption that answers "was
-//! this consumed" (`docs/tui.md`, "The ledger"). Same centered MSDF panel as
-//! the sheet ([`ui::msdf_panel`](super::msdf_panel)), same single-key
-//! answers, and `Enter` hands a row to the sheet for the whole story.
-//!
-//! **Rows truncate, never wrap.** A ledger row is a row: scanning a column
-//! down the panel is the point, and a wrapped row would break the column.
-//! The sheet is where the untruncated text lives.
-//!
-//! **It reads only the mirror.** `connection::ledger::LedgerMirror` is the
-//! one place in the app that reads the ledger, so the ribbon, the sheet, the
-//! switchboard lamps and the dock's `!n` cannot disagree about what is open.
-//! The mirror lists the last [`RECENT_CAP`] answered asks, as the TUI's
-//! ledger does, which is why the header says `answered n` and not "answered
-//! today": nothing on the wire tells this app how many asks were answered
-//! today, and a number that looked like it did would be an invention.
-//!
-//! **One list, one cursor.** PENDING and ANSWERED rows are one list the
-//! cursor walks, narrowed by the `/` filter. The cursor follows its ask by
-//! request id when the list shifts under it, so a key never lands on a
-//! different ask than the one the player was looking at.
+//! Uses a centered MSDF panel ([`ui::msdf_panel`](super::msdf_panel)) over
+//! [`LedgerMirror`](crate::connection::ledger::LedgerMirror). Rows truncate rather
+//! than wrap; `/` filters the combined pending + answered list with cursor
+//! tracking by request id, and `Enter` opens the selected ask in the ask sheet.
 
 use bevy::input::keyboard::KeyboardInput;
 use bevy::prelude::*;
@@ -1118,8 +1098,6 @@ mod tests {
         assert_eq!(rows[0].text, "LEDGER    pending 2   answered 1");
     }
 
-    /// An empty PENDING section must never be allowed to mean "we did not
-    /// look".
     #[test]
     fn an_empty_ledger_says_nothing_is_waiting() {
         let all = text(&render(&view(&[], &[]), 200, 40));
@@ -1150,8 +1128,6 @@ mod tests {
         }
     }
 
-    /// A ledger longer than the panel scrolls with the cursor and counts
-    /// what is out of sight — never silently.
     #[test]
     fn a_ledger_taller_than_the_panel_scrolls_with_the_cursor() {
         let pending: Vec<AskDetail> = (0..40).map(|i| ask(&format!("id{i:06}"))).collect();
