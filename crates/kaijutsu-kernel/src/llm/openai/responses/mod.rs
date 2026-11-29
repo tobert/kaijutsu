@@ -1,17 +1,7 @@
-//! OpenAI's `/v1/responses` wire under the ChatGPT plan contract.
+//! OpenAI `/v1/responses` wire under the ChatGPT plan contract (`build`, `stream`, `ws`).
 //!
-//! The `chatgpt` backend speaks this wire (`crate::llm::chatgpt`). The
-//! request rules are in [`build`], the event mapping in [`stream`], and the
-//! WebSocket transport, with its connection reuse and continuation, in
-//! [`ws`]. The
-//! caller supplies the bearer for each request, because a plan access token
-//! expires within the hour and is refreshed between requests.
-//!
-//! Errors before the stream opens arrive as `{"error": {code, message}}` or
-//! as `{"detail": "..."}`; [`OpenError`] keeps a 401 apart so the caller can
-//! refresh its token and send once more. The bearer is removed from every
-//! error message, before the stream opens and after, in case a provider
-//! echoes it.
+//! Caller provides a fresh bearer per request; [`OpenError`] separates 401s for one-shot
+//! token refresh and strips the bearer token from all error messages.
 
 pub mod build;
 pub mod stream;

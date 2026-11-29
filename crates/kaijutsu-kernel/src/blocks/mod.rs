@@ -1,32 +1,5 @@
-//! Block/document model — one context's blocks, their content, order keys,
-//! and tombstones.
-//!
-//! `BlockDocument` is the storage model: each block owns its content as a
-//! plain `String`. Metadata lives in `BlockHeader` (plain data).
-//!
-//! Block text is never a text CRDT. The kernel is the sole sequencer for
-//! every mutation (CLAUDE.md "Durable state and the wire"), so no block is
-//! ever concurrently edited and concurrent merge is structurally impossible.
-//! Reintroducing a text CRDT here is a design conversation, not a patch —
-//! streaming is 100% append and `push_str` is amortized O(1), while the
-//! per-block merge metadata measured about 4x the text it represented.
-//!
-//! This module used to be a standalone crate. It moved in-tree 2026-08-16:
-//! the crate held no dependency the kernel didn't already have, and its
-//! exported abstractions (blocks, forks, selection)
-//! are meaningful only over the wire the kernel serves — not at a
-//! `Cargo.toml` boundary. See CLAUDE.md "Durable state and the wire".
-//!
-//! # Block Types
-//!
-//! Every block type takes streamed appends into its primary content:
-//!
-//! - **Text**: Main response text
-//! - **Thinking**: Extended reasoning, collapsible
-//! - **ToolCall**: Tool invocation with streamable JSON input
-//! - **ToolResult**: Tool result with streamable content
-//! - **Drift**: Cross-context content transfer
-//! - **File**: File content tracked in a context
+//! Block/document model: one context's blocks, their plain-`String` content,
+//! fractional order keys, and tombstones.
 
 pub mod block_store;
 pub(crate) mod content;

@@ -1,51 +1,10 @@
-//! `kj hook` — administer the broker's hook tables without ever entering
-//! hook evaluation (`Broker::evaluate_phase`) to do it.
+//! `kj hook` — administer the broker's hook tables directly without passing
+//! through `Broker::call_tool` / `evaluate_phase` (for hook self-lockout
+//! recovery, matching `kj mcp` and `kj policy`).
 //!
-//! Exists for hook self-lockout recovery. A `PreCall Deny("*")` hook denies
-//! `builtin.hooks`' own `hook_list`/`hook_remove` MCP tools — proven by
-//! `hooks_admin_is_subject_to_hooks`
-//! (`mcp/servers/hooks_builtin.rs`) — and because hooks rehydrate from
-//! `KernelDb` at `Broker::set_db`, that lockout **survives a restart**. The
-//! only recovery path before this verb existed was hand-editing kernel
-//! SQLite, which the project's own standing rule forbids
-//! (`feedback_no_direct_kernel_db_access`).
-//!
-//! This is not a carve-out inside the hook mechanism (a permanent "except
-//! this one caller" hole a hook could never legitimately close). It is a
-//! **sibling path that never enters the mechanism it exists to route
-//! around** — the same shape `kj mcp`/`kj policy` already use for other
-//! broker-wide admin surfaces (see `require_cap`'s own doc: "`kj` is a
-//! kaish builtin that bypasses the broker `call_tool` / facade gates
-//! entirely ... this is the third enforcement surface alongside the broker
-//! and the facade gate"). `list`/`show`/`remove`/`add` here talk to
-//! `Broker::persist_hook_insert`/`persist_hook_delete` and the in-memory
-//! `HookTables` directly — never `Broker::call_tool`, never
-//! `evaluate_phase`. A `PreCall Deny("*")` hook can only ever match calls
-//! that pass through `evaluate_phase`; this verb structurally never does,
-//! so there is nothing to carve out.
-//!
-//! ```text
-//! kj hook list [--phase <phase>]        # every persisted hook, all phases or one
-//! kj hook show <id>                     # full detail of one entry
-//! kj hook remove <id>                   # idempotent; unknown id is not an error
-//! kj hook add <phase> <match-json> <action-json>
-//! ```
-//!
-//! `add`/`remove` are gated on `Capability::ConfigWrite` — the same
-//! authority tier `kj mcp reload` uses for materializing `mcp.toml` as
-//! running processes, reused here per the design doc's own note that this
-//! is "a Slice 1 implementation question, not a design one." `list`/`show`
-//! are reads, ungated, matching `kj mcp list`/`kj policy show`. None of
-//! this authorization is `evaluate_phase` — it is `kj`'s own loadout check
-//! against the caller's context binding (or the rc lifecycle's privileged
-//! bypass), independent of the broker hook tables this verb exists to
-//! recover.
-//!
-//! `<match-json>` mirrors `HookAddParams`' match/priority/hook_id fields
-//! (`mcp/servers/hooks_builtin.rs`) minus `phase`/`action`, which are
-//! separate positionals here. `<action-json>` is the same tagged
-//! `HookActionWire` shape `builtin.hooks`' own `hook_add` accepts —
-//! "symmetry with builtin.hooks' own add," per the design doc.
+//! `add`/`remove` require `Capability::ConfigWrite`; `list`/`show` are ungated.
+//! `<match-json>` mirrors `HookAddParams` match/priority/hook_id fields and
+//! `<action-json>` uses the `HookActionWire` tagged enum.
 
 use std::sync::Arc;
 
@@ -675,15 +634,8 @@ mod tests {
         }
     }
 
-    /// The point of Slice 1. Install a `PreCall Deny("*")` directly on the
-    /// broker's `HookTables` (the same self-lockout shape
-    /// `hooks_admin_is_subject_to_hooks` proves is real and durable),
-    /// confirm the MCP path (`builtin.hooks`' own `hook_list`) is denied,
-    /// then confirm `kj hook remove` recovers it — in the same process, no
-    /// restart, and never touching `Broker::call_tool`/`evaluate_phase` to
-    /// do it. Both this test and `hooks_admin_is_subject_to_hooks` must
-    /// hold: the MCP path being locked out is correct fail-closed
-    /// behavior, not a bug this slice papers over.
+    /// `kj hook remove` recovers from a `PreCall Deny("*")` self-lockout without
+    /// entering `Broker::call_tool`/`evaluate_phase`.
     #[tokio::test]
     async fn hook_remove_recovers_from_self_lockout() {
         let d = dispatcher_with_hooks_server().await;
@@ -824,11 +776,7 @@ mod tests {
         assert_eq!(data.as_ref().unwrap()["removed"], false);
     }
 
-    /// `kj hook add` with a stable id is a no-op on re-add of the
-    /// SAME shape — no DB primary-key error, no duplicate entry (so rc can
-    /// run it on every context create without piling up hooks). Falsified
-    /// against the `hooks.hook_id PRIMARY KEY` constraint: without this
-    /// change, the second add's `persist_hook_insert` fails outright.
+    /// `kj hook add` with a stable id is idempotent on identical match+action.
     #[tokio::test]
     async fn add_with_same_id_and_shape_is_a_noop() {
         let d = test_helpers::test_dispatcher().await;
@@ -1037,18 +985,8 @@ mod tests {
         );
     }
 
-    /// End-to-end for `assets/defaults/rc/lib/create/S45-shell-guard.kai`:
-    /// run through the REAL `create`
-    /// rc lifecycle for an rc directory it's symlinked into, not
-    /// just its extracted body in isolation
-    /// (`mcp::broker::tests::shell_guard_denies_sh_dash_c_and_allows_benign_shapes`
-    /// covers the guard's own matching logic).
-    ///
-    /// `test_dispatcher_rc` also seeds `/config/kernel`/`/config/client`/
-    /// `/config/midi`, exercising the same real host-directory shape (rc's
-    /// per-type scripts are symlinks whose body is just the link target
-    /// path, `seed_scripts.rs`, reconstructed into a REAL symlink on disk)
-    /// production runs.
+    /// End-to-end test for `assets/defaults/rc/lib/create/S45-shell-guard.kai`
+    /// via the `create` rc lifecycle.
     #[tokio::test]
     async fn s45_shell_guard_installs_via_the_real_create_lifecycle() {
         let d = std::sync::Arc::new(test_helpers::test_dispatcher_rc().await);
@@ -1092,9 +1030,8 @@ mod tests {
             "S45-shell-guard.kai's create lifecycle must install the pre_call hook, got: {:?}",
             hooks.pre_call.entries.iter().map(|e| &e.id.0).collect::<Vec<_>>()
         );
-        // S45 installs a `KaishPath` action (docs/rc-on-disk.md, "slice
-        // 5"), not a snapshotted inline body: the guard's logic is read
-        // fresh from `/config/rc/lib/hooks/shell-guard.kai` at every fire.
+        // S45 installs a `KaishPath` action so the guard script is read fresh
+        // on every fire.
         match &installed.unwrap().action {
             HookAction::Invoke(HookBody::KaishPath(path)) => {
                 assert_eq!(path, "/config/rc/lib/hooks/shell-guard.kai");

@@ -1,23 +1,4 @@
-//! Streaming primitives for LLM responses.
-//!
-//! Provider-agnostic types that flow from per-provider `Client::stream()`
-//! into the model-turn writer in `kaijutsu-kernel`. Each per-provider
-//! client (`super::claude`, `super::openai`, `super::deepseek`) owns
-//! translation from kaijutsu's `Message` / `ContentBlock` into the
-//! provider's native wire shape and emits the events below.
-//!
-//! ```text
-//! ┌──────────────────┐   ┌──────────────────┐
-//! │ claude::Client   │   │ openai::Client   │   …
-//! │   .stream(opts)  │   │   .stream(opts)  │
-//! └────────┬─────────┘   └────────┬─────────┘
-//!          │                      │
-//!          ▼                      ▼
-//!          ┌──────────────────────────────────┐
-//!          │       StreamEvent (this file)    │
-//!          │   (kernel model-turn writer)      │
-//!          └──────────────────────────────────┘
-//! ```
+//! Provider-agnostic streaming primitives (`StreamEvent`, `BuildOpts`, `UsageExtra`).
 
 use serde::{Deserialize, Serialize};
 
@@ -44,103 +25,47 @@ impl LiveCouncilStats {
         )
     }
 }
-///
-/// Lifecycle (within a single completion):
-///
-/// 1. `ThinkingStart` → `ThinkingDelta(_)*` → `ThinkingEnd` (extended thinking)
-/// 2. `TextStart` → `TextDelta(_)*` → `TextEnd` (runs may alternate with thinking)
-/// 3. `ToolUse { … }` (zero or more, atomic once emitted)
-/// 4. `Done { … }` or `Error(_)` — terminal
-///
-/// The kernel block writer relies on `*Start` / `*End` bracketing each
-/// text/thinking run — provider implementations must close the current
-/// block before opening another, emitting a tool call, or sending `Done`.
-/// Deltas and ends must match the open content kind. The writer rejects
-/// malformed framing and EOF before a terminal event; `Done` ends consumption
-/// immediately. Hard cancellation retains the accepted prefix and may drain
-/// terminal usage without accepting further content.
+/// Streamed event from a provider completion (`*Start` / `*Delta` / `*End`, `ToolUse`, `Done` / `Error`).
+/// Providers must bracket each content block and close it before `ToolUse` or `Done`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StreamEvent {
-    /// Start of an extended-thinking block (reasoning before responding).
     ThinkingStart,
-    /// Incremental text delta for the current thinking block.
     ThinkingDelta(String),
-    /// End of the current thinking block.
-    ///
-    /// `signature` is the provider's continuity token for the block, and
-    /// only that provider can use it: Anthropic's `signature_delta` (base64),
-    /// a UUID from DeepSeek's Messages endpoint, a sentinel the OpenAI-compatible client and `council` write (reasoning
-    /// they round-trip as text), or, for a `redacted_thinking` block, its
-    /// opaque `data` behind the `anthropic:redacted_thinking:` prefix. The
-    /// block writer stores it on the block and threads it into
-    /// [`crate::llm::ContentBlock::Reasoning`] so a later request can send
-    /// the block back; a provider drops a signature it did not produce
-    /// (`llm/claude/build.rs`). The block can have no text when the API
-    /// withheld or omitted it; its signature still goes back. `None` when
-    /// the provider emitted none.
+    /// End of a thinking block. `signature` is the provider's continuity token
+    /// (dropped on replay by providers that did not produce it).
     ThinkingEnd {
         signature: Option<String>,
     },
-
-    /// Start of a text response block.
     TextStart,
-    /// Incremental text delta for the current text block.
     TextDelta(String),
-    /// End of the current text block.
     TextEnd,
-
-    /// Tool invocation request (immutable once emitted).
     ToolUse {
         id: String,
         name: String,
         input: serde_json::Value,
-        /// Provider continuity signature attached to this tool call (e.g.
-        /// Gemini's `thoughtSignature` on `functionCall` parts). `None` for
-        /// providers that do not sign individual tool calls.
+        /// Provider continuity signature (e.g. Gemini `thoughtSignature`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
-
-    /// A tool call whose arguments did not parse as JSON, most often because
-    /// the response stopped at the output ceiling part-way through them.
-    ///
-    /// The call is real and the model believes it made it, so the runtime
-    /// records it and answers it with an error tool result instead of failing
-    /// the turn. `arguments` is the raw text as it arrived; `error` is the
-    /// parser's message, which names the position it stopped at.
+    /// Tool call whose arguments failed to parse as JSON (often output-ceiling truncation).
     ToolUseInvalid {
         id: String,
         name: String,
         arguments: String,
         error: String,
     },
-
-    /// Tool execution result (produced by the runtime, not the model).
-    /// Reserved on the wire for symmetry with [`ToolUse`]; the server
-    /// generates these locally and does not see them on the stream.
+    /// Reserved for symmetry; tool results are authored by the runtime, never emitted on the stream.
     ToolResult {
         tool_use_id: String,
         content: String,
         is_error: bool,
     },
-
-    /// Generation completed.
-    ///
-    /// `stop_reason` is kept as `Option<String>` for wire-compat with the
-    /// server-side log/cancel checks. `input_tokens` / `output_tokens`
-    /// are the common counts; `extra` carries provider-specific usage
-    /// accounting (Anthropic cache stats, DeepSeek cache hit/miss +
-    /// reasoning tokens) so it reaches the telemetry layer instead of
-    /// being dropped on the floor. `None` when the provider reported no
-    /// extra (or on a cancel-confirm `Done`).
     Done {
         stop_reason: Option<String>,
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,
         extra: Option<UsageExtra>,
     },
-
-    /// Generation failed. The kind says whether a repeat can succeed.
     Error(StreamError),
 }
 
@@ -376,91 +301,40 @@ impl StreamEvent {
     }
 }
 
-/// Shared knobs applied to every provider stream request.
-///
-/// Provider-specific features live as typed builder methods on each
-/// provider's native request — Claude's extended thinking and per-block
-/// `cache_control`, Gemini's `googleSearch` / `codeExecution` — populated
-/// inside `Client::stream()` from configuration and context state. Those
-/// knobs intentionally do *not* appear here.
-///
-/// `cache_breakpoints` is the one exception: it's a policy carrier (Claude
-/// and Alibaba honor it) on the shared options because the *policy* of where to
-/// cache straddles the conversation shape (system / tools / message
-/// index). Gemini's `build()` ignores it. The doc's Phase 0 sketch
-/// keyed the map by `BlockId`, but `LlmMessage` doesn't carry block
-/// identity past hydration — Phase 2 keys by [`CacheTarget`] (symbolic +
-/// index-based) instead. Phase 2 ships with the carrier empty by
-/// design (user pick: "carrier only, no defaults").
+/// Shared knobs applied to every provider stream request (`cache_breakpoints` is
+/// honored by Claude and Alibaba, ignored elsewhere).
 #[derive(Debug, Clone)]
 pub struct BuildOpts {
     pub model: String,
     pub system: Option<String>,
-    /// `None` for a backend whose requests carry no output limit.
+    /// `None` for backends that send no output limit.
     pub max_tokens: Option<u64>,
     pub temperature: Option<f64>,
-    /// Nucleus-sampling cutoff. `None` = provider default. Dropped alongside
-    /// `temperature` on Anthropic requests where thinking is enabled (see
-    /// `claude::build::apply_thinking`) — the Messages API 400s if either
-    /// rides with thinking on.
+    /// Dropped alongside `temperature` on Anthropic when thinking is enabled.
     pub top_p: Option<f64>,
-    /// Provider effort-ladder token, passthrough with NO allowlist (each
-    /// provider's `build()` interprets or ignores it; unrecognized strings
-    /// ride straight to the wire — the provider's own 400, not ours, is the
-    /// validation). Anthropic: adaptive tier's `output_config.effort`.
-    /// DeepSeek: `reasoning_effort`, with `"none"` special-cased to the
-    /// structural `thinking: {"type": "disabled"}`. Hosted OpenAI
-    /// (`api.openai.com`): `reasoning_effort`. Alibaba: the model's own
-    /// control (`llm::alibaba::models`), which refuses an effort the model
-    /// does not take. Everywhere else: inert (warned if explicitly set — see
-    /// each provider's `build`).
+    /// Passthrough provider effort token (no local allowlist; provider validates).
     pub effort: Option<String>,
-    /// Anthropic budget-tier thinking token budget. Only meaningful when
-    /// `thinking_style == Some("budget")` on Claude; inert (warned) on every
-    /// other backend/style combination — there is no budget sink outside
-    /// that one tier.
+    /// Anthropic budget-tier thinking tokens (`thinking_style == "budget"`).
     pub thinking_budget: Option<u64>,
-    /// `"auto"` (default/unset — current model-gated behavior) | `"adaptive"`
-    /// (force the adaptive tier) | `"budget"` (force `Enabled { budget_tokens
-    /// }`, which requires `thinking_budget` to be set — see
-    /// `claude::build::resolve_thinking`). Validated on Claude and Alibaba,
-    /// where `"off"` turns thinking off; ignored elsewhere.
+    /// `"auto"` | `"adaptive"` | `"budget"` | `"off"` (validated on Claude/Alibaba; ignored elsewhere).
     pub thinking_style: Option<String>,
-    /// Answer length: `low` | `medium` | `high`. Only the ChatGPT plan route
-    /// sends it (`text.verbosity`); unset sends no `text` field. Every other
-    /// provider ignores it, warned once if set.
+    /// ChatGPT plan route answer length (`low` | `medium` | `high`).
     pub verbosity: Option<String>,
-    /// Reasoning summary: `none` | `auto` | `concise` | `detailed`. Only the
-    /// ChatGPT plan route sends it (`reasoning.summary`; `none` omits the
-    /// field, as Codex does); unset sends `auto`. Every other provider
-    /// ignores it, warned once if set.
+    /// ChatGPT plan route reasoning summary (`none` | `auto` | `concise` | `detailed`).
     pub reasoning_summary: Option<String>,
-    /// `on` | `off`. `on` replays a `phase` on assistant messages, derived
-    /// from their position in the turn. Only the ChatGPT plan route sends
-    /// it; unset is off. Every other provider ignores it, warned once if set.
+    /// ChatGPT plan route assistant `phase` replay (`on` | `off`).
     pub replay_phase: Option<String>,
-    /// VFS path of a decision program. Only a `council` backend takes it: its
-    /// turn is then assembled from council decisions, with no tokens sampled
-    /// by the server. Every other provider refuses a turn that has one rather
-    /// than ignore it.
+    /// VFS path of a decision program (`council` backend only; refused elsewhere).
     pub decide: Option<String>,
-    /// The mount table a `decide` path is read through. A turn with `decide`
-    /// and no mount table is refused.
+    /// Mount table used to read `decide`.
     pub vfs: Option<std::sync::Arc<crate::vfs::MountTable>>,
     pub ride_vibe: bool,
     pub live_council: Option<std::sync::Arc<LiveCouncilStats>>,
     pub tools: Vec<ToolDefinition>,
-    /// Cache breakpoint policy for Claude and Alibaba prompt caching.
-    /// Empty = no `cache_control` applied. See [`CacheTarget`].
     pub cache_breakpoints: Vec<CacheTarget>,
-    /// The context's control list, in order. Empty = the plain model. Only a
-    /// `council` backend whose served model declares `control_vectors` takes a
-    /// non-empty list; every other provider refuses it rather than ignore it.
+    /// Ordered steering controls (`council` backends declaring `control_vectors` only; refused elsewhere).
     pub controls: Vec<gogi_proto::control::Control>,
-    /// Which inference this request is, for the request sensors
-    /// ([`crate::llm::request_dump`]). `None` for requests outside a turn.
-    /// Boxed behind an `Arc` so `BuildOpts` stays small: it sits by value in
-    /// every provider stream future.
+    /// Request sensor trace (`None` outside a turn). `Arc` keeps `BuildOpts` small on stream futures.
     pub trace: Option<std::sync::Arc<crate::llm::request_dump::RequestTrace>>,
 }
 
@@ -608,35 +482,16 @@ pub fn apply_tunables(mut opts: BuildOpts, tunables: &SlotTunables) -> BuildOpts
     opts
 }
 
-/// Where to place a Claude `cache_control` breakpoint within a request.
-///
-/// Each variant carries a [`CacheTtl`] so the populator (rc scripts on
-/// create / fork / drift; see [`docs/unrig.md`] and the
-/// `project_cache_breakpoint_policy` memory) can pick ephemeral vs
-/// extended per breakpoint — stable per-session targets (tools, fork
-/// points) want `Extended`; targets that drift with the conversation
-/// want `Ephemeral`.
-///
-/// Anthropic allows up to 4 breakpoints per request; the Claude `build()`
-/// honors them in declaration order, dedupes (`Tools` and `System` each
-/// land at most once; `MessageIndex` dedupes by index), and logs drops
-/// for debuggability. Gemini's `build()` ignores all variants.
+/// Claude/Alibaba prompt-cache breakpoint target (Anthropic allows up to 4 per request).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheTarget {
-    /// Cache the tools array (stable across a session — the biggest
-    /// single win for agent loops with a fixed toolset).
     Tools(CacheTtl),
-    /// Cache the system prompt block (stable across a session).
     System(CacheTtl),
-    /// Cache through the assistant/user message at this 0-based index
-    /// in the messages array. The natural target after a fork (the
-    /// last shared message with the parent) or after a long pasted
-    /// document.
+    /// Cache through the 0-based message index.
     MessageIndex(usize, CacheTtl),
 }
 
 impl CacheTarget {
-    /// Extract the TTL associated with this breakpoint.
     pub fn ttl(&self) -> CacheTtl {
         match self {
             Self::Tools(ttl) | Self::System(ttl) | Self::MessageIndex(_, ttl) => *ttl,
@@ -644,20 +499,15 @@ impl CacheTarget {
     }
 }
 
-/// Cache TTL hint. Anthropic offers a default 5-minute ephemeral cache
-/// and a 1-hour `extended` variant; choose based on how often the same
-/// prefix recurs.
+/// Prompt-cache TTL (`Ephemeral` = 5 min, `Extended` = 1 hr).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CacheTtl {
-    /// 5-minute TTL (Anthropic's default `ephemeral`).
     #[default]
     Ephemeral,
-    /// 1-hour TTL (Anthropic's `extended`).
     Extended,
 }
 
 impl CacheTtl {
-    /// Duration in seconds — the value recorded on `ContextUsageRow::cache_ttl_secs`.
     pub fn as_secs(&self) -> i64 {
         match self {
             Self::Ephemeral => 300,
@@ -666,23 +516,12 @@ impl CacheTtl {
     }
 }
 
-/// The TTL actually chosen for a request's cache breakpoints, in seconds —
-/// the longest of the set when breakpoints carry mixed TTLs, 0 when there
-/// are none. This is what a provider path that HONORS `cache_breakpoints`
-/// (Claude's `build()`; see `llm/claude/build.rs`) actually applied; a path
-/// that ignores the carrier (DeepSeek, Gemini) must not call this — the
-/// breakpoints existing in `BuildOpts` there is not the same as a TTL being
-/// live on the wire.
+/// Longest TTL among `breakpoints` in seconds (call only on providers that honor them).
 pub fn longest_cache_ttl_secs(breakpoints: &[CacheTarget]) -> i64 {
     breakpoints.iter().map(|b| b.ttl().as_secs()).max().unwrap_or(0)
 }
 
 /// Token usage from a completed stream.
-///
-/// `extra` carries provider-specific richness so we don't lose cache /
-/// grounding accounting through a lowest-common-denominator shape.
-/// Phase 1 defines the carriers; Phase 2 wires Claude cache stats,
-/// Phase 3 wires Gemini.
 #[derive(Debug, Clone, Default)]
 pub struct Usage {
     pub input_tokens: u64,
@@ -784,10 +623,6 @@ pub struct GeminiUsageExtra {
     pub tool_use_prompt_tokens: u64,
 }
 
-/// Common finish reasons plus a typed provider escape hatch.
-///
-/// Defined in Phase 1 alongside [`StreamEvent::Done`]; Phase 2 wires the
-/// real values through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FinishReason {
     EndTurn,

@@ -1,20 +1,7 @@
 //! ConversationMailbox — the live conversation session for one context.
 //!
-//! Holds a [`HydrationState`] and feeds blocks into it either as a
-//! bootstrap batch (fork / new / cold start / attach) or one at a
-//! time (incremental, through a cursor over the durable block log).
-//!
-//! [`snapshot`] returns the wire-history view by cloning the internal
-//! state, running final flush + tool_use/result repair on the clone,
-//! and returning the resulting `Vec<Message>`. The original state is
-//! untouched — see invariant #2 in the
-//! `architecture_context_invariants` design note (conversation is
-//! append-only after commit).
-//!
-//! **Out of scope for this slice:** the tool_use/tool_result *gate*
-//! that holds non-result writers while a tool_use is pending. That's
-//! an insert-time concern (the durable block log must also stay
-//! coherent), tracked as a follow-up in `docs/conversation-session.md`.
+//! Wraps [`HydrationState`] for both bootstrap and incremental `catch_up`,
+//! producing non-destructive repaired wire snapshots via [`snapshot`].
 //!
 //! [`snapshot`]: ConversationMailbox::snapshot
 //! [`HydrationState`]: super::hydrate::HydrationState
@@ -66,33 +53,12 @@ pub struct ConversationMailbox {
     sent: Option<super::prefix::SentPrefix>,
 }
 
-/// The keep-set a windowed conversation hydrates, as its maximal runs over the
-/// log: the pinned prefix `[0, marker]` and the sliding tail (the last `window`
-/// blocks). This is the order-free `window` selection — the cost guard for
-/// endless musician logs (design: `docs/chameleon.md`, the hydration marker).
-/// Cut hygiene (turn-boundary snapping, tool-pair integrity, archived-gap
-/// seams) is applied separately by [`plan_splice`] when the runs are walked.
-///
-/// `marker == None` → **no windowing**, the whole log `[0, len)` (today's
-/// behavior, and every non-musician context — they never set a marker). With a
-/// marker the runs are `[0, marker+1)` and `[len-window, len)`; these may
-/// overlap (a short log, or a window reaching into/behind the prefix) — that's
-/// fine, `plan_splice` merges them into a seamless whole.
-///
-/// **Fail-safe on a stale marker:** a `marker` naming a block not in `blocks` is
-/// a bug (markers point at durable blocks), but we return the whole log rather
-/// than hide context behind a marker that went stale — never hydrate less
-/// because the marker is wrong. The caller logs the anomaly.
+/// Keep-set `[0, marker]` plus the last `window` blocks (`None`/stale marker returns full log).
 fn hydration_keep_set(
     blocks: &[BlockSnapshot],
     marker: Option<BlockId>,
     window: usize,
 ) -> Vec<Range<usize>> {
-    // Resolve the marker `BlockId` to its position, then defer to the single
-    // definition of the `window` shape shared with the fork side. A `None` or
-    // stale (not-found) marker resolves to no index → the whole log. The result
-    // is a canonical (sorted, disjoint, merged) keep-set; `plan_splice` owns the
-    // order-dependent cut hygiene (snapping, tool-pairs, archived-gap seams).
     let marker_idx = marker.and_then(|m| blocks.iter().position(|b| b.id == m));
     crate::blocks::window_base(blocks.len(), marker_idx, window).into_runs()
 }
@@ -213,33 +179,14 @@ impl ConversationMailbox {
         new_blocks
     }
 
-    /// Rebuild the session against a **windowed** view of the log: discard the
-    /// accumulated state and re-fold exactly `[0, marker] ∪ last-window`
-    /// ([`hydration_keep_set`]), spliced clean. The windowed counterpart to
-    /// [`catch_up`].
-    ///
-    /// Why a rebuild and not an incremental fold: a sliding tail means a block
-    /// can fall *out* of the window as new turns arrive, which the append-only
-    /// `catch_up` can't express. So a windowed context rebuilds every turn —
-    /// bounded work (prefix + window), not O(history). The `[0, marker]` prefix
-    /// is byte-identical on every rebuild, so the wire prompt cache still aligns
-    /// on it; only the sliding tail re-streams.
-    ///
-    /// Parents are resolved against the **full** log (not just the window) so an
-    /// `Error` block whose parent is archived still folds correctly.
-    ///
-    /// [`catch_up`]: Self::catch_up
+    /// Rebuild `[0, marker] ∪ last-window` via `plan_splice`; resolves parents against the full log.
     pub fn rehydrate_windowed(
         &mut self,
         blocks: &[BlockSnapshot],
         marker: BlockId,
         window: usize,
     ) {
-        // A marker that doesn't resolve fails safe to the whole log (never hide
-        // context behind a stale marker) — but that silently turns the cost
-        // guard OFF on a context driving at tempo, the exact failure this
-        // feature exists to prevent. Warn loudly and recurringly (this runs
-        // every turn) so the anomaly is observable above the info-level numbers.
+        // Stale marker fails safe to full history; warn so cost-guard bypass is visible.
         if !blocks.iter().any(|b| b.id == marker) {
             warn!(
                 marker = %marker,
@@ -900,19 +847,8 @@ mod tests {
         }
     }
 
-    // ── T14 (F2 §8): materialized score blocks are hydration-silent ───────
-    //
-    // The materializer (hyoushigi/mod.rs materialize_committed) stamps both
-    // the ABC source block (Role::Model + Text + ContentType::Abc) and the
-    // derived MIDI sibling (Role::Asset + Text + parent_id + hash content)
-    // `ephemeral = true`. Without that stamp the ABC source would hydrate as
-    // assistant text once per materialized phrase — the flood §8 closes.
-    // This pins the stamp through BOTH conversation entry points that fold
-    // blocks via `translate_block`: bootstrap (`hydrate_from_blocks`) and
-    // the live `ConversationMailbox::catch_up`.
+    // ── Materialized score blocks are hydration-silent ────────────────────
 
-    /// An ABC source block shaped exactly as the materializer emits it:
-    /// Role::Model + Text + ContentType::Abc + a beat tick + `ephemeral`.
     fn score_abc_block(abc: &str, ephemeral: bool) -> BlockSnapshot {
         let c = TEST_CTX.with(|v| *v);
         let p = TEST_PRINCIPAL.with(|v| *v);
@@ -983,7 +919,7 @@ mod tests {
         );
     }
 
-    // ── BlockKind::Task hydration (household-agent arc, docs/tasks.md) ────
+    // ── BlockKind::Task hydration ──────────────────────────────────────────
 
     fn task_block(status: kaijutsu_types::TaskStatus, content: &str) -> BlockSnapshot {
         let c = TEST_CTX.with(|v| *v);
@@ -1021,18 +957,7 @@ mod tests {
         assert!(text.contains("Buy milk"));
     }
 
-    /// THE hydration contract this design promises (docs/tasks.md
-    /// "Hydration"): once a task block has been folded into a live
-    /// `ConversationMailbox` (mirrors what happens mid-conversation, one
-    /// turn at a time via `catch_up`), a LATER mutation of that SAME
-    /// block's `task_status`/`content` — exactly what `set_task_status`/
-    /// `replace_content` do in the block store — must NOT change the
-    /// already-produced snapshot. `catch_up` is keyed by `BlockId` in its
-    /// `seen` set and only ever translates a given id once; re-feeding the
-    /// same id (now mutated) is a no-op. That's what keeps a task update
-    /// from invalidating an LLM prompt-cache prefix the message already
-    /// landed in: the bytes of an already-hydrated message never change
-    /// underneath a cache breakpoint.
+    /// Post-hydration mutations to the same Task `BlockId` do not alter cached prefixes.
     #[test]
     fn task_status_mutation_after_hydration_does_not_alter_cached_prefix() {
         let mut block = task_block(kaijutsu_types::TaskStatus::Open, "Buy milk");

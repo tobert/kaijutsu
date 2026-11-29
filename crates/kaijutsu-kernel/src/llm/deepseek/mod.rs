@@ -1,19 +1,4 @@
-//! DeepSeek provider — a thin preset over the generic OpenAI-compatible
-//! [`crate::llm::openai`] client.
-//!
-//! DeepSeek speaks the OpenAI `/chat/completions` dialect, so all the wire
-//! machinery (request building, SSE parsing, the streaming state machine)
-//! lives in `openai`. This module only pins the DeepSeek-specific
-//! configuration:
-//!
-//! - **Base URL** `https://api.deepseek.com`.
-//! - **API key required** — bearer auth, unlike a keyless local server.
-//! - **[`openai::build::Dialect::DeepSeek`]** — DeepSeek V4 thinks by default
-//!   and *requires* the chain-of-thought echoed back on any assistant turn
-//!   that performed tool calls (else HTTP 400). See [`crate::llm::openai::build`].
-//! - **Model list** — the two tool-capable models (`deepseek-flash`, the
-//!   undated id that tracks each flash generation, and `deepseek-v4-pro`). The pure reasoning model can't call tools, so it
-//!   belongs in a forked, tool-less context rather than the agentic loop.
+//! DeepSeek provider preset over [`crate::llm::openai`] (`Dialect::DeepSeek`, bearer auth).
 
 use super::openai;
 use crate::llm::stream::BuildOpts;

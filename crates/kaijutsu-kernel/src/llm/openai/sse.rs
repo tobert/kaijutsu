@@ -1,24 +1,7 @@
-//! Server-Sent Events parser for the DeepSeek (OpenAI-compatible)
-//! streaming chat API.
+//! Server-Sent Events parser for the OpenAI-compatible streaming chat API.
 //!
-//! Unlike Anthropic — which names each SSE event (`message_start`,
-//! `content_block_delta`, …) — OpenAI-style streams emit anonymous
-//! `data:` lines whose payload is a `chat.completion.chunk` JSON object,
-//! terminated by a single `data: [DONE]` sentinel. So dispatch is on the
-//! *data* (the `[DONE]` literal vs JSON), not on an `event:` name.
-//!
-//! ```text
-//! DeepSeek SSE                          decoded
-//! ────────────                          ───────
-//! data: {"choices":[{"delta":…}]}       OpenAiSseEvent::Chunk(ChatChunk)
-//! data: {"choices":[],"usage":{…}}      OpenAiSseEvent::Chunk (usage-only)
-//! data: {"error":{"message":…}}         OpenAiSseEvent::Error
-//! data: [DONE]                          OpenAiSseEvent::Done
-//! ```
-//!
-//! Tests feed fixture byte slices through the same parser the wire path
-//! uses (including chunk boundaries falling mid-event), so they fail when
-//! DeepSeek shifts the chunk shape.
+//! Dispatches on `data:` payload (`[DONE]` sentinel vs `chat.completion.chunk` JSON or `error`
+//! payload) rather than `event:` names.
 
 use super::types::ChatChunk;
 use crate::llm::stream::{StreamError, StreamErrorKind};
@@ -51,14 +34,7 @@ pub enum SseDecodeError {
     },
 }
 
-/// Decode one [`eventsource_stream::Event`] into a typed
-/// [`OpenAiSseEvent`].
-///
-/// The `[DONE]` sentinel decodes to [`OpenAiSseEvent::Done`]; anything
-/// else is parsed as a [`ChatChunk`], unless it carries an `error` key, which
-/// decodes to [`OpenAiSseEvent::Error`]. A JSON parse failure surfaces as
-/// [`SseDecodeError::InvalidJson`] rather than silently dropping — per
-/// the crash-over-corrupt principle.
+/// Decode one [`eventsource_stream::Event`] into an [`OpenAiSseEvent`].
 pub fn decode_event(event: &eventsource_stream::Event) -> Result<OpenAiSseEvent, SseDecodeError> {
     let data = event.data.trim();
     if data == DONE_SENTINEL {
@@ -99,10 +75,6 @@ fn stream_error(error: &serde_json::Value) -> StreamError {
     let message = name("message").map_or_else(|| error.to_string(), str::to_string);
     StreamError::new(kind, message)
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {

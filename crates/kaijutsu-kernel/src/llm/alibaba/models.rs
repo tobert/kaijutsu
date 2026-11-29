@@ -1,11 +1,5 @@
-//! Which thinking control each Alibaba model takes, and how `BuildOpts`
-//! maps onto it.
-//!
-//! The control a model takes is protocol, so it lives here in code, keyed by
-//! model id prefix (case-insensitive). What the operator tunes (the effort
-//! level, `max_tokens`, the context window) stays on model rows and slots.
-//! A model that matches no prefix is treated as toggle-only, with one warning
-//! per model. See `docs/alibaba-backend.md`, "Thinking".
+//! Per-model thinking controls on Alibaba, keyed by case-insensitive model id prefix.
+//! Unmatched models default to toggle-only (warning once per model).
 
 use crate::llm::stream::BuildOpts;
 use crate::llm::{LlmError, LlmResult};

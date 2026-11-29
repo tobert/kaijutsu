@@ -1,76 +1,10 @@
-//! `kj midi` — read the MIDI device profile library.
+//! `kj midi` — read MIDI device profiles (`/config/midi/devices/<name>`) and emit raw MIDI.
 //!
-//! Device profiles live at `/config/midi/devices/<name>`, the same kind of
-//! ordinary host directory as `/config/rc` and `/config/kernel`
-//! (`docs/config-namespace.md`). Embedded seeds
-//! (`assets/defaults/midi/devices/*.md`, `crate::midi_seed`) bootstrap a
-//! fresh tree once — see `docs/midi-next.md`
-//! "Storage and identity" (slice 1 step 2).
-//!
-//! `list` enumerates the devices tree, `show` prints one profile document,
-//! `send`/`panic` emit raw control cues at a named device (slice 1 step 4,
-//! below), and `identify` asks a device what it is over the exchange
-//! round-trip (slice 1 step 5 — see [`Self::midi_identify`]).
-//! Profile-resolved control *names* (`kj midi cc subh vco1-level -25%`) and
-//! `pull` (settings dumps over the same exchange) are later slices in
-//! `docs/midi-next.md` — this noun exists so building them doesn't fragment
-//! `kj` discovery later (the `kj audio`/`kj transport` precedent this file
-//! follows).
-//!
-//! ## Exchange (slice 1 step 5): `identify`
-//!
-//! Everything above pushes cues at every attached sink and lets the one
-//! holding the gear play them. `identify` is the first **call**: it resolves
-//! the device to the ONE connection whose sink reported it present and asks
-//! that sink alone (`crate::midi_exchange`). Presence is therefore a *gate*
-//! here — the one verb where it is — because there is no honest way to pick a
-//! sink for a device nobody has reported.
-//!
-//! ## Emit (slice 1 step 4): `send` and `panic`
-//!
-//! **The kernel never touches hardware** (`docs/midi.md` "Render is a wire
-//! cue; the sink owns the hardware"). `kj midi send` composes MIDI bytes,
-//! wraps them in a [`MidiControl`] envelope naming the *device*, and
-//! publishes a play-now [`RenderCue`] (`lead == 0`) on the SAME FlowBus
-//! `kj play` uses — same path, different payload. Every attached sink
-//! receives it; the one that has that device matched resolves the name to a
-//! real port and emits. This is what retires the whipped-up-python pattern:
-//! a kaish script anywhere on the rig can play gear attached to a laptop,
-//! with zero ALSA in the script.
-//!
-//! Three deliberate stances:
-//!
-//! - **The profile is the gate; presence is not.** An unknown `<device>` (no
-//!   `/config/midi/devices/<name>`) is a loud error — there is nothing to route
-//!   and no honest guess. A device the presence store says is *absent* or
-//!   *unknown* is still sent, with the warning in the result: presence is a
-//!   sink's report, a sink may have connected since, and the kernel does not
-//!   gate players (`CLAUDE.md` "crosstalk-as-feature"). The sink drops what
-//!   it can't route, loudly, in its own logs.
-//! - **Channels are 1–16 at the surface**, `channel − 1` on the wire — the
-//!   profile documents' convention, and what a device's front panel says.
-//! - **Raw only.** `send` takes numbers a human or a manual already decided
-//!   on. No profile-resolved names, no relative values, no `/run/midi`
-//!   provenance write — all slice 2/3.
-//!
-//! ## Presence (slice 1 step 3)
-//!
-//! Both verbs carry the sink-fed presence column
-//! (`docs/midi-next.md` "Presence is sink-fed"). Three states, and the third
-//! is load-bearing:
-//!
-//! - **live** — some sink reported this profile matched a plugged-in device.
-//! - **absent** — some sink reported it *gone* (an unplug is a first-class
-//!   report, not an omission).
-//! - **unknown** — nobody has told this kernel anything. A fresh kernel says
-//!   this about everything, because presence is ephemeral: a restart with no
-//!   sinks connected genuinely knows nothing. Stale presence that lies is
-//!   worse than no presence, so we never soften unknown into absent.
-//!
-//! The column reads [`crate::midi_presence::MidiPresenceStore`] — the same
-//! state the read-only `/run/midi/<device>` view renders for kai and kaish.
-//! Devices with no profile are never invented: an unmatched port simply has
-//! no presence entry (the ear still captures from it regardless).
+//! `send` and `panic` publish [`RenderCue`]s on `BlockFlow` addressed by device name;
+//! attached sinks resolve the port. Presence (`live` / `absent` / `unknown` in
+//! [`crate::midi_presence::MidiPresenceStore`]) warns on `send`/`panic` without gating,
+//! and gates `identify` (which routes an exchange round-trip to the reporting sink).
+//! Channels are 1–16 at the CLI surface (`channel - 1` on the wire).
 
 use clap::{Parser, Subcommand};
 use kaijutsu_audio::{CuePayload, MIDI_CONTROL_MIME, MidiControl, MidiControlEvent, RenderCue};
@@ -184,9 +118,7 @@ enum SendMessage {
 
 // ── message composition (pure) ───────────────────────────────────────────────
 
-/// Surface channel (1-16, what the front panel says) → wire nibble (0-15).
-/// A loud error rather than a silent clamp: channel 0 is a typo for 1 often
-/// enough that guessing would send a whole phrase to the wrong instrument.
+/// Surface channel (1-16) to wire nibble (0-15).
 fn wire_channel(channel: u8) -> Result<u8, String> {
     match channel {
         1..=16 => Ok(channel - 1),
@@ -197,9 +129,7 @@ fn wire_channel(channel: u8) -> Result<u8, String> {
     }
 }
 
-/// A 7-bit MIDI data byte. Anything ≥ 0x80 IS a status byte on the wire, so an
-/// out-of-range value doesn't merely mis-sound — it injects a rogue message
-/// into the stream. Refuse, name the field.
+/// Validate a 7-bit MIDI data byte (values >= 0x80 are status bytes on the wire).
 fn data_byte(name: &str, value: u8) -> Result<u8, String> {
     match value {
         0..=127 => Ok(value),
@@ -207,9 +137,7 @@ fn data_byte(name: &str, value: u8) -> Result<u8, String> {
     }
 }
 
-/// Compose one `send` message into wire events. `Note` yields two events when
-/// gated (the Off carries the offset — one cue, not two, so a dropped second
-/// cue can never strand a sounding note).
+/// Compose a `send` message into wire events (gated `Note` puts On and Off in one cue).
 fn compose_send(message: &SendMessage) -> Result<Vec<MidiControlEvent>, String> {
     Ok(match message {
         SendMessage::Note { channel, note, velocity, off_ms } => {
@@ -240,9 +168,6 @@ fn compose_send(message: &SendMessage) -> Result<Vec<MidiControlEvent>, String> 
     })
 }
 
-/// A human-readable one-liner for what a `send` is about to do — the result
-/// message's subject. Built from the parsed args, not from the composed
-/// bytes, so it reads the way the operator typed it.
 fn describe_send(message: &SendMessage) -> String {
     match message {
         SendMessage::Note { channel, note, velocity, off_ms } => match off_ms {
@@ -260,12 +185,7 @@ fn describe_send(message: &SendMessage) -> String {
     }
 }
 
-/// The panic sequence for one device: **all-notes-off (CC 123) then
-/// all-sound-off (CC 120) on every one of the 16 channels**. Both, in that
-/// order, deliberately: 123 releases held notes so envelopes finish naturally
-/// (the musical stop), 120 then kills anything still sounding (the honest
-/// stop, for gear that ignores 123 or is stuck mid-release). 32 messages, all
-/// at offset 0.
+/// All-notes-off (CC 123) then all-sound-off (CC 120) across all 16 channels.
 fn panic_messages() -> Vec<MidiControlEvent> {
     let mut events = Vec::with_capacity(32);
     for ch in 0..16u8 {
@@ -275,15 +195,7 @@ fn panic_messages() -> Vec<MidiControlEvent> {
     events
 }
 
-/// Parse the `sysex` argument into complete F0…F7 messages.
-///
-/// Two forms, distinguished at the grammar (never sniffed): `@<path>` reads a
-/// file as **raw bytes** (the universal `.syx` format), anything else is hex
-/// text with human separators tolerated (`"F0 7E 7F 06 01 F7"`, `0xF0,0x7E`).
-/// The byte stream is then split into individual messages and validated —
-/// leading F0, terminating F7, and 7-bit payload throughout. A malformed
-/// SysEx is refused here rather than shipped: a truncated dialogue can leave
-/// real gear waiting mid-transfer, which is worse than not sending.
+/// Parse `@<path>` (raw `.syx`) or hex text into validated F0..F7 SysEx messages.
 fn sysex_messages(spec: &str) -> Result<Vec<Vec<u8>>, String> {
     let bytes = match spec.strip_prefix('@') {
         Some(path) => std::fs::read(path).map_err(|e| format!("sysex file '{path}': {e}"))?,
@@ -301,9 +213,6 @@ fn sysex_messages(spec: &str) -> Result<Vec<Vec<u8>>, String> {
     split_sysex(&bytes)
 }
 
-/// Split a raw byte stream into complete SysEx messages, refusing anything
-/// malformed. Separate from [`sysex_messages`] so the validation is testable
-/// without touching the filesystem.
 fn split_sysex(bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     if bytes.is_empty() {
         return Err("sysex payload is empty".to_string());
@@ -339,15 +248,6 @@ fn split_sysex(bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     Ok(messages)
 }
 
-/// The shared result shape for `send`/`panic`: what went where, how many
-/// sinks heard it, and every warning that didn't stop it.
-///
-/// **Zero listeners is itself a warning.** A kernel with no sink attached
-/// publishes happily into nothing, and a player who just turned a knob with
-/// no sound deserves to be told that up front rather than debugging their
-/// cable. It is not an error — the cue is genuinely emitted, and a sink can
-/// be attached next second (it just won't get *this* cue: control cues are
-/// fire-and-forget, never replayed).
 fn emit_result(
     device: &str,
     subject: &str,
@@ -374,24 +274,15 @@ fn emit_result(
         message.push_str("\nwarning: ");
         message.push_str(w);
     }
-    // NOT ephemeral, unlike `kj play`'s "playing …": the `kj midi` verbs ARE
-    // a device context's tools (`docs/midi-next.md` "one emit surface"), so
-    // the model turning the knob has to see whether its send actually landed
-    // — an ephemeral warning is one no model ever reads.
+    // Non-ephemeral so models see warnings (e.g. 0 receivers or absent device).
     KjResult::ok_typed_with_data(message, ContentType::Plain, data)
 }
 
-/// The `/config/midi/devices` directory path.
 fn devices_dir() -> String {
     format!("{MIDI_ROOT}/devices")
 }
 
-/// Canonicalize a user-supplied device arg to `/config/midi/devices/<name>`.
-/// Accepts a bare name (`minibrute`) or an already-full path. Rejects nested
-/// paths and parent escapes — the devices namespace is flat, one document per
-/// device (a future rc-style bucket widens the *reader*, not this grammar,
-/// since a bucket's files still hang directly under `/config/midi/devices/<name>/`,
-/// not under a per-device leaf this canonicalizer would need to parse).
+/// Canonicalize a bare device name or full path to `/config/midi/devices/<name>`.
 fn midi_device_canonical(name: &str) -> Result<String, String> {
     let dir = devices_dir();
     let trimmed = name.trim();
@@ -410,9 +301,6 @@ fn midi_device_canonical(name: &str) -> Result<String, String> {
     Ok(midi_device_path(bare))
 }
 
-/// The three presence states, rendered. `unknown` is never softened into
-/// `absent`: "nobody told us" and "a sink watched it leave" are different
-/// facts, and collapsing them would make a restarted kernel lie.
 fn presence_label(record: Option<&crate::midi_presence::MidiPresenceRecord>) -> &'static str {
     match record {
         Some(r) if r.present => "live",
@@ -421,19 +309,8 @@ fn presence_label(record: Option<&crate::midi_presence::MidiPresenceRecord>) -> 
     }
 }
 
-/// Placeholder title rendered for a directory entry under
-/// `/config/midi/devices` — the shape a future rc-style bucket device will take
-/// (`docs/midi-next.md` "The core split"). Today's reader only understands a
-/// single-file leaf profile; a bucket directory must render a visible row
-/// instead of silently vanishing from an `is_file()` filter, so a future
-/// bucket device is a "not built yet" row, never an invisible one.
 const BUCKET_PLACEHOLDER_TITLE: &str = "(bucket device — kj midi bucket support not built yet)";
 
-/// The device's display title: its first non-empty line, with a leading
-/// markdown `#`/`##`/etc. stripped (every shipped profile opens with a `# …
-/// device profile` heading — `docs/midi-next.md`'s prose+JSON hybrid). Falls
-/// back to `(untitled)` rather than an empty string so `list` never silently
-/// drops a row for a malformed document.
 fn doc_title(content: &str) -> String {
     content
         .lines()
@@ -477,10 +354,6 @@ impl KjDispatcher {
         }
     }
 
-    /// A `<device>` must name a real profile before anything is emitted at
-    /// it. There is no honest fallback: an unknown name has no port to
-    /// resolve at any sink, so guessing would mean either silence dressed as
-    /// success, or bytes at the wrong instrument.
     async fn midi_device_must_exist(&self, verb: &str, name: &str) -> Result<String, String> {
         use crate::vfs::{VfsError, VfsOps};
         let canonical = midi_device_canonical(name).map_err(|e| format!("kj midi {verb}: {e}"))?;
@@ -494,12 +367,7 @@ impl KjDispatcher {
         }
     }
 
-    /// What the presence store has to say about `device`, as a warning — or
-    /// `None` when it is live. **Never a gate.** A device the rig hasn't
-    /// reported may well be plugged into a sink that connected a moment ago,
-    /// and the kernel doesn't referee between players
-    /// (`CLAUDE.md` "crosstalk-as-feature"). The cue goes out either way; the
-    /// sink drops what it can't route, loudly, in its own logs.
+    /// Warn if `device` is absent or unknown; never gates emission.
     fn presence_warning(&self, device: &str) -> Option<String> {
         match self.kernel().midi_presence().get(device) {
             Some(r) if r.present => None,
@@ -514,11 +382,6 @@ impl KjDispatcher {
         }
     }
 
-    /// Wrap composed messages in a [`MidiControl`] envelope and push it down
-    /// the existing render-cue wire as a play-now [`RenderCue`] — the same
-    /// FlowBus, the same bridge, the same sinks as `kj play`. Returns the
-    /// listener count so the caller can tell a player "0 listeners" instead of
-    /// letting a sinkless rig look like a successful send.
     fn publish_control(
         &self,
         context_id: kaijutsu_types::ContextId,
@@ -529,15 +392,9 @@ impl KjDispatcher {
         let cue = RenderCue {
             mime: MIDI_CONTROL_MIME.to_string(),
             payload: CuePayload::Inline(envelope.to_bytes()),
-            // Onset now: a control send has no musical placement to hit, and
-            // a lead would only add latency between a knob-turn and the gear.
             lead: std::time::Duration::ZERO,
-            // Unstamped, like `kj play`'s play-now: there is no phrase
-            // boundary to back-date against, and the sink must never DROP a
-            // panic for staleness.
+            // Unstamped so sinks never drop a control/panic cue for staleness.
             epoch_ns: 0,
-            // No track/beat association — dispatches immediately regardless
-            // of a sink's clock mode.
             onset_beat: None,
         };
         self.kernel()
@@ -545,7 +402,6 @@ impl KjDispatcher {
             .publish(BlockFlow::RenderCue { context_id, cue })
     }
 
-    /// `kj midi send <device> note|cc|pc|sysex …`
     async fn midi_send(
         &self,
         device: &str,
@@ -574,10 +430,6 @@ impl KjDispatcher {
         emit_result(device, &subject, count, receivers, warning.into_iter().collect())
     }
 
-    /// `kj midi panic [device]` — all-notes-off + all-sound-off on every
-    /// channel. With no `<device>`, every device the rig currently reports
-    /// **live** gets its own cue: panic is the "stop everything" reflex, so
-    /// it fans out rather than making a player name the offender.
     async fn midi_panic(
         &self,
         device: Option<&str>,
@@ -601,9 +453,6 @@ impl KjDispatcher {
                     .map(|r| r.device)
                     .collect();
                 if live.is_empty() {
-                    // Loud, not a cheerful no-op: the player asked for
-                    // everything to stop and nothing was told to. Naming a
-                    // device explicitly still works (presence never gates).
                     return KjResult::Err(
                         "kj midi panic: no device is reported live on this rig — \
                          name one explicitly (`kj midi panic <device>`) to send anyway, \
@@ -638,29 +487,7 @@ impl KjDispatcher {
         )
     }
 
-    /// `kj midi identify <device>` — the universal Identity Request
-    /// (`F0 7E 7F 06 01 F7`) over the [`exchange`](crate::midi_exchange)
-    /// round-trip, and the first **pulled** fact this store has ever held
-    /// (`docs/midi-next.md` "SysEx: the exchange pattern", slice 1 step 5).
-    ///
-    /// Resolution, in order, each step refusing rather than guessing:
-    ///
-    /// 1. **The profile is the gate**, exactly as `send`/`panic`: an unknown
-    ///    `<device>` has nothing to resolve anywhere.
-    /// 2. **Presence chooses the sink.** Unlike `send` — which publishes a cue
-    ///    every sink hears and lets the one holding the gear play it —
-    ///    an exchange must be *addressed*, so here presence IS a gate. The
-    ///    record's [`SinkAttribution::connection`](crate::midi_presence::SinkAttribution)
-    ///    names the one connection to ask. `unknown` and `absent` are
-    ///    different errors on purpose: "nobody has told this kernel anything"
-    ///    and "a sink watched it leave" send a player to different places.
-    /// 3. **The registry must have that connection.** A device reported by a
-    ///    connection that has since gone (or by a peer too old to serve
-    ///    exchanges) is a named error, never a wait.
-    ///
-    /// The reply is parsed strictly — a half-understood identity would be
-    /// stored under the most-trusted provenance in the store — and only then
-    /// written to `/run/midi/<device>`.
+    /// Universal Identity Request (`F0 7E 7F 06 01 F7`) via the sink that reported `device` live.
     async fn midi_identify(&self, device: &str, timeout_ms: u32) -> KjResult {
         use crate::midi_identity::{IDENTITY_REPLY_PREFIX, IDENTITY_REQUEST, hex};
 
@@ -674,9 +501,7 @@ impl KjDispatcher {
             .unwrap_or(&canonical)
             .to_string();
 
-        // Presence is a GATE here (the one verb where it is): an exchange goes
-        // to exactly one connection, and there is no honest way to pick one
-        // for a device nobody has reported.
+        // Presence gates here because an exchange must target one reporting sink connection.
         let record = match self.kernel().midi_presence().get(&bare) {
             Some(r) if r.present => r,
             Some(r) => {
@@ -729,8 +554,6 @@ impl KjDispatcher {
         let identity = match crate::midi_identity::parse_identity_reply(&reply) {
             Ok(id) => id,
             Err(e) => {
-                // The bytes ride along in the error: an off-spec reply is a
-                // thing to look at, not a thing to shrug about.
                 return KjResult::Err(format!(
                     "kj midi identify: '{bare}' answered, but the reply is not a usable \
                      Identity Reply: {e} (raw: {})",
@@ -743,10 +566,7 @@ impl KjDispatcher {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        // The device answered; the record it answers about may have been
-        // reaped in the meantime (its sink disconnected mid-exchange). Loud,
-        // not fatal: the identity is still true and worth showing, we just
-        // couldn't file it.
+        // If the sink disconnected mid-exchange, still report the parsed identity.
         let mut warnings: Vec<String> = Vec::new();
         if let Err(e) = self
             .kernel()
@@ -781,21 +601,11 @@ impl KjDispatcher {
         let dir = devices_dir();
         let entries = match vfs.readdir(std::path::Path::new(&dir)).await {
             Ok(e) => e,
-            // Absent (no mount, nothing seeded yet) reads as an empty listing,
-            // not an error — a kernel that never mounted /config/midi still
-            // answers `kj midi list` truthfully with nothing.
             Err(VfsError::NotFound(_)) | Err(VfsError::NoMountPoint(_)) => Vec::new(),
             Err(e) => return KjResult::Err(format!("kj midi list: readdir {dir}: {e}")),
         };
 
         let presence = self.kernel().midi_presence();
-        // (name, title, presence label, record, kind) — presence is a
-        // *separate* lookup per device, never derived from the document: the
-        // profile is durable knowledge, presence is a live report about it.
-        // `kind` distinguishes a real single-file profile ("profile") from a
-        // directory entry this reader can't parse yet ("bucket") — a future
-        // rc-style bucket device must show up as a visible, labelled row, not
-        // vanish behind a file-only filter.
         let mut rows: Vec<(String, String, &'static str, Option<_>, &'static str)> = Vec::new();
         for entry in entries {
             use crate::vfs::FileType;
@@ -816,8 +626,6 @@ impl KjDispatcher {
                     (title, "profile")
                 }
                 FileType::Directory => (BUCKET_PLACEHOLDER_TITLE.to_string(), "bucket"),
-                // Not a shape any current or planned seed uses under this
-                // tree; skip rather than guess at a title.
                 FileType::Symlink => continue,
             };
             let record = presence.get(&entry.name);
@@ -833,15 +641,8 @@ impl KjDispatcher {
                         "name": name,
                         "title": title,
                         "presence": label,
-                        // Null rather than 0 for unknown: a missing observation
-                        // has no timestamp, and an invented one would read as
-                        // "observed at the epoch".
                         "at": record.as_ref().map(|r| r.at_ns),
                         "backend": record.as_ref().map(|r| r.backend.clone()),
-                        // WHERE the report came from — the whole point of a
-                        // rig-wide store. Null for unknown (nobody reported)
-                        // and for a sink too old to say; never a placeholder
-                        // hostname, which would read as a real machine.
                         "host": record
                             .as_ref()
                             .map(|r| r.sink.host.clone())
@@ -856,10 +657,6 @@ impl KjDispatcher {
         }
         let width = rows.iter().map(|(n, ..)| n.len()).max().unwrap_or(0);
         let pwidth = rows.iter().map(|(_, _, p, ..)| p.len()).max().unwrap_or(0);
-        // The "where" column, and only when somebody actually answered it: on
-        // a rig nobody has reported into (or one whose sinks are too old to
-        // name themselves) the column is pure blank padding, so it isn't
-        // drawn at all.
         let host_of = |record: &Option<crate::midi_presence::MidiPresenceRecord>| -> String {
             record
                 .as_ref()
@@ -910,16 +707,10 @@ impl KjDispatcher {
         };
 
         if raw {
-            // Exactly the stored document — no header — so it round-trips
-            // through a future `kj midi set`/`edit` the way `kj config show
-            // --raw` does today.
             return KjResult::ok(content);
         }
 
         let bare = canonical.rsplit('/').next().unwrap_or(&canonical);
-        // Presence rides alongside the document, never inside it: the profile
-        // is durable knowledge, the presence record is an ephemeral live
-        // report keyed by the same device name (`/run/midi/<device>`).
         let presence = self.kernel().midi_presence().get(bare);
         let label = presence_label(presence.as_ref());
         let record = serde_json::json!({
@@ -943,8 +734,6 @@ impl KjDispatcher {
             .filter(|s| !s.is_empty())
             .map(|s| format!("ports:   {s}\n"))
             .unwrap_or_default();
-        // Which sink saw it — the answer to "live, but WHERE?" for a rig
-        // spread across machines. Omitted rather than faked when unknown.
         let host = presence
             .as_ref()
             .map(|r| r.sink.host.clone())
@@ -1023,9 +812,6 @@ mod tests {
         assert_eq!(doc_title("plain first line\nmore"), "plain first line");
     }
 
-    /// A fresh kernel (the real kernel-owned `/config/midi` mount, seeded from
-    /// embedded defaults) already carries the shipped device profiles — no
-    /// separate bootstrap step needed by callers.
     #[tokio::test]
     async fn fresh_kernel_seeds_midi_devices_into_the_vfs() {
         let d = test_dispatcher_rc().await;
@@ -1127,8 +913,6 @@ mod tests {
         }
     }
 
-    /// `kj midi show` of an unknown device fails loud, not silently — no
-    /// empty-content fallback (the house crash-over-corruption stance).
     #[tokio::test]
     async fn show_unknown_device_errors_loudly() {
         let d = test_dispatcher_rc().await;
@@ -1145,8 +929,6 @@ mod tests {
         }
     }
 
-    /// A device name that tries to escape the flat namespace is rejected at
-    /// the grammar, not turned into a confusing VFS error.
     #[tokio::test]
     async fn show_rejects_nested_or_escaping_names() {
         let d = test_dispatcher_rc().await;
@@ -1160,15 +942,6 @@ mod tests {
         }
     }
 
-    /// A directory under `/config/midi/devices` (the shape a future rc-style
-    /// bucket device will take, `docs/midi-next.md` "The core split") must
-    /// render as a visible, clearly-labelled row — not silently vanish behind
-    /// the old `is_file()` filter. Built through the real `/config/midi`
-    /// mount (same fixture `fresh_kernel_seeds_midi_devices_into_the_vfs`
-    /// uses, an ordinary host directory, `docs/config-namespace.md`): writing
-    /// a leaf file under `/config/midi/devices/<bucket>/...` creates the
-    /// real host directory `<bucket>`, which `readdir` reports as an
-    /// ordinary `FileType::Directory` entry — no fixture workaround needed.
     #[tokio::test]
     async fn list_renders_a_placeholder_row_for_a_bucket_directory() {
         use crate::vfs::VfsOps;
@@ -1207,8 +980,6 @@ mod tests {
         }
     }
 
-    /// The human (non-JSON) view carries the same placeholder — a bucket
-    /// device is visible there too, not just in `--json`.
     #[tokio::test]
     async fn list_non_json_renders_the_bucket_placeholder_too() {
         use crate::vfs::VfsOps;
@@ -1239,7 +1010,7 @@ mod tests {
         }
     }
 
-    // ── presence (docs/midi-next.md "Presence is sink-fed") ───────────────
+    // Presence tests
 
     use crate::midi_presence::{MidiPortFact, MidiPresenceRecord, SinkAttribution};
 
@@ -1270,9 +1041,6 @@ mod tests {
         )
     }
 
-    /// A kernel nobody has reported to says **unknown** for every profile —
-    /// never "absent". This is the fresh-kernel/restart case: presence is
-    /// ephemeral, so silence means we don't know, not that nothing is there.
     #[tokio::test]
     async fn list_presence_is_unknown_until_a_sink_reports() {
         let d = test_dispatcher_rc().await;
@@ -1289,8 +1057,6 @@ mod tests {
         }
     }
 
-    /// The whole point of step 3: a sink report turns the column live, and an
-    /// unplug turns it absent. Both are visible to `kj midi list` on any node.
     #[tokio::test]
     async fn list_presence_follows_sink_reports_through_plug_and_unplug() {
         let d = test_dispatcher_rc().await;
@@ -1314,10 +1080,8 @@ mod tests {
         assert_eq!(row(&v, "minibrute")["presence"], "live");
         assert_eq!(row(&v, "minibrute")["at"], 1_000);
         assert_eq!(row(&v, "minibrute")["backend"], "alsa");
-        // An un-reported neighbour stays unknown — presence is per device.
         assert_eq!(row(&v, "timidity")["presence"], "unknown");
 
-        // Unplug: the report flips the column, it does not vanish.
         presence.record(sink_report("minibrute", false, 2_000)).unwrap();
         let result = d.dispatch(&[s("midi"), s("list")], &c).await;
         let KjResult::Ok { data: Some(v), .. } = result else {
@@ -1327,7 +1091,6 @@ mod tests {
         assert_eq!(row(&v, "minibrute")["at"], 2_000);
     }
 
-    /// The human view carries the column too (this is what a player reads).
     #[tokio::test]
     async fn list_non_json_renders_the_presence_column() {
         let d = test_dispatcher_rc().await;
@@ -1355,8 +1118,6 @@ mod tests {
         }
     }
 
-    /// "Live" is only half an answer on a rig spread across machines — the
-    /// other half is WHERE, and it rides the same row.
     #[tokio::test]
     async fn list_says_which_host_a_device_is_live_on() {
         let d = test_dispatcher_rc().await;
@@ -1380,12 +1141,9 @@ mod tests {
                 .unwrap_or_else(|| panic!("row {name} present"))
         };
         assert_eq!(row("minibrute")["host"], "moltar");
-        // Unknown presence has no host to report — null, never a guess at
-        // "this machine" (the reporting sink need not be local at all).
         assert!(row("timidity")["host"].is_null());
     }
 
-    /// The human table grows a where-column once somebody has answered it.
     #[tokio::test]
     async fn list_non_json_renders_the_host_column() {
         let d = test_dispatcher_rc().await;
@@ -1406,7 +1164,6 @@ mod tests {
         assert!(line.contains("moltar"), "line: {line}");
     }
 
-    /// With nothing reported the column is pure padding — don't draw it.
     #[tokio::test]
     async fn list_non_json_omits_the_host_column_when_nobody_reported() {
         let d = test_dispatcher_rc().await;
@@ -1426,8 +1183,6 @@ mod tests {
         );
     }
 
-    /// `kj midi show` carries the live record (including the port facts the
-    /// sink reported) alongside the durable document.
     #[tokio::test]
     async fn show_includes_the_presence_record() {
         let d = test_dispatcher_rc().await;
@@ -1452,7 +1207,6 @@ mod tests {
         }
     }
 
-    /// The human view of `show` answers "where" too.
     #[tokio::test]
     async fn show_non_json_names_the_reporting_host() {
         let d = test_dispatcher_rc().await;
@@ -1471,9 +1225,6 @@ mod tests {
         assert!(message.contains("host:    zorak"), "message: {message}");
     }
 
-    /// A sink's disconnect un-knows what it told us, everywhere it shows: the
-    /// row goes back to `unknown` and `/run/midi/<device>` stops existing.
-    /// This is the crashed-sink case — no unplug report is ever coming.
     #[tokio::test]
     async fn a_reaped_connection_takes_its_rows_and_run_files_with_it() {
         use crate::vfs::{VfsError, VfsOps};
@@ -1513,9 +1264,6 @@ mod tests {
         );
     }
 
-    /// `kj midi list` reads the same state the `/run/midi/<device>` view
-    /// serves — one store, two readers (kai/kaish read the path, kj reads the
-    /// store). If these ever disagree, presence is lying somewhere.
     #[tokio::test]
     async fn the_run_midi_view_agrees_with_the_list_column() {
         use crate::vfs::VfsOps;
@@ -1548,19 +1296,15 @@ mod tests {
         assert_eq!(doc["present"]["at"], 5);
     }
 
-    // ── emit: send / panic (docs/midi-next.md slice 1 step 4) ─────────────
+    // Emit tests (send / panic)
 
     use kaijutsu_audio::{CuePayload, MIDI_CONTROL_MIME, MidiControl};
 
-    /// Subscribe to the render-cue topic and return the receiver. The FlowBus
-    /// is a live broadcast, not a queue — subscribe BEFORE dispatching.
+    /// Subscribe before dispatching (`FlowBus` is a live broadcast, not a queue).
     fn cue_sub(d: &crate::kj::KjDispatcher) -> crate::flows::Subscription<crate::flows::BlockFlow> {
         d.kernel().block_flows().subscribe("block.render_cue")
     }
 
-    /// Pull the one published control cue off the bus and decode its
-    /// envelope. Panics loudly if nothing was published — a silent
-    /// no-publish is exactly the failure these tests exist to catch.
     fn expect_control_cue(sub: &mut crate::flows::Subscription<crate::flows::BlockFlow>) -> (MidiControl, RenderCue) {
         let msg = sub.try_recv().expect("a RenderCue should have been published");
         match msg.payload {
@@ -1582,11 +1326,6 @@ mod tests {
         }
     }
 
-    /// The core of step 4: a `send` puts a device-ADDRESSED cue on the same
-    /// wire `kj play` uses, carrying the device name (the sink's only routing
-    /// key) and the composed bytes. The gated note's Note Off rides the SAME
-    /// cue at an offset — one cue, so a lost second cue can never strand a
-    /// sounding note.
     #[tokio::test]
     async fn send_note_publishes_a_device_addressed_control_cue() {
         let d = test_dispatcher_rc().await;
@@ -1612,9 +1351,6 @@ mod tests {
         );
     }
 
-    /// Channel 1-16 at the surface, `channel - 1` on the wire (the profile
-    /// documents' convention). Channel 16 is the interesting end: it must be
-    /// nibble 0xF, not a wrapped 0x0.
     #[tokio::test]
     async fn send_uses_front_panel_channel_numbering_on_the_wire() {
         let d = test_dispatcher_rc().await;
@@ -1645,9 +1381,6 @@ mod tests {
         assert_eq!(envelope.decoded().unwrap(), vec![(0, vec![0xC1, 40])]);
     }
 
-    /// A note with no `--off-ms` is a bare Note On that sustains — one event,
-    /// no invented note-off. Making one up would be a different instruction
-    /// than the one typed.
     #[tokio::test]
     async fn an_ungated_note_sends_exactly_one_message() {
         let d = test_dispatcher_rc().await;
@@ -1664,9 +1397,6 @@ mod tests {
         assert_eq!(envelope.decoded().unwrap(), vec![(0, vec![0x90, 60, 100])]);
     }
 
-    /// The profile IS the gate: an unknown device is a loud error and NOTHING
-    /// reaches the wire. There is no port to resolve at any sink, so a
-    /// cheerful "sent!" would be a lie.
     #[tokio::test]
     async fn send_to_an_unknown_device_errors_and_publishes_nothing() {
         let d = test_dispatcher_rc().await;
@@ -1688,9 +1418,6 @@ mod tests {
         assert!(sub.try_recv().is_none(), "an unknown device must publish no cue");
     }
 
-    /// Presence is NOT a gate (`CLAUDE.md` "crosstalk-as-feature"): a device
-    /// nobody has reported still gets its cue, with the warning riding the
-    /// result. The sink drops what it can't route, loudly, in its own logs.
     #[tokio::test]
     async fn send_to_an_unreported_device_warns_but_still_sends() {
         let d = test_dispatcher_rc().await;
@@ -1717,8 +1444,6 @@ mod tests {
         assert_eq!(envelope.device, "minibrute", "the cue went out regardless");
     }
 
-    /// A live device carries no presence warning — only the genuine ones, so
-    /// the warning stays worth reading.
     #[tokio::test]
     async fn send_to_a_live_device_carries_no_presence_warning() {
         let d = test_dispatcher_rc().await;
@@ -1747,8 +1472,6 @@ mod tests {
         }
     }
 
-    /// A device a sink watched leave says so specifically — "absent" and
-    /// "unknown" are different facts all the way to the CLI.
     #[tokio::test]
     async fn send_to_an_absent_device_says_absent_not_unknown() {
         let d = test_dispatcher_rc().await;
@@ -1776,9 +1499,6 @@ mod tests {
         }
     }
 
-    /// The `kj midi` verbs are a device context's TOOLS — a model turning a
-    /// knob must be able to read whether the send landed, so the result (and
-    /// especially its warnings) is never ephemeral.
     #[tokio::test]
     async fn a_send_result_is_visible_to_the_model_not_ephemeral() {
         let d = test_dispatcher_rc().await;
@@ -1797,13 +1517,10 @@ mod tests {
         }
     }
 
-    /// A kernel nobody's sink is attached to publishes into nothing — say so,
-    /// rather than let a player debug a cable that's fine.
     #[tokio::test]
     async fn a_send_with_no_attached_sink_warns_about_zero_listeners() {
         let d = test_dispatcher_rc().await;
         let c = test_caller();
-        // Deliberately NO subscriber.
         let result = d
             .dispatch(
                 &[s("midi"), s("send"), s("minibrute"), s("cc"), s("1"), s("74"), s("64")],
@@ -1823,7 +1540,6 @@ mod tests {
         }
     }
 
-    /// `kj midi panic <device>` = CC 123 then CC 120 on all 16 channels.
     #[tokio::test]
     async fn panic_sends_all_notes_off_then_all_sound_off_on_every_channel() {
         let d = test_dispatcher_rc().await;
@@ -1842,9 +1558,6 @@ mod tests {
         }
     }
 
-    /// Bare `kj midi panic` is the stop-everything reflex: it fans out to
-    /// every device the rig reports LIVE, one cue each, without making the
-    /// player name the offender.
     #[tokio::test]
     async fn panic_with_no_device_fans_out_to_every_live_device() {
         let d = test_dispatcher_rc().await;
@@ -1852,7 +1565,6 @@ mod tests {
         let presence = d.kernel().midi_presence();
         presence.record(sink_report("minibrute", true, 1)).unwrap();
         presence.record(sink_report("keystep-pro", true, 1)).unwrap();
-        // An absent device is not panicked at: nothing there is sounding.
         presence.record(sink_report("timidity", false, 1)).unwrap();
         let mut sub = cue_sub(&d);
 
@@ -1865,8 +1577,6 @@ mod tests {
         assert!(sub.try_recv().is_none(), "exactly one cue per live device");
     }
 
-    /// Nothing live means nothing was told to stop — a loud error, not a
-    /// cheerful no-op that leaves a droning synth droning.
     #[tokio::test]
     async fn panic_with_nothing_live_is_a_loud_error() {
         let d = test_dispatcher_rc().await;
@@ -1882,8 +1592,6 @@ mod tests {
         assert!(sub.try_recv().is_none());
     }
 
-    /// A NAMED panic works even when presence says nothing — presence never
-    /// gates, it only warns (the same rule `send` follows).
     #[tokio::test]
     async fn a_named_panic_works_on_an_unreported_device() {
         let d = test_dispatcher_rc().await;
@@ -1906,10 +1614,6 @@ mod tests {
         assert!(sub.try_recv().is_none());
     }
 
-    /// `--context` is `global` on `send` so it can be written where a player
-    /// naturally types it — after the message, not wedged between the device
-    /// and the verb. Pinned by a test because "global" is the kind of clap
-    /// detail that silently stops working.
     #[test]
     fn the_context_flag_is_accepted_after_the_message_verb() {
         // `no_binary_name` — the dispatcher hands the noun's ARGV, not "midi".
@@ -1926,10 +1630,8 @@ mod tests {
         }
     }
 
-    // ── range validation (pure) ───────────────────────────────────────────
+    // Range validation (pure)
 
-    /// Channel 0 is the classic off-by-one typo. Refuse rather than clamp: a
-    /// clamped channel sends a whole phrase to the wrong instrument.
     #[test]
     fn channel_numbering_refuses_zero_and_seventeen() {
         assert_eq!(wire_channel(1), Ok(0));
@@ -1938,9 +1640,6 @@ mod tests {
         assert!(wire_channel(17).is_err());
     }
 
-    /// A data byte ≥ 0x80 IS a status byte on the wire — an unmasked typo
-    /// wouldn't just mis-sound, it would inject a rogue message. Refuse it,
-    /// naming the field.
     #[test]
     fn a_data_byte_above_seven_bits_is_refused_by_name() {
         assert_eq!(data_byte("velocity", 127), Ok(127));
@@ -1967,7 +1666,7 @@ mod tests {
         assert!(sub.try_recv().is_none(), "a rejected message publishes nothing");
     }
 
-    // ── sysex (pure + wired) ──────────────────────────────────────────────
+    // SysEx (pure + wired)
 
     #[test]
     fn sysex_splits_a_stream_into_complete_messages() {
@@ -1981,20 +1680,15 @@ mod tests {
         );
     }
 
-    /// A truncated SysEx can leave real gear waiting mid-transfer — worse
-    /// than not sending at all. Refuse every malformed shape by name.
     #[test]
     fn malformed_sysex_is_refused_by_name() {
         assert!(split_sysex(&[]).unwrap_err().contains("empty"));
         assert!(split_sysex(&[0xF0, 0x7E]).unwrap_err().contains("never reached F7"));
         assert!(split_sysex(&[0x7E, 0xF7]).unwrap_err().contains("must start with F0"));
         assert!(split_sysex(&[0xF0, 0xF0, 0xF7]).unwrap_err().contains("second F0"));
-        // A status byte inside the payload corrupts the dialogue.
         assert!(split_sysex(&[0xF0, 0x90, 0xF7]).unwrap_err().contains("7-bit"));
     }
 
-    /// Manuals print SysEx as "F0 7E 7F 06 01 F7" — accept that verbatim,
-    /// plus the comma/0x forms code tends to produce.
     #[test]
     fn sysex_hex_tolerates_the_separators_manuals_use() {
         let want = vec![vec![0xF0, 0x7E, 0x7F, 0x06, 0x01, 0xF7]];
@@ -2022,8 +1716,6 @@ mod tests {
         );
     }
 
-    /// `@<path>` reads a raw `.syx` file — the universal interchange format,
-    /// and the whole point of the day-one escape hatch.
     #[tokio::test]
     async fn send_sysex_reads_a_raw_syx_file() {
         let d = test_dispatcher_rc().await;
@@ -2065,9 +1757,6 @@ mod tests {
         }
     }
 
-    /// `kj midi list` on a kernel with no `/config/midi` mount at all answers
-    /// truthfully with an empty listing rather than erroring — mirrors `kj
-    /// config list`'s "absent mount reads as empty" contract.
     #[tokio::test]
     async fn list_with_no_midi_mount_is_an_empty_listing_not_an_error() {
         let d = test_dispatcher().await;
@@ -2081,11 +1770,10 @@ mod tests {
         }
     }
 
-    // ── identify: the exchange round-trip (slice 1 step 5) ────────────────
+    // Identify / exchange tests
 
     use crate::midi_exchange::ExchangeRequest;
 
-    /// An Arturia-shaped Identity Reply, the answer a live KeyStep Pro gives.
     fn identity_reply() -> Vec<u8> {
         vec![
             0xF0, 0x7E, 0x00, 0x06, 0x02, 0x00, 0x20, 0x6B, 0x01, 0x00, 0x02, 0x00, 0x01, 0x00,
@@ -2093,12 +1781,8 @@ mod tests {
         ]
     }
 
-    /// What the fake sink saw: `(port_or_device, payload, reply_match, timeout_ms)`.
     type FakeSinkCapture = (String, Vec<u8>, Vec<u8>, u32);
 
-    /// Register a stand-in sink on `connection` and answer the first exchange
-    /// with `answer`. Returns the join handle so a test can inspect exactly
-    /// what the kernel asked for.
     fn spawn_fake_sink(
         d: &KjDispatcher,
         connection: kaijutsu_types::SessionId,
@@ -2118,9 +1802,6 @@ mod tests {
         })
     }
 
-    /// The anchor: a live device, a registered sink, a real Identity Reply —
-    /// the request goes to THAT connection, and the answer lands in
-    /// `/run/midi/<device>` as a **pulled** fact.
     #[tokio::test]
     async fn identify_asks_the_sink_that_reported_the_device_and_files_the_answer() {
         let d = test_dispatcher_rc().await;
@@ -2149,8 +1830,6 @@ mod tests {
             other => panic!("expected Ok with data, got {other:?}"),
         }
 
-        // What the sink was actually asked: the DEVICE name (never an ALSA
-        // address), the universal request, and the F0 7E reply filter.
         let (device, payload, reply_match, timeout_ms) =
             sink.await.unwrap().expect("the sink saw the exchange");
         assert_eq!(device, "keystep-pro");
@@ -2158,7 +1837,6 @@ mod tests {
         assert_eq!(reply_match, vec![0xF0, 0x7E]);
         assert_eq!(timeout_ms, DEFAULT_EXCHANGE_TIMEOUT_MS);
 
-        // …and the pulled fact is on the record for everyone else to read.
         let json = d
             .kernel()
             .midi_presence()
@@ -2170,8 +1848,6 @@ mod tests {
         assert_eq!(json["present"]["source"], "sink", "sink facts keep their own provenance");
     }
 
-    /// `--timeout-ms` reaches the sink verbatim: the sink owns the real wait
-    /// (it holds the wire), the kernel only bounds it from outside.
     #[tokio::test]
     async fn identify_passes_the_requested_timeout_to_the_sink() {
         let d = test_dispatcher_rc().await;
@@ -2191,9 +1867,6 @@ mod tests {
         assert_eq!(sink.await.unwrap().expect("asked").3, 250);
     }
 
-    /// Unknown presence and absent presence are DIFFERENT errors. A restarted
-    /// kernel that says "absent" would be lying about an observation nobody
-    /// made — the load-bearing distinction of the whole presence store.
     #[tokio::test]
     async fn identify_names_unknown_and_absent_as_different_states() {
         let d = test_dispatcher_rc().await;
@@ -2220,8 +1893,6 @@ mod tests {
         }
     }
 
-    /// The profile is still the gate, before presence is even consulted: an
-    /// unknown device has nothing to resolve anywhere.
     #[tokio::test]
     async fn identify_refuses_a_device_with_no_profile() {
         let d = test_dispatcher_rc().await;
@@ -2232,9 +1903,6 @@ mod tests {
         }
     }
 
-    /// A device reported live by a connection that serves no exchanges (it
-    /// disconnected, or it is an older peer) is a NAMED error — never a hang
-    /// and never a pretend-success.
     #[tokio::test]
     async fn identify_refuses_loudly_when_the_reporting_sink_serves_no_exchanges() {
         let d = test_dispatcher_rc().await;
@@ -2252,8 +1920,6 @@ mod tests {
         }
     }
 
-    /// The sink's own refusal (device silent, port unroutable) reaches the
-    /// player verbatim — it knows why, and we would only blur it.
     #[tokio::test]
     async fn identify_surfaces_the_sinks_refusal_verbatim() {
         let d = test_dispatcher_rc().await;
@@ -2273,17 +1939,12 @@ mod tests {
             }
             other => panic!("expected Err, got {other:?}"),
         }
-        // Nothing was filed for a failed exchange.
         assert!(
             d.kernel().midi_presence().get("keystep-pro").unwrap().identity.is_none(),
             "a refused exchange must file nothing"
         );
     }
 
-    /// A device that answers with garbage (or with some other dialogue) is a
-    /// loud parse error carrying the raw bytes — never a half-filled pulled
-    /// fact, which would be the most-trusted provenance in the store holding
-    /// an invention.
     #[tokio::test]
     async fn identify_refuses_an_unparseable_reply_and_shows_the_bytes() {
         let d = test_dispatcher_rc().await;
@@ -2302,7 +1963,6 @@ mod tests {
         assert!(d.kernel().midi_presence().get("keystep-pro").unwrap().identity.is_none());
     }
 
-    /// The human view names the device, what it said, and where it was filed.
     #[tokio::test]
     async fn identify_renders_a_human_line_naming_the_maker_and_the_record() {
         let d = test_dispatcher_rc().await;

@@ -1,24 +1,8 @@
-//! Translate kaijutsu [`Message`] / [`ContentBlock`] into the
-//! OpenAI-compatible [`ChatRequest`] shape, per [`Dialect`].
+//! Translate kaijutsu [`Message`] / [`ContentBlock`] into the OpenAI [`ChatRequest`] shape per [`Dialect`].
 //!
-//! Specializations that distinguish this from Claude's `build`:
-//!
-//! - **`Reasoning` blocks become `reasoning_content`.** DeepSeek V4
-//!   thinks by default and *requires* the chain-of-thought to be echoed
-//!   back on any assistant turn that performed tool calls (else HTTP 400);
-//!   on other turns it is ignored. Since the API checks only presence, we
-//!   set `reasoning_content` on every assistant message — the real text
-//!   when a `Reasoning` block is present (the in-turn agentic loop carries
-//!   it), an empty string otherwise (tool-only turns, and cross-provider
-//!   history hydrated without thinking blocks). See `super::types`.
-//! - **Tool results become their own `tool`-role messages**, one per
-//!   `tool_use_id` — OpenAI's shape — rather than blocks nested inside a
-//!   user turn.
-//! - **`cache_breakpoints` are ignored except on Alibaba**, which takes
-//!   `cache_control` markers on message text (`crate::llm::alibaba::cache`).
-//!   DeepSeek and OpenAI cache the prompt prefix automatically.
-//! - The system prompt is the first message with role `system`, not a
-//!   top-level field.
+//! DeepSeek V4 requires `reasoning_content` echoed on assistant tool-call turns (empty string when
+//! absent); tool results become separate `tool` messages; only Alibaba uses `cache_breakpoints`;
+//! system prompt is a leading `system` message.
 
 use crate::llm::stream::BuildOpts;
 use crate::llm::{ContentBlock, LlmResult, Message, MessageContent, Role};
@@ -43,44 +27,16 @@ pub enum Dialect {
     /// DeepSeek V4: `reasoning_content` on every assistant message, and
     /// `effort = "none"` as `thinking: {"type": "disabled"}`.
     DeepSeek,
-    /// Alibaba Model Studio (`docs/alibaba-backend.md`).
+    /// Alibaba Model Studio.
     Alibaba,
 }
 
 /// Build a `/chat/completions` request body for `dialect`.
 ///
-/// `streaming` toggles `stream: true` + `stream_options.include_usage`
-/// (so the trailing usage chunk carries token accounting).
-///
-/// [`Dialect::DeepSeek`] carries the V4 quirk: every assistant message
-/// carries `reasoning_content` (real, synthesized, or `""`) so tool-call
-/// turns survive the API's presence check. Other dialects emit the field only
-/// when genuine reasoning exists, and hosted OpenAI never does.
-///
-/// `backend_label` is the configured backend NAME (not the wire dialect),
-/// used only to name the backend in inert-tunable `tracing::warn!`s.
-///
-/// Wire mapping for the tunables `BuildOpts` carries beyond `temperature`:
-///
-/// - **`max_tokens` field choice**: hosted OpenAI sends
-///   `max_completion_tokens` instead of `max_tokens` — live-probed
-///   2026-08-03 against `api.openai.com`'s gpt-5.6-terra, which REJECTS
-///   `max_tokens` outright. Every other endpoint (DeepSeek, local servers,
-///   gateways) keeps `max_tokens`.
-/// - **`effort`**: DeepSeek maps it to `reasoning_effort`, with `"none"`
-///   special-cased to the structural `thinking: {"type": "disabled"}`
-///   (asking for zero effort with thinking left enabled still bills
-///   reasoning tokens). Hosted OpenAI maps it to `reasoning_effort`
-///   directly. Every other endpoint has no reasoning-effort concept —
-///   `effort` is INERT there, warned (not silently dropped) when explicitly
-///   set.
-/// - **`thinking_budget`**: INERT on every dialect but Alibaba, warned when
-///   explicitly set.
-/// - **Alibaba**: `effort`, `thinking_style` and `thinking_budget` map onto
-///   the control the model takes (`crate::llm::alibaba::models::resolve`),
-///   which refuses a request the model cannot take.
-/// - **`top_p`**: flows top-level unconditionally; every dialect this build
-///   targets accepts it.
+/// Hosted OpenAI uses `max_completion_tokens` (rejects `max_tokens`); other dialects use
+/// `max_tokens`. On DeepSeek, `"none"` effort disables thinking structurally; Alibaba maps
+/// `effort`, `thinking_style`, and `thinking_budget` via `crate::llm::alibaba::models::resolve`.
+/// Inert tunables warn when set.
 pub fn build_request(
     opts: &BuildOpts,
     messages: &[Message],
@@ -480,10 +436,6 @@ fn synthesized_reasoning(tool_calls: &[RequestToolCall]) -> String {
     )
 }
 
-// ============================================================================
-// Tests
-// ============================================================================
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,10 +778,6 @@ mod tests {
             "genuine reasoning must survive even in generic mode"
         );
     }
-
-    // ------------------------------------------------------------------
-    // Track B: max_tokens/max_completion_tokens + effort dialect mapping
-    // ------------------------------------------------------------------
 
     mod dialect_mapping {
         use super::*;

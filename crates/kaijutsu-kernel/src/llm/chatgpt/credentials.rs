@@ -1,30 +1,9 @@
-//! Signed-in credentials for `chatgpt` backends.
+//! Rotating OAuth credentials for `chatgpt` backends.
 //!
-//! A grant is kernel state, not configuration: its refresh token changes on
-//! every refresh. Grants live in `<data_dir>/credentials/`, one
-//! `<backend>.chatgpt.json` file each, beside `host-id` (this kernel's
-//! `ext_agent_host_id`). The directory is kept at mode 0700 and each file is
-//! written at 0600, so the tokens stay out of the world-readable `kernel.db`.
-//! A looser existing directory is tightened with a warning; a symlinked one
-//! is refused.
-//!
-//! A refresh token rotates, and presenting a spent one can revoke the grant,
-//! so within one kernel a refresh token is never sent twice. Two kernels
-//! over one data directory would each refresh on their own; run one.
-//!
-//!
-//! - Refreshes for one backend run one at a time, in a task of their own, so
-//!   a turn cancelled mid-refresh does not abandon the answer.
-//! - Each successor is written (a fresh temporary file synced, then renamed
-//!   into place) before its access token is used. If that write fails, the
-//!   successor is kept in memory and the kernel uses it until restart.
-//! - A refresh that went out and got no usable answer (a timeout, a cut
-//!   connection) may have spent its token, so the grant is removed and the
-//!   error says to sign in again.
-//!
-//! A crash between the token endpoint's answer and the write leaves a spent
-//! token on disk; the next refresh is refused and the grant is removed, with
-//! the same message.
+//! Grants live in `<data_dir>/credentials/<backend>.chatgpt.json` (`0700` dir, `0600` files;
+//! symlinked dirs are refused). Refresh tokens rotate on use, so refreshes serialize per backend
+//! in an independent task and atomically write+rename the new grant before use; failed/timed-out
+//! refreshes delete the grant to avoid reusing a spent refresh token.
 
 use std::collections::HashMap;
 use std::io::Write as _;

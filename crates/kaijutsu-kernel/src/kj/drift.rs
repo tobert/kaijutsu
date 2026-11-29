@@ -488,9 +488,8 @@ impl KjDispatcher {
         Ok(request_id)
     }
 
-    /// Offer a landed drift block to its context's running turn, which
-    /// delivers it at its next tool round (`docs/conversation-session.md`,
-    /// "Input during a turn"). With no running turn it waits in the log.
+    /// Offer a landed drift block to its context's running turn for delivery at
+    /// the next tool round (or leave it in the log if idle).
     fn offer_drift(&self, context: ContextId, block: kaijutsu_types::BlockId) {
         self.kernel().turns().offer_input(context, crate::runtime::turn_state::LiveInput {
             block, wake: crate::runtime::turn_state::Wake::Drift,
@@ -550,22 +549,10 @@ impl KjDispatcher {
             Err(e) => return e,
         };
 
-        // Resolve destination through the *shared* reference grammar —
-        // `.`, `.parent` chains, full UUIDs, labels, hex prefixes — the same
-        // one `pull`/`merge`/`history` use. Push previously resolved through
-        // the in-memory router alone, so `merge .parent` worked and
-        // `push .parent` did not (docs/drift-ux.md, gap #3).
-        //
-        // No router fallback: `KernelDb::resolve_context` already resolves a
-        // full UUID regardless of `context_state`/`archived_at` (only its
-        // label/hex-prefix path excludes archived rows via
-        // `list_active_contexts`), so the one case the fallback used to catch
-        // — an archived context reachable by label only through the
-        // still-registered `DriftRouter` handle — is now refused outright by
-        // the state check below rather than delivered through. There is no
-        // remaining case where a genuinely LIVE context resolves through the
-        // router and not the DB (every production registration pairs the two
-        // in the same call — `kj/context.rs`, `kj/fork.rs`).
+        // Resolve destination through the shared reference grammar (`.`,
+        // `.parent`, UUIDs, labels, hex prefixes) via KernelDb so archived
+        // contexts are caught by the state check rather than delivered through
+        // a still-registered DriftRouter handle.
         let target_id = {
             let db = self.kernel_db().lock();
             match refs::resolve_context_arg(Some(dst_query), caller, &db) {
@@ -609,18 +596,11 @@ impl KjDispatcher {
         // Get source model for provenance
         let source_model = self.bound_model_name(context_id);
 
-        // Deliver now unless the caller explicitly asked to batch. `push`
-        // staging by default meant a send could report success and deliver
-        // nothing until someone remembered `flush` — the silent-fallback
-        // shape CLAUDE.md rejects. Staging survives as `--stage`, which is
-        // what makes `cancel` and batching possible. See `docs/drift-ux.md`.
+        // Deliver immediately unless `--stage` was requested.
         if !stage {
             let stage_after_failure = |e: String| {
-                // Attach durable backing before staging, so an item parked
-                // here survives a restart (slice 3). A failure to attach is
-                // reported in the message rather than blocking the stage:
-                // content with nowhere else to go is better parked
-                // non-durably than refused.
+                // Attach durable backing before staging so parked items survive
+                // restart; report attachment errors instead of refusing.
                 let durable = self.ensure_drift_queue_persistence();
                 let mut router = self.drift_router().write();
                 // `staged_by` becomes the drift block's sender at flush time
@@ -684,10 +664,8 @@ impl KjDispatcher {
             };
         }
 
-        // Stage the drift. Attach the durable backing first (slice 3) so a
-        // staged item survives a restart; a failure to attach is reported
-        // alongside the success rather than swallowed, since "staged" would
-        // otherwise imply a durability the item does not have.
+        // Stage the drift after attaching durable backing; report attachment
+        // failures in the result instead of implying durability.
         let durable = self.ensure_drift_queue_persistence();
         let staged_id = {
             let mut router = self.drift_router().write();
@@ -910,12 +888,8 @@ impl KjDispatcher {
             router.drain(caller.context_id)
         };
 
-        // The staged queue is drained per-CALLER; the dead-letter queue below is
-        // kernel-global. Returning early on an empty caller queue made the
-        // global half unreachable in exactly the case that matters — every
-        // drift dead-lettered and nothing left staged — so dead letters sat
-        // forever and lost+found was never written. Only stop when BOTH are
-        // empty. (Found live, 2026-08-04.)
+        // Staged queue drains per-caller; dead letters are kernel-global. Only
+        // return early when both are empty.
         let has_dead = !self.drift_router().read().dead_letters().is_empty();
         if staged.is_empty() && !has_dead {
             return KjResult::ok("nothing to flush".to_string());
@@ -936,18 +910,9 @@ impl KjDispatcher {
                 lifecycle_cancelled = true;
                 break;
             }
-            // Slice 2 (docs/drifting-dead-letters.md): a peer-origin item
-            // has no `ContextId` by construction, and `insert_drift_block_as`
-            // (block_store.rs, outside this lane's territory) requires a
-            // real one for provenance — there is no honest value to pass.
-            // Fabricating one would be exactly the identity-smear mistake
-            // `hook_listener.rs` already had to walk back once (stamping
-            // `PrincipalId::system()` for real authorship). So a peer-origin
-            // delivery is treated as a normal delivery failure here: it
-            // requeues and eventually dead-letters like anything else that
-            // cannot be delivered, rather than losing or misattributing
-            // content. Full peer-origin delivery needs a block_store.rs (and
-            // possibly kaijutsu-types) change.
+            // Peer-origin items have no `ContextId`, which `insert_drift_block_as`
+            // requires; fail/requeue like any undeliverable drift rather than
+            // fabricating an origin context.
             let Some(source_ctx) = drift.origin.as_context() else {
                 tracing::warn!(
                     origin = %drift.origin.short(),
@@ -1086,11 +1051,8 @@ impl KjDispatcher {
             let dead_count = dead.len();
             let mut unwritten = Vec::new();
             for item in dead {
-                // Same slice-2 boundary as the delivery loop above: this
-                // write also goes through `insert_drift_block_as`, which
-                // needs a real `ContextId`. A peer-origin dead letter stays
-                // queued (durable, since drain never marked it consumed)
-                // rather than fabricate one.
+                // Peer-origin dead letters lack a `ContextId` for
+                // `insert_drift_block_as`; keep them queued rather than fabricate one.
                 let Some(source_ctx) = item.origin.as_context() else {
                     tracing::warn!(
                         origin = %item.origin.short(),
@@ -1123,10 +1085,7 @@ impl KjDispatcher {
                     Some(item.staged_by),
                 ) {
                     Ok(_) => {
-                        // Only now — after the write into lost+found has
-                        // actually landed — mark the durable dead-letter
-                        // record consumed. This is the ack half of Task B's
-                        // two-phase drain.
+                        // Ack the durable dead-letter record only after lost+found write succeeds.
                         self.drift_router().write().ack_dead_letter(item.id);
                     }
                     Err(e) => {
@@ -1150,8 +1109,7 @@ impl KjDispatcher {
             );
         }
 
-        // Dead letters used to be reported only to the log. Say it in the
-        // result too — the whole point of the sink is that a human finds them.
+        // Include dead-letter counts in the user-facing result.
         let mut dead_note = String::new();
         if dead_written > 0 {
             dead_note.push_str(&format!(
@@ -1172,25 +1130,11 @@ impl KjDispatcher {
         }
     }
 
-    /// Make sure the drift router has a durable backing before an item is
-    /// staged into it (docs/drifting-dead-letters.md, slice 3).
+    /// Ensure the drift router has durable backing before staging an item.
     ///
-    /// Lazy on purpose, and the laziness is the design — `ensure_lost_found_context`
-    /// below has the same shape for the same reason. Cold start only *adopts*
-    /// an existing drift queue; minting it there would put an infrastructure
-    /// context into `list_active_contexts` on a brand-new kernel that has
-    /// never drifted, where it would show up in `kj context list`, the ring
-    /// rank, and an ACP client's session list. So the queue context comes into
-    /// existence at the first moment something actually needs a durable home.
-    ///
-    /// Idempotent and cheap after the first call: `has_persistence()` short-
-    /// circuits, and `ensure_drift_queue_context` itself checks the router
-    /// cache before the registry before minting.
-    ///
-    /// Returns `Err` only if the queue could not be resolved *or* minted. A
-    /// caller that gets `Err` should still stage — an in-memory stage that
-    /// might not survive a restart beats refusing to accept content that has
-    /// nowhere else to go — but must say so rather than implying durability.
+    /// Lazily creates the queue context on first stage so fresh kernels that
+    /// never drift do not carry an extra infrastructure context. Fast no-op
+    /// once attached; callers still stage in memory on `Err` but warn.
     fn ensure_drift_queue_persistence(&self) -> Result<(), String> {
         if self.drift_router().read().has_persistence() {
             return Ok(());

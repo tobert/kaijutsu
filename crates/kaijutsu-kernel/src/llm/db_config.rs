@@ -1,26 +1,7 @@
-//! Build an [`LlmRegistry`] from the kernel database.
+//! Build an [`LlmRegistry`] snapshot from [`KernelDb`].
 //!
-//! This replaces the demolished `toml_config.rs` (models.toml → `LlmConfig` →
-//! `initialize_llm_registry`). SQL is the source of truth; there is no TOML in
-//! the model-config path at all.
-//!
-//! ## Live reload
-//!
-//! The registry is a **snapshot**, rebuilt and swapped wholesale. The kernel
-//! holds it as `RwLock<LlmRegistry>` (`Kernel::llm()`), so every `kj
-//! backend`/`kj character slot`/`kj alias` mutation ends with
-//! `KjDispatcher::reload_llm_registry()`, which calls [`build_llm_registry`]
-//! and assigns through the write guard. A config change therefore takes effect
-//! on the next turn, with no kernel restart — and readers on the turn path
-//! keep taking a cheap read lock over plain maps rather than reaching into
-//! SQLite per request.
-//!
-//! Chose swap-the-snapshot over read-through because the alternative would put
-//! a `Mutex<KernelDb>` acquisition inside every `resolve_model` /
-//! `context_window_for` call (both of which run inside the async LLM path
-//! while a `parking_lot` mutex is decidedly not async-friendly), and because
-//! a torn read across several config tables mid-turn is a class of bug that
-//! simply cannot happen when the whole thing is built at once.
+//! Kernel config mutations rebuild and swap the `RwLock<LlmRegistry>` snapshot wholesale so turn
+//! readers avoid holding `Mutex<KernelDb>` across async calls or seeing torn multi-table reads.
 
 use std::collections::HashMap;
 use std::sync::Arc;

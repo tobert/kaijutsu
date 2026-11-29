@@ -1,31 +1,5 @@
-//! LLM provider abstraction for kaijutsu kernels.
-//!
-//! Per-provider modules (`claude`, `openai`, `deepseek`) own their native wire shapes
-//! and translate kaijutsu's `Message` / `ContentBlock` into provider
-//! requests. Dispatch is an explicit `match Provider` over a closed-set
-//! enum — adding a provider means a new variant plus a new arm at each
-//! call site. See `docs/unrig.md` for the rationale.
-//!
-//! ```text
-//! ┌──────────────────────────────────────────────────────────────┐
-//! │                       kaijutsu-kernel                         │
-//! │  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────┐   │
-//! │  │  Provider   │  │ StreamEvent │  │ Message / Content   │   │
-//! │  │  (enum)     │  │ (block-out) │  │ Block (kaijutsu)    │   │
-//! │  └──────┬──────┘  └──────┬──────┘  └──────────┬──────────┘   │
-//! │         │                │                    │              │
-//! └─────────┼────────────────┼────────────────────┼──────────────┘
-//!           │                │                    │
-//!           ▼                ▼                    ▼
-//!     ┌──────────────────────────────────────────────────┐
-//!     │  llm/claude/  llm/openai/  llm/deepseek/          │
-//!     │   Client::stream(opts, messages) → StreamEvent…  │
-//!     └──────────────────────────────────────────────────┘
-//! ```
-//!
-//! Claude, the OpenAI-compatible core, and DeepSeek are live. Gemini is
-//! not implemented — add a real provider (or point the OpenAI-compatible
-//! core at Google's OpenAI-shaped endpoint) when it's needed.
+//! LLM provider abstraction, closed-set `Provider` dispatch, message/block types,
+//! and backend registry.
 
 pub mod alibaba;
 pub mod claude;
@@ -66,61 +40,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Mock LLM client for testing — returns a canned response.
 #[cfg(any(test, feature = "test-mock"))]
 #[derive(Clone, Debug)]
 pub struct MockClient {
     pub canned_response: String,
-    /// Artificial connection latency before a streaming call opens, which a
-    /// one-shot prompt waits too (e.g. exercising the distill `patient` hold).
     pub stream_start_delay: std::time::Duration,
-    /// Optional scripted event sequence for the streaming path — lets a test
-    /// drive a real multi-iteration agentic turn (e.g. tool call → tool
-    /// result → final text, each `Done` carrying distinct usage numbers) to
-    /// exercise the context-usage accumulation model end-to-end, instead of
-    /// the default single-shot text+Done reply below. Each `Provider::stream`
-    /// call pops the next `Vec<StreamEvent>`; see `with_scripted_stream`.
+    /// Per-call scripted `StreamEvent` queue (`with_scripted_stream`).
     scripted: Option<Arc<parking_lot::Mutex<std::collections::VecDeque<Vec<stream::StreamEvent>>>>>,
-    /// When true, a stream's `next_event()` never resolves once its scripted
-    /// events run out — instead of returning `None` (a clean close). Models
-    /// an HTTP connection that hangs rather than closing: the provider-side
-    /// stand-in for "hard-cancelled, and the confirming flush never arrives".
-    /// Combine with `tokio::test(start_paused = true)` so a caller's idle
-    /// timeout fires on virtual-clock auto-advance instead of real wall time.
+    /// Keep `next_event()` pending once scripted events run out (exercises idle timeout).
     hangs_when_exhausted: bool,
     panics_when_exhausted: bool,
     event_delay: std::time::Duration,
-    /// Directory a per-model script set was loaded from (`with_script_dir`),
-    /// kept only so a missing-model panic can name the expected path.
     script_dir: Option<std::path::PathBuf>,
-    /// Per-model turn queues loaded from `script_dir` — one `<model>.json`
-    /// file's parsed content per model whose file was found there. `stream()`
-    /// keys into this by `BuildOpts::model`, the model the caller's slot
-    /// resolved to, so a director's and a coder's scripts never collide even
-    /// though both run through the same Mock backend. `None` means no
-    /// directory was loaded (`KJ_MOCK_SCRIPT_DIR` unset); `Some` with a model
-    /// absent from the map means the directory was loaded but held no file
-    /// for that model — a fixture bug, not a fallback case.
+    /// Per-model turn queues loaded from `script_dir` (`<model>.json`), keyed by `BuildOpts::model`.
     script_by_model:
         Option<Arc<parking_lot::Mutex<HashMap<String, ScriptedModelQueue>>>>,
-    /// The message list each `Provider::stream` call received, in call order,
-    /// when a test asked for it with `recording_sent_messages`. Mocked events
-    /// say what the model produced; this says what the provider was actually
-    /// handed — the only way a test can pin the shape of a request the wire
-    /// would have to accept. `None` records nothing.
     sent: Option<Arc<parking_lot::Mutex<Vec<Vec<Message>>>>>,
-    /// The system instruction each `Provider::stream` call received, in call
-    /// order, when a test asked for it with `recording_sent_systems`.
     sent_systems: Option<Arc<parking_lot::Mutex<Vec<Option<String>>>>>,
-    /// The `(step, attempt)` of each `Provider::stream` call's request trace,
-    /// in call order, when a test asked for it with `recording_traces`.
     traces: Option<Arc<parking_lot::Mutex<Vec<(u32, u32)>>>>,
-    /// The tool names each `Provider::stream` call was offered, in call
-    /// order, when a test asked for it with `recording_tools`. A rotation
-    /// signoff narrows this to `done`, and a test can only see that here.
     tools: Option<Arc<parking_lot::Mutex<Vec<Vec<String>>>>>,
-    /// One `Provider::stream` call, by zero-based index, that waits for the
-    /// test to release it; see `holding_call`.
     hold: Option<(usize, Arc<CallHold>)>,
     calls: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -165,17 +103,13 @@ impl MockClient {
         }
     }
 
-    /// Builder: hold the `index`th `Provider::stream` call (zero-based) after
-    /// it records its messages and before it returns a stream, until the test
-    /// notifies `release`. Lets a test act while a turn is between known points.
+    /// Hold the `index`th `Provider::stream` call until `release` is notified.
     pub fn holding_call(mut self, index: usize) -> (Self, Arc<CallHold>) {
         let hold = Arc::new(CallHold::default());
         self.hold = Some((index, hold.clone()));
         (self, hold)
     }
 
-    /// Builder: record the message list handed to every `Provider::stream`
-    /// call. The returned handle reads them in call order.
     pub fn recording_sent_messages(
         mut self,
     ) -> (Self, Arc<parking_lot::Mutex<Vec<Vec<Message>>>>) {
@@ -184,46 +118,30 @@ impl MockClient {
         (self, sent)
     }
 
-    /// Builder: record the system instruction handed to every
-    /// `Provider::stream` call. The returned handle reads them in call order.
     pub fn recording_sent_systems(mut self) -> (Self, Arc<parking_lot::Mutex<Vec<Option<String>>>>) {
         let systems = Arc::new(parking_lot::Mutex::new(Vec::new()));
         self.sent_systems = Some(systems.clone());
         (self, systems)
     }
 
-    /// Builder: record the `(step, attempt)` of the request trace each
-    /// `Provider::stream` call received. A call with no trace records
-    /// `(0, 0)`.
     pub fn recording_traces(mut self) -> (Self, Arc<parking_lot::Mutex<Vec<(u32, u32)>>>) {
         let traces = Arc::new(parking_lot::Mutex::new(Vec::new()));
         self.traces = Some(traces.clone());
         (self, traces)
     }
 
-    /// Builder: record the tool names each `Provider::stream` call was
-    /// offered, in call order. A rotation signoff offers only `done`, so this
-    /// is how a test reads the surface a turn actually sent.
     pub fn recording_tools(mut self) -> (Self, Arc<parking_lot::Mutex<Vec<Vec<String>>>>) {
         let tools = Arc::new(parking_lot::Mutex::new(Vec::new()));
         self.tools = Some(tools.clone());
         (self, tools)
     }
 
-    /// Builder: make each call, a one-shot prompt included, wait `delay`
-    /// before its stream opens.
     pub fn with_delay(mut self, delay: std::time::Duration) -> Self {
         self.stream_start_delay = delay;
         self
     }
 
-    /// Builder: script the streaming path's per-call event sequence. Each
-    /// `Provider::stream` call pops the next entry, in order. Popping past
-    /// the end panics loudly — a script that's too short is a test bug, not
-    /// something to paper over by silently falling back to the default
-    /// canned response (that would mask exactly the "how many LLM
-    /// round-trips did this turn make" question these tests exist to pin
-    /// down).
+    /// Script per-call `StreamEvent` sequences; panics if exhausted.
     pub fn with_scripted_stream(mut self, calls: Vec<Vec<stream::StreamEvent>>) -> Self {
         self.scripted = Some(Arc::new(parking_lot::Mutex::new(
             std::collections::VecDeque::from(calls),
@@ -231,37 +149,23 @@ impl MockClient {
         self
     }
 
-    /// Builder: make the stream hang instead of closing once its scripted
-    /// events are exhausted — see the `hangs_when_exhausted` field doc.
     pub fn hangs_when_exhausted(mut self) -> Self {
         self.hangs_when_exhausted = true;
         self
     }
 
-    /// Delay every event to exercise cancellation while a provider trickles output.
     pub fn with_event_delay(mut self, delay: std::time::Duration) -> Self {
         self.event_delay = delay;
         self
     }
 
-    /// Panic after delivering scripted events, to exercise ownership during unwind.
     pub fn panics_when_exhausted(mut self) -> Self {
         self.panics_when_exhausted = true;
         self
     }
 
-    /// Builder: load one scripted turn-queue per model out of `dir`, one
-    /// `<model>.json` file per model. Each file is an ordered JSON array of
-    /// turns, each turn an ordered array of [`stream::StreamEvent`] in its
-    /// derived `Serialize`/`Deserialize` shape (externally tagged — a unit
-    /// variant like `TextStart` is the bare string `"TextStart"`, a struct
-    /// variant like `ToolUse` is `{"ToolUse":{"id":...,"name":...,"input":...}}`).
-    ///
-    /// Panics on an unreadable directory or malformed JSON — a broken
-    /// fixture is a test-setup bug to surface immediately, never a runtime
-    /// condition this client recovers from. See `BackendKind::Mock` in
-    /// `Provider::from_backend` for the `KJ_MOCK_SCRIPT_DIR` entry point that
-    /// calls this.
+    /// Load `<model>.json` turn queues from `dir` (array of turns of `StreamEvent`).
+    /// Panics on unreadable dir or malformed JSON.
     pub fn with_script_dir(mut self, dir: &std::path::Path) -> Self {
         let mut by_model = HashMap::new();
         let entries = std::fs::read_dir(dir).unwrap_or_else(|error| {
@@ -334,30 +238,15 @@ pub enum ContentBlock {
         content: String,
         is_error: bool,
     },
-    /// Media content (image, audio, or video) referenced by CAS hash.
-    ///
-    /// `media_type` is the CAS-recorded type once resolved; before that it is
-    /// the hydrator's `ContentType::Media` marker, which names no real type.
-    ///
-    /// `data_base64` is `None` immediately after hydration — the hydrator
-    /// is a pure function of `BlockSnapshot` and has no CAS access. The
-    /// server-side path resolves the hash and fills `data_base64` before
-    /// the request hits the LLM provider. Provider `build()` falls back to a
-    /// text marker when resolution failed.
+    /// Media placeholder or resolved bytes; `data_base64` starts `None` after hydration
+    /// and is populated from CAS before hitting the provider.
     Media {
         hash: String,
         media_type: String,
         data_base64: Option<String>,
     },
-    /// Assistant reasoning preserved across tool-use iterations within a
-    /// single agentic-loop turn (A3). The signature is provider-specific:
-    /// Anthropic requires its own signature for thinking replayed beside a
-    /// tool call, the OpenAI-compatible client and `council` use a sentinel, and a
-    /// redacted block carries its opaque data behind the
-    /// `anthropic:redacted_thinking:` prefix. A provider sends only a
-    /// signature it produced and drops the block otherwise. `text` can be
-    /// empty when the API withheld or omitted the thinking; a block with a
-    /// signature stays. `None` is fine when extended thinking is not enabled.
+    /// Assistant reasoning preserved across tool-use iterations; providers replay only
+    /// blocks carrying their own continuity signature.
     Reasoning {
         text: String,
         signature: Option<String>,
@@ -435,18 +324,8 @@ impl Message {
         Self::with_reasoning_text_and_tool_uses(Vec::new(), text, tool_uses)
     }
 
-    /// Create an assistant message with reasoning, text, and tool uses. Used by
-    /// the agentic-loop driver to preserve thinking across tool-use iterations
-    /// (A3).
-    ///
-    /// `reasoning` is a list of `(text, signature)` pairs, **one per thinking
-    /// block** — they are emitted in order as separate `Reasoning` blocks ahead
-    /// of the text and tool uses, *not* merged. Anthropic requires each thinking
-    /// block echoed back unmodified with its own signature (the signature is a
-    /// verifier over that block's exact text), so collapsing distinct blocks
-    /// would produce a signature mismatch. An entry with no text and no
-    /// signature is skipped; one with a signature stays, since withheld or
-    /// omitted thinking has no text and the provider needs the signature back.
+    /// Create an assistant message preserving per-block `(text, signature)` reasoning order.
+    /// Drops entries that have neither text nor a signature.
     pub fn with_reasoning_text_and_tool_uses(
         reasoning: Vec<(String, Option<String>)>,
         text: Option<String>,
@@ -733,36 +612,15 @@ fn resolve_key_or_placeholder(config: &BackendConfig, label: &str) -> LlmResult<
     }
 }
 
-/// Outbound `User-Agent` for the kernel's provider HTTP requests (every
-/// provider in this module tree). Providers log it, so it identifies the
-/// *product*, not the HTTP library — reqwest 0.13 sends no default UA, so
-/// without this the requests carry no UA at all. The identity matches the
-/// other place the kernel names itself on the wire: MCP `client_info`
-/// (`mcp::servers::external`, name and version as separate fields) —
-/// product name + this crate's version. Lives in `llm/mod.rs` rather than a
-/// provider module because it is cross-provider; each provider's client
-/// builder applies it.
+/// Outbound `User-Agent` for provider HTTP requests (matches MCP `client_info`).
 pub(crate) const fn http_user_agent() -> &'static str {
     concat!("kaijutsu/", env!("CARGO_PKG_VERSION"))
 }
 
-/// Default per-request HTTP timeout applied when a backend's
-/// `request_timeout_secs` is `NULL`. Generous enough that it almost never
-/// fires before kaijutsu-server's own total-deadline
-/// (`Timeouts::llm_request_timeout`, 300s / 5 minutes as of this writing —
-/// `kaijutsu_types::timeout`) does, so the higher layer's cancel-and-warn
-/// path is what normally governs a long-running generation. This is the
-/// lower-level HTTP-client backstop for a connection that never gets a
-/// response at all (a dead TCP peer, a proxy that swallows the request) —
-/// 10 minutes comfortably outlasts the 5-minute default above it while
-/// still bounding an indefinite hang, which is what an unset `reqwest`
-/// timeout would otherwise allow.
+/// Lower-level HTTP-client timeout backstop when `request_timeout_secs` is unset
+/// (exceeds `TimeoutPolicy::llm_request_timeout` so the stream deadline fires first).
 pub(crate) const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 600;
 
-/// Resolve the per-request HTTP timeout for a backend: the configured
-/// `request_timeout_secs` when set, else [`DEFAULT_REQUEST_TIMEOUT_SECS`].
-/// `0` is refused at write time (`BackendConfig::validate`), so `Some(0)`
-/// cannot reach here.
 fn resolve_request_timeout(config: &BackendConfig) -> std::time::Duration {
     std::time::Duration::from_secs(
         config
@@ -772,19 +630,7 @@ fn resolve_request_timeout(config: &BackendConfig) -> std::time::Duration {
 }
 
 impl Provider {
-    /// Build a client from a resolved `backends` row.
-    ///
-    /// The [`BackendKind`] — not the name — picks the variant, which is the
-    /// whole point of the name/kind split: a backend called `zorak` or
-    /// `gateway-2` with `kind = openai` works, and two Anthropic endpoints can
-    /// coexist. The backend NAME rides along on the OpenAI-compatible client
-    /// (it labels the provider in wire logs), so a local server is finally
-    /// nameable as itself.
-    ///
-    /// Each anthropic, deepseek, alibaba, openai, chatgpt, and council client
-    /// takes a slot from its endpoint in `endpoints` before each request
-    /// (`llm::endpoint`). A `chatgpt` client takes its tokens from
-    /// `credentials`.
+    /// Build a provider client from `config`, acquiring endpoint slots from `endpoints`.
     pub fn from_backend(
         config: &BackendConfig,
         endpoints: &endpoint::Endpoints,
@@ -901,11 +747,7 @@ impl Provider {
                     "Mock summary for testing (backend: {}).",
                     config.name
                 ));
-                // KJ_MOCK_SCRIPT_DIR lets an e2e test drive real tool calls
-                // through the mock backend (one script per model, see
-                // `MockClient::with_script_dir`) instead of the canned
-                // single-sentence reply below. Unset — the default — keeps
-                // today's behavior exactly.
+                // `KJ_MOCK_SCRIPT_DIR` drives real tool calls per model (<model>.json).
                 let mock = match std::env::var("KJ_MOCK_SCRIPT_DIR") {
                     Ok(dir) => mock.with_script_dir(std::path::Path::new(&dir)),
                     Err(_) => mock,
@@ -915,12 +757,7 @@ impl Provider {
         }
     }
 
-    /// Stable identifier for the *kind* of wire this client speaks.
-    ///
-    /// NOT the backend name — an `OpenAi` or `Alibaba` client borrows its
-    /// config-supplied name (which for those kinds IS the backend name), while
-    /// Claude/DeepSeek report their kind. Registry keys are backend names;
-    /// use those when you need the handle.
+    /// Wire dialect identifier (`OpenAi`/`Alibaba` report their backend name; `Claude`/`DeepSeek` report their kind).
     pub fn name(&self) -> &str {
         match self {
             Self::Claude(_) => "anthropic",
@@ -953,15 +790,7 @@ impl Provider {
         }
     }
 
-    /// One-shot prompt of `prompt` as one user message, on `opts` (the model,
-    /// `max_tokens`, an optional system preamble, and the slot's tunables),
-    /// streamed like a turn's inference and drained here. The reply is the
-    /// text the model wrote (its thinking is not part of the answer), what
-    /// the call spent, and why it stopped.
-    ///
-    /// A reply at the output limit is the text it reached. A reply the
-    /// provider filtered, cut, or left unfinished is an error, and the error
-    /// carries what the call spent before it failed.
+    /// One-shot prompt of `prompt` as a single user message; output-limit truncation returns reached text.
     #[tracing::instrument(
         skip(self, opts, prompt),
         fields(llm.model = %opts.model, llm.provider = self.name(), llm.slot_wait_ms = tracing::field::Empty)
@@ -1055,16 +884,7 @@ impl Provider {
         }
     }
 
-    /// Start a streaming completion.
-    ///
-    /// Claude / DeepSeek / OpenAi stream from their provider; Mock
-    /// replays its canned response as a well-formed text stream
-    /// (`TextStart → TextDelta → TextEnd → Done`) so tests can exercise the
-    /// full streaming turn — including the autonomous fork-and-act path —
-    /// without a live provider.
-    ///
-    /// Refuses invalid tool pairing before dispatch, including history
-    /// appended during a live turn after the hydration snapshot.
+    /// Start a streaming completion (validates tool pairing before dispatch).
     #[tracing::instrument(
         skip(self, opts, messages),
         fields(llm.provider = self.name(), llm.slot_wait_ms = tracing::field::Empty)
@@ -1247,23 +1067,13 @@ impl Provider {
 }
 
 /// Closed-set wrapper over per-provider stream types.
-///
-/// The kernel block writer in `kaijutsu-server` consumes [`StreamEvent`]s
-/// via [`Self::next_event`] and signals cancellation via [`Self::cancel`].
-/// Each call dispatches with an explicit `match` — no trait object.
 pub enum ProviderStream {
     Claude(claude::Stream),
-    /// Every OpenAI-compatible provider (DeepSeek and the generic `OpenAi`
-    /// variant) streams through the one `openai::Stream`.
+    /// Shared across OpenAI-compatible providers (DeepSeek, Alibaba, OpenAi).
     OpenAi(openai::Stream),
-    /// An OpenAI `/v1/responses` stream (the `chatgpt` backend).
     Responses(openai::responses::Stream),
-    /// A council v2 generation stream.
     Council(council::Stream),
-    /// A native Google Gemini generation stream.
     Gemini(gemini::Stream),
-    /// Replays a pre-built event queue. Lets tests drive a real streaming
-    /// turn (e.g. the autonomous fork-and-act path) without a live provider.
     #[cfg(any(test, feature = "test-mock"))]
     Mock(MockStream),
 }
@@ -1316,14 +1126,7 @@ impl ProviderStream {
     }
 }
 
-/// Registry of live LLM backends, keyed by backend NAME.
-///
-/// A **snapshot** of the DB config, not a view onto it: the whole thing is
-/// rebuilt from `kernel_db` and swapped in behind the kernel's
-/// `RwLock<LlmRegistry>` whenever a `kj backend`/`kj character slot`/`kj alias` write
-/// lands (see `db_config::build_llm_registry` and
-/// `KjDispatcher::reload_llm_registry`). Reads stay lock-cheap on the hot turn
-/// path, and config changes take effect without a kernel restart.
+/// Snapshot registry of live LLM backends keyed by backend name, rebuilt on DB config changes.
 #[derive(Default)]
 pub struct LlmRegistry {
     providers: HashMap<String, Arc<Provider>>,
@@ -1376,14 +1179,7 @@ impl LlmRegistry {
         self.backends = backends.into_iter().map(|b| (b.name.clone(), b)).collect();
     }
 
-    /// Configured context window for a resolved `(provider, model)` pair,
-    /// or `None` when unconfigured.
-    ///
-    /// A catalog read, for discovery (`kj models`, `kj backend show`): a
-    /// turn's window comes from its context slot, copied from this row when
-    /// the binding was written. Callers pass an already-resolved provider +
-    /// model, not an alias name. `None` must be rendered as an explicit
-    /// "unknown" by every caller — never a fabricated default.
+    /// Configured context window for `(provider_name, model)` (`None` when unconfigured).
     pub fn context_window_for(&self, provider_name: &str, model: &str) -> Option<u64> {
         self.backend_config(provider_name)?.context_window(model)
     }
@@ -1405,15 +1201,7 @@ impl LlmRegistry {
         &self.model_aliases
     }
 
-    /// Resolve a model name through aliases.
-    ///
-    /// If the name matches an alias, returns the (backend, model) tuple.
-    /// Otherwise returns None, meaning the name should be used as-is.
-    ///
-    /// Alias lookup is case-insensitive, matching the `model_aliases.alias`
-    /// `COLLATE NOCASE` PRIMARY KEY — the DB will not let two aliases differ
-    /// only by case, so a case-sensitive resolver here could only ever fail to
-    /// find a row that exists.
+    /// Case-insensitive alias lookup matching `model_aliases.alias COLLATE NOCASE`.
     pub fn resolve_alias(&self, name: &str) -> Option<(&str, &str)> {
         let key = name.to_lowercase();
         self.model_aliases
@@ -1449,12 +1237,9 @@ impl LlmRegistry {
 
 }
 
-// ============================================================================
-// Hydration: BlockSnapshot[] → Message[]
-// ============================================================================
+// ── Hydration: BlockSnapshot[] → Message[] ─────────────────────────────
 
-/// A credentials store for tests that build no `chatgpt` backend. It
-/// touches the disk only when a `chatgpt` client uses it.
+/// Credentials store for tests that build no `chatgpt` backend.
 #[cfg(test)]
 pub(crate) fn test_credentials() -> Arc<chatgpt::credentials::Credentials> {
     Arc::new(chatgpt::credentials::Credentials::at(std::env::temp_dir().join("kaijutsu-test-credentials-unused")))
@@ -1512,23 +1297,8 @@ pub(crate) fn media_type_is_recorded(media_type: &str) -> bool {
     media_type != kaijutsu_types::ContentType::Media.as_mime() && media_type != "application/octet-stream"
 }
 
-/// Resolve `ContentBlock::Media` placeholders against a content store.
-///
-/// The hydrator emits media blocks with `data_base64: None` because it has no
-/// CAS access. Callers (typically the LLM stream pipeline) invoke this
-/// helper to fill the data before passing messages to the provider. Unknown
-/// hashes and CAS errors are tolerated: the block stays unfilled, and
-/// the provider's `build()` falls back to a text marker so the model knows
-/// a media object existed at that turn.
-///
-/// CAS reads use blocking `std::fs` (see `kaijutsu_cas::FileStore`), so each
-/// media object is read on a `spawn_blocking` worker — keeps the tokio runtime
-/// responsive when a long-history conversation re-encodes many objects per
-/// prompt.
-///
-/// When `cache` is `Some`, already-resolved hashes skip the disk read and
-/// base64 encode entirely. Hashes are content-addressed, so a global cache
-/// across contexts is correct.
+/// Resolve `ContentBlock::Media` placeholders from CAS via `spawn_blocking`
+/// (tolerates missing hashes; uses content-addressed `cache` when provided).
 pub async fn resolve_media_blocks_from_cas(
     messages: &mut [Message],
     cas: std::sync::Arc<dyn kaijutsu_cas::ContentStore>,
@@ -2403,16 +2173,7 @@ mod tests {
         );
     }
 
-    /// An unknown backend KIND must name it precisely and list the closed
-    /// set — and must NOT guess about API keys (that guess belongs to the
-    /// actual `AuthError` case below). Regression for the 2026-06-30 config
-    /// papercut: `local-e4b` was reported as "Unknown or unsupported provider
-    /// type" with no indication that the fix is to name a real kind.
-    ///
-    /// Note the shape change: under models.toml the *table name* was the
-    /// type, so `local-e4b` was an unknown TYPE. Now a backend named
-    /// `local-e4b` is perfectly legal — what must be a known token is its
-    /// `kind`, and `BackendKind::parse` is where that is enforced.
+    /// Unknown backend kind names the closed set without guessing about API keys.
     #[test]
     fn unknown_backend_kind_names_it_precisely_no_key_guess() {
         let msg = BackendKind::parse("local-e4b").unwrap_err();
@@ -2552,9 +2313,6 @@ mod tests {
         assert!(matches!(&err, LlmError::InvalidRequest(m) if m.contains("--base-url")), "{err:?}");
     }
 
-    /// The name/kind split in one assertion: two differently-NAMED backends
-    /// of the same KIND both build, and the OpenAI-compatible client carries
-    /// the backend's own name. `models.toml` could not express this.
     #[test]
     fn two_openai_kind_backends_keep_their_own_names() {
         let gpt = BackendConfig::new("gpt", BackendKind::OpenAi)

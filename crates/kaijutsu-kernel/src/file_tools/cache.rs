@@ -20,21 +20,11 @@ use kaijutsu_types::DocKind;
 const DEFAULT_MAX_CACHED: usize = 64;
 
 /// Typed error from [`FileDocumentCache::try_read_content`].
-///
-/// The two variants must be treated differently by callers:
-/// - [`CacheReadError::NotCached`] is **benign**: the file is absent, binary,
-///   or otherwise not decodable as UTF-8 text. Callers *may*
-///   fall through to a raw VFS read or treat the file as absent.
-/// - [`CacheReadError::Backend`] is a **real failure** (block store I/O, block
-///   not found in a live document, etc.). Callers *must* surface it — serving
-///   stale or empty bytes in place of a Backend error is silent data corruption.
 #[derive(Debug)]
 pub enum CacheReadError {
-    /// File is absent, became binary, or can't be decoded as UTF-8.
-    /// Benign: fall through to a raw read or treat as absent.
+    /// Benign miss: file is absent, binary, or non-UTF-8; callers may fall through to raw VFS read.
     NotCached,
-    /// A real backend or block store error. Surface it; never silently substitute
-    /// stale bytes or an empty string.
+    /// Real backend or block store error; must be surfaced rather than falling back to stale/empty bytes.
     Backend(String),
 }
 
@@ -49,32 +39,20 @@ impl std::fmt::Display for CacheReadError {
 
 impl std::error::Error for CacheReadError {}
 
-/// Why a flush to disk did not happen. Typed because the editor layer picks a
-/// different vi message for each, and because a caller matching on a message
-/// substring is a test that passes for the wrong reason.
+/// Why a flush to disk did not happen.
 #[derive(Debug)]
 pub enum FlushError {
-    /// The disk generation moved past this buffer's `loaded_generation` — the
-    /// W12 condition. Only produced by [`FileDocumentCache::flush_one_guarded`]
-    /// with `force: false`. See `docs/file-buffers.md`.
+    /// Disk generation moved past `loaded_generation` (W12; only with `force: false`).
     DiskChanged {
         path: String,
         loaded: Option<u64>,
         disk: Option<u64>,
     },
-    /// An unacknowledged recovered swap (rule 4, `docs/file-buffers.md`).
+    /// Unacknowledged swap recovered from `dirty_file_buffers` on cold start.
     UnacknowledgedSwap { path: String },
-    /// `mark_dirty`/`flush_one` was called on a path with no cache entry —
-    /// never loaded, or evicted since. P1 (`docs/issues.md` "Tech-debt
-    /// audits, 2026-08-20"; `docs/audits/2026-08-20-editor-fileio.md` "BUGS
-    /// B2"): the old code treated this as "nothing to flush" and returned
-    /// `Ok(())`, so an editor session whose entry was evicted between open
-    /// and `:w` reported success while writing nothing to disk. Callers that
-    /// hold a durable target (an editor session pins its entry; see
-    /// `docs/file-buffers.md`) should not see this in practice — it firing
-    /// means the pin didn't hold.
+    /// Path has no entry in the cache (unloaded or evicted).
     NotCached { path: String },
-    /// A VFS write, a block-store read, or a swap-marker clear failed.
+    /// VFS write, block-store read, or swap-marker clear failed.
     Backend(String),
 }
 
@@ -105,70 +83,35 @@ impl std::error::Error for FlushError {}
 
 /// A cached file backed by a kernel document.
 struct CachedFileDoc {
-    /// Deterministic ContextId derived from the file path. The path is not
-    /// stored: it is the map key's preimage, and `flush_one`, `mark_dirty`,
-    /// and the other callers take it as a parameter.
+    /// Deterministic ContextId derived from the file path.
     context_id: ContextId,
-    /// The single block holding file content.
+    /// Single block holding the file content.
     block_id: BlockId,
-    /// Whether this file has been edited since last flush.
+    /// Edited since last flush.
     dirty: bool,
-    /// Last access time for LRU eviction.
     last_access: Instant,
-    /// VFS `generation` (coherence stamp) when the content was last loaded from
-    /// / flushed to disk. A clean entry whose backing file reports a *greater*
-    /// generation is stale and gets reloaded — this is how external edits
-    /// (cargo, git, the GUI, a sibling writer) become visible. Generation is
-    /// used instead of mtime because it strictly advances even within one mtime
-    /// tick and never steps backward (see `FileAttr::generation`). `None` means
-    /// we couldn't read an attr, so we trust the cache.
+    /// VFS `generation` at load/flush; clean entries reload if disk generation advances.
     loaded_generation: Option<u64>,
-    /// Disk moved past `loaded_generation` while this entry was dirty, so the
-    /// staleness check could not reload without discarding unsaved work.
-    /// Consumed by the vi editor's W12 `:w` guard and swap-recovery
-    /// announcement (docs/file-buffers.md).
+    /// Disk moved past `loaded_generation` while dirty (used by the W12 `:w` guard).
     disk_changed_since_load: bool,
-    /// A clean entry whose backing file was replaced in a way the
-    /// `loaded_generation` stamp cannot show: an older file renamed over this
-    /// path writes a *lower* stamp, and a lower stamp is not "greater", so the
-    /// staleness test alone would keep serving the previous content. Set by
-    /// [`recheck_disk_on_next_read`](FileDocumentCache::recheck_disk_on_next_read),
-    /// cleared by the in-place reload or by a flush that makes the buffer
-    /// disk's content.
+    /// Forces a reload on next clean read (e.g. rename-over-path with lower generation).
     needs_reload: bool,
-    /// This entry was restored from a `dirty_file_buffers` row on a cold
-    /// cache instead of being reconciled against disk — it holds unsaved
-    /// work from before a kernel restart. Set by `try_get_or_load`'s
-    /// `DocumentAlreadyExists` arm; cleared by `acknowledge_swap`. While
-    /// true, `flush_one` refuses (rule 4, docs/file-buffers.md: not served
-    /// as authoritative until acknowledged).
+    /// Restored from `dirty_file_buffers` on cold cache; blocks flushes until acknowledged.
     swap_recovered: bool,
-    /// The editor sessions holding this entry pinned against eviction, one
-    /// id per pin — a session pins each file it has loaded, current or
-    /// hidden, for its whole lifetime (see `docs/file-buffers.md`), so
-    /// `evict_if_needed` must never drop an entry with a pin even while
-    /// clean. A list, not a bool, because more than one session can bind the
-    /// same path (two `vi` windows on one file), and a refusal names them.
-    /// `pin`/`unpin` maintain it; it starts empty.
+    /// Editor session IDs holding this entry pinned against LRU eviction.
     pinned_by: Vec<u64>,
-    /// How many times [`mark_dirty`](FileDocumentCache::mark_dirty) has run on
-    /// this entry. A flush or a rollback marks the entry clean only when this
-    /// has not moved since it read the buffer; a newer edit keeps it dirty.
+    /// Monotonic `mark_dirty` counter; flushes/rollbacks only clear `dirty` if unchanged.
     marks: u64,
 }
 
-/// A cached buffer as a writer found it before changing it, so a failed flush
-/// can put it back. See [`FileDocumentCache::roll_back_failed_write`].
+/// Snapshot of a cached buffer before a write, for [`FileDocumentCache::roll_back_failed_write`].
 pub(crate) struct BufferMark {
     text: String,
     marks: u64,
     dirty: bool,
 }
 
-/// Cache that maps VFS files to kernel documents.
-///
-/// Each file becomes a document with `DocKind::File` and a single
-/// `BlockKind::Text` block; edits apply directly to that block.
+/// Cache mapping VFS files to `DocKind::File` kernel documents.
 // TODO: Separate ordinary reads from durable editor-buffer creation. Persist
 // unsaved content and its recovery metadata together; preserve conflict checks,
 // editor pins, and explicit swap acknowledgment through the transition.
@@ -178,21 +121,11 @@ pub struct FileDocumentCache {
     block_store: SharedBlockStore,
     vfs: Arc<MountTable>,
     max_cached: usize,
-    /// Durable swap-file marker table (`dirty_file_buffers`,
-    /// docs/file-buffers.md). Required, not optional: a `FileDocumentCache`
-    /// with nowhere to durably record "this path has unsaved work" cannot
-    /// tell a swap from a stale cache on a cold restart, which is the exact
-    /// failure this table exists to prevent. Every caller — production and
-    /// test alike — must supply a real `KernelDb` (`KernelDb::temporary()`
-    /// is public and ungated for tests) so the code path under test is the
-    /// one that ships.
+    /// Durable swap-file marker table (`dirty_file_buffers`).
     db: Arc<Mutex<KernelDb>>,
 }
 
 impl FileDocumentCache {
-    /// Create a new file document cache. `db` backs the durable swap-file
-    /// marker (`dirty_file_buffers`); see the field doc on `db` for why it
-    /// is required rather than optional.
     pub fn new(block_store: SharedBlockStore, vfs: Arc<MountTable>, db: Arc<Mutex<KernelDb>>) -> Self {
         Self {
             cache: RwLock::new(HashMap::new()),
@@ -203,22 +136,7 @@ impl FileDocumentCache {
         }
     }
 
-    /// Replace a cached block's content with the current on-disk bytes. Used to
-    /// pick up external edits when a clean entry's file mtime has advanced.
-    /// Only emits an edit when the content actually differs.
-    ///
-    /// The disk read is an await point, so an editor can make the buffer dirty
-    /// meanwhile. `expected_marks` is the entry's mark count when the caller
-    /// decided to reload (`None` when the caller holds no entry, as on a cold
-    /// load). Under the cache lock and before any replacement, a reload checks
-    /// that the entry is still clean and still carries those marks; otherwise
-    /// it leaves the buffer as it is and returns `Ok`.
-    ///
-    /// Error classification (matches [`try_get_or_load`](Self::try_get_or_load)):
-    /// - VFS not-found / UTF-8 failure → [`CacheReadError::NotCached`] (benign:
-    ///   file was removed or became binary; callers drop the cache entry)
-    /// - `block_snapshots` or `edit_text` failure → [`CacheReadError::Backend`]
-    ///   (real store error; callers must surface it, not fall through to empty bytes)
+    /// Reload a clean cached block from disk if still clean and at `expected_marks`.
     async fn reload_block_from_disk(
         &self,
         ctx_id: ContextId,
@@ -311,19 +229,12 @@ impl FileDocumentCache {
             entry.dirty = false;
             entry.disk_changed_since_load = false;
             entry.needs_reload = false;
-            // A reconciled entry is disk, plain and simple — never a pending
-            // swap. (Unreachable with `swap_recovered: true` today, since a
-            // recovered swap is inserted `dirty: true` and this branch only
-            // runs on a clean entry, but stated explicitly rather than left
-            // to that invariant holding forever.)
             entry.swap_recovered = false;
         }
         Ok(())
     }
 
-    /// Whether disk moved under a cached entry since it was loaded (or last
-    /// reconciled) while dirty — the W12 condition. False for a path that
-    /// isn't cached. See `docs/file-buffers.md`.
+    /// Whether disk moved under a dirty entry since load/reconcile (W12).
     pub fn disk_changed_since_load(&self, path: &str) -> bool {
         let ctx_id = file_context_id(path);
         self.cache
@@ -333,11 +244,7 @@ impl FileDocumentCache {
             .unwrap_or(false)
     }
 
-    /// Whether a cached entry is an unacknowledged recovered swap — restored
-    /// from a `dirty_file_buffers` row on a cold cache instead of reconciled
-    /// against disk. False for a path that isn't cached, or that was never a
-    /// swap. See `docs/file-buffers.md` rule 4; cleared by
-    /// [`acknowledge_swap`](Self::acknowledge_swap).
+    /// Whether `path` holds an unacknowledged recovered swap.
     pub fn swap_recovered(&self, path: &str) -> bool {
         let ctx_id = file_context_id(path);
         self.cache
@@ -347,8 +254,7 @@ impl FileDocumentCache {
             .unwrap_or(false)
     }
 
-    /// Whether a file already exists — cached as a kernel document or present
-    /// on the backing VFS. Used to report created-vs-updated on write.
+    /// Whether `path` is cached or exists on the backing VFS.
     pub async fn exists(&self, path: &str) -> bool {
         let ctx_id = file_context_id(path);
         if self.cache.read().contains_key(&ctx_id) {
@@ -357,14 +263,7 @@ impl FileDocumentCache {
         self.vfs.exists(std::path::Path::new(path)).await
     }
 
-    /// Read the current content of a file (reflects any edits applied since
-    /// load), classifying a failure so callers can distinguish a benign miss
-    /// from a real one.
-    ///
-    /// Error classification:
-    /// - VFS "not found" → [`CacheReadError::NotCached`] (file absent; benign)
-    /// - UTF-8 decode failure → [`CacheReadError::NotCached`] (binary file; benign)
-    /// - Any other VFS or block store error → [`CacheReadError::Backend`] (real)
+    /// Read current content (reflects uncommitted edits).
     pub async fn try_read_content(&self, path: &str) -> Result<String, CacheReadError> {
         let (ctx_id, block_id) = self
             .try_get_or_load(path)
@@ -379,8 +278,6 @@ impl FileDocumentCache {
             .block_snapshots(ctx_id)
             .map_err(|e| CacheReadError::Backend(format!("failed to read {}: {}", path, e)))?;
 
-        // A block missing from a live document is a real inconsistency (Backend),
-        // not a benign miss — the document exists but is structurally broken.
         snapshots
             .iter()
             .find(|s| s.id == block_id)
@@ -390,10 +287,7 @@ impl FileDocumentCache {
             })
     }
 
-    /// The text of `path` on disk, read through the VFS. Never consults or
-    /// fills the cache: a recovered buffer uses it as its checkpoint while the
-    /// cache holds the swap's text. Fails when the file is absent, not UTF-8,
-    /// or unreadable.
+    /// Read `path` directly from VFS without consulting or populating the cache.
     pub async fn read_disk_text(&self, path: &str) -> Result<String, String> {
         let bytes = self
             .vfs
@@ -403,14 +297,7 @@ impl FileDocumentCache {
         String::from_utf8(bytes).map_err(|_| format!("cannot read {path} from disk: not UTF-8 text"))
     }
 
-    /// Drop the cached entry for `ctx_id` if it is still the clean, unpinned
-    /// entry a read started from.
-    ///
-    /// A reload awaits the VFS, so by the time it fails the entry may no longer
-    /// be what the read read: an editor can make the buffer dirty, or a session
-    /// can pin it. Unsaved text and a session's pin both outlive this call's
-    /// failure, so cleanup compares the block it read and the entry's current
-    /// state under the cache lock before removing anything.
+    /// Remove `ctx_id` only if it is still the same clean, unpinned block.
     fn evict_if_unchanged(&self, ctx_id: ContextId, block_id: &BlockId) {
         let mut cache = self.cache.write();
         let unchanged = cache
@@ -452,11 +339,7 @@ impl FileDocumentCache {
             let stale =
                 matches!((disk_generation, loaded_generation), (Some(d), Some(l)) if d > l);
             if dirty {
-                // A dirty buffer is unsaved work and is still served as-is —
-                // never silently clobbered by disk. The staleness check still
-                // runs and records its result: the W12 `:w` guard needs to
-                // know disk moved, and returning before the check computed it
-                // discarded that permanently. See docs/file-buffers.md.
+                // Keep unsaved work, but record if disk moved under it for W12.
                 if stale {
                     let mut cache = self.cache.write();
                     if let Some(entry) = cache.get_mut(&ctx_id) {
@@ -465,18 +348,8 @@ impl FileDocumentCache {
                 }
                 return Ok((cid, bid));
             }
-            // getattr is lstat-like: the link generation says nothing about
-            // target edits or deletion. Re-read clean symlink buffers; dirty
-            // buffers above retain unsaved work under the normal file rules.
-            //
-            // A path with no attributes at all is gone — deleted, or renamed
-            // away. No clean entry that came *from* disk may keep serving text
-            // for a name that no longer exists (`docs/issues.md`, "2.2 File
-            // Caching"): the reload below re-reads the VFS and classifies, so a
-            // vanished file is a benign miss and any other VFS refusal stays a
-            // real failure. An entry with no `loaded_generation` never saw disk
-            // (a document created for a write that has not flushed yet), so a
-            // missing file is its normal state, not news.
+            // Symlinks are re-read because `getattr` is lstat-like; files with a
+            // `loaded_generation` whose disk entry vanished also reload to classify the miss.
             let missing = loaded_generation.is_some() && disk_attr.is_none() && !getattr_failed;
             let symlink = disk_attr.is_some_and(|attr| attr.kind.is_symlink());
             if getattr_failed || (!stale && !symlink && !missing && !needs_reload) {
@@ -485,33 +358,17 @@ impl FileDocumentCache {
             match self.reload_block_from_disk(ctx_id, &bid, path, Some(marks)).await {
                 Ok(()) => return Ok((cid, bid)),
                 Err(CacheReadError::NotCached) => {
-                    // Benign: file was removed or became binary. Drop the
-                    // clean cache entry and surface NotCached so callers can
-                    // fall through to a raw VFS read — but only the entry this
-                    // call read: the reload awaited the VFS, so an editor may
-                    // have made the buffer dirty (or a session pinned it) in
-                    // the meantime, and that work outlives this read's miss.
                     self.evict_if_unchanged(ctx_id, &bid);
                     return Err(CacheReadError::NotCached);
                 }
                 Err(CacheReadError::Backend(msg)) => {
-                    // Real backend failure (store I/O, block missing from live
-                    // document). Drop the now-inconsistent entry and surface the
-                    // error — callers must NOT fall through to empty bytes. Same
-                    // rule as the arm above: a buffer that went dirty (or got
-                    // pinned) while the reload awaited is not this read's to
-                    // discard.
                     self.evict_if_unchanged(ctx_id, &bid);
                     return Err(CacheReadError::Backend(msg));
                 }
             }
         }
 
-        // Cache miss: load from VFS. Classify errors.
-        // VfsError::NotFound is the typed variant. VfsError::Io wraps OS errors
-        // (from io::From<io::Error>), so a missing file arrives as
-        // VfsError::Io(ErrorKind::NotFound) from the LocalBackend's getattr call
-        // — we must detect both forms and treat them as NotCached (benign).
+        // Cache miss: load from VFS (LocalBackend surfaces ENOENT via io::Error).
         let content = match self.vfs.read_all(vfs_path).await {
             Ok(bytes) => bytes,
             Err(crate::vfs::VfsError::NotFound(_)) => {
@@ -558,20 +415,12 @@ impl FileDocumentCache {
         ) {
             Ok(block_id) => block_id,
             Err(crate::block_store::BlockStoreError::DocumentAlreadyExists(_)) => {
-                // The block store persists file documents across restarts
-                // while this in-memory cache starts cold, so a miss does not
-                // mean the document is new — the existing block may hold
-                // content arbitrarily older than disk. Reconcile it against
-                // disk; discarding the `text` just read and serving the block
-                // unreconciled is how a months-old copy reaches a writer and
-                // gets flushed back. See docs/file-buffers.md.
+                // Store persists docs across restarts while the cache starts cold:
+                // reuse if another task beat us, recover as a swap if `dirty_file_buffers`
+                // has a row, otherwise reconcile against disk.
                 {
                     let mut cache = self.cache.write();
                     if let Some(entry) = cache.get_mut(&ctx_id) {
-                        // Another task loaded this path between our miss and
-                        // now. That load ran the same reconcile against disk,
-                        // so the entry it left behind is already fresh — safe
-                        // to reuse without reconciling a second time.
                         entry.last_access = Instant::now();
                         return Ok((entry.context_id, entry.block_id));
                     }
@@ -585,13 +434,6 @@ impl FileDocumentCache {
                             path, e
                         ))
                     })?;
-                // A `dirty_file_buffers` row means this document is a swap —
-                // unsaved work still in flight when the kernel went down —
-                // not a stale mirror of disk. Reconciling it (like the branch
-                // below) would silently discard that work, which is the exact
-                // failure this table exists to prevent. Read before the
-                // no-blocks check below, which needs it to say WHY a document
-                // holds nothing. See docs/file-buffers.md.
                 let dirty_row = self.db.lock().get_dirty_file_buffer(path).map_err(|e| {
                     CacheReadError::Backend(format!(
                         "failed to check swap marker for {}: {}",
@@ -601,10 +443,6 @@ impl FileDocumentCache {
 
                 let existing_block_id = match snapshots.first() {
                     Some(snapshot) => snapshot.id,
-                    // A document with no blocks holds no content, so there is
-                    // nothing to serve and nothing to reconcile against disk.
-                    // Both messages name the one action that clears the state;
-                    // "exists but has no blocks" named neither.
                     None if dirty_row.is_some() => {
                         return Err(CacheReadError::Backend(format!(
                             "{path}: the unflushed edit recorded for this file never reached durable storage, so its content is gone. `kj swap discard {path}` clears the marker, after which the file reads from disk again."
@@ -637,11 +475,6 @@ impl FileDocumentCache {
                     return Ok((ctx_id, existing_block_id));
                 }
 
-                // No row: an ordinary stale mirror. Reuses the vetted
-                // char-indexed splice from the stale-reload path instead of
-                // duplicating it here; it re-reads disk (we already hold
-                // `text`), which is a known redundant read, not a
-                // correctness gap.
                 self.reload_block_from_disk(ctx_id, &existing_block_id, path, None)
                     .await?;
                 existing_block_id
@@ -677,19 +510,7 @@ impl FileDocumentCache {
         Ok((ctx_id, block_id))
     }
 
-    /// Whether `path` is an unacknowledged recovered swap (`docs/file-buffers.md`
-    /// rule 4) — the one check every content-replacing entry point must run
-    /// before mutating a block, warm cache or cold.
-    ///
-    /// A warm entry answers from `entry.swap_recovered`, set the moment
-    /// [`try_get_or_load`](Self::try_get_or_load)'s `DocumentAlreadyExists`
-    /// arm recovers a swap into the cache. A path with **no** cache entry —
-    /// the case that matters here — consults the durable
-    /// `dirty_file_buffers` row directly, the same row that arm reads to
-    /// decide `swap_recovered: true` in the first place: a fresh cache (a
-    /// cold start, or a second `FileDocumentCache` over the same store) has
-    /// never run that recovery, so this fallback keeps a cold-path content
-    /// replacement from overwriting the recovered swap.
+    /// Check whether `path` is an unacknowledged recovered swap (warm or cold cache).
     fn is_unacknowledged_swap(&self, path: &str) -> Result<bool, String> {
         let ctx_id = file_context_id(path);
         if let Some(entry) = self.cache.read().get(&ctx_id) {
@@ -703,12 +524,7 @@ impl FileDocumentCache {
         Ok(dirty_row.is_some())
     }
 
-    /// Refuse with the same [`FlushError::UnacknowledgedSwap`] shape
-    /// `flush_one` uses if `path` is an unacknowledged recovered swap — see
-    /// [`is_unacknowledged_swap`](Self::is_unacknowledged_swap). `pub(crate)`
-    /// so a caller that mutates a file's content without going through
-    /// `create_or_replace` can run the identical check before its first
-    /// mutation.
+    /// Refuse with [`FlushError::UnacknowledgedSwap`] if `path` is an unacknowledged swap.
     pub(crate) fn refuse_if_swap_recovered(&self, path: &str) -> Result<(), String> {
         if self.is_unacknowledged_swap(path)? {
             return Err(FlushError::UnacknowledgedSwap {
@@ -719,12 +535,7 @@ impl FileDocumentCache {
         Ok(())
     }
 
-    /// Create or replace a file's content.
-    ///
-    /// Refuses on a recovered, unacknowledged swap (`docs/file-buffers.md`
-    /// rule 4) before touching the block. The check runs for warm and cold
-    /// caches. The error carries the same
-    /// `FlushError::UnacknowledgedSwap` shape `flush_one` uses.
+    /// Create or replace a file's content (refuses on an unacknowledged swap).
     pub async fn create_or_replace(
         &self,
         path: &str,
@@ -734,7 +545,6 @@ impl FileDocumentCache {
         let ctx_id = file_context_id(path);
         self.refuse_if_swap_recovered(path)?;
 
-        // A replacement is one atomic whole-text edit under the input actor.
         {
             let cache = self.cache.read();
             if let Some(entry) = cache.get(&ctx_id) {
@@ -751,25 +561,10 @@ impl FileDocumentCache {
             }
         }
 
-        // New file creation and its first block use the input actor. Hydration
-        // calls this helper with the cache store's loader principal instead.
         self.get_or_load_with_content(path, content, actor).await
     }
 
-    /// Drop a path's cached kernel document, if any. Used when a write bypasses
-    /// the text substrate (e.g. binary content) so a later text read reloads
-    /// fresh rather than serving a stale document.
-    ///
-    /// Refuses on a pinned entry (P1, `docs/issues.md` "Tech-debt audits,
-    /// 2026-08-20"; `docs/audits/2026-08-20-editor-fileio.md` "the pin
-    /// protects eviction, not invalidate"): [`pin`](Self::pin) only stopped
-    /// [`evict_if_needed`](Self::evict_if_needed) from dropping an open
-    /// editor session's entry — this function removed it outright regardless,
-    /// so `kj swap discard` (or any other caller) on a path with an open
-    /// editor session silently pulled the buffer out from under the session.
-    /// The honest rule is the loud one: the caller must close the session
-    /// first. A caller that wants "unpin and proceed" instead is a different,
-    /// deliberate decision — not this function's default.
+    /// Drop a path's cached entry (refuses if pinned by an open editor session).
     pub fn invalidate(&self, path: &str) -> Result<(), String> {
         let ctx_id = file_context_id(path);
         let mut cache = self.cache.write();
@@ -782,21 +577,7 @@ impl FileDocumentCache {
         }
     }
 
-    /// Like [`invalidate`](Self::invalidate), but also drops the **backing shadow
-    /// document** so the next read fully reloads from the VFS.
-    ///
-    /// Plain `invalidate` only removes the in-memory entry; the shadow document
-    /// (at `file_context_id(path)`) survives in the block store. The next
-    /// `try_get_or_load` hits `create_document_with_block`'s `DocumentAlreadyExists`
-    /// arm, which
-    /// reconciles that shadow's content against a fresh VFS read before serving
-    /// it — so for a **self-contained file** (the doc *is* the truth, and "VFS
-    /// read" means "read disk"), plain `invalidate` is already enough to pick up
-    /// a change.
-    ///
-    /// Direct config writes use this operation to discard their cached
-    /// materialization. It refuses pinned entries before deleting anything.
-    /// A document-delete failure is returned to the caller.
+    /// Drop both the cached entry and its backing block-store document (refuses if pinned).
     pub fn invalidate_document(&self, path: &str) -> Result<(), String> {
         self.invalidate(path)?;
         let ctx_id = file_context_id(path);
@@ -814,26 +595,11 @@ impl FileDocumentCache {
         self.cache.write()
     }
 
-    /// Mark a file as dirty (needs flush to VFS). Also records the durable
-    /// swap-file marker (`dirty_file_buffers`, docs/file-buffers.md) so the
-    /// edit survives a cold cache — a swallowed failure here means unsaved
-    /// work silently stops being recoverable, so the DB error bubbles rather
-    /// than being logged and dropped.
-    ///
-    /// Errors — never silently succeeds — when `path` has no cache entry (P1,
-    /// `docs/issues.md` "Tech-debt audits, 2026-08-20"): the old code treated
-    /// a miss as "nothing to mark" and returned `Ok(())`, so an edit to an
-    /// evicted editor buffer recorded no swap row and no error, and the next
-    /// load quietly reconciled the block against disk — the edit vanished
-    /// under an open session. A caller that needs the edit to be recorded
-    /// must load the entry first (`try_get_or_load`) or, for a
-    /// target that must survive across calls, pin it (see [`pin`](Self::pin)).
+    /// Mark `path` dirty and record a durable `dirty_file_buffers` swap row.
+    /// Errors if `path` is not in the cache.
     pub fn mark_dirty(&self, path: &str) -> Result<(), String> {
         let ctx_id = file_context_id(path);
-        // Set the flag and read back what the DB row needs under one lock
-        // acquisition, then release it before taking the DB lock — mirrors
-        // the sequential (never nested) lock order used elsewhere in this
-        // file.
+        // Release cache lock before taking db lock (sequential lock order).
         let entry_info = {
             let mut cache = self.cache.write();
             cache.get_mut(&ctx_id).map(|entry| {
@@ -855,26 +621,8 @@ impl FileDocumentCache {
         Ok(())
     }
 
-    /// Flush a single file back to the VFS.
-    ///
-    /// Refuses while the entry is an unacknowledged recovered swap (rule 4,
-    /// docs/file-buffers.md): a swap is not served as authoritative until a
-    /// player has been told, and writing it over disk is exactly "serving it
-    /// as authoritative." Call [`acknowledge_swap`](Self::acknowledge_swap)
-    /// first. Reads are unaffected — only the flush path is gated.
-    ///
-    /// Does **not** perform the W12 changed-under-us check — that is
-    /// [`flush_one_guarded`](Self::flush_one_guarded). This is the unguarded
-    /// primitive every non-editor writer (`create_or_replace`'s callers) uses,
-    /// where "flush whatever the buffer holds" is the intended meaning.
-    ///
-    /// Errors with [`FlushError::NotCached`] — never silently succeeds — when
-    /// `path` has no cache entry (P1, `docs/issues.md` "Tech-debt audits,
-    /// 2026-08-20"): the old code treated a miss as "nothing to flush" and
-    /// returned `Ok(())`, which is how an evicted editor buffer's `:w`
-    /// reported success while writing nothing to disk. A path that is cached
-    /// but clean still returns `Ok(())` — that case genuinely has nothing to
-    /// flush, and is not the bug.
+    /// Flush a dirty cached file back to VFS (without W12 check). Refuses
+    /// unacknowledged swaps and uncached paths.
     pub async fn flush_one(&self, path: &str) -> Result<(), FlushError> {
         self.flush_one_inner(path, None).await.map(|_| ())
     }
@@ -935,16 +683,8 @@ impl FileDocumentCache {
         Ok(preimage)
     }
 
-    /// Mark `path` clean and drop its swap marker, unless a
-    /// [`mark_dirty`](Self::mark_dirty) landed after the caller read `marks`.
-    /// That newer edit stays dirty and keeps its marker, so eviction cannot
-    /// drop it. `stamp` sets `loaded_generation` after a write reached disk.
-    ///
-    /// The marker is cleared first, so a crash leaves no marker for text that
-    /// disk already holds. If a newer edit then shows up, its marker is
-    /// recorded again: `mark_dirty` may have written it before the clear.
-    /// A marker error is returned, because a lingering marker misreports a
-    /// swap and a missing one loses unsaved work.
+    /// Mark `path` clean and clear its swap marker unless `marks` advanced since read.
+    /// Marker is cleared before checking `marks` so crashes don't leave stale markers for flushed text.
     fn settle_clean(&self, path: &str, marks: u64, stamp: Option<Option<u64>>) -> Result<(), String> {
         let ctx_id = file_context_id(path);
         self.db
@@ -1013,22 +753,8 @@ impl FileDocumentCache {
         Ok(true)
     }
 
-    /// Have the next read of `path` re-read its backing file before serving.
-    ///
-    /// For a file replaced under its own name in a way the generation stamp
-    /// cannot show: a moved file carries the generation it arrived with, which
-    /// for a host file is its mtime — so renaming an older file over `path`
-    /// leaves a *lower* stamp, and the staleness test only looks for a greater
-    /// one. The entry is kept — block, pin, and bookkeeping all survive — and
-    /// the next read runs the same in-place reload a generation-advanced entry
-    /// does.
-    ///
-    /// A dirty entry is left alone: unsaved text is never re-read away, and the
-    /// W12 `:w` guard owns that case. A path with no entry is left alone too;
-    /// its next read loads from disk.
-    ///
-    /// Cannot fail, so a caller may run it after a mutation has already
-    /// succeeded — `MountBackend::rename` does.
+    /// Force the next clean read to reload from disk (used after rename-over-path,
+    /// where an older file's mtime-based generation can be lower than the prior one).
     pub fn recheck_disk_on_next_read(&self, path: &str) {
         let ctx_id = file_context_id(path);
         let mut cache = self.cache.write();
@@ -1119,22 +845,8 @@ impl FileDocumentCache {
             .map_err(|e| format!("{path}: rolled the buffer back but {e}"))
     }
 
-    /// Flush a single file, refusing when disk moved under the buffer since it
-    /// was loaded — vim's W12 "changed since reading it". `force` (`:w!`)
-    /// overrides.
-    ///
-    /// Separate from [`flush_one`](Self::flush_one) rather than a parameter on
-    /// it because the two have genuinely different semantics: a whole-file
-    /// overwrite through the VFS (`echo x > file`, `mount_backend`'s
-    /// `write_all`) *means* "I do not care what is there," and
-    /// `create_or_replace` does not re-stamp `loaded_generation`, so guarding
-    /// that path would refuse every redirect onto an externally-edited file.
-    /// The editor is the surface with a `!` to say otherwise. See
-    /// `docs/file-buffers.md`.
-    ///
-    /// Even with `force: true`, [`flush_one`](Self::flush_one)'s own
-    /// `UnacknowledgedSwap` refusal still applies — `:w!` overrides "disk
-    /// changed," not "you have not been told about a recovered swap" (rule 4).
+    /// Flush a file, refusing with `DiskChanged` (W12) if disk moved since load
+    /// unless `force` (`:w!`) is true. Unacknowledged swaps still refuse when forced.
     pub async fn flush_one_guarded(&self, path: &str, force: bool) -> Result<(), FlushError> {
         if force {
             return self.flush_one(path).await;
@@ -1154,12 +866,7 @@ impl FileDocumentCache {
 
         let vfs_path = std::path::Path::new(path);
         let disk_generation = self.vfs.getattr(vfs_path).await.ok().map(|a| a.generation);
-        // Same predicate `try_get_or_load`'s `stale` binding uses, OR'd with
-        // the sticky flag: the flag records an observation the read path
-        // already made, and `FileAttr::generation`'s own doc says a
-        // `LocalBackend` generation can step *backward* (an mtime moved
-        // backward), so a live check alone can lose a change the read path
-        // already saw.
+        // Combine sticky flag with live check since LocalBackend mtime-based generations can step backward.
         let disk_moved = already_flagged
             || matches!((disk_generation, loaded_generation), (Some(d), Some(l)) if d > l);
 
@@ -1178,9 +885,7 @@ impl FileDocumentCache {
         self.flush_one(path).await
     }
 
-    /// Acknowledge a recovered swap, clearing `swap_recovered` so the entry
-    /// can be flushed. A no-op for a path that isn't cached or wasn't a
-    /// recovered swap. See docs/file-buffers.md rule 4.
+    /// Clear `swap_recovered` so a recovered swap can be flushed.
     pub fn acknowledge_swap(&self, path: &str) {
         let ctx_id = file_context_id(path);
         let mut cache = self.cache.write();
@@ -1189,16 +894,7 @@ impl FileDocumentCache {
         }
     }
 
-    /// Discard a swap — the other rule-4 resolution besides
-    /// [`acknowledge_swap`](Self::acknowledge_swap): disk wins, not the
-    /// buffer. Drops the in-memory entry and its backing document (so the
-    /// next read reloads fresh from disk, same as [`invalidate_document`]),
-    /// then clears the `dirty_file_buffers` row. The document drop runs
-    /// first: if it fails, the row survives so the swap isn't declared gone
-    /// while its content still sits in the store. Refuses (does not silently
-    /// no-op) when `path` has no `dirty_file_buffers` row — a caller
-    /// discarding a path that was never dirty is a caller with the wrong
-    /// path, not a no-op. See `docs/file-buffers.md` rule 4.
+    /// Discard a recovered swap: drop the document first, then clear its swap row.
     pub fn discard_swap(&self, path: &str) -> Result<(), String> {
         let has_row = self
             .db
@@ -1335,16 +1031,9 @@ impl FileDocumentCache {
         Ok((ctx_id, block_id))
     }
 
-    /// Evict oldest clean, unpinned entries if cache exceeds max size. Dirty
-    /// entries are never evicted — they must be flushed first. Pinned entries
-    /// (a non-empty `pinned_by`) are never evicted either, dirty or not — an editor
-    /// session pins its target for its whole open lifetime specifically so a
-    /// clean buffer between open and its first edit can't be swept by
-    /// unrelated reads (P1, `docs/issues.md` "Tech-debt audits, 2026-08-20";
-    /// see [`pin`](Self::pin)).
+    /// Evict oldest clean, unpinned entries when over `max_cached`.
     fn evict_if_needed(&self, cache: &mut HashMap<ContextId, CachedFileDoc>) {
         while cache.len() >= self.max_cached {
-            // Find oldest non-dirty, unpinned entry.
             let oldest_clean = cache
                 .iter()
                 .filter(|(_, e)| !e.dirty && e.pinned_by.is_empty())
@@ -1354,10 +1043,6 @@ impl FileDocumentCache {
             if let Some(key) = oldest_clean {
                 cache.remove(&key);
             } else {
-                // Every entry is dirty or pinned — can't evict without data
-                // loss or breaking a held reference. Allow the cache to
-                // exceed max until a flush clears dirty flags or a session
-                // unpins its entry.
                 tracing::warn!(
                     cache_size = cache.len(),
                     max = self.max_cached,
@@ -1369,18 +1054,7 @@ impl FileDocumentCache {
         }
     }
 
-    /// Pin a cached entry so [`evict_if_needed`](Self::evict_if_needed) will
-    /// never drop it, regardless of dirty state — the fix for the P1 evicted-
-    /// editor-buffer bug (`docs/issues.md` "Tech-debt audits, 2026-08-20";
-    /// `docs/file-buffers.md`). An editor session calls this once at open
-    /// for each file it loads (after the file is loaded, so an entry to pin
-    /// actually exists) and [`unpin`](Self::unpin) for each at close, with
-    /// its session id; a refusal to invalidate names the holders.
-    ///
-    /// Errors if `path` has no cache entry — pinning is meaningless without
-    /// something to protect, and a silent no-op here would recreate exactly
-    /// the bug this exists to close. Callers must load first
-    /// (`try_get_or_load`).
+    /// Pin a cached entry against LRU eviction for `session`. Errors if not cached.
     pub fn pin(&self, path: &str, session: u64) -> Result<(), String> {
         let ctx_id = file_context_id(path);
         let mut cache = self.cache.write();
@@ -1395,13 +1069,7 @@ impl FileDocumentCache {
         }
     }
 
-    /// Release one pin taken by [`pin`](Self::pin). A no-op if `path` isn't
-    /// cached (an entry can never be dropped out from under a live pin now —
-    /// [`invalidate`](Self::invalidate) and [`invalidate_document`](Self::invalidate_document)
-    /// both refuse on a pinned entry rather than removing it — but calling
-    /// `unpin` on a path that was never cached, or whose pin count already
-    /// unwound to zero, stays a harmless no-op rather than an error) or
-    /// `session` holds no pin on it.
+    /// Release one pin taken by [`pin`](Self::pin).
     pub fn unpin(&self, path: &str, session: u64) {
         let ctx_id = file_context_id(path);
         let mut cache = self.cache.write();
@@ -1503,17 +1171,10 @@ mod tests {
     use std::path::{Path, PathBuf};
     use tokio::sync::Notify;
 
-    /// A fresh temporary `KernelDb` for tests — `FileDocumentCache` requires
-    /// one to back its durable swap-file marker (docs/file-buffers.md).
-    /// Factored out so `tmp_cache` (and anything else that needs its own
-    /// handle) doesn't repeat the construction.
     fn tmp_db() -> Arc<Mutex<KernelDb>> {
         Arc::new(Mutex::new(KernelDb::temporary().unwrap()))
     }
 
-    /// Build a cache over a MemoryBackend mounted at /tmp, backed by a fresh
-    /// temporary KernelDb for swap markers. Its block store is in-memory;
-    /// tests that need persisted document rows construct one explicitly.
     async fn tmp_cache() -> (Arc<MountTable>, FileDocumentCache) {
         let blocks = shared_block_store(PrincipalId::system());
         let vfs = Arc::new(MountTable::new());
@@ -1904,17 +1565,6 @@ mod tests {
         assert_eq!(cache.try_read_content("/tmp/r.kai").await.unwrap(), "改善 v2 …");
     }
 
-    /// `get_or_load_with_content`'s cold-cache fallback must discriminate
-    /// `create_document_with_block`'s error the same way `try_get_or_load` does:
-    /// `DocumentAlreadyExists` is the benign "doc already in the store"
-    /// case, but a persisted row that diverges (different `doc_kind`,
-    /// `workspace_id`, or `path` than the one being created) is
-    /// `BlockStoreError::DocumentDiverged` — a real backend failure that
-    /// must propagate, not be swallowed into "replace the existing block".
-    /// Swallowing it would run `block_snapshots`/`edit_text` against a
-    /// document that was never actually created in memory, masking the
-    /// divergence behind a misleading "document not found"/"has no blocks"
-    /// message.
     #[tokio::test]
     async fn create_or_replace_propagates_diverged_document_on_cold_cache() {
         use crate::block_store::{shared_block_store_with_db, BlockStoreError};
@@ -2008,14 +1658,6 @@ mod tests {
         assert_eq!(cache.try_read_content("/tmp/g.txt").await.unwrap(), "local-edit");
     }
 
-    /// A clean entry must stop serving once its path is gone.
-    ///
-    /// These mutations go straight through the VFS, touching no cache call:
-    /// that is how a deleted path arrives from a writer the cache never sees
-    /// (`rm` in a subprocess, another process on the host, `kj rc rm`). The
-    /// cache's own recheck against disk has to catch it, or the shared
-    /// document keeps serving text for a name that no longer exists
-    /// (`docs/issues.md`, "2.2 File Caching").
     #[tokio::test]
     async fn a_deleted_path_stops_serving_its_cached_text() {
         let (vfs, cache) = tmp_cache().await;
@@ -2368,22 +2010,6 @@ mod tests {
         );
     }
 
-    /// Regression (F1 / stale-reload): when a clean cache entry's file has a
-    /// greater generation on disk, `try_get_or_load` enters the stale-reload
-    /// path and calls `reload_block_from_disk`. If the block store fails at that
-    /// point (e.g. the kernel document was deleted), the error MUST propagate as
-    /// `CacheReadError::Backend` — not be swallowed as `NotCached`.
-    ///
-    /// The old code blanket-converted every reload error to `NotCached`, which
-    /// caused callers like `mount_backend::append` to fall through to
-    /// `String::new()` as the prior content and overwrite the file with just
-    /// the suffix — silent data wipe.
-    ///
-    /// Setup: write a file through the cache (clean entry with a known
-    /// generation), then bump the disk generation past `loaded_generation` with
-    /// an external write so the entry is seen as stale, then delete the kernel
-    /// document so `block_snapshots` inside `reload_block_from_disk` returns an
-    /// error.
     #[tokio::test]
     async fn stale_reload_backend_error_is_not_swallowed_as_not_cached() {
         let (vfs, cache) = tmp_cache().await;
@@ -2427,11 +2053,6 @@ mod tests {
         );
     }
 
-    /// A document already exists in the block store with stale content while
-    /// disk holds something newer. A cold cache (post-restart) must serve the
-    /// DISK content, not the pre-existing document — the case the old `Err(_)`
-    /// arm got backward, discarding the freshly-read disk text and serving the
-    /// stale block instead. See docs/file-buffers.md.
     #[tokio::test]
     async fn stale_document_reconciles_with_newer_disk_on_cold_cache() {
         let (vfs, cache) = tmp_cache().await;
@@ -2488,9 +2109,6 @@ mod tests {
         assert_eq!(cache.try_read_content("/tmp/incident2.md").await.unwrap(), "v3");
     }
 
-    /// A dirty buffer is unsaved work and must still be served as-is (rule 2,
-    /// `docs/file-buffers.md`) — but the fact that disk moved under it must
-    /// not be thrown away, since the W12 `:w` guard needs it.
     #[tokio::test]
     async fn dirty_entry_still_served_but_disk_change_is_recorded() {
         let (vfs, cache) = tmp_cache().await;
@@ -2522,12 +2140,6 @@ mod tests {
         );
     }
 
-    /// `docs/file-buffers.md` rule 2: a dirty (unsaved) buffer is a swap file
-    /// and must survive a kernel restart. `mark_dirty` records a durable
-    /// `dirty_file_buffers` row; on a cold cache, `try_get_or_load`'s
-    /// `DocumentAlreadyExists` arm consults that row *before* reconciling —
-    /// a row present means "swap, not stale mirror," and the block is served
-    /// as-is instead of being overwritten with disk content.
     #[tokio::test]
     async fn unsaved_edits_survive_a_cold_cache_as_a_recovered_swap() {
         let (vfs, cache) = tmp_cache().await;
@@ -2648,8 +2260,6 @@ mod tests {
         );
     }
 
-    /// `flush_one` must refuse an unacknowledged recovered swap (rule 4,
-    /// docs/file-buffers.md) and succeed once `acknowledge_swap` clears it.
     #[tokio::test]
     async fn flush_one_refuses_an_unacknowledged_swap_then_succeeds_after_ack() {
         let (vfs, cache) = tmp_cache().await;
@@ -2694,15 +2304,6 @@ mod tests {
         );
     }
 
-    /// B3 regression (`docs/audits/2026-08-20-editor-fileio.md`, `docs/issues.md`
-    /// "Tech-debt audits, 2026-08-20"): a write onto a recovered, unacknowledged
-    /// swap used to clobber the swap's content via `create_or_replace` *before*
-    /// `flush_one`'s `UnacknowledgedSwap` refusal ever ran — so the recovered
-    /// work was destroyed and only then reported as an error, and the
-    /// `dirty_file_buffers` row was left advertising a swap whose content was
-    /// already gone. `create_or_replace` must refuse before mutating, so the
-    /// swap survives intact for `kj swap ack`/`discard` to act on. Falsify by
-    /// removing `create_or_replace`'s `swap_recovered` check.
     #[tokio::test]
     async fn create_or_replace_refuses_on_a_recovered_swap_without_mutating_it() {
         let (vfs, cache) = tmp_cache().await;
@@ -2763,22 +2364,6 @@ mod tests {
         );
     }
 
-    /// BUG 2 regression (kaibo review of `d45e0484`/`4369bd77`/`f02f3688`):
-    /// the sibling test above only exercises `create_or_replace`'s *warm*
-    /// path, which checks `entry.swap_recovered` on an already-cached entry.
-    /// On a genuinely cold cache — no entry at all, e.g. right after a kernel
-    /// restart — `create_or_replace` falls through to
-    /// `get_or_load_with_content`, which hits `DocumentAlreadyExists` and
-    /// replaces the block's content via `edit_text` with no swap check at
-    /// all, discarding the recovered work before the caller ever sees an
-    /// error. Uses a *second* `FileDocumentCache` over the same
-    /// `block_store`/`db` (not `invalidate`, which only drops the first
-    /// cache's in-memory entry but leaves the reader's own map warm from the
-    /// read a moment earlier) so this cache instance has genuinely never
-    /// seen the path — `create_or_replace`/`write_all` runs with no prior
-    /// read of any kind. Falsify by removing the swap check this test drives
-    /// into `create_or_replace`'s cold path (or by only checking it in the
-    /// warm-entry branch, as the code did before this fix).
     #[tokio::test]
     async fn create_or_replace_refuses_a_recovered_swap_on_a_cold_cache_with_no_prior_read() {
         let blocks = shared_block_store(PrincipalId::system());
@@ -2843,9 +2428,6 @@ mod tests {
         );
     }
 
-    /// The W12 guard (`docs/file-buffers.md` rule 3, slice 3): a plain flush
-    /// refuses once disk has moved under the buffer, and `force` (`:w!`)
-    /// overrides it.
     #[tokio::test]
     async fn flush_one_guarded_refuses_when_disk_moved_then_force_overrides() {
         let (vfs, cache) = tmp_cache().await;
@@ -2964,14 +2546,8 @@ mod tests {
         );
     }
 
-    // ── P1: an evicted buffer must not make `:w` report success and write
-    // nothing (docs/issues.md "Tech-debt audits, 2026-08-20";
-    // docs/audits/2026-08-20-editor-fileio.md "BUGS B2") ─────────────────────
+    // Pinning and eviction
 
-    /// Baseline case: `mark_dirty`/`flush_one` on a path that was never
-    /// loaded at all must fail loud, not silently succeed. Before the fix
-    /// both returned `Ok(())` with no `dirty_file_buffers` row and no disk
-    /// write.
     #[tokio::test]
     async fn mark_dirty_and_flush_one_refuse_a_never_loaded_path() {
         let (_vfs, cache) = tmp_cache().await;
@@ -2994,12 +2570,6 @@ mod tests {
         );
     }
 
-    /// The actual P1 scenario, reproduced through the real eviction path
-    /// (`evict_if_needed`, the same LRU sweep every MCP read/kaish `cat`
-    /// drives via `try_get_or_load`'s cache-miss insert) rather than a
-    /// hand-rolled removal: shrink the cap so two more clean reads evict the
-    /// target, then confirm `mark_dirty`/`flush_one` on the now-evicted path
-    /// fail loud instead of quietly doing nothing.
     #[tokio::test]
     async fn mark_dirty_and_flush_one_refuse_after_real_eviction() {
         let (vfs, mut cache) = tmp_cache().await;
@@ -3054,10 +2624,6 @@ mod tests {
         );
     }
 
-    /// `pin` protects a clean entry from eviction even under cache pressure
-    /// that would otherwise drop it (cap=1); `unpin` releases that
-    /// protection so ordinary LRU resumes. This is the fix editor sessions
-    /// use (`Kernel::editor_open_as`/`editor_quit`) to close the P1 hole.
     #[tokio::test]
     async fn pin_protects_a_clean_entry_from_eviction_then_unpin_releases_it() {
         let (vfs, mut cache) = tmp_cache().await;
@@ -3101,12 +2667,6 @@ mod tests {
         );
     }
 
-    /// C (`docs/audits/2026-08-20-editor-fileio.md`, `docs/issues.md`
-    /// "Tech-debt audits, 2026-08-20"): `pin` only ever protected
-    /// `evict_if_needed` — `invalidate`/`invalidate_document` dropped a
-    /// pinned entry outright regardless, a different race from the eviction
-    /// bug the pin was built for. Both must now refuse instead. Falsify by
-    /// reverting the pin check in `invalidate`.
     #[tokio::test]
     async fn invalidate_and_invalidate_document_refuse_a_pinned_entry() {
         let (vfs, cache) = tmp_cache().await;

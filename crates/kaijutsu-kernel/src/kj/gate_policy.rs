@@ -1,75 +1,16 @@
-//! The gate policy evaluator: one function composes every layer of gate
-//! rules into a per-statement verdict, and both gate pinch points consult
-//! it — broker PreCall ([`evaluate_planned`]) and `run_gate` ([`evaluate`]).
-//! Nothing else grows a checker. `docs/gate-policy-tuning.md` is canonical.
+//! Gate policy evaluator used by broker PreCall ([`evaluate_planned`]) and `run_gate` ([`evaluate`]).
 //!
-//! Layers, top wins:
+//! Layers (top wins):
+//! 1. User rules (`approval_rules` digest-keyed, then `approval_rule_families` family-keyed).
+//! 2. Performer config in `/config/kernel/gate.toml`, narrowest first:
+//!    `[character.<name>]`, `[root]` (if root), `[rc.<dir>]`.
+//! 3. Global config (`[global]` in `gate.toml`).
+//! 4. Builtin (`Effect::Read`, `kj ledger`, `kj ... --help`, or senpai-edge / MCP-hub exemptions).
+//! 5. Uncovered tier (`uncovered = "allow"` in `gate.toml`, else `ask`).
 //!
-//! 1. **User rules** — `approval_rules`, digest-keyed, learned from a human
-//!    answer. A human decision outranks everything shipped or configured.
-//!    Beneath them in the same layer, **family rules** —
-//!    `approval_rule_families`, keyed on a command family (`kj handoff
-//!    note`, `git push`), learned with `kj ledger allow --remember
-//!    <scope> --family`. The exact statement beats the family. A rule of
-//!    scope `character` matches the actor it was learned from, wherever
-//!    it performs; its allow covers a `kj` command only under the
-//!    character condition ([`serves_character`]).
-//! 2. **Performer config** — in `/config/kernel/gate.toml`, for the
-//!    calling context's performer, narrowest first: `[character.<name>]`
-//!    for the performer, `[root]` when a root character performs it, then
-//!    `[rc.<dir>]` for the performer's rc directory. A context with no
-//!    performer reads none of them.
-//! 3. **Global config** — `[global]` in the same file.
-//! 4. **Builtin** — the verb's declared effect: a `kj` call that classifies
-//!    as [`Effect::Read`](super::effect::Effect::Read), any `kj ledger`
-//!    call, or a `kj … --help` invocation, under the six structural
-//!    conditions `kj/readonly.rs` states (a redirect, a background flag, a
-//!    heredoc or a substituted argument refuses).
-//!
-//! **Keys** (layers 1's families, 2 and 3) are `kj <verb> [<subcommand>]`
-//! in canonical names, or `<command> [<first argument>]` for anything else,
-//! where the first argument counts only when it is not a flag. A more
-//! specific key wins inside a layer; at equal specificity deny beats ask
-//! beats allow. A `kj` key that names no live verb fails the load.
-//!
-//! **Verdicts.** `allow` skips every checker. `deny` refuses at broker
-//! PreCall and inside `run_gate`. `ask` is firm: no lower layer can allow
-//! the statement, and each stack's own ask machinery does the asking.
-//!
-//! **The uncovered tier.** `uncovered = "allow"` in a `gate.toml` section
-//! allows every statement no key covers, redirects and all — the sandbox
-//! posture, off unless the file says so. It is decided last, so an `ask`
-//! key stays firm, a `deny` key still denies, and a user rule still
-//! outranks it; what it catches is everything no list names. Its decisions
-//! read as `… uncovered tier allows …`, never as an allow-list hit, so a
-//! ledger row says which is in force. The `Ask` tier is the default and
-//! today's behavior.
-//!
-//! **Structural refusals veto allows.** An allow from a family rule, a
-//! config layer or the builtin layer covers a *key*, never arguments, so a redirect, a
-//! background flag, a heredoc or a non-plain argument drops the statement
-//! to `Uncovered` and it meets the pre_call hooks and the gate as usual. A deny
-//! or an ask fires regardless of structure. A command whose arguments the
-//! evaluator cannot read as plain text has no key at all and is
-//! `Uncovered`, which fails toward the default: ask — or toward the
-//! uncovered tier where a section sets one.
-//!
-//! Composition per program is the ledger's own [`AskCoverage`] rule: a Deny
-//! anywhere denies the whole submission, every statement must be Allow to
-//! auto-allow, anything else escalates. A submission is never partially
-//! applied.
-//!
-//! **Origin boundary.** Layers 2–4 classify a *planned command tree*, which
-//! a [`GateSpec`] carries for `Origin::ShellGate` and for a shell-shaped
-//! `Origin::Hook` ask, but not for `Origin::KjVerb`. A `KjVerb` ask meets
-//! the user-rule layer only and is otherwise `Uncovered`. The uncovered
-//! tier rides the config layers, so it reaches exactly what they reach: a
-//! `KjVerb` ask still asks.
-//!
-//! **The file fails loudly.** An unreadable or unparseable `gate.toml`
-//! refuses every shell submission that consults it, naming the file and the
-//! remedy (`kj config reset gate.toml`). An absent file is an empty layer:
-//! deleting it is a deliberate act the seed respects.
+//! Structural vetoes (redirects, background, heredocs, opaque args) block `Allow` (except
+//! `uncovered = "allow"`), while `Deny` and `Ask` fire regardless. Unreadable or invalid
+//! `gate.toml` fails closed; an absent file is an empty config.
 //!
 //! [`AskCoverage`]: approval_ledger::types::AskCoverage
 
@@ -106,12 +47,9 @@ pub(crate) enum Layer {
     /// `uncovered = "allow"` in `gate.toml` — the sandbox posture, naming
     /// the section that set it.
     UncoveredAllow(Section),
-    /// A judge allowed a statement no other layer covered.
+    /// Allowed by a judge/council when no other layer covered the statement.
     Judge { spec: String, council: bool },
-    /// A drift along the caller's senpai edge — to its senpai or to a context
-    /// that answers to it — or the archive of a direct kohai from the seat the
-    /// caller plays, that no key decided (`docs/contexts.md`, "Rotation,
-    /// handoffs, and archive").
+    /// Allowed along the caller's senpai edge (`docs/contexts.md`).
     SenpaiEdge,
 }
 
@@ -505,122 +443,70 @@ pub(crate) enum CouncilPoolWeights {
     Mass,
 }
 
-/// How the council's answer acts (`docs/council.md`, "Bumper mode").
+/// How the council's answer acts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum JudgeMode {
-    /// Allow runs the submission; anything else opens an ask. The default.
+    /// Allow runs the submission; anything else opens an ask.
     Gatekeeper,
-    /// Proceed runs the submission; anything else refuses it with guidance
-    /// and no ask, until the bump limit.
+    /// Proceed runs the submission; anything else bumps with guidance until `bump_limit`.
     Bumper,
-    /// Bumper with no ask but an escalation: a miss, a control-text hit,
-    /// or a program the council could not read bumps too, each saying why,
-    /// and there is no bump limit.
+    /// Bumper with no ask except escalation (including misses/control-text hits); no bump limit.
     BumpOnly,
 }
 
-/// The kind of case a council spec reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CouncilCase {
     Shell,
-    /// The program text a submission runs (`docs/council.md`, "Programs
-    /// are cases of their own").
     Program,
 }
 
-/// A spec the council holds: `name` is the stem of
-/// `/config/kernel/council/<name>.json`.
+/// Council spec loaded from `/config/kernel/council/<name>.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CouncilSpec {
     pub(crate) name: String,
     pub(crate) case: CouncilCase,
-    /// Council contexts this spec's decisions read after `[council]
-    /// contexts`, such as a code context for program decisions. Empty by
-    /// default.
     pub(crate) contexts: Vec<String>,
-    /// This spec's own `require_agree`, overriding `[council]
-    /// require_agree` when set.
     pub(crate) require_agree: Option<bool>,
 }
 
-/// The cut a spec's pooled answer must clear. The council server's identity
-/// is recorded with each decision but does not select a threshold.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CouncilThreshold {
     pub(crate) spec: String,
-    /// Pooled p(allow) at or above which the council may allow.
     pub(crate) allow_at: f64,
-    /// Each read's verdict mass, a log probability, at or above which the
-    /// read counts.
     pub(crate) mass_floor: f64,
 }
 
-/// The `[council]` section with its specs and thresholds.
+/// `[council]` section with its specs and thresholds.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CouncilConfig {
-    /// The council server decisions go to: the address of the backend of a
-    /// context's `gate` slot, or of a judge shadow's `model` slot for a judge
-    /// read. gate.toml names none, so a config
-    /// it loads holds an empty address until the gate routes it to a slot
-    /// ([`crate::council::gate::seat_route`]); a config never reaches a
-    /// server unrouted.
+    /// Routed from the context's `gate` slot (or judge shadow's `model` slot) at decision time.
     pub(crate) server: String,
-    /// The served model the server's decisions run on, by its `model` or an
-    /// alias: the slot's model. Empty-address configs hold `None`.
     pub(crate) model: Option<String>,
     pub(crate) contexts: Vec<String>,
     pub(crate) pool_method: CouncilPoolMethod,
     pub(crate) pool_weights: CouncilPoolWeights,
-    /// Bounds a whole decision: preparing the server and the decision call.
     pub(crate) deadline_ms: u64,
     pub(crate) require_agree: bool,
-    /// `[council] reviewer_contexts`: compose `council-<character>` contexts along the
-    /// reviewer chain (`docs/council.md`, "Council contexts are kaijutsu
-    /// contexts"). Off by default.
     pub(crate) reviewer_contexts: bool,
-    /// `[council] house_rules`: each decision also reads the house rules of
-    /// the proposing seat's workspace, from its `AGENTS.md` when one is
-    /// found (`docs/council.md`, "House rules"). Off by default.
     pub(crate) house_rules: bool,
-    /// `[council] house_rules_tokens`: the budget for the house rules,
-    /// estimated at four bytes a token.
     pub(crate) house_rules_tokens: u64,
-    /// `[council] mode`: gatekeeper (default) or bumper.
     pub(crate) mode: JudgeMode,
-    /// `[council] bump_limit`: in bumper mode, the bumps one submission gets
-    /// before the next would-be bump is an ordinary ask.
     pub(crate) bump_limit: Option<u64>,
-    /// `[council] escalate`: in a bumper mode, the would-be bump that makes
-    /// `bumps` in a row for one seat within `minutes` is an ordinary ask to
-    /// the seat's reviewer. Off when unset.
     pub(crate) escalate: Option<JudgeEscalate>,
     pub(crate) specs: Vec<CouncilSpec>,
     pub(crate) thresholds: Vec<CouncilThreshold>,
-    /// `judge = "<character>"` in a council block of the seat's performer:
-    /// the character that performs each seat's judge shadow
-    /// (`docs/council.md`, "Shadow context"). `None` runs the council with
-    /// no judge.
+    /// `judge = "<character>"` performing each seat's judge shadow.
     pub(crate) judge: Option<String>,
 }
 
-/// `[guardian]`: how a chat model on a context's `gate` slot judges the
-/// submissions the static rules escalate (`docs/approval-identity.md`,
-/// "The guardian"). Every key has a default, so a file may enable the
-/// guardian with a section switch alone.
+/// `[guardian]` settings (`docs/approval-identity.md`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GuardianConfig {
-    /// Bounds the guardian's one model call.
     pub(crate) deadline_ms: u64,
-    /// The budget for the context's transcript tail, estimated at four
-    /// bytes a token.
     pub(crate) transcript_tokens: u64,
-    /// The budget for the workspace's `AGENTS.md`, estimated the same way. A
-    /// file past it is a miss: the judge reads every rule or does not judge.
+    /// Budget for workspace `AGENTS.md` (4 bytes/token). Exceeding it skips judging.
     pub(crate) house_rules_tokens: u64,
-    /// The decisions judge allows when p(allow) reaches this, in (0, 1].
     pub(crate) allow_at: f64,
-    /// Attach the operational-weather `vibe` question on decisions judge calls
-    /// and `council` generations. On by default.
     pub(crate) vibe: bool,
 }
 
@@ -849,19 +735,10 @@ struct TierToml {
     guardian: Option<GuardianSwitchToml>,
 }
 
-/// Why `gate.toml` could not be used. Every variant refuses the
-/// submission that met it; the message names the file and the remedy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum GateConfigError {
-    /// The VFS could not read the file (not an absent file — that is an
-    /// empty config).
     Read(String),
-    /// The body is not the shape the example in `docs/gate-policy-tuning.md`
-    /// shows: bad TOML, an unknown section or verdict word, a key that
-    /// names no kj verb.
     Parse(String),
-    /// The character sheet could not be listed, so the sections that name
-    /// no character cannot be found. The file may be fine.
     Sheet(String),
 }
 
@@ -1519,20 +1396,10 @@ fn normalize_config_key(raw: &str) -> Result<String, String> {
     }
 }
 
-/// Read and parse `/config/kernel/gate.toml`. An absent file (or no
-/// `/config/kernel` mount) is the empty config; any other failure is an
-/// error the caller must refuse on.
+/// Read and parse `/config/kernel/gate.toml` (absent file -> empty config).
 ///
-/// A `[rc.<dir>]` naming no directory in the rc tree, or a
-/// `[character.<name>]` naming no character on the sheet, live or retired,
-/// applies to nobody. It is listed by `kj ledger rules` and logged as a
-/// warning when the set of such sections differs from the previous load's
-/// ([`warn_nobody`]), never a failed load: a failed load refuses every
-/// gated statement, including the one that would fix it. Finding them
-/// needs the rc tree and the sheet, which is why it lives here and not in
-/// [`GateConfig::parse`], a pure shape check over the text. An rc tree that
-/// cannot be listed skips the check for `[rc.*]` with a warning; a sheet
-/// that cannot be read refuses, as [`GateConfigError::Sheet`].
+/// Unused `[rc.<dir>]` / `[character.<name>]` sections are recorded in `applies_to_nobody`
+/// and logged once per change via `warn_nobody`, rather than failing the load.
 pub(crate) async fn load_config(vfs: &MountTable, db: &parking_lot::Mutex<KernelDb>) -> GateConfigLoad {
     use crate::vfs::{VfsError, VfsOps};
     let path = kaijutsu_types::paths::config_path(GATE_CONFIG_FILE);
@@ -1640,14 +1507,8 @@ impl Layers<'_> {
     }
 }
 
-/// The council a context's gate decisions read: the one its performer's
-/// layers compose ([`GateConfig::council_for`]), except that the console,
-/// the context a sheet's `console_ctx` names, and a person's root console,
-/// the context a sheet's `root_ctx` names, are never under a council,
-/// whatever their performer's layers say: the root is where the person goes
-/// when the council is failing (`docs/council.md`, "Council v2 seats"). The
-/// gate's consult, the ask's council flag, seat planning and the judge
-/// shadow all read it. `Err` is a fault reading the console pointers.
+/// Council for a context's gate decisions. Consoles and root consoles are excluded
+/// so a root console remains reachable when the council is failing.
 pub(crate) fn council_for_context(
     db: &KernelDb,
     config: &GateConfig,
@@ -2062,16 +1923,9 @@ fn wraps_kj(cmd: &PlannedCommand) -> bool {
 
 /// Whether a `character` allow rule may cover `cmd` for `caller`'s actor.
 ///
-/// A host command spelled `kj` or `kjc` fails. Any other command that is
-/// not the `kj` builtin passes: the gate reads no context target in it. A `kj` call the builtin layer allows passes, since it only reads.
-/// `kj drive`, `kj interrupt` and `kj context archive` pass only when the
-/// actor holds the target's senpai, resolved as the verb resolves it;
-/// `kj context create --senpai <ctx>` passes only when the actor holds that
-/// context, and a bare `kj context create` passes, since its new context
-/// answers to the caller's own (`docs/senpai-kohai.md`, "Decided after the
-/// docs pass"). Every other `kj` call fails, as does one with an argument
-/// that is not a literal word (an expansion could name another target, or a
-/// flag) or whose target does not resolve.
+/// Covers non-`kj` commands (except `kj`/`kjc` binaries), builtin-allowed `kj` reads,
+/// `kj drive`/`interrupt`/`context archive` when the actor holds the target's senpai,
+/// `kj context create --senpai <ctx>` when the actor holds `<ctx>`, and bare `kj context create`.
 pub(crate) fn serves_character(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller) -> bool {
     if spells_kj(cmd) {
         return false;
@@ -2101,20 +1955,6 @@ pub(crate) fn serves_character(db: &KernelDb, cmd: &PlannedCommand, caller: &Rul
     }
 }
 
-/// Whether `cmd` drifts along an edge that needs no ask
-/// (`docs/senpai-kohai.md`, "Reports and drift"):
-///
-/// - `kj drift push` from a context to its senpai, or from a context to one
-///   that answers to it, with one exception: a push up from a fork (a context of
-///   the same character as its senpai) whose `created_by` is not that
-///   character keeps the gate. `kj drift push .senpai` is that push: the
-///   target resolves through the same context references the verb reads.
-///
-/// The edge is the context character's `senpai_ctx`. Every argument must be a
-/// literal word, and the command plain (no redirect, background flag or
-/// heredoc), since the decision reads the target out of the arguments. `None`
-/// for anything else; the verb itself still refuses a target that is not
-/// live.
 fn redirects_ok(cmd: &PlannedCommand, ignore_inert_redirects: bool) -> bool {
     if ignore_inert_redirects {
         cmd.redirects.iter().all(is_inert_redirect)
@@ -2123,6 +1963,7 @@ fn redirects_ok(cmd: &PlannedCommand, ignore_inert_redirects: bool) -> bool {
     }
 }
 
+/// Allow `kj drift push` along the caller's senpai edge (except forks made by another character).
 fn senpai_edge_drift(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, ignore_inert: bool) -> Option<Decision> {
     if cmd.name != "kj" || !redirects_ok(cmd, ignore_inert) || cmd.background || !cmd.heredocs.is_empty() {
         return None;
@@ -2174,17 +2015,7 @@ fn senpai_edge_drift(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, i
     }
 }
 
-/// Whether `cmd` archives a direct kohai from the live seat the caller plays,
-/// which needs no Operator (`docs/contexts.md`, "Rotation, handoffs, and
-/// archive"): `kj context archive <ctx>`, resolved as the verb resolves it,
-/// where [`KernelDb::may_archive_direct_kohai`] holds. That predicate follows
-/// the direct senpai edge, never fork provenance, and refuses a console or a
-/// shadow. `--children` selects its targets by fork provenance and archives a
-/// set of them, so it is not read here. Every argument must be a literal word
-/// and the command plain (no redirect, background flag or heredoc), since the
-/// decision reads the target out of the arguments. `None` for anything else;
-/// the verb still refuses a target it may not archive, and the archive of a
-/// console still always asks.
+/// Archive of a direct kohai from the live seat the caller plays (`docs/contexts.md`).
 fn senpai_edge_archive(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, ignore_inert: bool) -> Option<Decision> {
     if cmd.name != "kj" || !redirects_ok(cmd, ignore_inert) || cmd.background || !cmd.heredocs.is_empty() {
         return None;
@@ -2512,29 +2343,9 @@ fn builtin_key(cmd: &PlannedCommand) -> Option<String> {
     Some(key)
 }
 
-/// Whether `cmd` is one of the acts that always ask (`docs/character.md`,
-/// "Gate"), and the ask it raises: `kj context archive` whose target is a
-/// console (a context a sheet's `console_ctx` names), or with `--children`
-/// whose children include one; `kj context demote` whose next step archives
-/// a console; `kj character set <name> --no-root`; and `kj character retire
-/// <name>` when `<name>` is a person or performs a live console.
-/// [`evaluate`] decides the ask over every layer but a deny, so an allow key,
-/// a learned rule, the uncovered tier and the council do not skip it. The
-/// target is resolved as the verb resolves it. Each verb with an argument
-/// that is not a literal word, or with `--`, asks, and so does a read that
-/// fails: the gate cannot tell that it is not one of the acts.
-///
-/// `None` for anything else: a target that does not resolve, which the verb
-/// refuses, and a caller the verb refuses whatever the answer, so no ask
-/// offers a reviewer a command that cannot run. That caller is one who is
-/// not a live person, for `--no-root` and a person's retirement; one
-/// [`KernelDb::console_archive_refusal`] refuses, for a console's archive or
-/// demote; and one who is not the console's live person, for the retirement
-/// of a character that performs any live person's console
-/// (`retire_refusal` in `kj/character.rs`). `kj context archive --children`
-/// archives the children in order and stops at the first it may not archive,
-/// so its ask names the consoles before the first console the caller may
-/// not archive, and there is none when no console comes before it.
+/// Acts that always ask (`docs/character.md`): archiving/demoting a console,
+/// `kj character set --no-root`, and retiring a person or console performer.
+/// Returns `None` when the target doesn't resolve or the caller would be refused anyway.
 fn always_asks(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller) -> Option<Decision> {
     use kaish_types::plan::PlannedValue;
     if cmd.name != "kj" {
@@ -2702,17 +2513,8 @@ fn always_asks(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller) -> Opti
     }
 }
 
-/// Whether `cmd` creates a context under the caller's own MCP hub, which
-/// needs no ask (`docs/senpai-kohai.md`, "MCP sessions"): `kj context create
-/// <character> --parent <hub>`, where `--parent` resolves, as the verb
-/// resolves it, to the `mcp_hub_ctx` of the caller's lineage root, and the
-/// senpai the create sets (`--senpai`, else the caller's own context) is
-/// that root's console, `root_ctx`: an MCP session answers to the person's
-/// root console. A context whose parent is an MCP hub is an MCP session, and
-/// creating one runs no turn. Every argument must be a literal word and the command plain (no
-/// redirect, background flag or heredoc), since the decision reads the
-/// parent out of the arguments. `None` for anything else, including a
-/// caller whose lineage has no live root or whose root has no hub.
+/// Allow `kj context create <char> --parent <hub>` under the caller's lineage-root MCP hub
+/// when its senpai is that root's console.
 fn mcp_session_create(db: &KernelDb, cmd: &PlannedCommand, caller: &RuleCaller, ignore_inert: bool) -> Option<Decision> {
     if cmd.name != "kj" || !redirects_ok(cmd, ignore_inert) || cmd.background || !cmd.heredocs.is_empty() {
         return None;
@@ -2943,17 +2745,6 @@ mod tests {
         assert_eq!(e.verdict(), AskVerdict::Escalate);
     }
 
-    /// The archive exception on the senpai edge: from the live seat it plays,
-    /// an actor may archive a direct kohai without Operator
-    /// (`docs/contexts.md`, "Rotation, handoffs, and archive"), so a plain
-    /// shell command with one literal target allows there instead of asking.
-    /// The edge is the target's senpai, never where it was forked from; a
-    /// shadow, a console, a grandchild and `--children` get no edge allow; and
-    /// a key or an ask still decides above it.
-    ///
-    /// Falsified by following `forked_from` as the edge, by reading
-    /// `--children` as a single target, by allowing a shadow or a console, or
-    /// by letting the edge outrank an ask or a key.
     #[tokio::test]
     async fn archive_of_a_direct_kohai_allows_along_the_senpai_edge() {
         use crate::kj::test_helpers::{register_context, test_dispatcher, test_reviewer_principal};
@@ -3035,12 +2826,6 @@ mod tests {
         );
     }
 
-    /// The argv alone allows no create: the MCP session rule reads the
-    /// parent against the caller's MCP hub, which needs the database
-    /// ([`mcp_session_create`]; `kj/gate.rs` tests it through the gate), so
-    /// the planned layers alone leave every create uncovered.
-    ///
-    /// Falsified by an argv-only arm in `builtin_key` keyed on `--parent`.
     #[test]
     fn the_planned_layers_allow_no_context_create_by_its_argv() {
         for source in [
@@ -3067,13 +2852,6 @@ mod tests {
         assert_eq!(e.per_statement[0], PolicyVerdict::Uncovered);
     }
 
-    /// A config allow that cannot cover a command leaves the builtin layer
-    /// to decide it: allowing `kj context create` must not make
-    /// `kj context create --help` ask when no config names it. A config ask or
-    /// deny still decides first.
-    ///
-    /// Falsified by returning uncovered from a config allow that fails
-    /// the structural check, skipping the builtin layer.
     #[test]
     fn a_config_allow_does_not_take_help_away() {
         let cfg = config("[global]\nallow = [\"kj context create\"]\n[rc.banto]\nallow = [\"kj context create\"]\n");
@@ -3439,15 +3217,6 @@ deny = ["kj context create"]
         ));
     }
 
-    /// Each later layer reads over the earlier: `[global]`, then
-    /// `[rc.<dir>]`, then `[root]` for a root performer, then
-    /// `[character.<name>]`: the narrowest section decides. The first table
-    /// with a verdict for a command's keys decides; a later section with no
-    /// verdict for the key leaves the earlier one's.
-    ///
-    /// Falsified by walking the performer's sections earliest first, by
-    /// putting `[root]` after the character, or by leaving any of the three
-    /// out.
     #[test]
     fn each_later_layer_reads_over_the_earlier_ones() {
         let cfg = config(
@@ -3490,12 +3259,6 @@ deny = ["kj context create"]
         assert_eq!(layer(first_verdict_for("wc x", &cfg, Some(&undirected))), (Layer::Config(Section::Global), "ask"));
     }
 
-    /// An allow a redirect (or any structural condition) vetoes decides
-    /// nothing for its table, so the walk goes on to the earlier tables: a
-    /// deny in `[global]` still fires under a vetoed `[rc.coder]` allow,
-    /// including when the rc section also sets `uncovered = "allow"`.
-    ///
-    /// Falsified by `break`ing the walk on a vetoed allow.
     #[test]
     fn a_vetoed_allow_leaves_an_earlier_layers_deny_standing() {
         let cfg = config(
@@ -3523,12 +3286,6 @@ deny = ["kj context create"]
         assert_eq!(builtin_key_of(&first_verdict("kj context create --help", &cfg, Some("coder"))), "kj context --help");
     }
 
-    /// Inside one table the more specific key's allow, once vetoed, leaves
-    /// the same table's less specific deny standing: `lookup` reports every
-    /// candidate key's verdict, most specific first, so the walk can pass a
-    /// vetoed allow to the next key.
-    ///
-    /// Falsified by a `lookup` that returns only the first key that hits.
     #[test]
     fn a_vetoed_allow_leaves_the_same_tables_less_specific_deny_standing() {
         let cfg = config("[global]\nallow = [\"git push\"]\ndeny = [\"git\"]\n");
@@ -4065,16 +3822,6 @@ uncovered = "allow"
         }
     }
 
-    /// A section naming no rc directory or character applies to nobody. It
-    /// loads, so the fix can run, and the load lists it. A retired
-    /// character is still on the sheet, and `lib` is not a directory a
-    /// character runs. The warning is logged when the set of such sections
-    /// differs from the last load's, so a steady state logs once: every
-    /// shell submission loads the file two or three times.
-    ///
-    /// Falsified by failing the load on such a section, by not finding it,
-    /// by warning at every load, or by never warning again once the set
-    /// changes.
     #[tokio::test]
     async fn a_section_that_applies_to_nobody_loads_is_listed_and_warns_when_the_set_changes() {
         let (vfs, _rc, config) = rc_tree(&["coder", "director", "lib"]).await;
@@ -4515,15 +4262,6 @@ enabled = false
         assert!(cfg.council_for(None).is_none());
     }
 
-    /// A council block reads over the blocks before it key by key, as the
-    /// type's block read over `[council]`: `enabled` is the last block's, and
-    /// `contexts` and `judge` are the last stated. So a character keeps its
-    /// directory's judge and contexts unless it states its own, the
-    /// character reads over `[root]`, and a later `enabled = false` turns
-    /// the council off.
-    ///
-    /// Falsified by letting a block replace the whole council, by reading
-    /// the blocks earliest-last, or by letting an earlier `enabled` stand.
     #[test]
     fn a_later_council_block_reads_over_an_earlier_one_key_by_key() {
         let cfg = config(&format!(
@@ -4810,10 +4548,7 @@ enabled = true
         config(&council_with("mass_floor = -0.05", "mass_floor = 0"));
     }
 
-    /// A threshold names its spec alone: the council server's identity is
-    /// recorded with each decision but no longer selects a threshold. Amy,
-    /// 2026-10-05: "let's drop this pinning business against mk, we're not
-    /// that precise for this."
+    /// Thresholds are selected by spec name alone (council server identity is recorded, not matched).
     #[test]
     fn thresholds_are_found_by_spec_alone() {
         let cfg = config(COUNCIL_FULL);

@@ -1,16 +1,5 @@
-//! `Broker` — the one tool-call pipeline (§4.2, D-02).
-//!
-//! Responsibilities beyond §4.2 `call_tool`:
-//! - Subscribes to per-server `ServerNotification` streams and synthesizes
-//!   per-tool `ToolsChanged` diffs on `register`/`unregister` (D-35).
-//! - Coalesces Log/PromptsChanged bursts via `NotificationCoalescer` (§5.3,
-//!   D-39) and emits a single summary block on window close.
-//! - Routes every emitted notification into `BlockKind::Notification` blocks
-//!   in contexts whose binding allows the emitting instance.
-//! - Evaluates hooks at PreCall, PostCall, OnError, OnNotification, and
-//!   ListTools.
-//! - Persists per-context `ContextToolBinding`s and tracks resource
-//!   subscriptions, re-reading a resource into a context on `ResourceUpdated`.
+//! `Broker` — tool-call pipeline, notification routing, hook evaluation, and
+//! per-context tool bindings / resource subscriptions.
 
 use crate::runtime::context_shell::{ShellCwd, ShellIdentity, ShellPolicy};
 use crate::runtime::embedded_kaish::EmbeddedKaish;
@@ -39,11 +28,8 @@ use super::types::{
 };
 use crate::block_store::{DbHandle, SharedBlockStore};
 
-/// Coerce a candidate visible tool name into the alphabet Anthropic accepts
-/// for `tools[].custom.name`: `^[a-zA-Z0-9_-]{1,128}$`. Replaces any other
-/// character with `_` and truncates to 128 chars. Anthropic is the strictest
-/// of our providers — cleaning once here keeps the broker's `name_map` the
-/// canonical visible-name table without per-provider rewriting.
+/// Coerce a visible tool name to Anthropic's `[a-zA-Z0-9_-]{1,128}` alphabet
+/// so `name_map` stays canonical across providers.
 fn clean_visible_tool_name(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -65,11 +51,7 @@ fn clean_visible_tool_name(raw: &str) -> String {
 /// Default notification channel capacity.
 const NOTIF_CAPACITY: usize = 256;
 
-/// Max `HookAction::Invoke` depth per tokio task (§4.3, D-29, D-47).
-/// The counter lives in a task-local `Cell<u32>`; `enter_hook_depth`
-/// increments on entry, a drop guard decrements on exit (surviving panic
-/// unwind). Recursion that would exceed this cap returns
-/// `McpError::HookRecursionLimit`.
+/// Max `HookAction::Invoke` depth per tokio task.
 pub(crate) const MAX_HOOK_DEPTH: u32 = 4;
 
 tokio::task_local! {
@@ -124,8 +106,7 @@ fn enter_hook_depth() -> McpResult<HookDepthGuard> {
     Ok(HookDepthGuard)
 }
 
-/// Flush-timer key. `uri` is `Some(...)` for `NotifKind::ResourceUpdated`
-/// (per-URI coalescing, D-40); `None` for Log / PromptsChanged.
+/// `uri` is `Some(...)` for `NotifKind::ResourceUpdated`; `None` for Log / PromptsChanged.
 type FlushKey = (InstanceId, NotifKind, Option<String>);
 
 #[derive(Clone)]
@@ -150,67 +131,32 @@ pub struct Broker {
     hooks: RwLock<HookTables>,
     coalescer: Arc<NotificationCoalescer>,
     notif_tx: broadcast::Sender<KernelNotification>,
-    /// Block store used to emit `BlockKind::Notification` blocks. Set via
-    /// `set_documents` at kernel bootstrap (D-37). `None` → emission is a
-    /// no-op, which keeps `Broker::new()` workable for tests that don't
-    /// care about notifications.
+    /// Block store for `BlockKind::Notification` blocks (`None` = no-op in tests).
     documents: RwLock<Option<SharedBlockStore>>,
-    /// Per-instance pump task that subscribes to
-    /// `server.notifications()` and fans events out to emission. Aborted
-    /// on `unregister`.
+    /// Per-instance notification pump task; aborted on `unregister`.
     pump_handles: Mutex<HashMap<InstanceId, JoinHandle<()>>>,
-    /// Per-(instance, kind) flush timers used to fire a single Coalesced
-    /// summary once a window closes (D-39).
+    /// Per-(instance, kind, uri) flush timers for coalesced summaries.
     flush_timers: Mutex<HashMap<FlushKey, JoinHandle<()>>>,
-    /// Last-seen tool list per instance, used to diff ToolsChanged into
-    /// per-tool ToolAdded/ToolRemoved emissions (D-35).
+    /// Last-seen tool list per instance, used to diff `ToolsChanged`.
     tool_snapshots: Mutex<HashMap<InstanceId, Vec<KernelTool>>>,
-    /// Tool lists of instances taken down by `unregister_for_restart`, kept
-    /// until the instance registers again so that registration can report
-    /// the difference instead of every tool as new.
+    /// Tool lists parked by `unregister_for_restart` so re-registration diffs against them.
     parked_snapshots: Mutex<HashMap<InstanceId, Vec<KernelTool>>>,
-    /// (D-44) Live resource subscriptions tied to `ContextToolBinding`.
-    /// `clear_binding` / `unregister` walk this table and call
-    /// `server.unsubscribe` on each matching entry.
+    /// Live resource subscriptions per context, unsubscribed on `clear_binding` / `unregister`.
     subscriptions: Mutex<HashMap<ContextId, HashSet<(InstanceId, String)>>>,
-    /// (D-43) Parent block id for each subscribed resource. Used
-    /// when `ResourceUpdated` fires: the re-read emits a child resource
-    /// block threaded under the initial read.
+    /// Parent block id for each subscribed resource, used to thread `ResourceUpdated` re-reads.
     resource_parents: Mutex<HashMap<(ContextId, InstanceId, String), BlockId>>,
-    /// (D-50) Named builtin hook registry. Admin RPC looks up hook
-    /// bodies by name so the wire never carries `Arc<dyn Hook>`. Frozen
-    /// after construction.
+    /// Builtin hook registry looked up by name (wire omits `Arc<dyn Hook>`).
     builtin_hooks: BuiltinHookRegistry,
-    /// (D-54) Kernel DB handle used to persist `ContextToolBinding`
-    /// across kernel restart. Set via `set_db` at kernel bootstrap (same
-    /// D-37 setter pattern as `documents`). `None` → persistence is a
-    /// no-op, which keeps `Broker::new()` workable for tests.
+    /// Kernel DB handle for persisting bindings and hooks (`None` = in-memory only).
     db: RwLock<Option<DbHandle>>,
-    /// Weak handle to the owning kernel — used to construct `EmbeddedKaish`
-    /// when firing `HookBody::Kaish`. `Weak` because `Kernel` owns this
-    /// `Broker` (`Arc<Broker>`); a strong ref would leak. Set via
-    /// `set_kernel` at bootstrap; `None` → kaish hooks return Unsupported.
+    /// Weak handle to owning kernel (`Weak` breaks `Kernel -> Broker -> Kernel` cycle).
     kernel: RwLock<Option<Weak<crate::Kernel>>>,
-    /// Weak handle to `KjDispatcher` so kaish hook bodies can register
-    /// the `kj` tool (which needs `Arc<KjDispatcher>`). Set via
-    /// `set_kj_dispatcher` at bootstrap; `None` → hook scripts run
-    /// without `kj` in their tool registry.
+    /// Weak handle to `KjDispatcher` so kaish hook bodies can register the `kj` tool.
     kj_dispatcher: RwLock<Option<Weak<crate::kj::KjDispatcher>>>,
-    /// Deny-by-default switch for *unbound* contexts at `call_tool`. A real
-    /// kernel engages this in `Kernel::new` (`engage_unbound_deny`), so a
-    /// context with no binding is refused. Bare `Broker::new()` unit tests —
-    /// which exercise the hook/policy/notification pipeline, not the capability
-    /// gate — leave it off so they need no per-test binding. A context that
-    /// *has* a binding is always enforced against it (an empty binding denies),
-    /// regardless of this flag.
+    /// Deny-by-default for unbound contexts at `call_tool` (engaged by `Kernel::new`).
     enforce_unbound_deny: std::sync::atomic::AtomicBool,
-    /// `(server name, error)` for every entry the most recent external-MCP
-    /// reconcile pass (boot or `kj mcp reload`) could not bring up —
-    /// `external_registry::reconcile_with_toml`'s write side. `None` before
-    /// the first reconcile ever runs. Exists so a configured-but-unstartable
-    /// server (wrong binary path, crashed handshake) is queryable via
-    /// `kj mcp list` instead of requiring a log grep — "loud, not silent"
-    /// extends to *after* the boot log has scrolled by.
+    /// `(server name, error)` from the most recent external-MCP reconcile pass;
+    /// `None` before the first reconcile. Queryable via `kj mcp list`.
     external_mcp_failures: RwLock<Option<Vec<(String, String)>>>,
 }
 
@@ -226,63 +172,30 @@ impl std::fmt::Debug for Broker {
     }
 }
 
-/// What [`Broker::run_permission_ask`] decided, distinguishing a real
-/// verdict from a broken control — see `docs/gate-resume.md`, "The refusal
-/// contract and approval execution". One
-/// producer, one consumer, both in this file.
+/// Outcome of [`Broker::run_permission_ask`], distinguishing a verdict from a broken control.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PermissionAskOutcome {
-    /// A durable ask is recorded and nobody has answered yet. Nothing ran,
-    /// and nothing is waiting — the call returns now and the action runs
-    /// when the answer lands. Distinct from `Denied` and `Unavailable`
-    /// because the three teach a model three different next moves. `ask`
-    /// is the durable row this outcome belongs to.
+    /// Durable ask recorded, waiting for an answer; nothing ran.
     Pending { reason: String, ask: Option<AskRef> },
-    /// The gate resolved `Allowed`. The call proceeds; it runs only while
-    /// each program file the council judged still holds the bytes it read.
+    /// Gate resolved `Allowed`; call runs while council-judged program files keep these hashes.
     Proceed { judged: Vec<crate::council::programs::JudgedFile> },
-    /// The gate resolved `Denied` — a real verdict. `reason` is
-    /// tracing/hook-visible prose, not shown to the model directly.
+    /// Gate resolved `Denied`.
     Denied { reason: String, ask: Option<AskRef> },
-    /// The gate resolved `Unavailable`, or no `KjDispatcher` was wired at
-    /// all. Both mean "the gate could not do its job" to a caller deciding
-    /// what to do next, so they collapse to one variant here; `reason`
-    /// keeps the specific flavor for tracing. `ask` is `None` when the
-    /// fault happened before anything durable existed (no dispatcher at
-    /// all).
+    /// Gate resolved `Unavailable` or no `KjDispatcher` was wired.
     Unavailable { reason: String, ask: Option<AskRef> },
 }
 
-/// What `run_kaish_hook` decided from one `HookBody::Kaish` run. Exit 0
-/// continues; exit 3, timeout 124, and runtime faults escalate through the
-/// same ledger ask as `HookAction::Ask`. Other nonzero exits deny. Owner
-/// cancellation is returned separately after cleanup.
+/// Decision from one `HookBody::Kaish` run (exit 0 continues; 3/124/fault escalate; other nonzero denies).
 enum KaishHookOutcome {
-    /// Exit 0. The phase continues.
     Continue,
-    /// A non-zero, non-3 exit. `reason` carries the exit code and stderr
-    /// tail — a real "no" from the body.
     Deny(String),
-    /// Exit 3, or the body could not run at all. `description` is the
-    /// stderr tail (exit 3) or the fault reason (couldn't run), fed to
-    /// `run_permission_ask` as the ask's description exactly like
-    /// `HookAction::Ask` does.
     Escalate(String),
 }
 
-/// kaish's per-call timeout surfaces as exit 124 (`TimeoutPolicy`), not as
-/// `Err`, so it is classified here with the other exit codes.
+/// kaish's per-call timeout exits 124 (`TimeoutPolicy`) rather than returning `Err`.
 const KAISH_TIMEOUT_EXIT: i64 = 124;
 
-/// Escape control characters in a hook body's stderr before it can reach a
-/// human as an ask description (`kj ledger`) or a denial reason — both are
-/// hook-body-controlled text that can otherwise carry ANSI escapes, CR, NUL,
-/// and the like straight into whatever terminal reads them. `\n` passes
-/// through unescaped: a stderr tail is legitimately multi-line, and a bare
-/// newline cannot reposition a cursor or hide prior output the way `\r` or an
-/// escape sequence can. Every other control character becomes its Rust debug
-/// escape, with ESC rendered as the visible `␛` (matching `kj block
-/// original`'s convention for showing bytes without replaying them).
+/// Escape control chars in hook stderr before showing to a human (`\n` passes through; ESC → `␛`).
 fn sanitize_control_chars(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -296,12 +209,7 @@ fn sanitize_control_chars(text: &str) -> String {
     out
 }
 
-/// Map a hook body's exit to an outcome: 0 continues; 3 escalates with the
-/// stderr tail as the ask description (`fallback` when stderr is empty);
-/// 124 — the body timed out — escalates, because a body that could not
-/// finish is a fault, not a verdict; any other non-zero exit denies. The tail
-/// is control-char-sanitized before it reaches any of the three outcomes —
-/// see [`sanitize_control_chars`].
+/// Map exit code: 0 continues, 3/124 escalate (sanitized stderr tail), others deny.
 fn classify_kaish_hook_exit(code: i64, stderr: &str, fallback: &str) -> KaishHookOutcome {
     let char_count = stderr.chars().count();
     let stderr_tail: String = stderr.chars().skip(char_count.saturating_sub(512)).collect();
@@ -323,12 +231,7 @@ fn classify_kaish_hook_exit(code: i64, stderr: &str, fallback: &str) -> KaishHoo
     }
 }
 
-/// Why a `HookBody::KaishPath` body's read failure denies, rather than
-/// escalating. This is the one place that decision lives.
-/// `HookBody::Kaish` follows a different rule instead, documented on
-/// `HookActionWire::Kaish`: a fault running an inline body escalates rather
-/// than denies, because a runtime/DB fault is never a verdict — and
-/// reconciling the two is a one-line change here. See `docs/rc-on-disk.md`.
+/// Unreadable `HookBody::KaishPath` bodies deny (`HookBody::Kaish` runtime faults escalate instead).
 fn unreadable_hook_body_reason(path: &str, err: &str) -> String {
     format!("kaish hook body at {path:?} could not be read: {err}")
 }
@@ -343,20 +246,14 @@ fn add_escalation(escalation: &mut Option<(HookId, String)>, hook_id: &HookId, d
     }
 }
 
-/// A command hook verdict. The execution owner applies replacement/refusal
-/// to its captured outcome before publishing any terminal projection.
+/// Command hook verdict applied before publishing any terminal outcome.
 #[derive(Debug)]
 pub enum ShellHookVerdict {
-    /// No hook fired, or every matching hook let the call through. The
-    /// list names each program file the council judged, by the hash of the
-    /// bytes it read; the caller runs the command only while each file still
-    /// holds them (`docs/council.md`, "Programs are cases of their own").
+    /// Proceed only while each council-judged program file still holds these hashes.
     Proceed(Vec<crate::council::programs::JudgedFile>),
-    /// A hook produced a synthetic result in lieu of the real command —
-    /// the caller must use this instead of running/having run anything.
+    /// Hook produced a synthetic result in lieu of running the command.
     ShortCircuit(KernelToolResult),
-    /// A real "no" (`RefusalKind::Denied`) or a broken control
-    /// (`RefusalKind::GateUnavailable`) — same distinction `call_tool` makes.
+    /// Refusal (`Denied` or `GateUnavailable`).
     Denied(McpError),
 }
 
@@ -398,41 +295,29 @@ impl Broker {
         }
     }
 
-    /// Engage deny-by-default for unbound contexts at `call_tool`. Called once
-    /// by `Kernel::new` so every real kernel refuses a context that has no
-    /// binding. Idempotent.
+    /// Engage deny-by-default for unbound contexts at `call_tool`. Idempotent.
     pub fn engage_unbound_deny(&self) {
         self.enforce_unbound_deny
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Relax the unbound-deny gate. Test-only: a kernel-backed test broker is
-    /// engaged by `Kernel::new`, but tests exercising the hook/policy pipeline
-    /// (not capabilities) call this so an unbound `CallContext::test()` is not
-    /// refused before the pipeline runs.
     #[cfg(test)]
     pub(crate) fn relax_unbound_deny_for_test(&self) {
         self.enforce_unbound_deny
             .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Wire a `Weak<Kernel>` so `HookBody::Kaish` evaluation can construct
-    /// an `EmbeddedKaish`. Called at kernel bootstrap. Stored as `Weak`
-    /// to avoid the `Kernel`/`Broker` cycle (Kernel holds `Arc<Broker>`).
+    /// Wire `Weak<Kernel>` for `HookBody::Kaish` evaluation.
     pub async fn set_kernel(&self, kernel: &Arc<crate::Kernel>) {
         *self.kernel.write().await = Some(Arc::downgrade(kernel));
     }
 
-    /// Wire a `Weak<KjDispatcher>` so kaish hook bodies can call the
-    /// `kj` tool. Called at server bootstrap after `Arc::new(KjDispatcher::new(...))`.
+    /// Wire `Weak<KjDispatcher>` so kaish hook bodies can register `kj`.
     pub async fn set_kj_dispatcher(&self, dispatcher: &Arc<crate::kj::KjDispatcher>) {
         *self.kj_dispatcher.write().await = Some(Arc::downgrade(dispatcher));
     }
 
-    /// Upgrade the stashed `Weak<KjDispatcher>` (set via [`Self::set_kj_dispatcher`]).
-    /// `None` if it was never wired (bare-broker unit tests) or the dispatcher
-    /// has been dropped. The `builtin.shell` server uses this to materialize a
-    /// per-context kaish on demand.
+    /// Upgrade the stashed `Weak<KjDispatcher>` (`None` in bare-broker tests or after drop).
     pub async fn kj_dispatcher(&self) -> Option<Arc<crate::kj::KjDispatcher>> {
         self.kj_dispatcher
             .read()
@@ -441,27 +326,13 @@ impl Broker {
             .and_then(|w| w.upgrade())
     }
 
-    /// Wire the kernel DB handle used to persist `ContextToolBinding` and
-    /// `HookTables` across kernel restart (D-54, D-37 setter pattern, hook
-    /// persistence follow-up). Call before first binding/hook mutation at
-    /// kernel bootstrap; until this is set, mutation still works on the
-    /// in-memory maps but persistence is a no-op.
-    ///
-    /// Hooks are eagerly hydrated from the DB at wire-time since the
-    /// tables are global (not per-context sharded) and small. Unknown
-    /// `action_builtin_name` rows or shape violations `tracing::warn!` +
-    /// skip rather than crash — sqlite surgery is the intended recovery
-    /// path for bad rows.
+    /// Wire the kernel DB handle and eagerly hydrate persisted hooks.
     pub async fn set_db(self: &Arc<Self>, db: DbHandle) {
         *self.db.write().await = Some(db.clone());
         self.hydrate_hooks_from_db(&db).await;
     }
 
-    /// Load every persisted hook row and reconstruct `HookTables` in
-    /// place. Called from `set_db` at bootstrap. Rows whose action
-    /// shape can't be reified (unknown builtin name, invalid enum
-    /// field, kaish body) are logged at WARN and skipped individually —
-    /// one bad row must not brick the whole hook table.
+    /// Load persisted hook rows into `HookTables`; bad rows warn and skip individually.
     async fn hydrate_hooks_from_db(self: &Arc<Self>, db: &DbHandle) {
         let rows = {
             let guard = db.lock();
@@ -479,25 +350,9 @@ impl Broker {
         if rows.is_empty() {
             return;
         }
-        // Snapshot semantics for `HookBody::Kaish`: each kaish hook row
-        // carries its own `action_kaish_body` snapshot taken at install
-        // time. We do NOT re-resolve `action_kaish_script_id` against the
-        // current hook_scripts table here — that would let script edits
-        // leak into existing hooks across restarts, violating
-        // [[feedback_script_snapshot_on_instantiation]]. The script_id
-        // column is read by `row_to_entry` purely as provenance and
-        // surfaced on `HookEntry.kaish_script_id`.
-        //
-        // `HookBody::KaishPath` is the deliberate opposite: hydrate just
-        // reconstructs the path reference (`row_to_entry`, `action_kind =
-        // "kaish_path"`), and the body is read fresh from the VFS at every
-        // fire (`Broker::read_kaish_hook_body`), not at hydrate time. A
-        // restart never staled a `KaishPath` hook because it never cached
-        // anything to begin with.
+        // `HookBody::Kaish` carries its install-time snapshot; `KaishPath` reads fresh per fire.
         let mut hooks = self.hooks.write().await;
-        // Reconstruct in place: clear persisted entries first so `set_db` is
-        // idempotent (it may be called more than once — e.g. bootstrap wiring
-        // plus an explicit re-hydrate — without double-loading the same rows).
+        // Clear first so `set_db` is idempotent.
         hooks.pre_call.entries.clear();
         hooks.post_call.entries.clear();
         hooks.on_error.entries.clear();
@@ -537,11 +392,7 @@ impl Broker {
         );
     }
 
-    /// Look up a hook_script body by id, returning `None` if no DB is
-    /// wired or the script doesn't exist. Used by the admin surface to
-    /// resolve `HookActionWire::KaishScript` at hook_add time so the
-    /// resulting `HookBody::Kaish` carries a runnable body even before
-    /// the next hydrate.
+    /// Look up a `hook_script` body by id.
     pub async fn get_hook_script_body(&self, script_id: &str) -> Option<String> {
         let db = self.db.read().await.clone()?;
         let guard = db.lock();
@@ -559,9 +410,7 @@ impl Broker {
         }
     }
 
-    /// Insert a new shared hook script. Returns the `HookScriptRow` as
-    /// stored. Used by the admin surface; live hook entries that already
-    /// reference this id pick up the body on next hydrate.
+    /// Insert a shared hook script.
     pub async fn insert_hook_script(
         &self,
         row: crate::kernel_db::HookScriptRow,
@@ -575,11 +424,7 @@ impl Broker {
         Ok(row)
     }
 
-    /// Update an existing script body (and optional description),
-    /// bumping `updated_at`. Returns `false` if the id doesn't exist.
-    /// Live entries built from this script keep the *old* body until
-    /// the kernel re-hydrates; the docstring on `HookEntry.kaish_
-    /// script_id` calls this out.
+    /// Update a script body (live hook entries keep their install-time snapshot until re-hydrate).
     pub async fn update_hook_script(
         &self,
         script_id: &str,
@@ -608,9 +453,7 @@ impl Broker {
         guard.list_all_hook_scripts().map_err(|e| McpError::Protocol(format!("list_hook_scripts: {e}")))
     }
 
-    /// Delete a shared hook script. Refuses (returns
-    /// `McpError::Protocol`) if any persisted hook still references the
-    /// id — callers must drop the referencing hooks first.
+    /// Delete a shared hook script (fails if any persisted hook still references it).
     pub async fn delete_hook_script(&self, script_id: &str) -> McpResult<bool> {
         let db = self.db.read().await.clone().ok_or_else(|| McpError::InstanceDown {
             instance: InstanceId::new("builtin.hooks"),
@@ -631,13 +474,7 @@ impl Broker {
             .map_err(|e| McpError::Protocol(format!("delete_hook_script: {e}")))
     }
 
-    /// Persist one hook entry to the DB. The caller must run this BEFORE
-    /// mutating the in-memory `HookTables`, and must surface an `Err`
-    /// instead of touching the mirror: a failed durable write is a major
-    /// error the operator has to observe, and a mirror that diverges from
-    /// the DB would silently vanish (or resurrect) hooks on the next
-    /// restart. `Ok(())` when no DB is wired (bootstrap / tests) — in-memory
-    /// is legitimately authoritative there.
+    /// Persist a hook entry before mutating the in-memory table (`Ok(())` when no DB is wired).
     pub async fn persist_hook_insert(
         &self,
         phase: McpHookPhase,
@@ -651,10 +488,7 @@ impl Broker {
         db.lock().insert_hook(&row)
     }
 
-    /// Drop a hook from the DB. Mirror of [`Self::persist_hook_insert`]:
-    /// run it before the in-memory removal and surface `Err` rather than
-    /// diverging the mirror. Idempotent — deleting an unknown id is `Ok`.
-    /// `Ok(())` when no DB is wired.
+    /// Delete a hook from DB before mutating in-memory `HookTables` (idempotent; no-op without DB).
     pub async fn persist_hook_delete(
         &self,
         hook_id: &str,
@@ -670,8 +504,7 @@ impl Broker {
         &self.coalescer
     }
 
-    /// Named builtin hook factories (D-50). The admin surface
-    /// (`BuiltinHooksServer`) looks hooks up here by string name.
+    /// Named builtin hook registry used by the admin surface.
     pub fn builtin_hooks(&self) -> &BuiltinHookRegistry {
         &self.builtin_hooks
     }
@@ -680,17 +513,12 @@ impl Broker {
         self.notif_tx.subscribe()
     }
 
-    /// Wire the block store used to emit `BlockKind::Notification` blocks
-    /// (D-37). Call before registering servers at kernel bootstrap; until
-    /// this is set, `register`/`unregister` still work but no blocks emit.
+    /// Wire the block store for `BlockKind::Notification` emission before registering servers.
     pub async fn set_documents(self: &Arc<Self>, docs: SharedBlockStore) {
         *self.documents.write().await = Some(docs);
     }
 
-    /// Register a server instance under `id`. Replaces any existing instance
-    /// with the same id (no implicit merge). Emits a `ToolAdded` notification
-    /// block into every bound context for each tool the server advertises
-    /// (D-35).
+    /// Register a server instance (replaces existing same id) and emit `ToolAdded` blocks.
     pub async fn register(
         self: &Arc<Self>,
         server: Arc<dyn McpServerLike>,
@@ -700,10 +528,7 @@ impl Broker {
             .await
     }
 
-    /// Like `register` but skips synthetic `ToolAdded` emission (D-38).
-    /// Used at kernel bootstrap for the three builtin MCP servers so a
-    /// persistent context does not accumulate bootstrap noise on every
-    /// restart.
+    /// Like `register`, without synthetic `ToolAdded` blocks (used for builtins at bootstrap).
     pub async fn register_silently(
         self: &Arc<Self>,
         server: Arc<dyn McpServerLike>,
@@ -729,7 +554,7 @@ impl Broker {
             .await
             .insert(id.clone(), Arc::new(Semaphore::new(permits)));
 
-        // Snapshot the initial tool list for future diffs (D-35).
+        // Snapshot the initial tool list for future diffs.
         let initial_tools = server
             .list_tools(&CallContext::system())
             .await
@@ -739,12 +564,7 @@ impl Broker {
             .await
             .insert(id.clone(), initial_tools.clone());
 
-        // An instance returning from `unregister_for_restart` reports what
-        // differs from the list it had before. Any other registration
-        // emits a single synthetic ToolAdded block listing every tool the
-        // server exposes, unless it is silent. One block per
-        // (instance, batch) keeps the conversation document small when an
-        // instance exposes many tools (D-35 coalesced).
+        // Restarting instances emit only their tool delta; fresh ones emit one coalesced ToolAdded block.
         let parked = self.parked_snapshots.lock().await.remove(&id);
         if let Some(before) = parked {
             if emit_tool_added {
@@ -766,14 +586,7 @@ impl Broker {
             self.emit_for_bindings(&id, payload).await;
         }
 
-        // Spawn pump subscribed to this server's notification stream. Aborted
-        // on unregister (or when the broker is dropped) — and here, on a
-        // re-`register` over the same id: a spawned task runs independently
-        // of its `JoinHandle`, so replacing the map entry without aborting
-        // the displaced handle first would leave the old pump still polling
-        // the old server's notification stream indefinitely (until whoever
-        // else holds that server's `Arc` drops it), rather than stopping the
-        // moment this id changes hands.
+        // Abort any displaced pump so re-registering the same id stops polling the old stream.
         let rx = server.notifications();
         let broker = Arc::clone(self);
         let id_for_pump = id.clone();
@@ -784,10 +597,7 @@ impl Broker {
             displaced.abort();
         }
 
-        // (D-55) Publish a kernel-level ToolsChanged so
-        // `builtin.bindings`'s bridge task can turn this into a
-        // `ResourceUpdated { uri: "kj://kernel/tools" }` and subscribers
-        // to the kernel-wide tools resource see the new instance.
+        // Publish ToolsChanged so `kj://kernel/tools` subscribers observe the change.
         let _ = self
             .notif_tx
             .send(KernelNotification::ToolsChanged { instance: id });
@@ -846,9 +656,7 @@ impl Broker {
         self.unregister_inner(id, /* park_snapshot = */ false).await
     }
 
-    /// Like `unregister`, for a restart: the tool list is parked instead of
-    /// announced as removed, and the next `register` of this id reports only
-    /// what differs from it. The caller must register the instance again.
+    /// Like `unregister`, parking the tool list so the next `register` emits only the delta.
     pub async fn unregister_for_restart(self: &Arc<Self>, id: &InstanceId) -> McpResult<()> {
         self.unregister_inner(id, /* park_snapshot = */ true).await
     }
@@ -862,7 +670,7 @@ impl Broker {
         if let Some(handle) = self.pump_handles.lock().await.remove(id) {
             handle.abort();
         }
-        // Abort any pending flush timers for this instance (D-39, R2).
+        // Abort pending flush timers for this instance.
         let flush_keys: Vec<FlushKey> = self
             .flush_timers
             .lock()
@@ -877,8 +685,6 @@ impl Broker {
             }
         }
 
-        // Pull the last-seen tool snapshot so we can emit per-tool
-        // ToolRemoved events (D-35).
         let mut removed_tools = self.tool_snapshots.lock().await.remove(id).unwrap_or_default();
         if park_snapshot {
             self.parked_snapshots
@@ -887,39 +693,17 @@ impl Broker {
                 .insert(id.clone(), std::mem::take(&mut removed_tools));
         }
 
-        // Remove from `instances` FIRST so any concurrent `subscribe()` that
-        // has not yet reached `resolve_instance` fails fast with
-        // `InstanceNotFound`. Only then tear down subscriptions using the
-        // Arc we took out. Running teardown before the remove left a race
-        // window where a concurrent subscribe could: (1) resolve the
-        // instance, (2) call `server.subscribe`, and (3) write to
-        // `self.subscriptions` AFTER our teardown swept the table, leaving
-        // a stale row pointing at a removed instance.
+        // Remove from `instances` before tearing down subscriptions so concurrent `subscribe()` fails fast.
         let server_arc = self.instances.write().await.remove(id);
         self.policies.write().await.remove(id);
         self.semaphores.write().await.remove(id);
         self.teardown_subscriptions_for_instance(id, server_arc.as_ref())
             .await;
-        // Defensive second sweep: any `subscribe()` that was already past
-        // `resolve_instance` before our remove may have just now finished
-        // its `server.subscribe` await and landed its row after the first
-        // sweep. Sweep once more to clean those up. Bounded by the
-        // in-flight subscribe count at the moment of remove.
+        // Second sweep for any in-flight `subscribe()` that finished `server.subscribe` after remove.
         self.teardown_subscriptions_for_instance(id, server_arc.as_ref())
             .await;
 
-        // Explicitly stop the server rather than relying on its `Arc`
-        // eventually reaching a zero refcount. For `ExternalMcpServer` that
-        // distinction is a real subprocess: dropping the transport merely
-        // closes stdin/stdout, and many MCP servers do not exit on EOF, so
-        // without this the child could outlive `unregister` indefinitely —
-        // e.g. until an in-flight call holding its own `Arc` clone finishes,
-        // which may be much later or never. `shutdown()` is called on our
-        // own `Arc` clone, independent of any other holder; a concurrent
-        // in-flight call using a different clone of the same `Arc` may then
-        // see its call fail (the transport was just torn down) — that's the
-        // acceptable "fail loudly" outcome CLAUDE.md prefers over a silent
-        // hang, not something this call waits on or is blocked by.
+        // Shut down the server directly (external subprocesses may not exit on transport EOF alone).
         if let Some(server) = &server_arc
             && let Err(e) = server.shutdown().await
         {
@@ -944,14 +728,10 @@ impl Broker {
             };
             self.emit_for_bindings(id, payload).await;
         }
-        // (D-55) Same kernel-level signal as `register_inner` —
-        // `kj://kernel/tools` subscribers get notified via the bindings
-        // server's bridge task.
         let _ = self
             .notif_tx
             .send(KernelNotification::ToolsChanged { instance: id.clone() });
-        // Bindings keep their stickies; tools-removed error reports at call
-        // time (D-06).
+        // Stickies stay in bindings; calls to removed tools fail at call time.
         Ok(())
     }
 
@@ -964,19 +744,11 @@ impl Broker {
             .collect()
     }
 
-    /// Snapshot a registered instance's current `InstancePolicy`. Returns
-    /// `None` when the instance hasn't been registered (M3-D5).
     pub async fn policy_of(&self, instance: &InstanceId) -> Option<InstancePolicy> {
         self.policies.read().await.get(instance).cloned()
     }
 
-    /// Update `call_timeout` and `max_result_bytes` for a registered
-    /// instance (M3-D5). `max_concurrency` is intentionally not mutable
-    /// here — resizing the semaphore mid-flight would race in-flight
-    /// permits; that knob is set at registration time only.
-    ///
-    /// Returns `Ok(())` on update, `Err(InstanceNotFound)` when the
-    /// instance isn't registered.
+    /// Update `call_timeout` and `max_result_bytes` (`max_concurrency` is fixed at registration).
     pub async fn update_policy(
         &self,
         instance: &InstanceId,
@@ -996,38 +768,22 @@ impl Broker {
         Ok(())
     }
 
-    /// Record the most recent external-MCP reconcile pass's per-server
-    /// failures (`external_registry::reconcile_with_toml`'s write side).
-    /// Replaces whatever the previous pass recorded — a name that failed
-    /// last time and succeeds this time must not linger here.
+    /// Record per-server failures from the most recent external-MCP reconcile pass.
     pub async fn set_external_mcp_failures(&self, failures: Vec<(String, String)>) {
         *self.external_mcp_failures.write().await = Some(failures);
     }
 
-    /// The most recent external-MCP reconcile pass's failures, or `None` if
-    /// no reconcile has run yet this boot. See [`Self::set_external_mcp_failures`].
+    /// Failures from the most recent external-MCP reconcile pass (`None` if none has run yet).
     pub async fn external_mcp_failures(&self) -> Option<Vec<(String, String)>> {
         self.external_mcp_failures.read().await.clone()
     }
 
-    /// Clone of the instance registry for callers that want to call
-    /// `list_tools` on each server without holding the broker's RwLock.
+    /// Snapshot registered instances so callers can call `list_tools` without holding the lock.
     pub async fn instances_snapshot(&self) -> HashMap<InstanceId, Arc<dyn McpServerLike>> {
         self.instances.read().await.clone()
     }
 
-    /// Replace a context's binding wholesale. Sticky resolutions on the
-    /// incoming binding are preserved as-is; the broker does not recompute.
-    ///
-    /// (D-54) Persists to `KernelDb` if a handle is installed.
-    ///
-    /// (D-35 reuse) Computes the `(instance, tool_name)` diff
-    /// against the previous binding and fires per-tool `ToolAdded` /
-    /// `ToolRemoved` notifications into this specific context so the LLM
-    /// sees the change on the next turn without new notification kinds.
-    /// R1 mitigation: the diff is per-pair, not per-instance, so
-    /// `unbind → rebind` of the same instance is a no-op emission
-    /// (identical pairs, empty set difference).
+    /// Replace a context's binding, persisting to DB and emitting per-tool diff notifications.
     pub async fn set_binding(
         self: &Arc<Self>,
         context_id: ContextId,
@@ -1044,11 +800,7 @@ impl Broker {
         let old_pairs = self.binding_visible_tool_pairs(&old).await;
         let new_pairs = self.binding_visible_tool_pairs(&binding).await;
 
-        // Instances this context can no longer reach. A binding carries its
-        // own cleanup for the state it owns (tool grants, `name_map`, in
-        // `ContextToolBinding::revoke`); the broker holds the rest keyed by
-        // context, and that half has to be swept here or it outlives the
-        // grant that justified it.
+        // Sweep broker-owned state for instances this context can no longer reach.
         let kept = binding.candidate_instances();
         let departed: Vec<InstanceId> = old
             .candidate_instances()
@@ -1056,9 +808,7 @@ impl Broker {
             .filter(|i| !kept.contains(i))
             .collect();
 
-        // Durable row first, cache second: a caller that gets `Ok` holds a
-        // loadout that survives a restart, and one that gets `Err` holds
-        // the loadout it had.
+        // Persist first so `Ok` guarantees durability across restarts.
         self.persist_binding(context_id, &binding).await?;
 
         self.bindings
@@ -1069,8 +819,7 @@ impl Broker {
         self.emit_binding_diff(context_id, &old_pairs, &new_pairs)
             .await;
 
-        // After the binding is in place, so a concurrent reader never sees
-        // the subscription gone while the grant still looks present.
+        // Tear down subscriptions after updating the binding map.
         for instance in &departed {
             self.teardown_subscriptions_for_context(context_id, instance)
                 .await;
@@ -1078,12 +827,7 @@ impl Broker {
         Ok(())
     }
 
-    /// Of `uris` (all on `instance`), keep only those no remaining context
-    /// in `subs` still subscribes to.
-    ///
-    /// The refcount that makes a per-context teardown safe. `unsubscribe` on
-    /// a server takes an instance and a uri and has no notion of which
-    /// context asked, so it is the *last* subscriber's call to make.
+    /// Keep only `uris` on `instance` that no remaining context in `subs` watches.
     fn unwatched_only(
         subs: &HashMap<ContextId, HashSet<(InstanceId, String)>>,
         instance: &InstanceId,
@@ -1098,19 +842,7 @@ impl Broker {
             .collect()
     }
 
-    /// Drop this ONE context's resource subscriptions to `instance`, and ask
-    /// the server to unsubscribe.
-    ///
-    /// Scoped to one context on purpose.
-    /// [`Self::teardown_subscriptions_for_instance`] sweeps every context and
-    /// is right for unregister, where the instance itself is going away;
-    /// using it here would tear down a sibling context's subscriptions to an
-    /// instance that context still binds.
-    ///
-    /// Best-effort against the server, like every other teardown path: an
-    /// instance that is gone or failing still gets its local rows dropped,
-    /// because the alternative is a subscription this context can neither
-    /// receive correctly nor clear.
+    /// Drop one context's resource subscriptions to `instance`, unsubscribing upstream only when no sibling watches.
     async fn teardown_subscriptions_for_context(
         &self,
         context_id: ContextId,
@@ -1130,10 +862,7 @@ impl Broker {
             if set.is_empty() {
                 subs.remove(&context_id);
             }
-            // Only the ones nobody else is watching. An upstream
-            // `unsubscribe` is per (instance, uri) and knows nothing about
-            // contexts, so sending it while a sibling context still
-            // subscribes would stop that sibling's updates too.
+            // Upstream `unsubscribe` is per-(instance, uri) without context identity.
             Self::unwatched_only(&subs, instance, hits)
         };
         if uris.is_empty() {
@@ -1161,32 +890,21 @@ impl Broker {
         }
     }
 
-    /// Add an instance to a context's binding (idempotent). Triggers the
-    /// same diff + persistence + notification pipeline as `set_binding`.
+    /// Add an instance to a context's binding (idempotent).
     pub async fn bind(self: &Arc<Self>, context_id: ContextId, instance: InstanceId) -> McpResult<()> {
-        // A read failure must not stand in for an empty binding: the write
-        // below replaces the whole persisted loadout.
         let mut binding = self.binding_checked(&context_id).await?;
         binding.allow(instance);
         self.set_binding(context_id, binding).await
     }
 
-    /// Remove an instance from a context's binding (idempotent if absent).
-    /// Also evicts `name_map` entries pointing at the dropped instance so
-    /// follow-up calls surface the removed-tool error cleanly.
+    /// Remove an instance from a context's binding (idempotent) and evict its `name_map` entries.
     pub async fn unbind(self: &Arc<Self>, context_id: ContextId, instance: &InstanceId) -> McpResult<()> {
-        // A read failure must not stand in for an empty binding: the write
-        // below replaces the whole persisted loadout.
         let mut binding = self.binding_checked(&context_id).await?;
         binding.revoke(instance);
         self.set_binding(context_id, binding).await
     }
 
-    /// Expand a binding into its `(instance, tool_name)` pair set using the
-    /// cached `tool_snapshots` map. Used for diff computation on binding
-    /// mutation. A `*` binding spans every snapshotted instance, the same
-    /// expansion `list_visible_tools` applies, because `candidate_instances`
-    /// cannot enumerate the registry.
+    /// Expand a binding into `(instance, tool_name)` pairs using `tool_snapshots`.
     async fn binding_visible_tool_pairs(
         &self,
         binding: &ContextToolBinding,
@@ -1358,9 +1076,7 @@ impl Broker {
         });
     }
 
-    /// Persist a binding to the kernel DB. No-op when the DB handle is
-    /// not set (tests, early bootstrap). A failed write is the caller's
-    /// error: the in-memory cache is only updated after this succeeds.
+    /// Persist a binding to the kernel DB (no-op without DB; cache updates only on `Ok`).
     async fn persist_binding(
         &self,
         context_id: ContextId,
@@ -1379,14 +1095,7 @@ impl Broker {
             })
     }
 
-    /// Drop a binding. D-44: walk any live subscriptions for this context
-    /// and best-effort unsubscribe on each server. Subscription drops are
-    /// not replayed from the oplog — they are a live side effect.
-    ///
-    /// Upstream `unsubscribe` goes out only for a `(instance, uri)` no other
-    /// context still watches: the server call is per resource and knows
-    /// nothing about contexts, so sending it while a sibling subscribes
-    /// would silently stop that sibling's updates.
+    /// Drop a context's binding and best-effort unsubscribe on each server when no sibling watches.
     pub async fn clear_binding(&self, context_id: &ContextId) -> McpResult<()> {
         // Drain this context's set, then keep only what nobody else watches.
         let pending = {
@@ -1429,15 +1138,7 @@ impl Broker {
         Ok(())
     }
 
-    /// Delete the durable binding row, so a cleared binding STAYS cleared.
-    ///
-    /// Dropping only the in-memory entry does not reset anything: `binding()`
-    /// re-hydrates from the kernel DB on a cache miss, so the very next read
-    /// would resurrect the row this call is meant to remove.
-    ///
-    /// A failed delete is the caller's error, as in [`Self::persist_binding`]:
-    /// the row would outlive the reset and the next read would show the prior
-    /// loadout, so the reset must not report success.
+    /// Delete the durable binding row before dropping the cache (`binding()` re-hydrates on miss).
     async fn forget_persisted_binding(&self, context_id: &ContextId) -> McpResult<()> {
         let db = match self.db.read().await.clone() {
             Some(h) => h,
@@ -1453,12 +1154,7 @@ impl Broker {
             })
     }
 
-    /// Read a context's binding, hydrating from the kernel DB on cache miss.
-    /// (D-54) First-touch loads from persistent storage so
-    /// curation survives kernel restart. Callers that fall back to "bind
-    /// all registered" on `None` will observe the persisted binding here.
-    /// Returns `None` if no row exists in DB (never-bound context) or the
-    /// DB is not wired (tests).
+    /// Read a context's binding, hydrating from DB on cache miss (`None` if unbound or no DB).
     pub async fn binding(&self, context_id: &ContextId) -> Option<ContextToolBinding> {
         if let Some(b) = self.bindings.read().await.get(context_id).cloned() {
             return Some(b);
@@ -1490,21 +1186,12 @@ impl Broker {
         }
     }
 
-    /// Like [`Self::binding`], but surfaces a genuine DB read failure as an
-    /// error instead of silently treating it the same as "never bound".
-    /// `binding()` stays `Option`-returning for its many read-only call
-    /// sites (`kj binding show`, the bindings MCP server, tests) where "no
-    /// row" and "DB trouble" are both correctly deny-by-default; this
-    /// variant is for call sites — like tool dispatch — where conflating a
-    /// storage fault with a legitimate empty binding surfaces later as a
-    /// confusing "tool not found" with no clue a DB read failed.
+    /// Like [`Self::binding`], surfacing DB read errors instead of treating them as unbound.
     pub async fn binding_checked(&self, context_id: &ContextId) -> McpResult<ContextToolBinding> {
         if let Some(b) = self.bindings.read().await.get(context_id).cloned() {
             return Ok(b);
         }
         let Some(db) = self.db.read().await.clone() else {
-            // No DB wired (tests / ephemeral broker) — never-bound is the
-            // only possible state; deny-by-default.
             return Ok(ContextToolBinding::default());
         };
         let loaded = {
@@ -1528,21 +1215,9 @@ impl Broker {
         }
     }
 
-    /// Capability gate for facade tools (`shell`, `edit_input`, `submit_input`)
-    /// — the non-broker-routed surface that reaches the kernel over the shared
-    /// RPC handlers (`shell_execute`/`edit_input`/`submit_input`), which both
-    /// the human app and external agents cross. Deny-by-default through the one
-    /// [`ContextToolBinding::allows`] predicate: a facade is refused unless the
-    /// context's binding positively grants it (an absent binding grants
-    /// nothing). Facades never enter `call_tool`.
+    /// Capability gate for non-broker RPC facades (`shell`, `edit_input`, `submit_input`).
     pub async fn check_facade(&self, context_id: &ContextId, facade: &str) -> McpResult<()> {
-        // Surface a genuine binding-fetch failure (a real DB read error) as
-        // this call's own error instead of letting `binding()` collapse it
-        // to an empty (deny-all) binding, which read later as an
-        // indistinguishable `FacadeDenied` instead of a storage fault. This
-        // also warms the in-memory binding cache `binding()` reads next
-        // (same pattern as `dispatch_tool_via_broker_with_cancel` in
-        // `kernel.rs`).
+        // Warm cache and surface any DB read error before falling back to `binding()`.
         self.binding_checked(context_id).await?;
         let binding = self.binding(context_id).await.unwrap_or_default();
         if !binding.allows(&super::binding::Capability::Facade(facade.to_string())) {
@@ -1553,13 +1228,7 @@ impl Broker {
         Ok(())
     }
 
-    /// The RPC shell's gate and policy: either shell facade opens it, and the
-    /// facade chooses the shell. `facade:shell_write` gives the writable shell,
-    /// so a context granted only it (a coder, whose model sees one shell tool)
-    /// keeps the person's shell box. `facade:shell` alone gives the read-only
-    /// shell, the same one the model's `shell` tool runs, so a read-only seat
-    /// (a toolie) has no write path through the person's box or
-    /// `kaijutsu-mcp`. A refusal names `shell`.
+    /// Gate and policy for the RPC shell (`facade:shell` → `Agent`, `facade:shell_readonly` → `ReadOnly`).
     pub async fn check_shell_facade(
         &self,
         context_id: &ContextId,
@@ -1573,26 +1242,13 @@ impl Broker {
         }
     }
 
-    /// Compute the visible tool list for `context_id` by walking the
-    /// binding's `allowed_instances` and applying sticky `Auto` resolution
-    /// (D-20). Updates the sticky `name_map` side-effectfully with
-    /// freshly-resolved names, and persists the binding when it gains any.
-    /// A fault reading or persisting the binding is this call's error, and
-    /// nothing is cached for it. The list is sorted by visible name.
+    /// Compute visible tools for `context_id` sorted by visible name, persisting any new sticky names.
     pub async fn list_visible_tools(
         &self,
         context_id: ContextId,
         ctx: &CallContext,
     ) -> McpResult<Vec<(String, KernelTool)>> {
-        // The hydrating accessor, so the first listing in a fresh process
-        // reads the persisted binding, and the checked one, so a DB fault is
-        // not listed (and cached) as an empty deny-all binding.
         let binding = self.binding_checked(&context_id).await?;
-        // Candidate servers span every instance referenced by a grant —
-        // instance-wide *or* tool-granular — so a context that was granted a
-        // single `instance:tool` still has that instance's server queried.
-        // `all_instances` ("*") means every registered instance, which
-        // `candidate_instances()` cannot enumerate, so query the full registry.
         let servers: Vec<Arc<dyn McpServerLike>> = {
             let guard = self.instances.read().await;
             if binding.all_instances {
@@ -1606,9 +1262,6 @@ impl Broker {
             }
         };
 
-        // Gather advertised tools, keeping only those the binding allows.
-        // For a pure instance grant `allows()` is true for every tool (same
-        // surface as before); a tool grant narrows to the named tool.
         let mut all: Vec<KernelTool> = Vec::new();
         for server in servers {
             let tools = server.list_tools(ctx).await?;
@@ -1619,20 +1272,10 @@ impl Broker {
             );
         }
 
-        // (D-56) Apply `ListTools` hook filter before resolution
-        // so denied tools never enter `name_map` — they become uncallable
-        // via `call_tool` in the same stroke, because `binding.resolve`
-        // has no entry for them. Matches on raw (instance, tool_name) per
-        // D-56; sticky visible name is irrelevant here.
+        // Filter before sticky resolution so denied tools stay out of `name_map`.
         self.apply_list_tools_filter(ctx, &mut all).await;
 
-        // Auto-resolve: unqualified if unique across visible set, else
-        // qualified as `instance__tool`. Names are cleaned so each visible
-        // name matches `^[a-zA-Z0-9_-]{1,128}$` — Anthropic's tool-name
-        // pattern, the strictest of our providers. Anthropic rejects any
-        // request containing a non-conforming tool name, so an uncleaned
-        // name like `builtin.block.create` (instance `builtin.block`
-        // contains `.`) fails the request server-side with no per-tool fallback.
+        // Unqualified when unique, else `instance__tool`, cleaned to Anthropic's `[a-zA-Z0-9_-]{1,128}`.
         let mut counts: HashMap<&str, usize> = HashMap::new();
         for kt in &all {
             *counts.entry(kt.name.as_str()).or_insert(0) += 1;
@@ -1672,24 +1315,12 @@ impl Broker {
                 out.push((visible_name.clone(), kt));
             }
         }
-        // Sorted by visible name: a model request carries this list near
-        // the top of its prompt, and the instance map's order changes with
-        // registration and restarts, which would break a provider's prefix
-        // cache.
+        // Sorted by visible name to preserve provider prompt prefix caches across restarts.
         out.sort_by(|(a, _), (b, _)| a.cmp(b));
         Ok(out)
     }
 
-    /// The one tool-call pipeline. Hook evaluation runs at three
-    /// pinch points: `PreCall` before the server call, `PostCall` on success,
-    /// `OnError` on failure. ShortCircuit in any phase bypasses the server
-    /// (or converts an error to a success in OnError). Deny terminates with
-    /// `McpError::denied_by_hook`.
-    ///
-    /// Outer wrapper installs the per-task `HOOK_DEPTH` scope on first
-    /// entry, reuses it on recursive re-entry from hook bodies so the depth
-    /// counter survives `broker.call_tool(...)` calls from inside an
-    /// `Invoke` body (D-47).
+    /// Run a tool call through capability check, `PreCall`, server execution, and `PostCall`/`OnError`.
     pub async fn call_tool(
         &self,
         params: KernelCallParams,
@@ -1740,24 +1371,7 @@ impl Broker {
                 .ok_or_else(|| McpError::InstanceNotFound(params.instance.clone()))?
         };
 
-        // Capability refuse (defense-in-depth). `list_visible_tools` already
-        // hides un-granted tools from the in-kernel model, but `call_tool` is
-        // also reachable by anything that can name an `(instance, tool)` pair
-        // directly (external agents, hook `Invoke` bodies). Enforce the same
-        // allow-set here so both drivers converge on one predicate.
-        // Deny-by-default: refuse unless the context's binding positively
-        // allows this `(instance, tool)`. No bypass — a hook `Invoke` body runs
-        // subject to its context's own binding. A context that HAS a binding is
-        // always enforced (an empty binding denies). An *unbound* context is
-        // refused only on a real kernel (`engage_unbound_deny`); bare-broker
-        // unit tests that don't touch the gate leave it permissive.
-        // Surface a genuine binding-fetch failure (a real DB read error) as
-        // this call's own error instead of letting it collapse into the
-        // `None` arm below and read as an ordinary unbound context. This
-        // also warms the in-memory binding cache `self.binding()` reads
-        // next (same pattern as `dispatch_tool_via_broker_with_cancel` in
-        // `kernel.rs`). A context with no binding row is not cached, so an
-        // unbound context costs two reads, not one.
+        // Warm cache + surface DB faults before enforcing the context's binding.
         self.binding_checked(&ctx.context_id).await?;
         let allowed = match self.binding(&ctx.context_id).await {
             Some(binding) => binding.allows_tool(&params.instance, &params.tool),
@@ -1872,10 +1486,7 @@ impl Broker {
         let execution_owns_hooks = server.result_hook_owner() == super::server_like::ResultHookOwner::Execution;
         let call_fut = server.call_tool(params, ctx, cancel_for_call).instrument(span);
 
-        // Race the call against (a) the per-instance timeout and (b) an
-        // externally-supplied cancellation (M2-B5). Without (b) a hard
-        // interrupt would wait the full call_timeout for builtin servers
-        // that don't observe the token themselves.
+        // Race against both the per-instance timeout and external cancellation.
         let call_result: Result<McpResult<KernelToolResult>, McpError> = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(McpError::Cancelled),
@@ -1889,11 +1500,7 @@ impl Broker {
 
         match call_result {
             Ok(Ok(result)) => {
-                // Size check — pathological output must not OOM the kernel.
-                // M3-D4: instead of erroring, truncate the result text in
-                // place (head + tail, see `truncate_result_to_budget`) so
-                // the model still sees useful data plus a clear note about
-                // what was cut, instead of losing the whole call.
+                // Truncate oversized results (head + tail) to cap memory.
                 let mut result = result;
                 let size = estimate_result_size(&result);
                 if size > policy.max_result_bytes {
@@ -1943,12 +1550,7 @@ impl Broker {
         }
     }
 
-    /// Run `OnError` and return either a short-circuited success (converting
-    /// the error) or the original error. `Deny` on the error path still
-    /// returns `McpError::denied_by_hook` — a denial overrides the
-    /// original error in the attribution channel. An `Ask` that never
-    /// reached a verdict overrides it with `McpError::gate_unavailable`
-    /// instead, same override, honest reason.
+    /// Run `OnError`; `ShortCircuit` converts to `Ok`, `Deny`/`GateUnavailable`/`GatePending` override `err`.
     async fn run_on_error_then_err(
         &self,
         params: &KernelCallParams,
@@ -1988,19 +1590,7 @@ impl Broker {
         }
     }
 
-    /// Evaluate one hook phase against a call site. Snapshots the matching
-    /// entries under a short read-lock on `hooks`, drops the guard before any
-    /// awaits, then walks matches in priority order (ascending, insertion-
-    /// tiebreak) applying each action. Terminal actions (`ShortCircuit`,
-    /// `Deny`) stop the walk; `Log`, `Invoke-Ok` continue. `Invoke-Err`
-    /// terminates the phase as `Deny` with the hook's error text as reason.
-    ///
-    /// D-51 retired: admin MCP servers (`builtin.hooks`, `builtin.bindings`)
-    /// are subject to hook evaluation like every other instance. An
-    /// operator who locks themselves out with an overbroad Deny recovers
-    /// by editing the persisted hook row out of the DB (`sqlite3
-    /// kernel.db "DELETE FROM hooks WHERE ..."`) and restarting. Kernel
-    /// recovery is out-of-band; the broker doesn't self-guard.
+    /// Evaluate one hook phase in priority order; snapshots matches and drops the `hooks` lock before awaiting.
     async fn evaluate_phase(
         &self,
         phase: McpHookPhase,
@@ -2028,19 +1618,9 @@ impl Broker {
         if cancel.is_cancelled() {
             return Err(McpError::Cancelled);
         }
-        // The gate config this call's fast path loads below, kept for
-        // `run_kaish_hook` to reuse for `KJ_TOOL_PLAN`'s tier stamping when
-        // the call escalates to the hooks — one load instead of a second one
-        // per hook body.
+        // Reused by `run_kaish_hook` for `KJ_TOOL_PLAN` tier stamping to avoid reloading.
         let mut early_gate_config: Option<crate::kj::gate_policy::GateConfig> = None;
-        // The gate policy runs before any hook (`kj/gate_policy.rs`,
-        // `docs/gate-policy-tuning.md`): a shell program it allows outright
-        // — every statement a `kj ledger` call, read-only `kj`, or an
-        // allow-tier key — reaches no PreCall hook at all, not the asking
-        // hook it would deadlock and not the scorer either; a program with
-        // a deny-tier statement is refused here, with the layer and key
-        // named; anything else meets the hooks as before. A program that
-        // does not parse is not allowed and the hooks see it as before.
+        // Gate policy fast-path: allow-tier/read-only shell programs skip PreCall hooks; deny-tier refuses here.
         if phase == McpHookPhase::PreCall
             && matches!(params.tool.as_str(), "shell" | "shell_readonly")
             && let Some(command) = params.arguments.get("command").and_then(|v| v.as_str())
@@ -2227,8 +1807,7 @@ impl Broker {
                 }
                 HookAction::Invoke(body) => match body {
                     HookBody::Builtin { name, hook } => {
-                        // D-29 / D-47: guard against runaway recursion when
-                        // a hook body re-enters `broker.call_tool`.
+                        // Guard against recursive re-entry via `broker.call_tool`.
                         let _depth_guard = enter_hook_depth()?;
                         if let Err(e) = hook.invoke(params, ctx, cancel).await {
                             if matches!(e, McpError::Cancelled) || cancel.is_cancelled() {
@@ -2265,10 +1844,7 @@ impl Broker {
                         }
                     }
                     HookBody::KaishPath(path) => {
-                        // Read fresh from the VFS every fire — no cache, no
-                        // snapshot (`docs/rc-on-disk.md`). An
-                        // unreadable path is a `Deny`, not an escalation;
-                        // see `unreadable_hook_body_reason`.
+                        // Read fresh per fire (uncached); unreadable path denies.
                         let body_read = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(McpError::Cancelled),
@@ -2315,8 +1891,7 @@ impl Broker {
         self.settle_escalation(hook_id, description, params, ctx, phase, &payload, review, cancel).await
     }
 
-    /// Open the chain's one ask, or collect the answer already given.
-    /// `Continue` means a human allowed it.
+    /// Open the chain's ask or collect an existing answer (`Continue` = allowed).
     async fn settle_escalation(
         &self,
         hook_id: HookId,
@@ -2329,7 +1904,7 @@ impl Broker {
         cancel: &CancellationToken,
     ) -> McpResult<PhaseOutcome> {
         let spec = AskSpec { description: Some(description) };
-        // A hook's own ask stands: the council never reads it.
+        // Hook asks bypass the council.
         Ok(match self.run_permission_ask(&hook_id, &spec, params, ctx, phase, payload, review, false, cancel).await? {
             PermissionAskOutcome::Proceed { .. } => PhaseOutcome::Continue,
             PermissionAskOutcome::Denied { reason, ask } => PhaseOutcome::Deny { hook_id, reason, ask },
@@ -2340,10 +1915,7 @@ impl Broker {
         })
     }
 
-    /// `gate.toml` as the kernel's `/config/kernel` mount holds it right
-    /// now. A broker with no kernel wired has no config tree to read and
-    /// gets the empty config: the builtin layer alone, which is the state
-    /// every hook-pipeline test runs in.
+    /// Load `gate.toml` from `/config/kernel` (defaults to empty builtin-only config when no kernel is wired).
     async fn gate_config_load(&self) -> crate::kj::gate_policy::GateConfigLoad {
         match self.kj_dispatcher().await {
             Some(dispatcher) => {
@@ -2353,25 +1925,14 @@ impl Broker {
         }
     }
 
-    /// The calling context's performer, for the config layers keyed on it
-    /// (`gate_policy::performer_of`). `None` with no dispatcher wired, no
-    /// row for the context, or no performer. `Err` when the sheet does not
-    /// read, so the call is refused.
+    /// Calling context's performer for per-performer `gate.toml` layers.
     async fn performer_for(&self, ctx: &CallContext) -> Result<Option<crate::kj::gate_policy::GatePerformer>, String> {
         let Some(dispatcher) = self.kj_dispatcher().await else { return Ok(None) };
         let db = dispatcher.kernel_db().lock();
         crate::kj::gate_policy::performer_of(&db, Some(ctx.context_id))
     }
 
-    /// Record a durable ask with the phase's authority. PreCall approval can
-    /// execute its captured source. A result review is owned by the caller's
-    /// retained outcome and resumes this same hook snapshot after its answer.
-    /// Callers without a result-review owner fail before opening such an ask.
-    ///
-    /// With `council`, a PreCall ask is read by the council first
-    /// (`crate::council::gate::consult`), and its verdict reaches the gate's
-    /// own evaluation: an allow becomes an auto-decided row, anything else an
-    /// ask carrying the council's signal.
+    /// Record a durable ask; PostCall/OnError requires a `ResultReview` owner to retain and resume.
     #[allow(clippy::too_many_arguments)]
     async fn run_permission_ask(
         &self,
@@ -2527,8 +2088,6 @@ impl Broker {
                     reason = %outcome.reason,
                     "permission ask gate unavailable; refusing (fail-closed)",
                 );
-                // Same layering as Pending below: `McpError::gate_unavailable`
-                // already says the control was broken and names the hook.
                 PermissionAskOutcome::Unavailable {
                     reason: outcome.ask_summary(),
                     ask: outcome.ask.clone(),
@@ -2544,10 +2103,6 @@ impl Broker {
                     ask = %outcome.ask_description(),
                     "permission ask recorded; waiting for its reviewer (nothing ran)",
                 );
-                // Each layer adds what the one outside it does not have.
-                // `McpError::gate_pending` already says a human is being
-                // waited on and names the hook; this layer's new information
-                // is WHICH ask, and the reason carries what to do about it.
                 PermissionAskOutcome::Pending {
                     reason: outcome.ask_summary(),
                     ask: outcome.ask.clone(),
@@ -2556,18 +2111,10 @@ impl Broker {
         })
     }
 
-    /// Run a `HookBody::Kaish` source and classify its explicit verdict.
-    /// Exit zero continues. A nonzero exit denies unless the shell reports
-    /// an infrastructure fault that requires gate escalation. Owner
-    /// cancellation remains a distinct [`McpError::Cancelled`] result.
-    ///
-    /// The script always sees: `KJ_HOOK_PHASE`, `KJ_HOOK_INSTANCE`,
-    /// `KJ_HOOK_TOOL`, `KJ_PRINCIPAL`, `KJ_CONTEXT`, `KJ_TOOL_ARGS`
-    /// (JSON of the call params). Phase-specific overlays: `KJ_TOOL_RESULT`
-    /// (PostCall — JSON of the produced result, real or short-circuited
-    /// synthetic) and `KJ_TOOL_ERROR` (OnError — JSON of the failure that
-    /// triggered the phase). OnNotification carries its payload in
-    /// `KJ_TOOL_ARGS` already; no extra var is added.
+    /// Run a `HookBody::Kaish` script in a single-use context shell.
+    /// Exposes `KJ_HOOK_PHASE`, `KJ_HOOK_INSTANCE`, `KJ_HOOK_TOOL`, `KJ_PRINCIPAL`,
+    /// `KJ_CONTEXT`, `KJ_TOOL_ARGS`, plus `KJ_TOOL_RESULT` (PostCall), `KJ_TOOL_ERROR`
+    /// (OnError), and `KJ_TOOL_PLAN`/`KJ_TOOL_PLAN_ERROR` (shell tools).
     async fn run_kaish_hook(
         &self,
         phase: McpHookPhase,
@@ -2576,12 +2123,6 @@ impl Broker {
         ctx: &CallContext,
         payload: &PhasePayload<'_>,
         cancel: &CancellationToken,
-        // The gate config PreCall's own fast path already loaded for this
-        // call, when it ran (`evaluate_phase_body`, `phase == PreCall`
-        // on `shell`/`shell_write`) — reused below instead of a second
-        // `load_config` for `KJ_TOOL_PLAN`'s tier stamping. `None` when this hook call did not go through that
-        // path (a different tool, a different phase, or an unparseable
-        // program): this function loads it itself, once.
         preloaded_gate_config: Option<&crate::kj::gate_policy::GateConfig>,
     ) -> McpResult<KaishHookOutcome> {
         use std::collections::HashMap;
@@ -2590,12 +2131,6 @@ impl Broker {
             return Err(McpError::Cancelled);
         }
 
-        // A hook body runs in a single-use context shell — a snapshot of the
-        // calling context's durable state (env + cwd), with `kj` wired. This is
-        // the same materialization path rc and the interactive shell use, so a
-        // hook sees the context's current state and cannot accumulate junk.
-        // Requires the dispatcher to be wired (no silent fallback): a hook that
-        // can't reach the context shell fails loudly rather than running blind.
         let dispatcher = match self
             .kj_dispatcher
             .read()
@@ -2605,9 +2140,7 @@ impl Broker {
         {
             Some(d) => d,
             None => {
-                // Missing execution infrastructure cannot become a hook
-                // verdict. Escalation reaches the gate, which reports the
-                // unavailable control instead of attributing a denial.
+                // Missing infrastructure escalates rather than attributing a denial.
                 return Ok(KaishHookOutcome::Escalate(
                     "kaish hook requires Broker::set_kj_dispatcher; not wired".to_string(),
                 ));
@@ -2682,9 +2215,7 @@ impl Broker {
             kaish_kernel::ast::Value::String(args_json),
         );
 
-        // The gate config for `KJ_TOOL_PLAN`'s `tier` field further down,
-        // preferring what PreCall's own fast path already loaded for this
-        // call (see `preloaded_gate_config`'s doc comment).
+        // Reuse PreCall's gate config load when available.
         let gate_config_load: crate::kj::gate_policy::GateConfigLoad = match preloaded_gate_config {
             Some(config) => Ok(config.clone()),
             None => crate::kj::gate_policy::load_config(dispatcher.kernel().vfs(), dispatcher.kernel().kernel_db()).await,
@@ -2706,57 +2237,12 @@ impl Broker {
             }
         }
 
-        // `KJ_TOOL_PLAN` (docs/gate-policy-tuning.md): when
-        // the hooked tool is the shell, hand the body kaish's own plan
-        // projection of the `command` argument — `{"statements":[{"index",
-        // "plan":{"rendered","statement_kind","commands":[{"name","args",
-        // ...,"kj_readonly"},...]}}],"env":[{"name","value"},...]}`.
-        // `commands[]` descends into control-structure and `$(...)` bodies
-        // and `--confirm=<key>` literals are redacted, so a classifier
-        // scores what was asked for without the body re-deriving clause
-        // structure. This is the stable surface; the AST types are not.
-        // Read entries by array position, never by `index`. On a parse
-        // failure the var is absent and `KJ_TOOL_PLAN_ERROR` carries the
-        // diagnostics.
-        //
-        // `kj_readonly` (docs/gate-policy-tuning.md): a
-        // bool on every command object, `true` only when
-        // `kj::readonly::is_read_only_kj` resolves that exact command to a
-        // verb whose own declared effect (`kj/effect.rs`) is `Read`. A hook
-        // body can check this once instead of re-deriving verb/subcommand
-        // structure itself. Additive — every field above already existed
-        // and is unchanged.
-        //
-        // `clause` (docs/gate-policy-tuning.md): the text
-        // a classifier scores for that command, from
-        // `kj::plan_clauses::command_clause_texts` — the one place the cut
-        // between statement and command is decided. A statement whose arguments are
-        // not all plain is not cut, and every command in it carries the
-        // whole statement's rendering, because that is the string the
-        // classifier will see for it. Additive.
-        //
-        // `interpreter` (docs/kaish-integration.md, "Wrapped python"): on a command
-        // that names a python interpreter; says where its program comes
-        // from (`runtime::python_tool::interpreter_source`). Additive.
-        //
-        // `env` captures the effective initial variables through the same
-        // ContextShellInputs as shell construction and approval creation.
-        // Phases snapshot independently; a later ask can observe changed state.
-        // A missing variable is null. Read faults stop this hook before execution.
+        // Populate `KJ_TOOL_PLAN` (or `KJ_TOOL_PLAN_ERROR` on parse failure) for shell calls.
+        // Commands are annotated with `kj_readonly`, `clause`, `interpreter`, and `tier`.
         if matches!(params.tool.as_str(), "shell" | "shell_readonly") {
             if let Some(command) = params.arguments.get("command").and_then(|v| v.as_str()) {
                 match kaish_kernel::ast::plan::plan_program(command) {
                     Ok(statements) => {
-                        // `tier` (docs/gate-policy-tuning.md):
-                        // the gate policy's per-command verdict word —
-                        // `allow`, `ask`, `deny` or `score` — from
-                        // `kj::gate_policy::command_verdict`, the same
-                        // evaluator PreCall consulted for this call. A file
-                        // PreCall already refused on never reaches a hook;
-                        // one that fails between the two stamps `score`
-                        // everywhere and says so. Reuses `gate_config_load`,
-                        // computed above — never a second read of the same
-                        // file.
                         let gate_config = match &gate_config_load {
                             Ok(config) => config.clone(),
                             Err(e) => {
@@ -2769,9 +2255,6 @@ impl Broker {
                                 crate::kj::gate_policy::GateConfig::default()
                             }
                         };
-                        // A performer that does not read stamps from
-                        // `[global]` alone, like the file that does not
-                        // load above: PreCall refused on it already.
                         let performer = {
                             let db = dispatcher.kernel_db().lock();
                             crate::kj::gate_policy::performer_of(&db, Some(ctx.context_id)).unwrap_or_else(|e| {
@@ -2786,11 +2269,6 @@ impl Broker {
                         let mut plan_value = serde_json::json!({
                             "statements": statements,
                         });
-                        // Mechanical walk: the classification decision lives
-                        // entirely in `kj::readonly::is_read_only_kj`, keyed
-                        // off the typed `PlannedCommand`s already in hand —
-                        // this loop only mirrors the result onto the JSON
-                        // twin at the same position.
                         if let Some(stmt_json) = plan_value
                             .get_mut("statements")
                             .and_then(|v| v.as_array_mut())
@@ -3037,14 +2515,7 @@ impl Broker {
         }
     }
 
-    /// The gate policy's asking statements in `command`, described for an
-    /// ask: ask-tier statements, and uncovered ones unless the actor is a
-    /// live root character (`Broker::actor_is_root`). `Ok(None)` when none asks,
-    /// the program is allowed or denied (PreCall decided those already), or
-    /// the program does not plan: the
-    /// executor parses with the same kaish parser, so it runs nothing and
-    /// reports the parse error itself. `Err` when the config does not load,
-    /// or the actor's sheet does not read, so the call is refused.
+    /// Asking statements in `command` under gate policy (`Ok(None)` when allowed/denied/unparseable).
     async fn ask_tier(&self, command: &str, ctx: &CallContext) -> Result<Option<AskTier>, String> {
         let Ok(statements) = kaish_kernel::ast::plan::plan_program(command) else {
             return Ok(None);
@@ -3062,10 +2533,7 @@ impl Broker {
         Ok(policy.describe_asks_planned(&statements, !root).map(|description| AskTier { description, council }))
     }
 
-    /// Whether the council or the guardian reads `ctx`'s decisions: the rule
-    /// `consult` reads ([`crate::council::gate::judged`]), so a console and a
-    /// root console are not under either. With no dispatcher wired there is no
-    /// council. `Err` when the pointers do not read.
+    /// Whether the council or guardian judges `ctx`'s decisions (`false` for consoles or without a dispatcher).
     async fn council_applies(
         &self,
         config: &crate::kj::gate_policy::GateConfig,
@@ -3077,11 +2545,7 @@ impl Broker {
         crate::council::gate::judged(&db, config, ctx.context_id, performer)
     }
 
-    /// Whether `ctx`'s actor is a live root character: a person's hands, so
-    /// an uncovered statement runs without an ask. Any other actor, including
-    /// a principal with no sheet, takes a model's posture. With no dispatcher
-    /// wired there are no sheets, so no actor is a root. `Err` when the sheet
-    /// does not read.
+    /// Whether `ctx`'s actor is a live root character (uncovered statements run without an ask).
     async fn actor_is_root(&self, ctx: &CallContext) -> Result<bool, String> {
         let Some(dispatcher) = self.kj_dispatcher().await else {
             return Ok(false);
@@ -3093,10 +2557,7 @@ impl Broker {
         }
     }
 
-    /// The gate policy over a planned program at full depth, composed the
-    /// way `run_gate` composes it: learned exact rules, family rules, then
-    /// the config and builtin tiers. With no dispatcher wired there is no
-    /// ledger, and the config and builtin tiers decide alone.
+    /// Evaluate gate policy at full depth (learned rules + config + builtins).
     async fn program_policy(
         &self,
         command: &str,
@@ -3119,21 +2580,8 @@ impl Broker {
             .map_err(|e| format!("gate policy could not read its rules: {e} (fail-closed — a ledger fault, not a decision)"))
     }
 
-    /// Open the ask for an ask-tier statement on the RPC shell paths.
-    ///
-    /// These paths never reach the shell gate, which asks for the tier on
-    /// the `shell_write` tool path, so the ask opens here, once the hooks
-    /// have let the call proceed: a hook's deny refuses without asking a
-    /// human first. `None` means no ask-tier statement, or a human already
-    /// allowed it. A config that stopped loading is gate unavailable. See `docs/gate-policy-tuning.md`,
-    /// "Settled while reviewing".
-    ///
-    /// The council reads the ask first when `gate.toml` enables it for the
-    /// caller's performer and the actor is not a live root character,
-    /// whose uncovered statements run without an ask here. Its verdict
-    /// reaches the gate's own evaluation through `run_permission_ask`; a
-    /// council allow leaves an auto-decided row naming the council and the
-    /// call proceeds (`docs/council.md`, "Where it plugs in").
+    /// Open the gate-policy ask for RPC shell paths after PreCall hooks pass.
+    /// Consults the council first when enabled for `ctx`'s performer and non-root actor.
     async fn ask_tier_ask(
         &self,
         command: &str,
@@ -3268,10 +2716,7 @@ impl Broker {
         server.list_resources(ctx).await
     }
 
-    /// Read a single resource by URI and emit a root `BlockKind::Resource`
-    /// block into the calling context (exit #1). Records the new block id in
-    /// `resource_parents` so a future `ResourceUpdated` flush can emit child
-    /// blocks parented to this one (D-43).
+    /// Read a resource by URI and emit a root `BlockKind::Resource` block, recording its parent id.
     pub async fn read_resource(
         &self,
         instance: &InstanceId,
@@ -3281,11 +2726,7 @@ impl Broker {
         let server = self.resolve_instance(instance).await?;
         let result = server.read_resource(uri, ctx).await?;
 
-        // Emit a root Resource block for the read. Only the first content
-        // chunk drives the block payload; additional chunks are rare (rmcp's
-        // `ReadResourceResult.contents` is Vec-shaped). If a server returns
-        // zero chunks, synthesize an empty text body so the block still
-        // surfaces.
+        // First content chunk drives the block payload (synthesizes empty text if none).
         if let Some(docs) = self.documents.read().await.clone() {
             let payload = resource_payload_from_contents(
                 instance,
@@ -3321,18 +2762,7 @@ impl Broker {
         Ok(result)
     }
 
-    /// Subscribe this context to `uri` updates on `instance`. Idempotent at
-    /// the caller layer: the HashSet dedupes repeated calls, but the
-    /// underlying server call runs on every invocation (servers that track
-    /// their own idempotency will no-op).
-    ///
-    /// If no root Resource block exists for `(context_id, instance, uri)`
-    /// yet (i.e. the caller did not first call `read_resource`), we do a
-    /// read here so `handle_resource_flush` has a parent to thread child
-    /// blocks under. Without this, subscribe-before-read was a silent trap:
-    /// `self.subscriptions` would have the entry, but `resource_parents`
-    /// would not, and every update would be filtered out in
-    /// `handle_resource_flush`.
+    /// Subscribe this context to `uri` updates on `instance`, seeding a root resource block if missing.
     pub async fn subscribe(
         &self,
         instance: &InstanceId,
@@ -3362,9 +2792,7 @@ impl Broker {
         Ok(())
     }
 
-    /// Tear down a previously-created subscription. Idempotent: a second
-    /// call with the same (instance, uri) is a no-op on the broker's table
-    /// and delegates to the server (which may also no-op).
+    /// Tear down a subscription (idempotent).
     pub async fn unsubscribe(
         &self,
         instance: &InstanceId,
@@ -3518,11 +2946,7 @@ impl Broker {
         }
     }
 
-    /// Emit a notification block into every bound context that allows this
-    /// instance. Walks bindings (no reverse index; the table stays small).
-    /// No-op when `documents` is unset (broker constructed without bootstrap).
-    /// Emit one block per non-empty part of `delta` into the bound contexts.
-    /// A changed tool's block carries its new definition in full.
+    /// Emit one block per non-empty part of `delta` into bound contexts.
     async fn emit_tool_delta(self: &Arc<Self>, id: &InstanceId, delta: ToolDelta) {
         use kaijutsu_types::NotificationKind as Kind;
         let batches = [
@@ -3621,13 +3045,7 @@ impl Broker {
         }
     }
 
-    /// Emit a notification block into a single specific context, regardless
-    /// of whether that context's binding currently allows the instance.
-    /// Used for binding-mutation diff emissions where the mutation
-    /// itself is the trigger, not ongoing binding membership. Still runs
-    /// `OnNotification` hooks for consistency with `emit_for_bindings`.
-    /// True once the context holds a model block. Without a block store
-    /// (bare broker tests) every context counts as having run.
+    /// True once the context holds a model block (`true` without a block store).
     async fn model_has_run(&self, context_id: ContextId) -> bool {
         let Some(docs) = self.documents.read().await.clone() else { return true };
         docs.block_snapshots(context_id)
@@ -3635,6 +3053,7 @@ impl Broker {
             .unwrap_or(true)
     }
 
+    /// Emit a notification block into one specific context regardless of binding membership.
     async fn emit_for_context(
         self: &Arc<Self>,
         context_id: ContextId,
@@ -3651,10 +3070,7 @@ impl Broker {
         .await;
     }
 
-    /// Shared per-context emission body used by both `emit_for_bindings` and
-    /// `emit_for_context`. Evaluates `OnNotification` hooks then writes the
-    /// block. Silent on hook errors (emits anyway)
-    /// so transient hook failures don't swallow notifications.
+    /// Evaluate `OnNotification` hooks and emit the block (emits anyway on hook error).
     async fn emit_into_context(
         self: &Arc<Self>,
         ctx: ContextId,
@@ -3677,11 +3093,7 @@ impl Broker {
         ).await;
     }
 
-    /// Schedule a `flush` timer for `(instance, kind, uri)` if none is
-    /// pending. When the timer elapses, it calls `coalescer.flush()` and
-    /// emits a single Coalesced summary notification block per bound context.
-    /// `uri` is `Some(...)` for `NotifKind::ResourceUpdated` (D-40); `None`
-    /// for Log / PromptsChanged.
+    /// Schedule a coalesced-notification flush timer for `(instance, kind, uri)`.
     async fn schedule_flush(
         self: &Arc<Self>,
         instance: InstanceId,
@@ -3723,12 +3135,7 @@ impl Broker {
         timers.insert(key, handle);
     }
 
-    /// Schedule a window-flush timer for `ResourceUpdated` on `(instance, uri)`
-    /// (D-43). When the window elapses, the broker re-reads the
-    /// URI once and emits a child `BlockKind::Resource` block per subscribed
-    /// context. `Broker::coalescer::flush` is called for bookkeeping (clears
-    /// the window); the coalesced count is unused because the re-read result
-    /// itself stands in for the "N updates happened" signal.
+    /// Schedule a coalesced `ResourceUpdated` re-read timer for `(instance, uri)`.
     async fn schedule_resource_flush(
         self: &Arc<Self>,
         instance: InstanceId,
@@ -3749,8 +3156,6 @@ impl Broker {
         let uri_for_task = uri.clone();
         let handle = tokio::spawn(async move {
             tokio::time::sleep(window).await;
-            // Clear the coalescer window; the return value (count) is only
-            // interesting for telemetry — the re-read itself is what we emit.
             let _ = broker.coalescer.flush(
                 &instance_for_task,
                 NotifKind::ResourceUpdated,
@@ -3767,47 +3172,25 @@ impl Broker {
     }
 }
 
-/// Phase-evaluation result (§4.3).
 #[derive(Debug)]
 enum PhaseOutcome {
-    /// No terminal match; proceed to the next stage.
     Continue,
-    /// A `ShortCircuit` or `Invoke` body produced a synthesized result that
-    /// replaces the would-be server call (or converts an error into success
-    /// in `OnError`).
     ShortCircuit {
         hook_id: HookId,
         result: KernelToolResult,
     },
-    /// A `Deny` hook matched, or an `Ask` hook's subscriber answered "no".
-    /// `reason` reaches the model on the refusal: a verdict delivered
-    /// without one reads exactly like a broken control, and there is no
-    /// adversary inside the trust boundary to withhold it from. `ask` is the durable ask this deny
-    /// came from, and `None` for a hook body that denied outright with no
-    /// gate involved.
     Deny {
         hook_id: HookId,
         reason: String,
         ask: Option<AskRef>,
     },
-    /// An `Ask` hook fired but never reached a verdict — no subscriber
-    /// attached, or nobody answered in time. Distinct from `Deny` so the
-    /// LLM-visible error is built by `McpError::gate_unavailable`, not
-    /// `McpError::denied_by_hook` — gate unavailable and denied stay
-    /// distinguishable to a model (`docs/gate-resume.md`).
-    /// `reason` reaches the model, same as `Deny`; `ask` is the durable
-    /// row, when the gate got far enough to record one.
+    /// `Ask` hook could not reach a verdict (no reviewer / gate fault).
     GateUnavailable {
         hook_id: HookId,
         reason: String,
         ask: Option<AskRef>,
     },
-    /// An `Ask` hook fired, its ask committed, and nobody has answered yet.
-    /// Nothing ran and nothing waited — the gate does not block. Distinct
-    /// from both neighbours because the three answer different questions:
-    /// somebody said no, the control is broken, the question is open.
-    /// LLM-visible via `McpError::gate_pending`, carrying `reason` and the
-    /// `ask` naming the durable row its reviewer answers.
+    /// `Ask` hook recorded a durable ask and returned immediately without blocking.
     GatePending {
         hook_id: HookId,
         reason: String,
@@ -3824,29 +3207,16 @@ pub trait ResultReview: Send + Sync {
     async fn wait_for_review(&self, ask: &kaijutsu_types::AskRef) -> McpResult<()>;
 }
 
-/// Per-phase payload for hook evaluation. Carries the data a phase observes
-/// *in addition to* the call site (`(instance, tool, args, principal,
-/// context)`) — i.e. the prior call's result for `PostCall` and the prior
-/// failure for `OnError`. `PreCall` and `OnNotification` see no extra
-/// payload (PreCall has no result yet; OnNotification carries its data in
-/// the synthetic call params already).
+/// Per-phase payload (`PostCall` result or `OnError` failure).
 #[derive(Default)]
 enum PhasePayload<'a> {
     #[default]
     None,
-    /// PostCall: the result the prior server call produced (real or
-    /// short-circuited synthetic). Surfaced as `KJ_TOOL_RESULT` to kaish
-    /// hook bodies.
     Result(&'a KernelToolResult, Option<&'a dyn ResultReview>),
-    /// OnError: the failure the prior call produced. Surfaced as
-    /// `KJ_TOOL_ERROR` to kaish hook bodies.
     Error(&'a McpError, Option<&'a dyn ResultReview>),
 }
 
-/// Stable JSON encoding of a `KernelToolResult` for `KJ_TOOL_RESULT`.
-/// Shape is independent of the internal type — adding a new `ToolContent`
-/// variant requires extending this match, which is the intended choke
-/// point for keeping the hook-visible wire shape stable across refactors.
+/// Hook-visible JSON encoding of a `KernelToolResult` (`KJ_TOOL_RESULT`).
 fn result_to_hook_json(r: &KernelToolResult) -> String {
     let content: Vec<serde_json::Value> = r
         .content
@@ -3864,13 +3234,7 @@ fn result_to_hook_json(r: &KernelToolResult) -> String {
     .to_string()
 }
 
-/// Stable JSON encoding of an `McpError` for `KJ_TOOL_ERROR`. `kind` is the
-/// variant name; `message` is the `Display` rendering; `details` is a
-/// variant-specific structured payload (or `null` for variants without
-/// extra data). New `McpError` variants require extending this match —
-/// the unreachable sentinel would catch a missed variant at compile time
-/// if `McpError` were `#[non_exhaustive]`; it isn't, so keep this in sync
-/// with `error.rs`.
+/// Hook-visible JSON encoding of an `McpError` (`KJ_TOOL_ERROR`). Keep in sync with `error.rs`.
 fn error_to_hook_json(e: &McpError) -> String {
     let (kind, details) = match e {
         McpError::Unsupported => ("Unsupported", serde_json::Value::Null),
@@ -3900,14 +3264,7 @@ fn error_to_hook_json(e: &McpError) -> String {
         McpError::Cancelled => ("Cancelled", serde_json::Value::Null),
         McpError::RemovedContextCwd(_) => ("RemovedContextCwd", serde_json::Value::Null),
         McpError::Refused(r) => {
-            // Every `McpError::Refused` is composed by `refused_gate`, so
-            // only the gate's three kinds reach this arm today. The
-            // capability kinds are named anyway: the match is exhaustive
-            // over `RefusalKind`, which is what makes a new kind a compile
-            // error here rather than a silently mistagged log line.
-            //
-            // The tags are a stable three-way split for consumers reading
-            // these journal entries.
+            // Exhaustive over `RefusalKind` so new variants fail to compile here.
             let kind = match r.kind {
                 RefusalKind::Denied => "Denied",
                 RefusalKind::Pending => "GatePending",
@@ -3987,16 +3344,7 @@ fn error_to_hook_json(e: &McpError) -> String {
     .to_string()
 }
 
-/// Build a synthetic `KernelCallParams` for OnNotification evaluation. Hook
-/// entries match on `(instance, tool)`; notifications have no tool name, so
-/// we use `__notification.<kind>` as the synthetic tool — users filter with
-/// `match_tool: Some("__notification.log")` or similar. The `__` prefix is
-/// the convention for synthetic names; real instances must not advertise
-/// tools in that namespace.
-///
-/// `tools` is surfaced as a JSON array in `arguments` so future
-/// expression-based matchers can fire on specific tool names within a
-/// batched event.
+/// Synthetic `KernelCallParams` (`__notification.<kind>`) for `OnNotification` matching.
 fn build_notification_synth(
     instance: &InstanceId,
     payload: &NotificationPayload,
@@ -4014,11 +3362,7 @@ fn build_notification_synth(
     }
 }
 
-/// Collect `(InstanceId, tool_name)` pairs into a stable
-/// `Vec<(InstanceId, Vec<String>)>`. Within each instance the tool names
-/// are sorted lexicographically; the outer Vec is sorted by instance id.
-/// Stable ordering keeps `summary_line()` deterministic across runs even
-/// though the input came from a `HashSet`.
+/// Group `(InstanceId, tool_name)` pairs sorted by instance and tool name.
 fn group_pairs_by_instance<'a, I>(pairs: I) -> Vec<(InstanceId, Vec<String>)>
 where
     I: IntoIterator<Item = &'a (InstanceId, String)>,
@@ -4038,8 +3382,7 @@ where
     out
 }
 
-/// Predicate for a single hook entry against a call site. Pure (no awaits,
-/// no side effects) — callable while holding a read lock.
+/// Pure predicate matching a hook entry against a call site (safe under read lock).
 fn hook_matches(
     entry: &super::hook_table::HookEntry,
     params: &KernelCallParams,
@@ -4068,9 +3411,6 @@ fn hook_matches(
     true
 }
 
-/// Tracing attribution for a `ShortCircuit` result — D-49. Event, not a new
-/// span, so the parent `broker.call_tool` span remains the correlation
-/// anchor.
 fn emit_short_circuit_attribution(phase: McpHookPhase, hook_id: &HookId) {
     tracing::info!(
         hook_id = %format!("hook:{hook_id}"),
@@ -4079,8 +3419,6 @@ fn emit_short_circuit_attribution(phase: McpHookPhase, hook_id: &HookId) {
     );
 }
 
-/// Tracing attribution for a `Deny` result. The journal keeps the full
-/// record; the model gets the same `reason` on the refusal itself.
 fn emit_deny_attribution(phase: McpHookPhase, hook_id: &HookId, reason: &str) {
     tracing::info!(
         hook_id = %format!("hook:{hook_id}"),
@@ -4090,10 +3428,6 @@ fn emit_deny_attribution(phase: McpHookPhase, hook_id: &HookId, reason: &str) {
     );
 }
 
-/// Tracing attribution for a `GateUnavailable` result — an `Ask` hook that
-/// never reached a verdict. Kept as its own event name (`hook.gate_unavailable`,
-/// not `hook.deny`) so a trace consumer can tell a broken control apart from
-/// an actual "no" without parsing `reason` prose.
 fn emit_gate_unavailable_attribution(phase: McpHookPhase, hook_id: &HookId, reason: &str) {
     tracing::info!(
         hook_id = %format!("hook:{hook_id}"),
@@ -4103,9 +3437,6 @@ fn emit_gate_unavailable_attribution(phase: McpHookPhase, hook_id: &HookId, reas
     );
 }
 
-/// Attribution for a call that recorded an ask and returned without running.
-/// Its own event name, not `hook.gate_unavailable`: an operator counting
-/// broken gates must not be counting open questions.
 fn emit_gate_pending_attribution(phase: McpHookPhase, hook_id: &HookId, reason: &str) {
     tracing::info!(
         hook_id = %format!("hook:{hook_id}"),
@@ -4115,8 +3446,7 @@ fn emit_gate_pending_attribution(phase: McpHookPhase, hook_id: &HookId, reason: 
     );
 }
 
-/// Long-running task per registered instance. Receives `ServerNotification`
-/// events and dispatches them through the coalescer / diff / emission paths.
+/// Per-instance notification pump dispatching into coalescer, tool diffs, and emission.
 async fn pump_loop(
     broker: Arc<Broker>,
     id: InstanceId,
@@ -4175,10 +3505,7 @@ async fn pump_loop(
                 }
             }
             Ok(ServerNotification::ResourceUpdated { uri }) => {
-                // D-45: default policy sets max_in_window=0 for ResourceUpdated,
-                // so the first event always returns StartWindow. PassThrough
-                // is unreachable under the default policy; if a custom policy
-                // raises the cap we just re-read synchronously the same way.
+                // Default policy sets `max_in_window = 0`, so first event returns `StartWindow`.
                 match broker.coalescer.observe(
                     &id,
                     NotifKind::ResourceUpdated,
@@ -4204,11 +3531,7 @@ async fn pump_loop(
                 total,
                 message,
             }) => {
-                // Surfacing this as a log keeps a long kaibo consult
-                // distinguishable from a hung one.
-                // Deliberately NOT routed through the coalescer — progress is
-                // already rate-limited by the sender, and collapsing it would
-                // destroy exactly the liveness signal we came for.
+                // Not coalesced: sender-rate-limited liveness signal.
                 tracing::info!(
                     instance = %id,
                     token = %token,
@@ -4219,12 +3542,7 @@ async fn pump_loop(
                 );
             }
             Ok(ServerNotification::Elicitation(req)) => {
-                // No collector wired yet (docs/issues.md, elicitation slice
-                // 1b) — `BrokerClientHandler::create_elicitation` has already
-                // declined by the time this arrives. Log it rather than
-                // dropping it on the floor: until something can answer, the
-                // only thing that makes an unanswerable question actionable is
-                // knowing it was asked, and by whom.
+                // `BrokerClientHandler::create_elicitation` already declined (no collector wired yet).
                 tracing::warn!(
                     instance = %id,
                     message = %req.message,
@@ -4258,15 +3576,7 @@ async fn handle_tools_changed(broker: &Arc<Broker>, id: &InstanceId) {
     broker.emit_tool_delta(id, delta).await;
 }
 
-/// D-43 flush body: re-read the URI **once** and fan the fresh payload out
-/// to every subscribed context as a child `BlockKind::Resource` block under
-/// that context's original root read. On re-read failure, emit a `Log
-/// { level: Warn }` notification under each parent instead of a fake
-/// Resource block.
-///
-/// One read for N subscribers, not N — otherwise bursty resources get
-/// N-amplified against the external server and subscribers can observe
-/// divergent content if the resource updates mid-fanout.
+/// Re-read a resource URI once and fan out child `BlockKind::Resource` blocks (or warn `Log` blocks on failure).
 async fn handle_resource_flush(broker: &Arc<Broker>, id: &InstanceId, uri: &str) {
     let server = match broker.instances.read().await.get(id).cloned() {
         Some(s) => s,
@@ -4327,8 +3637,6 @@ async fn handle_resource_flush(broker: &Arc<Broker>, id: &InstanceId, uri: &str)
             }
         }
         Err(e) => {
-            // D-43 failure path: one Log notification per subscriber,
-            // parented under their own root Resource block.
             let detail = format!("re-read of {} failed: {:?}", uri, e);
             let fail_synth = KernelCallParams {
                 instance: id.clone(),
@@ -4365,9 +3673,7 @@ async fn handle_resource_flush(broker: &Arc<Broker>, id: &InstanceId, uri: &str)
     }
 }
 
-/// Build a `ResourcePayload` from the first `KernelResourceContents` chunk
-/// of a `read_resource` result. Missing contents → empty-text payload so the
-/// block still surfaces.
+/// Build a `ResourcePayload` from the first `KernelResourceContents` chunk.
 fn resource_payload_from_contents(
     instance: &InstanceId,
     uri: &str,
@@ -4482,9 +3788,7 @@ pub(crate) fn estimate_result_size(result: &KernelToolResult) -> usize {
         }
     }
     if let Some(v) = &result.structured {
-        // A result whose body IS its structured payload (the shell envelope
-        // sets both to one value) is one payload, not two. Counting it twice
-        // would trip truncation at half the configured `max_result_bytes`.
+        // Don't double-count when `content` mirrors `structured` (shell envelope).
         let mirrored = matches!(
             result.content.as_slice(),
             [super::types::ToolContent::Json(body)] if body == v
@@ -4496,9 +3800,7 @@ pub(crate) fn estimate_result_size(result: &KernelToolResult) -> usize {
     total
 }
 
-/// Round `idx` down to the nearest UTF-8 char boundary in `s` (never past
-/// `s.len()`). Used for the head cut — shrinking toward the start keeps the
-/// head strictly within budget.
+/// Round `idx` down to a UTF-8 char boundary in `s` (`<= s.len()`).
 fn char_boundary_floor(s: &str, idx: usize) -> usize {
     let mut idx = idx.min(s.len());
     while idx > 0 && !s.is_char_boundary(idx) {
@@ -4507,9 +3809,7 @@ fn char_boundary_floor(s: &str, idx: usize) -> usize {
     idx
 }
 
-/// Round `idx` up to the nearest UTF-8 char boundary in `s` (never past
-/// `s.len()`). Used for the tail cut — growing toward the end keeps the
-/// tail strictly within budget (a later start means a shorter tail).
+/// Round `idx` up to a UTF-8 char boundary in `s` (`<= s.len()`).
 fn char_boundary_ceil(s: &str, idx: usize) -> usize {
     let mut idx = idx.min(s.len());
     while idx < s.len() && !s.is_char_boundary(idx) {
@@ -4518,50 +3818,17 @@ fn char_boundary_ceil(s: &str, idx: usize) -> usize {
     idx
 }
 
-/// The marker for `n` bytes cut from a result over its `budget`, the same
-/// `[cut: …]` form the shell preview uses.
 fn elision_marker(n: usize, budget: usize) -> String {
     format!("\n[cut: {n} bytes, over the {budget}-byte result limit]\n")
 }
 
-/// Truncate a tool result so its serialized size fits inside `budget`,
-/// keeping a head *and* a tail with a `[cut: N bytes, …]` marker in
-/// between (M3-D4, head+tail revision).
-///
-/// Compiler and test output put the useful part — errors, the summary line
-/// — at the *end*. The original prefix-only strategy threw exactly that
-/// away. This keeps roughly the first 30% and last 70% of the available
-/// body budget (after reserving room for the marker itself), favoring the
-/// tail without discarding the head entirely (early context, e.g. the
-/// invoked command line, still matters).
-///
-/// `structured` is dropped unconditionally — it's an indivisible blob and
-/// easier for the model to lose entirely than partially.
-///
-/// Both cut points are rounded to UTF-8 char boundaries
-/// (`char_boundary_floor`/`char_boundary_ceil`) so this never produces
-/// invalid UTF-8 mid-character, no matter where a multi-byte char happens
-/// to straddle the naive byte offset. The head cut rounds *down* and the
-/// tail cut rounds *up* — both directions only ever shrink what's kept, so
-/// the emitted result never exceeds `budget` even after rounding.
-///
-/// Degenerate cases are handled explicitly: if `budget` is smaller than the
-/// marker text itself, emit as much of the marker as fits (char-boundary
-/// safe) and nothing else — there's no room for real content either way.
-/// If `content` is only slightly over `budget`, the fixed marker overhead
-/// (~50 bytes) still applies; this mirrors the previous footer-based
-/// implementation's same fixed overhead and is inherent to any
-/// marker-based truncation scheme, not a new regression.
+/// Truncate a tool result to `budget` bytes, keeping 30% head / 70% tail on
+/// UTF-8 boundaries with a `[cut: ...]` marker. JSON object bodies shrink their
+/// longest string values in place to stay parseable; flat text drops `structured`.
 pub(crate) fn truncate_result_to_budget(result: &mut KernelToolResult, budget: usize) {
     use super::types::ToolContent;
 
-    // A lone JSON object body is the model's entire reading of the call, so
-    // it must stay parseable: shrink the strings inside it and keep every key
-    // (`shrink_json_to_budget`). Cutting the serialization head+tail would
-    // take the exit code and status along with the output that overflowed.
-    // `structured` mirrors the shrunk body rather than being dropped, because
-    // for these results the two are one value and a consumer reading the
-    // envelope structurally should see the same truncation the model saw.
+    // Keep lone JSON object bodies parseable by shrinking inner strings in place.
     if let [ToolContent::Json(v)] = result.content.as_mut_slice() {
         if v.is_object() && shrink_json_to_budget(v, budget) {
             result.structured = Some(v.clone());
@@ -4569,8 +3836,6 @@ pub(crate) fn truncate_result_to_budget(result: &mut KernelToolResult, budget: u
         }
     }
 
-    // Flatten into one string — head+tail truncation needs to look across
-    // item boundaries, which the old per-item prefix walk couldn't do.
     result.structured = None;
     let combined: String = std::mem::take(&mut result.content)
         .into_iter()
@@ -4586,13 +3851,7 @@ pub(crate) fn truncate_result_to_budget(result: &mut KernelToolResult, budget: u
         return;
     }
 
-    // Reserve room for the marker using `total` as the elided-byte-count
-    // placeholder. `elided` (computed below, after head/tail are chosen)
-    // can never exceed `total`, so its digit count — and therefore the
-    // real marker's length — can never exceed this placeholder's. That
-    // makes the reservation a safe upper bound in one pass, no reconcile
-    // needed (it can leave a few bytes of budget unused; it can never
-    // overflow it).
+    // Reserve marker length using `total` as an upper bound for `elided` digit count.
     let placeholder_marker = elision_marker(total, budget);
     let marker_reserve = placeholder_marker.len();
     if marker_reserve >= budget {
@@ -4621,10 +3880,7 @@ pub(crate) fn truncate_result_to_budget(result: &mut KernelToolResult, budget: u
     result.content = vec![ToolContent::Text(out)];
 }
 
-/// Shrink `s` to at most `budget` bytes, keeping a head and a tail with the
-/// elision marker between them. The same 30/70 split and char-boundary rules
-/// `truncate_result_to_budget` uses on a text body; extracted so a JSON body
-/// can elide the strings *inside* it by the same rule.
+/// Elide the middle of `s` to fit `budget` bytes (30/70 split, char-boundary safe).
 fn elide_middle(s: &str, budget: usize) -> String {
     let total = s.len();
     if total <= budget {
@@ -4651,24 +3907,9 @@ fn elide_middle(s: &str, budget: usize) -> String {
     out
 }
 
-/// Shrink a JSON object body until its serialization fits `budget`, by
-/// eliding the middle of its longest string value and repeating.
-///
-/// A JSON body is the model's whole reading of the call (the `shell` envelope
-/// is one — `docs/shell-envelope.md`), so cutting its *serialization* head+tail
-/// the way a text body is cut leaves the model unparseable text: it loses the
-/// exit code and the status along with the output that overflowed. Eliding
-/// inside the strings keeps every key readable and costs only the output that
-/// did not fit, which is the part truncation was always meant to take.
-///
-/// Returns false when the object cannot be made to fit even with every string
-/// emptied — its own keys and structure exceed the budget — and the caller
-/// falls back to text truncation, because at that budget nothing readable
-/// survives either way.
+/// Shrink a JSON object by eliding its longest string fields until serialized length fits `budget`.
+/// Returns `false` if even emptying all strings exceeds `budget`.
 fn shrink_json_to_budget(value: &mut serde_json::Value, budget: usize) -> bool {
-    // Each pass empties or shortens the single longest string, so the
-    // serialized length strictly decreases while any non-empty string
-    // remains. The bound is the number of string fields.
     loop {
         let len = value.to_string().len();
         if len <= budget {
@@ -4678,8 +3919,6 @@ fn shrink_json_to_budget(value: &mut serde_json::Value, budget: usize) -> bool {
         let Some(obj) = value.as_object_mut() else {
             return false;
         };
-        // The longest string value, by serialized cost. Ties go to the first
-        // key in iteration order — arbitrary but deterministic.
         let Some(key) = obj
             .iter()
             .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.len())))
@@ -4687,17 +3926,10 @@ fn shrink_json_to_budget(value: &mut serde_json::Value, budget: usize) -> bool {
             .max_by_key(|(_, n)| *n)
             .map(|(k, _)| k)
         else {
-            // Nothing left to shrink and it still does not fit.
             return false;
         };
         let current = obj[&key].as_str().unwrap_or_default().to_string();
-        // Escaping only ever adds bytes, so cutting `over` bytes out of the
-        // raw string removes at least `over` from the serialization. The
-        // marker is charged for here so the loop converges instead of
-        // trading one overflow for another — at its SERIALIZED cost, not its
-        // raw one: the marker carries newlines, and a newline inside a JSON
-        // string is the two bytes `\n`. Charging the raw length left a pass
-        // short of its target.
+        // Charge the serialized marker cost (JSON escaping turns `\n` into two bytes).
         let marker = elision_marker(current.len(), budget);
         let marker_cost = serde_json::Value::String(marker).to_string().len();
         let target = current.len().saturating_sub(over + marker_cost);
@@ -4706,8 +3938,6 @@ fn shrink_json_to_budget(value: &mut serde_json::Value, budget: usize) -> bool {
         } else {
             elide_middle(&current, target)
         };
-        // Defensive: if a pass fails to shrink the string, empty it rather
-        // than spin. Reaching this means the arithmetic above is wrong.
         if shrunk.len() >= current.len() {
             obj[&key] = serde_json::Value::String(String::new());
         } else {
@@ -6145,16 +5375,7 @@ mod tests {
         );
     }
 
-    /// Defect 2: `unregister` used to only drop the instance from the
-    /// registry map. The underlying `Arc<dyn McpServerLike>` — and for
-    /// `ExternalMcpServer`, the child process it wraps — only actually went
-    /// away once every clone of that `Arc` was dropped, which could be much
-    /// later (or never, if something else kept a reference) rather than at
-    /// `unregister` time. On `kj mcp reload`, that meant a removed server's
-    /// subprocess kept running until the last `Arc` happened to drop —
-    /// dropping merely closes stdin/stdout, and many MCP servers don't exit
-    /// on EOF, so the process could leak indefinitely. `unregister` must
-    /// explicitly call `shutdown()` rather than relying on `Drop`.
+    /// `unregister` explicitly calls `shutdown()` rather than relying on `Arc` drop.
     #[tokio::test]
     async fn unregister_shuts_down_the_server() {
         let (broker, _store, ctx) = wired_broker().await;
@@ -6178,15 +5399,7 @@ mod tests {
         );
     }
 
-    /// Defect 2, ordering half: `unregister` must not block on (or be
-    /// broken by) a call that's already in flight against the same
-    /// instance. `resolve_instance` hands an in-flight call its own `Arc`
-    /// clone before `unregister` ever runs, so `unregister`'s `shutdown()`
-    /// call — which acts on a *different* clone of the same `Arc` — races
-    /// it. The in-flight call finishing on its own (never hanging) and
-    /// `unregister` returning promptly (never waiting on it) are both
-    /// required; CLAUDE.md accepts the call failing loudly as a side effect
-    /// of that race, just never a silent hang.
+    /// `unregister` must return promptly without waiting on an in-flight call.
     #[tokio::test]
     async fn unregister_does_not_hang_with_a_call_in_flight() {
         let broker = Arc::new(Broker::new());
@@ -6924,23 +6137,8 @@ mod tests {
         assert!(child_uris.contains("file:///b"));
     }
 
-    /// A cleared binding STAYS cleared across a re-read.
-    ///
-    /// `clear_binding` used to drop only the in-memory entry, and `binding()`
-    /// re-hydrates from the kernel DB on a cache miss — so the next read
-    /// resurrected the row and `kj binding reset` reported "now denies all"
-    /// while the loadout came straight back. Note what this means for test
-    /// design: BOTH readers saw the same stale row, so no
-    /// cache-versus-database divergence test would have caught it. The thing
-    /// to assert is durability, not agreement.
-    ///
-    /// The context has to be REGISTERED in the same kernel DB, and the
-    /// precondition has to read the durable row rather than the cache.
-    /// `context_bindings.context_id` references `contexts`, so an
-    /// unregistered id makes the upsert fail the foreign key;
-    /// `persist_binding` logs that at WARN and returns, leaving nothing to
-    /// resurrect — and a cache-level precondition still passes, so the test
-    /// reports success while covering nothing.
+    /// `clear_binding` deletes the durable row so `binding()` does not re-hydrate it.
+    /// Note: the context must be registered in `kernel_db` to satisfy the FK.
     #[tokio::test]
     async fn a_cleared_binding_does_not_come_back_on_the_next_read() {
         let (broker, _store, _unused) = wired_broker().await;
@@ -7015,17 +6213,7 @@ mod tests {
         assert_eq!(unsubs.len(), 3, "each uri unsubscribed once");
     }
 
-    /// Narrowing a binding tears down that instance's subscriptions for
-    /// this context.
-    ///
-    /// A binding cleans the state it owns (tool grants, `name_map`, in
-    /// `ContextToolBinding::revoke`), but `subscriptions` and
-    /// `resource_parents` live on the broker keyed by context, and nothing
-    /// swept them when a binding narrowed. `handle_resource_flush` builds
-    /// its targets from those two maps and never consults the binding, so
-    /// the context kept receiving resource blocks from an instance it had
-    /// revoked — for the life of the process, since only unregister and
-    /// `clear_binding` tore anything down.
+    /// `unbind` sweeps `subscriptions` and `resource_parents` for this context.
     #[tokio::test]
     async fn unbind_unsubscribes_that_instance_for_this_context() {
         let (broker, _store, ctx) = wired_broker().await;
@@ -7062,14 +6250,7 @@ mod tests {
         );
     }
 
-    /// Narrowing ONE context must not unsubscribe another context that
-    /// still binds the same instance.
-    ///
-    /// This is why the teardown is per-context rather than a reuse of
-    /// `teardown_subscriptions_for_instance`, which sweeps every context and
-    /// is correct only for unregister, where the instance itself is leaving.
-    /// Anyone looking at the two functions and seeing near-duplicate bodies
-    /// should read this test before merging them.
+    /// Narrowing one context must leave sibling contexts' upstream subscriptions intact.
     #[tokio::test]
     async fn narrowing_one_context_leaves_a_sibling_context_subscribed() {
         let (broker, store, ctx) = wired_broker().await;
@@ -7098,11 +6279,7 @@ mod tests {
 
         broker.unbind(ctx, &InstanceId::new("res")).await.unwrap();
 
-        // The server must still hold the subscription: the sibling context
-        // is a live subscriber, and `unsubscribe` is per (instance, uri)
-        // with no notion of who asked, so sending it here would silently
-        // stop the sibling's updates. This assertion caught exactly that
-        // bug in the first version of this teardown.
+        // `unsubscribe` is per (instance, uri), so sibling keeps it alive upstream.
         assert!(
             server_handle.was_subscribed("file:///a"),
             "the upstream subscription survives because a sibling still wants it",
@@ -7224,14 +6401,6 @@ mod tests {
         );
     }
 
-    // ── Regression coverage for unregister and subscription races ────────────────────────────────────
-
-    /// Bug #1 (unregister subscription-leak race): after `unregister`, the
-    /// broker's view of `instances` must not carry the removed id, and a
-    /// subsequent `subscribe` for that id must error with `InstanceNotFound`
-    /// — not silently record a row pointing at a vanished server. Locks the
-    /// invariant that `unregister` removes from `self.instances` BEFORE the
-    /// subscription teardown sweep so new subscribe calls fail fast.
     #[tokio::test]
     async fn subscribe_after_unregister_errors_and_leaves_no_row() {
         let (broker, _store, ctx) = wired_broker().await;
@@ -7268,13 +6437,7 @@ mod tests {
         );
     }
 
-    /// Bug #2 (silent-subscribe trap): calling `subscribe` without first
-    /// calling `read_resource` used to record the subscription but leave
-    /// `resource_parents` empty, so every `ResourceUpdated` was filtered out
-    /// in `handle_resource_flush` — the LLM saw "subscribed" success and
-    /// zero updates. The fix auto-reads inside `subscribe` to establish a
-    /// root parent. This test locks both halves of the fix: the root block
-    /// appears on subscribe, and subsequent updates thread under it.
+    /// Calling `subscribe` without prior `read_resource` auto-reads to seed the parent block.
     #[tokio::test]
     async fn subscribe_without_prior_read_delivers_updates() {
         let (broker, store, ctx) = wired_broker().await;
@@ -7325,13 +6488,7 @@ mod tests {
         assert!(child.resource.as_ref().unwrap().text.is_some());
     }
 
-    /// Bug #3 (N+1 reads on flush): multiple contexts subscribed to the
-    /// same `(instance, uri)` must share a single re-read on window flush —
-    /// not one read per subscriber. The old code looped over targets and
-    /// called `server.read_resource` inside the loop. This test registers
-    /// two contexts, each subscribed (one each → 2 initial auto-reads),
-    /// then pushes one update burst and asserts the post-flush read
-    /// counter went up by exactly one (fan-out), not two.
+    /// Multiple subscribed contexts share one re-read on flush.
     #[tokio::test]
     async fn flush_reads_once_for_all_subscribers() {
         let broker = Arc::new(Broker::new());
@@ -8623,13 +7780,7 @@ mod tests {
         assert!(err.is_refusal(RefusalKind::Denied), "expected Denied, got {err:?}");
     }
 
-    /// A `HookBody::Kaish` body that exits 3 does not
-    /// deny outright — it escalates through the same ledger ask round trip
-    /// `HookAction::Ask` uses, with the body's stderr tail as the ask's
-    /// description. The first call returns `GatePending` immediately
-    /// (`docs/gate-resume.md` — nothing blocks, nothing ran); once a human
-    /// answers `allow`, the SAME retried call redeems that answer and
-    /// proceeds.
+    /// Exit 3 escalates through the ledger ask (`GatePending`), and allow lets retry proceed.
     #[tokio::test]
     async fn kaish_hook_exit_3_escalates_and_allow_answer_proceeds() {
         let (broker, _kernel, kj) = wired_kaish_broker("kaish-hook-exit3-allow").await;
@@ -8719,17 +7870,8 @@ mod tests {
         );
     }
 
-    // ── HookBody::KaishPath (docs/rc-on-disk.md) ─────────────────────
-    //
-    // A path is read fresh from the VFS at every fire — no cache, no
-    // snapshot. The three tests below pin that:
-    // (1) an edit to the file reaches the running hook with no reinstall;
-    // (2) an unreadable path denies, naming the path;
-    // (3) the persisted row never carries a snapshotted body.
+    // ── HookBody::KaishPath (uncached per-fire VFS reads) ──────────
 
-    /// A `HookBody::KaishPath` hook fires,
-    /// the file is edited on disk, and the very next fire picks up the new
-    /// behavior — no `hook_add`, no reinstall, no new `HookEntry`.
     #[tokio::test]
     async fn kaish_path_hook_picks_up_an_edit_with_no_reinstall() {
         use crate::vfs::VfsOps as _;
@@ -8786,11 +7928,7 @@ mod tests {
         );
     }
 
-    /// (`docs/rc-on-disk.md`): a `HookBody::KaishPath` whose file cannot be read is a `Deny` — the
-    /// opposite of `HookBody::Kaish`'s fault handling, which escalates
-    /// instead (see `unreadable_hook_body_reason`). Calls `evaluate_phase`
-    /// directly so the deny reason is observable to assert it names the
-    /// path.
+    /// Unreadable `HookBody::KaishPath` denies (unlike `HookBody::Kaish`, which escalates).
     #[tokio::test]
     async fn kaish_path_hook_unreadable_path_denies_naming_the_path() {
         let (broker, _kernel, _kj) = wired_kaish_broker("kaish-path-unreadable").await;
@@ -8827,10 +7965,7 @@ mod tests {
         }
     }
 
-    /// A `KaishPath` hook round-trips through persistence as a `KaishPath`
-    /// — the row carries `action_kaish_path`, never a snapshotted
-    /// `action_kaish_body`. This is the opposite of `KaishScript`'s
-    /// snapshot-at-install rule, by design.
+    /// `KaishPath` persists as `action_kaish_path` without snapshotting `action_kaish_body`.
     #[tokio::test]
     async fn kaish_path_hook_round_trips_through_persistence_without_a_snapshot() {
         let db = hook_db();
@@ -8876,13 +8011,7 @@ mod tests {
         }
     }
 
-    /// The other half of the ruling: a fault running the body at all — no
-    /// `KjDispatcher` wired, same misconfiguration `a_hook_ask_with_no_dispatcher_wired_is_gate_unavailable_not_denied`
-    /// covers for `HookAction::Ask` — must ALSO escalate rather than deny.
-    /// Since escalating calls `run_permission_ask`, which performs the same
-    /// dispatcher lookup and finds nothing either, this resolves to
-    /// `McpError::gate_unavailable`: a broken control, never indistinguishable
-    /// from a real "no". Before this ruling this hit `McpError::denied_by_hook`.
+    /// Missing `KjDispatcher` resolves to `GateUnavailable`, not `Denied`.
     #[tokio::test]
     async fn kaish_hook_fault_with_no_dispatcher_wired_is_gate_unavailable_not_denied() {
         let broker = Arc::new(Broker::new());
@@ -9101,11 +8230,6 @@ mod tests {
         assert_eq!(server_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
-    /// `KJ_TOOL_PLAN` (`docs/gate-policy-tuning.md`): a shell hook body
-    /// sees kaish's plan projection of the `command` argument. Three
-    /// statements for `a && b; c | d; for f in x; do delete $f; done`, and
-    /// `delete` appears as its own command inside the loop body — per-command
-    /// granularity, finer than clauses. Entries are read by array position.
     #[tokio::test]
     async fn kj_tool_plan_projects_the_shell_command() {
         let (broker, _kernel, kj) = wired_kaish_broker("kaish-hook-plan").await;
@@ -11240,13 +10364,6 @@ mod tests {
         }
     }
 
-    /// A PostCall hook body that fails must surface as an explicit
-    /// `Denied` verdict the caller has to act on — never silently folded
-    /// into `Proceed` (which would let the real result through
-    /// unexamined) and never swallowed into an empty/default result.
-    /// Falsification: flip the hook body to `exit 0` and this test goes
-    /// red (`Proceed` instead of `Denied`), confirming the assertion is
-    /// actually exercising the failing-hook path.
     #[tokio::test]
     async fn shell_post_call_denying_hook_is_reported_as_denied_not_proceeded() {
         let (broker, _kernel, _kj) = wired_kaish_broker("shell-post-call-deny").await;
@@ -11283,13 +10400,8 @@ mod tests {
         }
     }
 
-    // -------------------------------------------------------------------
-    // binding_checked (item 3: a real binding-fetch failure must surface,
-    // not silently collapse to deny-all)
-    // -------------------------------------------------------------------
+    // ── binding_checked ────────────────────────────────────────────────
 
-    /// No DB wired and never bound: `binding_checked` matches `binding()` —
-    /// deny-by-default, not an error.
     #[tokio::test]
     async fn binding_checked_with_no_db_and_no_cache_entry_is_default_not_error() {
         let broker = Arc::new(Broker::new());
@@ -11320,14 +10432,7 @@ mod tests {
         assert!(binding.is_empty());
     }
 
-    /// The regression this fix closes: a real DB read failure (here, a
-    /// dropped binding detail table) must surface as `BindingUnavailable`
-    /// naming the context and the underlying reason — never silently
-    /// collapse to an empty (deny-all) binding the way `binding()` does.
-    /// `binding()` swallowing this was the root of the "denied tool call
-    /// reports a confusing ToolNotFound with no clue a DB read failed" bug;
-    /// `dispatch_tool_via_broker_with_cancel` calls `binding_checked` first
-    /// specifically so this failure reaches the caller intact.
+    /// A real DB read failure surfaces as `BindingUnavailable` instead of collapsing to deny-all.
     #[tokio::test]
     async fn binding_checked_surfaces_a_real_db_failure() {
         use crate::kernel_db::{ContextRow, DocumentRow, KernelDb};
@@ -11402,13 +10507,7 @@ mod tests {
         }
     }
 
-    /// Shared fixture for the two enforcement-point tests below: a real
-    /// `context_bindings` row whose detail table has been poisoned, so
-    /// `binding()` collapses the read failure to deny-all instead of
-    /// surfacing it. Mirrors `binding_checked_surfaces_a_real_db_failure`'s
-    /// setup exactly.
-    /// A kernel DB holding one live context, for binding tests that need
-    /// the `context_bindings` foreign key satisfied.
+    /// Kernel DB holding one live context for binding tests.
     fn kernel_db_with_context() -> (DbHandle, ContextId) {
         use crate::kernel_db::{ContextRow, DocumentRow, KernelDb};
         use kaijutsu_types::{now_millis, ContextState, DocKind};
@@ -11555,12 +10654,6 @@ mod tests {
         }
     }
 
-    /// `call_tool` (via `call_tool_inner`) must surface the same DB failure
-    /// as `BindingUnavailable`, not `CapabilityDenied`.
-    /// `engage_unbound_deny()` mirrors a real kernel
-    /// (`Kernel::new` calls it) — that is the configuration under which the
-    /// swallowed error previously read as a plain capability denial instead
-    /// of a storage fault.
     #[tokio::test]
     async fn call_tool_surfaces_a_real_db_failure_not_capability_denied() {
         let (broker, ctx) = broker_with_poisoned_binding_row().await;
@@ -11589,11 +10682,6 @@ mod tests {
     }
 
     // ── HookAction::Ask goes through the approval ledger ────────────────────
-    // See `docs/gate-resume.md`. There is no
-    // scripted asker double; `run_permission_ask` calls `kj::gate::run_gate`
-    // for real, so these tests wire a real `KjDispatcher` (mirroring
-    // `wired_kaish_broker` above) and answer/inspect the durable ledger
-    // row directly, the same way `mcp/servers/shell.rs`'s gate tests do.
 
     fn ask_entry(id: &str, description: Option<&str>) -> HookEntry {
         HookEntry {
@@ -11610,12 +10698,6 @@ mod tests {
         }
     }
 
-    /// Wire a broker for hook-`Ask` tests: documents, kernel, and a real
-    /// `kj` dispatcher — `run_permission_ask` now needs one to reach
-    /// `run_gate` (mirrors `wired_kaish_broker` above). Takes a
-    /// caller-supplied `TimeoutPolicy` for generality; `run_gate` itself
-    /// never waits (`docs/gate-resume.md`), so every caller here passes
-    /// the default.
     async fn wired_hook_ask_broker(
         name: &str,
         policy: kaijutsu_types::TimeoutPolicy,
@@ -11646,12 +10728,6 @@ mod tests {
         (broker, kj_dispatcher)
     }
 
-    /// Answer the one pending gate ask directly, the way `kj ledger
-    /// allow|deny <id>` would from another shell. No poll loop and no
-    /// spawned task: the ask row commits before `run_gate` returns
-    /// (`docs/gate-resume.md`), so by the time a test's first `call_tool`
-    /// has returned `GatePending`, the row is already there to answer.
-    /// Mirrors `mcp/servers/shell.rs`'s `answer_pending_ask`.
     fn answer_pending_ask(
         db: Arc<parking_lot::Mutex<crate::kernel_db::KernelDb>>,
         allow: bool,
@@ -11696,10 +10772,6 @@ mod tests {
         CallContext::new(actor, context_id, kaijutsu_types::SessionId::new(), kj.kernel_id()).with_actor(actor, Some(reviewer))
     }
 
-    /// A hook `Ask` answered **allow** through the ledger lets the call
-    /// proceed — the melt's happy path. The first call escalates and
-    /// returns `GatePending` immediately (nothing run); once a human
-    /// answers, the SAME retried call redeems that answer.
     #[tokio::test]
     async fn a_hook_ask_answered_allow_lets_the_call_proceed() {
         let (broker, d) =
@@ -11776,14 +10848,6 @@ mod tests {
         assert!(err.is_refusal_from(RefusalKind::Denied, "ask-deny"));
     }
 
-    /// Nobody answers — the call returns immediately as a
-    /// `McpError::gate_pending` refusal, distinguishable from both a
-    /// human's `Denied` and a broken control's `GateUnavailable`
-    /// (`docs/gate-resume.md`): the question is open and nothing ran.
-    /// There is nothing left to time out — `run_gate` never waits — so
-    /// this is a rename of the old
-    /// `an_unanswered_hook_ask_expires_as_gate_unavailable`, not a new
-    /// behavior.
     #[tokio::test]
     async fn an_unanswered_hook_ask_returns_gate_pending_immediately() {
         let (broker, _d) = wired_hook_ask_broker(
@@ -11817,13 +10881,6 @@ mod tests {
         }
     }
 
-    /// **The most valuable new test.** `Origin::Hook` was defined,
-    /// documented, and never constructed until this melt; `NewAsk::hook_id`
-    /// was a nullable column nobody populated. This proves the ledger row
-    /// a hook `Ask` creates actually carries the columns that were always
-    /// there: `context_id`, `hook_id`, `instance`, `tool`, and
-    /// `origin = Hook` — read back straight from `approval_ledger::ask::get_approval`,
-    /// not inferred from the call's outcome.
     #[tokio::test]
     async fn a_hook_ask_ledger_row_carries_context_hook_instance_and_tool() {
         let (broker, d) =
@@ -11844,9 +10901,6 @@ mod tests {
         let ctx = approval_call_context(&d, "ask-row");
         let target_ctx = ctx.context_id;
 
-        // The first call escalates and returns immediately — no waiting, no
-        // spawned task needed: the row is already durable by the time this
-        // returns (`docs/gate-resume.md`).
         let pending = broker
             .call_tool(params("svc", "t"), &ctx, CancellationToken::new())
             .await
@@ -11907,12 +10961,6 @@ mod tests {
         assert!(!result.is_error);
     }
 
-    /// The misconfiguration case: no `KjDispatcher` wired at all (a bare
-    /// `Broker::new()`, same as every other broker.rs test in this file
-    /// that doesn't call `set_kj_dispatcher`) — there is nowhere to run
-    /// the gate. Refused as `RefusalKind::GateUnavailable`, never
-    /// `RefusalKind::Denied`: nobody rendered a verdict, the control
-    /// itself was missing.
     #[tokio::test]
     async fn a_hook_ask_with_no_dispatcher_wired_is_gate_unavailable_not_denied() {
         let broker = Arc::new(Broker::new());

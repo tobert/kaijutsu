@@ -1,45 +1,8 @@
-//! DeepSeek SSE → kaijutsu [`StreamEvent`] state machine.
+//! DeepSeek / OpenAI-compatible SSE → kaijutsu [`StreamEvent`] state machine.
 //!
-//! OpenAI-style streaming does *not* bracket content blocks the way
-//! Anthropic does (`content_block_start` / `_stop`). Instead each chunk's
-//! `delta` carries whichever of `reasoning_content` (vLLM: `reasoning`) /
-//! `content` / `tool_calls` is active. This state machine reconstructs the bracketed
-//! `*Start` / `*Delta` / `*End` lifecycle kaijutsu's block writer expects
-//! by tracking *which* block is currently open and closing it when the
-//! active field changes:
-//!
-//! ```text
-//! DeepSeek delta field            transition           emitted
-//! ────────────────────            ──────────           ───────
-//! reasoning_content (first)       None → Thinking      ThinkingStart, ThinkingDelta
-//! reasoning_content (more)        Thinking             ThinkingDelta
-//! content (after reasoning)       Thinking → Text      ThinkingEnd{None}, TextStart, TextDelta
-//! content (more)                  Text                 TextDelta
-//! tool_calls                      * → None             (close open block); accumulate
-//! finish_reason present           close + flush        TextEnd/ThinkingEnd, ToolUse…
-//! [DONE] after finish_reason      terminal             Done{usage}
-//! [DONE] with no finish_reason    terminal             Error(Truncated), tools dropped
-//! ```
-//!
-//! A `finish_reason` that ends the reply in a failure (a capacity cut, a
-//! content filter) drops the pending tool calls, and its
-//! [`StreamEvent::Error`] waits for `[DONE]`: the usage chunk the server
-//! sends between them rides on the error, because the failed call still
-//! spent its tokens. After an `Error` the machine emits nothing more.
-//!
-//! The source closing before `[DONE]` ends the reply as `[DONE]` does
-//! (`super::Stream` steps a `Done` there): a seen `finish_reason` ends it.
-//!
-//! Tool-call arguments stream as JSON-string fragments keyed by
-//! `tool_calls[].index`; they accumulate and parse at flush time
-//! (`finish_reason`), emitting one atomic [`StreamEvent::ToolUse`] each —
-//! mirroring the Claude path's `content_block_stop` behavior.
-//!
-//! OpenAI-compatible reasoning carries no verification signature, so every
-//! [`StreamEvent::ThinkingEnd`] this machine emits carries the sentinel
-//! [`REASONING_NONCE`] instead: it marks the reasoning rehydratable, and the
-//! next request sends the text back as `reasoning_content` (see
-//! [`super::build`]).
+//! Tracks the currently open block (`reasoning_content`/`reasoning`, `content`, or `tool_calls`) and
+//! synthesizes bracketed `*Start`/`*Delta`/`*End` events. Emits `REASONING_NONCE` on
+//! `ThinkingEnd` so reasoning can rehydrate without a verification signature.
 
 use std::collections::BTreeMap;
 

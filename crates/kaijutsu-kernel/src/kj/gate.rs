@@ -1,19 +1,9 @@
 //! Approval decisions shared by `kj` effectful verbs and `shell_write`.
 //!
-//! A `GateSpec` carries an ordered list of statements. Policy applies to the
-//! whole submission: any denial refuses it, complete coverage allows it, and
-//! uncovered work asks for review. A submission never executes partially on
-//! the strength of a partially covered plan.
-//!
-//! Rules are evaluated before redeeming a prior answer. Redemption grants one
-//! caller the saved decision; it does not create standing permission. New asks
-//! and automatic decisions are durable before their ledger change is published.
-//! Result-review answers belong to their retained execution owner and cannot
-//! be redeemed by a new invocation.
-//!
-//! Gate outcomes keep current cwd selection distinct from an approval's
-//! captured directory, including a captured unset cwd. See `docs/gate-resume.md`
-//! and `docs/kaish-integration.md`.
+//! Policy evaluates the whole submission before redeeming any prior answer; new asks and
+//! auto-decisions commit before publishing to the ledger flow bus. Redemption is single-use
+//! and preserves the ask's captured cwd; result-review answers belong to their retained
+//! execution owner.
 
 use crate::runtime::context_shell::ShellCwd;
 use std::path::PathBuf;
@@ -31,42 +21,18 @@ use crate::kernel_db::{KernelDb, KernelDbError, KernelDbResult};
 use crate::kj::env_snapshot::{self, AskEnvEntry};
 use crate::kj::KjCaller;
 
-/// How a gate wait ended — a decision, or the absence of one.
-///
-/// The three-way split exists because "the gate said no" and "the gate
-/// could not do its job" are different facts, and collapsing them is its
-/// own failure family: a fault that reads as a policy decision teaches a
-/// caller the wrong lesson (*that action is refused*) about a control that
-/// was simply absent. Both paths map them to `RefusalKind::Denied` and
-/// `RefusalKind::GateUnavailable` — the `shell_write` gate included.
+/// How a gate wait ended — kept distinct from policy denial so faults don't read as refusals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GateVerdict {
-    /// An assigned reviewer or a rule decided yes.
     Allowed,
-    /// An assigned reviewer or a rule decided no. A real verdict.
     Denied,
-    /// No decision was reached: the ledger could not be read or written, or
-    /// the ask row went missing. Still fail-closed — the call does not
-    /// proceed — but it is not a verdict, and must never be reported as one.
+    /// Ledger/context fault; fail-closed, not a policy verdict.
     Unavailable,
-    /// A durable ask is waiting for its assigned reviewer, and **nothing ran**. Not a
-    /// refusal and not a fault: the question was asked and is answerable
-    /// from `kj ledger` for as long as it takes. The action runs when the
-    /// answer lands, not when this call returns.
-    ///
-    /// Fail-closed like the others — `allowed()` is false — so a caller that
-    /// only asks "may I proceed" needs no change to stay safe. A caller that
-    /// tells a model what happened should distinguish it: "denied" and
-    /// "still waiting" teach opposite lessons.
+    /// Waiting on reviewer via `kj ledger`; fail-closed (`allowed() == false`).
     Pending,
 }
 
-/// Translate the ledger's status into the one the wire carries.
-///
-/// The two enums are separate because `approval-ledger` and
-/// `kaijutsu-types` are independent leaves. This is the single crossing
-/// point, and `ask_status_covers_every_ledger_status` below is what keeps a
-/// new ledger variant from arriving on the wire as something else.
+/// Cross-crate conversion (`ask_status_covers_every_ledger_status` checks variant names).
 pub(crate) fn ask_status(status: ApprovalStatus) -> AskStatus {
     match status {
         ApprovalStatus::Pending => AskStatus::Pending,
@@ -83,58 +49,32 @@ pub(crate) fn ask_ref(request_id: String, status: ApprovalStatus) -> AskRef {
     AskRef { request_id, status: ask_status(status) }
 }
 
-/// How a gate wait ended.
 #[derive(Debug, Clone)]
 pub(crate) struct GateOutcome {
     pub verdict: GateVerdict,
-    /// The ledger row this outcome belongs to, when there is one. `None`
-    /// means the gate failed before recording anything: there is no id to
-    /// show a reviewer and nothing for `kj ledger` to find, and saying so
-    /// beats printing an empty string where an id belongs.
     pub ask: Option<AskRef>,
-    /// Human-readable reason, always populated — on refusal it says exactly
-    /// why (denied by whom, expired after how long, which rule fired).
     pub reason: String,
-    /// A redeemed approval supplies its captured cwd, including an unset pin.
-    /// Rule decisions use current context state; a missing pin is not a captured
-    /// unset directory.
+    /// Redeemed approvals carry their captured cwd (including unset pin); rules use current cwd.
     pub cwd: ShellCwd,
-    /// On a council allow: the program files the council judged, by the
-    /// hash of the bytes it read. The command runs only while each still
-    /// holds them.
+    /// On a council allow, the program files judged by content hash.
     pub judged: Vec<crate::council::programs::JudgedFile>,
 }
 
-/// What a player does about a pending ask whose `exec_source` is `Some` —
-/// answering it runs the command, so this says where and with what values.
-/// "waiting for its assigned reviewer" is deliberately absent: that fact belongs to the
-/// refusal that wraps this, and stating it here made the composed message
-/// say it three times. Named rather than inline so the layering test reads
-/// the real text.
+/// Pending reason when `exec_source` is `Some` (kept named for layering tests).
 pub const PENDING_REASON_EXECUTES: &str = "nothing was run. The assigned reviewer answers with `kj ledger \
      allow <id>` and the command runs, in the directory and with the free-variable \
      values this ask recorded; `kj ledger deny <id>` runs nothing.";
 
-/// What a player does about a pending ask whose `exec_source` is `None` —
-/// there is nothing durable to execute, so the caller must resubmit once
-/// it is answered.
+/// Pending reason when `exec_source` is `None` (caller must retry once answered).
 pub const PENDING_REASON_RETRY: &str = "nothing was run. The assigned reviewer answers with `kj ledger \
      allow <id>` or `kj ledger deny <id>`, then run the same command again — \
      an allowed ask authorizes it exactly once.";
 
 impl GateOutcome {
-    /// Whether the gated action may proceed. The only question callers that
-    /// do not distinguish a fault from a refusal need to ask.
     pub fn allowed(&self) -> bool {
         matches!(self.verdict, GateVerdict::Allowed)
     }
 
-    /// `"<id> (<status>)"`, or a plain statement that nothing was recorded.
-    /// Callers put this in the message a model reads, so it must never
-    /// render a blank where an ask id is expected.
-    /// The one-line summary the refusal layers wrap: which ask, and what to
-    /// do about it. `McpError::refused_gate` already names the subject and
-    /// the state, so this adds neither.
     pub fn ask_summary(&self) -> String {
         format!("{} — {}", self.ask_description(), self.reason)
     }
@@ -146,116 +86,43 @@ impl GateOutcome {
         }
     }
 
-    /// A fault before anything durable existed.
     fn unavailable_without_row(reason: String) -> Self {
         Self { verdict: GateVerdict::Unavailable, ask: None, reason, cwd: ShellCwd::Context, judged: Vec::new() }
     }
 }
 
-/// One statement inside a [`GateSpec`] — a ledger statement in waiting.
-///
-/// `rendered` is the statement text (with `${VAR}` placeholders for a
-/// synthetic `kj`-verb statement, or the real kaish source for a
-/// `shell_write` statement); `vars` names each variable the statement reads
-/// or binds. The ledger refuses to learn ALLOW rules for a statement with
-/// any free variable (guarantee 3) — which is precisely why
-/// [`crate::kj::cc`] marks its message body free: every send stays
-/// reviewer-approved until the policy changes deliberately.
+/// One statement inside a [`GateSpec`]. Free variables in `vars` prevent the
+/// ledger from learning standing ALLOW rules.
 #[derive(Debug)]
 pub(crate) struct GatedStatement {
     pub rendered: String,
-    /// The statement's kind (`"kj_verb"` for a synthetic verb statement;
-    /// kaish's own `Plan::statement_kind` — `"command"`, `"pipeline"`,
-    /// `"for"`, … — for a `shell_write` statement).
     pub statement_kind: String,
     pub vars: Vec<(String, VarBinding)>,
-    /// The statement's position in the ORIGINAL kaish source, when this
-    /// statement came from `plan_program()` — `PlannedStatement::index`,
-    /// counted BEFORE empty statements (a blank line, a comment) are
-    /// dropped. `None` for a synthetic `kj`-verb statement, which has no
-    /// source program to be a position in.
-    ///
-    /// Carried through so a refusal can name which statement in the
-    /// caller's ORIGINAL submission is blamed. This must never be
-    /// re-derived by enumerating `GateSpec::statements` itself — that Vec
-    /// is already post-filter, so re-deriving a position from it reproduces
-    /// exactly the gap kaish's own `plan_program` doc warns about (a leading
-    /// comment or blank line shifts every index after it). Carry the
-    /// PUBLISHED index, never recompute one.
+    /// Position in the original source (`PlannedStatement::index` before filtering),
+    /// or `None` for synthetic `kj`-verb statements. Never recompute from `statements`.
     pub source_index: Option<usize>,
 }
 
-/// One gated action: an ordered list of [`GatedStatement`]s sharing one
-/// `authorized_label` and answered as a single ask (see module docs — the
-/// crux is that a submission can only be gated as a whole).
+/// One gated action answered as a single ask.
 #[derive(Debug)]
 pub(crate) struct GateSpec {
-    /// The caller will publish a transcript pair before yielding this ask.
     pub publishes_pair: bool,
-    /// The model's ToolCall block whose invocation raised this ask. Recorded
-    /// with the ask, so a reviewer's client can attach the ask to that call.
     pub tool_call: Option<kaijutsu_types::BlockId>,
     pub origin: Origin,
-    /// Ledger `instance` column, e.g. `"builtin.kj"` or `"builtin.shell_write"`.
-    ///
-    /// Owned rather than `&'static str` because a hook ask names whatever
-    /// instance the hooked call was headed for, which is only known at fire
-    /// time. The two static callers pay one allocation per gate, at human
-    /// answer rates.
     pub instance: String,
-    /// Ledger `tool` column, e.g. `"cc.send"` or `"shell_write"`.
     pub tool: String,
-    /// The `HookEntry` id, when this ask came from a hook's `Ask` action.
-    /// `None` for a gate a `kj` verb or the shell tool opened on itself.
     pub hook_id: Option<String>,
-    /// Human-readable summary shown to whoever answers.
     pub description: String,
-    /// The RAW typed reference (research-pass finding #3) — never a resolved
-    /// label or id. For `shell_write`, the submitted source text itself:
-    /// there is no separate "target" to resolve, so what the caller typed
-    /// IS the whole statement.
+    /// Raw typed target reference (or submitted source text for `shell_write`).
     pub authorized_label: String,
     pub statements: Vec<GatedStatement>,
-    /// The text to run if this ask is allowed, verbatim.
-    ///
-    /// Not `authorized_label` and not a statement's `rendered`. The first
-    /// means different things per origin — the submitted source for a
-    /// `ShellGate` ask, a target session name for a `KjVerb` one — and the
-    /// second is a rendering built for a human to read, carrying `NOTE:`
-    /// lines that would run as commands. Reaching for either is a
-    /// per-origin rule a fourth origin gets silently wrong.
-    ///
-    /// `None` grants no execution. Result-review owners continue processing
-    /// their captured outcome; other callers collect the answer on retry.
-    /// The pending reason tells the caller which contract applies.
+    /// Executable command text (verbatim), distinct from `authorized_label` and `rendered`.
     pub exec_source: Option<String>,
-    /// The separately supplied stdin replayed with executable source.
     pub exec_stdin: Option<String>,
-    /// The `plan_program()` output of the program this ask runs: for
-    /// `Origin::ShellGate` the submitted source `statements` was rendered
-    /// from, for a shell-shaped `Origin::Hook` ask the `command` argument
-    /// the one gated statement stands for; empty for `Origin::KjVerb` and
-    /// a hook on any other tool, which have no source program to plan.
-    /// Carried here so `build_ask` can compute the free-variable env
-    /// snapshot ([`crate::kj::env_snapshot`]) without re-parsing, and so
-    /// the gate policy's family and config layers have a command tree to
-    /// key on.
     pub planned: Vec<kaish_kernel::PlannedStatement>,
 }
 
-/// Statement digest: the ledger keys statements by an opaque
-/// content-address string (`approval_statements.statement_digest`), so the
-/// requirement is uniqueness per distinct statement, not a specific hash.
-/// A namespaced, labeled digest of the rendered text gives exactly that,
-/// stays stable across kernels, and reads for free in a `sqlite3` session —
-/// no new crypto dependency for one gate.
-///
-/// Namespaced by [`Origin`] so a `kj cc send` statement and a `shell_write`
-/// statement that happen to render identical text (e.g. both spell `rm x`)
-/// never share a digest — a rule taught for one origin must never silently
-/// redeem an ask from the other. `KjVerb`'s prefix (`"kj-verb"`, hyphenated)
-/// is unchanged from before this gate went multi-origin, so any rule
-/// already taught for `kj cc send` keeps matching.
+/// Stable, origin-namespaced content address for `approval_statements.statement_digest`.
 pub(crate) fn statement_digest(origin: Origin, rendered: &str) -> String {
     match origin {
         Origin::KjVerb => format!("kj-verb:v1:{rendered}"),
@@ -275,18 +142,7 @@ fn caller_context_bytes(caller: &KjCaller) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-/// The env snapshot's human-facing summary, appended to the ask's
-/// `description` — a per-ask column, never content-addressed. This is
-/// deliberately NOT appended to any statement's `rendered` text: unlike
-/// the heredoc notes `shell_gate::render_for_review` appends (a pure
-/// function of the statement's own source, invariant across every ask
-/// that shares its digest), a free variable's VALUE varies ask to ask even
-/// for byte-identical source. `approval_statements` is content-addressed
-/// and only ever inserted once per digest (`insert_statement_if_new`), so
-/// baking one ask's values into it would show a LATER ask, with different
-/// values, whatever the FIRST ask recorded — silently wrong, not merely
-/// stale. The description column is per-ask and never deduplicated, so it
-/// is the value-safe place for a fact that varies per ask.
+/// Appended to per-ask `description` (never `rendered`, which is content-addressed).
 fn render_env_note(env: &[AskEnvEntry]) -> String {
     let parts: Vec<String> = env
         .iter()
@@ -390,24 +246,8 @@ async fn build_ask(
     })
 }
 
-/// Announce that the approval ledger moved, to anyone subscribed.
-///
-/// **Call this only AFTER the mutation has committed** — commands express
-/// intent, events express accepted facts, and we never publish one we have
-/// not durably accepted (CLAUDE.md, "Durable state and the wire"). Reading
-/// the generation back out of the ledger rather than taking one from the
-/// caller is what enforces that here: the number published is by
-/// construction one SQLite has already assigned inside the committed
-/// transaction, so there is no way to announce a generation belonging to a
-/// transaction that later rolled back.
-///
-/// Deliberately infallible from the caller's view. A lost notification costs
-/// a subscriber a late poll and nothing else — the ledger, not this message,
-/// is the authority, and every answer still goes through `claim`/`decide`.
-/// Failing an approval that was decided correctly, because we could not
-/// *gossip* about it, would be much the worse outcome, so a read failure is
-/// logged and swallowed. This is a hint channel; it is not in the decision
-/// path and must never become one.
+/// Publish a hint notification after a ledger transaction has committed.
+/// Failures are logged and swallowed; the ledger is authoritative.
 pub(crate) fn announce_ledger_change(
     db: &Arc<parking_lot::Mutex<KernelDb>>,
     bus: &SharedLedgerFlowBus,
@@ -428,29 +268,10 @@ pub(crate) fn announce_ledger_change(
     bus.publish(crate::flows::LedgerFlow::Changed { generation });
 }
 
-/// Run the gate: rules → an already-answered ask → a durable ask, returning
-/// immediately in every case.
+/// Non-blocking gate evaluation: rules -> redeemable prior answer -> durable ask.
 ///
-/// **Nothing here waits.** A gated call that needs a reviewer returns
-/// [`GateVerdict::Pending`] with the ask id; the assigned reviewer answers whenever they
-/// answer, and the action runs then. See `docs/gate-resume.md` for why the
-/// blocking shape could not reach the waits it was asked for.
-///
-/// `ledger_flows` receives a fire-and-forget notification after each durable
-/// ledger transition here, so a client learns an answer is wanted the moment
-/// the row commits.
-///
-/// `config` is `gate.toml` as the caller loaded it
-/// (`gate_policy::load_config`); a load error refuses the gate as
-/// `Unavailable`, a fault and not a decision, naming the file and the
-/// remedy. An origin the config layers do not apply to passes
-/// `gate_policy::no_config()`.
-///
-/// A `shell_write` submission (`Origin::ShellGate`) is read by the council
-/// first when `gate.toml` enables it for the caller's performer
-/// (`crate::council::gate::consult`), and recorded with its outcome in the
-/// seat's shadow when it has one (`crate::council::shadow`); every other
-/// origin goes straight to [`run_gate_recorded`].
+/// For `Origin::ShellGate`, consults the council (`crate::council::gate::consult`)
+/// and records shadow state when enabled in `gate.toml`.
 pub(crate) async fn run_gate(
     kernel: &Arc<crate::Kernel>,
     caller: &KjCaller,
@@ -594,24 +415,7 @@ fn require_live_context_for_gate(db: &KernelDb, context_id: ContextId) -> Kernel
         .map_err(KernelDbError::Validation)
 }
 
-/// Record caller state in the ask transaction, before any ledger notification.
-///
-/// `judge` is the judge's verdict on this submission, when one was
-/// consulted. An allow turns the statements no other layer covered into
-/// judge allows, unless an earlier ask still holds the submission
-/// ([`ask_holding_submission`]) or an approved run of it has not settled
-/// ([`approved_run_unsettled`]); both are read under the guard that applies
-/// the allow. A bump is dropped, unrecorded, when the rules decide the
-/// submission or an ask or approved run holds it by the time the judge
-/// answers (`council::gate::decided_without_council`). Every other verdict
-/// is recorded with its reviewer context
-/// skips: with the ask it led to, in the transaction that creates it, or
-/// unlinked when the gate stopped before an ask existed. A record that
-/// cannot be written refuses the call as gate unavailable. A report whose
-/// ask exists stops the seat when it is autonomous and leaves the ask
-/// redeemable (`JudgeVerdict::report`). Once the record commits, the
-/// verdict's observing reviewer contexts are read on a task of their own
-/// (`JudgeVerdict::observe`); the gate does not wait for them.
+/// Run the gate and record caller/judge state atomically in the ask transaction.
 pub(crate) async fn run_gate_recorded(
     kernel: &Arc<crate::Kernel>,
     caller: &KjCaller,
@@ -896,17 +700,7 @@ async fn run_gate_once(
         .collect();
     let digest_refs: Vec<&str> = digests.iter().map(String::as_str).collect();
 
-    // 1. Gate policy first — every layer composed per statement
-    //    (`kj/gate_policy.rs`): a DENY on ANY statement short-circuits the
-    //    WHOLE submission without asking anyone (deny wins); every statement
-    //    allowed auto-allows the whole submission; anything else (including
-    //    partial coverage) escalates. A submission is never applied
-    //    partially (module docs: there is no way to run "just the allowed
-    //    half" of one submitted blob). Both terminal outcomes leave a
-    //    durable row.
-    //
-    //    A judge allow (`docs/approval-identity.md`) covers only the statements no
-    //    layer decided, and never a submission an earlier ask still holds.
+    // 1. Gate policy (deny short-circuits; full allow auto-allows; otherwise escalate).
     let policy = {
         let db = db.lock();
         let mut policy = match super::gate_policy::evaluate(
@@ -949,26 +743,8 @@ async fn run_gate_once(
     };
     let verdict = policy.verdict();
 
-    // 2. An answer already given. Nothing waits any more, so a caller told
-    //    `Pending` comes back and asks again — and the reviewer's answer is
-    //    sitting in the ledger from last time. Delivering it here is what
-    //    closes the loop; without this step the retry would build the same
-    //    free-variable statement, find no rule (guarantee 3 forbids one),
-    //    and create another ask, forever.
-    //
-    //    A denial is delivered the same way an approval is. Redeeming only
-    //    approvals would leave a denied caller looping exactly as above,
-    //    with the answer already given and no way for a reviewer to stop it by
-    //    answering again.
-    //
-    //    Only an ask with no stored command is redeemed here (a `kj` verb
-    //    whose caller re-runs itself). An ask with a stored command runs
-    //    once in the approval worker, which is the only place it runs.
-    //    Single-use by construction: `redeem_ask` succeeds for exactly one
-    //    caller, so an approval authorizes one execution and never becomes
-    //    a standing permission — that is what rules are for.
-    // Result-review answers belong to a retained execution owner. An identical
-    // later result must not collect that owner's answer through this retry path.
+    // 2. Redeem an existing answer for asks without stored source (retry path).
+    // Result-review answers belong to their retained execution owner.
     if matches!(verdict, AskVerdict::Escalate) && spec.origin != Origin::HookResult {
         let answered = {
             let db = db.lock();
@@ -1057,12 +833,7 @@ async fn run_gate_once(
         }
     }
 
-    // 2b. A covered call is the use of an answer that waits for it. An
-    //    allowed answer with no stored command authorizes its caller's
-    //    retry; when a rule or tier covers that retry instead, the retry
-    //    still spends the answer. Left unspent, the answer would authorize
-    //    the next identical call after a `kj ledger forget`. An answer the
-    //    approval worker or a pair owns is theirs to spend.
+    // 2b. Spend an unredeemed allow on a retry now covered by a rule/tier.
     if matches!(verdict, AskVerdict::Allow) && spec.origin != Origin::HookResult {
         let spent = {
             let db = db.lock();
@@ -1507,12 +1278,6 @@ mod tests {
         assert!(!fields.contains_key("reviewer.id"), "unassigned reviewer stays unset");
     }
 
-    /// An escalated gate records the question and returns — it does not
-    /// wait, and it does not expire anything. The row it leaves is
-    /// `Pending` and stays answerable for as long as a human takes.
-    ///
-    /// Falsified by returning `GateVerdict::Unavailable` from the escalate
-    /// tail instead of `Pending`: the verdict assertion tripped. Reverted.
     #[tokio::test]
     async fn an_escalated_gate_returns_pending_and_leaves_a_durable_row() {
         let d = gate_dispatcher().await;
@@ -1585,13 +1350,6 @@ mod tests {
         }
     }
 
-    /// An approved ask with a stored command runs once, in the approval
-    /// worker, with the cwd, env, and shell policy the reviewer saw. A retry
-    /// of the same command never spends that answer, paired or not, so the
-    /// retry cannot run it with values changed since the ask.
-    ///
-    /// Falsified by letting an unpaired retry redeem the answer: the retry
-    /// comes back Allowed and the row is redeemed.
     #[tokio::test]
     async fn a_retry_never_runs_an_approved_command() {
         let d = gate_dispatcher().await;
@@ -1638,13 +1396,6 @@ mod tests {
         }
     }
 
-    /// The loop the redemption step exists to close: ask, get `Pending`,
-    /// a human answers from another principal, ask again — and the second
-    /// attempt is allowed by the answer already given.
-    ///
-    /// Falsified by deleting the whole step-2 redemption block: the second
-    /// attempt returned `Pending` with a NEW request id, which is the
-    /// forever-loop this closes. Reverted.
     #[tokio::test]
     async fn an_answer_from_another_principal_is_redeemed_by_the_next_attempt() {
         let d = gate_dispatcher().await;
@@ -1756,16 +1507,6 @@ mod tests {
         assert_ne!(spent.ask.expect("a replacement ask").request_id, request_id);
     }
 
-    /// A root actor — nobody responsible above it, and the configured
-    /// default names the actor itself — raises an ask with ITSELF as
-    /// reviewer, and it alone may answer it. The answer is a
-    /// self-confirmation, recorded as such, and the approval is then
-    /// redeemable exactly like any other (`docs/approval-identity.md`).
-    ///
-    /// Falsified by making `walk_then_default` fall through to the default
-    /// reviewer even when it equals the actor: the ask came back assigned
-    /// to a reviewer distinct from its actor, and the self-answer was
-    /// refused as self-approval. Restored.
     #[tokio::test]
     async fn a_root_actor_confirms_its_own_ask() {
         let d = gate_dispatcher().await;
@@ -1918,20 +1659,7 @@ mod tests {
         assert_eq!(redeemed.verdict, GateVerdict::Allowed);
     }
 
-    /// An approval authorizes exactly one execution. A third attempt after
-    /// the answer is spent must escalate again rather than re-using it —
-    /// this is the line between a one-time yes and a standing rule, and
-    /// rules are the other mechanism entirely.
-    ///
-    /// Falsified by making `redeem_ask` report success without recording the
-    /// redemption: the third attempt came back `Allowed`, i.e. one human yes
-    /// had become an unlimited permission. Reverted.
-    ///
-    /// Returning `Ok(true)` unconditionally does NOT break this test, which
-    /// is worth knowing: the single-use guarantee lives in the
-    /// `approval_redemptions` row that `find_redeemable` filters on, not in
-    /// what `redeem_ask` returns. The return value only tells one caller
-    /// whether it was the one that won.
+    /// Single-use guarantee lives in `approval_redemptions.request_id` (`PRIMARY KEY`).
     #[tokio::test]
     async fn an_approval_is_spent_after_one_use() {
         let d = gate_dispatcher().await;
@@ -1972,14 +1700,6 @@ mod tests {
         );
     }
 
-    /// A denial is an answer and reaches the caller that asked, exactly
-    /// once. Without this the denied caller would find nothing to redeem,
-    /// mint a duplicate ask, and be told `Pending` forever while a human
-    /// watched the duplicates pile up — see `docs/gate-resume.md`.
-    ///
-    /// Falsified by narrowing `find_redeemable` back to `status =
-    /// 'allowed'`: the second attempt returned `Pending` instead of
-    /// `Denied`, reproducing exactly that loop. Reverted.
     #[tokio::test]
     async fn a_denial_is_delivered_once_and_then_spent() {
         let d = gate_dispatcher().await;
@@ -2559,18 +2279,6 @@ mod tests {
         );
     }
 
-    /// The whole point: an approval redeemed later returns the cwd captured
-    /// AT ASK TIME, even though the context's persisted cwd moved in
-    /// between escalation and redemption — a human approving a command in
-    /// `/original/dir` must not have it run in `/moved/dir` because the
-    /// context `cd`ed there while the ask sat waiting.
-    ///
-    /// Falsified by reading `caller`/`context_id`'s CURRENT cwd at
-    /// redemption time instead of the pinned one (i.e. deleting the pin
-    /// entirely and re-reading `db.get_context_shell` in the redeem
-    /// branch): the assertion on `/original/dir` failed, observing
-    /// `/moved/dir` instead — exactly the defect this slice exists to
-    /// close. Reverted.
     #[tokio::test]
     async fn redemption_returns_the_cwd_captured_at_ask_time_even_after_it_moved() {
         let d = gate_dispatcher().await;
@@ -2611,16 +2319,6 @@ mod tests {
         );
     }
 
-    /// The recorded cwd is NOT consumed by redemption. It was, while it
-    /// lived in a process-lifetime map that a redemption drained; on the
-    /// row it is a durable fact about what was asked, and reading it twice
-    /// gives the same answer.
-    ///
-    /// Exactly-once does not depend on it and never did — that is
-    /// `approval_redemptions.request_id`, a `PRIMARY KEY` whose `INSERT`
-    /// row count decides the race.
-    ///
-    /// Falsified by clearing the column on redemption.
     #[tokio::test]
     async fn the_recorded_cwd_survives_its_own_redemption() {
         let d = gate_dispatcher().await;
@@ -2671,14 +2369,6 @@ mod tests {
         assert!(d.kernel_db.lock().list_pending_asks().unwrap().is_empty());
     }
 
-    /// `PENDING_REASON` splits on whether the ask can execute on approval:
-    /// `exec_source: Some` gets the text that says the command runs;
-    /// `exec_source: None` gets the text that says to resubmit. Both keep
-    /// the "nothing was run" opening the layering test in `mcp/error.rs`
-    /// reads.
-    ///
-    /// Falsified by returning `PENDING_REASON_RETRY` unconditionally: the
-    /// executing-spec assertion below then sees the retry text instead.
     #[tokio::test]
     async fn pending_reason_selects_on_whether_the_ask_can_execute() {
         let d = gate_dispatcher().await;
@@ -2710,14 +2400,6 @@ mod tests {
         assert_ne!(PENDING_REASON_EXECUTES, PENDING_REASON_RETRY);
     }
 
-    /// The whole point: an escalating shell ask records the value each free
-    /// variable held in `context_env` at ask time, and the human-facing
-    /// description carries a NOTE naming it (`docs/gate-resume.md`) — so a human approving the ask and the
-    /// execution that later runs it never see different values.
-    ///
-    /// Falsified by making `build_ask` pass `env: vec![]` unconditionally
-    /// instead of `env_snapshot::free_variable_values`'s result: both the
-    /// `ask_env` read and the description assertion below fail.
     #[tokio::test]
     async fn an_escalating_shell_ask_records_the_free_variable_env_snapshot() {
         let d = gate_dispatcher().await;
@@ -2807,14 +2489,6 @@ mod tests {
             .auto_reason
     }
 
-    /// Broker PreCall and `run_gate` share one evaluator: a read program the
-    /// broker waves through without a hook must also auto-allow inside
-    /// `run_gate`, not ask a human. The builtin layer auto-allows it with the
-    /// durable row every auto-decision leaves, and the row names the layer and
-    /// key.
-    ///
-    /// Falsified by dropping the builtin layer from `gate_policy::evaluate`
-    /// (the verdict comes back `Pending`).
     #[tokio::test]
     async fn a_read_only_shell_program_auto_allows_with_a_row_naming_the_builtin_layer() {
         let d = gate_dispatcher().await;
@@ -2842,11 +2516,6 @@ mod tests {
         );
     }
 
-    /// Top wins: a deny rule a human taught on the exact statement outranks
-    /// the builtin allow on the same statement.
-    ///
-    /// Falsified by composing builtin over rules (the verdict comes back
-    /// `Allowed`).
     #[tokio::test]
     async fn a_user_deny_rule_outranks_the_builtin_allow() {
         let d = gate_dispatcher().await;
@@ -2931,14 +2600,6 @@ mod tests {
         assert_eq!(ask.status, AskStatus::Denied);
     }
 
-    /// A policy decision commits with its ask row. No reader ever sees the
-    /// row pending, so a reviewer who answers at the first moment the row is
-    /// visible cannot overrule the policy: its answer is a late one, and the
-    /// gate returns the policy's verdict.
-    ///
-    /// Falsified by deciding in a second transaction after the ask commits
-    /// (the row is seen pending, the reviewer's answer wins, and the gate
-    /// reports a ledger fault).
     #[tokio::test]
     async fn a_policy_decision_commits_with_its_ask_row() {
         for (config, verdict, status) in [
@@ -3014,12 +2675,6 @@ mod tests {
         assert!(outcome.reason.contains("user rule allows"), "{}", outcome.reason);
     }
 
-    /// The performer layers read the calling context's performer off its
-    /// row and sheet: its rc directory, then its name. Another context's
-    /// performer gets neither.
-    ///
-    /// Falsified by keying the layers on the context, or by reading
-    /// the actor instead of the performer.
     #[tokio::test]
     async fn the_performer_layers_apply_to_the_calling_context_s_performer() {
         let d = gate_dispatcher().await;
@@ -3083,12 +2738,6 @@ mod tests {
         caller
     }
 
-    /// A context created under the MCP hub of the caller's lineage root
-    /// raises no ask, with the hub named by label or by id. The same create
-    /// under another root's hub, under no hub, or with the parent in a
-    /// variable asks.
-    ///
-    /// Falsified by accepting any MCP hub, or by dropping the rule.
     #[tokio::test]
     async fn an_mcp_session_under_the_lineage_root_s_hub_raises_no_ask() {
         let d = gate_dispatcher().await;
@@ -3129,15 +2778,6 @@ mod tests {
         }
     }
 
-    /// The session answers to the person's root console: the senpai the
-    /// create will set, `--senpai` resolved as the verb resolves it or the
-    /// caller's own context, must be the lineage root's console. From the
-    /// console the client's argv (no `--senpai`) qualifies, and so does
-    /// naming the console. From a seat under it, the default senpai is the
-    /// seat itself and `--senpai .` names the seat, so both ask, as does
-    /// any other context or an empty word.
-    ///
-    /// Falsified by checking only `--parent`.
     #[tokio::test]
     async fn an_mcp_session_must_answer_to_the_lineage_root_s_console() {
         let d = gate_dispatcher().await;
@@ -3170,11 +2810,6 @@ mod tests {
         }
     }
 
-    /// A `gate.toml` key on `kj context create` decides before the MCP
-    /// session rule: `[root]` reaches the root console it is created from,
-    /// and `[global]` reaches every context.
-    ///
-    /// Falsified by checking the rule ahead of the config tables.
     #[tokio::test]
     async fn a_config_key_on_context_create_decides_before_the_mcp_session_rule() {
         let d = gate_dispatcher().await;
@@ -3233,11 +2868,6 @@ mod tests {
         run_gate(d.kernel(), caller, spec, d.kernel.ledger_flows(), &gate_config(config)).await
     }
 
-    /// Archiving a console asks whatever the config allows: an allow key in
-    /// `[root]` or `[global]`, or the uncovered tier, does not skip it. A deny
-    /// key still refuses. Archiving an
-    /// ordinary lane follows the layers. Falsified by dropping the
-    /// always-ask arm: the allow key allows the console's archive.
     #[tokio::test]
     async fn archiving_a_console_always_asks() {
         let d = gate_dispatcher().await;
@@ -3259,9 +2889,6 @@ mod tests {
         assert_eq!(denied.verdict, GateVerdict::Denied, "{}", denied.reason);
     }
 
-    /// `kj character set <name> --no-root` asks whatever the config allows,
-    /// and a deny key still refuses; another `kj character set` follows the
-    /// layers. Falsified by dropping the arm.
     #[tokio::test]
     async fn no_root_always_asks() {
         let d = gate_dispatcher().await;
@@ -3279,9 +2906,6 @@ mod tests {
         assert_eq!(denied.verdict, GateVerdict::Denied, "{}", denied.reason);
     }
 
-    /// An argument the gate cannot read could name a console or carry
-    /// `--no-root`, so the two verbs ask with one. Falsified by reading only
-    /// literal arguments.
     #[tokio::test]
     async fn an_unreadable_argument_to_either_act_asks() {
         let d = gate_dispatcher().await;
@@ -3294,8 +2918,6 @@ mod tests {
         }
     }
 
-    /// A learned always-allow rule, exact or family, does not skip either
-    /// act. Falsified by letting the user-rule layer decide first.
     #[tokio::test]
     async fn a_learned_allow_does_not_skip_either_act() {
         let d = gate_dispatcher().await;
@@ -3318,10 +2940,6 @@ mod tests {
         assert_eq!(lane.verdict, GateVerdict::Allowed, "the family rule still covers a lane: {}", lane.reason);
     }
 
-    /// `kj character retire <name>` always asks when `<name>` is a person or
-    /// performs a live console, whatever the config allows, and a deny key
-    /// still refuses; retiring another character follows the layers.
-    /// Falsified by dropping the retirement case from the arm.
     #[tokio::test]
     async fn retiring_a_person_or_a_console_s_performer_always_asks() {
         let d = gate_dispatcher().await;
@@ -3350,10 +2968,6 @@ mod tests {
         }
     }
 
-    /// `kj context demote` whose next step archives a console always asks,
-    /// and a deny key still refuses; a step that only demotes the console,
-    /// or that archives a lane, follows the layers. Falsified by dropping
-    /// the demote case from the arm.
     #[tokio::test]
     async fn a_demote_that_archives_a_console_always_asks() {
         let d = gate_dispatcher().await;
@@ -3374,11 +2988,6 @@ mod tests {
         assert_eq!(denied.verdict, GateVerdict::Denied, "{}", denied.reason);
     }
 
-    /// The arm raises no ask for a caller the verb refuses whoever answers
-    /// it: a model's `--no-root`, a model's retirement of a person, and a
-    /// model's archive or demote of a person's console follow the layers,
-    /// and the verb refuses at once with its own message. Falsified by
-    /// asking before reading the caller.
     #[tokio::test]
     async fn no_ask_for_an_act_the_verb_refuses_the_caller() {
         let d = gate_dispatcher().await;
@@ -3442,10 +3051,6 @@ mod tests {
         }
     }
 
-    /// The retirement of a character that performs any live person's
-    /// console but the caller's raises no ask: `retire_refusal` refuses it
-    /// before anything runs, whatever other consoles the character performs.
-    /// Falsified by asking at the first console the caller may retire.
     #[tokio::test]
     async fn no_ask_for_a_retirement_the_verb_refuses_for_another_person_s_console() {
         let d = gate_dispatcher().await;
@@ -3474,12 +3079,6 @@ mod tests {
         policy.describe_asks_planned(&planned, true).unwrap_or_else(|| panic!("{source} asks for nothing"))
     }
 
-    /// `kj context archive --children` archives the children in order and
-    /// stops at the first it may not archive. When that is another person's
-    /// console and no console the caller may archive comes before it, the
-    /// verb archives no console, and the gate raises no ask; when one comes
-    /// before it, the ask names the consoles the verb archives. Falsified by
-    /// asking for any console the caller may archive, wherever it sits.
     #[tokio::test]
     async fn an_archive_of_children_asks_only_for_the_consoles_it_reaches() {
         let allow = "[global]\nallow = [\"kj context archive\"]\n";

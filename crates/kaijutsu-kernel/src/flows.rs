@@ -1,31 +1,6 @@
-//! FlowBus pub/sub system for kernel event broadcasting.
+//! FlowBus pub/sub system for kernel event broadcasting with NATS-style subject matching.
 //!
-//! The FlowBus provides a typed publish/subscribe mechanism for kernel events.
-//! Subscribers use NATS-style subject patterns to filter events of interest.
-//!
-//! # Pattern Matching
-//!
-//! Patterns use dot-separated tokens with wildcards:
-//! - `*` matches exactly one token: `block.*` matches `block.inserted` but not `block.text.edited`
-//! - `>` matches one or more tokens (only at end): `block.>` matches `block.inserted` and `block.text.edited`
-//! - Exact match: `block.inserted` only matches `block.inserted`
-//!
-//! # Example
-//!
-//! ```ignore
-//! let bus = FlowBus::<BlockFlow>::new(1024);
-//!
-//! // Subscribe to all block events
-//! let mut sub = bus.subscribe("block.*");
-//!
-//! // Publish an event
-//! bus.publish(BlockFlow::Inserted { ... });
-//!
-//! // Receive matching events
-//! while let Some(msg) = sub.recv().await {
-//!     println!("Got: {}", msg.topic);
-//! }
-//! ```
+//! `*` matches one dot-separated token; `>` at the end matches one or more tokens.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -35,44 +10,13 @@ use serde::{Deserialize, Serialize};
 use kaijutsu_types::{BlockId, BlockKind, BlockSnapshot, Status};
 use kaijutsu_types::{BlockEventFilter, BlockFlowKind, ContextId, PrincipalId};
 
-// ============================================================================
-// Origin Tracking
-// ============================================================================
-
-/// Origin source for block operations.
-///
-/// Historically also carried `Remote` ("received from remote via
-/// subscription/sync"), to prevent echo loops in a bidirectional-sync
-/// design. That design is gone: the kernel is the sole sequencer and
-/// concurrent merge into kernel documents is structurally impossible
-/// (CLAUDE.md "Durable state and the wire") — no construction site in the
-/// workspace ever produced `Remote`, so it was dead and has been removed.
-/// `Local` is the only source every `BlockFlow` event carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum OpSource {
-    /// Generated locally by tool execution or user action
     #[default]
     Local,
 }
 
-// ============================================================================
-// Pattern Matching
-// ============================================================================
-
-/// Check if a subject matches a pattern.
-///
-/// Patterns use NATS-style wildcards:
-/// - `*` matches exactly one token
-/// - `>` matches one or more tokens (only at end)
-///
-/// # Examples
-///
-/// ```ignore
-/// assert!(matches_pattern("block.*", "block.inserted"));
-/// assert!(matches_pattern("block.>", "block.text.edited"));
-/// assert!(!matches_pattern("block.*", "block.text.edited"));
-/// assert!(matches_pattern("block.inserted", "block.inserted"));
-/// ```
+/// Check if a subject matches a NATS-style pattern (`*` = one token, `>` at end = one or more).
 pub fn matches_pattern(pattern: &str, subject: &str) -> bool {
     let pattern_tokens: Vec<&str> = pattern.split('.').collect();
     let subject_tokens: Vec<&str> = subject.split('.').collect();
@@ -106,48 +50,27 @@ pub fn matches_pattern(pattern: &str, subject: &str) -> bool {
     pi == pattern_tokens.len() && si == subject_tokens.len()
 }
 
-// ============================================================================
-// Flow Message Types
-// ============================================================================
-
-/// Trait for payloads that know their subject/topic string.
-///
-/// Returns `&'static str` because all topic strings are compile-time constants,
-/// which enables zero-cost `FlowMessage.topic` (pointer, no allocation).
+/// Trait for payloads that know their static subject string.
 pub trait HasSubject {
-    /// Get the subject string for this payload.
     fn subject(&self) -> &'static str;
 }
 
-/// A message published to the flow bus.
+/// Message published to a [`FlowBus`].
 #[derive(Clone, Debug)]
 pub struct FlowMessage<T> {
-    /// The topic this message was published to (zero-cost static pointer).
     pub topic: &'static str,
-    /// The payload data.
     pub payload: T,
-    /// When this message was created.
     pub timestamp: Instant,
-    /// Optional sender identifier (principal_id or user_id).
     pub sender: Option<String>,
-    /// **Per-subscription, per-lane** monotonic sequence number, stamped when
-    /// the message is enqueued for one particular subscriber. Two subscribers
-    /// of the same publish see different `seq` values; within one
-    /// subscription's ordered lane it counts 1, 2, 3, … with no holes.
-    ///
-    /// The contract (see [`TopicClass`]): a gap on an **ordered** topic can
-    /// only mean the subscription was terminated or replaced — never that an
-    /// event was silently lost. The **timing** lane counts separately and a gap
-    /// there is honest and expected: it says beats were missed, which is what
-    /// that lane promises. `0` on a message that never went through a queue.
+    /// Per-subscription, per-lane monotonic sequence number (starts at 1; 0 if unqueued).
+    /// Gaps on [`TopicClass::Ordered`] only occur on termination; gaps on [`TopicClass::Timing`]
+    /// indicate dropped beats.
     pub seq: u64,
     /// Last matching event of one publish group for this subscription.
-    /// Single-event publishes and timing messages always end their own group.
     pub group_end: bool,
 }
 
 impl<T: HasSubject> FlowMessage<T> {
-    /// Create a new flow message. Topic is derived from payload's subject.
     pub fn new(topic: &'static str, payload: T) -> Self {
         Self {
             topic,
@@ -159,7 +82,6 @@ impl<T: HasSubject> FlowMessage<T> {
         }
     }
 
-    /// Create a new flow message with sender.
     pub fn with_sender(topic: &'static str, payload: T, sender: impl Into<String>) -> Self {
         Self {
             topic,
@@ -172,53 +94,19 @@ impl<T: HasSubject> FlowMessage<T> {
     }
 }
 
-// ============================================================================
-// Topic Partitioning
-// ============================================================================
-
-/// How a topic behaves when a subscriber cannot keep up.
-///
-/// Two lanes, and the split is doctrine rather than tuning:
-///
-/// * [`TopicClass::Ordered`] — **lossless-or-terminated**. Events land in the
-///   subscription's queue in global publish order and are delivered in that
-///   order. A live subscriber NEVER silently misses one: when its queue fills,
-///   the subscription is *terminated* with an explicit signal
-///   ([`FlowRecv::Terminated`]) so the consumer knows it has an incomplete view
-///   and must resync. Publishers never block and other subscribers are never
-///   slowed — the slow one is the only casualty. This is what every
-///   client-facing block/turn/content stream needs (2026-08-05: four live
-///   incidents where dropped `TurnCompleted`, text ops, and terminal
-///   `BlockStatusChanged` patches produced hung prompts, swallowed content,
-///   and perpetually-"running" tool calls).
-///
-/// * [`TopicClass::Timing`] — **latency-first, drop-oldest, never terminating**.
-///   Musical time keeps its own semantics (`docs/midi.md`, "The one timebase"):
-///   a missed beat is missed, never queued for later and never replayed. A
-///   backed-up sink wants the *newest* beat reference, not a faithful history
-///   of stale ones — and it already rejects stale timing data on its own
-///   ladder. These events also ride their own queue inside a subscription and
-///   are drained first, so a text firehose can never delay a beat.
+/// How a topic handles a slow subscriber.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TopicClass {
-    /// Lossless in publish order; terminate the subscription on overflow.
+    /// Lossless in publish order; overflow terminates only that subscription with [`FlowRecv::Terminated`].
     Ordered,
-    /// Latency-first; drop the oldest on overflow and keep going.
+    /// Latency-first; drops oldest on overflow and drains ahead of `Ordered`.
     Timing,
 }
 
-/// Trait for flow types that declare their topic set.
-///
-/// Each flow domain (BlockFlow, TurnFlow, …) declares the set of topic strings
-/// its variants can produce. `FlowBus` routes a publish to exactly the
-/// subscriptions whose pattern matches, so subscribers only receive events they
-/// asked for — no discard loops.
+/// Topic registry and delivery-class mapping for a flow domain.
 pub trait FlowTopics {
-    /// All known topic strings for this flow type.
     const TOPICS: &[&'static str];
 
-    /// Delivery class for a topic. Defaults to the lossless lane; override for
-    /// the timing lane (see [`TopicClass`]).
     fn topic_class(_topic: &str) -> TopicClass {
         TopicClass::Ordered
     }
@@ -244,11 +132,7 @@ impl FlowTopics for BlockFlow {
 
     fn topic_class(topic: &str) -> TopicClass {
         match topic {
-            // Directives on the musical timebase, not block-log events. They
-            // carry emission wallclock stamps and a sink back-dates / rejects
-            // stale ones, so queueing them is worse than dropping them
-            // (docs/midi.md "The one timebase"). Never delayed by the
-            // block firehose, never a reason to terminate a subscription.
+            // Musical time directives: drop stale messages rather than queueing behind block traffic.
             "block.render_cue" | "block.beat_sync" => TopicClass::Timing,
             _ => TopicClass::Ordered,
         }
@@ -263,273 +147,139 @@ impl FlowTopics for EditorFlow {
     const TOPICS: &[&'static str] = &["editor.state_changed", "editor.closed", "editor.register_write"];
 }
 
-// ============================================================================
-// Block Flow Events
-// ============================================================================
-
-/// Block-related flow events.
-///
-/// These events are emitted by the DocumentStore when blocks are modified.
-/// Each variant corresponds to a specific block operation.
-///
-/// Events include `source` field for origin tracking:
-/// - `Local`: Generated by local tool execution (should be sent to server)
-/// - `Remote`: Received from server (should NOT be sent back to avoid echo loops)
+/// Block-related flow events emitted by the block store (plus live directives).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum BlockFlow {
-    /// A new block was inserted.
     Inserted {
-        /// The context ID.
         context_id: ContextId,
-        /// Full snapshot of the inserted block (Arc-wrapped to avoid deep clones).
         block: Arc<BlockSnapshot>,
-        /// Block to insert after (None = beginning).
         after_id: Option<BlockId>,
-        /// The context's mutation version **after** this insert, captured
-        /// inside the mutation lock. Lets the server bridge order concurrent
-        /// writers' events before delivery.
+        /// Context mutation version after this op, captured under the mutation lock for bridge ordering.
         #[serde(default)]
         version: u64,
-        /// Origin of this operation (Local or Remote).
         #[serde(default)]
         source: OpSource,
     },
 
-    /// Text was added at the end of a block's text — a classified, operation-free
-    /// event (docs/change-feed.md).
-    ///
-    /// A subscriber applies this by appending `suffix` to the text it already
-    /// holds. It never inspects operation bytes, so it never links the text
-    /// engine. Classification happens inside the kernel's mutation lock, where
-    /// the before-text length and the edit coordinates are both in hand — the
-    /// wire cannot classify, because by then the change is opaque bytes.
+    /// Text appended to the end of a block (classified under the mutation lock).
     TextAppended {
-        /// The context ID.
         context_id: ContextId,
-        /// The block whose text grew.
         block_id: BlockId,
-        /// The characters added after the block's previous text.
         suffix: Arc<str>,
-        /// The context's mutation version **after** this change. A client that
-        /// holds a snapshot at version V discards any delivery at or below V,
-        /// which is what makes replaying a buffered append safe.
         version: u64,
-        /// Origin of this operation (Local or Remote).
         #[serde(default)]
         source: OpSource,
     },
 
-    /// A block's text changed in a way that is not an append — a classified,
-    /// operation-free event (docs/change-feed.md) for every non-append path.
-    ///
-    /// Carries the whole after-text: a subscriber replaces what it holds. An
-    /// insert in the middle, a delete, and a splice are all this variant.
+    /// Non-append text mutation (middle insert, delete, splice).
     TextReplaced {
-        /// The context ID.
         context_id: ContextId,
-        /// The block whose text changed.
         block_id: BlockId,
-        /// The block's full text after the mutation.
         content: Arc<str>,
-        /// The context's mutation version **after** this change.
         version: u64,
-        /// Origin of this operation (Local or Remote).
         #[serde(default)]
         source: OpSource,
     },
 
-    /// A block was deleted.
     Deleted {
-        /// The context ID.
         context_id: ContextId,
-        /// The block that was deleted.
         block_id: BlockId,
-        /// The context's mutation version **after** this delete, captured
-        /// inside the mutation lock. Lets the server bridge order concurrent
-        /// writers' events before delivery.
         #[serde(default)]
         version: u64,
-        /// Origin of this operation (Local or Remote).
         #[serde(default)]
         source: OpSource,
     },
 
-    /// Block status changed.
     StatusChanged {
-        /// The context ID.
         context_id: ContextId,
-        /// The block whose status changed.
         block_id: BlockId,
-        /// The new status.
         status: Status,
-        /// The context's mutation version **after** this change, captured
-        /// inside the mutation lock. Lets the server bridge order concurrent
-        /// writers' events before delivery.
         #[serde(default)]
         version: u64,
-        /// Origin of this operation (Local or Remote).
         #[serde(default)]
         source: OpSource,
     },
 
-    /// Block collapsed state changed (for thinking blocks).
     CollapsedChanged {
-        /// The context ID.
         context_id: ContextId,
-        /// The block whose collapsed state changed.
         block_id: BlockId,
-        /// New collapsed state.
         collapsed: bool,
-        /// The context's mutation version **after** this change, captured
-        /// inside the mutation lock. Lets the server bridge order concurrent
-        /// writers' events before delivery.
         #[serde(default)]
         version: u64,
-        /// Origin of this operation (Local or Remote).
         #[serde(default)]
         source: OpSource,
     },
 
-    /// Block excluded state changed (for fork curation).
     ExcludedChanged {
-        /// The context ID.
         context_id: ContextId,
-        /// The block whose excluded state changed.
         block_id: BlockId,
-        /// New excluded state.
         excluded: bool,
-        /// The context's mutation version **after** this change, captured
-        /// inside the mutation lock. Lets the server bridge order concurrent
-        /// writers' events before delivery.
         #[serde(default)]
         version: u64,
-        /// Origin of this operation (Local or Remote).
         #[serde(default)]
         source: OpSource,
     },
 
-    /// Block was moved to a new position.
     Moved {
-        /// The context ID.
         context_id: ContextId,
-        /// The block that was moved.
         block_id: BlockId,
-        /// New position (after this block, None = beginning).
         after_id: Option<BlockId>,
-        /// The context's mutation version **after** this move, captured
-        /// inside the mutation lock. Lets the server bridge order concurrent
-        /// writers' events before delivery.
         #[serde(default)]
         version: u64,
-        /// Origin of this operation (Local or Remote).
         #[serde(default)]
         source: OpSource,
     },
 
-    /// Block output data changed.
     OutputChanged {
-        /// The context ID.
         context_id: ContextId,
-        /// The block whose output changed.
         block_id: BlockId,
-        /// The new output data.
         output: Option<kaijutsu_types::OutputData>,
-        /// The context's mutation version **after** this change, captured
-        /// inside the mutation lock. Lets the server bridge order concurrent
-        /// writers' events before delivery.
         #[serde(default)]
         version: u64,
-        /// Origin of this operation (Local or Remote).
         #[serde(default)]
         source: OpSource,
     },
 
-    /// Block scalar metadata changed (exit_code, stderr, content_type, …).
-    ///
-    /// Carries the block's current metadata snapshot so subscribers can apply
-    /// it directly without a refetch. Frontier-independent — see
-    /// [`kaijutsu_types::BlockMetadata`].
     MetadataChanged {
-        /// The context ID.
         context_id: ContextId,
-        /// The block whose metadata changed.
         block_id: BlockId,
-        /// Current scalar metadata for the block.
         metadata: kaijutsu_types::BlockMetadata,
-        /// The context's mutation version **after** this change, captured
-        /// inside the mutation lock. Lets the server bridge order concurrent
-        /// writers' events before delivery.
         #[serde(default)]
         version: u64,
-        /// Origin of this operation (Local or Remote).
         #[serde(default)]
         source: OpSource,
     },
 
-    /// A block's styled spans (and/or provenance tag) changed after insert —
-    /// reprojection (`kj block reproject`) or a late-arriving ingest
-    /// projection (docs/ansi-and-beyond.md).
-    ///
-    /// Snapshot-only fields: they are not on `BlockHeader` and not on
-    /// `BlockMetadata` (scalar-only by charter), so they get their own event
-    /// rather than riding `MetadataChanged`. Carries the block's full current
-    /// span set — spans are a projection, never a delta.
+    /// Full current span/provenance projection for a block.
     SpansChanged {
-        /// The context ID.
         context_id: ContextId,
-        /// The block whose spans changed.
         block_id: BlockId,
-        /// The block's complete current span set (empty = no styling).
         style_spans: Vec<kaijutsu_types::StyleSpan>,
-        /// The block's current provenance tag, if its content is an ingest
-        /// projection with a stored original.
         provenance: Option<kaijutsu_types::ProvenanceTag>,
-        /// The context's mutation version **after** this change, captured
-        /// inside the mutation lock. Lets the server bridge order concurrent
-        /// writers' events before delivery.
         #[serde(default)]
         version: u64,
-        /// Origin of this operation (Local or Remote).
         #[serde(default)]
         source: OpSource,
     },
 
-    /// Session context switched (server → client control).
     ContextSwitched {
-        /// The new active context ID.
         context_id: ContextId,
     },
 
-    /// Render a cue (`kj play`, later the track render seam; docs/pcm.md,
-    /// docs/midi.md "Render is a wire cue"). A kernel *directive*, not a
-    /// block-log event — it carries no `block_id` because it targets no
-    /// block. Rides `BlockFlow` anyway because the server→client fan-out this
-    /// event needs (every attached client, unfiltered) is exactly what the
-    /// existing `BlockEvents` subscription bridges already do; a parallel bus
-    /// would just duplicate that plumbing (docs/pcm.md "The wire").
+    /// Directive to render an audio/media cue on attached sinks.
     RenderCue {
-        /// The context that issued the directive (reserved for future
-        /// per-listener routing; the standalone slice forwards unconditionally).
         context_id: ContextId,
-        /// The cue to render (mime-keyed; the sink dispatches on `cue.mime`).
         cue: kaijutsu_audio::RenderCue,
     },
-    /// A low-rate beat reference for a sink's continuous timebase (the metronome
-    /// phasor; docs/midi.md "The relative-lead timebase, analyzed"). Like
-    /// `RenderCue` it is a kernel *directive*, not a block-log event (no
-    /// `block_id`), and rides `BlockFlow` for the same reason — the fan-out to
-    /// every attached sink is the plumbing `BlockEvents` already has.
+
+    /// Low-rate beat reference for sink phase slewing.
     BeatSync {
-        /// The track's score context (the same key `RenderCue` uses), so a sink
-        /// can associate a beat reference with its track.
         context_id: ContextId,
-        /// The beat coordinate + tempo at emission; the sink's phasor slews toward it.
         beat_ref: kaijutsu_audio::BeatRef,
     },
 }
 
 impl BlockFlow {
-    /// Get the subject string for this event.
     pub fn subject(&self) -> &'static str {
         match self {
             Self::Inserted { .. } => "block.inserted",
@@ -549,7 +299,6 @@ impl BlockFlow {
         }
     }
 
-    /// Get the context ID for this event.
     pub fn context_id(&self) -> ContextId {
         match self {
             Self::Inserted { context_id, .. }
@@ -569,7 +318,6 @@ impl BlockFlow {
         }
     }
 
-    /// Get the block ID for this event (if applicable).
     pub fn block_id(&self) -> Option<&BlockId> {
         match self {
             Self::Inserted { block, .. } => Some(&block.id),
@@ -587,12 +335,7 @@ impl BlockFlow {
         }
     }
 
-    /// Get the context's post-mutation version for this event, if it carries
-    /// one. `None` for the three non-block-mutation directives
-    /// ([`Self::ContextSwitched`], [`Self::RenderCue`], [`Self::BeatSync`]) —
-    /// the server bridge uses this to sort a delivery's block-mutation events
-    /// into publish order before sending, since the kernel captures the
-    /// version under the document guard but publishes after releasing it.
+    /// Context post-mutation version, or `None` for non-block directives.
     pub fn version(&self) -> Option<u64> {
         match self {
             Self::Inserted { version, .. }
@@ -610,7 +353,6 @@ impl BlockFlow {
         }
     }
 
-    /// Get the block kind for Inserted events.
     pub fn block_kind(&self) -> Option<BlockKind> {
         match self {
             Self::Inserted { block, .. } => Some(block.kind),
@@ -618,9 +360,6 @@ impl BlockFlow {
         }
     }
 
-    /// Get the source of this event. `OpSource` has only ever had one
-    /// live variant (`Local`) since `Remote` was removed as dead — see
-    /// `OpSource`'s doc.
     pub fn source(&self) -> OpSource {
         match self {
             Self::Inserted { source, .. }
@@ -640,16 +379,10 @@ impl BlockFlow {
         }
     }
 
-    /// Check if this event originated locally. Always `true` today —
-    /// `OpSource::Remote` was removed as dead (see `OpSource`'s doc) — kept
-    /// as the honest predicate rather than inlining `true` at call sites,
-    /// since a future genuinely-remote source would only need to add a
-    /// variant back, not touch every caller.
     pub fn is_local(&self) -> bool {
         self.source() == OpSource::Local
     }
 
-    /// Get the discriminant kind for this event (no payload).
     pub fn kind(&self) -> BlockFlowKind {
         match self {
             Self::Inserted { .. } => BlockFlowKind::Inserted,
@@ -669,36 +402,23 @@ impl BlockFlow {
         }
     }
 
-    /// Check if this event passes a [`BlockEventFilter`].
-    ///
-    /// Used by the server-side subscription bridge to filter events before
-    /// serializing them to the wire.
     pub fn matches_filter(&self, filter: &BlockEventFilter) -> bool {
-        // A directive, not a block-level event: it targets no block and no
-        // single context in a way `BlockEventFilter` was designed to gate
-        // (context/kind constraints exist to reduce wire chatter for a
-        // *stream* of block changes). The standalone slice forwards it to
-        // every subscriber unconditionally; per-context "distributed
-        // listening" is future work (docs/pcm.md).
+        // Render/sync directives bypass block-log filters so every attached sink receives them.
         if matches!(self, Self::RenderCue { .. } | Self::BeatSync { .. }) {
             return true;
         }
-        // Event type constraint
         if !filter.event_types.is_empty() && !filter.event_types.contains(&self.kind()) {
             return false;
         }
-        // Context constraint
         if !filter.context_ids.is_empty() && !filter.context_ids.contains(&self.context_id()) {
             return false;
         }
-        // Block kind constraint (only for Inserted events which carry a snapshot)
         if !filter.block_kinds.is_empty()
             && let Some(bk) = self.block_kind()
             && !filter.block_kinds.contains(&bk)
         {
             return false;
         }
-        // Non-Inserted events don't carry block kind — pass this constraint
         true
     }
 }
@@ -709,38 +429,7 @@ impl HasSubject for BlockFlow {
     }
 }
 
-// ============================================================================
-// FlowBus — per-subscription, bounded, lossless-or-terminated pub/sub
-// ============================================================================
-//
-// # Why this shape
-//
-// The bus used to be one shared `async_broadcast` ring per topic with
-// `set_overflow(true)`: when ANY receiver fell behind, the ring evicted its
-// oldest message and every subscriber sharing that ring lost it — silently, and
-// upstream of the wire, so a client could not even detect the hole. On
-// 2026-08-05 that produced four live incidents in one afternoon (hung turn
-// waits from a dropped `TurnCompleted`, swallowed mid-turn text, tool calls
-// rendered as perpetually running because the final status patch evaporated).
-//
-// The replacement gives every subscription its OWN queue:
-//
-// * **Lossless in publish order.** Ordered-class topics share one FIFO per
-//   subscription, so a `block.status` patch can never overtake the text ops it
-//   follows, and a `block.inserted` always precedes its block's ops.
-// * **Bounded, and bounded per subscriber.** One slow consumer costs its own
-//   queue and nothing else.
-// * **Terminated, never lossy.** A full queue ends that subscription with an
-//   explicit [`FlowRecv::Terminated`] signal. "I'd rather be disconnected"
-//   (Amy, 2026-08-05) — a consumer with a hole in its stream is worse than a
-//   consumer that knows it must resync.
-// * **Publishers never block and never wait on a consumer.** `publish` takes a
-//   short, non-async lock per subscription and returns; there is no `.await` on
-//   the produce path at all.
-// * **Musical time is exempt.** Timing-class topics ride a separate small
-//   drop-oldest ring inside the same subscription and are drained first, so a
-//   text firehose can neither delay a beat nor be delayed by one, and a missed
-//   beat stays missed (docs/midi.md "The one timebase").
+// Per-subscription bounded pub/sub
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
@@ -749,41 +438,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::Notify;
 
-/// Default depth of a subscription's ordered (lossless) queue.
-///
-/// Sized for the worst realistic burst: a streaming turn emits roughly one
-/// `block.text_ops` event per token, so 8192 lets a subscriber stall for
-/// thousands of tokens — many seconds of model output, or a full GC pause on a
-/// GUI client — before it is judged unable to keep up. Each queued entry is a
-/// `FlowMessage` (a few pointers; the block snapshot and op bytes are `Arc`d and
-/// shared with every other subscriber), so a fully-backed-up subscription costs
-/// on the order of a megabyte, not tens. Generous, and still bounded.
-///
-/// Override at kernel construction with `KAIJUTSU_FLOW_QUEUE_DEPTH`.
+/// Default depth of a subscription's ordered queue (override via `KAIJUTSU_FLOW_QUEUE_DEPTH`).
 pub const DEFAULT_ORDERED_QUEUE_DEPTH: usize = 8192;
 
 /// Depth of a subscription's timing (drop-oldest) ring.
-///
-/// Deliberately small. Beat references and render cues are low-rate and
-/// self-invalidating: a sink back-dates against the emission stamp and rejects
-/// stale timing data on its own ladder, so a deep queue would only hand it
-/// events it is about to throw away. 64 is several seconds of headroom at the
-/// rates docs/midi.md describes.
 pub const DEFAULT_TIMING_QUEUE_DEPTH: usize = 64;
 
-/// Environment override for [`DEFAULT_ORDERED_QUEUE_DEPTH`].
-///
-/// The one knob worth exposing: memory-per-stalled-subscriber versus how long a
-/// hiccuping client is tolerated before it is kicked. Read once, where the
-/// kernel builds its buses. Same idiom as `KAISH_RC_THREAD_STACK` — no new
-/// config system for a single integer.
 pub const FLOW_QUEUE_DEPTH_ENV: &str = "KAIJUTSU_FLOW_QUEUE_DEPTH";
 
-/// Resolve the ordered queue depth, honouring [`FLOW_QUEUE_DEPTH_ENV`].
-///
-/// A malformed or zero value is a configuration mistake, not a reason to guess:
-/// it warns loudly and uses the default rather than silently running with a
-/// depth nobody asked for.
+/// Resolve the ordered queue depth from [`FLOW_QUEUE_DEPTH_ENV`], warning on invalid values.
 pub fn configured_queue_depth() -> usize {
     match std::env::var(FLOW_QUEUE_DEPTH_ENV) {
         Err(_) => DEFAULT_ORDERED_QUEUE_DEPTH,
@@ -801,16 +464,10 @@ pub fn configured_queue_depth() -> usize {
     }
 }
 
-/// Why a subscription ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowTermination {
-    /// The topic whose event could not be enqueued.
     pub topic: &'static str,
-    /// How many messages this subscription successfully received before the
-    /// overflow. Together with [`FlowMessage::seq`] it pins exactly where the
-    /// stream ends.
     pub delivered: u64,
-    /// The queue depth that was exceeded (for the operator's benefit).
     pub capacity: usize,
 }
 
@@ -824,57 +481,30 @@ impl std::fmt::Display for FlowTermination {
     }
 }
 
-/// What a subscription's receive returned.
 #[derive(Debug)]
 pub enum FlowRecv<T> {
-    /// The next message, in publish order.
     Message(FlowMessage<T>),
-    /// This subscription fell behind and was terminated by the bus. No further
-    /// messages will arrive; the consumer's view is incomplete as of the
-    /// reported point and must be rebuilt (for a wire client: reconnect and
-    /// full resync).
+    /// Subscription overflowed and was cut off; consumer must resync.
     Terminated(FlowTermination),
 }
 
-/// State of one subscription's queues.
 struct SlotState<T> {
-    /// Lossless FIFO, global publish order across every ordered topic.
     ordered: VecDeque<FlowMessage<T>>,
-    /// Latency-first ring; oldest is dropped when full.
     timing: VecDeque<FlowMessage<T>>,
-    /// Next ordered-lane sequence number to stamp (starts at 1; 0 means
-    /// "never went through a queue"). Counted separately from the timing lane
-    /// so that a legitimately-dropped beat cannot punch a hole in the ordered
-    /// stream's continuity — a gap there must mean exactly one thing.
+    /// Separate per-lane seqs so dropped timing events don't create holes in ordered seqs.
     next_seq: u64,
-    /// Next timing-lane sequence number. Gaps here are expected and honest:
-    /// they say "beats were missed", which is the whole contract of that lane.
     next_timing_seq: u64,
-    /// Messages handed to the consumer so far.
     delivered: u64,
-    /// Timing-lane events dropped because the consumer was behind. Never a
-    /// reason to terminate — see [`TopicClass::Timing`] — but worth counting.
     timing_dropped: u64,
-    /// Set when the ordered queue overflowed. The consumer is told once, then
-    /// the subscription is finished.
     terminated: Option<FlowTermination>,
-    /// The termination has been logged. Guards against re-logging it on every
-    /// subsequent publish to a subscriber that has not noticed yet — that is
-    /// exactly the "one warning per text delta" noise this rework set out to
-    /// kill, and it would come straight back without this flag.
+    /// Guards against logging termination more than once before the handle drops.
     logged: bool,
-    /// The termination has been reported; further receives return `None`.
     reported: bool,
 }
 
-/// One subscription's mailbox, shared between the bus (weakly) and the
-/// [`Subscription`] handle (strongly). Dropping the handle reaps the slot.
 struct SubscriberSlot<T> {
-    /// Topics this subscription resolved its pattern to.
     topics: Vec<&'static str>,
-    /// The pattern, kept for diagnostics.
     pattern: String,
-    /// Optional payload predicate evaluated before enqueueing.
     filter: Option<Box<dyn Fn(&T) -> bool + Send + Sync>>,
     ordered_capacity: usize,
     timing_capacity: usize,
@@ -891,16 +521,9 @@ impl<T: Clone> SubscriberSlot<T> {
         self.matches(msg.topic) && self.filter.as_ref().is_none_or(|f| f(&msg.payload))
     }
 
-    /// Enqueue one message. Returns true if it was accepted (a drop-oldest
-    /// eviction still counts as accepted — the subscriber stays live).
-    ///
-    /// Never blocks, never awaits, never runs user code: the only work under
-    /// the lock is a `VecDeque` push.
     fn offer(&self, mut msg: FlowMessage<T>, class: TopicClass) -> bool {
         let mut st = match self.state.lock() {
             Ok(st) => st,
-            // A poisoned slot means a consumer panicked mid-receive. Losing the
-            // subscriber is correct; poisoning the publisher is not.
             Err(poisoned) => poisoned.into_inner(),
         };
         if st.terminated.is_some() {
@@ -923,9 +546,6 @@ impl<T: Clone> SubscriberSlot<T> {
                         delivered: st.delivered,
                         capacity: self.ordered_capacity,
                     };
-                    // Drop the backlog: the consumer is being cut off and will
-                    // rebuild from scratch, so holding a megabyte of events it
-                    // will never use is pure waste.
                     st.ordered.clear();
                     st.terminated = Some(info);
                     drop(st);
@@ -942,7 +562,7 @@ impl<T: Clone> SubscriberSlot<T> {
         true
     }
 
-    /// Pop the next event, timing lane first (latency-first).
+    /// Pop the next event, draining the timing lane first.
     fn pop(&self) -> Option<FlowRecv<T>> {
         let mut st = match self.state.lock() {
             Ok(st) => st,
@@ -980,23 +600,17 @@ impl<T: Clone> SubscriberSlot<T> {
     }
 }
 
-/// Shared bus interior. Cloning a [`FlowBus`] shares this.
 struct BusInner<T: Clone + Send + 'static> {
-    /// Live subscriptions, weakly held so a dropped handle reaps itself.
     subs: Mutex<Vec<Weak<SubscriberSlot<T>>>>,
-    /// Registered topic set — a publish to anything else is a TOPICS/subject()
-    /// skew bug, not a routing miss.
     topics: HashSet<&'static str>,
     ordered_capacity: usize,
     timing_capacity: usize,
-    /// Total subscriptions ever created (diagnostics).
     created: AtomicU64,
 }
 
 impl<T: Clone + Send + 'static> Drop for BusInner<T> {
     fn drop(&mut self) {
-        // Wake every waiter so `recv()` can observe the closed bus and return
-        // `None` instead of parking forever on a dead process.
+        // Wake waiters so `recv()` sees the closed bus instead of parking forever.
         if let Ok(subs) = self.subs.lock() {
             for weak in subs.iter() {
                 if let Some(slot) = weak.upgrade() {
@@ -1007,12 +621,7 @@ impl<T: Clone + Send + 'static> Drop for BusInner<T> {
     }
 }
 
-/// Type-parameterized pub/sub bus for a specific flow domain.
-///
-/// See the module-level notes above for the delivery contract. In short:
-/// one bounded queue per subscription, lossless in publish order, terminated
-/// (never silently truncated) on overflow, with musical time on its own
-/// latency-first lane.
+/// Type-parameterized pub/sub bus with per-subscription bounded queues.
 pub struct FlowBus<T: Clone + Send + 'static> {
     inner: Arc<BusInner<T>>,
 }
@@ -1029,13 +638,10 @@ impl<T: Clone + Send + 'static> std::fmt::Debug for FlowBus<T> {
 }
 
 impl<T: Clone + Send + HasSubject + FlowTopics + 'static> FlowBus<T> {
-    /// Create a bus whose subscriptions get `ordered_capacity`-deep lossless
-    /// queues.
     pub fn with_topics(ordered_capacity: usize) -> Self {
         Self::with_capacities(ordered_capacity, DEFAULT_TIMING_QUEUE_DEPTH)
     }
 
-    /// Create a bus with explicit depths for both lanes.
     pub fn with_capacities(ordered_capacity: usize, timing_capacity: usize) -> Self {
         Self {
             inner: Arc::new(BusInner {
@@ -1048,27 +654,17 @@ impl<T: Clone + Send + HasSubject + FlowTopics + 'static> FlowBus<T> {
         }
     }
 
-    /// Backward-compatible constructor; `capacity` is the lossless depth.
     pub fn new(capacity: usize) -> Self {
         Self::with_topics(capacity)
     }
 
     /// Subscribe to messages matching a NATS-style pattern.
-    ///
-    /// The pattern is resolved against the declared topic set once, here, so
-    /// delivery is a pointer compare rather than a per-message match. A pattern
-    /// matching nothing yields a subscription whose `recv()` never resolves —
-    /// the historical behaviour, kept so a typo'd pattern fails visibly in a
-    /// test rather than looking like an idle bus.
+    /// Patterns matching nothing return a subscription whose `recv()` stays pending.
     pub fn subscribe(&self, pattern: &str) -> Subscription<T> {
         self.subscribe_inner(pattern, None)
     }
 
-    /// Subscribe to messages matching `pattern` AND satisfying `filter`.
-    ///
-    /// `filter` runs synchronously at publish time before enqueueing into this
-    /// subscriber's ring, so non-matching events never wake the subscriber or
-    /// consume its ordered queue capacity.
+    /// Subscribe to messages matching `pattern` and `filter` (evaluated at publish time).
     pub fn subscribe_filtered(
         &self,
         pattern: &str,
@@ -1131,27 +727,16 @@ impl<T: Clone + Send + HasSubject + FlowTopics + 'static> FlowBus<T> {
 }
 
 impl<T: Clone + Send + HasSubject + FlowTopics + 'static> FlowBus<T> {
-    /// Publish a payload to every subscription whose pattern matches its
-    /// subject. Returns the number of subscriptions that accepted it.
-    ///
-    /// Never blocks. A subscription that cannot accept the message is
-    /// terminated (ordered lane) or has its oldest timing event evicted
-    /// (timing lane); either way this call returns promptly and every other
-    /// subscriber is unaffected.
+    /// Publish a payload (non-blocking). Returns the number of accepting subscriptions.
     pub fn publish(&self, payload: T) -> usize {
         self.dispatch(payload, None)
     }
 
-    /// Publish a payload with sender information.
     pub fn publish_with_sender(&self, payload: T, sender: impl Into<String>) -> usize {
         self.dispatch(payload, Some(sender.into()))
     }
 
-    /// Publish one complete group of ordered events. Subscription creation and
-    /// other publishers cannot interleave with the group. Topic filtering marks
-    /// the last matching event for each subscriber. Overflow still terminates
-    /// the subscriber; it must discard any incomplete group and recover.
-    /// Returns the number of subscriptions that accepted a nonempty group.
+    /// Publish an atomic group of ordered events without interleaving other publishers.
     pub fn publish_batch(&self, payloads: Vec<T>) -> usize {
         let messages: Vec<_> = payloads.into_iter().map(|payload| {
             let topic = payload.subject();
@@ -1204,11 +789,7 @@ impl<T: Clone + Send + HasSubject + FlowTopics + 'static> FlowBus<T> {
                     delivered += 1;
                     return true;
                 }
-                // Refused: either terminated by THIS message, or already
-                // terminated and waiting for the consumer to notice. Log the
-                // first case exactly once — a terminated slot lingers until its
-                // handle drops, and every publish in between would otherwise
-                // re-log it.
+                // Log first termination once; slot stays in `subs` until handle drops.
                 if let Ok(mut st) = slot.state.lock()
                     && !st.logged
                     && let Some(info) = st.terminated.clone()
@@ -1220,10 +801,6 @@ impl<T: Clone + Send + HasSubject + FlowTopics + 'static> FlowBus<T> {
             });
         }
 
-        // Log outside the lock. This is the loud replacement for the old
-        // "FlowBus overflow — a slow subscriber dropped the oldest event"
-        // warning that fired once per text delta: a termination happens at most
-        // once per subscription, so it can afford to be an error.
         for (pattern, info) in kicked {
             tracing::error!(
                 pattern = %pattern,
@@ -1251,11 +828,7 @@ impl<T: Clone + Send + 'static> FlowBus<T> {
         }
     }
 
-    /// Number of live subscriptions matching a single topic (0 if unknown).
-    ///
-    /// Lets a producer skip expensive work — a CAS read, a render — when nobody
-    /// is listening on that specific subject (a headless kernel with no sink
-    /// attached should do no render work: docs/midi.md).
+    /// Number of live subscriptions matching `topic`.
     pub fn topic_subscribers(&self, topic: &str) -> usize {
         let subs = match self.inner.subs.lock() {
             Ok(subs) => subs,
@@ -1267,7 +840,6 @@ impl<T: Clone + Send + 'static> FlowBus<T> {
             .count()
     }
 
-    /// The lossless queue depth each subscription gets.
     pub fn capacity(&self) -> usize {
         self.inner.ordered_capacity
     }
@@ -1281,36 +853,16 @@ impl<T: Clone + Send + 'static> Clone for FlowBus<T> {
     }
 }
 
-// ============================================================================
-// Subscription
-// ============================================================================
-
-/// A live subscription to one or more FlowBus topics.
-///
-/// Created by [`FlowBus::subscribe()`]. Dropping it unsubscribes.
-///
-/// Two receive surfaces:
-/// * [`Subscription::recv`] / [`Subscription::try_recv`] — the historical
-///   `Option<FlowMessage<T>>` shape. `None` means the stream is over, whether
-///   because the bus closed or because this subscription was terminated for
-///   falling behind; ask [`Subscription::is_terminated`] to tell them apart.
-/// * [`Subscription::recv_event`] / [`Subscription::try_recv_event`] — the full
-///   [`FlowRecv`] shape, which reports the termination explicitly. Every
-///   client-facing forwarder uses these, because "you were cut off" is a fact
-///   the far end has to learn.
+/// Live subscription to one or more FlowBus topics. Dropping unsubscribes.
 pub struct Subscription<T: Clone + Send + 'static> {
     slot: Option<Arc<SubscriberSlot<T>>>,
     bus: Weak<BusInner<T>>,
 }
 
 impl<T: Clone + Send + 'static> Subscription<T> {
-    /// Receive the next event, waiting if necessary.
-    ///
-    /// Returns `None` once the subscription is finished — bus closed, or the
-    /// termination has already been reported.
+    /// Receive the next event (or `None` when the bus closes or termination was reported).
     pub async fn recv_event(&mut self) -> Option<FlowRecv<T>> {
         let Some(slot) = self.slot.clone() else {
-            // No topic matched the pattern: park forever, as this bus always has.
             return std::future::pending().await;
         };
         loop {
@@ -1320,18 +872,13 @@ impl<T: Clone + Send + 'static> Subscription<T> {
             if slot.finished() {
                 return None;
             }
-            // Bus gone and nothing buffered — the stream really is over.
             self.bus.upgrade()?;
-            // `notify_one` stores a permit when nobody is waiting, so a publish
-            // that lands between the `pop` above and this await is not lost.
+            // `notify_one` stores a permit so publishes between `pop` and await aren't lost.
             slot.notify.notified().await;
         }
     }
 
-    /// Receive the next message, waiting if necessary.
-    ///
-    /// `None` covers both "bus closed" and "this subscription was terminated";
-    /// use [`Subscription::recv_event`] when the difference matters.
+    /// Receive the next message (`None` covers both bus close and overflow termination).
     pub async fn recv(&mut self) -> Option<FlowMessage<T>> {
         match self.recv_event().await {
             Some(FlowRecv::Message(msg)) => Some(msg),
@@ -1417,62 +964,28 @@ impl<T: Clone + Send + 'static> std::fmt::Debug for Subscription<T> {
 }
 
 
-// ============================================================================
 // Turn Flow Events
-// ============================================================================
 
-/// Why a turn stopped — the structured half of the turn outcome.
-///
-/// Completed carries deliberate endings: normal completion, token/iteration
-/// limits, and cancellation. Failed means the turn could not run or broke.
-///
-/// This is the substrate for the ACP adapter's `stopReason` (`end_turn`,
-/// `max_tokens`, `max_turn_requests`, `cancelled`) — the mapping is 1:1 by
-/// construction, and the wire form is capnp `TurnStopReason`.
+/// Why a turn stopped (maps 1:1 to ACP `stopReason` / capnp `TurnStopReason`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnStopReason {
-    /// The model finished its phrase and asked for nothing more — ACP `end_turn`.
     #[default]
     EndTurn,
-    /// A player interrupted the turn (`interruptContext`).
-    ///
-    /// `immediate` is the RPC's soft/hard distinction, kept because the two
-    /// endings differ in kind, not just in urgency: a **soft** cancel
-    /// (`immediate: false`) lets the in-flight model call finish and stops the
-    /// agentic loop before the next one, so the output block is a *complete*
-    /// phrase; a **hard** cancel (`immediate: true`) aborts the HTTP stream
-    /// mid-token, so whatever text landed is a fragment. Both map to ACP
-    /// `cancelled`; only the consumer that cares about phrase integrity (the
-    /// beat scheduler's OODA Act) reads the bool.
     Cancelled {
-        /// `true` for a hard interrupt (stream aborted mid-flight).
+        /// `true` if aborted mid-stream; `false` if stopped cleanly between calls.
         immediate: bool,
     },
-    /// The provider hit the output-token ceiling — ACP `max_tokens`. Detected
-    /// from the provider's own terminal stop reason (`max_tokens` on Anthropic,
-    /// `length` on the OpenAI-compatible providers).
     MaxTokens,
-    /// Reserved on the wire (ACP `max_turn_requests`) for a per-turn
-    /// tool-iteration cap. The agentic loop has no such cap today, so
-    /// nothing in the kernel constructs this variant; it stays for capnp
-    /// enum-ordinal stability and any external reader still matching on it.
+    /// Reserved for capnp enum-ordinal stability.
     MaxIterations,
 }
 
 impl TurnStopReason {
-    /// Whether the turn's `output_block_id` names a *finished* phrase.
-    ///
-    /// False only for a hard cancel, which severs the stream mid-token. Every
-    /// other ending — including a soft cancel, a token-ceiling truncation, and
-    /// an iteration-cap halt — leaves the last model block syntactically whole,
-    /// because the provider closed the message before the driver stopped.
-    /// The beat scheduler gates the OODA **Act** on this: crystallizing a
-    /// half-written phrase would schedule notation that was never played.
+    /// False only for a hard cancel (`immediate: true`) which severs the stream mid-token.
     pub fn output_is_complete(self) -> bool {
         !matches!(self, Self::Cancelled { immediate: true })
     }
 
-    /// Stable wire/log name, matching the ACP `stopReason` vocabulary.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::EndTurn => "end_turn",
@@ -1484,24 +997,15 @@ impl TurnStopReason {
     }
 }
 
-/// Who asked for the turn — a human at a prompt, or the kernel driving itself.
-///
-/// Every turn publishes an outcome. Consumers that act only on autonomous
-/// turns, such as the score-output handoff, filter by origin.
+/// Whether a turn was prompted interactively or driven autonomously by the kernel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnOrigin {
-    /// A player submitted a prompt (`prompt` / `submitInput`). The default,
-    /// because it is the conservative answer for a decoded-without-the-field
-    /// payload: an interactive turn feeds no autonomous machinery.
     #[default]
     Interactive,
-    /// The kernel drove the turn itself (`TurnFlow::Requested` — `kj fork
-    /// --prompt`, drift delivery, the cruise director).
     Autonomous,
 }
 
 impl TurnOrigin {
-    /// Stable wire/log name.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Interactive => "interactive",
@@ -1510,83 +1014,37 @@ impl TurnOrigin {
     }
 }
 
-/// Live observations of admitted model turns. The turn lease supplies one ID
-/// across startup, queuing, inference and termination; context IDs name the
-/// shared conversation, not a particular attempt.
-///
-/// Headless Requested events follow runtime admission. Observers do not execute
-/// requests or insert their durable seed again. Completed and Failed report
-/// interactive and headless outcomes through the TurnEvents wire callbacks.
-///
-/// These events are not journaled. Blocks retain what a turn wrote, but cannot
-/// reconstruct its stop reason or admission ID after a missed event. Recovery
-/// remains separate work; see `docs/issues.md`.
+/// Live observations of admitted model turns (not journaled).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum TurnFlow {
-    /// One autonomous turn was admitted for `context_id`.
     Requested {
-        /// Identity assigned by the turn lease at admission.
         turn_id: kaijutsu_types::TurnId,
-        /// The context that should take a turn.
         context_id: ContextId,
-        /// Block to anchor the response after (typically the context's last
-        /// block at request time — the seed and any fork markers precede it).
         after_block_id: BlockId,
-        /// Seed text for observers. Execution reads the durable block log.
         content: String,
-        /// Requester who supplied the seed. The assigned performer authors
-        /// model output and tools.
         principal_id: PrincipalId,
-        /// Existing continuation epoch for an automatic resumption. `None`
-        /// starts a new explicit continuation window.
         #[serde(default)]
         continuation_epoch: Option<i64>,
     },
 
-    /// A turn reached an ending the driver arrived at on purpose — it finished,
-    /// ran out of tokens or iterations, or a player cancelled it. `reason` says
-    /// which; only a genuine breakage publishes [`TurnFlow::Failed`].
-    ///
-    /// Every turn publishes this, interactive and autonomous alike. It is the
-    /// join-side substrate for a blocking waiter (`kj wait`, the delegation
-    /// join) and the payload the `TurnEvents` wire bridge forwards to clients.
     Completed {
-        /// Identity assigned by the turn lease at admission.
         turn_id: kaijutsu_types::TurnId,
-        /// The context whose turn completed.
         context_id: ContextId,
-        /// Requester who admitted the turn; output blocks name the performer.
         principal_id: PrincipalId,
-        /// The last model text block this turn inserted, or None for a turn
-        /// without text. Consumers must not substitute the context's last block.
         #[serde(default)]
         output_block_id: Option<BlockId>,
-        /// Why the turn stopped; omitted reasons decode as EndTurn.
         #[serde(default)]
         reason: TurnStopReason,
-        /// Who asked for the turn; an omitted origin cannot drive autonomous work.
         #[serde(default)]
         origin: TurnOrigin,
     },
 
-    /// A turn **broke** — it never reached an ending the driver chose. Carries
-    /// the error so a waiter (`kj wait`, an ACP frontend) can surface it rather
-    /// than hanging or silently succeeding.
-    ///
-    /// A cancelled turn is NOT a failure: it publishes
-    /// `Completed { reason: Cancelled { .. } }`. Reserve this for hydration
-    /// failures, provider/stream errors, and unreadable policy — the cases
-    /// where there is a real error to report and no turn happened.
+    /// Turn failed on an error (cancellations use `Completed { reason: Cancelled { .. } }`).
     Failed {
-        /// Identity assigned by the turn lease at admission.
         turn_id: kaijutsu_types::TurnId,
-        /// The context whose turn failed.
         context_id: ContextId,
-        /// Requester who admitted the turn; output blocks name the performer.
         principal_id: PrincipalId,
-        /// Human-readable failure description.
         error: String,
-        /// Who asked for the turn. See [`TurnFlow::Completed::origin`].
         #[serde(default)]
         origin: TurnOrigin,
     },
@@ -1625,55 +1083,28 @@ impl HasSubject for TurnFlow {
     }
 }
 
-// ============================================================================
 // Editor Flow Events
-// ============================================================================
 
-/// Editor-session flow events — the push channel for the in-app vi editor.
-///
-/// A session's renderer-facing [`EditorState`](crate::editor::EditorState)
-/// changed, or a session closed. Rides the in-process FlowBus only (like
-/// [`TurnFlow`]); the server's `subscribe_editor` bridge serializes each event
-/// onto the `EditorEvents` capnp callback so every renderer of a session sees
-/// state the instant it lands — the reason the editor channel is push, not poll.
-///
-/// Published by the kernel's `editor_keys`/`editor_save` (→ `StateChanged`),
-/// `editor_quit` (→ `Closed`), and each accepted register write
-/// (→ `RegisterWrite`).
+/// Editor-session push events for the in-app vi editor.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum EditorFlow {
-    /// A session's state changed (a keystroke landed, a save moved the
-    /// checkpoint, or a remote op merged). Carries the full snapshot so the
-    /// bridge needs no follow-up read.
     StateChanged {
-        /// The session whose state changed (`EditorSessionId::as_u64`).
         session_id: u64,
-        /// The new renderer-facing snapshot.
         state: crate::editor::EditorState,
     },
-    /// A session closed (`ZQ`/quit). Renderers drop it.
     Closed {
-        /// The session that closed.
         session_id: u64,
     },
-    /// The kernel accepted a write to a player's text registers and wrote it
-    /// to the table. The server's bridge sends it only to connections of
-    /// `principal`, and never to the connection `origin` names
-    /// (`docs/vi.md`, "A kernel-owned register store").
+    /// Register write replicated to all connections of `principal` except `origin`.
     RegisterWrite {
-        /// Whose registers took the write.
         principal: kaijutsu_types::PrincipalId,
-        /// The connection that sent the write; `None` for a kernel vi
-        /// session's keys, which every connection of `principal` gets.
         origin: Option<kaijutsu_types::SessionId>,
-        /// The write's sequence number among `principal`'s writes.
         seq: u64,
         write: kaijutsu_types::editor::RegisterWrite,
     },
 }
 
 impl EditorFlow {
-    /// Get the subject string for this event.
     pub fn subject(&self) -> &'static str {
         match self {
             Self::StateChanged { .. } => "editor.state_changed",
@@ -1682,8 +1113,6 @@ impl EditorFlow {
         }
     }
 
-    /// The session this event concerns; `None` for a register write, which
-    /// belongs to a player rather than a session.
     pub fn session_id(&self) -> Option<u64> {
         match self {
             Self::StateChanged { session_id, .. } | Self::Closed { session_id } => Some(*session_id),
@@ -1698,44 +1127,24 @@ impl HasSubject for EditorFlow {
     }
 }
 
-// ============================================================================
 // Approval-Ledger Flow Events
-// ============================================================================
 
-/// The approval ledger moved.
-///
-/// Deliberately the least informative event in this module, and that is the
-/// design (Amy, 2026-08-17): *"all the things around it can react to
-/// information-light events and then work with the ledger to do safe changes
-/// from state to state… it gets informed there is new information and it
-/// polls when it's ready."* No ask id, no status, no verdict — a subscriber
-/// learns only that the ledger is no longer where it left it, and decides
-/// for itself whether to look. A client with some other view showing may
-/// mark a cache dirty and do nothing at all; none of that policy lives here.
-///
-/// The generation is durable in the ledger's own SQLite and bumped by
-/// triggers inside the same transaction as the mutation, so it can never
-/// announce a fact that did not commit. `i64` because SQLite's INTEGER is
-/// i64 — an unsigned counter would buy only a lossy conversion at that
-/// boundary.
+/// Invalidation signal indicating the approval ledger moved (subscribers poll the ledger).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum LedgerFlow {
-    /// The ledger committed something. Poll it if you care.
     Changed {
-        /// The ledger's generation *after* the change.
+        /// SQLite generation bumped in the committing transaction.
         generation: i64,
     },
 }
 
 impl LedgerFlow {
-    /// Get the subject string for this event.
     pub fn subject(&self) -> &'static str {
         match self {
             Self::Changed { .. } => "ledger.changed",
         }
     }
 
-    /// The ledger generation this event announces.
     pub fn generation(&self) -> i64 {
         match self {
             Self::Changed { generation } => *generation,
@@ -1752,72 +1161,40 @@ impl HasSubject for LedgerFlow {
 impl FlowTopics for LedgerFlow {
     const TOPICS: &[&'static str] = &["ledger.changed"];
 
-    /// The timing lane — drop the oldest and keep going, never terminate.
-    ///
-    /// This is the lane's general contract ("latency-first; drop the oldest
-    /// on overflow"), not its musical use: this is its own bus, so nothing
-    /// here competes with a beat for drain priority.
-    ///
-    /// The lossless lane would be actively *wrong* here. Terminating a
-    /// subscription because a burst of approvals outran a slow client would
-    /// force a reconnect-and-resync over events that are pure hints — while
-    /// dropping every one of them but the last costs a subscriber nothing,
-    /// because the generation is monotonic and the ledger is the authority.
-    /// Only the newest number has any information in it.
+    /// Timing lane: drop-oldest without terminating, since only the latest generation matters.
     fn topic_class(_topic: &str) -> TopicClass {
         TopicClass::Timing
     }
 }
 
-// ============================================================================
-// Shared FlowBus Handle
-// ============================================================================
+// Shared FlowBus Handles
 
-/// Thread-safe handle to a BlockFlow bus.
 pub type SharedBlockFlowBus = Arc<FlowBus<BlockFlow>>;
-
-/// Thread-safe handle to a TurnFlow bus.
 pub type SharedTurnFlowBus = Arc<FlowBus<TurnFlow>>;
-
-/// Thread-safe handle to an EditorFlow bus.
 pub type SharedEditorFlowBus = Arc<FlowBus<EditorFlow>>;
-
-/// Thread-safe handle to a LedgerFlow bus.
 pub type SharedLedgerFlowBus = Arc<FlowBus<LedgerFlow>>;
 
-/// Create a new shared block flow bus.
 pub fn shared_block_flow_bus(capacity: usize) -> SharedBlockFlowBus {
     Arc::new(FlowBus::new(capacity))
 }
 
-/// Create a new shared turn flow bus.
 pub fn shared_turn_flow_bus(capacity: usize) -> SharedTurnFlowBus {
     Arc::new(FlowBus::new(capacity))
 }
 
-/// Create a new shared editor flow bus.
 pub fn shared_editor_flow_bus(capacity: usize) -> SharedEditorFlowBus {
     Arc::new(FlowBus::new(capacity))
 }
 
-/// Create a new shared approval-ledger flow bus.
 pub fn shared_ledger_flow_bus(capacity: usize) -> SharedLedgerFlowBus {
     Arc::new(FlowBus::new(capacity))
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use kaijutsu_types::Role;
     use kaijutsu_types::PrincipalId;
-
-    // ====================================================================
-    // Pattern matching (pure function, no FlowBus dependency)
-    // ====================================================================
 
     #[test]
     fn test_pattern_matching_exact() {
@@ -1851,10 +1228,6 @@ mod tests {
         assert!(matches_pattern("block.*.done", "block.status.done"));
         assert!(!matches_pattern("block.*.done", "block.done"));
     }
-
-    // ====================================================================
-    // HasSubject impls
-    // ====================================================================
 
     #[test]
     fn test_block_flow_subjects() {
@@ -1937,12 +1310,6 @@ mod tests {
         assert_eq!(flow.subject(), "block.status");
     }
 
-    // ====================================================================
-    // Topic isolation — the core design property
-    // ====================================================================
-
-    /// Subscribe to "block.status", publish TextAppended + StatusChanged,
-    /// assert only StatusChanged received. No discard loop.
     #[tokio::test]
     async fn test_topic_isolation() {
         let bus: FlowBus<BlockFlow> = FlowBus::new(64);
@@ -2235,10 +1602,6 @@ mod tests {
         assert_eq!(msg.topic, "block.inserted");
     }
 
-    // ====================================================================
-    // Per-flow-type topic routing
-    // ====================================================================
-
     #[tokio::test]
     async fn test_turn_flow_topics() {
         let bus: FlowBus<TurnFlow> = FlowBus::new(16);
@@ -2349,11 +1712,6 @@ mod tests {
         );
     }
 
-    /// F2 §7/§13 — `TurnFlow::Completed` carries the turn's output block id so
-    /// the beat scheduler schedules *that* block's ABC, not a blind last-block
-    /// read. It round-trips a real id and tolerates `None` (a turn with no
-    /// text); the wire half of the same field is covered by the capnp
-    /// round-trip tests in `kaijutsu-client`.
     #[tokio::test]
     async fn completed_carries_output_block_id() {
         let bus: FlowBus<TurnFlow> = FlowBus::new(16);
@@ -2520,17 +1878,7 @@ mod tests {
         }
     }
 
-    // ====================================================================
-    // Exhaustive subject ⊆ TOPICS coverage (durable regression guard)
-    //
-    // Every variant's subject() MUST be registered in its TOPICS list, or
-    // FlowBus pre-creates no channel for it and publish() drops the event
-    // ("published to unknown topic"). This bit `block.context_switched`.
-    //
-    // Each helper builds ONE of every variant via an exhaustive match (no
-    // `_ =>` arm) so that adding a future variant fails to compile here
-    // until its subject is asserted — the test cannot silently fall behind.
-    // ====================================================================
+    // Exhaustive subject-in-TOPICS guards (match without `_` fails compile on new variants)
 
     fn assert_subjects_registered<T: HasSubject>(variants: &[T], topics: &[&'static str]) {
         for v in variants {
@@ -2662,10 +2010,6 @@ mod tests {
         assert_subjects_registered(&variants, BlockFlow::TOPICS);
     }
 
-    /// `RenderCue` is a directive, not a filterable block-level event —
-    /// `matches_filter` must bypass every constraint unconditionally, even a
-    /// filter naming a *different* context (the standalone slice forwards to
-    /// every subscriber; per-context routing is future work, docs/pcm.md).
     #[test]
     fn render_cue_bypasses_matches_filter_unconditionally() {
         let ctx = ContextId::new();
@@ -2735,14 +2079,7 @@ mod tests {
         assert_subjects_registered(&variants, TurnFlow::TOPICS);
     }
 
-    // ====================================================================
-    // Backpressure contract (2026-08-05 rework)
-    //
-    // The bus used to drop the oldest event out of a shared per-topic ring
-    // whenever ANY subscriber fell behind — silently, upstream of the wire.
-    // These pin the replacement: lossless-or-terminated per subscription,
-    // publishers never blocked, musical time exempt.
-    // ====================================================================
+    // Backpressure contract
 
     fn text_op(ctx: ContextId, id: BlockId, byte: u8) -> BlockFlow {
         BlockFlow::TextAppended {
@@ -2823,15 +2160,6 @@ mod tests {
         assert!(sub.try_recv_event().is_none());
     }
 
-    /// The headline property. One subscriber never reads; another reads
-    /// everything. Under a burst far larger than the queue:
-    ///   (a) the fast subscriber receives EVERY event, seq contiguous,
-    ///   (b) the slow one is TERMINATED with an explicit signal — not silently
-    ///       lagged, not handed a stream with a hole in it,
-    ///   (c) the publisher never blocks.
-    ///
-    /// On the old bus (a) failed: the shared ring evicted the oldest for
-    /// everyone, and (b) surfaced only as a log line.
     #[tokio::test]
     async fn slow_subscriber_is_terminated_and_fast_one_loses_nothing() {
         let bus: FlowBus<BlockFlow> = FlowBus::with_capacities(32, 8);
@@ -2913,10 +2241,6 @@ mod tests {
         assert!(sub.is_terminated(), "and it can tell WHY the stream ended");
     }
 
-    /// Turn events are low-rate and critical. Bulk text pressure on the block
-    /// bus must not be able to evict, delay, or terminate a healthy
-    /// subscriber's `turn.completed` — the incident-1/2 signature (a dropped
-    /// `TurnCompleted` that left an ACP prompt promise unresolved forever).
     #[tokio::test]
     async fn turn_completion_survives_block_firehose_pressure() {
         let blocks: FlowBus<BlockFlow> = FlowBus::with_capacities(16, 8);
@@ -2954,10 +2278,6 @@ mod tests {
         assert!(!turn_sub.is_terminated());
     }
 
-    /// Musical time keeps its own semantics: a missed beat is missed. The
-    /// timing lane drops the oldest and NEVER terminates the subscription
-    /// (docs/midi.md "The one timebase"), and it is drained ahead of the
-    /// ordered lane so a text firehose can't delay a beat.
     #[tokio::test]
     async fn timing_lane_drops_oldest_and_never_terminates() {
         let bus: FlowBus<BlockFlow> = FlowBus::with_capacities(4096, 4);
@@ -2991,10 +2311,6 @@ mod tests {
         assert_eq!(msg.topic, "block.text_appended");
     }
 
-    /// One FIFO per subscription means global publish order is preserved
-    /// ACROSS topics. Incident 4 was a terminal `block.status` patch going
-    /// missing; the inverse hazard — a `Done` status overtaking the final text
-    /// op — is what this pins.
     #[tokio::test]
     async fn ordered_lane_preserves_cross_topic_publish_order() {
         let bus: FlowBus<BlockFlow> = FlowBus::new(64);
@@ -3059,10 +2375,6 @@ mod tests {
         );
     }
 
-    /// A terminated subscription that nobody has drained yet must be logged
-    /// EXACTLY ONCE, however many publishes keep arriving. The bug this rework
-    /// replaced announced itself once per text delta; reintroducing that noise
-    /// on the termination path would be the same mistake wearing a new hat.
     #[tokio::test]
     async fn termination_is_announced_once_not_once_per_publish() {
         let bus: FlowBus<BlockFlow> = FlowBus::with_capacities(4, 4);
@@ -3148,9 +2460,4 @@ mod tests {
         assert_eq!(msg.payload.context_id(), ctx_a);
         assert!(msg.group_end);
     }
-
-    // ====================================================================
-    // Pure-function tests (no FlowBus dependency)
-    // ====================================================================
-
 }

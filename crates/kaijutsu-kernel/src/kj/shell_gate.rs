@@ -1,84 +1,24 @@
-//! Builds a [`crate::kj::gate::GateSpec`] for the `shell_write` gate
-//! from a submission's kaish
-//! source text.
+//! Builds a [`crate::kj::gate::GateSpec`] for the `shell_write` gate from kaish source text.
 //!
-//! ## What this covers, and what it structurally cannot
+//! Gates are all-or-nothing per submission via `plan_program(source)`. This only sees
+//! top-level kaish syntax (not opaque interpreter payloads like `python3 -c`, separate
+//! `stdin`, or scripts written and executed later).
 //!
-//! There is no execute-a-`Plan` API and no per-command interception hook in
-//! kaish — a caller submits *source text* and it runs top to bottom. So this
-//! gate is **all-or-nothing per submission**: `plan_program(source)` gives
-//! one [`kaish_kernel::PlannedStatement`] per top-level statement, this
-//! module turns each into a [`crate::kj::gate::GatedStatement`], and
-//! `run_gate`'s [`approval_ledger::rules::AskCoverage::verdict`] composes
-//! them — a single denied statement refuses the WHOLE submission, every
-//! statement must be covered to auto-allow, anything else escalates. There
-//! is no way to pause between statement 2 and 3 of one call to ask a
-//! question mid-run, and this module does not pretend otherwise.
-//!
-//! **This gate only ever sees what `plan_program` can see: the kaish source
-//! text of the one statement being planned.** It does NOT cover, and a
-//! reader must not assume it covers:
-//! - `python3 -c '<payload>'` or any other interpreter invocation whose
-//!   actual behavior is inside a string argument this gate cannot parse as
-//!   kaish and does not attempt to.
-//! - `echo <payload> | python3` or any pipeline that hands a program to an
-//!   interpreter over stdin — the interpreter's actions are invisible to a
-//!   kaish-level plan.
-//! - The `stdin` parameter `ShellParams` accepts separately from `command`
-//!   — content piped in that way never appears in the source this module
-//!   plans at all. It is captured separately and shown to the reviewer.
-//! - Write-then-run-later: a command that writes a script now and a LATER,
-//!   separately gated call executes it — each call is gated on its own
-//!   text, never on what an earlier call wrote to disk.
-//!
-//! The airtight configuration is `subprocess` off. This gate improves the common case: a
-//! model that types a destructive kaish command directly gets stopped and a
-//! human sees exactly what would run before it does.
-//!
-//! ## Heredocs: what the body shows, and what the command reads
-//!
-//! `kaish_types::plan::PlannedHeredoc::literal` says whether a heredoc body
-//! is what the command actually reads (`<<'EOF'`, quoted delimiter — no
-//! expansion runs) or gets shell-expanded first (`<<EOF`, unquoted — a
-//! substitution can land inside a string literal in the language the body
-//! is written in). kaish's own `Plan::rendered` already carries every
-//! heredoc body **verbatim and unexpanded**
-//! (`kaish-kernel/src/ast/plan.rs::render_redirect`), so the rendered text
-//! always shows exactly what was submitted.
-//!
-//! What that text alone does not say is that an unquoted delimiter means
-//! the bytes shown are not the bytes the command will read.
-//! [`render_for_review`] closes that gap by appending a note, naming every
-//! free variable ([`PlannedHeredoc::free_variables`]) a non-literal heredoc
-//! will substitute, for every heredoc where `literal` is false.
-//!
-//! **Deliberately not used here: `kaish_kernel::expand_fragment`.** It can
-//! compute the ACTUAL substituted body given a scope, but doing that at
-//! ask-time would show a human a preview computed against session state
-//! that can change before they answer and the statement actually executes
-//! (the gate cannot pause mid-run — see above). A preview that goes stale
-//! between "what was shown" and "what ran" is exactly the kind of quiet
-//! mismatch a gate exists to prevent, not a feature worth the risk. Showing
-//! the free-variable names instead of a guessed value says what will be
-//! substituted without guessing a value, and is the only form that cannot
-//! go stale.
+//! `Plan::rendered` carries heredoc bodies verbatim. For unquoted heredocs (`literal == false`),
+//! [`render_for_review`] appends the free-variable names rather than expanding against current
+//! scope, which could go stale before approval runs.
 
 use approval_ledger::types::{Origin, VarBinding};
 
 use super::gate::{GateSpec, GatedStatement};
 
-/// The writable `shell` tool's ledger identity.
+/// Ledger identity for the writable `shell` tool.
 const INSTANCE: &str = "builtin.shell";
 const TOOL: &str = "shell";
 
-/// A submission this gate refuses to build an ask for at all — nothing
-/// durable is recorded, because there is nothing honest to show a human.
 #[derive(Debug)]
 pub(crate) enum ShellGateBuildError {
-    /// The source did not parse. kaish's own executor hits the same parse
-    /// error on the same text, so refusing here costs nothing: the
-    /// statement could not have run anyway, and a human is never asked to
-    /// approve something that cannot be rendered.
+    /// Source failed to parse in kaish (and could not run anyway).
     Parse(String),
 }
 
@@ -91,12 +31,6 @@ impl std::fmt::Display for ShellGateBuildError {
 }
 
 /// Build the gate ask for one `shell_write` submission.
-///
-/// `authorized_label` is the submitted source text itself, trimmed — for
-/// `shell_write` there is no separate "target" the way `kj cc send` has a
-/// session name to resolve; what the caller typed IS the whole statement,
-/// so the label that scopes confirmation to what was typed is the source
-/// text.
 #[cfg(test)]
 pub(crate) fn build_shell_gate_spec(source: &str) -> Result<GateSpec, ShellGateBuildError> {
     build_shell_gate_spec_with_stdin(source, None)
@@ -163,28 +97,15 @@ pub(crate) fn build_shell_gate_spec_with_stdin(
         hook_id: None,
         description,
         authorized_label: label,
-        // The submitted source, which for `shell_write` is exactly what
-        // `authorized_label` holds — but recorded in its own field, because
-        // that coincidence is this origin's alone and a reader must not
-        // generalize it.
         exec_source: Some(source.trim().to_string()),
         exec_stdin,
         statements,
-        // The same `plan_program` output `statements` was built from —
-        // carried through so `gate::build_ask` can compute the free-variable
-        // env snapshot without re-parsing `source` a second time.
+        // Carried so `gate::build_ask` can snapshot free-variable values without re-parsing.
         planned,
     })
 }
 
-/// Render one planned statement for a human deciding a gate ask, with the
-/// `literal` caveat spelled out (module docs). kaish's `Plan::rendered`
-/// already carries every heredoc body verbatim; this only APPENDS a note
-/// for a non-literal heredoc, and never rewrites or hides the raw text.
-///
-/// Built to be read, not re-run: the appended notes are prose. The
-/// executable form of a gated statement is stored separately — see
-/// `docs/gate-resume.md`.
+/// Render a planned statement for review, appending a note for unquoted heredocs.
 fn render_for_review(ps: &kaish_kernel::PlannedStatement) -> String {
     let mut out = ps.plan.rendered.clone();
     let mut notes = Vec::new();
@@ -243,16 +164,6 @@ mod tests {
         let err = build_shell_gate_spec("echo 'unclosed").unwrap_err();
         assert!(matches!(err, ShellGateBuildError::Parse(_)));
     }
-    /// `source_index` carries `PlannedStatement::index` verbatim rather
-    /// than re-enumerating the filtered list.
-    ///
-    /// kaish defines `index` as "the statement's position in the returned
-    /// list" (`ast/plan.rs`), so a leading comment does not shift it and
-    /// carrying the index agrees with re-enumerating by construction. This
-    /// pins the contract we consume: if kaish reintroduces a gap between the
-    /// published index and the positional one, this is where it surfaces, and
-    /// the module must still READ `PlannedStatement::index` rather than count
-    /// the filtered list.
     #[test]
     fn source_index_follows_kaish_published_index_across_a_leading_comment() {
         let source = "# a comment\nls\nrm -rf foo\n";
@@ -265,8 +176,6 @@ mod tests {
         assert_eq!(spec.statements[1].source_index, Some(1));
     }
 
-    /// Two gaps deep, same contract: consecutive comments and blank lines do
-    /// not push the first real statement off 0.
     #[test]
     fn multiple_leading_gaps_do_not_shift_the_published_index() {
         let source = "\n# one\n# two\nrm -rf foo\n";
@@ -289,9 +198,6 @@ mod tests {
         assert!(!rendered.contains("NOTE:"), "a literal heredoc needs no caveat: {rendered}");
     }
 
-    /// A `literal: false` heredoc is rendered and gated normally, but the
-    /// prompt must not present the unexpanded text as final — it must name
-    /// the variables that will be substituted.
     #[test]
     fn a_non_literal_heredoc_is_rendered_honestly_not_as_final_text() {
         let source = "cat <<EOF\nhello ${NAME}, your key is ${SECRET}\nEOF\n";
@@ -299,12 +205,7 @@ mod tests {
         assert_eq!(spec.statements.len(), 1);
         let rendered = &spec.statements[0].rendered;
 
-        // The raw unexpanded body is still shown (kaish's own `rendered`
-        // already carries it) — this gate never hides source text.
         assert!(rendered.contains("hello ${NAME}, your key is ${SECRET}"), "{rendered}");
-
-        // But it must be unmistakably labeled as NOT final, naming exactly
-        // what will be substituted.
         assert!(rendered.contains("NOTE:"), "{rendered}");
         assert!(rendered.contains("UNQUOTED"), "{rendered}");
         assert!(rendered.contains("NAME"), "{rendered}");

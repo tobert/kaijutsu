@@ -1,21 +1,8 @@
-//! OpenAI "Sign in with ChatGPT" for plan usage: an OpenID Connect
-//! authorization-code flow with PKCE and dynamic client registration.
+//! OpenAI "Sign in with ChatGPT" OIDC PKCE + dynamic client registration flow.
 //!
-//! The first sign-in sends `client_id=dynamic_agent_client` with an
-//! `agent_name_hint`; the callback returns the `client_id` OpenAI issued,
-//! which later sign-ins and every refresh use. Each request also names this
-//! kernel's `ext_agent_host_id`, a UUIDv4 kept beside the grants.
-//!
-//! The redirect is `http://127.0.0.1:1455/auth/callback`. Nothing listens
-//! there: the player approves in a browser, the browser fails to load the
-//! redirect, and the player pastes that address back (`kj backend login
-//! <name> --callback <url>`). That works when the kernel runs on another
-//! host.
-//!
-//! The ID token's `iss`, `aud`, `nonce` and `exp` claims are checked; its
-//! signature is not. The token comes straight from the token endpoint over
-//! TLS in the code flow, which OpenID Connect Core 3.1.3.7 (6) accepts in
-//! place of a signature check.
+//! Uses `http://127.0.0.1:1455/auth/callback` (player pastes back the failed redirect URL for
+//! headless/remote kernels). Verifies ID token `iss`, `aud`, `nonce`, and `exp` (TLS code flow
+//! substitutes for signature verification per OIDC Core 3.1.3.7(6)).
 
 use std::time::Duration;
 

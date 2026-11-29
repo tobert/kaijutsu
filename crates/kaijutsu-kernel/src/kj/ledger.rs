@@ -1,40 +1,9 @@
-//! `kj ledger` — answer the approval ledger's pending asks.
+//! `kj ledger` — answer pending asks and manage standing gate rules.
 //!
-//! The answering half of the gate in [`crate::kj::gate`]: a gated verb
-//! (`kj cc send` today) leaves a durable ask row and waits; a human — in
-//! any shell, any client, minutes later if need be — answers it here.
-//!
-//! ```sh
-//! kj ledger list                            # what is waiting for a decision
-//! kj ledger show <request-id>               # one ask, with its statement
-//! kj ledger allow <request-id>               # claim + allow (exactly one answerer wins)
-//! kj ledger deny <request-id>                # claim + deny
-//! kj ledger allow <request-id> --remember always  # + generalize into a standing rule
-//! kj ledger rules                            # list standing rules
-//! kj ledger forget <rule-id>                 # revoke one
-//! ```
-//!
-//! Answering is a two-step ledger transaction by design: [`claim`] moves
-//! the row `pending → claimed` under `BEGIN IMMEDIATE`, so concurrent
-//! answerers race safely (guarantee 5 — exactly one wins; losers read a
-//! loud `NotClaimable`, never a silent no-op), and [`decide`] makes the
-//! terminal write. A row that went terminal elsewhere first answers back
-//! `AlreadyDecided` — the late answer is still recorded in the event log,
-//! but it does not overwrite anything (guarantee 6).
-//!
-//! `--remember <session|always>` is a THIRD step, gated on the second: once
-//! `decide` commits, [`learn_every_statement`] tries to generalize every
-//! statement of the ask into a standing [`approval_ledger::rules`] row, all
-//! in one transaction — either every statement's rule is written, or none
-//! are (see that function's doc for why a partial rule set is worse than no
-//! rule at all). `approval_ledger::rules::learn_from_approval` refuses to
-//! create an `allow` rule for a statement with any free variable
-//! (`docs/gate-policy-tuning.md`); this module never
-//! re-implements that check, only reports what the ledger said. Once
-//! a rule exists, [`crate::kj::gate::run_gate`]'s gate policy step
-//! (`kj/gate_policy.rs`, user-rule layer) auto-decides the next identical
-//! ask without asking anyone —
-//! `kj ledger forget` is how that stops.
+//! [`decide_ask`] checks reviewer identity against the ask's snapshot in a single write
+//! transaction (`AlreadyDecided` records a late event without overwriting). When `--remember`
+//! is given, [`learn_every_statement`] / [`learn_family_for_ask`] writes rules atomically
+//! in one transaction (all statements or none).
 
 use approval_ledger::error::LedgerError;
 use approval_ledger::types::{ApprovalStatus, NewAsk, NewSignal, Origin, RuleScope, SignalSourceKind, SignalVerdict};
@@ -142,11 +111,8 @@ impl OriginArg {
     }
 }
 
-/// `--status <status>` on `list` — same ValueEnum-for-typos reasoning as
-/// `OriginArg`. A terminal value (`allowed`/`denied`/`expired`/
-/// `abandoned`) switches the listing to decided asks by itself; `pending`/
-/// `claimed` stay in the live queue. See `ledger_list`'s doc for exactly
-/// how this composes with `--history`.
+/// `--status <status>` on `list`. Terminal values switch to history-style (newest first);
+/// `pending`/`claimed` stay queue-style (oldest first).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
 #[value(rename_all = "snake_case")]
 enum StatusArg {
@@ -171,22 +137,15 @@ impl StatusArg {
     }
 }
 
-/// `--verdict <verdict>` on `signal add` — a `ValueEnum` for the same
-/// typo-fails-loud reason as `OriginArg`/`StatusArg`. Values match
-/// `approval_signals.verdict`'s own `CHECK`-constrained strings exactly.
+/// `--verdict <verdict>` on `signal add` (values match `approval_signals.verdict`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
 #[value(rename_all = "snake_case")]
 enum SignalVerdictArg {
-    /// The signal recommends raising a prompt that would not otherwise
-    /// fire, or leaving an already-firing one alone. Never auto-decides.
+    /// Recommends raising or keeping a prompt. Advisory only.
     Escalate,
-    /// The signal recommends denial. Advisory only — see the module doc:
-    /// nothing in `approval_ledger` reads a signal to auto-decide an ask.
+    /// Recommends denial. Advisory only.
     Deny,
-    /// The signal recommends allowing. Advisory only, same as `deny` —
-    /// this can never become an auto-allow by itself (`rules::redeem`
-    /// composes coverage from `approval_rules` alone, never from
-    /// `approval_signals`).
+    /// Recommends allow. Advisory only.
     Allow,
 }
 
@@ -200,13 +159,7 @@ impl SignalVerdictArg {
     }
 }
 
-/// `--verb <verb>` on `runs` — validated against
-/// [`crate::rc::RC_VERBS`] instead of its own duplicate `ValueEnum`.
-/// That list is already documented as "the single source of truth" for
-/// which verbs the scheduler fires; a second, hand-maintained enum here
-/// would be exactly the drift hazard its own doc comment warns about. Still
-/// fails at clap parse time with a "possible values" style message — just
-/// sourced from the one place that's allowed to define the set.
+// Validated against `crate::rc::RC_VERBS` to avoid duplicating the verb list.
 fn parse_verb_arg(s: &str) -> Result<String, String> {
     if crate::rc::RC_VERBS.contains(&s) {
         Ok(s.to_string())
@@ -218,12 +171,7 @@ fn parse_verb_arg(s: &str) -> Result<String, String> {
     }
 }
 
-/// Parse `--since <duration>` — `30m`, `2h`, `7d`. One integer immediately
-/// followed by exactly one unit letter; no absolute timestamps, no
-/// fractional numbers, no combined units — one format, no ambiguity.
-/// Garbage is rejected loudly — CLAUDE.md's stance against
-/// silent fallbacks applies just as much to a mistyped flag as to
-/// anything else; `--since 5x` must be an error, never "no filter".
+/// Parse `--since <duration>` (`30m`, `2h`, `7d`).
 pub(crate) fn parse_since_duration_ms(s: &str) -> Result<i64, String> {
     let bad = || {
         format!(
@@ -248,21 +196,10 @@ pub(crate) fn parse_since_duration_ms(s: &str) -> Result<i64, String> {
     n.checked_mul(per_unit_ms).ok_or_else(bad)
 }
 
-/// Resolve a `--since` duration (in ms) against the current wall clock
-/// into an absolute epoch-ms cutoff — `created_at`/`started_at` at or
-/// after this value is "within the window".
 fn since_cutoff_ms(duration_ms: i64) -> i64 {
     kaijutsu_types::now_millis() as i64 - duration_ms
 }
 
-/// The "showing N of TOTAL" line every `kj ledger` listing prints when
-/// `--limit` cut real rows off the end. A silently truncated list is the
-/// quiet fallback CLAUDE.md treats as a defect, so the line only appears
-/// when something was actually cut (`None`
-/// otherwise; an untruncated listing stays uncluttered). `extra_flags` is
-/// the command-specific narrowing flags beyond `--since`/`--limit` to
-/// mention (asks have `--origin`/`--status`; runs have `--context`/
-/// `--verb`; rules have neither).
 fn truncation_notice(shown: usize, total: i64, extra_flags: &str) -> Option<String> {
     if (shown as i64) < total {
         Some(format!(
@@ -335,8 +272,6 @@ enum LedgerCommand {
     Allow {
         /// The ask to allow. Request ids come from `kj ledger list`.
         request_id: String,
-        // Why an `allow` rule is refused over a free variable, and why the
-        // ask's own decision survives that refusal: `docs/gate-policy-tuning.md`.
         /// Remember this decision as a standing rule, so future matching
         /// asks decide without asking anyone. Refused when any covered
         /// statement has a free variable, and for `character` when a kj
@@ -837,8 +772,6 @@ impl KjDispatcher {
         if let Some(decided) = decision.and_then(|d| d.option.as_deref()) {
             lines.push(format!("decided:    {decided}"));
         }
-        // Who answered, so a card closed from another surface can say so
-        // (`docs/tui.md`, "Asks"). Absent on a pending or auto-decided ask.
         if let Some(by) = decision.and_then(|d| d.decided_by.as_ref()) {
             lines.push(format!("decided_by: {} ({})", by.id, by.name));
         }
@@ -1792,11 +1725,7 @@ fn decide_ask_with_reason(
         if remember.is_some_and(|r| r.scope == RememberScope::Session) {
             session_remember_applies(&db, request_id, &row)?;
         }
-        // An archived context runs nothing and answers nothing. Execution
-        // checks again, because a context can be archived between an answer
-        // and its run (`docs/gate-resume.md`, "Archived contexts are inert").
-        // A missing context row reads as not archived: `approvals.context_id`
-        // has no foreign key, and an ask may outlive its context.
+        // An archived context cannot run or answer asks (missing context row reads as live).
         if let Some(ask_ctx) = ContextId::try_from_slice(&row.context_id)
             && context_is_archived(&db, ask_ctx, request_id)?
         {
@@ -1923,13 +1852,7 @@ fn session_remember_applies(
     Ok(())
 }
 
-/// Reassign a pending ask. `None` continues the climb reviewer resolution
-/// made, from the ask's context up the senpai chain, past the current
-/// reviewer and the performer (`docs/senpai-kohai.md`, "Routing"), and
-/// refuses at a context with no senpai. The assigned reviewer, the holder of
-/// the ask context's senpai, or its lineage root may climb. `to` names the
-/// next reviewer, and a caller who names itself takes the ask over: both are
-/// the lineage root's alone. The `escalated` event records both reviewers.
+/// Reassign a pending ask up the senpai chain (`None`) or to `to` (lineage root only).
 pub fn escalate_ask(
     kernel: &crate::Kernel,
     caller: PrincipalId,
@@ -1955,10 +1878,6 @@ pub fn escalate_ask(
             Ok(None) => return Err(not_found(request_id)),
             Err(e) => return Err(failure(AskAnswerFailureKind::Refused, format!("could not read ask '{request_id}': {e}"))),
         };
-        // The assigned reviewer, or the one authority rule over the ask's
-        // context (`docs/senpai-kohai.md`, "Authority"), may climb. Naming the
-        // next reviewer with `--to`, or taking the ask over, is the lineage
-        // root's override alone.
         let ask_context = ContextId::try_from_slice(&row.context_id);
         let root_authority = match ask_context.map(|context| db.live_lineage_root(context)) {
             Some(Ok(root)) => root,
@@ -2132,21 +2051,8 @@ fn refused(e: impl std::fmt::Display) -> AskAnswerFailure {
     failure(AskAnswerFailureKind::Refused, e.to_string())
 }
 
-/// Generalize EVERY statement of `request_id` into a standing rule, all in
-/// one transaction: if any statement's rule is refused (guarantee 3, a free
-/// variable on an `allow`), NONE of the rules for this ask are written.
-///
-/// This is not a nice-to-have. `run_gate`'s `AskCoverage::verdict` only
-/// auto-allows when EVERY statement of a future identical ask is covered
-/// (`approval-ledger/src/types.rs`'s `AskCoverage::verdict`) — a partial rule
-/// set from a multi-statement `shell_write` submission would sit in the
-/// table doing nothing (every future redemption of that ask still escalates
-/// on the uncovered statement) while `kj ledger allow --remember` told the
-/// human "remembered". That is exactly the silent fallback CLAUDE.md warns
-/// against: writing rows that appear to do something but don't.
-///
-/// Returns the number of statements learned (== the ask's statement count)
-/// on success.
+/// Generalize every statement of `request_id` into standing rules atomically
+/// (all statements or none, so multi-statement asks never end up half-covered).
 fn learn_every_statement(
     conn: &Connection,
     request_id: &str,
@@ -2155,13 +2061,7 @@ fn learn_every_statement(
     created_by: &[u8],
 ) -> approval_ledger::error::Result<usize> {
     let statements = approval_ledger::ask::load_ask_statements(conn, request_id)?;
-    // `Transaction::new_unchecked` (not `Connection::transaction`, which
-    // needs `&mut Connection` — this crate is only ever handed a shared
-    // `&Connection` via `KernelDb::conn_for_ledger`) opens a real `BEGIN
-    // IMMEDIATE` transaction over the same connection `decide` already
-    // committed on above; dropping it without `commit()` rolls back
-    // (rusqlite's default `DropBehavior`), which is what every early
-    // `?`-return below relies on.
+    // `new_unchecked` because we only have `&Connection`; uncommitted drops roll back.
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     for stmt in &statements {
         approval_ledger::rules::learn_from_approval(
@@ -2253,12 +2153,7 @@ fn truncate_key(s: &str) -> String {
     format!("{}…", head.replace('\n', "⏎"))
 }
 
-// Verb class: kj/effect.rs
-//
-// `kj ledger` stays out of readonly.rs's tables entirely — the whole verb is
-// exempt there as the gate's own answer path (`is_gate_exempt_kj`), a
-// different rule from read-only. Classified here on each leaf's own merits:
-// `list`/`show`/`rules`/`runs` read the ledger, nothing else does.
+// `kj ledger` is gate-exempt in `readonly.rs`, while classification here reflects read vs write.
 impl Classify for LedgerArgs {
     fn effect(&self) -> Effect {
         self.command.effect()
@@ -2372,10 +2267,7 @@ mod tests {
         panic!("no ask ever went pending");
     }
 
-    /// Run the gate once. It never blocks, so an escalation returns
-    /// `Pending` immediately and the caller comes back after answering
-    /// (`docs/gate-resume.md`). Most tests below call this twice: once to
-    /// raise the ask, once after a human answers to redeem it.
+    /// Non-blocking gate wrapper for tests.
     async fn gate_once(d: &crate::kj::KjDispatcher, c: &KjCaller, spec: GateSpec) -> crate::kj::gate::GateOutcome {
         run_gate(d.kernel(), c, spec, d.kernel.ledger_flows(), &crate::kj::gate_policy::no_config()).await
     }
@@ -2421,16 +2313,6 @@ mod tests {
         assert_eq!(second.ask.expect("a denied ask has a row").request_id, request_id);
     }
 
-    /// An archived context's ask cannot be answered. Refused BEFORE the
-    /// claim, so nothing is left claimed by an answer that could never be
-    /// acted on.
-    ///
-    /// This is the first of two checks; `run_gate` refuses again at
-    /// execution time, because a context can be archived in the gap between
-    /// an answer and the run it authorizes. Neither covers the other.
-    ///
-    /// Falsified by deleting the archived check from the answer path: the
-    /// allow succeeds on a context that will never run anything.
     #[tokio::test]
     async fn an_archived_context_s_ask_cannot_be_answered() {
         let d = test_dispatcher().await;
@@ -2460,10 +2342,7 @@ mod tests {
         );
     }
 
-    /// A second seat, used wherever a test answers a gate it raised itself.
-    /// No self-approval: an ask may not be answered from the context that
-    /// raised it (`docs/approval-identity.md`). `test_caller` mints a fresh `ContextId`, so
-    /// this is a peer, and peer-seat approval is permitted.
+    /// Peer answering seat (`docs/approval-identity.md`).
     fn answering_seat() -> crate::kj::KjCaller {
         let mut caller = test_caller();
         caller.actor_id = crate::kj::test_helpers::test_reviewer_principal();
@@ -2545,12 +2424,6 @@ mod tests {
         assert_eq!(fields.get("context.id"), Some(&context.to_string()));
     }
 
-    /// No self-approval, at the surface a person actually types. The seat
-    /// that tripped the gate is refused; the ask stays answerable by anyone
-    /// else, and the attempt is on the record.
-    ///
-    /// Falsified by answering with `&answering_seat()` instead of `&c`: the
-    /// allow succeeds and every assertion below trips.
     #[tokio::test]
     async fn ledger_allow_refuses_the_seat_that_raised_the_ask() {
         let d = test_dispatcher().await;
@@ -2891,8 +2764,6 @@ mod tests {
             "{data}"
         );
         assert!(data["redeemed_at"].is_null(), "an unspent answer has no redemption stamp: {data}");
-        // The answer names its answerer — a client whose card was answered
-        // from another surface reads this to say who (`docs/tui.md`, "Asks").
         assert_eq!(
             data["decided_by"].as_str(),
             Some(answerer.actor_id.to_string().as_str()),
@@ -2926,14 +2797,6 @@ mod tests {
         );
     }
 
-    /// `show` renders what an approval NOW RUNS WITH — the source, the
-    /// directory it runs in, and the free-variable values recorded at ask
-    /// time — not only the statement text. Until this landed, none of the
-    /// three appeared in `kj ledger show`, so a human deciding a shell ask
-    /// could not see what execution would actually do.
-    ///
-    /// Falsified by leaving out any of the three render blocks, or by
-    /// leaving `exec_source`/`cwd`/`env` out of `.data`.
     #[tokio::test]
     async fn ledger_show_reports_what_an_approval_runs_with() {
         let d = test_dispatcher().await;
@@ -3438,16 +3301,7 @@ mod tests {
         assert!(all_ids.contains(&second), "{all_ids:?}");
     }
 
-    /// The whole point of this slice: a remembered allow rule must make the
-    /// NEXT identical ask auto-allow without anyone answering it — no second
-    /// `kj ledger allow`. This is the test that proves the auto-allow branch
-    /// in `approval_ledger::rules::redeem` is reachable in production, not
-    /// just exercised from inside the ledger crate's own test suite.
-    ///
-    /// Uses `shell_spec` (no free variables), NOT `spec()` — `spec()`'s
-    /// `MESSAGE` var is deliberately free and can never be remembered (see
-    /// `the_ask_message_body_is_free_so_allow_rules_cannot_learn_it` in
-    /// `kj/gate.rs`).
+    /// Uses `shell_spec` (no free variables) so an allow rule can be learned.
     #[tokio::test]
     async fn remembering_an_allow_makes_the_next_identical_ask_auto_allow() {
         let d = test_dispatcher().await;
@@ -3544,15 +3398,6 @@ mod tests {
         CharacterHouse { banto: seat(banto, banto_seat), kei: seat(kei, kei_seat), lane_a, root }
     }
 
-    /// A character rule lets banto's seat drive a lane whose senpai banto holds with
-    /// no ask, still asks for a context whose senpai banto does not hold (amy's, and
-    /// banto's own seat), does not apply to another character, is listed
-    /// with its character, and stops covering once forgotten.
-    ///
-    /// Falsified by dropping the target check from
-    /// `gate_policy::serves_character` (amy-lane comes back `Allowed`), or
-    /// by matching character rules on scope alone (kei comes back
-    /// `Allowed`).
     #[tokio::test]
     async fn a_character_rule_covers_the_lanes_whose_senpai_its_character_holds_and_nothing_else() {
         use crate::kj::gate::GateVerdict::{Allowed, Pending};
@@ -3650,11 +3495,6 @@ mod tests {
         }
     }
 
-    /// A drift along the senpai edge needs no ask, both ways: a kohai to
-    /// its senpai, and a senpai to its own kohai (`docs/senpai-kohai.md`,
-    /// "Reports and drift"). A drift to a sibling, to a context whose
-    /// senpai the caller is not, or with a target the gate cannot read
-    /// still asks, as does a redirect.
     #[tokio::test]
     async fn a_drift_along_the_senpai_edge_needs_no_ask_both_ways() {
         use crate::kj::gate::GateVerdict::{Allowed, Pending};
@@ -3699,12 +3539,6 @@ mod tests {
         assert_eq!(asked.verdict, Pending, "{}", asked.reason);
     }
 
-    /// A fork is a kohai of the context it forked from, so a drift between a
-    /// context and its fork runs with no ask, one hop at a time: down to the
-    /// fork, and up from it when the fork's own character made it. A fork a
-    /// person made keeps the gate on the way up; a fork-to-fork drift and a
-    /// drift two hops away keep it too. A `gate.toml` ask key on `kj drift
-    /// push` still wins (`docs/senpai-kohai.md`, "Reports and drift").
     #[tokio::test]
     async fn a_drift_to_a_fork_asks_only_up_from_a_fork_a_person_made_or_two_hops_away() {
         use crate::kj::gate::GateVerdict::{Allowed, Pending};
@@ -3812,13 +3646,6 @@ mod tests {
         crate::kj::shell_gate::build_shell_gate_spec(source).expect("test source plans")
     }
 
-    /// `--family`: the next ask of the same family auto-allows whatever
-    /// its arguments — the note text differs, so the label differs, and no
-    /// `LabelMismatch` fires (guarantee 4 does not apply to a family). The
-    /// same family with a redirect stays uncovered (the structural veto).
-    ///
-    /// Falsified by dropping the family layer from `gate_policy::evaluate`
-    /// (the second note comes back `Pending`).
     #[tokio::test]
     async fn remembering_a_family_allows_the_next_ask_of_that_family_whatever_its_arguments() {
         let d = test_dispatcher().await;
@@ -3908,15 +3735,6 @@ mod tests {
         assert!(next.reason.contains("user family rule denies git push"), "{}", next.reason);
     }
 
-    /// The sandbox posture through the shell gate itself
-    /// (`gate_policy::evaluate`, the second pinch point): `uncovered =
-    /// "allow"` auto-allows a program no key covers, the durable row names
-    /// the tier, a remembered deny still outranks it, and `kj ledger rules`
-    /// says the posture is on.
-    ///
-    /// Falsified by dropping the uncovered tier from
-    /// `gate_policy::command_verdict` (the first call comes back
-    /// `Pending`).
     #[tokio::test]
     async fn the_uncovered_tier_auto_allows_through_the_gate_and_a_remembered_deny_still_wins() {
         let d = test_dispatcher().await;
@@ -3965,16 +3783,6 @@ mod tests {
         assert!(denied.reason.contains("user family rule denies git push"), "{}", denied.reason);
     }
 
-    /// A remembered exact-statement (digest) deny outranks the uncovered
-    /// tier — the layer above config that the family test does not cover.
-    ///
-    /// There is no digest ASK to test beside it: a `RuleRow` carries
-    /// `allow: bool`, so the user-rule layer has two verdicts and an ask is
-    /// not one of them. The firm ask lives in the config layer, pinned in
-    /// `kj/gate_policy.rs`.
-    ///
-    /// Falsified by consulting the lower layers before digest coverage in
-    /// `gate_policy::evaluate`.
     #[tokio::test]
     async fn a_remembered_exact_statement_deny_outranks_the_uncovered_tier() {
         let d = test_dispatcher().await;
@@ -4011,11 +3819,6 @@ mod tests {
         );
     }
 
-    /// `kj ledger rules` states the sandbox posture in words, so an
-    /// operator sees it without reading `gate.toml`.
-    ///
-    /// Falsified by deleting the `allows_uncovered` branch in
-    /// `ledger_rules`.
     #[tokio::test]
     async fn ledger_rules_says_when_the_uncovered_tier_is_on() {
         use crate::vfs::VfsOps;
@@ -4106,14 +3909,6 @@ mod tests {
         assert!(text.contains("kj handoff note") && text.contains("global config"), "{text}");
     }
 
-    /// `kj ledger rules` names the caller's performer, its rc directory and
-    /// root flag, and the sections it reads in order, each section's entries
-    /// labeled with it, the latest first. A section that names no rc
-    /// directory or character is listed as applying to nobody; a context
-    /// with no performer reads `[global]` alone.
-    ///
-    /// Falsified by listing entries by context, by dropping a layer
-    /// from the listing, or by dropping the nobody line.
     #[tokio::test]
     async fn ledger_rules_shows_the_performer_s_layers_and_the_sections_that_apply_to_nobody() {
         use crate::vfs::VfsOps;
@@ -4165,13 +3960,6 @@ mod tests {
         assert!(out.lines().any(|l| l.trim_start().starts_with("git push")) && !out.contains("rc config"), "{out}");
     }
 
-    /// A family learned from an ask with a stored command leaves that
-    /// command to the approval worker: a covered call does not spend it,
-    /// a call after `forget` does not run it, and once the worker has
-    /// spent it the next IDENTICAL ask escalates again.
-    ///
-    /// Falsified by a covered call that redeems a stored-command answer
-    /// (the worker would never run it), or by learning that spends it.
     #[tokio::test]
     async fn forgetting_a_family_makes_the_identical_ask_escalate_again() {
         let d = test_dispatcher().await;

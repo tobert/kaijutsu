@@ -1,10 +1,4 @@
-//! Block store — collection of blocks.
-//!
-//! A collection of `BlockContent` instances, each owning its content as a
-//! plain `String`. Metadata lives in `BlockHeader` (plain data). `BlockDocument`
-//! Renamed from `BlockStore` 2026-08-16 to stop colliding with the kernel's
-//! own `BlockStore` (documents map, persistence, journaling, flows) — two
-//! different types sharing one name.
+//! `BlockDocument`: per-context collection of blocks with fractional order keys.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -17,32 +11,17 @@ use kaijutsu_types::{
     DriftKind, InputEdge, MAX_DAG_DEPTH, PrincipalId, Role, Status, TaskStatus, Tick, ToolKind,
 };
 
-/// Filter criteria for selective block inclusion during fork.
-///
-/// All criteria are exclusionary — blocks matching any criterion are skipped.
-/// An empty filter (all defaults) includes everything.
+/// Filter criteria for selective block inclusion during fork (exclusionary).
 #[derive(Debug, Clone, Default)]
 pub struct ForkBlockFilter {
-    /// Skip blocks with these BlockKind names (e.g., "Thinking", "ToolCall").
     pub exclude_kinds: HashSet<String>,
-    /// Skip blocks with these Role names (e.g., "Tool", "Model").
     pub exclude_roles: HashSet<String>,
-    /// Skip specific blocks by BlockId key (context:agent:seq format).
+    /// BlockId keys in `context:agent:seq` format.
     pub exclude_block_ids: HashSet<String>,
-    /// Positional keep-set over the order_key-sorted, non-deleted,
-    /// before-`before_timestamp` snapshot at the fork instant — the interval
-    /// selection (`kept = (base ∩ ∪inc) \ ∪exc`, see `super::selection` and
-    /// `docs/fork-filters.md`). `None` keeps every position; the predicate
-    /// excludes above still apply on top. Positions are resolved upstream
-    /// (preset + CLI ranges + include-invariant check), so applying it here is
-    /// infallible.
-    ///
-    /// Whatever the filter says, a fork never copies an unsent draft
-    /// (`Status::Draft`): it stays with the parent and is logged.
+    /// Positional keep-set over the order_key-sorted, non-deleted snapshot at fork time.
+    /// Forks always exclude `Status::Draft` blocks regardless of filter.
     pub selection: Option<IntervalSet>,
-    /// What to drop from the blocks the selection keeps (`kj fork --drop`):
-    /// images and thinking leave, and tool results lose their bulk. See
-    /// `super::slim`.
+    /// Bulk content to strip from retained blocks (`kj fork --drop`).
     pub drop: Option<super::DropSpec>,
 }
 
@@ -69,50 +48,19 @@ impl ForkBlockFilter {
     }
 }
 
-/// Collection of blocks.
-///
-/// Each block owns its content as a plain `String` (see `super::content` for
-/// why block text is never a text CRDT). Metadata lives in `BlockHeader`
-/// (plain data). Ordering uses fractional indexing.
-///
-/// Uses a Lamport clock (not wall-clock) for LWW conflict resolution on
-/// mutable header fields (status, collapsed). The clock advances on every
-/// local mutation and on merge (`max(local, remote) + 1`).
+/// Per-context collection of blocks with fractional order keys and Lamport-clock headers.
 pub struct BlockDocument {
-    /// Context this store belongs to.
     context_id: ContextId,
-
-    /// Principal ID stamped on blocks created through this store.
     principal_id: PrincipalId,
-
-    /// Blocks indexed by ID.
     blocks: BTreeMap<BlockId, BlockContent>,
-
-    /// Per-principal next-seq lanes. The next seq for principal P = max seq of
-    /// ANY block in this doc minted under P (tombstones included) + 1. Maintained
-    /// on every insert/merge/restore/fork path; the block log is the single
-    /// source of truth and these lanes are derived from it.
-    ///
-    /// BlockId uniqueness is per (context, principal) — NOT per track. Two tracks
-    /// may share a scheduling principal (one model on two chairs; beat() covering
-    /// fallbacks across every track), so the seq lane is keyed by principal, never
-    /// by track. CONTRACT: the principal records who PLAYED (authorship); it is
-    /// never a lane identity. The lane (a forthcoming `track` field) and the
-    /// principal are independent axes — one track's blocks span multiple
-    /// principals (player + beat). Here, seq is just a row id; the musical
-    /// coordinate is `tick`, and ordering is the successor-key axis.
+    /// Per-principal next-seq lanes (keyed by principal, not track, since tracks share principals).
     seq_lanes: HashMap<PrincipalId, u64>,
-
-    /// Store version (bumped on any mutation).
     version: u64,
-
-    /// Next hyoushigi timeline tick — a per-context, per-block monotonic ordinal
-    /// stamped on every inserted block. The append `order_key` is derived from it.
+    /// Monotonic per-context tick stamped on inserted blocks.
     next_tick: i64,
 }
 
 impl BlockDocument {
-    /// Create a new empty store.
     pub fn new(context_id: ContextId, principal_id: PrincipalId) -> Self {
         Self {
             context_id,
@@ -124,52 +72,35 @@ impl BlockDocument {
         }
     }
 
-    // =========================================================================
-    // Accessors
-    // =========================================================================
-
-    /// Get the context ID.
     pub fn context_id(&self) -> ContextId {
         self.context_id
     }
 
-    /// Get the principal ID.
     pub fn principal_id(&self) -> PrincipalId {
         self.principal_id
     }
 
-    /// Override the principal ID for subsequent block operations.
-    ///
-    /// This changes who "authored" newly created blocks (via `BlockId.principal_id`).
     pub fn set_principal_id(&mut self, principal_id: PrincipalId) {
         self.principal_id = principal_id;
     }
 
-    /// Get the current version.
     pub fn version(&self) -> u64 {
         self.version
     }
 
-    /// Override the version counter.
-    ///
-    /// Used after `from_snapshot()` to set the version to the upstream sync
-    /// version so that downstream dirty checks (e.g. `last_render_version <
-    /// version`) correctly detect that content needs re-rendering.
+    /// Override version after `from_snapshot()` so downstream dirty checks detect sync changes.
     pub fn set_version(&mut self, v: u64) {
         self.version = v;
     }
 
-    /// Get the number of live (non-deleted) blocks.
     pub fn block_count(&self) -> usize {
         self.blocks.values().filter(|b| !b.is_deleted()).count()
     }
 
-    /// Check if the store has no live blocks.
     pub fn is_empty(&self) -> bool {
         self.block_count() == 0
     }
 
-    /// Get a block snapshot by ID.
     pub fn get_block_snapshot(&self, id: &BlockId) -> Option<BlockSnapshot> {
         self.blocks
             .get(id)
@@ -181,12 +112,7 @@ impl BlockDocument {
         self.blocks.get(id).filter(|b| !b.is_deleted()).and_then(|b| b.draft_revision())
     }
 
-    /// Get one block's header, without materializing its text.
-    ///
-    /// `BlockHeader` is `Copy` — the header-only mutations (`set_status`,
-    /// `set_collapsed`, etc.) use this to build the `SyncPayload` they
-    /// journal, so a status change on a large block never pays
-    /// `get_block_snapshot`'s `BlockContent::text()` clone.
+    /// Copy-cheap header lookup without materializing block text.
     pub fn get_block_header(&self, id: &BlockId) -> Option<BlockHeader> {
         self.blocks
             .get(id)
@@ -194,11 +120,7 @@ impl BlockDocument {
             .map(|b| *b.header())
     }
 
-    /// Get one block's text content, without building a full snapshot.
-    ///
-    /// The change feed's `textReplaced` payload needs exactly this and nothing
-    /// else (docs/change-feed.md); going through `get_block_snapshot` would
-    /// clone every metadata field to throw all but one away.
+    /// Text lookup without building a full snapshot.
     pub fn block_text(&self, id: &BlockId) -> Option<String> {
         self.blocks
             .get(id)
@@ -206,13 +128,7 @@ impl BlockDocument {
             .map(|b| b.text())
     }
 
-    /// Get one block's content length in characters.
-    ///
-    /// This is the "before text" measurement the kernel classifies a text
-    /// mutation against (docs/change-feed.md). It materializes the text
-    /// internally — the same cost `Document::edit_text`'s own bounds check
-    /// already pays — so it belongs on the edit path, never on the streaming
-    /// append path.
+    /// Content length in characters (not bytes).
     pub fn block_content_len(&self, id: &BlockId) -> Option<usize> {
         self.blocks
             .get(id)
@@ -232,9 +148,7 @@ impl BlockDocument {
         ordered.into_iter().map(|(_, id)| id).collect()
     }
 
-    /// Get statuses for the context's live status in document order.
-    /// Workbench diffs describe command writes and contribute no status.
-    /// Read the headers directly so journal acceptance never clones block text.
+    /// Statuses in document order without materializing block text (excludes command-diff blocks).
     pub fn statuses_ordered(&self) -> Vec<Status> {
         let mut ordered: Vec<_> = self
             .blocks
@@ -249,10 +163,7 @@ impl BlockDocument {
         ordered.into_iter().map(|(_, _, status)| status).collect()
     }
 
-    /// The maximum `Tick` over live blocks, or `None` if none carry one. A direct
-    /// O(N) scan — no ordering sort, no snapshot allocation — for the re-arm
-    /// playhead seed (the ordered/allocating `blocks_ordered` path is gratuitous
-    /// here since only the max matters, not document order).
+    /// Maximum `Tick` over live blocks (O(N), no sort or snapshot allocation).
     pub fn max_tick(&self) -> Option<Tick> {
         self.blocks
             .values()
@@ -322,9 +233,7 @@ impl BlockDocument {
         self.get_ancestors(id).len()
     }
 
-    // =========================================================================
     // Block ID generation
-    // =========================================================================
 
     fn new_block_id(&mut self) -> BlockId {
         let principal = self.principal_id;
@@ -334,15 +243,8 @@ impl BlockDocument {
         id
     }
 
-    /// Reserve a fresh `BlockId` under `principal` WITHOUT inserting — bumps the
-    /// principal's seq lane and returns the id. The caller is expected to insert
-    /// it (via `insert_from_snapshot`), but a reserve-then-failed-insert leaves a
-    /// seq gap, which is benign: BlockId requires monotonic-unique, NOT dense.
-    /// Do not "fix" the gap — re-using a reserved seq risks DuplicateBlock.
-    ///
-    /// Materialization reserves under `cell.played_by` (the player, or beat() for
-    /// fallback repeats): fallback repeats are authored by beat(), not the player,
-    /// so the reserved lane is the player's only when the player produced the ABC.
+    /// Reserve a fresh `BlockId` under `principal` without inserting.
+    /// Gaps from failed inserts are benign; do not reuse reserved seqs.
     pub fn reserve_block_id(&mut self, principal: PrincipalId) -> BlockId {
         let seq = self.seq_lanes.entry(principal).or_insert(0);
         let id = BlockId::new(self.context_id, principal, *seq);
@@ -350,70 +252,33 @@ impl BlockDocument {
         id
     }
 
-    /// The next seq this store would mint for `principal` (test accessor). Equals
-    /// max persisted seq for `principal` + 1 after any restore/merge/fork.
     pub fn next_seq_for(&self, principal: PrincipalId) -> u64 {
         self.seq_lanes.get(&principal).copied().unwrap_or(0)
     }
 
-    /// Advance `principal`'s seq lane to at least `seq + 1`, observing a block
-    /// minted under `principal` (live OR tombstoned). Called on every
-    /// insert/merge/restore/fork path so the lane is always derived from the
-    /// block log — the single source of truth. The `== self.principal_id` guard
-    /// that previously gated this was the DuplicateBlock bug class: it left
-    /// foreign lanes (beat(), other players) invisible to restore.
+    /// Advance `principal`'s seq lane to at least `seq + 1` (live and tombstoned blocks alike).
     fn observe_seq(&mut self, principal: PrincipalId, seq: u64) {
         let lane = self.seq_lanes.entry(principal).or_insert(0);
         *lane = (*lane).max(seq + 1);
     }
 
-    // =========================================================================
     // Order key calculation
-    // =========================================================================
 
-    /// 4-char base62 agent suffix derived from agent ID.
-    ///
-    /// Each agent gets a unique "lane" in the keyspace. Since the chars are
-    /// valid base62, they participate normally in midpoint calculations — no
-    /// stripping needed. Sequential inserts by the same agent naturally group
-    /// because they all share the same suffix in their key lineage.
-    ///
-    /// The suffix never contains '0'. Every key ends with it, and a key that
-    /// ends in '0' leaves no key between itself and its prefix.
+    /// 4-char base62 suffix excluding `'0'` (keys ending in `'0'` have no midpoint below them).
     fn agent_order_suffix(&self) -> String {
         let bytes = self.principal_id.as_bytes();
-        // Use bytes 10-13 (random portion of UUIDv7, not the timestamp prefix)
-        // to maximize entropy and minimize suffix collisions between agents.
+        // Bytes 10..14 are the random portion of UUIDv7.
         bytes[10..14]
             .iter()
             .map(|&b| super::content::BASE62[1 + (b as usize) % 61] as char)
             .collect()
     }
 
-    /// A bounded, monotonic `order_key` derived from a timeline `tick`.
-    ///
-    /// Width-11 base62 covers the full `i64` range; the `'V'` prefix (mid-
-    /// alphabet) leaves keyspace below for an explicit move-to-front via
-    /// `order_midpoint`. Because the key length is fixed, a monotonic tick yields
-    /// monotonically-sorting keys in O(1) — no per-append growth, no full sort.
-    ///
-    /// NOTE (order/tick decoupling, design §2): appends no longer derive their
-    /// key from this function — they take the *successor* of the predecessor's
-    /// key (`order_key_successor`), so a stale tick counter cannot mis-sort. This
-    /// survives only for the empty-store first insert (the sole case where the
-    /// tick legitimately seeds the keyspace) and for `normalize_timeline`
-    /// re-keying of legacy pre-tick blocks. The tick stays the *semantic*
-    /// coordinate stamped on every block; ordering is a separate axis.
+    /// Fixed-width base62 key for empty-store seed and `normalize_timeline` re-keying.
     fn order_key_for_tick(&self, tick: i64) -> String {
-        // Tick dominates the sort (chronological order within a store); the agent
-        // suffix is a low-order tiebreak that keeps keys unique across replicas
-        // that independently assign the same tick (a multi-writer concern, still
-        // deferred — see docs/hyoushigi.md).
         format!("V{}{}", base62_encode_padded(tick, 11), self.agent_order_suffix())
     }
 
-    /// Assign the next timeline tick and a matching `order_key` for a freshly
-    /// created block inserted at `after`. Returns the tick to stamp on the block.
     fn next_position(&mut self, after: Option<&BlockId>) -> (Option<Tick>, String) {
         let tick = self.next_tick;
         self.next_tick += 1;
@@ -421,29 +286,15 @@ impl BlockDocument {
         (Some(Tick::new(tick)), order_key)
     }
 
-    /// Compute an `order_key` for a block inserted after `after`.
-    ///
-    /// When `tick` is `Some` (a freshly-created block) and the insertion is an
-    /// append (after the last block, or the first block), the key is derived
-    /// directly from the tick — bounded and O(1), the hot path that retires the
-    /// old append cliff. A genuine insert-between (e.g. a tool_result placed
-    /// after a non-last tool_call during parallel tool use) keeps a fractional
-    /// `order_midpoint` so placement is preserved; those keys carry the 4-char
-    /// agent suffix for concurrent-insert tiebreak. `tick == None` is the legacy
-    /// path used by `move_block` and snapshot restore.
+    /// Compute an `order_key` after `after`. Appends with `tick = Some` derive from
+    /// the predecessor's key via `order_key_successor`; `tick = None` is used for
+    /// `move_block` and legacy prepend-at-front.
     fn calc_order_key(&self, after: Option<&BlockId>, tick: Option<i64>) -> String {
         let ordered = self.block_ids_ordered();
         let suffix = self.agent_order_suffix();
 
         let base = match after {
             None => {
-                // A freshly-created block (tick is Some) appends to the end of
-                // the timeline. The append key derives from the current tail's
-                // key (successor), NEVER from the tick counter — a stale counter
-                // structurally cannot mis-sort an append. The empty store is the
-                // sole case where the tick legitimately seeds the keyspace.
-                // Prepending before the first block stays the legacy
-                // `tick == None` move-to-front path (move_block, snapshot restore).
                 if let Some(t) = tick {
                     return match ordered.last() {
                         None => self.order_key_for_tick(t),
@@ -456,7 +307,6 @@ impl BlockDocument {
                     };
                 }
                 if ordered.is_empty() {
-                    // First block on the timeline.
                     "V".to_string()
                 } else {
                     let first_key = self.blocks[&ordered[0]].order_key();
@@ -472,12 +322,6 @@ impl BlockDocument {
                             let next_key = self.blocks[&ordered[idx + 1]].order_key();
                             order_midpoint(&after_key, next_key)
                         } else {
-                            // Appending after the last block. The key is the
-                            // successor of after_key — derived from the
-                            // predecessor, NEVER from the tick counter (the
-                            // documented bug arm: it previously read the tick
-                            // while already holding after_key, so a stale counter
-                            // mis-sorted the append).
                             if tick.is_some() {
                                 let new_key = order_key_successor(&after_key, &suffix);
                                 debug_assert!(new_key > after_key);
@@ -487,8 +331,6 @@ impl BlockDocument {
                         }
                     }
                     None => {
-                        // after_id not found — block was deleted or never existed.
-                        // Fall back to appending after the last block.
                         tracing::warn!(
                             after_id = %after_id.to_key(),
                             total_blocks = ordered.len(),
@@ -496,9 +338,6 @@ impl BlockDocument {
                         );
                         if let Some(last) = ordered.last() {
                             let last_key = self.blocks[last].order_key().to_string();
-                            // Successor of the tail — derived from the predecessor,
-                            // not the tick counter (same substitution as the
-                            // append-after-last arm).
                             if tick.is_some() {
                                 let new_key = order_key_successor(&last_key, &suffix);
                                 debug_assert!(new_key > last_key);
@@ -924,27 +763,12 @@ impl BlockDocument {
         after: Option<&BlockId>,
     ) -> Result<BlockId> {
         let block_id = snapshot.id;
-        // Seed the minting principal's seq lane from this observed block — for
-        // ANY principal, not just our own. Foreign lanes (beat(), other players)
-        // must advance on restore or the first post-restart materialization
-        // collides (the DuplicateBlock bug class).
         self.observe_seq(snapshot.id.principal_id, snapshot.id.seq);
 
         if self.blocks.contains_key(&block_id) {
             return Err(BlockDocumentError::DuplicateBlock(block_id));
         }
 
-        // Keep the snapshot's own tick (via from_snapshot) — the tick is the pure
-        // *semantic* coordinate, never a row id. The `order_key`, by contrast, is
-        // the successor of the predecessor's key on an append (design §2): key
-        // order tracks insertion order at the sole sequencer, so within-beat order
-        // = insertion order and a stale upstream tick cannot mis-sort. Ties at the
-        // tick coordinate remain allowed (shared-coordinate doctrine); a snapshot
-        // with no tick (drift / error / legacy sync) keeps the fractional legacy
-        // path — `None` consumes no local tick.
-        //
-        // Observability: a regressing tick (snapshot tick < predecessor tick) is
-        // safe to sort now but signals an upstream seeding bug — emit and move on.
         if let Some(snap_tick) = snapshot.tick {
             let pred_tick = match after {
                 Some(after_id) => self.blocks.get(after_id).and_then(|b| b.tick()),
@@ -965,13 +789,7 @@ impl BlockDocument {
                 );
             }
         }
-        // Advance next_tick past a carried tick (design §11.4) — mirroring the
-        // own-mint `next_position` (:355), `apply_ops` (§2.3, :1274), and the fork
-        // paths. A beat block enters here at a tick well above the conversation's
-        // last; without the bump the next ORDINARY append (which mints via
-        // next_position from next_tick) would stamp a lower tick and calc_order_key
-        // would sort the now-visible staff mid-document. next_tick is the durable
-        // tick high-water; an insert that carries a tick must move it.
+        // Keep `next_tick` above inserted ticks so later ordinary appends don't regress.
         if let Some(snap_tick) = snapshot.tick {
             self.next_tick = self.next_tick.max(snap_tick.get() + 1);
         }
@@ -1133,10 +951,7 @@ impl BlockDocument {
         Ok(())
     }
 
-    /// Replace a block's styled spans and provenance tag (ingest projection
-    /// or reprojection; docs/ansi-and-beyond.md). Snapshot-only fields —
-    /// replicated via the `SpansChanged` flow event and the full snapshot,
-    /// never on `BlockHeader`.
+    /// Replace a block's styled spans and provenance tag (snapshot-only fields).
     pub fn set_style_spans(
         &mut self,
         id: &BlockId,
@@ -1315,43 +1130,15 @@ impl BlockDocument {
         Ok(())
     }
 
-    // =========================================================================
     // Sync Operations
-    // =========================================================================
 
-    /// Apply an oplog entry — new blocks, header updates, per-block text
-    /// edits, tombstones — to this document.
-    ///
-    /// The kernel is the sole sequencer (CLAUDE.md "Durable state and the
-    /// wire"), so the only real caller is oplog replay: applying one
-    /// document's own history, in the order it was journaled, to
-    /// reconstruct current state after a restart. That is a strictly
-    /// sequential replay against a document nobody else is mutating
-    /// concurrently — never two independently-edited replicas reconciling a
-    /// genuine divergence, which is structurally impossible here. A
-    /// `block_ops` entry is therefore replayed as the literal edit it
-    /// records (append or edit), not merged against a tracked
-    /// causal history.
+    /// Replay a sequential oplog entry onto this document.
     pub fn apply_ops(&mut self, payload: SyncPayload) -> Result<()> {
-        // Restore the tick high-water across the merge: a freshly-stamped tick
-        // after this merge must exceed every merged tick (design §2.3). Mirrors
-        // the seq-lane restore — semantic correctness (tick values), separate
-        // from ordering correctness which is now successor-key driven.
         let mut max_tick: Option<i64> = None;
 
         for snap in &payload.new_blocks {
             if !self.blocks.contains_key(&snap.id) {
-                // Key-less fallback: when the snapshot carries no order_key (no
-                // live path today, but this function is the merge boundary), an
-                // appended block must sort AFTER existing blocks. The old decimal
-                // `{:020}` minted keys below every 'V' key — a latent PREPEND.
-                // Take the successor of the current tail instead (or the tick key
-                // when the store is empty). from_snapshot only uses this when
-                // snap.order_key is None.
-                // Only the key-less legacy path needs a fallback; the
-                // successor-of-tail costs an O(n) ordered scan, so skip it when the
-                // snapshot already carries its order_key (the common case — keeps
-                // restore linear instead of O(n²) over a large merge).
+                // Only pay the O(n) tail scan for legacy snapshots missing `order_key`.
                 let fallback_key = if snap.order_key.is_some() {
                     String::new()
                 } else {
@@ -1363,45 +1150,26 @@ impl BlockDocument {
                         None => self.order_key_for_tick(self.next_tick),
                     }
                 };
-                // The snapshot carries its content directly — no separate ops
-                // needed to fill it in.
                 let block = BlockContent::from_snapshot(snap, self.principal_id, fallback_key);
                 if let Some(t) = snap.tick {
                     max_tick = Some(max_tick.map_or(t.get(), |m| m.max(t.get())));
                 }
                 self.blocks.insert(snap.id, block);
-                // Seed the minting principal's seq lane for ANY principal (the
-                // guard deletion — beat()/foreign lanes must advance on restore).
                 self.observe_seq(snap.id.principal_id, snap.id.seq);
             }
         }
 
-        // Advance next_tick past the high-water of merged ticks (§2.3).
         if let Some(t) = max_tick {
             self.next_tick = self.next_tick.max(t + 1);
         }
 
-        // Apply header updates: replay is sequential self-application (see
-        // this method's doc), so the journaled header is simply adopted —
-        // there is no concurrent write to arbitrate against.
         for header in &payload.updated_headers {
             if let Some(block) = self.blocks.get_mut(&header.id) {
                 block.replace_header(*header);
             }
         }
 
-        // Apply full-snapshot updates for known blocks: `set_stderr`,
-        // `set_signature`, `set_summary`, `set_output`, `set_tool_use_id`,
-        // and `move_block` each touch a field that lives on `BlockSnapshot`
-        // but not `BlockHeader` (stderr/signature/summary/output/
-        // tool_use_id/order_key), so a bare header can't carry the change
-        // through replay. A full overwrite here is safe for the same reason
-        // `new_blocks`' overwrite is: replay is strictly
-        // sequential self-application of this document's own history
-        // (never a concurrent merge — CLAUDE.md "Durable state and the
-        // wire"), so each snapshot already reflects everything journaled
-        // before it, and anything journaled after (e.g. a later text edit)
-        // replays on top of it in the same order it happened live.
+        // Replay snapshot-only field updates (stderr, signature, summary, output, tool_use_id, order_key).
         for snap in &payload.updated_snapshots {
             if let Some(block) = self.blocks.get_mut(&snap.id) {
                 let fallback_order_key = block.order_key().to_string();
@@ -1414,13 +1182,7 @@ impl BlockDocument {
             }
         }
 
-        // Replay each text edit against the block it targets. Bounds are
-        // re-checked here (not trusted from the payload) — a corrupt or
-        // out-of-order journal entry must fail loud (`BlockDocumentError`) rather
-        // than silently truncate or shift the block's text. `edit.pos ==
-        // None` resolves to this block's OWN current length (an append) —
-        // never the sender's, which single-writer sequential replay
-        // guarantees lines up with what it was when the edit was journaled.
+        // Replay text edits; `pos == None` appends at the block's current length.
         for (id, edit) in payload.block_ops {
             let Some(block) = self.blocks.get_mut(&id) else {
                 tracing::warn!("sync payload has a text edit for unknown block {id}, skipping");
@@ -1456,19 +1218,8 @@ impl BlockDocument {
         Ok(())
     }
 
-    // =========================================================================
     // Fork
-    // =========================================================================
 
-    /// Remap a forked block's edge (see
-    /// [`kaijutsu_types::BlockSnapshot::edge_block`]) into the child context.
-    /// `edge_target_copied` says whether the block `edge_block` names was
-    /// itself copied into the fork. When it was not — excluded by a filter,
-    /// excluded by the version cutoff, deleted, left behind as a draft, or naming a block that was
-    /// never in the parent at all (the kernel does not validate
-    /// `edge_block`) — the edge is cleared rather than carried forward
-    /// pointing at nothing in the new context, and `edge_shown` is cleared
-    /// alongside it since it is meaningless without a target.
     fn remap_edge(
         edge_block: Option<BlockId>,
         edge_shown: Option<u64>,
@@ -1544,11 +1295,7 @@ impl BlockDocument {
         let mut report = super::DropReport::default();
         let mut forked = Self::new(new_context_id, new_principal_id);
 
-        // Build the positional universe in DOCUMENT order — order_key, BlockId
-        // tiebreak — NOT `blocks.values()` (a `BTreeMap<BlockId>` is ordered by
-        // (context, principal, seq), i.e. principal-major, which diverges from
-        // timeline order in any multi-principal context). The interval
-        // selection indexes this ordering.
+        // Sort in document order (order_key, BlockId tiebreak) before positional indexing.
         let mut universe: Vec<(&BlockId, &BlockContent)> = self
             .blocks
             .iter()
@@ -1614,11 +1361,7 @@ impl BlockDocument {
             let (new_edge_block, new_edge_shown) =
                 Self::remap_edge(snap.edge_block, snap.edge_shown, new_context_id, edge_target_copied);
 
-            // Seed the forked store's seq lane for EVERY copied block's principal
-            // (not just the fork principal) and advance next_tick past the copied
-            // tick. Chameleon rotation is a shallow fork with a hard tick-
-            // continuity invariant — without all-principal lane + tick seeding,
-            // a rotated head re-mints duplicate low ids/ticks (design §2.4).
+            // Seed all copied principals' seq lanes and advance `next_tick` for continuity.
             forked.observe_seq(snap.id.principal_id, snap.id.seq);
             if let Some(t) = snap.tick {
                 forked.next_tick = forked.next_tick.max(t.get() + 1);
@@ -1655,11 +1398,8 @@ impl BlockDocument {
         (forked, report)
     }
 
-    // =========================================================================
     // Snapshot / Restore
-    // =========================================================================
 
-    /// Create a snapshot of the entire store.
     pub fn snapshot(&self) -> StoreSnapshot {
         let ids = self.block_ids_ordered();
         let mut blocks = Vec::with_capacity(ids.len());
@@ -1685,31 +1425,12 @@ impl BlockDocument {
         }
     }
 
-    /// Restore from a snapshot. Each `BlockSnapshot` carries its content
-    /// directly, so restore is a straight rebuild — no separate history to
-    /// replay (see `StoreSnapshot::block_history`'s removal note).
     pub fn from_snapshot(snapshot: StoreSnapshot, principal_id: PrincipalId) -> Result<Self> {
         let mut store = Self::new(snapshot.context_id, principal_id);
 
         for block_snap in &snapshot.blocks {
-            // Seed the seq lane for EVERY observed principal — players, system(),
-            // beat(), drift authors. The old `== principal_id` guard left foreign
-            // lanes invisible, so the first post-restart materialization re-minted
-            // beat()'s seq 0 → DuplicateBlock → silent retry loop. Lane = max
-            // persisted seq for P + 1 (design §3, §6).
             store.observe_seq(block_snap.id.principal_id, block_snap.id.seq);
 
-            // Key-less fallback: a pre-tick legacy snapshot carries no order_key,
-            // so a restored block must sort AFTER the blocks restored before it.
-            // The old decimal `{:020}` minted keys below every 'V' canonical key
-            // (since '0' < 'V') — the same latent PREPEND hazard §2.3 killed in
-            // apply_ops. Take the successor of the current tail instead (or the
-            // tick key when the store is still empty). `from_snapshot` only reaches
-            // this when block_snap.order_key is None.
-            // Only the key-less legacy path needs a fallback; the successor-of-tail
-            // costs an O(n) ordered scan, so skip it when the snapshot already
-            // carries its order_key (the common case — keeps restore linear instead
-            // of O(n²) over a large document).
             let fallback_key = if block_snap.order_key.is_some() {
                 String::new()
             } else {
@@ -1726,9 +1447,6 @@ impl BlockDocument {
             store.blocks.insert(block_snap.id, content);
         }
 
-        // Restore tombstones so deletions propagate to peers after compaction.
-        // A deleted block's seq must never be re-minted, so its lane is seeded
-        // too (tombstones included in the max-seq+1 derivation, design §3).
         for id in &snapshot.deleted_blocks {
             store.observe_seq(id.principal_id, id.seq);
             if !store.blocks.contains_key(id) {
@@ -1740,15 +1458,12 @@ impl BlockDocument {
             }
         }
 
-        // Seed `next_tick` past the max existing tick, and re-key any pre-tick
-        // (legacy) blocks into the tick scheme so the old order_keys don't linger.
         store.normalize_timeline();
 
         Ok(store)
     }
 }
 
-/// Current time in milliseconds since Unix epoch.
 fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1756,74 +1471,29 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-// =========================================================================
-// Sync + Snapshot types
-// =========================================================================
-
-/// Snapshot of a block store (serializable).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StoreSnapshot {
-    /// Context ID.
     pub context_id: ContextId,
-    /// Blocks in order. Each `BlockSnapshot` carries its own content
-    /// directly, so this alone is a complete restore — no parallel history
-    /// array needed.
     pub blocks: Vec<BlockSnapshot>,
-    /// IDs of deleted blocks (tombstones) so deletions survive compaction.
     #[serde(default)]
     pub deleted_blocks: Vec<BlockId>,
 }
 
-/// A single semantic text edit against one block's content — the
-/// `block_ops` payload shape. `pos` and `delete` are CHARACTER offsets
-/// (never byte offsets), matching `BlockContent::edit_text`.
+/// Character-indexed text edit (`pos: None` means append at current block length).
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TextEdit {
-    /// Character offset the edit starts at. `None` means "the current end
-    /// of whichever block's content this is applied to" — an append,
-    /// resolved against the applying document's own length rather than a
-    /// position computed by the sender. This is what keeps a streamed
-    /// append O(1): computing an exact `pos` here would mean materializing
-    /// the whole block's char count on every streamed token, just to
-    /// journal a mutation that only ever touches the end.
     pub pos: Option<usize>,
-    /// Text inserted at `pos` (may be empty, for a pure delete).
     pub insert: String,
-    /// Character count deleted starting at `pos` (may be 0, for a pure
-    /// insert — this is how a streamed append travels — and MUST be 0 when
-    /// `pos` is `None`, since an append never deletes).
     pub delete: usize,
 }
 
-/// Per-block sync payload.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SyncPayload {
-    /// Per-block text edits (incremental delta for known blocks).
     pub block_ops: Vec<(BlockId, TextEdit)>,
-    /// Full snapshots of blocks the receiver doesn't know about. Each
-    /// snapshot carries its content directly — nothing further to merge.
     pub new_blocks: Vec<BlockSnapshot>,
-    /// Updated headers for known blocks (adopted wholesale via
-    /// `replace_header()` — sequential self-replay, not a merge). Propagates
-    /// metadata changes like status, collapsed, excluded.
     pub updated_headers: Vec<BlockHeader>,
-    /// Block IDs that have been deleted (tombstoned) on the sender.
-    /// Receiver should apply tombstones for these.
     pub deleted_blocks: Vec<BlockId>,
-    /// Full post-mutation snapshots for known blocks whose mutation touched
-    /// a field that lives on `BlockSnapshot` but not `BlockHeader` —
-    /// `stderr`/`signature`/`summary`/`output`/`tool_use_id` (write-once
-    /// metadata) and `order_key` (`move_block`). `updated_headers` alone
-    /// can't carry these through oplog replay (`apply_ops` never reads a
-    /// field the header doesn't have).
-    ///
-    /// `#[serde(default)]` is LOAD-BEARING: this struct is journaled as
-    /// versioned CBOR (field-name-keyed maps, no `deny_unknown_fields`), so
-    /// an old-shape row written before this field existed must still
-    /// decode — proven by
-    /// `old_shape_sync_payload_without_updated_snapshots_still_decodes`
-    /// below. Never remove this default or a restart replaying a
-    /// pre-existing oplog will fail to decode every row.
+    /// Full post-mutation snapshots for fields not on `BlockHeader` (keep `#[serde(default)]` for old oplog rows).
     #[serde(default)]
     pub updated_snapshots: Vec<BlockSnapshot>,
 }
@@ -1915,17 +1585,7 @@ mod tests {
         BlockDocument::new(ContextId::new(), PrincipalId::new())
     }
 
-    /// `StoreSnapshot` used to carry `block_history: Vec<SerializedOpsOwned>`
-    /// (a per-block diamond-types-extended oplog) alongside `blocks`, deleted
-    /// with DTE (see `content.rs`'s module doc). Real databases still hold
-    /// snapshot rows encoded with that key present, and the first boot after
-    /// this change must decode them. ciborium + serde derive encode structs
-    /// as CBOR maps keyed by field name with no `deny_unknown_fields`
-    /// anywhere in this crate — the same additive-evolution contract
-    /// `kaijutsu_types::codec`'s tests establish for `BlockSnapshot` — so an
-    /// old-shape row decodes fine: the unknown `block_history` key is
-    /// tolerated and dropped. Proven here against a mimic of the
-    /// pre-removal shape, not assumed.
+    /// Compatibility test for legacy CBOR rows containing `block_history`.
     #[derive(serde::Serialize, serde::Deserialize)]
     struct OldStoreSnapshotMimic {
         context_id: ContextId,
@@ -1958,15 +1618,7 @@ mod tests {
         assert_eq!(restored.blocks[0].content, "hello");
     }
 
-    /// The pre-`updated_snapshots` shape of `SyncPayload` — every journaled
-    /// oplog row written by a currently-running kernel before this field
-    /// existed. `#[serde(default)]` on `updated_snapshots` must make this
-    /// decode fine, the unknown-field-missing case rather than the
-    /// unknown-field-*present* case `old_shape_store_snapshot_with_
-    /// block_history_still_decodes` above covers. Getting this wrong is
-    /// exactly the 2026-08-16 boot flood class (343 documents unreadable,
-    /// 27-minute outage) — a struct-shape change to something journaled
-    /// must never make an old row undecodable.
+    /// Compatibility test for legacy CBOR `SyncPayload` rows without `updated_snapshots`.
     #[derive(serde::Serialize)]
     struct OldSyncPayloadMimic {
         block_ops: Vec<(BlockId, TextEdit)>,
@@ -2005,13 +1657,7 @@ mod tests {
         assert_eq!(doc.get_block_snapshot(&id).map(|s| s.content), Some("hello".to_string()));
     }
 
-    /// The pre-`style_spans`/`provenance` shape of `BlockSnapshot`
-    /// (docs/ansi-and-beyond.md), nested inside a `SyncPayload` — every
-    /// journaled `new_blocks`/`updated_snapshots` row written by a
-    /// currently-running kernel before those fields existed. Same required
-    /// fields as `kaijutsu_types::codec`'s own `OldBlockSnapshotMimic` (the
-    /// codec crate's home for the BlockSnapshot-level version of this
-    /// contract); this is the SyncPayload-level companion.
+    /// Compatibility test for legacy CBOR `SyncPayload` rows without `style_spans`/`provenance`.
     #[derive(serde::Serialize)]
     struct OldBlockSnapshotMimic {
         id: BlockId,
@@ -2218,20 +1864,7 @@ mod tests {
         assert_eq!(order, vec![id1, id2, id3]);
     }
 
-    /// `statuses_ordered()` exists specifically so `journal_op`'s per-op
-    /// live-status recompute (`kaijutsu-kernel/src/block_store.rs`) stops
-    /// materializing every block's full text on every journaled op — see
-    /// that call site's comment. This is the regression it guards: a status-
-    /// only accessor that quietly starts routing through
-    /// `get_block_snapshot`/`snapshot()`/`text()` again would silently bring
-    /// the cost straight back with no functional test failure elsewhere,
-    /// since the returned `Vec<Status>` would still be correct.
-    ///
-    /// `BlockContent::text()` increments a `#[cfg(test)]` thread-local
-    /// counter (`content::TEXT_CALL_COUNT`) — this asserts `statuses_ordered`
-    /// drives it to zero, then uses `blocks_ordered` as a positive control
-    /// (one `text()` call per live block) to prove the counter itself is
-    /// live and would have caught the regression.
+    /// Ensure `statuses_ordered()` reads headers without materializing block text.
     #[test]
     fn statuses_ordered_does_not_materialize_block_text() {
         let mut store = test_store();
@@ -4406,9 +4039,6 @@ mod tests {
             .build()
     }
 
-    /// T2 — THE locked regression. After restoring a snapshot and merging more
-    /// blocks via the real restore path, a fresh local insert must sort LAST.
-    /// Fails today: a stale `next_tick` mints a mid-document order_key.
     #[test]
     fn appends_after_apply_ops_sort_last() {
         let ctx = ContextId::new();
@@ -4472,9 +4102,6 @@ mod tests {
         );
     }
 
-    /// T3 — tick high-water restore. After merging new_blocks with max tick N,
-    /// a fresh insert stamps tick N+1. Pins tick *semantics* separately from
-    /// T2's key ordering. Fails today: apply_ops never touches next_tick.
     #[test]
     fn apply_ops_restores_next_tick_high_water() {
         let ctx = ContextId::new();
@@ -4510,15 +4137,6 @@ mod tests {
         assert_eq!(snap.tick, Some(Tick::new(5)), "tick high-water must advance past merged ticks");
     }
 
-    /// T19b (design-chameleon-batch1-f2-notation §16, §11.4) — `insert_from_snapshot`
-    /// (the runtime single-snapshot insert that `materialize_committed` rides) must
-    /// bump `next_tick` past a carried tick, exactly as `next_position` /
-    /// `apply_ops` / `fork` already do. Without it, a beat block inserted at tick 50
-    /// leaves `next_tick` at 0, so the next ORDINARY conversation append stamps a
-    /// low tick — and `calc_order_key`'s tick-derived path sorts the now-visible
-    /// staff mid-document. Insert at tick 50; a subsequent `insert_block` must
-    /// carry tick > 50 and sort LAST. *Red: `insert_from_snapshot` never advances
-    /// `next_tick`.* Coordinate with the F0 ordering fork (same counter family).
     #[test]
     fn insert_from_snapshot_bumps_next_tick() {
         let ctx = ContextId::new();
@@ -4560,10 +4178,6 @@ mod tests {
         );
     }
 
-    /// T4 — fork variants seed tick + seq lanes. Parameterized over fork /
-    /// fork_filtered. Fails today (Self::new + own-principal
-    /// guards). The rotation-critical graft (design §2.4, §3). ("Seq lanes" =
-    /// per-principal id counters; "lane" the track concept is unrelated.)
     #[test]
     fn fork_seeds_tick_and_seq_lanes() {
         #[derive(Clone, Copy)]
@@ -4625,8 +4239,6 @@ mod tests {
         }
     }
 
-    /// T5 — key-less merge new_blocks append, not prepend. Fails today: the
-    /// decimal `{:020}` fallback sorts below 'V'.
     #[test]
     fn keyless_merge_new_blocks_append_not_prepend() {
         let ctx = ContextId::new();
@@ -4677,9 +4289,6 @@ mod tests {
         );
     }
 
-    /// T6 — seq lanes cover foreign principals after restore. from_snapshot /
-    /// apply_ops / fork each restore blocks authored by P != store principal
-    /// (one a tombstone). Fails today (API absent; own-principal guards).
     #[test]
     fn seq_lanes_cover_foreign_principals_after_restore() {
         let ctx = ContextId::new();
@@ -4755,16 +4364,6 @@ mod tests {
         );
     }
 
-    /// T6 sub-case — a `from_snapshot`-restored store with MIXED keys (some blocks
-    /// canonical-keyed, later blocks key-less, as a partial pre-tick migration)
-    /// must keep its stored order and interleave with a subsequent `insert_block`.
-    /// The old `format!("{:020}", order_seq)` fallback minted decimal keys that
-    /// sort BELOW every 'V' canonical key (the latent PREPEND §2.3 killed in
-    /// apply_ops but left in from_snapshot): the key-less tail blocks would sort
-    /// ahead of the canonical head blocks in `block_ids_ordered()`, and
-    /// `normalize_timeline` would re-key them in that scrambled order. The
-    /// successor-of-tail fallback keeps the key-less blocks after their canonical
-    /// predecessors.
     #[test]
     fn from_snapshot_mixed_keys_interleave_with_fresh_insert() {
         let ctx = ContextId::new();
@@ -4825,8 +4424,6 @@ mod tests {
         );
     }
 
-    /// T7 — reserve_block_id claims and advances. Reserve → seq claimed;
-    /// failed-insert gap is tolerated; subsequent reserve mints +1.
     #[test]
     fn reserve_block_id_claims_and_advances() {
         let ctx = ContextId::new();

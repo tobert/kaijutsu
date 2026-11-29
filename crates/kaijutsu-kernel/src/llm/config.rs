@@ -1,24 +1,8 @@
-//! LLM backend configuration — the in-memory shapes the DB rows resolve into.
+//! LLM backend configuration — the in-memory shapes DB rows resolve into.
 //!
-//! Model configuration is **SQL-native**: `backends` / `backend_models` /
-//! `model_aliases` / `embedding_config` in `kernel_db.rs` are the source of truth. There is no
-//! TOML anywhere in this path (`models.toml` was demolished, along with the
-//! config document that carried it). These types are what a row *becomes* once read,
-//! and what the registry is built from.
-//!
-//! Two things the old `ProviderConfig` conflated and this does not:
-//!
-//! 1. **Name vs kind.** A backend has a free-form unique `name` (the handle
-//!    you type) and a closed [`BackendKind`] (which client speaks the wire).
-//!    The TOML table name *was* the type, so you could not run two Anthropic
-//!    endpoints, and a local server had to be called `ollama`/`lemonade`/
-//!    `local` because those strings were hardcoded provider types.
-//! 2. **Key material vs key location.** There is no inline `api_key` field
-//!    any more — only an env-var NAME or a file PATH. Config never holds a
-//!    secret.
-//!
-//! Tool filtering was retired in Phase 5 D-54; per-context tool visibility is
-//! expressed via `ContextToolBinding` + `McpHookPhase::ListTools`.
+//! Model config is SQL-native (`backends` / `backend_models` / `model_aliases` /
+//! `embedding_config`). `BackendConfig` pairs a free-form unique `name` with a
+//! closed [`BackendKind`], and stores only env-var names or file paths (no secrets).
 
 use std::collections::HashMap;
 
@@ -26,59 +10,32 @@ use crate::secret_source::read_secret_file;
 
 use serde::{Deserialize, Serialize};
 
-// ---------------------------------------------------------------------------
-// BackendKind — the closed set
-// ---------------------------------------------------------------------------
-
-/// Which wire dialect a backend speaks. A **closed enum owned by code**, and
-/// the one thing about a backend an operator may not invent: each variant maps
-/// onto a `Provider` variant with a real client behind it.
-///
-/// `mock` exists only under `cfg(test)` / `feature = "test-mock"`. The SQL
-/// CHECK admits the string so the test harness can seed a row; [`Self::parse`]
-/// refuses it in a production build, which keeps "kind is closed" true where
-/// it matters (the write path) without a second schema for tests.
+/// Wire dialect a backend speaks (`mock` is gated on `cfg(test)` / `test-mock`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BackendKind {
-    /// Anthropic's native Messages API (`llm/claude/`).
+    /// Anthropic Messages API (`llm/claude/`).
     Anthropic,
-    /// DeepSeek — an OpenAI-compatible preset with required auth and the V4
-    /// reasoning-echo quirk (`llm/deepseek/`).
+    /// DeepSeek preset with required auth and V4 reasoning-echo handling (`llm/deepseek/`).
     DeepSeek,
-    /// Alibaba Model Studio — an OpenAI-compatible preset with per-model
-    /// thinking controls and explicit caching (`llm/alibaba/`). `base_url`
-    /// says which endpoint: the Token Plan or a workspace.
+    /// Alibaba Model Studio preset (`base_url` selects Token Plan vs workspace).
     Alibaba,
-    /// Any OpenAI-compatible `/chat/completions` server: OpenAI itself,
-    /// Ollama, lemonade, llama.cpp, a proxy (`llm/openai/`). `base_url` is
-    /// what distinguishes them, which is why it is required for this kind.
+    /// OpenAI-compatible `/chat/completions` endpoint (requires `base_url`).
     OpenAi,
-    /// OpenAI's Responses API on a signed-in ChatGPT plan (`llm/chatgpt/`).
-    /// No key and no `base_url`: `kj backend login <name>` signs it in, and
-    /// its tokens go only to api.openai.com.
+    /// OpenAI Responses API on a signed-in ChatGPT plan (no key or `base_url`).
     #[serde(rename = "chatgpt")]
     ChatGpt,
-    /// A council v2 server (gogi's `docs/council-api.md`; the nagaya serves
-    /// it). It serves chat turns, gate decisions and embeddings. No key;
-    /// `base_url` is the server address.
+    /// Council v2 server (chat turns, gate decisions, embeddings; requires `base_url`).
     Council,
-    /// Google Gemini API (`llm/gemini/`). Defaults to Google AI Studio
-    /// (`generativelanguage.googleapis.com/v1beta`); optional `base_url` for a
-    /// proxy or Vertex gateway.
+    /// Google Gemini API (defaults to Google AI Studio; optional `base_url`).
     Gemini,
-    /// A hosted Decisions API (`llm/decisions.rs`): state plus typed
-    /// questions in, probabilities out. It runs no chat turn and serves a
-    /// `gate` slot. `base_url` is the full endpoint, whose path names the API.
+    /// Hosted Decisions API (`llm/decisions.rs`; serves `gate` slot only, requires `base_url`).
     Decisions,
-    /// Canned-response client for tests.
     #[cfg(any(test, feature = "test-mock"))]
     Mock,
 }
 
-/// Every kind an operator may write, in the order they're listed in errors.
-/// `mock` is deliberately absent even when the feature is on: it is not a
-/// thing to configure, only a thing a test harness seeds.
+/// Supported operator-configurable kinds in error display order (`mock` omitted).
 pub const SUPPORTED_BACKEND_KINDS: &[&str] = &["anthropic", "deepseek", "openai", "chatgpt", "alibaba", "council", "gemini", "decisions"];
 
 impl BackendKind {
@@ -116,9 +73,7 @@ impl BackendKind {
         }
     }
 
-    /// Parse a `kind` token. Unknown tokens fail loud, naming the closed set —
-    /// never a silent fallback to some default kind, which would quietly point
-    /// a typo'd backend at the wrong API.
+    /// Parse a `kind` token, returning an error listing supported kinds on unknown input.
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
             "anthropic" => Ok(Self::Anthropic),
@@ -135,13 +90,7 @@ impl BackendKind {
         }
     }
 
-    /// The environment variable this kind reads when a backend at `base_url`
-    /// names neither an `api_key_env` nor an `api_key_file`. An `openai`
-    /// backend reads `OPENAI_API_KEY` only at api.openai.com: any other
-    /// OpenAI-compatible server names its own key source, so an OpenAI key
-    /// never goes to a host that is not OpenAI. A `decisions` backend
-    /// likewise reads `OPENROUTER_API_KEY` or `GEMINI_API_KEY` only at that
-    /// API's own endpoint.
+    /// Default env var for this kind at `base_url` (`OPENAI_API_KEY` only for api.openai.com).
     pub fn standard_env_var(&self, base_url: Option<&str>) -> Option<&'static str> {
         match self {
             Self::Anthropic => Some("ANTHROPIC_API_KEY"),
@@ -158,24 +107,12 @@ impl BackendKind {
         }
     }
 
-    /// Does this kind require a `base_url`?
-    ///
-    /// `openai` means "some OpenAI-compatible server", `alibaba` means the
-    /// Token Plan or one workspace (different hosts, different keys), and
-    /// `council` means a council v2 server, and `decisions` means one
-    /// Decisions endpoint. Each needs the endpoint in
-    /// `base_url`, because which server is exactly the information
-    /// `base_url` carries. Anthropic accepts one
-    /// as a gateway override; DeepSeek's endpoint is fixed, so a `base_url`
-    /// there is accepted-and-ignored rather than silently changing where a
-    /// key goes.
+    /// Whether this kind requires an explicit `base_url`.
     pub fn requires_base_url(&self) -> bool {
         matches!(self, Self::OpenAi | Self::Alibaba | Self::Council | Self::Decisions)
     }
 }
 
-/// The standard "unknown kind" message, shared by every write surface so an
-/// operator sees the same wording wherever the typo is caught.
 pub fn unknown_backend_kind_message(name: &str) -> String {
     format!(
         "unknown backend kind '{name}' (supported: {})",
@@ -183,95 +120,47 @@ pub fn unknown_backend_kind_message(name: &str) -> String {
     )
 }
 
-// ---------------------------------------------------------------------------
-// ModelInfo
-// ---------------------------------------------------------------------------
-
 /// Per-model metadata for one backend, keyed by model id.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct ModelInfo {
-    /// Total context window (input + output) in tokens, if known.
-    ///
-    /// `None` means "not configured" — this is NOT a default. Computing a
-    /// percentage against a fabricated denominator is exactly the kind of
-    /// silent-wrong-answer this project rejects; callers must render an
-    /// explicit "unknown" instead. The write path refuses a non-positive
-    /// value outright (`kernel_db::set_backend_model`), so a stored `Some(0)`
-    /// cannot happen.
+    /// Total context window in tokens (`None` when unconfigured; never defaulted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
 
-    /// Sparse provider-specific fields as JSON (vision pins, effort-ladder
-    /// notes). Opaque here — stored and handed on, never interpreted by the
-    /// registry.
+    /// Opaque provider-specific JSON metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<String>,
 
-    /// This model's own tunables on this backend. A binding copies one into
-    /// each slot that leaves the parameter unset, when the binding is written.
+    /// Default tunables copied into slots that leave a parameter unset.
     #[serde(default)]
     pub tunables: SlotTunables,
 }
 
-// ---------------------------------------------------------------------------
-// BackendConfig
-// ---------------------------------------------------------------------------
-
-/// One configured LLM endpoint, resolved from a `backends` row plus its
-/// `backend_models` rows.
+/// Configured LLM endpoint resolved from `backends` and `backend_models`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackendConfig {
-    /// Free-form unique handle — the name you type at `--model <name>/<model>`
-    /// and the key this backend occupies in the registry.
+    /// Unique registry handle (`--model <name>/<model>`).
     pub name: String,
-
-    /// Which client speaks for it.
     pub kind: BackendKind,
-
-    /// Endpoint override. Required for [`BackendKind::OpenAi`],
-    /// [`BackendKind::Alibaba`], [`BackendKind::Council`] and
-    /// [`BackendKind::Decisions`], optional for Anthropic (a gateway), ignored for
-    /// DeepSeek.
+    /// Endpoint URL (required for OpenAi/Alibaba/Council/Decisions, optional for Anthropic, ignored for DeepSeek).
     pub base_url: Option<String>,
-
-    /// Environment variable NAME holding the API key. Never the key itself.
+    /// Env-var name holding the API key.
     pub api_key_env: Option<String>,
-
-    /// Path to a file whose trimmed contents are the API key (e.g.
-    /// `~/.deepseek-key`). Lets the kernel read credentials without them
-    /// living in its process environment. `~` is expanded.
+    /// Key file path (`~` expanded, trimmed contents).
     pub api_key_file: Option<String>,
-
-    /// Register even with no resolvable key, using a placeholder. For gateways
-    /// where auth is network identity rather than a bearer token — the header
-    /// still gets sent (some servers require it present) but its value is
-    /// never checked downstream.
+    /// Allow registration with a placeholder key (for network-auth gateways).
     pub key_optional: bool,
-
-    /// Per-request timeout: the HTTP client's bound and the stream's total
-    /// wall-clock cap for this backend. `None` takes the kernel-wide
-    /// `TimeoutPolicy::llm_request_timeout` for the stream and
-    /// `DEFAULT_REQUEST_TIMEOUT_SECS` for the client.
+    /// Per-request HTTP and total stream timeout (`None` uses `TimeoutPolicy::llm_request_timeout`).
     pub request_timeout_secs: Option<u64>,
-
-    /// Per-chunk idle timeout for this backend's streams: how long a stream
-    /// may deliver nothing before the kernel gives up on it. `None` takes
-    /// the kernel-wide `TimeoutPolicy::llm_idle_timeout`.
+    /// Per-chunk idle timeout (`None` uses `TimeoutPolicy::llm_idle_timeout`).
     pub idle_timeout_secs: Option<u64>,
-
-    /// The most requests in flight at this backend's endpoint (its base URL's
-    /// origin). Backends that share an endpoint take the smallest limit.
-    /// `None` is unlimited. See `llm::endpoint`.
+    /// Max concurrent requests at this endpoint's origin (`None` = unlimited). See `llm::endpoint`.
     pub max_concurrent: Option<u32>,
-
-    /// Per-model metadata keyed by model id. Absent entries — and entries
-    /// present with no `context_window` — both resolve to `None` via
-    /// [`Self::context_window`], never a guessed default.
+    /// Per-model metadata keyed by model id.
     pub models: HashMap<String, ModelInfo>,
 }
 
 impl BackendConfig {
-    /// A minimal backend: name + kind, everything else unset.
     pub fn new(name: impl Into<String>, kind: BackendKind) -> Self {
         Self {
             name: name.into(),
@@ -287,59 +176,37 @@ impl BackendConfig {
         }
     }
 
-    /// Builder: environment variable name for the API key.
     pub fn with_api_key_env(mut self, env_var: impl Into<String>) -> Self {
         self.api_key_env = Some(env_var.into());
         self
     }
 
-    /// Builder: key file path (trimmed contents). `~` is expanded.
     pub fn with_api_key_file(mut self, path: impl Into<String>) -> Self {
         self.api_key_file = Some(path.into());
         self
     }
 
-    /// Builder: endpoint override.
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
         self.base_url = Some(url.into());
         self
     }
 
-    /// Builder: allow registration without a resolvable API key.
     pub fn with_key_optional(mut self, key_optional: bool) -> Self {
         self.key_optional = key_optional;
         self
     }
 
-    /// Configured context window for one of this backend's models, or `None`
-    /// when not configured.
-    ///
-    /// Never guesses: a model absent from `models`, and a model present but
-    /// with `context_window: None`, both resolve to `None`. Callers (e.g.
-    /// `kj models`) must render that as an explicit "unknown" — never
-    /// substitute a default, because a fabricated denominator produces a
-    /// confidently wrong percentage.
+    /// Configured context window for `model` (`None` when unset).
     pub fn context_window(&self, model: &str) -> Option<u64> {
         self.models.get(model)?.context_window
     }
 
-    /// This model's own tunables, or `None` when the backend has no row for it.
     pub fn model_tunables(&self, model: &str) -> Option<&SlotTunables> {
         self.models.get(model).map(|m| &m.tunables)
     }
 
-    /// Resolve the API key, trying sources in order (first hit wins):
-    ///
-    /// 1. `api_key_file` — trimmed file contents (`~` expanded). A configured
-    ///    but unreadable file warns and falls through (not a silent vanish).
-    /// 2. environment variable — the explicit `api_key_env` if set, otherwise
-    ///    the kind's standard var for this base URL
-    ///    ([`BackendKind::standard_env_var`]).
-    ///
-    /// There is deliberately no third source: config holds no key material.
-    ///
-    /// Returns `None` when no source yields a key; the registry skips such a
-    /// backend with a warning (it only hard-fails on the *default* backend).
+    /// Resolve API key: `api_key_file` first (warns and falls through if unreadable),
+    /// then explicit `api_key_env` or the kind's `standard_env_var`.
     pub fn resolve_api_key(&self) -> Option<String> {
         if let Some(path) = &self.api_key_file {
             match read_secret_file(path) {
@@ -353,9 +220,7 @@ impl BackendConfig {
             }
         }
 
-        // An explicit-but-unset var does not fall back to the standard var —
-        // naming a variable is a statement about where the key lives, and
-        // quietly reading a different one would hide the mistake.
+        // An explicit-but-unset env var does not fall back to the kind's standard var.
         let env_var = match &self.api_key_env {
             Some(name) => name.as_str(),
             None => self.kind.standard_env_var(self.base_url.as_deref())?,
@@ -363,8 +228,7 @@ impl BackendConfig {
         std::env::var(env_var).ok()
     }
 
-    /// Write-time structural validation, shared by every surface that stores a
-    /// backend (`kj backend set`, the factory floor). Loud, never a fixup.
+    /// Write-time structural validation.
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty() {
             return Err("backend name must not be empty".to_string());
@@ -439,30 +303,15 @@ impl BackendConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Aliases, tunables, slots
-// ---------------------------------------------------------------------------
-
 /// A model alias maps a short name to a specific backend + model.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelAlias {
-    /// Backend NAME (not id) — the registry key.
+    /// Backend name (registry key).
     pub backend: String,
     pub model: String,
 }
 
-/// The request parameters of a model: a `backend_models` row's, a
-/// character slot's, or a binding slot's.
-///
-/// `None` means the request omits the parameter, which is a real answer, not
-/// a missing one: kaijutsu supplies no value of its own.
-///
-/// `stream::apply_tunables` copies the resolved values onto a `BuildOpts`,
-/// and each provider's `build()` maps them to its wire (Claude:
-/// `thinking_style`/`thinking_budget`/`effort` → `thinking`, with
-/// temperature/top_p dropped whenever thinking ends up on; DeepSeek/OpenAI:
-/// `effort` → `reasoning_effort` or a structural disable; Alibaba: the
-/// model's own thinking control).
+/// Request parameters for a model/character/binding slot (`None` = omitted on wire).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SlotTunables {
     /// Maximum RESPONSE tokens. Not the context window — a different number.
@@ -522,17 +371,12 @@ mod tests {
 
     #[test]
     fn context_window_is_none_for_an_unlisted_model() {
-        // A model absent from `models` entirely is unknown, not zero and
-        // not some backend-wide default.
         let config = BackendConfig::new("anthropic", BackendKind::Anthropic);
         assert_eq!(config.context_window("claude-opus-4-8"), None);
     }
 
     #[test]
     fn context_window_is_none_when_entry_present_but_unset() {
-        // A model that IS listed (e.g. for future metadata) but never had
-        // context_window configured must still resolve to None, not 0 or a
-        // guessed number — the entry existing is not itself a signal.
         let mut config = BackendConfig::new("anthropic", BackendKind::Anthropic);
         config
             .models
@@ -570,12 +414,6 @@ mod tests {
         assert!(BackendConfig::new("deepseek", BackendKind::DeepSeek).validate().is_ok());
     }
 
-    /// A `chatgpt` backend signs in instead of carrying a key, and its
-    /// tokens go only to api.openai.com: it takes no key source and no
-    /// `base_url`, and its name must also name a credentials file.
-    ///
-    /// Falsified by a `chatgpt` row that validates with a key source or a
-    /// URL, or by one that reads `OPENAI_API_KEY`.
     #[test]
     fn chatgpt_kind_signs_in_and_names_no_endpoint() {
         assert_eq!(BackendKind::parse("chatgpt"), Ok(BackendKind::ChatGpt));
@@ -594,12 +432,6 @@ mod tests {
         }
     }
 
-    /// A `decisions` backend names its full Decisions endpoint, whose path
-    /// says which API it speaks, reads that API's key by default, and sends
-    /// no output limit.
-    ///
-    /// Falsified by a `decisions` row that validates with no URL or with a
-    /// chat-completions URL, or that reads another API's key.
     #[test]
     fn decisions_kind_names_its_endpoint_and_reads_that_apis_key() {
         use crate::llm::decisions::{GEMINI_DECISIONS_URL, OPENROUTER_DECISIONS_URL};
@@ -624,12 +456,6 @@ mod tests {
         assert!(BackendKind::Council.runs_chat_turns());
     }
 
-    /// An `alibaba` backend names its endpoint, because the Token Plan and a
-    /// workspace are different hosts with different keys, and it reads
-    /// `ALIBABA_API_KEY` wherever it points, never `OPENAI_API_KEY`.
-    ///
-    /// Falsified by an `alibaba` row that validates with no URL, or by a
-    /// default that reads another provider's key.
     #[test]
     fn alibaba_kind_needs_a_base_url_and_reads_its_own_key() {
         assert_eq!(BackendKind::parse("alibaba"), Ok(BackendKind::Alibaba));
@@ -674,12 +500,6 @@ mod tests {
         }
     }
 
-    /// An `openai`-kind backend reads `OPENAI_API_KEY` by default only when
-    /// it points at api.openai.com. Any other OpenAI-compatible server (a
-    /// local one, a gateway, another provider) names its own key source, so
-    /// an OpenAI key is never sent to a host that is not OpenAI.
-    ///
-    /// Falsified by a default that sends the OpenAI key to any base URL.
     #[test]
     fn openai_kind_reads_the_openai_key_only_for_api_openai_com() {
         let kind = BackendKind::OpenAi;

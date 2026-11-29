@@ -1,19 +1,6 @@
 //! Translate kaijutsu's [`Message`] / [`ContentBlock`] into Anthropic's
-//! native [`MessagesRequest`] shape.
-//!
-//! Per the Phase 0 contract: this is an explicit function, *not* a `From`
-//! impl. The translation is lossy in one direction only (kaijutsu →
-//! Anthropic — we never come back), and provider-specific knobs
-//! (`cache_control`, `thinking`) get applied here from [`BuildOpts`]
-//! rather than threaded through a uniform interface.
-//!
-//! Cache breakpoint policy: all three [`CacheTarget`] variants are honored
-//! with their per-breakpoint [`CacheTtl`]. Breakpoints are applied in
-//! declaration order, deduped (`Tools` and `System` each land at most
-//! once; `MessageIndex` dedupes by index). Anthropic's 4-breakpoint cap
-//! is enforced here — drops are logged via `tracing::warn!` with the
-//! offending target so populators (rc scripts, drift-router) have a
-//! debuggable signal when they over-spec.
+//! [`MessagesRequest`], enforcing the 4-breakpoint `cache_control` cap and
+//! mapping [`BuildOpts`] knobs.
 
 use std::collections::HashSet;
 
@@ -174,23 +161,7 @@ fn plan_cache(breakpoints: &[CacheTarget]) -> CachePlan {
     plan
 }
 
-/// Construct an Anthropic [`MessagesRequest`] from kaijutsu inputs.
-///
-/// `dialect` says which server receives the request: reasoning another
-/// provider produced, or a redacted block for a server that cannot take one,
-/// is dropped here with a warning. A message with nothing left to send is an
-/// [`LlmError::InvalidRequest`]: the API rejects an empty message, and a
-/// skipped one would change the conversation's turns without a trace.
-///
-/// `streaming` selects between the SSE form (`stream: Some(true)`) and
-/// the non-streaming form (omitted). `temperature`/`top_p` flow straight
-/// from `opts` here; all other knobs come from `opts` too.
-///
-/// Thinking is *not* decided here — `build_request` leaves it `None` and
-/// [`apply_thinking`] (called by [`super::Client::stream`]) resolves
-/// `opts`'s `thinking_style`/`thinking_budget`/`effort` cascade, then strips
-/// `temperature`/`top_p` from the body when thinking ends up on. A one-shot
-/// prompt streams too, with thinking off (`super::Client::one_shot_opts`).
+/// Construct an Anthropic [`MessagesRequest`] (`apply_thinking` resolves thinking afterward).
 pub fn build_request(
     opts: &BuildOpts,
     messages: &[Message],
@@ -268,34 +239,8 @@ fn auto_tail_cache(plan: &CachePlan, messages: usize, dialect: Dialect) -> Optio
         .then(CacheControl::ephemeral)
 }
 
-/// Resolve `opts`'s thinking tunables (`thinking_style` / `thinking_budget` /
-/// `effort`) into the `thinking` config for a stream request.
-///
-/// - `None` / `"auto"`: the model-gated default
-///   ([`Thinking::default_for_model`]) — unchanged prior behavior. `effort`
-///   rides along on `output_config` when the default resolves to the
-///   adaptive tier; it has nowhere to land when the model doesn't support
-///   thinking at all (pre-4.6 / haiku), so it's dropped with a warning.
-/// - `"adaptive"`: force the adaptive tier regardless of the model-gated
-///   default, with `effort` on `output_config` when set.
-/// - `"budget"`: force the legacy `Enabled { budget_tokens }` shape.
-///   `thinking_budget` MUST be set and `max_tokens` MUST exceed it —
-///   Anthropic 400s on a missing/inverted pair, and we refuse earlier here
-///   with a message naming the model, rather than let the round-trip fail
-///   downstream. `effort` has no field on this tier — it's INERT
-///   (warned, never silently dropped).
-/// - `"off"`: send `thinking: {"type": "disabled"}`. A model that thinks on
-///   every request ([`Thinking::is_always_on`]) rejects it, and a model that
-///   takes it only at effort high or below
-///   ([`Thinking::disables_only_at_high_effort`]) rejects it beside effort
-///   `xhigh` or `max`, so the request fails here with
-///   [`LlmError::InvalidRequest`] naming the model.
-/// - Anything else: refused — the closed set is `auto`/`adaptive`/`budget`/`off`.
-///
-/// Every branch that can't apply an explicitly-set `effort` or
-/// `thinking_budget` emits a `tracing::warn!` naming the model and the
-/// dropped knob. Unset knobs never warn — only an explicit, dropped
-/// configuration is loud.
+/// Resolve `thinking_style` (`auto` | `adaptive` | `budget` | `off`), `thinking_budget`, and `effort`.
+/// Warns on explicit inert knobs; refuses invalid combinations with [`LlmError::InvalidRequest`].
 pub fn resolve_thinking(opts: &BuildOpts, dialect: Dialect) -> Result<Option<Thinking>, LlmError> {
     if dialect == Dialect::DeepSeek {
         return resolve_thinking_deepseek(opts);
@@ -730,10 +675,6 @@ fn build_reasoning(text: &str, signature: Option<&str>, dialect: Dialect) -> Opt
         signature: Some(signature.to_string()),
     })
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -1176,10 +1117,6 @@ mod tests {
         assert!(req.system.is_none(), "empty system must skip-serialize");
     }
 
-    // ------------------------------------------------------------------
-    // Top-level automatic caching (the conversation tail)
-    // ------------------------------------------------------------------
-
     fn tools_and_system(o: BuildOpts) -> BuildOpts {
         let mut o = o.with_system("sys").with_tools(vec![tool("t")]);
         o.cache_breakpoints = vec![
@@ -1242,11 +1179,9 @@ mod tests {
         assert!(build_request(&o, &msgs, true).cache_control.is_none());
     }
 
+    // ==================================================================
     #[test]
     fn no_breakpoints_means_zero_cache_control_on_anything() {
-        // Default Phase 2 behavior: carrier is empty, no cache_control
-        // anywhere in the request. This is the test that catches a
-        // regression where someone defaults cache_breakpoints to non-empty.
         let o = opts("claude-haiku-4-5")
             .with_system("sys")
             .with_tools(vec![ToolDefinition {
@@ -1262,13 +1197,7 @@ mod tests {
         }
     }
 
-    // ------------------------------------------------------------------
-    // MessageIndex breakpoint tests
-    // ------------------------------------------------------------------
-
     /// Pull `cache_control` off the last block of the message at `idx`.
-    /// Panics on shape mismatch — tests want to be loud when assumptions
-    /// don't hold.
     fn last_block_cc(req: &MessagesRequest, idx: usize) -> Option<CacheControl> {
         let msg = req
             .messages
@@ -1478,15 +1407,8 @@ mod tests {
         assert_eq!(last_block_cc(&req, 0), Some(CacheControl::extended()));
     }
 
-    // ------------------------------------------------------------------
-    // Combination + cap + dedupe tests
-    // ------------------------------------------------------------------
-
     #[test]
     fn cache_breakpoints_combined_tools_system_message_with_mixed_ttls() {
-        // The fork-time case the doc cares about: extended TTL on the
-        // stable bits (tools, system, fork point) so the 1h cache covers
-        // multiple follow-up calls on the child.
         let mut o = opts("claude-haiku-4-5")
             .with_system("sys")
             .with_tools(vec![tool("t1"), tool("t2")]);
@@ -1598,10 +1520,6 @@ mod tests {
         let req = build_request(&o, &[Message::user("hi")], false);
         assert!(req.tools.is_empty());
     }
-
-    // ------------------------------------------------------------------
-    // resolve_thinking / apply_thinking (Track B tunables plumbing)
-    // ------------------------------------------------------------------
 
     mod thinking_tunables {
         use super::*;

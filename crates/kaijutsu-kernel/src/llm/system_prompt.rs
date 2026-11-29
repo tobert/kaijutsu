@@ -97,33 +97,7 @@ impl SituationalContext {
     }
 }
 
-/// Join rc-derived sections and append a structured situational addendum.
-///
-/// Layout (only sections with data appear):
-/// ```text
-/// {rc_section_1}
-///
-/// {rc_section_2}
-///
-/// <situation>
-///   <context id="…" label="…" state="live"/>
-///   <model provider="anthropic" name="claude-haiku-4-5"/>
-///   <performer id="…" name="coder"/>
-///   <senpai id="01a2b3c4" context="lead" character="lead"/>
-/// </situation>
-/// ```
-///
-/// Tool names are not listed: the request's tools array already carries
-/// every tool, with its description.
-///
-/// `rc_sections` carries the content of `(Role::System, BlockKind::Text)`
-/// blocks the rc create/fork lifecycle has dropped into the conversation
-/// — the complete instruction body the context chose. Extract them with
-/// `extract_system_prompt_sections`.
-///
-/// XML-ish situation block so parsers in the model's prompt-engineering
-/// can latch on; flat enough to read at a glance. Newlines are deliberate
-/// — providers split long single-line preambles awkwardly.
+/// Join `rc_sections` (`(Role::System, BlockKind::Text)` blocks) and append a `<situation>` XML block.
 pub fn build_system_prompt(situational: &SituationalContext, rc_sections: &[String]) -> String {
     if situational.is_empty() && rc_sections.is_empty() {
         return String::new();

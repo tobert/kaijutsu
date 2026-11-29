@@ -1,11 +1,8 @@
 //! Model streaming and the tool-call loop.
 //!
-//! Resolve a turn's identity, provider, tools, and instructions, then stream
-//! provider events into blocks and dispatch tool calls through the broker.
+//! Resolves a turn's identity, provider, tools, and instructions, then streams
+//! provider events into blocks and dispatches tool calls through the broker.
 //! Interactive and headless callers share `spawn_llm_for_prompt`.
-//! Conversation locks and interrupts belong to the kernel's `TurnState`;
-//! the kernel worker owns accepted tasks and joins them during shutdown.
-//! See `docs/kaish-integration.md`.
 
 #[cfg(test)]
 use std::collections::HashMap;
@@ -107,33 +104,12 @@ fn insert_pre_stream_error_block(
     }
 }
 
-/// Fraction of a model's context window at which the pre-flight size
-/// estimate (`crate::estimate_tokens`) triggers a visible warning.
-/// 0.9, not 1.0: the estimator's bytes/4 conversion undercounts code-heavy
-/// text (real BPE tokenizers run denser on structured content than plain
-/// prose), and a non-blocking warning is most useful *before* the provider's
-/// own hard rejection fires — so this fires with headroom, not at the edge.
+/// Fraction of the context window that triggers an advisory warning (0.9 leaves headroom
+/// because bytes/4 undercounts code-heavy text).
 const CONTEXT_WARNING_THRESHOLD: f64 = 0.9;
 
-/// Pre-flight, non-blocking size check: warn — never refuse or trim — when a
-/// turn's *estimated* size is at or above `CONTEXT_WARNING_THRESHOLD` of the
-/// resolved model's context window.
-///
-/// This is a WARN-AND-SEND path, not a correctness gate. Auto-compaction was
-/// deliberately removed from kaijutsu and the kernel never silently refuses
-/// or trims a turn on this model's behalf; the provider's own overflow
-/// rejection remains the hard backstop. `window` is `None` when the model's
-/// context window is unknown (the binding's slot holds none) — in that case there is nothing honest to compare against, so
-/// no check runs at all. Never fabricate a denominator (same house rule as
-/// `context_used_pct`, kernel_db.rs:360).
-///
-/// Emits **unconditionally** per over-threshold turn — a growing
-/// conversation will warn again on every subsequent turn, with no
-/// once-per-context latch. That's a deliberate, noted simplification: a
-/// latch would need to track "have we warned since the last exclude/fork",
-/// state this advisory path doesn't otherwise carry. `kj context info`
-/// remains the quiet, on-demand gauge for anyone who wants a single check
-/// instead of a running warning.
+/// Warn-and-send size check when estimated tokens reach `CONTEXT_WARNING_THRESHOLD` of `window`.
+/// Skips silently when `window` is `None` (no fabricated denominator) and never blocks or trims.
 fn warn_if_near_context_window(
     documents: &SharedBlockStore,
     context_id: ContextId,
@@ -144,8 +120,6 @@ fn warn_if_near_context_window(
     window: Option<u64>,
 ) {
     let Some(window) = window else {
-        // Unknown window: nothing to compare against. Never invent a
-        // fabricated denominator just to produce a number.
         return;
     };
     let estimate = crate::estimate_tokens(messages);
@@ -154,8 +128,6 @@ fn warn_if_near_context_window(
         return;
     }
     let pct = if window == 0 {
-        // A configured window of 0 is a config error, not a real model —
-        // still never panic this advisory path over a division by zero.
         100.0
     } else {
         (estimate as f64 / window as f64) * 100.0
@@ -170,12 +142,7 @@ fn warn_if_near_context_window(
     );
     tracing::warn!("{detail}");
 
-    // Telemetry-only insert: unlike the loud-failure paths elsewhere in this
-    // file, a failed Trace insert here must never fail or stall the turn —
-    // the `tracing::warn!` above already surfaced the warning operator-side, and
-    // this is a WARN-AND-SEND path by design, exempt from the fail-loudly-
-    // and-stop pattern that governs the hydration/provider-resolution/tool
-    // failures above. The in-conversation copy is best-effort.
+    // Best-effort advisory trace block; must not fail or stall the turn.
     if let Err(e) = documents.insert_block_as(
         context_id,
         None,
@@ -191,14 +158,8 @@ fn warn_if_near_context_window(
     }
 }
 
-/// Say what a request that does not extend the previous one costs: where it
-/// first differs, the estimated tokens a prompt cache cannot read from there,
-/// and the thinking blocks after it that a provider binding thinking to the
-/// conversation drops (Anthropic drops them under `drop_block`).
-///
-/// A windowed context diverges every turn by design, so its cost is logged,
-/// not written into the conversation. Everywhere else a `Trace` block lands
-/// after the turn's input, best effort, like the context-size warning.
+/// Report cache-read and thinking-drop cost when a request does not extend the previous one.
+/// Windowed contexts log only; others emit a best-effort `Trace` block.
 fn report_divergence(
     documents: &SharedBlockStore,
     context_id: ContextId,
@@ -238,21 +199,7 @@ fn report_divergence(
     }
 }
 
-/// Whether this turn takes input submitted while it runs. A stopping turn
-/// does not, nor does one a beat waits on: its caller budgeted one piece of
-/// work, and the input starts the next turn instead.
-/// Tail of the "LLM stream completed" log line carrying provider cache
-/// counts. Empty without an extra, so such lines keep their old shape.
-///
-/// Anthropic's `tokens_in` excludes cache traffic, so its counts are logged as
-/// `cache_read`/`cache_write` and a reader adds them to `tokens_in`.
-/// OpenAI-compatible providers (DeepSeek) count the hit inside `tokens_in`, so
-/// theirs are logged as `cache_hit`/`cache_miss`, which a reader must not add.
-/// Alibaba's `cache_write`, logged when nonzero, is inside `tokens_in` too.
-/// A council server's `kept` (held prefix) and `fed` are inside `tokens_in` too.
-/// The provider's counts for one call, as reported. Cache reads and writes
-/// come from the provider-specific extra; nothing is added or subtracted
-/// (see [`crate::RawUsage`]).
+/// Raw usage counts as reported by the provider (see [`crate::RawUsage`]).
 fn raw_usage(
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
@@ -333,12 +280,7 @@ enum Delivery {
     Instruction,
 }
 
-/// Deliver input that arrived while this turn runs (`docs/conversation-session.md`,
-/// "Input during a turn"). Appends the unseen blocks after the turn's write
-/// point as hydration renders them and moves the write point past them so
-/// the turn's next blocks follow. Adds the blocks the next request carries to
-/// `carried`; the loop settles them once that inference completes. `point`
-/// says which input triggers delivery. Returns whether any message was added.
+/// Deliver input that arrived mid-turn after `write_point`, updating `write_point` and `carried`.
 #[allow(clippy::too_many_arguments)]
 async fn deliver_live_input(
     kernel: &Kernel,
@@ -445,42 +387,20 @@ async fn wake_undelivered_input(
     panicked
 }
 
-/// Hydrate the live conversation session for one turn.
-///
-/// Catches the `mailbox` up against the current block log and returns the
-/// wire-history snapshot the LLM should see. On a block-read failure this does
-/// **not** fall back to a partial/empty session — that would silently hand the
-/// model an amnesiac request (no-silent-fallbacks directive). Instead it
-/// surfaces a `BlockKind::Error` block anchored at the user's message and
-/// returns `Err(())`, which the caller turns into an early return so the turn
-/// fails loudly with operator-visible feedback.
-///
-/// `block_snapshots` only fails with `DocumentNotFound`, which means the
-/// context's document is genuinely gone (e.g. evicted/deleted in the async
-/// window between the user-block insert and this task running). In that case
-/// the error-block insert below will itself fail (no document to anchor in);
-/// we log that loudly and still fail the turn — never proceed to the LLM.
+/// Hydrate the conversation for one turn; fails the turn with an Error block on read failure.
 fn hydrate_messages(
     documents: &SharedBlockStore,
     context_id: ContextId,
     after_block_id: &mut kaijutsu_types::BlockId,
     mailbox: &mut crate::ConversationMailbox,
-    // The hydration window policy `(marker, window)`, or `None` to hydrate the
-    // whole history (the default; every non-musician context). When set, the
-    // turn hydrates only `[0, marker] ∪ last-window` — the cost guard for
-    // endless musician logs (design: docs/chameleon.md).
+    // `(marker, window)` bounds hydration to `[0, marker] ∪ last-window`; `None` hydrates all.
     policy: Option<(kaijutsu_types::BlockId, u32)>,
 ) -> Result<Vec<LlmMessage>, ()> {
     let read = documents.block_snapshots(context_id);
     handle_hydration_outcome(documents, context_id, after_block_id, read, mailbox, policy)
 }
 
-/// Turn a block-log read into the wire-history snapshot, or fail the turn.
-///
-/// Split out from [`hydrate_messages`] so the failure branch is exercisable in
-/// tests with a real (present) document — `BlockStore::block_snapshots` itself
-/// can only fail with `DocumentNotFound`, which would also make the error-block
-/// anchor unreachable, so the read result is injected here.
+/// Separate from [`hydrate_messages`] so tests can inject a read error with a live document.
 fn handle_hydration_outcome(
     documents: &SharedBlockStore,
     context_id: ContextId,
@@ -492,11 +412,7 @@ fn handle_hydration_outcome(
     match read {
         Ok(blocks) => {
             let snapshot = match policy {
-                // Windowed context: rebuild `[0, marker] ∪ last-window` each turn
-                // (a sliding tail can drop a block, which the append-only
-                // catch_up can't express). Applies on cold start too — this is
-                // the same path a restart re-hydrates through, so the marker
-                // bounds cold-start hydration as well as steady state.
+                // Windowed contexts rebuild `[0, marker] ∪ last-window` each turn.
                 Some((marker, window)) => {
                     mailbox.rehydrate_windowed(&blocks, marker, window as usize);
                     let snapshot = mailbox.snapshot();
@@ -538,10 +454,6 @@ fn handle_hydration_outcome(
             Ok(snapshot)
         }
         Err(e) => {
-            // Hydration failed. Do NOT fall back to the mailbox snapshot +
-            // appended user message — an empty/stale session means the model
-            // sees no history and responds out of nowhere. Surface the failure
-            // and fail the turn.
             tracing::error!(
                 "Hydration failed for context {}: {} — failing the turn loudly",
                 context_id,
@@ -574,21 +486,10 @@ async fn build_tool_definitions(
         .collect())
 }
 
-/// The surface a rotation signoff inference offers: `done`, from
-/// `builtin.turn`, whether or not the context's loadout grants that instance.
-///
-/// `*` does not cover `builtin.turn`, so a seat whose rc never opted in (a
-/// senpai's binding script, for one) has no `done` on its ordinary surface.
-/// A context on its way out still gets one call that offers it: the signoff is
-/// how it says how it ended, and a truncated turn says nothing
-/// (`docs/contexts.md`, "Rotation, handoffs, and archive").
+/// Rotation signoff surface (`done` from `builtin.turn`), offered even when
+/// the context's loadout omits `builtin.turn` (see `docs/contexts.md`).
 pub(crate) struct SignoffSurface {
-    /// The `done` definition `builtin.turn` advertises for this context.
     pub done: ToolDefinition,
-    /// The registered `builtin.turn` server the signoff answers `done` from.
-    /// The surface is the rotation's, not the context's loadout, so a loadout
-    /// that omits `builtin.turn` — or another server that happens to offer a
-    /// `done` — cannot intercept the call.
     pub server: Arc<dyn crate::mcp::McpServerLike>,
 }
 
@@ -1003,10 +904,7 @@ const MAX_DONE_NUDGES: u32 = 2;
 
 pub(crate) use crate::llm::hydrate::{InstructionForm, SYSTEM_MESSAGES_TOOL, system_messages_result};
 
-/// The form for contexts offered `done`. `builtin.turn` offers
-/// `get_system_messages` only in the `SystemMessagesTool` form, which reads
-/// best on Gemma 4 over mkviolet; see `docs/conversation-session.md`,
-/// "Kernel instructions".
+/// Kernel instruction form for contexts offered `done`.
 pub(crate) const INSTRUCTION_FORM: InstructionForm = InstructionForm::SystemMessagesTool;
 
 /// Advance `anchor` past any non-history-eligible, non-draft blocks (such as
@@ -1147,13 +1045,7 @@ impl CeilingStop {
     }
 }
 
-/// Reasoning entries a provider may receive back: those carrying a continuity
-/// signature, whatever their text. This is the hydrator's rule
-/// (`llm/hydrate.rs`), applied to the live loop so one turn serializes the
-/// same way live and rehydrated. An unsigned block is dropped — Anthropic
-/// refuses one echoed back without its signature, and the next hydration
-/// would not replay it either. A signed block with no text is thinking the
-/// API withheld or omitted; its signature still has to go back.
+/// Replayable reasoning blocks (those carrying a continuity signature, matching `llm/hydrate.rs`).
 fn replayable_reasoning(
     reasoning: Vec<(String, Option<String>)>,
 ) -> Vec<(String, Option<String>)> {
@@ -1163,17 +1055,8 @@ fn replayable_reasoning(
         .collect()
 }
 
-/// The assistant message replayed when a turn continues after a response
-/// with no tool call (an output-ceiling continuation, or input delivered after
-/// the final inference), or `None` when the response cannot stand as one.
-///
-/// A replayed assistant message needs text. Reasoning alone is not an
-/// assistant turn — the API requires accompanying text or a tool call, and
-/// `llm/hydrate.rs` (`flush_assistant`) drops that shape, which is the common
-/// truncation: the whole ceiling goes to reasoning before any text arrives.
-/// The notice then follows the previous message instead. The shape matches
-/// `flush_assistant` too: plain text when no reasoning survives, blocks
-/// otherwise.
+/// Assistant message replayed when continuing after a no-tool response, or `None` if text is empty
+/// (providers reject reasoning-only turns without text or tool calls, matching `flush_assistant`).
 fn replayed_assistant(
     reasoning: Vec<(String, Option<String>)>,
     text: &str,
@@ -2534,16 +2417,8 @@ fn held_result(documents: &SharedBlockStore, context_id: ContextId, result: &kai
     }
 }
 
-/// The `llm.turn` span's usage fields, recorded exactly once per turn.
-///
-/// Each `Done` event replaces `last`; the record happens when the guard drops
-/// at turn exit, on every path out of `process_llm_stream`. Recording per
-/// call is wrong twice: `tracing_subscriber`'s fmt layer appends every
-/// `Span::record` to a span's formatted fields instead of replacing it, so
-/// every log line under the span grew by one usage block per iteration; and
-/// the span is one turn, so its usage is one gauge. The final call's numbers
-/// are the gauge `ContextUsageRow` keeps: each call resends the whole
-/// history, so a sum would multiply-count it.
+/// Records `llm.turn` span usage once at turn exit using the final call's snapshot
+/// (each call resends the growing history, so summing would multiply-count).
 #[must_use = "the record happens when the guard drops"]
 struct TurnUsageOnSpan {
     span: tracing::Span,
@@ -2670,45 +2545,10 @@ fn record_call_usage(
         });
 
 
-        // Context-usage gauge: persist a SNAPSHOT of this call's
-        // usage as "how full is this context right now" — NOT a
-        // running sum (see `ContextUsageRow` / the `context_usage`
-        // table doc comment). Every `Done` event overwrites the
-        // previous value: each provider call resends the ENTIRE
-        // growing conversation as input (the agentic loop below
-        // appends tool results and re-sends `messages` in full on
-        // every iteration), so the LAST `Done` event this turn
-        // produces already reflects the whole history — summing
-        // per-iteration `input_tokens` across a multi-tool-call
-        // turn would multiply-count the same resent history N
-        // times. Recorded before the cancel branch, same as
-        // telemetry above: a cancelled call still spent tokens and
-        // still tells us how full the context is.
-        //
-        // `total_input_tokens` normalizes a provider quirk:
-        // Anthropic's `input_tokens` EXCLUDES cache_read/
-        // cache_creation tokens (billed and reported separately
-        // even though they were part of what was sent), so the
-        // actual prompt size is input_tokens + cache_read +
-        // cache_creation. DeepSeek/OpenAI-compatible
-        // `prompt_tokens` already includes the cache hit/miss
-        // split (hit + miss == prompt_tokens — see
-        // `llm/openai/stream.rs` tests), so adding `cache_read`
-        // there would double-count.
-        // "The provider never told us" is NOT "the provider said
-        // zero" — and the write below is an unconditional upsert
-        // over the context's single row, so conflating the two
-        // DESTROYS a good snapshot. The OpenAI-compatible path
-        // only learns usage from a final chunk that never arrives
-        // if the stream is cancelled first (`llm/openai/stream.rs`
-        // yields `None` for both counts in that case), so a hard
-        // interrupt would otherwise overwrite a real "234k/1M"
-        // with "0" and leave the gauge quietly lying until the
-        // next completed call. Claude reports `input_tokens` at
-        // `message_start`, so a cancel there still carries real
-        // numbers and still records — which is the behavior we
-        // want and the reason this guard checks for the total
-        // absence of data rather than keying off cancellation.
+        // Context-usage gauge: snapshot of the latest call (input includes cache_read/write for
+        // Claude since Anthropic excludes them from input_tokens; OpenAI-compat already includes them).
+        // Skip upsert when both counts are `None` so an interrupted stream before usage arrives
+        // doesn't clobber the previous snapshot with zeros.
         if input_tokens.is_none() && output_tokens.is_none() {
             tracing::debug!(
                 "context usage not recorded for {context_id}: provider \
@@ -2719,13 +2559,7 @@ fn record_call_usage(
             let is_claude = matches!(extra, Some(UsageExtra::Claude(_)));
             let total_input_tokens = input_tokens.unwrap_or(0)
                 + if is_claude { cache_read + cache_write } else { 0 };
-            // The TTL actually applied to this request's cache
-            // breakpoints. Only Claude's `build()` (`llm/claude/
-            // build.rs`) turns `BuildOpts::cache_breakpoints` into
-            // a real `cache_control` on the wire — every other
-            // provider's `build()` ignores the carrier, so a
-            // breakpoint sitting unused in `build_opts` there
-            // would be a TTL claim the request never made.
+            // Only Claude turns `cache_breakpoints` into wire `cache_control`.
             let cache_ttl_secs = if is_claude {
                 longest_cache_ttl_secs(cache_breakpoints)
             } else {
@@ -2757,30 +2591,8 @@ fn record_call_usage(
     Ok(())
 }
 
-/// Process LLM streaming in a background task with agentic loop.
-///
-/// Handles all stream events, executes tools, and loops until the model signals
-/// completion or the context interrupt fires. Block events are broadcast via
-/// FlowBus (BlockStore emits BlockFlow events).
-///
-/// `after_block_id` is the starting point for block ordering — all streaming
-/// blocks will be inserted after this block (typically the user's message).
-///
-/// The span carries `llm.*` fields (matching the kernel's span namespace;
-/// metrics live under `gen_ai.*`). Usage fields are declared empty and
-/// recorded once at turn exit by [`TurnUsageOnSpan`], holding the final
-/// `Done` event's numbers, so token/cache/reasoning accounting lands on the
-/// trace, not just the metrics meter.
-///
-/// `turn.*` is the outcome namespace, recorded at the publish site: how the turn
-/// ended (`turn.stop_reason`) and who asked for it (`turn.origin`) — the same two
-/// facts the `TurnEvents` wire push carries, so a trace and a subscriber tell the
-/// same story. Turn/LLM spans are 100%-sampled (`docs/telemetry.md`), so these
-/// land on every turn.
-///
-/// A turn run with a `TurnProvenance` has a `turns` row (written by
-/// `spawn_admitted_turn`); the stream adds each call's spend to it and
-/// `process_llm_stream` closes it. A turn run without one has no row.
+/// Process LLM streaming and tool calls until completion or interrupt.
+/// `after_block_id` anchors ordering; `TurnUsageOnSpan` records final usage at turn exit.
 #[derive(Debug, Clone)]
 struct TurnProvenance {
     performer: crate::CharacterIdentity,
@@ -3215,32 +3027,10 @@ async fn run_llm_stream(
         cuts: 0,
     };
 
-    // The principal stamped on blocks this stream authors. Two provenance
-    // categories share the turn: PROVIDER-OUTPUT is content the LLM itself
-    // produced — the streamed Thinking and Text blocks and their appends,
-    // and a ToolCall block — and stamps `actor_principal` at its
-    // insert and at every append/edit that extends the same block.
-    // KERNEL-OUTPUT is everything the kernel itself authors about the turn —
-    // tool results, structured tool errors, the max-iterations halt,
-    // interrupt/quiesce/staging notices, warnings — and stamps
-    // `PrincipalId::system()` directly at each site, never this binding.
-    // The turn's performer is resolved before dispatch and also accompanies
-    // every tool call. A model change does not change this identity.
+    // Provider-output blocks stamp `actor_principal`; kernel-authored blocks stamp `PrincipalId::system()`.
     let actor_principal = tool_ctx.actor_id;
 
-    // Catch the mailbox up against the current block log — folds in
-    // any blocks that landed since the last turn (the user prompt
-    // that triggered this call, plus shell commands, MCP tool calls,
-    // drift, etc. from sibling writers). Blocks already folded in
-    // are skipped, so this is O(new blocks), not O(history).
-    // block_snapshots() reads from in-memory DashMap; sub-millisecond
-    // for typical conversations.
-    // Read the per-context hydration window policy. A read failure (DB error) or
-    // a corrupt stored policy (unparseable marker / bad window) is a LOUD failure,
-    // not a silent degrade: quietly hydrating full history would disable the cost
-    // guard on a context driving at tempo (unbounded spend) — a silent fallback on
-    // a safety mechanism. Fail the turn like any other hydration failure; an
-    // announced turn must still publish exactly one terminal event (§7).
+    // Fail loudly on hydration-policy read error so a windowed context cannot silently hydrate full history.
     let hydration_policy = match kernel_db.lock().get_hydration_policy(context_id) {
         Ok(p) => p,
         Err(e) => {
@@ -3282,16 +3072,8 @@ async fn run_llm_stream(
             });
         }
     };
-    // mailbox lock is held through the rest of the stream — same
-    // semantics as the previous MutexGuard<Vec<LlmMessage>>: only one
-    // prompt per context proceeds at a time (Fix D+E). `messages` is
-    // a local Vec — the agentic loop appends to it freely, but those
-    // appends don't write through to the mailbox. The next turn's
-    // catch_up picks up the assistant blocks via the block log.
-
-    // Resolve media blocks per the context's `image`, `audio`, and `video`
-    // slots (`docs/contexts.md`): matching slot -> native bytes, other slot ->
-    // cached shadow description (or marker), absent slot -> text marker.
+    // Holding the mailbox lock serializes turns per context; `messages` is a local working copy.
+    // Media slots (`docs/contexts.md`): matching -> native bytes, other -> shadow/marker, absent -> marker.
     let media_slots = match crate::model_resolution::turn_media_slots(&kernel_db.lock(), context_id) {
         Ok(mut slots) => {
             if slots.turn_model.is_none() {
@@ -3324,10 +3106,7 @@ async fn run_llm_stream(
         .await;
     }
 
-    // Pre-flight context-size warning (WARN AND SEND — never block the
-    // turn). Runs against the FINAL message list about to be sent, after CAS
-    // image resolution — the same `messages` the provider receives below.
-    // See `warn_if_near_context_window` for the design rationale.
+    // Pre-flight context-size warning (warn-and-send, after CAS media resolution).
     {
         warn_if_near_context_window(
             &documents,
@@ -3384,29 +3163,13 @@ async fn run_llm_stream(
     // Exact final model text for the turn event and any admitted score handoff.
     // A tool-only turn has no text output; consumers must not substitute the tail.
     let mut output_block_id: Option<kaijutsu_types::BlockId> = None;
-    // How this turn ends, as the structured reason the tail publishes on
-    // `TurnFlow::Completed`. Every `break` out of the agentic loop sets it
-    // first — a cancel, an iteration cap, and a token-ceiling truncation are
-    // three different endings, and reporting them as one (or as a bare error
-    // string, which is what a cancel used to be) is exactly the ambiguity the
-    // `TurnEvents` subscribers exist to escape. Genuine breakage still returns
-    // early with `TurnFlow::Failed` and never reaches the tail, so a turn
-    // publishes exactly one terminal event either way.
+    // Structured stop reason for `TurnFlow::Completed`; every loop `break` sets this.
     let mut stop_reason_out = TurnStopReason::EndTurn;
-    // Input blocks the next request carries, settled once that inference
-    // completes; a failed or cancelled inference leaves them pending.
+    // Input blocks carried into the next request, settled after that inference completes.
     let mut carried_input: Vec<kaijutsu_types::BlockId> = Vec::new();
-    // The rotation signoff's surface (`done`), built only when a rotation asks
-    // for one: an ordinary turn pays nothing for it.
     let mut signoff: Option<SignoffSurface> = None;
-    // Whether the next inference is the rotation signoff. A rotation started
-    // inside this turn asks for exactly one (`ContextInterruptState::
-    // request_signoff`); the turn offers only `done` for it and ends after it.
     let mut signoff_call = false;
 
-    // Continue until the model ends its turn or the turn is cancelled. There
-    // is no per-turn bound on tool rounds; see docs/issues.md, "Per-cast turn
-    // token budget".
     'agentic: loop {
         if interrupt.cancel.is_cancelled() {
             stop_reason_out = TurnStopReason::Cancelled { immediate: true };
@@ -3640,15 +3403,7 @@ async fn run_llm_stream(
         let mut tool_calls: Vec<PendingCall> = vec![];
         // Collect text output for conversation history
         let mut assistant_text = String::new();
-        // Collect thinking output for in-call continuity (A3), one
-        // `(text, signature)` entry **per** thinking block (ThinkingStart opens
-        // a new entry; deltas append to it; ThinkingEnd stamps its signature).
-        // Kept separate — never merged — because Anthropic verifies each
-        // `signature_delta` against its own block's text; a later turn echoes
-        // them back unmodified and in order. Reset per agentic-loop iteration so
-        // it holds *this* turn's reasoning. This is the same per-block shape the
-        // hydrator reconstructs from block history, so live and rehydrated turns
-        // serialize identically.
+        // Keep one `(text, signature)` entry per thinking block (Anthropic verifies signatures per block).
         let mut assistant_reasoning: Vec<(String, Option<String>)> = Vec::new();
         // The provider stopped this inference at the output ceiling. Set by
         // the terminal `Done`; read at the bottom of the loop, where the turn
@@ -3956,12 +3711,7 @@ async fn run_llm_stream(
                             "provider cut the stream"
                         );
                     }
-                    // A failure the kind marks transient is sent again when
-                    // this attempt wrote no block: every durable write moves
-                    // `last_block_id`, so nothing is duplicated. A tool call
-                    // waits for the stream's end, so it has not run, and a
-                    // failure drops it. A step whose total cap has passed gets no resend:
-                    // it would hit the same cap at once.
+                    // Retry transient mid-stream errors only before any block is written.
                     if last_block_id == attempt_start_block
                         && !signoff_call
                         && stream_retries < MAX_LLM_RETRIES
@@ -4049,14 +3799,7 @@ async fn run_llm_stream(
             kernel.turns().settle_input(context_id, turn_id, &std::mem::take(&mut carried_input));
         }
 
-        // Check if we need to execute tools.
-        // rig doesn't expose stop_reason through FinalCompletionResponse — its own
-        // agent uses the presence of tool calls as the continuation signal (see
-        // rig-core streaming.rs did_call_tool pattern). This is reliable because
-        // the API only emits ToolCall content blocks when stop_reason is "tool_use".
-        // A call whose arguments did not parse counts here: it dispatches
-        // nothing, but its error result is the model's turn back, and it is
-        // the one message about a response the output limit cut off.
+        // Check if we need to execute tools (presence of tool calls signals `tool_use`).
         if tool_calls.is_empty() {
             // The rotation signoff is one inference and no more: a reply in
             // words ends the turn here, whatever it said. No notice asks for a
@@ -4094,21 +3837,8 @@ async fn run_llm_stream(
                     &mut carried_input, &notice).await?;
                 continue 'agentic;
             }
-            // The output ceiling cut this inference off before the model
-            // reached a tool call, so the turn has nothing to act on and
-            // nobody to ask — a driven worker has no human to say "continue".
-            // Tell the model what happened and take another inference, up to
-            // `MAX_OUTPUT_CEILING_CONTINUATIONS` times per turn. Past that the
-            // turn ends with the provider's own `max_tokens` reason.
-            //
-            // Decide the whole continuation before writing anything durable: a
-            // notice the model never receives still hydrates into the next
-            // turn as an instruction about a response that no longer exists.
-            // The conditions are the ones the top of this loop applies to the
-            // next pass, plus the two that belong to a ceiling stop: the
-            // continuation budget, and a turn a beat is waiting on, which ends
-            // at its first ceiling stop rather than spending inferences the
-            // caller did not budget for (`docs/tracks.md`).
+            // Continue after output-ceiling truncation up to `MAX_OUTPUT_CEILING_CONTINUATIONS`
+            // (skipped if a beat is waiting or an interrupt is pending).
             let stop = CeilingStop {
                 ceiling: output_ceiling_hit,
                 continuations_spent: ceiling_continuations,
@@ -4339,14 +4069,7 @@ async fn run_llm_stream(
             last_block_id = anchor;
         }
 
-        // Add assistant message with tool uses to conversation. Preserve
-        // accumulated thinking (A3), one Reasoning block per thinking block, so
-        // multi-step tool turns keep the model's chain-of-thought intact within
-        // this `process_llm_stream` invocation. Each signature comes from the
-        // provider via `StreamEvent::ThinkingEnd.signature` — load-bearing for
-        // Anthropic when extended thinking is enabled and tool_use is in the
-        // same turn. `replayable_reasoning` applies the one rule both paths
-        // out of this loop share, the hydrator's: signed entries only.
+        // Preserve signed reasoning blocks (one per thinking block) for live continuity.
         let reasoning = replayable_reasoning(std::mem::take(&mut assistant_reasoning));
         let text = (!assistant_text.is_empty()).then(|| std::mem::take(&mut assistant_text));
         messages.push(LlmMessage::with_reasoning_text_and_tool_uses(
@@ -4475,24 +4198,7 @@ mod usage_log_tests {
 
 #[cfg(test)]
 mod publish_tests {
-    //! The turn-outcome publish site: at stream *end* (not spawn — that raced
-    //! the model, T15 / design-chameleon-batch1-f2-notation §7/§16), carrying
-    //! the model's output block id, the structured stop reason, and the turn's
-    //! origin.
-    //!
-    //! EVERY turn publishes now, interactive included. The old producer-side
-    //! gate silenced interactive turns because the beat scheduler must not
-    //! crystallize them; that filter moved onto the event (`origin`) so wire
-    //! subscribers can see the turns a UI cares about most. These tests pin
-    //! both halves: everyone announces, and the announcement says enough to be
-    //! filtered correctly.
-    //!
-    //! This is the smallest honest test of the publish site (the design allows
-    //! it over the heavy mock-provider SSH e2e harness, which the project's
-    //! test discipline steers away from for --lib runs — russh teardown noise).
-    //! It drives `process_llm_stream` directly with a Mock provider against a
-    //! real ephemeral kernel + block store, so the publish is exercised end to
-    //! end through the actual stream loop, not a stub.
+    //! End-to-end tests of `process_llm_stream` terminal `TurnFlow` publication.
     use super::*;
     use crate::block_store::{BlockStore, DocumentKind};
     use crate::flows::{FlowBus, SharedBlockFlowBus};
@@ -4937,12 +4643,7 @@ mod publish_tests {
             .await;
     }
 
-    /// An INTERACTIVE turn announces too — this is the whole point of the
-    /// change. A human-prompted turn ending is the event an app or an ACP
-    /// frontend most needs; it used to be invisible on the bus (and therefore
-    /// on the wire), leaving clients to infer completion from block-status
-    /// polling. It carries `origin: Interactive` so the one consumer that must
-    /// ignore it (the beat scheduler's OODA Act) still can.
+    /// Interactive turns publish `Completed` with `origin: Interactive`.
     #[tokio::test]
     async fn interactive_turn_announces_with_interactive_origin() {
         let local = tokio::task::LocalSet::new();
@@ -4984,14 +4685,7 @@ mod publish_tests {
             .await;
     }
 
-    /// A SOFT interrupt is a cancellation, not a failure: `Completed` with
-    /// `Cancelled { immediate: false }`. It used to be indistinguishable from a
-    /// clean end of turn (it simply broke the loop and published a bare
-    /// `Completed`), so no observer could tell a player had stopped the turn.
-    ///
-    /// `immediate: false` also records that the in-flight model call was allowed
-    /// to finish — the output block is a whole phrase, which is why this ending
-    /// still feeds the Act while a hard cancel does not.
+    /// Soft interrupts publish `Completed` with `Cancelled { immediate: false }`.
     #[tokio::test]
     async fn soft_interrupt_completes_as_a_soft_cancel() {
         let local = tokio::task::LocalSet::new();
@@ -5039,16 +4733,7 @@ mod publish_tests {
             .await;
     }
 
-    /// A HARD interrupt reports `Cancelled { immediate: true }` — the ending
-    /// that used to arrive as `Failed { error: "turn interrupted before
-    /// completion" }`, a string an observer had to pattern-match to learn it
-    /// was a cancel and not a crash.
-    ///
-    /// The cancel token is armed before the stream starts, so the loop's
-    /// `select!` sees a ready cancellation branch on every poll. `select!`
-    /// chooses randomly among ready branches, so the scripted stream is long
-    /// (64 deltas): the chance of never picking the cancel branch is 2^-64,
-    /// which is far below the flake floor of the machine running it.
+    /// Hard interrupts publish `Completed` with `Cancelled { immediate: true }`.
     #[tokio::test]
     async fn hard_interrupt_completes_as_an_immediate_cancel() {
         let local = tokio::task::LocalSet::new();
@@ -5109,21 +4794,7 @@ mod publish_tests {
             .await;
     }
 
-    /// Regression test: a hard cancel that races a hung provider must still
-    /// publish `Cancelled`, not `Failed`. After a hard cancel, the
-    /// drain loop polls the stream once more to let the provider flush its
-    /// pending Done event. If the provider is HUNG — the connection stays
-    /// open but never delivers that flush — the idle-timeout branch used to
-    /// construct `StreamEvent::Error`, which routed through the ordinary
-    /// error arm and published `Failed`. That overwrites the `Cancelled`
-    /// outcome the player actually asked for with an error string, violating
-    /// the cancel-is-not-failure contract this same module tests above
-    /// (`hard_interrupt_completes_as_an_immediate_cancel`).
-    ///
-    /// `MockClient::hangs_when_exhausted` models the hang: once the scripted
-    /// deltas run out, `next_event()` never resolves. `start_paused = true`
-    /// lets the idle timeout actually elapse (via virtual-clock
-    /// auto-advance) without the test burning real wall-clock time.
+    /// A hard cancel that races a hung provider idle timeout still publishes `Cancelled`.
     #[tokio::test(start_paused = true)]
     async fn post_cancel_idle_timeout_with_hung_provider_is_cancelled_not_failed() {
         let local = tokio::task::LocalSet::new();
@@ -6594,10 +6265,7 @@ mod publish_tests {
             .await;
     }
 
-    /// An interactive turn whose hydration fails publishes `Failed` too, tagged
-    /// `Interactive`. It used to stay silent — which meant a client that had
-    /// just submitted a prompt got no signal at all that its turn had died, and
-    /// would wait on block status that was never going to change.
+    /// Failed hydration on an interactive turn still publishes `Failed`.
     #[tokio::test]
     async fn failed_hydration_announces_when_interactive() {
         let local = tokio::task::LocalSet::new();
@@ -7155,23 +6823,7 @@ mod ask_link_tests {
 
 #[cfg(test)]
 mod usage_tests {
-    //! Token-usage gauge coverage (`ContextUsageRow`, `kj context info
-    //! --json`'s `usage` field). Covers:
-    //! 1. a single completed call's usage lands on the context, with the
-    //!    Claude cache-token normalization applied (`input_tokens` excludes
-    //!    cache_read/cache_creation on the wire — the stored value must
-    //!    include them back in, since they were still part of the prompt);
-    //! 2. the OpenAI-compatible path's `prompt_tokens` is NOT double-counted
-    //!    with its cache-hit split (unlike Claude, it's already inclusive);
-    //! 3. a multi-iteration (tool-call) agentic turn persists only the FINAL
-    //!    call's usage, never a sum across iterations — the multiply-counting
-    //!    failure mode this feature exists to avoid (each call resends the
-    //!    whole growing conversation, so summing double/triple/N-tuple counts
-    //!    the same history);
-    //! 4. a context well past the old 200-block auto-compaction threshold is
-    //!    untouched by a turn — regression coverage for the deleted M1-A5
-    //!    auto-compaction (`kj/compact.rs`, removed along with its only call
-    //!    site in `spawn_llm_for_prompt`).
+    //! Token-usage gauge coverage (`ContextUsageRow`).
     use super::*;
     use crate::block_store::DocumentKind;
     use crate::kernel_db::KernelDb;
@@ -7716,17 +7368,7 @@ mod usage_tests {
             .await;
     }
 
-    /// Regression: M1-A5 auto-compaction (block-count threshold, LLM-summarize
-    /// the older half, mark it superseded) was deleted along with its only
-    /// call site (`spawn_llm_for_prompt`, one layer above `process_llm_stream`
-    /// — too heavy a harness for a --lib test, per this file's own
-    /// `publish_tests` note about the SSH e2e harness). The `compacted` block
-    /// flag it used to set was itself removed later (2026-08-02) as inert
-    /// residue — a block can no longer even represent that state. This proves
-    /// the layer under it stays inert: a context with 250 pre-existing blocks
-    /// (well past the old `DEFAULT_COMPACT_THRESHOLD = 200`) is untouched by
-    /// a turn — no Drift summary appears — where the old
-    /// `auto_compact_if_needed` call used to fire before every prompt.
+    /// Regression: large histories are not auto-compacted or summarized into Drift blocks.
     #[tokio::test]
     async fn large_history_is_never_auto_compacted() {
         let local = tokio::task::LocalSet::new();
@@ -7749,21 +7391,8 @@ mod usage_tests {
             .await;
     }
 
-    /// The `llm.turn` span carries the turn's usage ONCE. Every `Done` used to
-    /// call `Span::record`, and `tracing_subscriber`'s fmt layer APPENDS each
-    /// record to a span's formatted fields instead of replacing it
-    /// (`fmt/fmt_layer.rs`, `on_record` → `add_fields`), so by iteration 10
-    /// every log line under the span carried ten copies of the usage block.
-    /// Pins one record per usage field per turn, holding the final call's
-    /// numbers — the same gauge `ContextUsageRow` keeps.
-    ///
-    /// The counting subscriber is the process-wide default, not a thread-local
-    /// one: a callsite caches its `Interest` the first time any thread hits
-    /// it, against that thread's default. Tests start together, so most of
-    /// the kernel's callsites are first hit by a sibling test's thread; with
-    /// a thread-local default they cache `never` and this thread's turn
-    /// creates no spans at all. A global default is what those registrations
-    /// consult. Spans are told apart by the thread that created them.
+    /// `llm.turn` records usage once at turn exit using the final call's snapshot.
+    /// Uses a process-wide default subscriber so cached callsite `Interest` sees it.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn turn_span_records_usage_once_with_the_final_call() {
         use std::sync::Mutex as StdMutex;
@@ -7924,14 +7553,7 @@ mod usage_tests {
 
 #[cfg(test)]
 mod error_child_anchor_tests {
-    //! `insert_error_block_as` anchors its child `after_id: Some(rb_id)` —
-    //! the child, not the `ToolResult` it hangs off, is the tail of a
-    //! failed tool's output. The agentic loop's "Step 6b" used to return
-    //! `rb_id` as the next iteration's anchor anyway, so the next model
-    //! turn's blocks landed BETWEEN the result and its own error child.
-    //! This drives a real two-iteration
-    //! agentic turn through `process_llm_stream` end to end and pins
-    //! document order across the whole loop, not just the anchor variable.
+    //! Verifies document ordering when a failed tool call inserts an error child block.
     use super::*;
     use crate::block_store::DocumentKind;
     use crate::llm::{MockClient, Provider};
@@ -8092,13 +7714,7 @@ mod error_child_anchor_tests {
 
 #[cfg(test)]
 mod authorship_tests {
-    //! Pins the PROVIDER-OUTPUT / KERNEL-OUTPUT block-provenance split drawn
-    //! around `actor_principal` (see its declaration comment near the top of
-    //! `process_llm_stream`). Two kinds of coverage:
-    //!
-    //! - a driven turn's real blocks carry the expected principal on each
-    //!   category — regression coverage against a `None` author or a block
-    //!   landing with an unrelated principal;
+    //! Verifies provider-output vs kernel-output block authorship.
     use super::*;
     use crate::block_store::DocumentKind;
     use crate::llm::{MockClient, Provider};
@@ -8281,16 +7897,7 @@ mod authorship_tests {
 
 #[cfg(test)]
 mod gate_resume_cache_eviction_tests {
-    //! Regression for `ConversationCache::evict`
-    //! (`docs/conversation-session.md`, "Tool pairing at send"): the
-    //! gate-resume driver (`crates/kaijutsu-server/src/rpc.rs`,
-    //! `act_on_executable_answer`) fills a `Waiting` ToolCall/ToolResult pair
-    //! in place, but `ConversationMailbox::catch_up` only folds blocks it has
-    //! not yet seen — an in-place edit to an already-seen block is invisible
-    //! to it. Without eviction, a cached mailbox keeps serving the
-    //! pre-approval text forever. This drives two real turns through
-    //! `process_llm_stream` against one shared `ConversationCache` and
-    //! inspects what the second turn actually hydrated.
+    //! Regression for `ConversationCache::evict` after in-place gate-resume edits.
     use super::*;
     use crate::block_store::{BlockStore, DocumentKind};
     use crate::flows::{FlowBus, SharedBlockFlowBus};
@@ -8968,12 +8575,7 @@ mod lifetime_tests {
         }
     }
 
-    /// A turn a beat is waiting on does not continue at the output ceiling. It
-    /// ends with `MaxTokens`, as it did before continuations existed: extra
-    /// inferences would put slow work on the beat path, and the resolver
-    /// validates one block as a whole tune, so a continuation's block is a
-    /// tail fragment either way (`docs/tracks.md`, `docs/hyoushigi.md`). The
-    /// script holds one inference, so a continuation panics the mock.
+    /// Timed turns end with `MaxTokens` at the first output ceiling without continuing.
     #[tokio::test]
     async fn a_timed_turn_ends_at_its_first_output_ceiling() {
         use super::super::turn_request::{TurnAdmission, TurnRequest};
@@ -9998,18 +9600,14 @@ mod lifetime_tests {
         kernel.shutdown_runtime_worker().await.unwrap();
     }
 
-    // Input submitted while a turn runs joins that turn at its next safe
-    // point: after a tool round's results, or after its final inference.
-    // docs/conversation-session.md, "Input during a turn".
+    // Input submitted while a turn runs joins after a tool round or final inference.
 
     async fn submit_text(kernel: &Arc<Kernel>, context: ContextId, principal: PrincipalId, text: &str) -> BlockId {
         crate::runtime::prompt::submit(kernel, context, principal, SessionId::new(),
             crate::runtime::prompt::PromptSource::Text { content: text.into() }).await.unwrap()
     }
 
-    /// A watch change waiting since the context went idle goes into one
-    /// kernel notice placed just before the next prompt, the model reads it,
-    /// and a prompt with nothing new adds no notice. `docs/watch.md`.
+    /// Pending watch changes land in one kernel notice just before the next prompt.
     #[tokio::test]
     async fn waiting_watch_changes_go_before_the_next_prompt_once() {
         let (mock, sent) = MockClient::new("ack").recording_sent_messages();

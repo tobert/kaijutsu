@@ -1,19 +1,8 @@
 //! Run-control (rc) subcommands: add, list, rm, show.
 //!
-//! Manages lifecycle scripts and Markdown data at canonical paths
-//! `/config/rc/<rc_dir>/<verb>/SXX-name.{kai,md}` (deployed under
-//! `~/.config/kaijutsu/config/rc/`). The path itself is the user-facing key;
-//! structural fields (rc_dir, verb, sort_key, name, extension) are
-//! derived from it via `parse_rc_path`.
-//!
-//! **rc scripts are host files, so this is a convenience, not a gateway.**
-//! The editor, the file tools, host `vim` and git all reach the same files;
-//! what these verbs add is canonical-path validation and the seed comparison
-//! `kj rc list` reports. Editing a script in place is a plain file write —
-//! there is no rc verb for it, and restoring the shipped defaults is
-//! `kaijutsu-server rc reseed`, off the kernel. Lifecycle dispatch reads the
-//! latest body from disk on every run; see `rc/mod.rs` and
-//! `docs/rc-on-disk.md`.
+//! Validates canonical paths `/config/rc/<rc_dir>/<verb>/SXX-name.{kai,md}`
+//! (`parse_rc_path`) and reports seed status via `kj rc list`. Rc files are
+//! plain host files edited directly or reseeded via `kaijutsu-server rc reseed`.
 
 use clap::{Parser, Subcommand};
 use kaijutsu_types::ContentType;
@@ -476,11 +465,8 @@ impl KjDispatcher {
     /// VFS readlink).
     ///
     /// A seed whose body is itself a link-target path
-    /// ([`crate::seed_scripts::seed_link_target`], the init.d composition
-    /// seeding reconstructs as a symlink) compares link-target-to-link-target;
-    /// every other seed compares
-    /// literal body-to-body. Mixing the two (a live file where the seed wants
-    /// a link, or vice versa) is `Differs`, never silently treated as a match.
+    /// Compare a live rc script against its embedded seed (`seed_link_target`
+    /// compares link targets; others compare literal bodies; mismatches are `Differs`).
     async fn rc_seed_status(&self, path: &str, live_link: Option<&str>) -> RcSeedStatus {
         // A link that resolves to nothing outranks every seed comparison, and
         // is checked before the seed lookup so a user-authored link reports it
@@ -1012,13 +998,8 @@ mod tests {
         );
     }
 
-    /// `kj rc rm` on a path an editor session holds removes the host file but
-    /// cannot refresh the cached copy: it fails, names the session, and says
-    /// the file did change. A session showing another file of its argument
-    /// list holds the path too.
-    ///
-    /// Falsified by discarding the `Err` of `invalidate_config_file_cache` in
-    /// the dispatcher: the verb then reports plain success.
+    /// `kj rc rm` on a path held by an editor session removes the host file but
+    /// fails loudly naming the session when cache invalidation fails.
     #[tokio::test]
     async fn rc_rm_on_a_path_an_editor_session_holds_reports_the_stale_cache() {
         use crate::kj::test_helpers::*;
@@ -1268,13 +1249,8 @@ mod tests {
         }
     }
 
-    /// A hook body under `/config/rc/lib/hooks` is read fresh at every fire
-    /// (`HookBody::KaishPath`) and ships as a seed, so the listing compares
-    /// it the way it compares a lifecycle script. Its path is not a
-    /// lifecycle script path (no verb, no sort key), which is what used to
-    /// drop it from the listing and leave a stale hook invisible.
-    ///
-    /// Falsified by filtering rows through `parse_rc_path` alone.
+    /// A hook body under `/config/rc/lib/hooks` appears in `kj rc list`
+    /// compared against its seed (even without a lifecycle verb/sort key).
     #[tokio::test]
     async fn rc_list_reports_a_hook_body_against_its_seed() {
         use crate::kj::test_helpers::*;

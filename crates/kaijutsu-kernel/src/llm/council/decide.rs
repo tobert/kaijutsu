@@ -1,23 +1,8 @@
-//! A turn taken as council decisions.
+//! Decision-program turns via `POST /council/v2/decisions` (`BuildOpts::decide`).
 //!
-//! When a turn names a decision program (`BuildOpts::decide`, a JSON file read
-//! through the kernel VFS), the reply is assembled from decisions
-//! (`POST /council/v2/decisions`), and the server samples no tokens. Each slot
-//! of the program is one choice among a set of options. A slot is read in
-//! several orderings of its options, so one ordering's position bias does not
-//! pick the answer; the orderings' pooled probabilities are sampled with the
-//! turn's temperature. The conversation goes to every decision as its one
-//! context, the system message and the last `history_messages` others.
-//!
-//! The program, in the order each slot is decided:
-//!
-//! ```json
-//! {"instructions": "...", "input_label": "...", "question": "...",
-//!  "prefix": "", "join": " | ", "suffix": "", "shuffle": 4,
-//!  "history_messages": 8, "no_repeat": true,
-//!  "options": {"id": {"means": "...", "text": "..."}},
-//!  "slots": [{"case": "...", "options": ["id", "id"]}]}
-//! ```
+//! Each slot chooses among options across shuffled orderings to debias option position, pooling
+//! probabilities and sampling at the turn's temperature over the system prompt plus the last
+//! `history_messages` messages.
 
 use std::collections::HashSet;
 use std::path::Path;

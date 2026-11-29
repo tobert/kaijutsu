@@ -1,48 +1,10 @@
-//! The Responses WebSocket transport for the ChatGPT plan route.
+//! Responses WebSocket transport for the ChatGPT plan route.
 //!
-//! A request is one `response.create` text frame holding the HTTP body's
-//! fields without `stream`. The server answers with the same event objects
-//! as the SSE stream, one per text frame, and [`super::Stream`] maps them
-//! with the same state machine. The upgrade sends `Authorization`,
-//! `session-id`, kaijutsu's `User-Agent`, and [`BETA`].
-//!
-//! Connections: [`Pool`] keeps at most one idle connection per cache
-//! session, the context id. A request takes its session's connection out
-//! of the pool, and the stream puts it back when the response completes, so
-//! one response is in flight per connection. A second request for the same
-//! session while one is in flight opens its own connection and sends its
-//! full input rather than wait behind the first. A connection is not
-//! reused after [`IDLE_LIMIT`] idle or [`AGE_LIMIT`] open, or once the
-//! bearer it was opened with is replaced. A response that fails or is
-//! cancelled closes its connection, so no late event of it reaches the
-//! next request.
-//!
-//! Continuation: the server remembers the responses of one connection, so
-//! a request that extends the last exchange on its connection sends
-//! `previous_response_id` and only its new input items ([`continuation`]).
-//! The plan route accepts `previous_response_id` only here, never over
-//! HTTP.
-//!
-//! Fallback: a request is sent again only when the server cannot have run
-//! it, at most once over WebSocket, before the first event reaches the
-//! caller:
-//!
-//! - A pooled connection that closes before the first event (the server
-//!   closed it while idle) resends in full on a new connection. A fresh
-//!   connection that closes after the request went out is a network error
-//!   with no resend, since the server may be running it.
-//! - A rejected continuation (an error event whose refusal does not stand
-//!   for any request), `previous_response_not_found`, or
-//!   `websocket_connection_limit_reached` resends in full on a new
-//!   connection.
-//! - A first event that does not start a response drops the connection and
-//!   resends in full.
-//! - An upgrade that fails or takes longer than [`UPGRADE_LIMIT`], or a send
-//!   that fails twice, goes over HTTP.
-//!
-//! A 401 at the upgrade goes back to the caller to refresh its bearer; an
-//! error event with an HTTP status maps as the HTTP route's error status
-//! would ([`super::open_error`]).
+//! Sends `response.create` frames and feeds the same event objects into
+//! [`super::Stream`]. [`Pool`] caches at most one idle connection per session
+//! (`IDLE_LIMIT` / `AGE_LIMIT`); connections close on failure or cancellation.
+//! Supports `previous_response_id` continuation (WS-only) and retries once in
+//! full before the first event, falling back to HTTP if upgrade fails or times out.
 
 use std::collections::HashMap;
 use std::sync::Arc;

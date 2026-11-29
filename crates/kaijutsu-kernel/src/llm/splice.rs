@@ -1,91 +1,29 @@
-//! splice.rs — the cut-and-join layer for any keep-set over the block log.
+//! Cut-and-join layer turning an order-free keep-set over the block log into an
+//! ordered wire plan with synthetic seams at gaps.
 //!
-//! Every fork shape and every hydration window is an order-free set selection
-//! over the block log (design: `docs/fork-filters.md`): `kept = (base ∩ ∪inc)
-//! \ ∪exc`. That selection answers *membership* but is deliberately blind to
-//! *order*. This module is where order comes back in — it takes a keep-set and
-//! the ordered log and splices the kept runs into a coherent, replayable wire
-//! plan, leaving a visible seam wherever it dropped material.
-//!
-//! Three hazards live at the cut edges of any keep-set, and the membership set
-//! cannot see them because they are all about adjacency:
-//!
-//! 1. **Turn-boundary integrity.** A kept run must not begin on a `ToolResult`
-//!    or a mid-`Model` continuation (the wire would lead with an orphaned
-//!    tool_result or a bare assistant turn), nor end partway through an
-//!    assistant exchange (a dangling `tool_use` with its result dropped).
-//! 2. **Tool-pair integrity.** A `tool_use` and its matching `tool_result`
-//!    must travel together — never split across a kept/dropped boundary, and
-//!    never separated by an injected seam.
-//! 3. **False continuity.** Where two non-adjacent runs are kept, the archived
-//!    gap between them must be marked, or two unrelated `Model/Text` fragments
-//!    merge into one apparent assistant turn.
-//!
-//! All three resolve with **one rule**: runs snap *outward* to turn-group
-//! boundaries. A *turn group* runs from a `Role::User` block up to (but not
-//! including) the next `Role::User` block — so an entire agentic exchange
-//! (`User → Model/Thinking → Model/ToolCall → Tool/ToolResult → Model/Text`)
-//! is a single indivisible group. Snapping a start *back* and an end *forward*
-//! to these boundaries can only enlarge a run, so it never splits a tool-pair
-//! and never begins on a continuation. After snapping, overlapping runs merge;
-//! a surviving gap gets a synthetic `[N blocks archived]` **seam**.
-//!
-//! The seam is emitted as a `User`-role message by the consumer. That is safe
-//! even when the block before it is itself a `tool_result` (a user message):
-//! the Anthropic Messages API merges consecutive same-role messages into one
-//! turn rather than rejecting them.
-//!
-//! Consumers: `mailbox::rehydrate_windowed` and `kj fork`'s
-//! `resolve_fork_selection` (`kj/fork.rs`) — the windowed-notation pull
-//! primitive is a still-open later slice. Both route their positional
-//! keep-set through [`plan_splice`] before it is applied, so the cut-and-join
-//! semantics are defined exactly once instead of twice.
+//! Runs snap outward to turn-group boundaries (`Role::User` .. next `Role::User`)
+//! so a kept run never splits a `tool_use`/`tool_result` pair or opens on an
+//! assistant continuation. Overlapping post-snap runs merge; surviving gaps emit
+//! `SpliceItem::Seam { archived }`. Shared by `mailbox::rehydrate_windowed` and
+//! `kj fork`.
 
 use std::ops::Range;
 
 use kaijutsu_types::{BlockSnapshot, Role as BlockRole};
 
 /// One step in a splice plan over the source block slice.
-///
-/// A plan is a flat, ordered sequence: `Keep(i)` says "translate the source
-/// block at index `i`", `Seam { archived }` says "inject a synthetic
-/// `[archived blocks archived]` user-role seam here." The consumer walks the
-/// plan in order; the splicer never touches `BlockSnapshot` content, only
-/// indices — so it stays independent of the hydrator's translation rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SpliceItem {
-    /// Translate the source block at this index into the wire conversation.
     Keep(usize),
-    /// Inject a synthetic user-role seam standing in for `archived` source
-    /// blocks dropped between two kept runs.
     Seam { archived: usize },
 }
 
-/// Is this block a turn-group boundary — a point a kept run may legally begin
-/// on without producing a leading assistant message or an orphaned
-/// `tool_result`?
-///
-/// A boundary is a genuine user-side turn start (`User/Text`, or the
-/// `User/ToolCall` of a user-initiated shell command). Everything else —
-/// `Model` continuations, agent `Tool/ToolResult`s, `Thinking` — is a
-/// *continuation* of the exchange begun by the preceding `User` block, and
-/// snapping pulls it back into that group.
-///
-/// `Drift`/`Notification`/`Resource` blocks hydrate as standalone user
-/// messages and would be safe starts too, but treating only `Role::User` as a
-/// boundary is conservative (it keeps slightly more, never less) and keeps the
-/// rule a single predicate. Revisit if a window that legitimately begins on a
-/// drift block needs to *not* pull in the prior human turn.
+/// Turn-group boundary (`Role::User`). Conservative over `Drift`/`Notification`/`Resource`.
 fn is_turn_start(b: &BlockSnapshot) -> bool {
     b.role == BlockRole::User
 }
 
-/// Return the complete turn groups in source order.
-///
-/// The range rule is the same one [`plan_splice`] snaps to: a group starts at
-/// a user block and ends before the next user block. An older or damaged log
-/// can begin with an assistant continuation; that initial prefix remains one
-/// group so callers preserve evidence rather than guessing a boundary.
+/// Turn groups in source order (`Role::User` .. next `Role::User`).
 pub(crate) fn turn_group_ranges(blocks: &[BlockSnapshot]) -> Vec<Range<usize>> {
     if blocks.is_empty() {
         return Vec::new();
@@ -104,7 +42,6 @@ pub(crate) fn turn_group_ranges(blocks: &[BlockSnapshot]) -> Vec<Range<usize>> {
 }
 
 /// Snap a run start back to the nearest turn boundary at or before `lo`.
-/// Index 0 is always a valid start (there is nothing earlier to snap to).
 fn snap_start(blocks: &[BlockSnapshot], lo: usize) -> usize {
     let mut i = lo;
     while i > 0 && !is_turn_start(&blocks[i]) {
@@ -113,11 +50,7 @@ fn snap_start(blocks: &[BlockSnapshot], lo: usize) -> usize {
     i
 }
 
-/// Snap a run end (exclusive) forward to the next turn boundary at or after
-/// `hi`. If `blocks[hi]` already starts a new group (or `hi == len`) the cut is
-/// clean and `hi` is returned unchanged; otherwise the end extends forward
-/// until it lands on a boundary, so the kept set always ends on a complete turn
-/// group — no dangling `tool_use`.
+/// Snap a run end (exclusive) forward to the next turn boundary at or after `hi`.
 fn snap_end(blocks: &[BlockSnapshot], hi: usize) -> usize {
     let len = blocks.len();
     let mut i = hi.min(len);
@@ -127,18 +60,7 @@ fn snap_end(blocks: &[BlockSnapshot], hi: usize) -> usize {
     i
 }
 
-/// Build a splice plan for `keep_set` over `blocks`.
-///
-/// `keep_set` is the order-free selection expressed as its maximal runs —
-/// half-open `[lo, hi)` index ranges into `blocks`. They need not be sorted,
-/// disjoint, or boundary-aligned (the hydration window emits `[0,marker] ∪
-/// tail`; a later `\ ∪exc` selection can punch arbitrary holes). The plan
-/// returned is the ordered keep/seam sequence after: clamping to bounds,
-/// dropping empties, snapping each run outward to turn-group boundaries,
-/// sorting, and merging overlaps. A `Seam { archived }` is emitted only where a
-/// real gap survives between two kept runs (`archived` = the count of dropped
-/// source indices in that gap). An empty `keep_set` (the player-`spawn` shape)
-/// yields an empty plan — keep nothing, no seam.
+/// Build an ordered keep/seam plan from unordered `[lo, hi)` ranges over `blocks`.
 pub(crate) fn plan_splice(blocks: &[BlockSnapshot], keep_set: &[Range<usize>]) -> Vec<SpliceItem> {
     let len = blocks.len();
 
@@ -323,11 +245,7 @@ mod tests {
 
     #[test]
     fn start_on_tool_result_snaps_back_over_the_whole_exchange() {
-        //  0:user 1:model 2:model_call 3:tool_result 4:model 5:user 6:model
-        // A tail starting at the agent tool_result (index 3) must snap back to
-        // the User prompt that began the exchange (index 0) — pulling the
-        // tool_call (2) and its result (3) in together. This is the "tool-pair
-        // tail snap" review P1.
+        // 0:user 1:model 2:model_call 3:tool_result 4:model 5:user 6:model
         let blocks = vec![
             user(),
             model(),
@@ -357,10 +275,7 @@ mod tests {
 
     #[test]
     fn prefix_ending_on_tool_call_extends_to_include_its_result() {
-        //  0:user 1:model 2:model_call 3:tool_result 4:model 5:user 6:model
-        // A hydration marker landing on the tool_call (prefix [0..3) keeps
-        // 0,1,2 — a dangling tool_use). The end snaps forward to the next User
-        // (index 5), pulling in 3 (result) and 4 (answer) so no pair is split.
+        // 0:user 1:model 2:model_call 3:tool_result 4:model 5:user 6:model
         let blocks = vec![
             user(),
             model(),
@@ -381,12 +296,7 @@ mod tests {
 
     #[test]
     fn pair_never_split_across_a_kept_dropped_gap() {
-        //  0:user 1:model 2:model_call 3:tool_result 4:model
-        //  5:user 6:model 7:user 8:model
-        // Prefix marker on the tool_call (0..3) and a tail (7..9). The prefix
-        // extends forward to 5 (next User), absorbing the result; the gap to
-        // the tail is [5,7) → one seam of 2 archived blocks. The tool_call (2)
-        // and tool_result (3) stay in the same kept run, never seam-split.
+        // 0:user 1:model 2:model_call 3:tool_result 4:model | 5:user 6:model | 7:user 8:model
         let blocks = vec![
             user(),
             model(),

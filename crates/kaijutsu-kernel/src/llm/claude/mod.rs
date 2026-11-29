@@ -1,15 +1,4 @@
-//! Hand-rolled Anthropic Claude provider.
-//!
-//! Submodules:
-//! - [`types`] — Anthropic Messages API native request/response types.
-//! - [`build`] — kaijutsu `Message` / `ContentBlock` → Anthropic shapes.
-//! - [`sse`] — Server-Sent Events parser over `eventsource-stream`.
-//! - [`stream`] — SSE → kaijutsu `StreamEvent` state machine.
-//!
-//! [`Client`] owns a `reqwest::Client` with the Anthropic auth headers
-//! pinned at construction. `stream()` POSTs to `/v1/messages` with
-//! `stream: true` and wraps the byte-stream response in [`Stream`]. A
-//! one-shot prompt streams too (`Provider::prompt_with_system`).
+//! Hand-rolled Anthropic Claude `/v1/messages` provider.
 
 pub mod build;
 #[cfg(test)]
@@ -487,13 +476,6 @@ impl Stream {
         self.cancel.cancel();
     }
 }
-
-// ============================================================================
-// End-to-end tests: drive bytes through Stream::next_event() to verify
-// the wire layer integrates correctly with the SSE parser and state
-// machine. Network calls live in integration tests gated behind the
-// network env var, not here.
-// ============================================================================
 
 #[cfg(test)]
 mod tests {

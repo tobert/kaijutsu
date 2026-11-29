@@ -1,20 +1,5 @@
-//! Live tests of the Messages client against the real servers. All are
-//! `#[ignore]`: they spend money and need a key, so they run only when asked.
-//!
-//! Each provider takes the path of a file that holds its API key; an unset
-//! variable skips that provider's tests with a message on stderr.
-//!
-//! ```sh
-//! KJ_LIVE_DEEPSEEK_KEY_FILE=~/.deepseek-key \
-//! KJ_LIVE_ANTHROPIC_KEY_FILE=~/.anthropic-key.txt \
-//!   systemd-run --user --scope -p CPUWeight=20 --nice=19 -- \
-//!   cargo test -p kaijutsu-kernel --lib claude::live -- --ignored --nocapture --test-threads=1
-//! ```
-//!
-//! Filter with `live_deepseek` or `live_anthropic` to run one provider.
-//! `KJ_LIVE_DEEPSEEK_MODEL` (default `deepseek-flash`) and
-//! `KJ_LIVE_ANTHROPIC_MODEL` (default `claude-haiku-5-5`) pick the model.
-//! Each test sends one or two small requests.
+//! `#[ignore]` live tests for Anthropic/DeepSeek Messages endpoints.
+//! Set `KJ_LIVE_DEEPSEEK_KEY_FILE` / `KJ_LIVE_ANTHROPIC_KEY_FILE` (and optional `*_MODEL`).
 
 use std::time::Duration;
 

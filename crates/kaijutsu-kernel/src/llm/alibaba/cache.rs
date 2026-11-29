@@ -1,13 +1,7 @@
-//! Alibaba's explicit cache: `cache_control` markers placed from
-//! [`BuildOpts::cache_breakpoints`](crate::llm::stream::BuildOpts).
+//! Alibaba explicit prefix caching via `cache_control` markers on message text.
 //!
-//! A marker on a message's text caches the prompt prefix through it (at least
-//! 1,024 tokens). Alibaba takes markers only on message content, never on
-//! tools, and finds an earlier cache only within 20 content blocks before a
-//! marker. So, as Claude's builder does with its automatic tail breakpoint,
-//! a request that asks for caching also marks its last message: each
-//! request's tail marker is then a turn or so past the previous one's.
-//! See `docs/alibaba-backend.md`, "Explicit cache".
+//! Alibaba ignores markers on tools and looks back at most 20 content blocks from a marker,
+//! so cached requests also mark the trailing message.
 
 use crate::llm::openai::build::should_warn_effort_dropped;
 use crate::llm::openai::types::{CacheControl, ContentPart, MessageContent, RequestMessage};
@@ -16,19 +10,10 @@ use crate::llm::stream::{CacheTarget, CacheTtl};
 /// The most `cache_control` markers one request carries.
 const MAX_MARKERS: usize = 4;
 
-/// Mark `messages` (the wire messages) from `breakpoints`.
+/// Mark `messages` from `breakpoints` (plus the tail message when non-empty), up to [`MAX_MARKERS`].
 ///
-/// - `System` marks the system message. `Tools` does too: tools render
-///   before the first message, so its marker covers them.
-/// - `MessageIndex(i)` marks the last wire message kaijutsu message `i`
-///   produced; `ends[i]` is the wire index one past it.
-/// - When `breakpoints` is not empty, the last message is marked too.
-///
-/// A marker lands on the last text part of a message; a message with no text
-/// (an assistant message that only calls tools, an image) passes its marker
-/// back to the nearest earlier message with text. Breakpoints apply in
-/// declaration order, the tail last, up to [`MAX_MARKERS`]; two that land on
-/// one message share its marker. Every dropped breakpoint is warned.
+/// Markers land on a message's last text part, walking back to an earlier text-bearing message
+/// if the target has none (e.g. tool-only assistant turns). Dropped breakpoints warn.
 pub fn place(
     messages: &mut [RequestMessage],
     breakpoints: &[CacheTarget],

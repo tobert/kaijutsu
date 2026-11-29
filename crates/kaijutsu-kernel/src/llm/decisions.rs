@@ -1,49 +1,8 @@
-//! A `decisions` backend: a hosted Decisions API, which takes application
-//! state plus typed questions and returns probabilities instead of text.
+//! Hosted Decisions API client (`gate` slot only; no chat turns).
 //!
-//! ```ignore
-//! let provider = kernel.llm().read().await.get("jev").ok_or("no backend jev")?;
-//! let client = provider.decisions().ok_or("jev is not a decisions backend")?;
-//! let question = decisions::Choice::new(
-//!     "Should this shell command run without asking a person?",
-//!     [("allow", "read-only, or routine and easy to undo"),
-//!      ("ask", "changes something a person should see first"),
-//!      ("report", "harmful or plainly against the house rules")],
-//! );
-//! let answer = client
-//!     .choose("typesafe/jev-1.13", "cmd: git push --force".into(), "verdict", &question, Duration::from_secs(10))
-//!     .await?;
-//! let p_allow = answer.p("allow"); // every option has a probability
-//! ```
-//!
-//! Two APIs speak it, one [`Wire`] each. The backend's `--base-url` is the full
-//! endpoint, and its path names the wire:
-//!
-//! - `https://openrouter.ai/api/alpha/decisions`: OpenRouter, bearer key, the
-//!   state under `state`. Models `typesafe/jev-1.13` and `~typesafe/jev-latest`.
-//! - `https://generativelanguage.googleapis.com/v1beta/decisions`: Gemini,
-//!   `x-goog-api-key`, the state under `input` as text, and no `model` or
-//!   `cost` in the reply. Model `gemini-decision-1`.
-//!
-//! Only `choice` questions are asked: one label among 2 to 255 options. The
-//! providers do not check everything, so this module does:
-//!
-//! - a `choice` with one option is accepted and always answers `1.0`, so
-//!   [`Choice`] refuses fewer than 2 options before any request leaves;
-//! - unknown request fields are ignored, so the request body is built here
-//!   from closed types and nothing else;
-//! - a validation failure returns the provider's error list as a string in
-//!   `error.message`, which [`DecideError::Provider`] carries verbatim.
-//!
-//! A reply that does not match the questions asked (a missing answer, another
-//! kind of answer, a label outside the options, an option with no
-//! probability, a probability outside 0 to 1) is an error naming the
-//! question, never a filled-in value. A caller thresholding on a probability
-//! must not read a made-up one.
-//!
-//! A decisions backend runs no chat turn: [`crate::llm::Provider::stream`]
-//! refuses one, and a context's `model` slot may not name it. It serves a
-//! `gate` slot.
+//! Speaks OpenRouter (`state`) and Gemini (`input`) endpoints; validates
+//! 2–255 `choice` options locally and rejects mismatched or out-of-range
+//! probability responses.
 
 use std::collections::BTreeMap;
 use std::fmt;
