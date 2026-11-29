@@ -216,6 +216,8 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
             .with_character(args.character.clone().or_else(|| {
                 std::env::var("KAIJUTSU_CHARACTER").ok().filter(|value| !value.trim().is_empty())
             }))
+            // A script reads the envelope; an agent host's model reads text.
+            .with_structured_output(session.is_some())
         } else {
             tracing::info!("Starting with in-memory store");
             KaijutsuMcp::new()
