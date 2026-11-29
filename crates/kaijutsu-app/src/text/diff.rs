@@ -1,33 +1,10 @@
-//! Inline diff previews — the collapsed conversation view of a `Diff` block.
+//! Inline diff previews and full-screen diff viewer projection & geometry.
 //!
-//! `docs/diff.md` Decision 5: a diff block reads in the conversation as a
-//! **diffstat header plus the first N lines**, collapsed by default; expanding
-//! it into a full vi-motion surface is `Screen::Diff` (slice 5).
-//!
-//! Two halves, and the line between them matters. The **projection** half
-//! (everything down to `cursor_byte`) is deliberately pure: text in, a
-//! [`DiffPreview`] out, no Bevy, no Parley, no theme — it only decides what
-//! the preview says and what each of its lines means. The **geometry** half
-//! below it turns a laid-out preview into quads, so it works in layout space
-//! and does touch Parley; it is here rather than in the renderer because both
-//! the inline preview and the full viewer draw the same shapes, and two
-//! copies of "what a diff looks like" would drift.
-//!
-//! Three contracts from the crate rustdoc (`kaijutsu-diff`) live here:
-//!
-//! - **Color is semantic** (Decision 8). The preview text carries no escape
-//!   codes; a line's meaning travels as a [`DiffLineClass`] and the theme
-//!   picks the color. That is what keeps a diff re-diffable at word level,
-//!   foldable, and clean when a model hydrates it.
-//! - **Truncate before layout.** `truncate_to_bytes(MAX_RENDER_BYTES)` runs
-//!   before a single glyph is shaped: the parse ceiling is 16 MiB and Parley
-//!   is on the main thread. Truncation is a *projection* — the block keeps the
-//!   whole diff — and it cuts on whole-hunk boundaries, so a preview never
-//!   reads as a complete-but-smaller patch.
-//! - **A declared diff that does not parse is a visible error**, never an
-//!   empty cell and never a crash. Content and content-type are separate
-//!   fields on the block, set independently, so "declares itself a diff,
-//!   holds something else" is a legitimate state, not a bug to assume away.
+//! Pure projection (`DiffPreview`, `view_rows`, `cursor_byte`) converts diff
+//! models into classed lines with semantic [`DiffLineClass`]es (colored from
+//! theme) and `MAX_RENDER_BYTES` truncation on hunk boundaries. The geometry
+//! section turns laid-out previews into background bands, word washes, and
+//! minimap quads.
 
 use kaijutsu_diff::{
     DiffModel, DiffStat, FileChange, LineKind,
@@ -38,114 +15,54 @@ use kaijutsu_types::ContentType;
 
 use crate::text::msdf::geometry::{GeometryVertex, stroke_line_quad};
 
-/// Longest single preview line, in chars, before it is elided with `…`.
-///
-/// `truncate_to_bytes` bounds the *whole* preview but says nothing about the
-/// shape of what survives: twenty lines of a minified bundle is a megabyte of
-/// text inside the line budget, and Parley would wrap every byte of it. A
-/// preview line past this width has stopped being readable anyway.
+/// Longest single preview line in chars before eliding with `…`.
 pub const MAX_PREVIEW_LINE_CHARS: usize = 500;
 
-/// What one preview line *means*. The renderer turns this into a color and,
-/// for the tinted kinds, a background band.
+/// Semantic meaning of one preview line, mapped to colors/bands by the renderer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffLineClass {
-    /// The diffstat header (`3 files, +42 −17`).
     Stat,
-    /// A per-file path header.
     FileHeader,
-    /// A `@@ … @@` hunk header.
     HunkHeader,
-    /// An added line. Tinted.
     Insert,
-    /// A removed line. Tinted.
     Delete,
-    /// An unchanged context line.
     Context,
-    /// An omission note — what the preview is not showing.
     Meta,
-    /// The banner of a block that declares itself a diff and does not parse.
-    /// Tinted.
     Error,
 }
 
-/// One logical line of a preview: where it lives in
-/// [`DiffPreview::plain_text`] and what it means.
-///
-/// `start..end` is **contiguous with its neighbours** — `end` is the start of
-/// the next line, so the newline separating them belongs to the earlier line
-/// and every byte of `plain_text` maps to exactly one `PreviewLine`. That is
-/// what lets both the brush lookup (which is given a shaping run's start byte)
-/// and the band lookup (which is given a wrapped visual row's start byte)
-/// answer with a plain containment test.
+/// One contiguous logical line in [`DiffPreview::plain_text`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreviewLine {
-    /// Byte offset of the line's first byte in `plain_text`.
     pub start: usize,
-    /// Byte offset one past the line's newline (= the next line's `start`).
     pub end: usize,
-    /// Byte offset where the diff line's own text begins — one past `start`
-    /// for a body line (skipping the ` `/`+`/`-` prefix, always one ASCII
-    /// byte), equal to `start` for every other class.
-    ///
-    /// This is the translation slice 6 needs: `kaijutsu_diff::WordSpan`
-    /// indexes **bytes of `DiffLine::text`**, so a word span becomes a range
-    /// in `plain_text` by adding `text_start`. No char/grapheme conversion is
-    /// involved anywhere on this path.
+    /// Byte offset where the line's own text starts (`start + 1` for body lines,
+    /// skipping the ` `/`+`/`-` prefix; `start` otherwise).
     pub text_start: usize,
-    /// Semantic class.
     pub class: DiffLineClass,
 }
 
-/// A byte range of [`DiffPreview::plain_text`] that the word-level refinement
-/// marked as *changed within its line* — the intra-line half of the diff.
-///
-/// Separate from [`PreviewLine`] rather than a field on it, for two reasons:
-/// `PreviewLine` stays `Copy` (the band and class lookups index it per visual
-/// row, per frame), and the renderer wants one flat, sorted, non-overlapping
-/// list to turn into brush spans anyway.
-///
-/// Ranges are absolute in `plain_text`: [`kaijutsu_diff::WordSpan`] indexes
-/// bytes of `DiffLine::text`, and the translation is `+ text_start`
-/// ([`PreviewLine::text_start`]) — plus the elision clip, see
-/// [`elision_cut`].
+/// Byte range in `plain_text` marked changed by intra-line word refinement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WordHighlight {
-    /// Inclusive start byte offset in `plain_text`.
     pub start: usize,
-    /// Exclusive end byte offset in `plain_text`.
     pub end: usize,
-    /// The class of the line the span belongs to — [`DiffLineClass::Insert`]
-    /// or [`DiffLineClass::Delete`]. The renderer picks the emphasis color
-    /// from it.
     pub class: DiffLineClass,
 }
 
-/// A parsed, budgeted, class-annotated inline preview of a diff block.
+/// Parsed, budgeted, class-annotated inline preview of a diff block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffPreview {
-    /// The exact text to lay out — stat header, then the previewed lines.
-    /// Has no trailing newline (a trailing newline would cost a blank
-    /// laid-out row and an extra line of block height).
+    /// Text to lay out (no trailing newline so Parley doesn't add an empty row).
     pub plain_text: String,
-    /// One entry per line of `plain_text`, in order, contiguous.
     pub lines: Vec<PreviewLine>,
-    /// Intra-line changed ranges, ascending and non-overlapping. Empty for an
-    /// error preview and for any line the refinement had no counterpart for.
     pub words: Vec<WordHighlight>,
-    /// The stat of the **whole** diff, not of the previewed slice — the stat
-    /// describes the change, the body is what fits.
+    /// Stat of the whole diff, not just the truncated preview.
     pub stat: DiffStat,
-    /// True when the content declared itself a diff and did not parse.
     pub is_error: bool,
 }
 
 impl DiffPreview {
-    /// The class covering byte `offset`, if any.
-    ///
-    /// `None` only past the end of the text (Parley reports a trailing empty
-    /// line for text that ends in a newline; we do not produce one, but a
-    /// caller must not be able to panic on the question).
     pub fn class_at(&self, offset: usize) -> Option<DiffLineClass> {
         self.lines
             .iter()
@@ -154,22 +71,7 @@ impl DiffPreview {
     }
 }
 
-/// Map a block's declared [`ContentType`] onto a diff tokenizer profile.
-///
-/// Deliberately **exhaustive**: `kaijutsu-diff` keeps its own `DiffProfile`
-/// vocabulary precisely so MIME growth never reaches the algorithm crate, and
-/// this is the edge where the two meet. A new `ContentType` variant must be a
-/// compile error here — a wildcard would silently hand new content to the
-/// default tokenizer, which is exactly the "quietly wrong" failure the
-/// pre-merge review flagged.
-///
-/// Today only `Diff` (a declared diff block) and `Plain` (a sniffed
-/// ` ```diff ` fence) actually arrive. The remaining arms are where per-content
-/// profiles land once a diff block records *what it diffed*: markdown wants
-/// the deferred `Paragraph` profile (prose rewraps, so line identity is weak)
-/// and ABC wants `AbcBars` (hunks on measures, not text lines). Both are
-/// documented-not-implemented in `kaijutsu_diff::profile`, so mapping them to
-/// `LineWord` today is the honest answer, not a fallback.
+/// Exhaustive mapping from [`ContentType`] to [`kaijutsu_diff::DiffProfile`].
 pub fn diff_profile_for(content_type: ContentType) -> kaijutsu_diff::DiffProfile {
     use kaijutsu_diff::DiffProfile;
     match content_type {
@@ -180,10 +82,7 @@ pub fn diff_profile_for(content_type: ContentType) -> kaijutsu_diff::DiffProfile
     }
 }
 
-/// Parse `text` as a unified diff and build its inline preview.
-///
-/// Never fails and never returns an empty preview: unparseable content becomes
-/// an error preview that names the problem and still shows the source.
+/// Parses `text` as a unified diff, returning an error preview if unparseable.
 pub fn build_diff_preview(text: &str, content_type: ContentType) -> DiffPreview {
     let options = kaijutsu_diff::DiffOptions {
         profile: diff_profile_for(content_type),
@@ -195,34 +94,20 @@ pub fn build_diff_preview(text: &str, content_type: ContentType) -> DiffPreview 
     }
 }
 
-/// Parse `text` as a diff, or report why not.
-///
-/// The sniffing path wants this: an undeclared ` ```diff ` fence that turns out
-/// not to be a diff must fall through to the ordinary text/markdown rendering,
-/// never hijack the block into a diff error banner.
+/// Parses `text` as a diff for heuristic sniffing (`None` on failure or empty parse).
 pub fn try_build_diff_preview(text: &str, content_type: ContentType) -> Option<DiffPreview> {
     let options = kaijutsu_diff::DiffOptions {
         profile: diff_profile_for(content_type),
         ..Default::default()
     };
     let model = parse_with(text, &options).ok()?;
-    // An empty parse is not a diff. `parse` accepts empty input as an empty
-    // model, so without this every fenced block with nothing diff-shaped in it
-    // would sniff as a (blank) diff.
     if model.files.is_empty() {
         return None;
     }
     Some(preview_from_model(&model))
 }
 
-/// Where display elision cut `text`, as a byte offset into it.
-///
-/// [`crate::text::truncate_chars`] keeps `max - 1` chars and appends `…`, so
-/// this is the byte length of the part that *survived unchanged* — the point
-/// past which a [`kaijutsu_diff::WordSpan`] no longer describes anything on
-/// screen. A span past it would index into the ellipsis or off the end of the
-/// line entirely (the failure the slice-4 post-ship review flagged), and one
-/// straddling it is clipped here rather than drawn over the `…`.
+/// Byte length of the prefix of `text` that survives display elision (`max - 1` chars).
 fn elision_cut(text: &str, max_chars: usize) -> usize {
     if max_chars == 0 {
         return 0;
@@ -482,24 +367,8 @@ fn error_preview_with(text: &str, reason: &str, max_lines: usize) -> DiffPreview
     b.finish(DiffStat::default(), true)
 }
 
-// ════════════════════════════════════════════════════════════════════════════
-// The full viewer's projection
-// ════════════════════════════════════════════════════════════════════════════
-
-/// Longest single line the FULL viewer lays out before eliding it.
-///
-/// Wider than the inline preview's budget — the full screen is where you go to
-/// actually read a line — but still bounded, for the same reason: one minified
-/// bundle line inside the byte budget is a screenful of wrapped text and a
-/// Parley stall. Elision is *display only*; yank reads `DiffCore`'s canonical
-/// text, which is never elided.
 pub const MAX_VIEW_LINE_CHARS: usize = 2_000;
 
-/// What a [`kaijutsu_diff::RowKind`] means to the renderer.
-///
-/// Exhaustive on purpose, like [`diff_profile_for`]: a new row kind in
-/// `kaijutsu-diff` must be a compile error here rather than silently painting
-/// itself context-colored.
 pub fn class_for_row(kind: kaijutsu_diff::RowKind) -> DiffLineClass {
     use kaijutsu_diff::RowKind;
     match kind {
@@ -513,36 +382,9 @@ pub fn class_for_row(kind: kaijutsu_diff::RowKind) -> DiffLineClass {
     }
 }
 
-/// Project a frozen [`DiffCore`] into the classed, laid-out form the renderer
-/// already knows how to draw.
-///
-/// The same [`DiffPreview`] shape the inline preview produces, so the full
-/// screen reuses `build_diff_span_brushes` and [`build_diff_band_geometry`]
-/// verbatim instead of growing a parallel rendering path. Two differences from
-/// the inline preview, both deliberate:
-///
-/// - **No stat header.** The text is byte-for-byte `DiffCore::text()` — the
-///   canonical diff — so a row index means the same thing to the renderer and
-///   to the cursor. The stat is drawn in its own header strip instead.
-/// - **No line budget.** The whole diff is shown; only absurd single lines are
-///   elided ([`MAX_VIEW_LINE_CHARS`]). The byte budget was already spent when
-///   the core was built.
-///
-/// **`rows` indexes `DiffCore::visible_rows`, not the canonical rows**, and
-/// `preview.lines[i]` is the row `visible_rows()[rows.start + i]` names — one
-/// for one, in order. Folding is a projection (`docs/diff.md` slice 6): a
-/// folded hunk's body is simply not in that list, its header stays and picks
-/// up a `⋯ N lines folded` indicator here. The cursor and the selection are
-/// published in the same visible coordinates (`cursor_visible_row`,
-/// `selection_visible_rows`), so everything the viewer addresses agrees.
-/// Yank is unaffected either way: it reads the core's canonical text, which
-/// folding never touches.
-///
-/// It takes a **window** rather than the whole diff because a diff bounded
-/// only by `MAX_RENDER_BYTES` is up to a megabyte of text, and Parley-shaping
-/// a megabyte to draw forty visible lines is a frame no GPU saves you from.
-/// The viewer lays out a band of rows around the cursor and rebuilds it when
-/// the cursor leaves; the caller owns `rows.start`.
+/// Projects a visible-row window of [`DiffCore`] into a [`DiffPreview`] so the
+/// full viewer shares rendering with inline previews (canonical text, no stat
+/// header, folded hunks get a fold-count suffix).
 pub fn view_rows(core: &kaijutsu_diff::DiffCore, rows: std::ops::Range<usize>) -> DiffPreview {
     let mut b = PreviewBuilder::new();
     let text = core.text();
@@ -621,20 +463,7 @@ pub fn error_view(text: &str, reason: &str) -> DiffPreview {
     error_preview_with(text, reason, 500)
 }
 
-/// The byte offset in [`DiffPreview::plain_text`] of `column` on preview line
-/// `line`, clamped to the **end** of that line's text.
-///
-/// `column` is counted in **chars** — modalkit's unit, since its buffer is a
-/// char-indexed rope (`DiffCore::cursor_col`) — and everything downstream of
-/// here is bytes, so this is the one conversion on the path. The clamp stops
-/// at the line's text, never past its newline, so a range built from two of
-/// these can never leak into the next line.
-///
-/// This is the **exclusive-end-friendly** form: use it for the end of a
-/// selection, where "one past the last selected char" is exactly what is
-/// wanted. For placing a cursor *on* a character, use [`cursor_byte`].
-///
-/// `None` only for a line index the preview does not have.
+/// Byte offset of `column` on `line`, clamped to the line's text end (exclusive-end-friendly).
 pub fn column_byte(preview: &DiffPreview, line: usize, column: usize) -> Option<usize> {
     let l = preview.lines.get(line)?;
     let text = preview.plain_text[l.start..l.end].trim_end_matches('\n');
@@ -646,21 +475,8 @@ pub fn column_byte(preview: &DiffPreview, line: usize, column: usize) -> Option<
     Some(l.start + offset)
 }
 
-/// Where to *draw* the cursor for `column` on preview line `line`: the byte
-/// offset of a real character, never of the line's newline.
-///
-/// The distinction is not pedantry. `text.len()` is the offset of the
-/// terminating `\n`, and Parley's `Cursor::from_byte_index(.., Downstream)`
-/// resolves that onto the **following** visual row — so a goal column past the
-/// end of a short line (vim's `$` then `j`) drew the cursor one line below
-/// where the viewer thought it was. The core clamps the column too
-/// (`DiffCore::cursor_col`); this is the other half, and it holds even if a
-/// future caller hands over an unclamped column.
-///
-/// A line with no characters at all has no byte that is not its newline; it
-/// returns the line start, and the caller draws a zero-width cursor there.
-/// (The diff viewer has no such line — every row carries at least a prefix or
-/// a header — but the error view's source lines can be empty.)
+/// Byte offset of the character under `column` on `line` (clamped onto the last
+/// char rather than `\n`, so Parley doesn't place the cursor on the next visual row).
 pub fn cursor_byte(preview: &DiffPreview, line: usize, column: usize) -> Option<usize> {
     let l = preview.lines.get(line)?;
     let text = preview.plain_text[l.start..l.end].trim_end_matches('\n');
@@ -787,17 +603,7 @@ pub fn build_diff_band_geometry(
     out
 }
 
-/// Build the visual-line selection highlight as full-width bands.
-///
-/// Line bands are what the renderer can draw *today* — which is exactly why
-/// the viewer's visual mode is line-wise only until the multi-rect
-/// `BlockFxMaterial` extension lands (`docs/diff.md` slices 5/6). `rows` is the
-/// same wrapped-visual-row list the diff bands use, so a selected line that
-/// wraps is highlighted across every row it occupies.
-///
-/// `selected` is an inclusive range of **logical line indices** into
-/// `preview.lines` — the viewer's row range, straight from
-/// `DiffCore::selection_rows`.
+/// Builds line-wise visual selection highlight quads across wrapped rows.
 pub fn build_selection_band_geometry(
     preview: &DiffPreview,
     rows: &[PreviewRow],
@@ -901,20 +707,7 @@ pub fn selection_rect_geometry(
     out
 }
 
-/// Where a byte range of laid-out text actually sits: one rect per visual row
-/// it crosses.
-///
-/// Parley's `Selection::geometry` is the off-the-shelf answer `docs/vi.md`
-/// names, and it is the *only* honest one — it walks clusters, so it is right
-/// on a wrapped line and on a run whose glyphs are not uniform width, which
-/// cell-width arithmetic is not. It can report several boxes for one visual
-/// row (bidi); they are unioned per row so every consumer downstream sees the
-/// one-rect-per-row shape it expects.
-///
-/// This is the single parley query behind both the character-wise selection
-/// and the word-level background washes — the "walk clusters in the cached
-/// layout" step `docs/diff.md` recorded as the cost of word backgrounds turns
-/// out to be a library call we already had.
+/// Resolves a byte range in laid-out text to one unioned rect per visual row.
 pub fn layout_rects<B: parley::Brush>(
     layout: &parley::Layout<B>,
     bytes: std::ops::Range<usize>,
@@ -925,17 +718,7 @@ pub fn layout_rects<B: parley::Brush>(
         .collect()
 }
 
-/// [`layout_rects`] keeping each rect's **visual line index**.
-///
-/// The rect alone says where a range sits; it does not say where that line's
-/// *baseline* is, and an underline drawn from the box bottom instead of the
-/// baseline drifts with the line height. Callers that draw a decoration ask
-/// for the line and read `Layout::get(line).metrics()`; callers that draw a
-/// fill (selection, word wash) do not care and use the wrapper above.
-///
-/// Generic over parley's brush currency for the same reason the collectors
-/// are: the conversation surface's ANSI path lays out in `text::ansi::
-/// StyledBrush`, and nothing in a selection walk looks at a color.
+/// Like [`layout_rects`], keeping each rect's visual line index for baseline lookups.
 pub fn layout_rects_with_lines<B: parley::Brush>(
     layout: &parley::Layout<B>,
     bytes: std::ops::Range<usize>,
@@ -970,17 +753,7 @@ pub fn layout_rects_with_lines<B: parley::Brush>(
     out
 }
 
-/// Background washes behind the words the refinement marked changed.
-///
-/// `docs/diff.md` "Future / adjacent" wanted these and priced them at a
-/// cluster walk; [`layout_rects`] is that walk, already written by parley.
-/// They ride the **layout** tier beside the `+`/`-` bands — word spans change
-/// only when the content does — and draw over them, under the glyphs, so a
-/// changed word reads as a brighter patch inside its line's band.
-///
-/// Only the two changed classes wash. A span on any other class would be a
-/// claim the model never makes (`DiffLine::words` is empty on context lines),
-/// exactly as with the foreground emphasis.
+/// Background washes behind changed words in Insert/Delete lines.
 pub fn build_word_wash_geometry(
     preview: &DiffPreview,
     layout: &parley::Layout<peniko::Brush>,
@@ -1461,8 +1234,6 @@ mod tests {
         assert_contiguous(&p);
     }
 
-    /// A single absurd line inside the line budget must not reach Parley
-    /// whole. `truncate_to_bytes` bounds the total; this bounds the shape.
     #[test]
     fn an_enormous_single_line_is_elided() {
         let long = "x".repeat(50_000);
@@ -1477,8 +1248,6 @@ mod tests {
         assert_contiguous(&p);
     }
 
-    /// The declared-Diff-that-doesn't-parse contract: visible, named, and the
-    /// source still readable. Never empty, never a panic.
     #[test]
     fn unparseable_content_declared_as_a_diff_renders_as_a_visible_error() {
         let p = build_diff_preview("just some prose, honestly\nnot a diff\n", ContentType::Diff);
@@ -1497,8 +1266,6 @@ mod tests {
         assert_contiguous(&p);
     }
 
-    /// Every rejection in the shared corpus produces a usable error preview —
-    /// binary patches included, which is the case most likely to be huge.
     #[test]
     fn every_invalid_fixture_previews_as_an_error_never_empty() {
         for (relative, _variant) in fixtures::INVALID {
@@ -1548,9 +1315,6 @@ mod tests {
         view_rows(c, 0..c.rows().len())
     }
 
-    /// The projection's load-bearing property: one laid-out line per core row,
-    /// in order. The cursor row, the selection range, and the band lookup are
-    /// all that index — get this wrong and the cursor draws on the wrong line.
     #[test]
     fn the_full_view_is_one_line_per_core_row_in_order() {
         let c = core("canonical/multi_file.diff");
@@ -1565,9 +1329,6 @@ mod tests {
         }
     }
 
-    /// Unlike the inline preview, the full view has no line budget and no stat
-    /// header — its text IS the canonical diff, so a row index means the same
-    /// thing to the renderer and to the cursor.
     #[test]
     fn the_full_view_shows_every_line_and_leads_with_the_diff_itself() {
         // Change every tenth line, so the diff is genuinely long rather than
@@ -1654,9 +1415,6 @@ mod tests {
         }
     }
 
-    /// The full view highlights words too, and reaches them the only way it
-    /// can: through each row's provenance back into the model. Word spans are
-    /// derived, never serialized, so they are not in the canonical text.
     #[test]
     fn the_full_view_carries_word_spans_from_the_model() {
         let raw = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-the quick brown fox\n+the quick red fox\n";
@@ -1727,8 +1485,6 @@ mod tests {
         assert_contiguous(&v);
     }
 
-    /// The declared-Diff-that-doesn't-parse contract, at full-screen scale:
-    /// named, visible, source still readable — never an empty viewer.
     #[test]
     fn the_error_view_names_the_problem_and_keeps_the_source() {
         let source: String = (1..=200).map(|i| format!("not a diff {i}\n")).collect();
@@ -1766,14 +1522,8 @@ mod tests {
         assert_eq!(cursor_byte(&v, insert, 3), Some(start + 1 + 6));
     }
 
-    /// A column past the end of a short row clamps to *that* row. The two
-    /// clamps differ on purpose, and the difference is a real bug either way
-    /// round: `column_byte` stops at the end of the text (the exclusive end a
-    /// selection wants), `cursor_byte` stops **on the last character**.
-    ///
-    /// `text.len()` is the offset of the line's `\n`, and Parley resolves that
-    /// downstream — onto the NEXT visual row. `$` then `j` onto a shorter line
-    /// drew the cursor a line low until this clamp existed.
+    /// `column_byte` stops at text end (exclusive selection end), while `cursor_byte`
+    /// stops on the last char (`text.len()` is `\n`, which resolves onto the next visual row).
     #[test]
     fn the_two_column_clamps_stop_in_different_places() {
         let c = core("canonical/single_file_modify.diff");
@@ -1995,10 +1745,7 @@ mod tests {
         assert_eq!(rects.len(), layout.lines().count());
     }
 
-    /// The reversed `3..1` is the point of the test, not a typo: a caller that
-    /// computes a range backwards must get nothing back rather than a panic or
-    /// a wrapped span. Clippy can't tell a deliberate degenerate range from a
-    /// mistake, so the lint is silenced here and nowhere else.
+    /// Reversed `3..1` range is intentional to verify degenerate-range clamping.
     #[test]
     #[allow(clippy::reversed_empty_ranges)]
     fn an_empty_range_has_no_rects() {

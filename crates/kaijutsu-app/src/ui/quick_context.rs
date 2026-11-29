@@ -1,42 +1,8 @@
-//! The quick-context overlay — the Ctrl+A prefix's own panel.
+//! Quick-context overlay shown while `Ctrl+A` prefix is armed (or latched via `Ctrl+A h`).
 //!
-//! Arming the prefix does two things now: the footer shows the chord table
-//! (`ui::dock::update_hints`) and this panel *peeks*. It is the answer to
-//! "what is going on right now" that you get for free while deciding which
-//! chord to press, and it vanishes with the pending state — resolved,
-//! cancelled, or timed out — unless you hold it with `Ctrl+A h`. Held, it
-//! stops being translucent and stays until you release it (`Ctrl+A h` again,
-//! or Esc).
-//!
-//! ## Sections, not a panel
-//!
-//! The content is a `Vec<`[`PanelSection`]`>` because this surface is
-//! expected to accrete: the roster is the first section, not the panel's
-//! identity. A new section is a function returning a [`PanelSection`] plus
-//! one line in [`build_sections`] — deliberately not a registry, a trait, or
-//! a plugin hook, none of which the second section will need either.
-//!
-//! ## Rendering
-//!
-//! One MSDF render-texture surface, the same machinery the docks use
-//! (`ui::dock`'s module doc): glyphs collected into `MsdfBlockGlyphs`, the
-//! texture composited by a `BlockFxMaterial`, sizing handled by
-//! `view::block_render::resize_block_textures` via
-//! [`msdf_surface_bundle`](crate::view::block_render::msdf_surface_bundle).
-//! Chosen over Bevy `Text` nodes (which the app does not use for chrome
-//! anywhere) and over `view::overlay`'s compose-surface path (that one is
-//! built around a single editable text run with a cursor — this panel is
-//! many short runs in several colors, which is exactly the dock's shape).
-//! The dock's own glyph-collection and measurement helpers are reused rather
-//! than copied.
-//!
-//! ## Honesty
-//!
-//! Everything the panel shows about the roster is state the kernel actually
-//! published, including the states where it published nothing: see
-//! `connection::roster`'s module doc. An empty body under a "ROSTER" heading
-//! is never allowed to mean four different things at once, so the footer
-//! always says which one it is.
+//! Renders `[PanelSection]`s (starting with the live roster from `connection::roster`,
+//! surfacing fetch/unknown/unparsed states) onto an MSDF render-texture node using
+//! the dock text helpers.
 
 use bevy::prelude::*;
 
@@ -212,27 +178,8 @@ pub fn roster_section(feed: &RosterFeed, now_ms: i64, now_secs: f64) -> PanelSec
     }
 }
 
-/// One roster row as a line.
-///
-/// `● amy [active] at the keys @moltar`
-/// `◐ 4m context:0011223`
-/// `◇ claude-code (stale)`
-///
-/// A `recent` row ALWAYS carries its age: "inferred from activity" is only
-/// meaningful with the activity's age attached, and an age we do not have is
-/// `?`, not a silently omitted one.
-///
-/// **The age subtracts two clocks, knowingly.** `row.recorded_at` is the
-/// *kernel's* wall clock; `now_ms` is *ours*. `docs/midi.md` "The one
-/// timebase" is why the kernel stamps `recorded_at` itself rather than
-/// trusting a source's clock — but that discipline ends at the kernel, and
-/// nothing on the wire tells a client what the kernel thinks the time is, so
-/// a client-rendered delta has no way to be skew-free today. We render it
-/// anyway on the assumption that kaijutsu's machines share an NTP-disciplined
-/// LAN, which bounds the error far below the resolution this display uses
-/// (`format_age` is coarse from a minute up, and clamps a negative delta to
-/// `now`). An age like "4m" is therefore ±seconds, not exact. The fix —
-/// giving the index a kernel-now reference — is filed in docs/issues.md.
+/// Format one roster row. Recent rows always show age (`recorded_at` kernel clock
+/// vs local `now_ms`, assuming LAN NTP; adding a kernel-now reference is in `docs/issues.md`).
 pub fn row_line(row: &RosterRow, now_ms: i64) -> PanelLine {
     let kind = row.liveness_kind.as_ref();
     let mut text = String::new();
@@ -321,12 +268,7 @@ pub fn footer_lines(feed: &RosterFeed, now_secs: f64) -> Vec<PanelLine> {
     out
 }
 
-/// A duration in milliseconds as a short age: `now`, `42s`, `4m`, `3h`, `2d`.
-///
-/// A negative delta means the kernel's clock is ahead of ours. The kernel is
-/// the one timebase for freshness (`docs/midi.md`), so we do not try to
-/// correct for it and we do not render a negative age — it clamps to `now`,
-/// which is what a few hundred milliseconds of skew actually means.
+/// Short age formatting (`now`, `42s`, `4m`, `3h`, `2d`), clamping small clock skew to `now`.
 pub fn format_age(delta_ms: i64) -> String {
     let secs = delta_ms.max(0) / 1000;
     if secs < 1 {

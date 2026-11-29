@@ -1,43 +1,9 @@
 //! Geometry, rasters, and shaping for rich content on the surface.
 //!
-//! Four of the seven [`RichContentKind`]s draw something parley cannot — an
-//! engraved staff, a diff's background bands, a sparkline plot, an image
-//! placeholder — and one (SVG) draws a CPU raster. This module is where those
-//! are built, using the same shared builders every rich-content renderer
-//! calls: `collect_music_geometry` /
-//! `collect_music_glyphs` / `collect_music_text_glyphs` for ABC,
-//! `build_diff_band_geometry` + `build_word_wash_geometry` for diffs,
-//! `build_sparkline_vertices` for sparklines, `rasterize_svg` for SVG. Sharing
-//! the builders is the whole point: two renderers that agree about what a
-//! diff *is* but disagree about where its bands go would be worse than one
-//! renderer.
-//!
-//! # Three rules the drawn kinds live by
-//!
-//! - **One chunk per drawing.** ABC uses one drawing per system so the
-//!   notation and staff geometry stack at the same offsets. A diff and its
-//!   word washes share one drawing and one set of byte offsets.
-//! - **Main thread only.** ABC glyph collection mutates [`MsdfAtlas`], and the
-//!   colors these bake come from [`Theme`] rather than from the block's own
-//!   color. Neither travels to `AsyncComputeTaskPool` today, and the work is
-//!   small and rare enough that sending it there would be machinery without a
-//!   payoff. `shape_visible_blocks` keeps them off the backlog.
-//! - **Theme colors are a shaping input, for these kinds only.** A diff band
-//!   is `theme.diff_insert_bg`, not the block's text color, so a theme swap
-//!   must re-build the geometry — which is why [`super::shape_cache::ShapeKey`]
-//!   carries `baked_theme_epoch`, and why it is zero for everything else (a
-//!   theme swap must never re-shape the whole conversation; that is the
-//!   full-document rebake this rewrite deletes).
-//!
-//! # Accepted limitation: cross-lane snap (≤1 physical px)
-//!
-//! Glyphs snap each baseline to a physical row; geometry snaps one anchor
-//! per run and keeps its vertices rigid (a 1px staff line must not vanish or
-//! double). The two roundings can disagree by up to one physical pixel, so
-//! an ABC notehead can sit ≤1px off its staff line, jittering with scroll.
-//! Inherent to the two-lane design — per-vertex snapping would deform the
-//! geometry, per-run glyph snapping would unspace the text. Reviewed and
-//! accepted 2026-08-18; revisit only if it reads as wrong at 1x.
+//! Drawn rich kinds (ABC, diff, sparkline, SVG, media) shape as a single
+//! main-thread chunk and bake theme colors (so `ShapeKey::baked_theme_epoch`
+//! tracks theme swaps for them). Note: glyphs snap per baseline while geometry
+//! snaps one anchor per run, so cross-lane alignment can differ by <= 1px.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -75,11 +41,7 @@ pub const MEDIA_PLACEHOLDER_HEIGHT: f32 = 120.0;
 /// Padding the sparkline plot keeps inside its box.
 pub const SPARKLINE_PADDING: f32 = 4.0;
 
-/// Everything the drawn kinds need that isn't per-block.
-///
-/// Bundled because three of the four builders want the atlas *and* the font
-/// map *and* the theme, and a five-argument free function would put the
-/// borrow checker in charge of the signature.
+/// Shared resources needed to shape a drawn rich block on the main thread.
 pub struct RichShaper<'a> {
     pub font: &'a VelloFont,
     pub theme: &'a Theme,
@@ -89,16 +51,7 @@ pub struct RichShaper<'a> {
 }
 
 impl RichShaper<'_> {
-    /// Shape one rich block into a single chunk carrying both its glyphs and
-    /// its geometry.
-    ///
-    /// `text` / `spans` are what `super::content::detect` decided this kind
-    /// shapes (empty for the drawn-only kinds); `wrap_width` is the block's
-    /// content width — `chrome::BlockLayout::wrap_width`, i.e.
-    /// `width - pad_left - pad_right`. Geometry and glyphs both come out in
-    /// **chunk-local** coordinates (origin at the block's text origin), so
-    /// assembly adds the document y and the indent x exactly as it does for
-    /// plain text.
+    /// Shape one rich block into a single chunk in chunk-local logical coordinates.
     pub fn shape(
         &mut self,
         kind: &RichContentKind,
@@ -347,26 +300,13 @@ pub struct SvgRaster {
     pub image: Handle<Image>,
 }
 
-/// Rasterized SVGs, keyed by block.
-///
-/// **Lifetime.** An entry is replaced when its `(content_version, physical
-/// size)` moves — the old `Handle<Image>` drops with it, and the asset with
-/// the handle — and dropped entirely when the block leaves
-/// [`BlockContentCache`] (context switch, truncation, exclusion). It is not
-/// bounded by a screen band: a raster costs one texture and there are never
-/// many, while re-rastering on every scroll past would be visible work. That
-/// makes the document, not the viewport, the eviction unit — deliberately
-/// different from `ShapedBlockCache`, whose glyphs dominate memory.
+/// Rasterized SVGs, keyed by block and kept for the lifetime of `BlockContentCache`.
 #[derive(Resource, Debug, Default)]
 pub struct SvgRasterCache {
     entries: HashMap<BlockId, SvgRaster>,
 }
 
-// No generation counter here, deliberately: quads are assembled and uploaded
-// every frame (`extract::extract_conversation_surfaces`), so a raster
-// landing, being replaced, or dropping reaches the GPU on its own. A
-// `WindowKey` coupling existed briefly and only forced needless glyph/
-// geometry re-uploads — deleted per review, 2026-08-18.
+// Quads are assembled every frame during extraction, so no generation counter is needed here.
 
 impl SvgRasterCache {
     pub fn get(&self, id: &BlockId) -> Option<&SvgRaster> {
@@ -439,14 +379,7 @@ pub fn sync_svg_rasters(
     mut images: ResMut<Assets<Image>>,
     mut cache: ResMut<SvgRasterCache>,
 ) {
-    // Blocks that left the document keep neither text nor pixels — and a
-    // block that STOPPED BEING AN SVG loses its raster too. Retaining on
-    // document liveness alone left the old bitmap behind when a block's
-    // content was edited to another kind: the band walk below skips
-    // non-SVG blocks without dropping their entry, and `assemble_quads`
-    // draws any raster it finds, so the stale image sat behind the new
-    // text indefinitely (found by review, 2026-08-18). Cheap to ask first:
-    // the common case is an empty cache and an early return.
+    // Drop rasters for blocks that left the document or changed away from SVG.
     if !cache.is_empty() {
         cache.retain(|id| {
             content
@@ -724,10 +657,6 @@ mod tests {
         assert!(!cache.is_current(&block_id(2), 7, (200, 100)));
     }
 
-    /// The cache has no generation counter — quads are assembled and
-    /// uploaded every frame, so replacement/drop reach the GPU on their own
-    /// (the WindowKey coupling was deleted per review, 2026-08-18). What
-    /// still matters is that retain actually drops entries.
     #[test]
     fn retain_drops_rejected_entries() {
         let mut cache = SvgRasterCache::default();

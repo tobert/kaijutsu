@@ -1,17 +1,8 @@
-//! Stable per-installation client id.
+//! Stable per-installation client id (`~/.local/share/kaijutsu/client-id`).
 //!
-//! The kernel keys per-client view state (the `client_views` KernelDb row —
-//! see `docs/shared-state.md` "Retiring KV", `setLastContext`/`getClientView`)
-//! by this id, so two app instances never clobber each other's "which context
-//! am I looking at." That needs a stable id surviving restarts — which the
-//! app does not otherwise have (`"bevy-client"` is a fixed instance label,
-//! not unique).
-//!
-//! We seed a UUID at `~/.local/share/kaijutsu/client-id` on first run and read
-//! it thereafter. Failure mode, accepted by design: if the seed file is lost the
-//! next run mints a new UUID and the prior row orphans under the old id (rows
-//! aren't enumerated as "mine" by any other means). At single-user scale
-//! that's tolerable.
+//! Keyed by the kernel for `client_views` (`setLastContext`/`getClientView`) so
+//! multiple client instances don't clobber each other's active context. Losing
+//! the seed file mints a fresh UUID and orphans the previous row.
 
 use std::path::{Path, PathBuf};
 

@@ -1,49 +1,9 @@
-//! Chrome: block borders, focus ring, role dividers — as instanced SDF quads
-//! in the surface's own pass.
+//! Block borders, focus ring, and role dividers rendered as instanced SDF quads.
 //!
-//! The legacy path draws every one of these with a per-block
-//! `BlockFxMaterial` (`shaders::sync_block_fx` + `assets/shaders/block_fx.wesl`),
-//! which means one UI node, one material asset and one full-screen-ish
-//! fragment pass **per block**. The surface path has no per-block node to hang
-//! a material on, so the same SDF math moves into
-//! `assets/shaders/surface_chrome.wgsl` and runs once per pane over an
-//! instance buffer — one quad per bordered block, in document space, sharing
-//! the glyph pass's scroll uniform.
-//!
-//! # Three things this module owns
-//!
-//! 1. **Layout.** [`surface_block_layout`] is the one place that knows a
-//!    bordered block is narrower than the column and that its text starts
-//!    inside the padding. Both the shaper (wrap width) and the instance
-//!    builder (border rect) call it, so text can never disagree with the box
-//!    drawn around it.
-//! 2. **Style.** [`BlockChromeCache`] runs `cell::block_border`'s pure core
-//!    (`compute_border_style`) over the surface's content cache. Same rules,
-//!    same theme tokens, no ECS — the legacy system keeps its own caller.
-//! 3. **Instances.** [`build_chrome_instances`] reduces the built window's
-//!    rows to [`ChromeInstance`]s and bumps its **own** version. Focus moves
-//!    and status pulses must never touch `buffer_version`: re-uploading a
-//!    screenful of glyphs because a border changed color is exactly the cost
-//!    this rewrite exists to remove.
-//!
-//! # Draw order (the finding)
-//!
-//! `block_fx.wesl` composites the border stroke *and* the glow **behind** the
-//! text — both are masked by `1.0 - result.a`, where `result` already holds
-//! the block's glyphs. The only things it draws in front are the cursor beam
-//! and the selection wash, and the conversation surface has neither (the
-//! compose box is a different surface; there is no conversation selection
-//! yet). So the surface pass draws **all** chrome first, then glyphs over it,
-//! and there is no chrome-front pass in this slice. Add one when a selection
-//! or cursor lands on the conversation — not before.
-//!
-//! # Where the words are
-//!
-//! Block border captions live in [`super::labels`] and are drawn by the
-//! glyph pass. [`border_label_gaps`] turns a block's shaped captions
-//! into the stroke-suppressed ranges and fieldset insets its
-//! [`ChromeInstance`] carries, using `labels`' own placement arithmetic so the
-//! gap and the letters in it are never computed twice.
+//! Owns [`surface_block_layout`] (box/padding/wrap width), [`BlockChromeCache`],
+//! and [`build_chrome_instances`] (versions independently of glyphs so focus
+//! moves and status pulses don't re-upload glyph buffers). Border captions live
+//! in [`super::labels`] and [`border_label_gaps`] carves stroke gaps for them.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -107,22 +67,10 @@ impl BlockLayout {
     }
 }
 
-/// Lay one block out: indent, the border's own margin, and the padding the
-/// border reserves for text.
+/// Compute horizontal layout for one block: indent, border margin, and text padding.
 ///
-/// `padding` is `None` for a block with no border, and then this degenerates
-/// to slice 1's behavior exactly — full column width, no insets — which is
-/// most of the conversation (plain user/assistant text draws no border under
-/// the default theme).
-///
-/// **Divergence from the deleted per-block-cell renderer, on purpose.** That
-/// renderer gave a bordered cell `width: 100%` *plus* a `glow_radius * 0.5`
-/// margin on each side, so the node overflowed its own column by that margin
-/// and the pane's `Overflow::clip` cut the right border. There is nothing to
-/// clip against here, so the box is symmetric: the column loses
-/// `glow_radius` of width rather than hanging 5px into the pane padding. The
-/// wrap width therefore differs by that same margin on bordered blocks —
-/// visible as a slightly earlier line break, not as a layout error.
+/// Bordered blocks subtract `glow_radius` symmetrically from column width rather than
+/// overflowing into pane padding, so text wraps slightly narrower inside borders.
 pub fn surface_block_layout(
     container_width: f32,
     indent_level: u32,
@@ -285,25 +233,7 @@ impl BlockChromeCache {
     }
 }
 
-/// Recompute every cached block's border style and layout.
-///
-/// Runs in [`super::SurfaceSet::Content`] **after** `sync_block_content` and
-/// before shaping, because the wrap width a block shapes at is decided here.
-/// Bounded by **the geometry band, not the content cache**: this walks the
-/// same rows `sync_block_content` formats (the content band, [`super::content::CONTENT_SLACK_SCREENS`]
-/// screens of slack), which is a strict superset of the shape band and of any
-/// window the hysteresis can leave built. Walking the content *cache* instead
-/// would be O(everything ever scrolled past) — that cache only evicts blocks
-/// which left the **document**, never blocks which left the band, so its size
-/// grows with scroll-through distance (found by kaibo/deepseek review,
-/// 2026-08-18; the first version of this system did exactly that).
-///
-/// Per-row cost is a match on the block's
-/// [`BorderInputs`](crate::cell::block_border::BorderInputs) plus, for the
-/// bordered kinds, the label strings `compute_border_style` builds. Those
-/// allocations are now *used* — the shape pass reads them straight off this
-/// cache ([`super::labels::block_label_spec`]) and probes its run cache with
-/// them, allocating nothing further.
+/// Recomputes border style and layout across the content band (not the full cache).
 #[allow(clippy::too_many_arguments)]
 pub fn sync_block_chrome(
     entities: Res<EditorEntities>,
@@ -657,21 +587,14 @@ fn excluded_stripe_instance(
 ///
 /// The label itself is already drawn — `window::assemble_runs` emits it as a
 /// glyph run from [`HeaderLabelCache`], in the role's own color — so what
-/// parity needs here is the rule and the gap, whose arithmetic is
-/// `role_divider`'s and is not restated.
-///
-/// The rule is structure, so every role draws the same subdued chrome color.
-/// A full-width role-colored line would be the loudest thing in the
-/// transcript, and the label already carries the role.
+/// Build a horizontal divider instance. The rule always uses subdued `theme.border` chrome.
 pub fn divider_instance(
     rect: [f32; 4],
     label_width: Option<f32>,
     theme: &Theme,
 ) -> ChromeInstance {
     let color = theme.border;
-    // No label shaped yet (its metrics epoch just moved, or the atlas isn't
-    // up): draw the rule unbroken rather than guessing a gap the label won't
-    // land in.
+    // If no label is shaped yet, draw the rule unbroken rather than guessing a gap.
     let label_gap = match label_width {
         Some(width) => {
             let div = role_divider::compute_role_divider_layout(
@@ -679,7 +602,6 @@ pub fn divider_instance(
                 theme.label_inset as f64,
                 theme.label_pad as f64,
             );
-            // Only `xy`: a center line has no top/bottom edge to break.
             [div.gap_x0 as f32, div.gap_x1 as f32, 0.0, 0.0]
         }
         None => [0.0; 4],
@@ -695,39 +617,18 @@ pub fn divider_instance(
     }
 }
 
-/// A surface's chrome instances and the version that says whether they moved.
-///
-/// Separate from `ConversationSurface::buffer_version` on purpose: a focus
-/// move, a tool call finishing, an error arriving — all of them change chrome
-/// and none of them change a glyph. Sharing one version would re-upload the
-/// whole glyph buffer every time a border blinked.
+/// A surface's chrome instances and change-detection version (separate from
+/// `ConversationSurface::buffer_version` so focus/error chrome changes don't
+/// re-upload glyphs).
 #[derive(Component, Debug, Default)]
 pub struct ChromeInstances {
-    /// `Arc` so extraction hands the render world a pointer, not a copy.
     pub instances: Arc<Vec<ChromeInstance>>,
     pub version: u64,
 }
 
-/// Assemble the chrome instances for every surface's built window.
-///
-/// Runs in [`super::SurfaceSet::Window`] after `build_surface_window`, which
-/// is what decides `row_range` and where each row sits.
-///
-/// # Change detection
-///
-/// The instances are rebuilt into a scratch buffer every frame and compared
-/// against the previous ones; the version only moves when they differ. That
-/// is deliberately the dumbest thing that can work, and it was chosen over a
-/// hash of the inputs because the input set is genuinely wide — geometry
-/// offsets, per-block status/error/exclusion, focus, theme, container width,
-/// and the shaped label widths that size the divider gaps — and a hash that
-/// forgets one of them fails *silently*, as a border that never updates. The
-/// cost it buys off is a walk of at most a window's worth of rows (~100) plus
-/// a `memcmp`; the expensive thing (the GPU upload) is still gated on the
-/// comparison. Revisit if a profile ever shows it.
-///
-/// Instances are document-space. The wall clock affects opacity only during
-/// a recorded error's attention window.
+/// Assemble document-space chrome instances for every surface's built window
+/// after `build_surface_window`, bumping `version` only when the rebuilt vector
+/// differs from the previous frame.
 pub fn build_chrome_instances(
     entities: Res<EditorEntities>,
     geometries: Query<&ConversationGeometry>,
@@ -808,14 +709,7 @@ pub fn collect_chrome_instances(
                 let Some(entry) = chrome.get(&id) else {
                     continue;
                 };
-                // Focus keys off `FocusTarget.block_id` — the conversation
-                // is entity-free, so there is no per-block marker component
-                // to key off instead.
-                //
-                // Only the focused block pays a clone — `apply_focus_style`
-                // takes ownership (its other caller, before slice 5, was an
-                // entity `insert`, which also wanted ownership), and this
-                // runs over every in-window row every frame.
+                // Focus keys off `FocusTarget.block_id`; only focused blocks clone style.
                 let focused = focus.is_block_focused(&id);
                 let focused_style;
                 let style = if focused {
@@ -833,10 +727,7 @@ pub fn collect_chrome_instances(
                     entry.layout.rect_width,
                     row.height,
                 ];
-                // Gaps come from the *shaped* captions, so a block whose
-                // labels haven't landed yet draws an unbroken stroke rather
-                // than a notch with nothing in it — the same fallback the
-                // role divider takes.
+                // Gaps come from shaped captions; draw an unbroken stroke until labels land.
                 let gaps = shaped
                     .get(&id)
                     .map(|block| {
@@ -998,10 +889,6 @@ mod tests {
 
     // ---- layout ----------------------------------------------------------
 
-    /// The round trip the wrap-width fix rests on: what the shaper is given
-    /// plus the insets the border reserves is exactly the box drawn around
-    /// it. If these drift, text either overlaps its own border or stops
-    /// short of it.
     #[test]
     fn wrap_width_plus_padding_is_the_border_box_width() {
         let padding = BorderPadding {
@@ -1022,9 +909,6 @@ mod tests {
         assert_eq!(layout.rect_width, 790.0);
     }
 
-    /// A borderless block is slice 1 exactly: full column, no insets. Most of
-    /// the conversation is this case, so a regression here moves every line
-    /// break in the document.
     #[test]
     fn a_borderless_block_keeps_the_whole_column() {
         let layout = surface_block_layout(800.0, 0, 24.0, 10.0, None);
@@ -1103,10 +987,7 @@ mod tests {
         assert_eq!(inst.insets, [0.0, 0.0]);
     }
 
-    /// The `BorderKind`/`BorderAnimation` mappings are a contract with
-    /// `surface_chrome.wgsl`'s `BK_*` / `anim_mode` constants — and with
-    /// `sync_block_fx`, which numbers them the same way so the two paths can
-    /// be compared.
+    /// `BorderKind`/`BorderAnimation` mappings match `surface_chrome.wgsl` constants.
     #[test]
     fn kind_and_animation_map_to_the_shader_constants() {
         assert_eq!(ChromeInstance::kind_of(BorderKind::None), 0);
@@ -1270,10 +1151,6 @@ mod tests {
         }
     }
 
-    /// The gap the shader cuts is exactly the caption's width plus a pad each
-    /// side, and the stroke moves inward by the fieldset inset so the letters
-    /// straddle it. This is the whole contract between `labels` and the
-    /// shader — get it wrong and the border draws through the words.
     #[test]
     fn a_caption_cuts_a_gap_of_its_own_width_in_the_stroke() {
         let theme = Theme::default();
@@ -1382,8 +1259,6 @@ mod tests {
 
     // ---- divider ---------------------------------------------------------
 
-    /// The gap is `role_divider`'s arithmetic and nothing else — pinned
-    /// against that module's own function so the two can never drift.
     #[test]
     fn the_divider_gap_matches_role_divider() {
         let theme = Theme::default();
@@ -1410,10 +1285,6 @@ mod tests {
         assert_eq!(inst.label_gap, [0.0; 4]);
     }
 
-    /// The rule is chrome, not a role color: it takes the theme's structural
-    /// `border` token and never one of the text colors a label or a block
-    /// uses. Role identity stays in the label, which `shape_role_label` in
-    /// `shape_cache` shapes in the role's own color.
     #[test]
     fn the_role_divider_rule_is_the_subdued_chrome_token() {
         let theme = Theme::default();
@@ -1614,12 +1485,7 @@ mod tests {
 
     // ---- sync_block_chrome (the system) ----------------------------------
 
-    /// The chrome pass must cost the **band**, not the document.
-    ///
-    /// `BlockContentCache` never evicts a block that merely left the band, so
-    /// iterating it (which the first version of this system did) makes every
-    /// frame O(everything scrolled past) — with a `String` allocation per
-    /// bordered block. Found by kaibo/deepseek review, 2026-08-18.
+    /// Chrome sync must walk only the visible band, not `BlockContentCache`.
     #[test]
     fn chrome_is_computed_for_the_band_not_the_whole_content_cache() {
         let mut app = App::new();

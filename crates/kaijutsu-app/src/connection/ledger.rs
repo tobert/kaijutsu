@@ -1,37 +1,9 @@
-//! The approval ledger, mirrored app-side: one resource holding the kernel's
-//! open asks plus the last few that closed, for every renderer that wants to
-//! show them (`docs/approval-identity.md`).
+//! App-side mirror of the kernel's approval ledger (`docs/approval-identity.md`).
 //!
-//! One mirror, many readers. [`LedgerMirror`] is the only place in the app
-//! that reads the ledger or answers an ask, so a lamp, a dock badge, the ask
-//! sheet and the ledger ribbon all read the same open set and cannot disagree
-//! about it. The ledger is kernel-wide: nothing here takes a context.
-//!
-//! **The open set comes from the actor's watch.** `ActorHandle::ledger` holds
-//! the open asks, relisted on every (re)connect and kept current by the
-//! kernel's push. [`follow_ledger`] diffs each new value against the mirror:
-//! an ask that appears is offered, and an ask that leaves was answered,
-//! cancelled, or expired, from any surface. There is no timer and no polling.
-//!
-//! **Full records are read once per ask.** The watch carries an
-//! [`AskSummary`]; the sheet also shows the tool, cwd, and environment, so an
-//! ask that arrives has its [`AskDetail`] read with `get_ask`, and an ask
-//! that leaves is read once more so `recent` carries its decision. A read
-//! that fails is retried on the next ledger change, and until it lands the
-//! summary stands in for the record.
-//!
-//! **An answer is a ledger row and nothing else.** A decision key sends
-//! `decide_ask`; it authors no block in any transcript. The push that closes
-//! the ask is what takes the sheet down.
-//!
-//! **A result from a replaced connection is discarded.** Each read carries
-//! the actor generation and connection epoch it started under, and the drain
-//! drops anything else (`docs/issues.md`, "App bootstrap results need
-//! consistent connection scoping").
-//!
-//! **Design split**: the diff, the read bookkeeping, and the answer
-//! classification are pure and unit-tested with no Bevy app; only the
-//! systems at the bottom touch `bevy` or the RPC handle.
+//! [`LedgerMirror`] follows `ActorHandle::ledger`, reads full `AskDetail` records
+//! via `get_ask` on arrival and departure, and sends `decide_ask` decisions.
+//! Reads from superseded actor generations / connection epochs are dropped on drain
+//! (`docs/issues.md`). Pure diff/classification logic is tested without Bevy.
 
 use std::collections::{HashMap, HashSet};
 
@@ -359,8 +331,7 @@ pub fn summary_record(summary: &AskSummary) -> AskDetail {
 // Pure: the decision
 // ============================================================================
 
-/// What a decision key asks the kernel for, named the way the key line names
-/// them (`docs/tui.md`, "Asks").
+/// What a decision key requests from the kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     /// `a` — allow, once.
@@ -429,8 +400,7 @@ pub struct AskDecisionRequested {
     pub decision: Decision,
 }
 
-/// How the kernel answered a decision. Every arm is reported to the player:
-/// a refused write is never a silent nothing (`docs/tui.md`, "Asks").
+/// Kernel answer to a decision; all variants are surfaced to the player.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecisionOutcome {
     /// The ledger took it; the push that closes the ask follows. `remembered`
@@ -573,9 +543,7 @@ pub fn classify_answer(reply: Result<kaijutsu_client::AskAnswer, String>) -> Dec
     }
 }
 
-/// The first segment of a request id — `01a04eb6` of
-/// `01a04eb6-aaaa-…` — the handle `kj ledger list` keys on and every notice
-/// names (`docs/tui.md`, "Asks").
+/// Short prefix of a request id (`01a04eb6` of `01a04eb6-aaaa-…`) for `kj` and notices.
 pub fn short_request_id(request_id: &str) -> &str {
     request_id.split('-').next().unwrap_or(request_id)
 }
@@ -921,13 +889,7 @@ fn gate_window_attention(
     }
 }
 
-/// Ask the window manager to flag the window — the app's counterpart of the
-/// TUI's desktop notification.
-///
-/// Bevy's `Window` has no attention request, so this reaches the winit window
-/// through `WINIT_WINDOWS`, which is main-thread data (`NonSendMarker`). A
-/// window the table does not hold (a headless or test app) or a table that is
-/// borrowed is skipped, never a panic.
+/// Request window attention via winit (no-op in headless/test runs).
 fn flash_window(
     mut wanted: MessageReader<WindowAttentionWanted>,
     _main_thread: bevy::ecs::system::NonSendMarker,

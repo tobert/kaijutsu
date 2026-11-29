@@ -1,48 +1,9 @@
-//! The kernel's live roster, client side — "who is around right now" for
-//! both humans and agents (`kaijutsu-kernel/src/roster.rs` is the design
-//! record; `vfs::backends::roster` is the surface we read).
+//! Client-side mirror of `/run/roster/index` (`RosterFeed`).
 //!
-//! The kernel publishes `/run/roster/index` as a generation-stamped TSV: one
-//! header line, then one row per entity. We poll it, parse it, and hold the
-//! result in [`RosterFeed`] for `ui::quick_context` (the panel) and
-//! `ui::dock` (the presence count).
-//!
-//! **"Unknown, never absent" travels all the way to the pixels.** The kernel
-//! stores liveness as a *computed* column and refuses to invent one; this
-//! module refuses to flatten that away. Three consequences shape every type
-//! here:
-//!
-//! - `Option<T>` really means "the kernel does not know", never "false" and
-//!   never "skip the row".
-//! - [`LivenessKind`] and [`Availability`] each carry an `Unknown(String)`
-//!   arm. The kernel's vocabularies are deliberately open (a fourth liveness
-//!   kind is anticipated in its own module doc); a value we have never heard
-//!   of is preserved and displayed, not dropped and not a panic.
-//! - A structurally malformed line — wrong column count, an unparseable
-//!   `live`/`recorded_at` cell — is **counted** ([`ParsedIndex::unparsed`])
-//!   and surfaced in the panel footer. Silently dropping it would turn a
-//!   kernel bug into a shorter, plausible-looking list.
-//!
-//! [`RosterFetch`] is the same rule applied to the fetch itself: an empty
-//! list must never be the rendering of "we never asked", "this kernel has no
-//! roster", and "the read failed" all at once.
-//!
-//! ## Why the whole file, every poll
-//!
-//! The kernel stamps `FileAttr::generation` on this file so a caching reader
-//! can skip the read, and the wire now carries it: `Vfs.getattr` returns it
-//! and `KernelHandle::vfs_getattr` decodes it. This feed does not use it yet —
-//! it reads the whole index, a handful of short lines, and re-parses only when
-//! the bytes changed, which is where the real work is. Switching to
-//! getattr-then-maybe-read needs the call threaded through `ActorHandle`
-//! (docs/issues.md). Note that `Vfs.snapshot` still reports generation `0` for
-//! any non-directory (`MountTable::snapshot_node`), so the snapshot path is
-//! not the one to read it from. [`RosterFeed::revision`] is a LOCAL content
-//! revision, not the kernel's generation; nothing here pretends otherwise.
-//!
-//! The poll/drain shape (clone the handle, spawn an `IoTaskPool` task, ship
-//! the result back through `RpcResultChannel`, drain it in a chained system)
-//! is `connection::peers`' exactly.
+//! Preserves kernel uncertainty verbatim (`Option<T>` for unknown cells,
+//! `Unknown(String)` variants for open vocabularies, counted unparsed rows,
+//! and distinct [`RosterFetch`] states). Polls the whole small TSV index and
+//! re-parses when bytes change (`getattr` skip optimization tracked in `docs/issues.md`).
 
 use bevy::prelude::*;
 
@@ -181,8 +142,7 @@ pub struct RosterRow {
     pub host: Option<String>,
     pub status_text: Option<String>,
     pub availability: Option<Availability>,
-    /// The KERNEL's clock, unix millis (`docs/midi.md`'s one-timebase rule:
-    /// the kernel's stamp decides freshness, never the source's).
+    /// Kernel timestamp (unix millis) deciding freshness.
     pub recorded_at: Option<i64>,
 }
 
@@ -471,16 +431,8 @@ fn poll_roster_index(
         .detach();
 }
 
-/// Whether a read failure means "this kernel has no roster" rather than
-/// "something went wrong".
-///
-/// Reads the typed verdict the VFS now returns. Every other error — a
-/// transport fault, a timeout, a permission denial — stays an error, so a
-/// genuine fault is never dressed up as a missing feature.
-///
-/// This matched on lowercased error prose until `Vfs.read` grew a real
-/// verdict channel; the old version could not tell a refused read from an
-/// absent one except by the words the kernel happened to choose.
+/// Interpret VFS "absent" errors as "this kernel has no roster" while keeping
+/// transport, timeout, or permission errors visible.
 fn read_failure_is_absent(e: &kaijutsu_client::CallError) -> bool {
     matches!(e, kaijutsu_client::CallError::Vfs { kind, .. } if kind.is_absent())
 }
@@ -581,8 +533,6 @@ mod tests {
         assert_eq!(amy.recorded_at, Some(1_700_000_000_000));
     }
 
-    /// An empty cell is the kernel's "unknown" and must survive as `None` —
-    /// never as `false`, never as an omitted row.
     #[test]
     fn empty_cells_are_unknown_not_false() {
         let parsed = parse_roster_index(&golden()).unwrap();
@@ -667,7 +617,6 @@ mod tests {
         assert_eq!(parsed.unparsed, 1);
     }
 
-    /// A document that is not a roster index is an error, never zero rows.
     #[test]
     fn a_bad_header_is_an_error_not_an_empty_fleet() {
         assert!(parse_roster_index("").is_err(), "empty document");
@@ -693,8 +642,6 @@ mod tests {
         assert_eq!(names, vec!["arn", "zed", "mid", "abe", "new"]);
     }
 
-    /// A row with no label still names itself — kind plus a short id, never
-    /// a blank line the player cannot act on.
     #[test]
     fn a_labelless_row_falls_back_to_kind_and_short_id() {
         let row = RosterRow {
@@ -711,8 +658,6 @@ mod tests {
         assert_eq!(row.display_label(), "context:01234567");
     }
 
-    /// The dock's summary counts only entities the kernel has not marked
-    /// dead — and never counts an unknown-liveness row as absent.
     #[test]
     fn presence_counts_skip_the_explicitly_not_live() {
         let doc = format!(
@@ -733,13 +678,7 @@ mod tests {
         );
     }
 
-    /// Only a "there is nothing here" answer may read as no-roster. A real
-    /// fault must never be dressed up as a missing feature.
-    ///
-    /// The interesting case is `PermissionDenied`: a refused read and an
-    /// absent one are both failures to produce bytes, and conflating them
-    /// would render "this kernel has no roster" over a mount we simply may
-    /// not look at. `Vfs.read` carries the kind so the two never merge.
+    /// PermissionDenied or transport faults must stay errors rather than looking like no-roster.
     #[test]
     fn absence_is_recognised_narrowly() {
         use kaijutsu_client::CallError;

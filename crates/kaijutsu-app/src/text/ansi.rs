@@ -1,36 +1,10 @@
-//! ANSI style spans → shaping input for the conversation surface.
+//! ANSI style spans -> shaping input for the conversation surface.
 //!
-//! The kernel strips ANSI at ingestion and stores the projection: clean text
-//! in `BlockSnapshot::content`, semantic styling in
-//! `BlockSnapshot::style_spans` (`docs/ansi-and-beyond.md`). This module is
-//! the app's half of that contract — it turns those byte-addressed, *theme
-//! independent* spans into the two things the surface actually draws with:
-//!
-//! - [`StyledBrush`], the parley brush for the surface's ANSI shaping path.
-//!   It is a **brush** and not just a color because parley splits its glyph
-//!   runs on brush identity: two adjacent spans that are the same red but
-//!   differ in bold would otherwise resolve to one run and lose the boundary.
-//!   Carrying the style index and the MSDF weight *inside* the brush makes
-//!   the split fall out of the same mechanism that already splits on color.
-//! - [`StyledSpan`], the byte range that brush covers, plus the parts of a
-//!   span that are **not** glyph paint: the background, the underline and the
-//!   strikethrough. Those are geometry (`text::msdf::geometry`), built from
-//!   the laid-out rects of the same byte range.
-//!
-//! ## Two color currencies, on purpose
-//!
-//! An `Indexed(n)` foreground stays *semantic* all the way to the GPU: the
-//! glyph carries `style_index = n + 1` and the shader resolves it through a
-//! theme-rebuilt palette table, so a retheme is a buffer write rather than a
-//! re-shape. A truecolor `Rgb` foreground cannot retheme — it is an absolute
-//! color — so it is resolved here and rides the glyph's own color with
-//! `style_index = 0`.
-//!
-//! Geometry has no such indirection: a background quad's color lives in its
-//! vertices, so [`StyledSpan::bg`] and [`StyledSpan::ink`] are resolved
-//! CPU-side against the theme palette. **That is why an ANSI-spanned block
-//! carries the theme epoch in its `ShapeKey`** (`view::surface::shape_cache`)
-//! — baked vertex colors do not follow a retheme on their own.
+//! Turns `BlockSnapshot::style_spans` into [`StyledBrush`] (Parley splits runs
+//! on brush identity, preserving bold boundaries within the same color) and
+//! [`StyledSpan`] (background/underline/strikethrough geometry). `Indexed(n)`
+//! foregrounds defer to the GPU style table; `Rgb` and geometry colors resolve
+//! CPU-side against the theme (tracked via theme epoch in `ShapeKey`).
 
 use kaijutsu_types::{StyleAttrs, StyleColor, StyleSpan};
 
@@ -239,10 +213,8 @@ pub fn resolve_style_spans(
         let strikethrough = span.attrs.contains(StyleAttrs::STRIKETHROUGH);
         let importance = importance_of(span.attrs);
 
-        // Nothing to draw differently from the surrounding text: BLINK and
-        // ITALIC are parsed and fingerprinted but not rendered yet
-        // (`docs/ansi-and-beyond.md` deferred list), so a span carrying only
-        // those is not a reason to leave the plain shaping path.
+        // BLINK and ITALIC are parsed/fingerprinted but not yet rendered, so don't
+        // leave the plain shaping path for spans that carry nothing else.
         if fg.style_index == 0
             && fg.glyph_color == default_fg
             && bg.is_none()

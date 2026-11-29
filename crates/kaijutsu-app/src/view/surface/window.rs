@@ -1,12 +1,7 @@
-//! The scroll window: which rows a surface currently holds buffers for, and
-//! the document-space runs assembled from them.
+//! Scroll window tracking which rows a surface buffers as document-space runs.
 //!
-//! This is the module that makes the invariant true — *scrolling changes one
-//! number and touches nothing else*. The window covers the viewport plus a
-//! screen of slack on each side; inside it, a scroll is a uniform update and
-//! nothing here runs at all. Only when the offset leaves the band (or one of
-//! the discrete [`WindowKey`] tokens moves) does the window rebuild and
-//! `buffer_version` tick, which is the extractor's cue to re-upload.
+//! Normal scrolling only updates the scroll uniform; the window rebuilds and bumps
+//! `buffer_version` only when scroll leaves the slack band or a [`WindowKey`] field moves.
 
 use bevy::prelude::*;
 
@@ -107,25 +102,10 @@ fn band_contains(band: (f32, f32), offset: f32) -> bool {
     offset >= band.0 && offset <= band.1
 }
 
-/// Reduce a row range to the glyph runs that draw it.
+/// Reduce a row range to glyph runs in document space.
 ///
-/// Pure — no ECS — so the assembly the extractor performs is testable without
-/// a render world. Block rows contribute one run per shaped chunk, stacked by
-/// chunk height from the row's `y_offset`, plus their border captions;
-/// header rows contribute their cached role label,
-/// positioned inside the header row.
-///
-/// Rows with nothing shaped yet are simply absent from the output: on the
-/// surface path a not-yet-shaped row draws as empty space of the height the
-/// geometry already reserved, which is the same thing an estimate always
-/// meant. Slice 3 kept it that way rather than adding a placeholder
-/// treatment — the row still gets its chrome and its reserved height, the gap
-/// only lasts as long as a backlog task, and a skeleton drawn under text that
-/// is about to arrive reads as a flicker rather than as progress.
-///
-/// Captions are placed against the **border box**, which is why the chrome
-/// cache is a parameter: a caption is rect-local, and the shaped block only
-/// knows where its *text* starts (one padding further in).
+/// Rows not yet shaped are omitted so they reserve their estimated height as empty
+/// space until shaping completes; captions are positioned relative to the border box.
 pub fn assemble_runs(
     geom: &ConversationGeometry,
     shaped: &ShapedBlockCache,
@@ -425,13 +405,7 @@ pub fn build_surface_window(
             ),
         };
 
-        // A built-empty window is as valid as a built-full one: an empty
-        // document's `0..0` range must NOT force a rebuild every frame
-        // (found by review, 2026-08-18 — the old `!row_range.is_empty()`
-        // clause here did exactly that, bumping `buffer_version` and
-        // re-uploading empty runs each tick). "Never built" is already
-        // unmatchable: the `vh <= 0` guard above means `wanted.viewport` is
-        // nonzero, so it can never equal `WindowKey::default()`.
+        // Empty documents (`0..0`) are still valid built windows once `wanted.viewport` is nonzero.
         if surface.window.built_for == wanted
             && band_contains(surface.window.built_scroll_band, offset)
         {
@@ -1026,12 +1000,6 @@ mod tests {
         assert_eq!(surface_of(&app, surface).buffer_version, before + 1);
     }
 
-    /// A cache mutation with nothing else moving must reach the GPU: a
-    /// status-driven recolor (tool call finishing amber→fg) or an async
-    /// landing whose height exactly matched its estimate bumps NO other
-    /// `WindowKey` field, and without `shaped_generation` the window never
-    /// re-assembled and the screen kept the stale colors indefinitely
-    /// (review find, 2026-08-18).
     #[test]
     fn a_shaped_cache_mutation_alone_rebuilds_the_window() {
         let (mut app, surface) = setup_window_app(400.0);

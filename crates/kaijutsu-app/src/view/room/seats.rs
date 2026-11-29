@@ -1,32 +1,9 @@
 //! Seats at the table: one small glowing "wisp" per attached peer
-//! (`ActorHandle::list_peers` — every connected client, the Bevy app
-//! included, attaches with a `<kind>/<name>` nick), drifting in a slow orbit
-//! around the well at the center of the room. The instrument metaphor
-//! (`CLAUDE.md`'s "many hands, one keyboard"): every wisp is a hand on the
-//! instrument, not a UI widget — a firefly/familiar read, not a nameplate
-//! (mission: "at room scale they'd be illegible clutter" — a LOD-gated label
-//! on well-zoom is a follow-up, `docs/issues.md`).
+//! (`ActorHandle::list_peers`), orbiting slowly around the well.
 //!
-//! **Design split** (same stance as [`super::switchboard`]'s own header):
-//! hue derivation, home-orbit placement, the orbit+wander position curve,
-//! and the arrive/depart fade state machine are pure — no Bevy types,
-//! unit-tested below. Only the spawn/reconcile/sync systems at the bottom
-//! touch `bevy` or [`kaijutsu_client::PeerInfo`].
-//!
-//! **Transform mutation is fine every frame; material writes are not**
-//! (this room's settled-material discipline, `super`'s module doc + the
-//! well's `LIVE_LANE_STEP`). [`wisp_position`] is a pure function of
-//! `(nick, elapsed_secs)` re-evaluated fresh each frame in [`sync_seats`] —
-//! cheap, no stored per-frame state. The material only changes while a
-//! wisp's fade is in flight ([`WispFade::opacity`] moving); once a wisp has
-//! fully arrived and its fade has settled, [`super::quantize`]/
-//! [`super::set_glow`] stop touching `Assets<StandardMaterial>` for it, same
-//! as an idle switchboard lamp.
-//!
-//! **Nick-keying is a known wire limitation** (docs/issues.md, "Peer-registry
-//! doctrine" entry): `PeerInfo` carries only `nick`/`attached_at`, no
-//! `instance` — two peers sharing a nick (two app windows, two MCP sessions
-//! under the same label) collapse onto one seat today. Not fought here.
+//! Pure curves/fade/delta math are tested separately from ECS spawn/sync;
+//! `Transform` updates every frame, while material writes are quantized/gated
+//! so settled wisps sleep. `PeerInfo` keys by nick only (`docs/issues.md`).
 
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
@@ -36,7 +13,7 @@ use bevy::prelude::*;
 use super::bearing;
 use crate::connection::peers::PeerRoster;
 
-// ── Tunables (Amy-tunable — first guess, live-tune over BRP) ────────────────
+// ── Tunables ─────────────────────────────────────────────────────────────────
 
 /// Wisp mesh diameter (world units) — "small ~12-20 world units across"
 /// (mission), a icosphere radius half that.
@@ -271,12 +248,7 @@ pub(crate) struct SeatsState {
     wisps: HashMap<String, WispRuntime>,
 }
 
-/// Drop all wisp bookkeeping on the way out of the room. The entities
-/// themselves already died with `RoomRoot`'s recursive despawn
-/// (`super::teardown_room`) — without this, a stale nick→`Entity` pair would
-/// survive to the next room visit and `reconcile_seats` would read it as
-/// "already seated," silently leaving that peer with no wisp (mission:
-/// "re-entering the room respawns from the roster").
+/// Clear wisp bookkeeping on room exit (`RoomRoot` teardown despawns the entities).
 pub(crate) fn clear_seats(mut state: ResMut<SeatsState>) {
     state.wisps.clear();
 }
@@ -311,11 +283,7 @@ pub(crate) fn reconcile_seats(
     }
 
     let t = time.elapsed_secs();
-    // Only allocated when there's actually something to spawn this frame —
-    // `persisted` (every unchanged nick) is non-empty on almost every
-    // steady-state frame once any peer is attached, so an unconditional
-    // `meshes.add` here would allocate+immediately-drop a sphere mesh every
-    // single frame for no reason (kaibo review, 2026-08-10).
+    // Allocate the sphere mesh only when at least one peer appeared this frame.
     let mesh = if delta.appeared.is_empty() { None } else { Some(meshes.add(Sphere::new(WISP_RADIUS))) };
 
     for nick in delta.appeared {

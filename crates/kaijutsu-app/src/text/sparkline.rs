@@ -1,22 +1,5 @@
-//! Sparkline rendering — inline timeseries mini-charts as plain UI geometry.
-//!
-//! Sparklines are detected from fenced code blocks:
-//! ````text
-//! ```sparkline
-//! 1, 3, 7, 2, 5
-//! ```
-//! ````
-//!
-//! `build_sparkline_vertices` is pure: it turns parsed values into
-//! flat-colored triangles (fill trapezoids, stroke quads, joint squares) for
-//! the MSDF pass's geometry lane (`MsdfBlockGeometry`) — both the block-cell
-//! `Sparkline` arm (`view::block_render`) and the North dock's HUD
-//! sparklines (`ui::dock`) draw them straight into the texture their surface
-//! already renders. A UI-node-children rendering (rotated rectangle per
-//! stroke segment) preceded it and is retired; `build_sparkline_paths`/
-//! `render_to_svg` remain for the golden SVG regression tests below (a
-//! `kurbo::BezPath` is just a geometry container here, not something
-//! rasterized via vello).
+//! Sparkline rendering into flat-colored triangles (`MsdfBlockGeometry`)
+//! for fenced `sparkline` code blocks and dock HUD mini-charts.
 
 use bevy::prelude::Color;
 #[cfg(test)]
@@ -78,16 +61,8 @@ pub fn try_parse_sparkline(text: &str) -> Option<SparklineData> {
         return None;
     }
 
-    // `is_finite` is load-bearing, not defensive noise: Rust's f64 parser
-    // ACCEPTS "NaN", "inf" and "-inf", so a sparkline fence containing any of
-    // them — which a model emitting a series with a missing sample will write
-    // sooner or later — otherwise reaches the geometry math. It survives the
-    // range guard too, because `f64::min`/`max` return the non-NaN operand, so
-    // min/max come back finite and `(NaN - min) / range` is still NaN. That
-    // NaN lands in a Bevy `Node`, and NaN in the layout phase is an
-    // unrecoverable panic — a model could crash the UI by writing a datapoint.
-    // Drop non-finite samples at the parse boundary, where "this is not a
-    // number we can plot" is still a local, honest judgment.
+    // Rust's f64 parser accepts "NaN"/"inf"/"-inf"; drop non-finite samples here so
+    // NaN never propagates into Bevy `Node` layout and panics.
     let values: Vec<f64> = inner
         .split([',', ' ', '\n', '\t'])
         .map(|s| s.trim())
@@ -143,28 +118,8 @@ fn sparkline_points(data: &SparklineData, width: f64, height: f64, padding: f64)
         .collect()
 }
 
-/// Build flat-colored triangle-list vertices for a sparkline, for surfaces
-/// that render through the MSDF pass's geometry lane (`MsdfBlockGeometry`)
-/// instead of spawning UI-node children. The North dock draws its two HUD
-/// sparklines this way, directly into the texture it already renders: the
-/// child-respawn path despawned/respawned ~230 `Node` entities per data tick
-/// *after* `UiSystems::Layout` had run, so every rebuild rendered one frame
-/// of never-laid-out (zero-size) children — the 4Hz HUD flicker.
-///
-/// Same visual contract as the retired UI-node-children builder with one
-/// deliberate upgrade: the fill under each sample pair is the true
-/// linear-interpolation trapezoid (a convex quad — two triangles — trivial
-/// in a triangle lane), not the bar-tiled midpoint approximation that
-/// axis-aligned rectangle children forced.
-///
-/// Coordinates are block-local LOGICAL pixels (`GeometryVertex`'s contract —
-/// the render-world builder converts to physical NDC); `offset` shifts the
-/// whole sparkline. Colors are straight-alpha RGBA8 (`text::color_to_rgba8`),
-/// premultiplied later in the geometry fragment shader.
-///
-/// Emission order is fill trapezoids, then stroke segments, then joint
-/// patches — the geometry pass draws in order, so the stroke composites over
-/// the fill.
+/// Build flat-colored triangle-list vertices (fill trapezoids, stroke segments,
+/// joint squares) in block-local logical pixels with straight-alpha RGBA8 colors.
 pub fn build_sparkline_vertices(
     data: &SparklineData,
     width: f32,

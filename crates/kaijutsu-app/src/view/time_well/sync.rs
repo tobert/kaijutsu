@@ -1,14 +1,6 @@
-//! The layout tick: reconcile the keyed join against the polled context list,
-//! spawn/despawn card entities, recompute the compacting band layout, and write
-//! each card's target position + derived [`CardData`].
-//!
-//! Cadence: this runs off [`DriftState`], which already polls `list_contexts`
-//! every few seconds (the layout-tick source; see `docs/timewell.md`,
-//! "Appendix: substrate notes" → data flow).
-//! `Join::reconcile` here is the **layout tick**. Card `live_status` rides the
-//! same poll (kernel-derived, `ContextInfo.live_status`); the sub-poll live
-//! layer — beat envelopes and tail buffers off the event stream — lives
-//! in [`super::live`] and never relayouts.
+//! Well layout tick: reconcile the context join against [`DriftState`],
+//! spawn/despawn card entities, and assign compacting band positions and [`CardData`].
+//! Sub-poll beat envelopes and tail lines live in [`super::live`].
 
 use std::collections::{HashMap, HashSet};
 
@@ -26,16 +18,10 @@ use super::scene::{
 use crate::connection::{RpcActor, RpcResultChannel, RpcResultMessage};
 use super::panel::create_msdf_panel;
 
-/// Reconcile the well against the latest polled context list.
+/// Reconcile the well against the polled context list on [`DriftState`] changes.
 ///
-/// Gated on `DriftState` changing so a static context set costs nothing. On a
-/// change: run the whole-set seat placement (seating + ordering together — see
-/// [`assign_placement`]; NOT `scene::StationCenterPlacement`, an unrelated use
-/// of the same word for the room-space seam), diff the *seated* subset against
-/// the join, despawn exits, spawn enters at their target (`ChildOf` the well's
-/// placement/root, `scene::TimeWellRoot` — Slice B), and refresh every
-/// surviving card's target + data (so compaction motion lands on all of them).
-/// Horizon contexts never enter the join at all — no card entity, ever.
+/// Seated contexts enter/update in the join as `ChildOf(TimeWellRoot)`;
+/// horizon contexts stay off the join with no card entities.
 pub fn sync_time_well(
     mut commands: Commands,
     mut state: ResMut<TimeWellState>,
@@ -197,13 +183,7 @@ pub fn sync_time_well(
         let data = card_from(&info, band, cluster_label);
         let pos = target_of(&id).unwrap_or(Vec3::ZERO);
 
-        // Per-card RTT texture: the vello scene (accent bg + text, built by
-        // `text::build_card_scenes`) rasterizes into this and the `WellCardMaterial`
-        // samples it (the texture = content layer; the shader is where slice-2 FX
-        // will live). Masked alpha keeps the rounded-rect corners transparent.
-        // Per-card MSDF panel: the RTT texture `text::build_card_scenes` lays glyphs
-        // into and the `WellCardMaterial` samples (the texture = content layer; the
-        // shader draws the body + rims). Masked alpha keeps the corners transparent.
+        // Per-card MSDF panel texture; masked alpha keeps rounded-rect corners transparent.
         let (image, panel) = create_msdf_panel(&mut images, CARD_TEX_W as u32, CARD_TEX_H as u32);
         let material = materials.add(crate::shaders::WellCardMaterial {
             texture: image,

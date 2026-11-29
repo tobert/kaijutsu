@@ -1,64 +1,10 @@
-//! The surface's render target and how it reaches the screen.
+//! Viewport-sized RTT render target for [`ConversationSurface`].
 //!
-//! Each [`ConversationSurface`] draws into **one viewport-sized** RTT — pane
-//! size, never document size — which a plain `ImageNode` composites back into
-//! the pane. That is the editor/diff-surface precedent
-//! (`view/editor/render.rs`'s `msdf_surface_bundle`) minus the
-//! `BlockFxMaterial`: there is nothing to post-process, because the chrome a
-//! material would have drawn is instanced *inside* this texture instead
-//! (`super::chrome`) — one pass, not a second full-screen draw of the same
-//! pixels.
-//!
-//! # Why the texture is opaque
-//!
-//! `msdf_surface_bundle` sets its `ImageNode` to `Color::NONE` because a
-//! material — not Bevy's UI image pipeline — draws the block textures, and
-//! letting UI draw them too double-composites premultiplied content through a
-//! straight-alpha path (dark halos around every glyph). Here Bevy's UI image
-//! pipeline *is* the compositor, so that hazard is real and has to be closed
-//! from the other end: the surface pass **clears to the theme background**
-//! (`Theme::bg`, the same color the camera clears to, which is what shows
-//! behind conversation panes today — the `ConversationContainer` node has no
-//! background of its own). Every pixel of the finished texture therefore has
-//! alpha 1, where premultiplied and straight encodings are identical, and the
-//! composite cannot halo no matter which the UI pipeline assumes.
-//!
-//! The clear value is the color's **linear** components. A clear on a
-//! non-sRGB `Rgba8Unorm` target is stored verbatim, and the UI pipeline
-//! samples it and passes it through as a linear value — so `to_srgba()` here
-//! would paint each pane a lighter shade than the camera clear behind it and
-//! outline every pane in its own background. Glyph colors keep the encoding
-//! `color_to_rgba8` has always given them (`to_srgba`), which is what every
-//! other MSDF surface in the app already renders, so text on the surface path
-//! matches text on the legacy path exactly.
-//!
-//! # Sizing
-//!
-//! The composite node is absolutely positioned with all four insets at zero,
-//! so it fills the pane's containing block, and the RTT is sized from **its
-//! own** `ComputedNode` (the dock pattern, `ui::dock::resize_dock_textures`)
-//! rather than the pane's. Sizing from the node that actually gets drawn is
-//! what keeps the doc→NDC mapping exact; taking the pane's content box
-//! instead would disagree by the pane's padding and shear the text
-//! sub-pixel.
-//!
-//! # The document origin
-//!
-//! An absolutely-positioned child is laid out against its parent's **padding**
-//! box, so this texture covers the pane's padding box — while every document
-//! coordinate in the model is measured from the pane's **content** box (that
-//! is what `logical_content_size` hands the window and the shaper). In slice 1
-//! that difference drew the whole surface ~4px up and left of where the legacy
-//! content-box cells sit.
-//!
-//! It is closed by carrying the pane's padding as
-//! `SurfaceUniforms::origin_logical`, added to every document coordinate in
-//! both shaders. The alternative — zeroing the pane's padding under the
-//! surface flag (`ui/tiling_reconciler.rs`) — was rejected because the flag is
-//! BRP-mutable for live A/B: the padding would have to be re-written on every
-//! flip, and the two paths would then be compared at *different* layouts,
-//! which is exactly what an A/B must not do. A uniform costs nothing and
-//! leaves the pane's border/focus styling and both paths' layout untouched.
+//! Each surface clears to linear `Theme::bg` with alpha 1.0 (avoiding dark
+//! halos or linear/sRGB mismatch against the camera clear when composited via
+//! a plain `ImageNode`). The composite node covers the pane's padding box, so
+//! `SurfaceUniforms::origin_logical` carries the pane's padding to align
+//! document coordinates from the content box without mutating layout padding.
 
 use bevy::prelude::*;
 
@@ -69,17 +15,10 @@ use crate::view::ui_rtt::{UiRttTexture, logical_size, resize_rtt_texture};
 
 use super::ConversationSurface;
 
-/// Marker for the UI node that composites a surface's finished texture.
+/// Marker for the UI node compositing a surface's RTT.
 ///
-/// Deliberately **not** `crate::view::block_render::MsdfSurface`, and the
-/// entity deliberately carries no `MsdfBlockGlyphs`: those two are what the
-/// legacy MSDF pass matches on (`resize_block_textures` filters
-/// `With<MsdfSurface>`, `extract_msdf_blocks` requires `&MsdfBlockGlyphs`),
-/// and a surface that answered either query would be resized against a
-/// `built_width` it doesn't own or extracted a second time into the per-block
-/// pass. The surface path owns its own resize ([`resize_surface_targets`])
-/// and its own extraction (`super::extract`), so it must stay invisible to
-/// both — see this module's tests.
+/// Must NOT carry `MsdfSurface` or `MsdfBlockGlyphs` so the per-block MSDF pass
+/// (`resize_block_textures` / `extract_msdf_blocks`) skips it.
 #[derive(Component, Debug, Default)]
 pub struct ConversationSurfaceTarget;
 
@@ -207,10 +146,6 @@ mod tests {
         assert_eq!(app.world().entity(pane).get::<Children>().map(|c| c.len()), Some(1));
     }
 
-    /// The double-extraction guard, asserted against the *actual* filters the
-    /// legacy pass uses rather than against a comment: a surface target must
-    /// match neither `extract_msdf_blocks`'s query nor
-    /// `resize_block_textures`'s marker.
     #[test]
     fn a_surface_target_is_invisible_to_the_per_block_msdf_pass() {
         let mut app = app();

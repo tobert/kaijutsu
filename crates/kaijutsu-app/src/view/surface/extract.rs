@@ -1,25 +1,9 @@
-//! Render-world half of the conversation surface: extraction, persistent
-//! instance buffers, and the draw.
+//! Render-world extraction, persistent GPU instance buffers, and draw pass.
 //!
-//! # Why the scroll offset is read *here*
-//!
-//! `ConversationScrollState.offset` is read in `ExtractSchedule` and nowhere
-//! else. With pipelined rendering the render world runs a frame behind the
-//! main world, so anything baked into main-world data during `Update` is one
-//! frame stale by the time it reaches the GPU — for a scroll offset that is
-//! visible judder, and it is the documented failure mode this rewrite exists
-//! to avoid. Extraction is the last moment both worlds are synchronized, so
-//! the offset is picked up there and travels to the shader as a uniform.
-//!
-//! # What is *not* rebuilt per frame
-//!
-//! Instance buffers are keyed by [`InstanceBufferKey`] — the surface's
-//! `buffer_version` plus the atlas version — and rebuilt only when it moves.
-//! `window::build_surface_window` bumps `buffer_version` only when the scroll
-//! offset leaves the built band or a discrete `WindowKey` token changes, so
-//! ordinary scrolling reaches the GPU as a 64-byte uniform write and nothing
-//! else. Extraction consults the render-world buffer state before it does any
-//! work at all: when the key is current it does not even assemble the runs.
+//! `ConversationScrollState.offset` is sampled in `ExtractSchedule` (the sync
+//! point between main and render worlds) and sent via uniform, so normal
+//! scrolling reuses existing buffers with zero CPU glyph rebuilds. Instance
+//! buffers rebuild only when [`InstanceBufferKey`] or [`ChromeBufferKey`] changes.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -87,12 +71,8 @@ pub struct ChromeBufferKey {
     pub chrome_version: u64,
 }
 
-/// Capacity (in instances) to allocate when `needed` no longer fits.
-///
-/// Doubling from the current capacity, never shrinking: a conversation that
-/// scrolled through one big block would otherwise realloc on the way back
-/// out. A buffer is only ever freed when its surface goes away
-/// ([`SurfaceGpuBuffers::retain_surfaces`]).
+/// Capacity (in instances) to allocate when `needed` exceeds `current`, doubling
+/// without shrinking until [`SurfaceGpuBuffers::retain_surfaces`] drops the surface.
 pub fn grow_capacity(current: usize, needed: usize) -> usize {
     let mut capacity = current.max(MIN_INSTANCE_CAPACITY);
     while capacity < needed {
@@ -111,12 +91,7 @@ struct SurfaceInstanceBuffer<K> {
     key: K,
 }
 
-/// Write `instances` into a surface's entry in `map`, growing (never
-/// shrinking) the allocation first if they don't fit.
-///
-/// Generic over the instance type because the glyph and chrome buffers differ
-/// in nothing but stride and label — and over the key type because they are
-/// versioned independently.
+/// Write `instances` into `map`, growing (without shrinking) if needed.
 fn upload_into<T: bytemuck::Pod, K: Copy>(
     map: &mut HashMap<Entity, SurfaceInstanceBuffer<K>>,
     device: &RenderDevice,
@@ -383,11 +358,9 @@ pub struct ExtractedConversationSurfaces {
     pub items: Vec<ExtractedSurface>,
 }
 
-/// The glyph style table, rebuilt in extract whenever the theme changes and
-/// consumed (uploaded) by [`render_conversation_surfaces`]. `Some` means
-/// "rewrite the GPU table"; the render side `take()`s it, so a retheme costs
-/// exactly one buffer write and no instance rebuild — the point of the table
-/// (docs/ansi-and-beyond.md).
+/// Glyph style table rebuilt when the theme changes and uploaded by
+/// [`render_conversation_surfaces`] so rethemes rewrite one buffer without
+/// rebuilding instances.
 #[derive(Resource, Default)]
 pub struct ExtractedStyleTable {
     pub entries: Option<Vec<StyleEntry>>,
@@ -435,14 +408,9 @@ pub fn extract_conversation_surfaces(
 
     let atlas_version = atlas.as_ref().map(|a| a.version).unwrap_or(0);
     let metrics_epoch = metrics_epoch.get();
-    // Alpha forced opaque: the composite is a plain `ImageNode`, and an
-    // opaque texture is what makes premultiplied-vs-straight moot (target.rs).
-    // LINEAR, not sRGB — a clear on a non-sRGB `Rgba8Unorm` target stores the
-    // value verbatim, and Bevy's UI pipeline then treats the sampled texel as
-    // linear on the way to the screen. Feeding it `to_srgba()` would paint the
-    // pane a visibly lighter shade than the camera clear (`ClearColorConfig`
-    // takes the same `Theme::bg` through Bevy's own linear conversion), which
-    // is exactly the seam a viewport-sized surface must not show.
+    // Alpha forced opaque so premultiplied vs straight composite is moot, and
+    // LINEAR because a non-sRGB `Rgba8Unorm` clear stores values verbatim that
+    // Bevy's UI pipeline treats as linear when compositing over the camera clear.
     let clear = LinearRgba {
         alpha: 1.0,
         ..theme.bg.to_linear()
@@ -492,10 +460,8 @@ pub fn extract_conversation_surfaces(
             Some(chrome.instances.clone())
         };
 
-        // The composite node is inset to the pane's padding box, so document
-        // (0,0) — measured from the CONTENT box — sits one padding in. A pane
-        // that hasn't been laid out contributes zero, which is the same
-        // origin slice 1 drew at.
+        // Composite node covers the pane's padding box, while document coordinates
+        // originate at its content box; pass padding as `origin_logical`.
         let origin_logical = computed_nodes
             .get(surface.pane)
             .map(|node| {

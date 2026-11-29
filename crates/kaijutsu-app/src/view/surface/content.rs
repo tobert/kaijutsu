@@ -1,29 +1,9 @@
-//! Formatted block text, keyed by `BlockId` instead of by entity.
+//! Formatted block text and cached rich-content payloads, keyed by `BlockId`.
 //!
-//! [`BlockContentCache`] is the entity-free replacement for the deleted
-//! per-block-cell path's formatting step: the same `format_single_block` /
-//! `Theme::block_color` / rich-detection flow, but the answer lands in a resource
-//! keyed by block id rather than on a spawned per-block entity. That is the
-//! whole point — the surface has no per-block entities to hang the result on.
-//!
-//! **No streaming debounce here.** A content bump re-shapes the block's
-//! *open tail chunk* and nothing else
-//! (`super::shape_cache::incremental_prefix`), so a byte-count debounce would
-//! buy nothing and cost the one thing it was never worth: a streamed reply
-//! that visibly lags its own text. Whether a streaming diff still wants
-//! throttling of its own is tracked in `docs/issues.md`.
-//!
-//! Rich content is detected **and kept**. Detection is the
-//! expensive half — a markdown parse, a diff parse, a usvg tree, an ABC
-//! tune — so its answer is cached here behind an `Arc` alongside the text it
-//! describes ([`FormattedBlock::rich_content`]), and the shaper reads the
-//! payload rather than re-deriving it. Each kind also decides what *text*
-//! the block shapes: markdown and Output shape their `plain_text` with span
-//! brushes, a diff shapes its preview's `plain_text`, the drawn-only kinds
-//! (ABC, SVG, sparkline) shape no text at all, and an image shapes its
-//! placeholder label. Everything that isn't glyphs — staff lines, diff
-//! bands, the sparkline plot, the placeholder rect — becomes geometry in
-//! `super::shape_cache`.
+//! Streaming blocks re-shape only their open tail chunk, so content updates
+//! aren't debounced. Rich detection results (markdown, diff, SVG, ABC,
+//! sparkline) are cached behind an `Arc` so shaping reads the parsed payload
+//! without re-detecting.
 
 use std::collections::HashMap;
 
@@ -40,13 +20,7 @@ use crate::view::geometry::{ConversationGeometry, RowKey};
 
 use super::chrome::{pending_tool_ask, waiting_on_asks};
 
-/// How many screens of slack, on each side of the viewport, keep a block's
-/// text formatted.
-///
-/// Deliberately more generous than the window the shaper works on: formatting
-/// is the cheap half (a string build), and having the text ready before the
-/// shaper asks for it keeps a fast scroll from paying format+shape in the
-/// same frame.
+/// Screens of slack above and below the viewport to keep formatted ahead of shaping.
 pub const CONTENT_SLACK_SCREENS: f32 = 2.0;
 
 /// Which rich renderer a block uses — the routing tag, cheap to compare.
@@ -77,15 +51,8 @@ impl RichKindInfo {
         }
     }
 
-    /// Does this kind draw something parley cannot — geometry, a raster, or
-    /// a placeholder rect?
-    ///
-    /// The dividing line the shaper cares about. Markdown and Output are
-    /// rich only in their *coloring*: they shape like any other text and take
-    /// every fast path (chunking, the incremental tail, the async backlog).
-    /// The kinds below build their drawing from theme colors and engraving
-    /// machinery on the main thread, in one chunk, and take none of them —
-    /// see `shape_cache::shape_rich_block`.
+    /// True when this kind draws geometry, rasters, or placeholders rather than
+    /// shaping via parley's incremental/async paths.
     pub fn is_drawn(self) -> bool {
         matches!(
             self,
@@ -94,13 +61,7 @@ impl RichKindInfo {
     }
 }
 
-/// A shared, cheaply cloned handle on one block's detected rich content.
-///
-/// A newtype only so it can carry a `Debug` impl: [`RichContentKind`] holds a
-/// `usvg::Tree` and an ABC AST, neither of which derives `Debug`, and teaching
-/// them to would be a lot of noise for a line nobody prints. The cache above
-/// stays `Debug` — which diagnostics do use — and says the honest thing about
-/// this field: it is there, and its contents are not printable.
+/// Shared handle to a block's detected rich content (newtype for `Debug`).
 #[derive(Clone)]
 pub struct RichPayload(std::sync::Arc<RichContentKind>);
 
@@ -121,22 +82,10 @@ impl std::fmt::Debug for RichPayload {
 pub struct FormattedBlock {
     /// The source's declared content type.
     pub content_type: kaijutsu_types::ContentType,
-    /// Revision of this block's shaped form. Ledger changes can advance it
-    /// when the document version stays the same.
+    /// Revision of this block's shaped form (`ShapeKey.content_version`).
     ///
-    /// Not simply "the version we last looked at it": re-formatting an
-    /// unchanged block on somebody else's version bump must not invalidate its
-    /// shaped glyphs, so the stamp only moves when something parley would lay
-    /// out differently moved with it — the text, the span structure, or the
-    /// rich kind. This is what `ShapeKey.content_version` compares.
-    ///
-    /// **`color` is deliberately not in it.** A color change is not a shaping
-    /// event: `shape_cache::recolor_block` repaints cached glyphs in place
-    /// without touching a position. Putting color here would re-shape the
-    /// whole conversation on a theme swap — exactly the full-document rebake
-    /// the rewrite exists to delete. Spans *are* in it, because a span change
-    /// is the one color change that cannot be repainted in place (see
-    /// `recolor_block`).
+    /// Advances only when shaping inputs change (text, spans, or rich payload);
+    /// `color` is excluded so theme swaps repaint cached glyphs via `recolor_block`.
     pub version: u64,
     /// The text to shape — `format_single_block`'s output, or markdown's
     /// `plain_text` where detection produced spans for it.
@@ -146,50 +95,17 @@ pub struct FormattedBlock {
     /// Per-byte-range brushes for the text above. Empty for everything but
     /// markdown, Output and diff.
     pub spans: Vec<SpanBrush>,
-    /// The block's ANSI style spans, resolved against this theme
-    /// (`text::ansi::resolve_style_spans`).
-    ///
-    /// A separate list from `spans` and not a merge of the two, because they
-    /// are different currencies: `spans` is a `peniko::Brush` per range, and
-    /// these carry a style-table index, an MSDF weight and their own geometry
-    /// (backgrounds, underlines). Nothing produces both today — ANSI spans
-    /// come from shell output that rich detection leaves alone — and where
-    /// they do meet, `shape_cache::shape_chunk` prefers these, because they
-    /// are the currency that can express the other's coloring and not the
-    /// reverse.
-    ///
-    /// **Not honoured by the drawn rich kinds.** A block that detects as ABC,
-    /// SVG, a sparkline, a diff or an image shapes through
-    /// `super::rich::RichShaper`, which builds its own geometry and never sees
-    /// this list — ANSI on such a block is dropped. That combination does not
-    /// arise from the ingest hooks today (shell output is plain), and giving
-    /// the rich shaper a second span currency is deferred until it does.
+    /// ANSI style spans (`text::ansi::resolve_style_spans`), preferred over
+    /// `spans` during chunk shaping. Not honoured by drawn rich kinds.
     pub style_spans: Vec<crate::text::ansi::StyledSpan>,
     /// Which rich renderer this block wants.
     pub rich: Option<RichKindInfo>,
-    /// The detected payload the renderer draws from — the parsed diff, the
-    /// engraved tune, the usvg tree, the sparkline series.
-    ///
-    /// `Arc` because detection is expensive and the reuse gate below hands
-    /// the same answer back frame after frame: cloning a pointer is what
-    /// makes "detect once" true in the data as well as in the comment. It is
-    /// deliberately **not** part of `version` on its own — a payload only
-    /// moves when `fingerprint` moves, which is what the change gate checks.
+    /// Cached detected payload (diff, ABC, SVG, sparkline).
     pub rich_content: Option<RichPayload>,
-    /// Last seen block status.
-    ///
-    /// Two readers. The content sweep uses it to keep refreshing a streaming
-    /// block that has scrolled out of the band (its height would otherwise
-    /// freeze mid-stream), and `super::shape_cache` uses it to keep a
-    /// `Running` block off the async path and on the incremental tail.
+    /// Last seen block status (keeps streaming blocks refreshing even offscreen).
     pub status: Status,
-    /// The border decision's inputs, projected off the same snapshot the text
-    /// came from ([`BorderInputs`]).
-    ///
-    /// Deliberately **outside** `version`: status, error and exclusion move
-    /// without changing a glyph, and restamping the content version for them
-    /// would re-shape the block every time a tool call finished. Chrome reads
-    /// this and keeps its own version (`super::chrome`).
+    /// Border inputs (`BorderInputs`), kept outside `version` so status/error
+    /// updates don't re-shape glyphs.
     pub border: BorderInputs,
     /// `rich_input_fingerprint` of the inputs detection last ran on, so a
     /// streaming neighbour's version bump doesn't drag every block through a
@@ -239,21 +155,11 @@ fn spans_fingerprint(
     hasher.finish()
 }
 
-/// Formatted display text for every block the surface might draw.
+/// Formatted display text for blocks the surface might draw.
 ///
-/// **Not band-bounded**: entries are added for the content band and only
-/// removed when a block leaves the *document* ([`BlockContentCache::retain_ids`]),
-/// so this grows with how far the user has scrolled. Consumers must iterate a
-/// band of geometry rows and `get` each one — never iterate the cache — or
-/// they inherit that growth as a per-frame cost (`super::chrome` did, briefly;
-/// kaibo/deepseek review, 2026-08-18).
-///
-/// Slice 3 bounded the *shaped* cache (`shape_cache::SHAPE_CACHE_MAX_GLYPHS`)
-/// and deliberately not this one: glyphs are ~32 bytes each and dominate,
-/// while this holds strings the block store already holds. Bounding it is
-/// open work, tracked in `docs/issues.md` — the eviction rule would be the
-/// same pinned-window LRU, and the reason it isn't shared is that the two
-/// caches are wanted at different bands.
+/// Entries are retained until blocks leave the document (`retain_ids`);
+/// consumers should look up rows in their visible band rather than iterating
+/// the whole cache per frame. Bounding this cache is tracked in `docs/issues.md`.
 #[derive(Resource, Debug, Default)]
 pub struct BlockContentCache {
     blocks: HashMap<BlockId, FormattedBlock>,
@@ -573,27 +479,10 @@ struct Detected {
     content: Option<RichPayload>,
 }
 
-/// Run rich detection on one block and split the answer into the two halves
-/// the surface draws with: text parley shapes, and a payload the geometry /
-/// quad lanes build from.
+/// Run rich detection on one block and return `(plain_text, spans, rich_kind_payload)`.
 ///
-/// Which text a kind shapes is a per-kind decision and it is the whole of the
-/// routing:
-///
-/// - **Markdown** shapes its `plain_text` (the source stripped of syntax)
-///   with span brushes.
-/// - **Output** shapes its whitespace-padded `plain_text` with per-cell
-///   brushes.
-/// - **Diff** shapes the preview's `plain_text` with the diff span brushes,
-///   because word-level highlights start *inside* a line and only parley's
-///   ranged brushes split a shaping run there. Its bands and washes are
-///   geometry.
-/// - **ABC / SVG / sparkline** shape **nothing** — they have no text of their
-///   own, so `msdf_glyphs` stays empty for them. Drawing
-///   them is entirely geometry (ABC's own glyphs come from the engraving IR,
-///   not from parley) or a raster.
-/// - **Media** shapes its `[media: …]` placeholder label; the dark rectangle
-///   under it is geometry.
+/// Markdown/Output shape text with span brushes; Diff shapes its preview text;
+/// ABC/SVG/sparkline shape no text; Media shapes its `[media: …]` placeholder.
 fn detect(
     block: &kaijutsu_types::BlockSnapshot,
     text: String,
@@ -908,11 +797,6 @@ mod tests {
         assert!(cache(&app).get(&ids[0]).is_some());
     }
 
-    /// The debounce is **gone**, and this is the test that says so: a
-    /// 10-character append to a 10 KB `Running` block lands the same tick.
-    /// A re-format here means re-shaping one chunk, not the whole block, so
-    /// there is nothing left to debounce. A streamed reply that visibly lags
-    /// its own text was the price of the old rule, and nothing pays it now.
     #[test]
     fn a_small_append_to_a_large_streaming_block_lands_immediately() {
         let mut app = content_app();
@@ -1211,9 +1095,6 @@ mod tests {
         assert!(cache(&app).get(&ids[0]).unwrap().style_spans.is_empty());
     }
 
-    /// Spans arriving on a block whose text never changed must restamp its
-    /// version — the whole point of `SpansChanged` and of `kj block reproject`
-    /// is that the colors show up without an edit.
     #[test]
     fn spans_arriving_on_unchanged_text_restamp_the_version() {
         let mut app = content_app();
@@ -1303,10 +1184,6 @@ mod tests {
         );
     }
 
-    /// A color-only change must NOT restamp the content version: colors are
-    /// repainted in place by `shape_cache::recolor_block`, and restamping
-    /// would re-shape the whole conversation on a theme swap — the very
-    /// full-document rebake this rewrite deletes.
     #[test]
     fn a_color_change_alone_does_not_restamp_the_version() {
         let mut app = content_app();

@@ -143,19 +143,8 @@ impl RpcResultChannel {
     }
 }
 
-/// The result of a background change-feed subscribe/hydrate/re-hydrate,
-/// docs/change-feed.md rules 21-28.
-///
-/// This does NOT ride [`RpcResultMessage`]: `Joined` carries a live
-/// `mpsc::Receiver<FeedEvent>`, and `MessageReader` hands every consumer a
-/// shared reference into Bevy's double-buffered message storage — a
-/// receiver can't be moved out of a `&T`. [`ContextHydrationChannel`] is a
-/// dedicated, drain-once channel instead (the same shape as
-/// `peers::PeerInvocationChannel`), so ownership genuinely transfers to
-/// whichever system drains it.
-/// Used both for a context's first join (`poll_bootstrap_results`) and for
-/// the `FeedEvent::Terminated` recovery (`view::sync::drain_context_feeds`),
-/// delegating to `ActorHandle::hydrate_context`.
+/// Background change-feed hydration result (sent on [`ContextHydrationChannel`]
+/// rather than `RpcResultMessage` so ownership of `mpsc::Receiver` transfers on drain).
 pub enum ContextHydration {
     /// A context's first join (`expected_epoch: None`), or the
     /// `FeedEvent::Terminated` recovery (`expected_epoch: Some(epoch)`): a
@@ -230,25 +219,10 @@ pub struct ConnectionStatusMessage {
     source: IdentitySource,
 }
 
-/// Results from state-changing async operations.
-///
-/// Sent via `RpcResultChannel` from async tasks, polled and written as
-/// Bevy messages by `poll_rpc_results`.
-///
-/// Not `Clone`: `ContextJoined` carries a live
-/// `mpsc::Receiver<FeedEvent>` (the change feed, docs/change-feed.md), and a
-/// receiver cannot be duplicated.
-/// Why a roster read failed, classified where the type still exists.
-///
-/// `absent` is decided at the RPC boundary from `RpcError::Vfs`'s typed
-/// kind, not re-derived from `detail` further down. An empty roster and an
-/// unreadable one must never render the same, and matching prose to tell
-/// them apart is how that guarantee rots (`docs/error-chain.md`).
+/// Why a roster read failed, distinguishing an absent roster from an I/O error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RosterReadError {
-    /// Shown to a human. Never parsed.
     pub detail: String,
-    /// This kernel has no roster, as opposed to something going wrong.
     pub absent: bool,
 }
 
@@ -283,12 +257,7 @@ pub enum RpcResultMessage {
         context_id: ContextId,
         result: Result<kaijutsu_types::BlockId, String>,
     },
-    /// Context joined — membership info only. The change-feed hydration
-    /// (docs/change-feed.md rules 21-26: subscribe, then `getBlocks`, then
-    /// apply) travels separately on `ContextHydrationChannel` — a live
-    /// `mpsc::Receiver<FeedEvent>` can't ride this message (see that
-    /// channel's doc comment) — and is drained by
-    /// `view::sync::drain_context_hydrations`.
+    /// Context joined (change-feed hydration travels separately on `ContextHydrationChannel`).
     ContextJoined {
         membership: ContextMembership,
     },
@@ -444,31 +413,7 @@ impl Plugin for ActorPlugin {
     }
 }
 
-// `bump_sync_generation_on_reconnect` (the old generation-bump staleness
-// sweep) is gone: the block document no longer has a coarse
-// broadcast-level staleness signal to react to. Each followed context now
-// gets its OWN precise recovery signal straight from its change feed
-// (`FeedEvent::Resubscribed`/`Terminated`, docs/change-feed.md rules 21-28),
-// drained by `view::sync::drain_context_feeds` — replacing both this system
-// and `view::sync::check_cache_staleness`.
-
-/// Re-fetch the authenticated identity and theme/scroll config pair whenever the actor
-/// reports a reconnect. Uses the SAME `ServerEvent::Reconnected` trigger the
-/// now-deleted `bump_sync_generation_on_reconnect` used to (see the comment
-/// just above) — the actor's one canonical "we came back from an outage"
-/// signal — rather than adding a second reconnect-detection mechanism
-/// alongside it.
-///
-/// Before this system existed, [`fetch_startup_configs`] only ran once, from
-/// `poll_bootstrap_results`'s `ActorReady` arm. That is correct for cold
-/// start but leaves the app silently running whatever theme/scroll
-/// config it booted with even after a kernel bounce onto a fresh or edited
-/// config (a reseed, a config wipe, a different kernel instance on
-/// the same port during dev) — reconnected at the transport layer but not
-/// re-initialized at the domain layer, the exact bug this task exists to
-/// close. `ServerEvent::Reconnected` is never emitted for the first connect
-/// (see `RpcActor::enter_connected`), so cold start and reconnect never
-/// double-fetch.
+/// Re-fetches authenticated identity and theme/scroll config on `ServerEvent::Reconnected`.
 fn refetch_config_on_reconnect(
     mut server_events: MessageReader<ServerEventMessage>,
     actor: Option<Res<RpcActor>>,
@@ -916,14 +861,8 @@ mod reconnect_config_refetch_tests {
     }
 }
 
-/// Apply a theme fetched over RPC. Slice 2: the app no longer reads a host
-/// `theme.toml` — the kernel is the sole owner, so theme arrives as a
-/// [`RpcResultMessage::ThemeReceived`] on connect and replaces BOTH color
-/// resources: `Theme` (the UI lane) and `ScenePalette` / `HeroicPalette` (the
-/// 3D scene lane's `[scene]` and `[heroic]` tables — `docs/newui.md`, "Color").
-/// Theme-reading systems pick the new values up next frame; `[scene.post]` hot-applies to the camera via
-/// `apply_scene_post_on_change`. A parse failure is surfaced as a toast and
-/// leaves the current theme intact — never a silent revert to default.
+/// Applies a theme fetched over RPC to `Theme`, `ScenePalette`, and `HeroicPalette`.
+/// On parse error, toasts and keeps the active theme intact.
 fn apply_theme_from_rpc(
     mut results: MessageReader<RpcResultMessage>,
     mut theme: ResMut<crate::ui::theme::Theme>,
@@ -1188,11 +1127,7 @@ fn poll_bootstrap_results(
                                 return;
                             };
 
-                            // docs/change-feed.md rule 27: never `getContextSync`
-                            // for a snapshot. Subscribe first, then `getBlocks`.
-                            // Travels on `ContextHydrationChannel`, not
-                            // `RpcResultMessage` — see that channel's doc
-                            // comment for why.
+                            // Subscribe first, then `getBlocks` via `ContextHydrationChannel`.
                             match h.hydrate_context(ctx_id).await {
                                 Ok((mirror, feed)) => {
                                     let _ = hydration_tx.send(ContextHydration::Joined {
@@ -1294,11 +1229,6 @@ fn poll_server_events(
                 events.write(ServerEventMessage(event));
             }
             Err(broadcast::error::TryRecvError::Lagged(n)) => {
-                // The block document no longer listens on this broadcast at
-                // all (docs/change-feed.md) — its own per-context feed has
-                // its own gap detection (`FeedEvent::Terminated`). A lag
-                // here only drops whatever OTHER stream events (turn
-                // completion, VFS activity, …) were in flight.
                 log::warn!("Server event broadcast lagged by {n} messages");
             }
             Err(broadcast::error::TryRecvError::Empty) => {
@@ -1453,8 +1383,7 @@ fn update_connection_state(
                 state.connected = false;
                 state.reconnect_attempt = *attempt;
                 clear_authenticated_identity(&mut state, &mut session_principal, &mut identity_transition);
-                // Intentionally leave last_error in place — the cause from
-                // the previous cycle is what drives this Connecting.
+                // Keep last_error across Connecting so the dock shows the cause.
             }
             kaijutsu_client::ConnectionStatus::Closing { cause } => {
                 state.connected = false;
@@ -1521,15 +1450,6 @@ fn update_connection_state(
                     connection_epoch: *connection_epoch,
                 });
                 set_session_principal(&mut session_principal, Some(identity));
-                // If we got identity, the connection succeeded — mark connected.
-                // This was the original workaround for the deferred-subscription
-                // race (the one-shot ConnectionStatus::Connected fired before
-                // poll_connection_status subscribed a frame late). That race is
-                // now closed at the source: poll_connection_status seeds from
-                // current_status() on (re)subscribe, so it sets `connected`
-                // before this message arrives. Kept as a harmless belt-and-
-                // suspenders backup — the `!state.connected` guard no-ops it
-                // once the seed already worked.
                 if !state.connected {
                     log::info!("Connection established (from IdentityReceived)");
                     state.connected = true;

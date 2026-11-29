@@ -1,12 +1,8 @@
-//! Client-side `/r` share dialing — the app half of `docs/slash-r.md`.
+//! Client-side `/r` share dialing (`kaijutsu-share` SFTP subsystem).
 //!
-//! Mirrors `audio.rs`'s `CasPrefetch` shape: `russh_sftp` needs a genuine
-//! Tokio runtime for its internal `tokio::spawn` calls (the server-side
-//! `Handler` processing loop), which Bevy's `IoTaskPool` does not provide —
-//! so this owns a small dedicated multi-thread runtime, off both the RPC
-//! actor's `!Send` bootstrap `LocalSet` and the render-frame task pool.
-//! Read-only in this slice — `ShareHandler` itself refuses every mutating op
-//! regardless of a share's `:rw` label (`docs/slash-r.md` slice 1 scope).
+//! Owns a dedicated multi-thread Tokio runtime (off both the `!Send` RPC
+//! `LocalSet` and Bevy's `IoTaskPool`) because `russh_sftp` spawns internal
+//! handler tasks. Currently read-only regardless of `:rw`.
 
 use bevy::prelude::*;
 
@@ -50,13 +46,8 @@ struct ShareDial {
     share_config: ShareServerConfig,
 }
 
-/// Re-offers the share session on every connect/reconnect edge
-/// (`docs/slash-r.md`: "Reconnect re-offers automatically because the arg is
-/// still there"). Detected locally off [`RpcConnectionState::connected`]
-/// rather than the actor's `ServerEvent::Reconnected` — that event is
-/// deliberately never sent for the very FIRST connect (it hydrates via the
-/// bootstrap's `ActorReady` instead), and the share dial needs to fire on
-/// both.
+/// Re-offer the share session on every connect/reconnect edge (`RpcConnectionState::connected`,
+/// since `ServerEvent::Reconnected` skips the initial connect).
 fn dial_on_connect(
     state: Res<RpcConnectionState>,
     dial: Res<ShareDial>,

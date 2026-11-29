@@ -292,11 +292,7 @@ mod tests {
             .collect()
     }
 
-    /// **The word-level highlight contract** (`docs/diff.md` slice 6): a brush
-    /// span that starts in the *middle* of a shaping run colors exactly its own
-    /// glyphs. `aaabbbccc` is one run — the byte-offset path
-    /// (`collect_msdf_glyphs`) reads one brush from its start byte and paints
-    /// all nine glyphs with it, which is why the ranged-style path exists.
+    /// A brush span starting mid-run colors only its glyphs (unlike byte-offset resolution).
     #[test]
     fn a_brush_span_starting_mid_run_colors_exactly_its_own_glyphs() {
         let font = mono();

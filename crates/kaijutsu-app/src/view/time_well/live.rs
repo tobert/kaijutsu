@@ -132,18 +132,8 @@ impl ContextTails {
     }
 }
 
-/// Pick + truncate the newest `n_lines` of `ctx`'s live tail buffer, each
-/// capped at `line_chars`, oldest → newest, joined with `\n`. `None` when the
-/// context hasn't produced a tail line since the app started — the caller
-/// decides what "nothing yet" means: the retired HUD South panel used to fall
-/// back to the polled preview; the card face's own gist line
-/// (`text::card_text_glyphs`) already shows that same preview, so its tail
-/// band ([`super::scene::Card::tail`], via [`sync_selected_card_tail`]) skips
-/// entirely rather than repeating it.
-///
-/// Shared pure text-shaping — the retired HUD South panel's own logic before
-/// this extraction, now the one place the card face's live-tail band picks
-/// its lines from (`docs/timewell.md`'s HUD melt, slice 2).
+/// Pick and truncate the newest `n_lines` of `ctx`'s tail buffer, returning `None`
+/// if no live tail lines have arrived yet (card gist already shows polled preview).
 pub fn tail_lines(tails: &ContextTails, ctx: ContextId, n_lines: usize, line_chars: usize) -> Option<String> {
     let lines: Vec<String> = tails
         .iter_lines(&ctx)
@@ -163,18 +153,10 @@ fn head_line(content: &str) -> Option<String> {
     Some(crate::text::truncate_chars(line.trim(), TAIL_LINE_CHARS))
 }
 
-/// Map an inserted block to a tail line, or `None` for blocks that carry no
-/// glanceable signal (thinking, structural kinds).
+/// Map an inserted block to a tail line, or `None` for thinking/structural blocks.
 ///
-/// Model text usually inserts **empty** and streams in via
-/// `ContextChange::TextAppended` (plain text suffixes this module doesn't
-/// track), so an empty model insert becomes a "⋯ composing" **placeholder**
-/// tagged with its block id — the block's `Done`/`Error` flip resolves it
-/// in place ([`ContextTails::resolve`]), so the tail narrates the turn
-/// without holding its own copy of the streamed text (Gemini review,
-/// 2026-07-04). Everything else catches blocks that arrive whole — user
-/// prompts, tool calls, results, errors, notifications, and materialized
-/// score cells (tagged with their track).
+/// Empty streaming model inserts become `"⋯ composing"` placeholders resolved in
+/// place when `Done`/`Error` arrives.
 pub fn tail_line(block: &BlockSnapshot) -> Option<TailLine> {
     match block.kind {
         BlockKind::Text => {
@@ -197,10 +179,7 @@ pub fn tail_line(block: &BlockSnapshot) -> Option<TailLine> {
             Some(TailLine::new(glyph, head))
         }
         BlockKind::ToolCall => {
-            // The tool name is the signal; the input JSON body is noise —
-            // except a `command` arg (shell/kaish calls), where the command
-            // IS the story: a tail of bare "▸ shell" ×4 told nothing
-            // (live-verify, 2026-07-04).
+            // For shell calls, show the `command` arg rather than bare tool name.
             let name = block.tool_name.as_deref().unwrap_or("tool");
             let text = match crate::text::tool_input_head(block, "command", TAIL_LINE_CHARS) {
                 Some(cmd) => format!("{name}: {cmd}"),
@@ -269,9 +248,7 @@ pub fn ingest_live_events(
     actor: Option<Res<crate::connection::actor_plugin::RpcActor>>,
 ) {
     let now_inst = Instant::now();
-    // Ages are computed in the kernel's clock domain (`docs/midi.md` "The one
-    // timebase"). `Option<Res<_>>`: the well runs before bootstrap inserts
-    // the actor, and until then this node's own clock is the best it has.
+    // Ages use the kernel's clock domain (`docs/time.md`), falling back to local clock before actor bootstrap.
     let now_epoch_ns = match &actor {
         Some(actor) => actor.handle.kernel_now_ns(),
         None => kaijutsu_client::local_epoch_ns(),
@@ -371,26 +348,11 @@ pub fn sync_card_live_uniforms(
     }
 }
 
-/// Tail lines shown in the selected card's live-tail band — fewer than the
-/// retired HUD South panel used to show (`SOUTH_TAIL_LINES` was 5, a wider
-/// panel) since the card face is smaller and the band is meant to stay small
-/// and dim under the title/badge/gist area, not dominate it.
+/// Tail lines shown on the selected card.
 const CARD_TAIL_LINES: usize = 3;
 
-/// Selected-card-ONLY, dived-only live-tail sync: writes [`super::scene::Card::tail`]
-/// **only when its content actually changed** (same guarded-write discipline
-/// as `scene::highlight_selection`/`highlight_lineage` — the change guard the
-/// mission brief asked to find and reuse), so it rides the EXISTING
-/// `Changed<Card>` gate `text::build_card_scenes` already has instead of
-/// adding a second rebuild path. Every non-selected card's tail clears to
-/// `None` the same way (one pass over every card, same shape as the
-/// selection/lineage overlays — not a special-cased single-entity lookup).
-///
-/// Dived-only, like every other card-TEXT builder (`text::build_card_scenes`'s
-/// own doc has the "unreadable pixels at room scale" reasoning this system
-/// shares) — `ingest_live_events` keeps filling [`ContextTails`] ungated
-/// regardless of screen/zoom, so nothing is missed: the next dive recomputes
-/// fresh from whatever accumulated while ambient.
+/// Update [`super::scene::Card::tail`] for the selected card only when zoomed,
+/// writing only on change so [`text::build_card_scenes`] rebuilds cleanly.
 pub fn sync_selected_card_tail(
     state: Res<super::scene::TimeWellState>,
     tails: Res<ContextTails>,
