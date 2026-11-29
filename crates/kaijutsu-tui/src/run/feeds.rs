@@ -787,9 +787,7 @@ pub(super) mod tests {
         );
     }
 
-    /// A mirror that rejects a delivery refuses every later one until a
-    /// snapshot lands, so the transcript would freeze. The rejection asks
-    /// for the fresh snapshot, the way a reconnect does.
+    /// A mirror rejects further deliveries until a fresh snapshot lands.
     #[test]
     fn a_mirror_that_rejects_a_delivery_asks_for_a_fresh_snapshot() {
         let id = ContextId::new();

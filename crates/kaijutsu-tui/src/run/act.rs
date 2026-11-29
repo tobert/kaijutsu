@@ -676,9 +676,8 @@ enum OverOverlay {
     CloseAndRun,
 }
 
-/// The prefix pops over the picker and the ledger (`docs/tui.md`, "Keys").
-/// A chord that leaves for another surface takes the overlay down on the way;
-/// one that only changes the legend or posts a notice leaves it up.
+/// A chord that changes surfaces closes the overlay. Legend changes and
+/// notices leave it open.
 fn chord_over_overlay(intent: &Intent, overlay: &Overlay) -> OverOverlay {
     match intent {
         Intent::Ignored | Intent::LegendChanged | Intent::NotYet(_) | Intent::Unbound(_)

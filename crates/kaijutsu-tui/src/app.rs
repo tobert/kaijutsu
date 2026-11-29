@@ -299,9 +299,7 @@ pub struct App {
     pub beats: kaijutsu_present::beats::WellBeats,
     /// Picker single-line tail buffer fed from the kernel-wide event stream.
     pub tails: crate::picker::PickerTails,
-    /// The one surface laid over the transcript, if any: the context
-    /// browser (`Ctrl+A "` / `Ctrl+A w`), the ledger view (`Ctrl+A l`), the
-    /// message board browser (`Ctrl+A b`) or the stage (`Ctrl+A m`).
+    /// Active transcript overlay. See the overlay chords in `docs/tui.md`.
     pub overlay: Overlay,
     /// A kj verb this client ran may have changed the roster: a placement
     /// from the picker or any `:kj` line. The loop takes it and starts a
