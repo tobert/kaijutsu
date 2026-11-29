@@ -94,6 +94,7 @@ fn kjc_without_a_context_funnels_into_its_session() {
     assert!(first.status.success(), "{}{}", text(&first.stdout), text(&first.stderr));
     assert!(text(&first.stdout).contains(" in kjc ("), "{}", text(&first.stdout));
     assert!(text(&first.stdout).contains("mirrors: kjc/kjc"), "{}", text(&first.stdout));
+    assert!(text(&first.stdout).contains("\nperformed by kjc\n"), "the kjc character performs it: {}", text(&first.stdout));
     let echoed = kjc_with(port, &key, &["sh", "echo again"]);
     assert_eq!(text(&echoed.stdout), "again\n", "{}", text(&echoed.stderr));
     let again = kjc_with(port, &key, &["kj", "whoami"]);
