@@ -292,20 +292,32 @@ impl KernelBridge {
             .to_str()
             .with_context(|| format!("ACP cwd is not valid UTF-8: {}", cwd.display()))?;
         let host = hostname::get().ok().and_then(|h| h.into_string().ok());
-        let argv = attach_argv(session_id, self.character.as_deref(), cwd, host.as_deref());
+        let attach = kaijutsu_client::SessionAttach {
+            agent: AGENT,
+            session: session_id,
+            character: self.character.as_deref(),
+            cwd: Some(cwd),
+            host: host.as_deref(),
+            ..Default::default()
+        };
         let parent = self.parent_context().await?;
-        let data = self.run_kj(parent, argv, "kj session attach").await?;
-        let attached = AttachedSession::from_data(&data)?;
+        let attached = self.actor.attach_session(parent, &attach).await.map_err(|e| match e {
+            kaijutsu_client::AttachError::Refused(_) => anyhow::Error::new(KjRefused(e.to_string())),
+            kaijutsu_client::AttachError::Held { .. } => {
+                anyhow::anyhow!("{e}; ask {}", e.ask_id().unwrap_or_default())
+            }
+            kaijutsu_client::AttachError::Call(_) => anyhow::Error::new(e),
+        })?;
         if attached.created
-            && let Some(refused) = data.get("cwd_refused").and_then(serde_json::Value::as_str)
+            && let Some(refused) = &attached.cwd_refused
         {
             if let Err(e) = self.archive_context(attached.context_id).await {
                 tracing::warn!(context = %attached.context_id.short(), error = %e, "could not archive a context created without its cwd");
             }
             return Err(anyhow::Error::new(CwdRefused(refused.to_string())));
         }
-        if let Some(previous) = data.get("previous_context").filter(|v| !v.is_null()) {
-            tracing::info!(context = %attached.context_id.short(), %previous, "the session's earlier context was dead; bound a fresh one");
+        if let Some(previous) = attached.previous {
+            tracing::info!(context = %attached.context_id.short(), previous = %previous.short(), "the session's earlier context was dead; bound a fresh one");
         }
         self.actor
             .join_context(attached.context_id)
@@ -437,21 +449,6 @@ impl KernelBridge {
 /// The agent host name ACP sessions are bound under.
 pub const AGENT: &str = "acp";
 
-/// The `kj session attach` argv for an ACP session.
-fn attach_argv(session_id: &str, character: Option<&str>, cwd: &str, host: Option<&str>) -> Vec<String> {
-    let mut argv: Vec<String> = ["session", "attach", "--agent", AGENT, "--session", session_id, "--cwd", cwd]
-        .into_iter()
-        .map(String::from)
-        .collect();
-    if let Some(host) = host.filter(|host| !host.is_empty()) {
-        argv.extend(["--host".to_string(), host.to_string()]);
-    }
-    if let Some(character) = character {
-        argv.extend(["--character".to_string(), character.to_string()]);
-    }
-    argv
-}
-
 /// The kernel refused the session cwd for a new context: it is not a
 /// directory the kernel's shell can enter. ACP reports it as `invalid_cwd`.
 #[derive(Debug)]
@@ -477,30 +474,7 @@ impl std::fmt::Display for KjRefused {
 
 impl std::error::Error for KjRefused {}
 
-/// What `kj session attach` answered for an ACP session.
-#[derive(Debug, Clone)]
-pub struct AttachedSession {
-    pub context_id: ContextId,
-    /// The kernel's label for the context.
-    pub label: String,
-    /// True when the kernel made a context (a first attach, or the
-    /// replacement of a dead one).
-    pub created: bool,
-}
-
-impl AttachedSession {
-    fn from_data(data: &serde_json::Value) -> Result<Self> {
-        let id = data
-            .get("context_id")
-            .and_then(serde_json::Value::as_str)
-            .context("kj session attach returned no context_id")?;
-        Ok(Self {
-            context_id: ContextId::parse(id).with_context(|| format!("kj session attach context_id '{id}'"))?,
-            label: data.get("label").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
-            created: data.get("created").and_then(serde_json::Value::as_bool).unwrap_or(false),
-        })
-    }
-}
+pub use kaijutsu_client::AttachedSession;
 
 /// One `acp` binding: the session id a client holds and its context.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -515,25 +489,6 @@ pub struct BoundSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_attach_names_the_session_cwd_host_and_character() {
-        assert_eq!(
-            attach_argv("sid-1", Some("coder"), "/work/proj", Some("zorak")),
-            ["session", "attach", "--agent", "acp", "--session", "sid-1", "--cwd", "/work/proj", "--host", "zorak", "--character", "coder"]
-        );
-        assert_eq!(
-            attach_argv("sid-1", None, "/w", None),
-            ["session", "attach", "--agent", "acp", "--session", "sid-1", "--cwd", "/w"]
-        );
-    }
-
-    #[test]
-    fn an_attach_reply_without_a_context_id_is_an_error() {
-        let ok = serde_json::json!({"context_id": ContextId::new().to_hex(), "label": "acp-x-1234", "created": true});
-        assert!(AttachedSession::from_data(&ok).unwrap().created);
-        assert!(AttachedSession::from_data(&serde_json::json!({"label": "x"})).is_err());
-    }
 
     #[test]
     fn the_instance_id_is_stable_within_a_process() {

@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use kaijutsu_client::{CallError, ParentSource, PeerConfig, PeerInvocation};
+use kaijutsu_client::{AttachError, AttachedSession, ParentSource, PeerConfig, PeerInvocation, SessionAttach};
 use kaijutsu_types::ContextId;
 
 use crate::RemoteState;
@@ -78,47 +78,6 @@ impl SessionBindings {
     }
 }
 
-/// The attach argv for a top-level session (`subagent` is `None`) or one of
-/// its subagents. A subagent inherits cwd and host from its session, so only
-/// a top-level attach carries them.
-fn attach_argv(
-    agent: &str,
-    session_id: &str,
-    subagent: Option<Subagent<'_>>,
-    character: Option<&str>,
-    cwd: Option<&str>,
-    host: Option<&str>,
-) -> Vec<String> {
-    let mut argv: Vec<String> = ["session", "attach", "--agent", agent, "--session", session_id]
-        .into_iter()
-        .map(String::from)
-        .collect();
-    let mut flag = |name: &str, value: &str| {
-        argv.push(name.to_string());
-        argv.push(value.to_string());
-    };
-    match subagent {
-        Some(subagent) => {
-            flag("--subagent", subagent.id);
-            if let Some(kind) = subagent.kind.filter(|kind| !kind.is_empty()) {
-                flag("--type", kind);
-            }
-        }
-        None => {
-            if let Some(cwd) = cwd {
-                flag("--cwd", cwd);
-            }
-            if let Some(host) = host.filter(|host| !host.is_empty()) {
-                flag("--host", host);
-            }
-        }
-    }
-    if let Some(character) = character {
-        flag("--character", character);
-    }
-    argv
-}
-
 /// This process's working directory as a `--cwd` value. `None` when it is
 /// unreadable or not UTF-8, which is logged: the kernel then picks the cwd.
 pub(crate) fn client_cwd() -> Option<String> {
@@ -177,9 +136,14 @@ impl RemoteState {
         if let Some(bound) = state.bound.get(&key) {
             return Ok(bound.clone());
         }
-        let argv = attach_argv(agent, session_id, Some(subagent), self.character.as_deref(), None, None);
-        let data = self.run_attach(top.context_id, argv).await?;
-        let bound = Self::bound_from(&data)?;
+        let attach = SessionAttach {
+            agent,
+            session: session_id,
+            subagent: Some((subagent.id, subagent.kind)),
+            character: self.character.as_deref(),
+            ..Default::default()
+        };
+        let bound = Self::bound_of(self.run_attach(top.context_id, &attach).await?);
         state.bound.insert(key, bound.clone());
         Ok(bound)
     }
@@ -349,43 +313,47 @@ impl RemoteState {
             tracing::warn!(parent = %parent.label, "no parent named; binding under the kernel's only root context");
         }
         let host = hostname::get().ok().and_then(|h| h.into_string().ok());
-        let argv = attach_argv(agent, session_id, None, self.character.as_deref(), client_cwd().as_deref(), host.as_deref());
-        let data = self.run_attach(parent.context_id, argv).await?;
-        let bound = Self::bound_from(&data)?;
-        if let Some(refused) = data.get("cwd_refused").and_then(serde_json::Value::as_str) {
+        let cwd = client_cwd();
+        let attach = SessionAttach {
+            agent,
+            session: session_id,
+            character: self.character.as_deref(),
+            cwd: cwd.as_deref(),
+            host: host.as_deref(),
+            ..Default::default()
+        };
+        let attached = self.run_attach(parent.context_id, &attach).await?;
+        let bound = Self::bound_of(attached.clone());
+        if let Some(refused) = &attached.cwd_refused {
             tracing::warn!(
                 context_id = %bound.context_id,
                 refused,
                 "the kernel refused this directory as the context's cwd; set one with `kj context set . --cwd DIR`",
             );
         }
-        if let Some(previous) = data.get("previous_context").filter(|v| !v.is_null()) {
-            tracing::info!(context_id = %bound.context_id, %previous, "the session's earlier context was dead; bound a fresh one");
+        if let Some(previous) = attached.previous {
+            tracing::info!(context_id = %bound.context_id, previous = %previous, "the session's earlier context was dead; bound a fresh one");
         }
         tracing::info!(context_id = %bound.context_id, label = %bound.label, session_id, "bound session");
         Ok(bound)
     }
 
-    /// Run one attach verb from `from` and return its `.data`. A gate hold
-    /// is an error naming the ask, never a retry here.
-    async fn run_attach(&self, from: ContextId, argv: Vec<String>) -> Result<serde_json::Value, BindError> {
-        let result = match self.actor.execute_kj_quiet(from, argv).await {
-            Ok(result) => result,
-            Err(CallError::Refused(refusal)) if refusal.ask_id().is_some() => {
-                let ask_id = refusal.ask_id().map(str::to_owned);
-                let message = format!(
-                    "kj session attach is held for approval ({refusal}); it runs again on the next event once allowed"
-                );
-                tracing::error!(?ask_id, "{message}");
-                return Err(BindError { message, ask_id });
-            }
-            Err(e) => return Err(BindError::new(format!("kj session attach failed: {e}"))),
-        };
-        if result.exit_code != 0 {
-            let detail = if result.stderr.trim().is_empty() { &result.stdout } else { &result.stderr };
-            return Err(BindError::new(format!("kj session attach refused: {}", detail.trim())));
-        }
-        result.data.ok_or_else(|| BindError::new("kj session attach succeeded without data"))
+    /// Run one attach from `from`. A gate hold is an error naming the ask,
+    /// never a retry here.
+    async fn run_attach(&self, from: ContextId, attach: &SessionAttach<'_>) -> Result<AttachedSession, BindError> {
+        self.actor.attach_session(from, attach).await.map_err(|e| {
+            let ask_id = e.ask_id().map(str::to_owned);
+            let message = match &e {
+                AttachError::Held { .. } => format!("{e}; it runs again on the next event once allowed"),
+                _ => e.to_string(),
+            };
+            tracing::error!(?ask_id, "{message}");
+            BindError { message, ask_id }
+        })
+    }
+
+    fn bound_of(attached: AttachedSession) -> Bound {
+        Bound { context_id: attached.context_id, label: attached.label }
     }
 
     fn bound_from(data: &serde_json::Value) -> Result<Bound, BindError> {
@@ -466,28 +434,6 @@ pub fn host_session_id(sessions_dir: &Path, host_pid: u32) -> Result<String, Str
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_top_level_attach_carries_cwd_host_and_character() {
-        let argv = attach_argv("claude-code", "sid-1", None, Some("claude"), Some("/work/proj"), Some("zorak"));
-        assert_eq!(
-            argv,
-            [
-                "session", "attach", "--agent", "claude-code", "--session", "sid-1",
-                "--cwd", "/work/proj", "--host", "zorak", "--character", "claude",
-            ]
-        );
-    }
-
-    #[test]
-    fn a_subagent_attach_names_the_subagent_and_leaves_cwd_to_its_session() {
-        let subagent = Subagent { id: "a1", kind: Some("Explore") };
-        let argv = attach_argv("claude-code", "sid-1", Some(subagent), None, Some("/work/proj"), Some("zorak"));
-        assert_eq!(
-            argv,
-            ["session", "attach", "--agent", "claude-code", "--session", "sid-1", "--subagent", "a1", "--type", "Explore"]
-        );
-    }
 
     #[test]
     fn bindings_made_on_an_earlier_connection_are_forgotten() {

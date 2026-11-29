@@ -182,6 +182,7 @@ fn a_scripted_bridge_names_its_own_session() {
             let value: Value = serde_json::from_str(&line).unwrap();
             if value["id"] == 2 {
                 let _ = child.kill();
+                let _ = child.wait();
                 return value;
             }
         }
