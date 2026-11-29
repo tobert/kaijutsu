@@ -111,14 +111,21 @@ fn first8(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
-/// `{prefix}-{cwd basename, else "session"}-{first 8 of the session id}`.
+/// `{prefix}-{cwd basename}-{first 8 of the session id}` for a session in a
+/// directory. Without one the id was chosen to be read (a script's or kjc's
+/// name), so it is kept whole: `{prefix}-{id}`, or `{prefix}` when the id is
+/// the agent's own name.
 fn session_label(agent: &str, session: &str, cwd: Option<&str>) -> String {
+    let prefix = label_prefix(agent);
     let base = cwd
         .and_then(|cwd| std::path::Path::new(cwd).file_name())
         .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("session");
-    format!("{}-{base}-{}", label_prefix(agent), first8(session))
+        .filter(|name| !name.is_empty());
+    match base {
+        Some(base) => format!("{prefix}-{base}-{}", first8(session)),
+        None if session == agent => prefix.to_string(),
+        None => format!("{prefix}-{session}"),
+    }
 }
 
 /// `{session label}-{type, else "agent"}-{first 8 of the subagent id}`, or
@@ -603,7 +610,7 @@ mod tests {
         let (console, caller) = console(&d);
         let reply = attach_ok(&d, &caller, AS).await;
         assert_eq!(reply["created"], true);
-        assert_eq!(reply["label"], "cc-session-sess-000");
+        assert_eq!(reply["label"], "cc-sess-0001-abcd");
         assert!(reply["previous_context"].is_null());
         let ctx = id(&reply["context_id"]);
         assert_eq!(id(&reply["parent"]), console);
@@ -653,7 +660,7 @@ mod tests {
         let third = attach_ok(&d, &caller, AS).await;
         assert_eq!(third["created"], true);
         assert_eq!(id(&third["previous_context"]), second_id);
-        assert_eq!(third["label"], "cc-session-sess-000-2", "a concluded context keeps its label");
+        assert_eq!(third["label"], "cc-sess-0001-abcd-2", "a concluded context keeps its label");
         let db = d.kernel_db().lock();
         assert_eq!(db.get_agent_session("claude-code", "sess-0001-abcd", "").unwrap().unwrap().context_id, id(&third["context_id"]));
         assert_eq!(db.list_agent_sessions(None).unwrap().len(), 1);
@@ -741,7 +748,7 @@ mod tests {
         let reply = data(&reply);
         assert_eq!(id(&reply["parent"]), seat);
         assert_eq!(id(&reply["senpai"]), seat);
-        assert_eq!(reply["label"], "codex-session-other-1");
+        assert_eq!(reply["label"], "codex-other-1");
     }
 
     /// Falsified by letting a subagent attach with no session, or by
@@ -777,7 +784,7 @@ mod tests {
         assert_eq!(from_own["created"], true);
         assert_eq!(id(&from_own["parent"]), session_ctx);
         assert_eq!(id(&from_own["senpai"]), session_ctx);
-        assert_eq!(from_own["label"], "cc-session-sess-000-Explore-agent-aa");
+        assert_eq!(from_own["label"], "cc-sess-0001-abcd-Explore-agent-aa");
         let child = id(&from_own["context_id"]);
         {
             let db = d.kernel_db().lock();
@@ -793,7 +800,7 @@ mod tests {
         let from_console = attach_ok(&d, &amy, &["--subagent", "agent-bbbb-2222"]).await;
         assert_eq!(id(&from_console["parent"]), session_ctx);
         assert_eq!(id(&from_console["senpai"]), session_ctx, "the console is not the senpai of a subagent");
-        assert_eq!(from_console["label"], "cc-session-sess-000-agent-agent-bb");
+        assert_eq!(from_console["label"], "cc-sess-0001-abcd-agent-agent-bb");
         assert_ne!(console, session_ctx);
     }
 
@@ -835,13 +842,15 @@ mod tests {
     async fn a_label_a_live_context_holds_takes_a_suffix() {
         let d = test_dispatcher().await;
         let (_, caller) = console(&d);
-        register_context(&d, Some("cc-session-sess-000"), None, PrincipalId::new());
+        register_context(&d, Some("cc-sess-0001-abcd"), None, PrincipalId::new());
         let reply = attach_ok(&d, &caller, AS).await;
-        assert_eq!(reply["label"], "cc-session-sess-000-2");
+        assert_eq!(reply["label"], "cc-sess-0001-abcd-2");
+        register_context(&d, Some("cc-sess-0001-zzzz"), None, PrincipalId::new());
+        register_context(&d, Some("cc-sess-0001-zzzz-2"), None, PrincipalId::new());
         let other = d
             .dispatch(&argv(&["session", "attach", "--agent", "claude-code", "--session", "sess-0001-zzzz", "--character", "kohai-tester"]), &caller)
             .await;
-        assert_eq!(data(&other)["label"], "cc-session-sess-000-3");
+        assert_eq!(data(&other)["label"], "cc-sess-0001-zzzz-3");
     }
 
     /// A directory the kernel refuses is dropped, the context still made,
@@ -933,7 +942,11 @@ mod tests {
     #[test]
     fn labels_follow_the_agent_and_directory() {
         assert_eq!(session_label("claude-code", "12345678-aaaa", Some("/home/a/proj")), "cc-proj-12345678");
-        assert_eq!(session_label("codex", "ab", None), "codex-session-ab");
+        // Without a directory the id is a name someone chose (a script, kjc),
+        // so it is kept whole, and a session named for its agent is just the agent.
+        assert_eq!(session_label("codex", "ab", None), "codex-ab");
+        assert_eq!(session_label("kjc", "deploy-tonight", None), "kjc-deploy-tonight");
+        assert_eq!(session_label("kjc", "kjc", None), "kjc");
         assert_eq!(subagent_label("cc-proj-1", Some("Explore"), "zzzzzzzzzz"), "cc-proj-1-Explore-zzzzzzzz");
         assert_eq!(subagent_label("cc-proj-1", None, "z"), "cc-proj-1-agent-z");
         // A child whose id is its type (the bridge's one `misc` child) is not named twice.
