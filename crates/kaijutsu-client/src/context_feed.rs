@@ -502,7 +502,8 @@ impl ContextMirror {
         self.snapshot_applied = false;
     }
 
-    /// Take a delivery (buffered before snapshot, applied after; stale versions discarded).
+    /// Buffer up to [`MAX_BUFFERED_DELIVERIES`] before a snapshot, then apply
+    /// deliveries in order. Events already covered by the snapshot are skipped.
     pub fn receive(&mut self, delivery: ContextDelivery) -> Result<(), MirrorError> {
         if delivery.context_id != self.context_id {
             return Err(MirrorError::WrongContext {

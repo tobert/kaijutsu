@@ -24,14 +24,9 @@ const FEED_BATCH_MAX: usize = 512;
 /// Callback acceptance timeout.
 const FEED_CALLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Start one context's feed: subscribe to the bus now, run the feed when the
-/// returned future is polled.
-///
-/// The subscription exists when this function returns, so every event
-/// published after the caller's reply reaches the feed even if the future is
-/// spawned and first polled later. A client's snapshot read follows the reply;
-/// subscribing inside the future would leave a window where an event is in
-/// neither the snapshot nor the feed.
+/// Subscribe before returning the feed future so events published after the
+/// RPC reply are covered even if the client reads its snapshot before the
+/// future is first polled.
 pub(crate) fn start_context_feed(
     observer: context_observer::Client,
     context_id: ContextId,

@@ -1187,13 +1187,8 @@ pub(crate) fn clap_help_for<T: clap::CommandFactory>() -> KjResult {
     KjResult::ok_ephemeral(cmd.render_help().to_string(), ContentType::Plain)
 }
 
-/// Box the future `make` returns, building it in this frame rather than the
-/// caller's.
-///
-/// An unoptimized build gives every awaited future its own slot in the
-/// awaiting frame, so a handler with many large arms pays for all of them
-/// at once. Constructing each through here leaves the caller holding only a
-/// pointer; the slot is freed when this returns.
+/// Build and box the future in this frame. In debug builds this keeps
+/// the large futures from each dispatch arm out of the caller’s stack frame.
 #[inline(never)]
 pub(crate) fn boxed<'a, F: std::future::Future + Send + 'a>(
     make: impl FnOnce() -> F,
@@ -1244,13 +1239,7 @@ pub(crate) fn warm_command<T: clap::CommandFactory + 'static>() {
     }
 }
 
-/// Compose the full `kj` clap `Command` tree from every subcommand's derived
-/// `*Args`. Used **only** for schema reflection (`KjBuiltin::schema`) — routing
-/// stays in `dispatch`. The single-source guarantee holds at the leaf level
-/// because each `dispatch_*` parses the same `*Args`. The top-level name/alias
-/// list below must mirror `dispatch`'s match arms (see
-/// docs/monday-clap-upgrades.md §2.1). Aliases (`ctx`, `ws`) ride on the
-/// respective `*Args` as `visible_alias` so kaish's leaf-walker matches them.
+/// Clone the cached `kj` command tree for help and schema reflection.
 pub fn kj_command() -> clap::Command {
     effect::cached_kj_args_command()
 }

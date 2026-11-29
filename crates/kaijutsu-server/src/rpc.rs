@@ -397,17 +397,9 @@ pub struct ConnectionState {
     elicitation_subscribers: Vec<crate::kaijutsu_capnp::elicitation_events::Client>,
     /// Cancelled when the connection's RPC system tears down.
     conn_cancel: CancellationToken,
-    /// The other direction: fired BY a background task to take this whole
-    /// connection down. `run_rpc` selects on it alongside the RpcSystem.
-    ///
-    /// The callers are subscriber bridges whose per-subscriber queue overflows
-    /// or whose delivery fails in a way that leaves the stream uncertain
-    /// (a released feed does not qualify; it ends only its own feed): the client is cut off rather than handed a stream with a hole
-    /// in it (Amy, 2026-08-05: "I'd rather be disconnected"). Dropping the
-    /// connection — not just the subscription — is what makes recovery work for
-    /// EVERY client, including binaries that predate `onSubscriptionTerminated`:
-    /// the actor's existing reconnect-with-full-resync path is already the
-    /// tested route back to a consistent view.
+    /// Disconnect when a feed overflows or delivery leaves a possible gap.
+    /// Reconnecting resyncs the view, including for clients without termination
+    /// callbacks. Releasing a feed ends only that feed.
     disconnect: DisconnectToken,
     /// The kernel's MIDI presence store, attached the first time this
     /// connection reports presence (`docs/midi-next.md` "Presence is

@@ -1896,8 +1896,6 @@ mod tests {
 
     /// Promoting a character sets its rc directory to the root default, unless
     /// `--rc` names one in the same call; demoting leaves it.
-    ///
-    /// Falsified by dropping the default from `character_set`.
     #[test]
     fn set_root_defaults_the_rc_directory() {
         crate::on_rc_thread(set_root_defaults_the_rc_directory_body);

@@ -1102,8 +1102,8 @@ impl ActorHandle {
         Ok(receiver)
     }
 
-    /// Stop following one context's change feed (fire-and-forget via `try_send`).
-    /// Existing receivers stop receiving without closing; callers should drop them.
+    /// Request removal of this feed from the actor’s reconnect list. Drop
+    /// the receiver to end the active feed, even if the command queue is full.
     pub fn unsubscribe_context(&self, context_id: ContextId) {
         let (reply, _rx) = oneshot::channel();
         let cmd = ChannelCmd {

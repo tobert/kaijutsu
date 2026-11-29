@@ -409,9 +409,8 @@ impl BeatScheduler {
         policy: BeatPolicy,
     ) -> Result<(), String> {
         self.refuse_a_second_context_of_one_performer(&track_id, context_id)?;
-        // Read the attaching context's committed high-water ONCE — both seeds below
-        // use it, and reading it before the track-create means a read failure aborts
-        // BEFORE we insert a half-created (track-without-attachment) state.
+        // Both seeds use this tick. Read it before creating the track so a
+        // failed read leaves no unattached track.
         let ctx_from_log = self
             .documents
             .max_tick(context_id)
@@ -1648,15 +1647,10 @@ impl BeatScheduler {
         self.fire_lifecycle(ctx, "tick");
     }
 
-    /// Fire the `rotate` rc verb — the page turn (`docs/chameleon.md`). Called for a
-    /// context the scheduler has ALREADY `detach`ed this beat (the synchronous detach
-    /// in `process_track`), so the script's `kj context rotate` runs with the
-    /// predecessor already off the track; the successor's `create` rc attaches it.
-    /// The TRACK's clock keeps running across the handoff (the gap is covered by the
-    /// speculation lead). When the lifecycle cannot start, nothing will rotate the
-    /// context, so it goes back on its track with the attachment it left with. A
-    /// lifecycle that starts and does not rotate it is put back by the kernel when
-    /// the verb ends (`rc_lifecycle::submit`).
+    /// Run `rotate` after detaching the predecessor. The track clock keeps
+    /// advancing and the successor’s `create` rc attaches it. Restore the old
+    /// attachment if the lifecycle cannot start. If it starts without rotating,
+    /// the kernel restores the attachment when the verb ends.
     fn fire_rotate(&mut self, track_id: &TrackId, ctx: ContextId) {
         if self.fire_lifecycle(ctx, "rotate") {
             return;

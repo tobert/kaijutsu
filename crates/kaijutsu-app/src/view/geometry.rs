@@ -589,8 +589,7 @@ pub fn sync_conversation_geometry(
         role_header_spacing: theme.role_header_spacing,
     };
 
-    /// Gate on version change OR store replacement (a context switch can replace
-    /// `CellEditor.store` with a coincidentally-equal doc version).
+    // A context switch can replace the store with one at the same document version.
     let doc_version = editor.version();
     let store_generation = editor.store_generation();
     let version_changed = doc_version != geom.last_doc_version;

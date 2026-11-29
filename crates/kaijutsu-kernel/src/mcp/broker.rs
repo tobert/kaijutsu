@@ -54,11 +54,8 @@ const NOTIF_CAPACITY: usize = 256;
 /// Bound on the `unsubscribe` calls made when an instance is unregistered.
 const SUBSCRIPTION_TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Max `HookAction::Invoke` depth per tokio task (§4.3, D-29, D-47).
-/// The counter lives in a task-local `Cell<u32>`; `enter_hook_depth`
-/// increments on entry, a drop guard decrements on exit (surviving panic
-/// unwind). Recursion that would exceed this cap returns
-/// `McpError::HookRecursionLimit`.
+/// Max `HookAction::Invoke` depth per Tokio task. A drop guard restores the
+/// count on unwind. Further recursion returns `McpError::HookRecursionLimit`.
 pub(crate) const MAX_HOOK_DEPTH: u32 = 4;
 
 tokio::task_local! {
