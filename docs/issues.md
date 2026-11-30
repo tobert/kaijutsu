@@ -403,6 +403,10 @@ Six `cyber_policy` refusals landed on one `gpt-6.2-sol` senpai context in a day 
 - **A refusal should raise an ask.** A refused turn now stops: its error block leaves the model's history, the notice tells the model to carry on from the last result, and the continuation closes to automatic resume until a new drive or prompt. That stop should also be a decision a person sees: a ledger ask (`Origin::Refusal`, like `Origin::Drift` an ask that never executes source) whose approval opens a new epoch and resumes the context, and whose denial leaves it stopped. Its text names the provider's decision and says that sending again may be refused again, and that `kj context rotate` continues from a handoff. Needs the origin in `approval-ledger`, the reviewer routing for the refused context, `kj ledger` rendering, and the approval worker's resume.
 - **The senpai's tool surface** includes `admin`, `config-write`, `house`, `system`, `builtin.bindings`, and the ledger verbs, which Codex's agent never has. Moving context operations to a banto supervisor would shrink it. A seat that holds `drive` without `operator` reaches only itself and its senpai (`kj drive`), so a senpai without `operator` could not drive its own kohai until that rule also covers the contexts that answer to it.
 
+## Stale banto prompt tests (2026-11-30)
+
+`3ae20cdf` rewrote banto's rc prompt; three `kj::context` tests still assert the old text and fail on `main`: `banto_stance_names_its_senpai_from_the_kernel_fact` (expects "In this context we are banto, the operator…"), `context_create_as_preserves_character_names_in_rc_and_handoff_advice`, and `context_create_as_records_performer_and_loads_director_handoff`. Decide whether the stance line was meant to go, then update the prompt or the tests.
+
 ## Guardian evidence: what the first capture leaves open (2026-11-30)
 
 Each model-judge judgment keeps its system text, prompt, and reply in the CAS under a `council_evidence` row (`docs/approval-identity.md`, "Record"). From kaibo (deepseek) on the capture:

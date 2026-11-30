@@ -596,7 +596,7 @@ impl JudgePolicy {
     const MODEL_DEFAULT: Self = Self {
         mode: JudgeMode::Bumper,
         bump_limit: Some(DEFAULT_BUMP_LIMIT),
-        escalate: Some(JudgeEscalate { bumps: 3, minutes: 30 }),
+        escalate: Some(JudgeEscalate { bumps: 2, minutes: 30 }),
     };
 }
 
@@ -618,8 +618,9 @@ pub(crate) const DEFAULT_HOUSE_RULES_TOKENS: u64 = 2000;
 /// budget is large; a file past it is a miss, not a cut.
 pub(crate) const DEFAULT_GUARDIAN_HOUSE_RULES_TOKENS: u64 = 30_000;
 
-/// The bumps one submission gets by default before it asks.
-pub(crate) const DEFAULT_BUMP_LIMIT: u64 = 3;
+/// The bumps one submission gets by default before it asks: one bump to
+/// try another way, then the reviewer decides.
+pub(crate) const DEFAULT_BUMP_LIMIT: u64 = 1;
 
 
 fn default_house_rules_tokens() -> i64 {
