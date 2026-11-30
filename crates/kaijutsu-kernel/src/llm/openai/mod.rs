@@ -658,6 +658,7 @@ mod tests {
         }
         let seen = seen.lock().unwrap();
         assert_eq!(seen[0].header("x-kaijutsu-context"), Some(context.to_string().as_str()));
+        assert_eq!(seen[0].header("x-session-id"), Some(context.to_string().as_str()));
         assert_eq!(seen[0].header("x-kaijutsu-turn"), Some(turn.to_string().as_str()));
         assert_eq!(seen[1].header("x-kaijutsu-context"), None);
     }

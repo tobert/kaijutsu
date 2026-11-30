@@ -337,6 +337,7 @@ mod tests {
         let wire: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
         assert_eq!(wire["labels"]["kaijutsu_context"], context.to_string(), "{wire}");
         assert_eq!(seen[0].header("x-kaijutsu-context"), Some(context.to_string().as_str()));
+        assert_eq!(seen[0].header("x-session-id"), Some(context.to_string().as_str()));
         assert_eq!(seen[0].header("x-kaijutsu-turn"), Some(turn.to_string().as_str()));
         let wire: serde_json::Value = serde_json::from_str(&seen[1].body).unwrap();
         assert!(wire.get("labels").is_none(), "{wire}");

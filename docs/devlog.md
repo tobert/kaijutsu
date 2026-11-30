@@ -830,17 +830,23 @@ On the Aperture gateway every kaijutsu request appeared as its own session,
 while kaibo's runs grouped. Paired probes with unrelated content settled what
 Aperture reads: any Anthropic `metadata.user_id` groups, OpenAI chat groups
 only by a content fingerprint, and native Gemini never groups, whether by
-fingerprint, header, or `labels`. Kaijutsu sent no session id on any path
-that reaches the gateway.
+fingerprint, a `session_id` header, or `labels`. Kaijutsu sent no session id
+on any path that reaches the gateway.
 
 A turn's requests now carry its context id where each provider documents an
 id: `metadata.user_id` on Anthropic's API, `prompt_cache_key` on hosted
 OpenAI, and `labels.kaijutsu_context` on Gemini. Other OpenAI-compatible
 servers get no new body field, because they may refuse one and Aperture
-fingerprints them anyway. Every client also sends `x-kaijutsu-context` and
-`x-kaijutsu-turn`, which a gateway admin can index to filter logs; the plan
-route's WebSocket sends only the context, since its connection outlives a
-turn. One-shot prompts carry no trace and stay ungrouped. `llm/session.rs`
-holds the one definition, and the plan route's `cache_session` folded into it.
-Kaibo's review caught the WebSocket gap and the ungated DeepSeek-dialect
+fingerprints them anyway. Every HTTP client also sends `x-kaijutsu-context`
+and `x-kaijutsu-turn`, which a gateway admin can index to filter logs; the
+plan route's WebSocket sends only the context, since its connection outlives
+a turn. One-shot prompts carry no trace and stay ungrouped. `llm/session.rs`
+holds the one definition, and the plan route's `cache_session` folded into
+it. Kaibo's review caught the WebSocket gap and the ungated DeepSeek-dialect
 `metadata`.
+
+Amy noticed pi sends `x-session-id`, and a second probe round found Aperture
+groups by that header on all three formats, where a per-session `Referer` did
+nothing. Every turn request through those clients now sends it too (council
+backends speak to their own server and send none), so the feature request we
+drafted for Gemini and OpenAI chat grouping was not needed.

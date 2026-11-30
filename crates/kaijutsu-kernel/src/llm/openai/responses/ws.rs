@@ -165,6 +165,7 @@ async fn connect(target: &Target<'_>, session: &str, bearer: &str, wait: Duratio
     headers.insert("authorization", value(&format!("Bearer {bearer}"))?);
     headers.insert("session-id", value(session)?);
     // The connection outlives a turn, so it names only the context.
+    headers.insert(crate::llm::session::SESSION_HEADER, value(session)?);
     headers.insert(crate::llm::session::CONTEXT_HEADER, value(session)?);
     headers.insert("user-agent", value(crate::llm::http_user_agent())?);
     headers.insert(BETA.0, value(BETA.1)?);
