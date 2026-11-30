@@ -4170,6 +4170,53 @@ async fn an_unparseable_guardian_answer_is_a_miss_and_asks() {
     }
 }
 
+/// The text a council evidence hash resolves to in the CAS.
+fn cas_text(rig: &Rig, hash: &str) -> String {
+    use kaijutsu_cas::ContentStore;
+    let hash = kaijutsu_cas::ContentHash::from_str_checked(hash).expect("a CAS hash");
+    let bytes = rig.d.kernel().cas().retrieve(&hash).unwrap().expect("the evidence is in the CAS");
+    String::from_utf8(bytes).unwrap()
+}
+
+fn evidence(rig: &Rig, decision: &CouncilDecision) -> Option<approval_ledger::council::CouncilEvidence> {
+    let db = rig.d.kernel_db();
+    let db = db.lock();
+    approval_ledger::council::load_council_evidence(db.conn_for_ledger(), &decision.decision_id).unwrap()
+}
+
+/// A guardian allow keeps what it read and said: the system text and the
+/// prompt resolve in the CAS, and the reply is the answer as sent.
+#[tokio::test]
+async fn a_guardian_decision_keeps_its_evidence_in_the_cas() {
+    for via in BOTH {
+        let (rig, _) = guardian_rig(via, GUARDIAN_ALLOW).await;
+        append_dialogue(rig.d.kernel(), rig.ctx.context_id, &["please print a greeting", "I will echo it"]);
+        rig.submit("echo guardian-ran").await.unwrap_or_else(|e| panic!("{via:?}: {e:?}"));
+        let decision = the_decision(&rig, &rig.only_ask());
+        let kept = evidence(&rig, &decision).expect("evidence is recorded");
+        let system = cas_text(&rig, &kept.system_hash);
+        assert!(system.starts_with("You judge one planned shell submission") && system.ends_with(super::guardian::ANSWER_FORMAT), "{system}");
+        let prompt = cas_text(&rig, &kept.prompt_hash);
+        for want in ["echo guardian-ran", "please print a greeting"] {
+            assert!(prompt.contains(want), "{via:?}: {prompt}");
+        }
+        assert_eq!(cas_text(&rig, &kept.reply_hash.expect("the reply is kept")), GUARDIAN_ALLOW);
+        rig.finish().await;
+    }
+}
+
+/// An answer that does not parse still leaves the evidence and the reply.
+#[tokio::test]
+async fn an_unparseable_guardian_answer_keeps_its_evidence_and_reply() {
+    let (rig, _) = guardian_rig(Via::Tool, "Looks fine to me!").await;
+    assert_pending(Via::Tool, rig.submit("touch notes.txt").await);
+    let decision = the_decision(&rig, &rig.only_ask());
+    let kept = evidence(&rig, &decision).expect("a miss keeps its evidence");
+    assert!(cas_text(&rig, &kept.prompt_hash).contains("touch notes.txt"));
+    assert_eq!(cas_text(&rig, &kept.reply_hash.expect("the reply is kept")), "Looks fine to me!");
+    rig.finish().await;
+}
+
 #[tokio::test]
 async fn the_third_guardian_bump_in_a_row_asks() {
     let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_DENY).await;
@@ -4305,6 +4352,20 @@ async fn a_decisions_allow_runs_the_submission_and_records_the_probabilities() {
         assert!(rig.mock.decisions().is_empty(), "the council server is not asked");
         rig.finish().await;
     }
+}
+
+/// A decisions-judge decision keeps the question it sent, the state it
+/// read, and the answer.
+#[tokio::test]
+async fn a_decisions_decision_keeps_its_evidence_in_the_cas() {
+    let (rig, _) = decisions_rig(Via::Tool, vec![verdict_reply(0.95, 0.04, 0.01)]).await;
+    rig.submit("echo decisions-ran").await.expect("the decisions judge allows");
+    let decision = the_decision(&rig, &rig.only_ask());
+    let kept = evidence(&rig, &decision).expect("evidence is recorded");
+    assert!(cas_text(&rig, &kept.system_hash).contains("verdict"));
+    assert!(cas_text(&rig, &kept.prompt_hash).contains("echo decisions-ran"));
+    assert!(cas_text(&rig, &kept.reply_hash.expect("the reply is kept")).contains("0.95"));
+    rig.finish().await;
 }
 
 /// Under `allow_at` the decisions judge bumps with the three probabilities.

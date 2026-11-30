@@ -224,6 +224,28 @@ pub(crate) struct Judged {
     pub(crate) elapsed: std::time::Duration,
     /// Operational weather glyphs from an auxiliary `vibe` choice question.
     pub(crate) vibe: Option<String>,
+    /// What the judge read and said, kept in the CAS for replay. `None`
+    /// only when the evidence could not be gathered or kept.
+    pub(crate) evidence: Option<JudgeEvidence>,
+}
+
+/// CAS hashes of what a model judge read and said.
+#[derive(Clone, Debug)]
+pub(crate) struct JudgeEvidence {
+    pub(crate) system_hash: String,
+    pub(crate) prompt_hash: String,
+    /// The raw reply, when one arrived, parsed or not.
+    pub(crate) reply_hash: Option<String>,
+}
+
+impl JudgeEvidence {
+    pub(crate) fn recorded(&self) -> approval_ledger::council::CouncilEvidence {
+        approval_ledger::council::CouncilEvidence {
+            system_hash: self.system_hash.clone(),
+            prompt_hash: self.prompt_hash.clone(),
+            reply_hash: self.reply_hash.clone(),
+        }
+    }
 }
 
 impl Judged {
@@ -244,7 +266,35 @@ impl Judged {
             deadline_ms: config.deadline_ms,
             elapsed: std::time::Duration::ZERO,
             vibe: None,
+            evidence: None,
         }
+    }
+
+    /// Keep what the judge is about to read in the CAS, before it is asked.
+    /// `Err` is a miss cause: a judgment is never made without its evidence.
+    pub(crate) fn keep_evidence(&mut self, kernel: &crate::Kernel, system: &str, prompt: &str) -> Result<(), String> {
+        use kaijutsu_cas::ContentStore;
+        let store = |bytes: &str, mime: &str| {
+            kernel.cas().store(bytes.as_bytes(), mime).map(|h| h.to_string())
+                .map_err(|e| format!("the {} evidence could not be kept in the CAS: {e}", self.kind.noun()))
+        };
+        self.evidence = Some(JudgeEvidence {
+            system_hash: store(system, "text/markdown")?,
+            prompt_hash: store(prompt, "text/plain")?,
+            reply_hash: None,
+        });
+        Ok(())
+    }
+
+    /// Keep the judge's raw reply in the CAS. `Err` is a miss cause.
+    pub(crate) fn keep_reply(&mut self, kernel: &crate::Kernel, reply: &str) -> Result<(), String> {
+        use kaijutsu_cas::ContentStore;
+        let hash = kernel.cas().store(reply.as_bytes(), "text/plain")
+            .map_err(|e| format!("the {} reply could not be kept in the CAS: {e}", self.kind.noun()))?;
+        if let Some(evidence) = &mut self.evidence {
+            evidence.reply_hash = Some(hash.to_string());
+        }
+        Ok(())
     }
 
     /// The judge as the ask and the record name it: `<backend>/<model>`.
@@ -488,6 +538,9 @@ pub(crate) async fn judge(
     let system = format!("{}\n\n{ANSWER_FORMAT}", evidence.policy);
     judged.policy_digest = super::gate::text_digest(&system);
     let text = evidence.prompt;
+    if let Err(cause) = judged.keep_evidence(kernel, &system, &text) {
+        return judged.missed(started, cause);
+    }
     let Some(provider) = kernel.llm().read().await.get(&bound.backend) else {
         let cause = format!("backend {} has no provider in the kernel's registry", bound.backend);
         return judged.missed(started, cause);
@@ -535,6 +588,9 @@ pub(crate) async fn judge(
             return judged.missed(started, cause);
         }
     };
+    if let Err(cause) = judged.keep_reply(kernel, &reply.text) {
+        return judged.missed(started, cause);
+    }
     let assessment = match parse_assessment(&reply.text) {
         Ok(assessment) => assessment,
         Err(cause) => return judged.missed(started, cause),

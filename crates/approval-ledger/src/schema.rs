@@ -544,6 +544,14 @@ CREATE TABLE IF NOT EXISTS council_assessments (
     rationale          TEXT NOT NULL
 );
 
+-- What a model judge read and said, by CAS hash, so a replay can re-judge.
+CREATE TABLE IF NOT EXISTS council_evidence (
+    decision_id BLOB NOT NULL PRIMARY KEY REFERENCES council_decisions(decision_id) ON DELETE CASCADE,
+    system_hash TEXT NOT NULL,
+    prompt_hash TEXT NOT NULL,
+    reply_hash  TEXT
+);
+
 -- Post-decision observations of `council-<character>` contexts.
 CREATE TABLE IF NOT EXISTS council_observations (
     observation_id  BLOB    NOT NULL PRIMARY KEY,
