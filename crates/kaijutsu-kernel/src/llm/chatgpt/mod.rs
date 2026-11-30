@@ -191,6 +191,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
         let seen = seen.lock().unwrap();
         let body: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
         assert_eq!(seen[0].header("session-id"), Some(context.to_string().as_str()));
+        assert_eq!(seen[0].header("x-session-id"), Some(context.to_string().as_str()));
         assert_eq!(body["prompt_cache_key"], context.to_string());
         assert!(body.get("max_output_tokens").is_none(), "{body}");
     }
@@ -327,6 +328,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
             assert_eq!(conn.headers.get("authorization").map(String::as_str), Some("Bearer tok"));
             assert_eq!(conn.headers.get("session-id"), Some(&context.to_string()));
             assert_eq!(conn.headers.get("x-kaijutsu-context"), Some(&context.to_string()));
+            assert_eq!(conn.headers.get("x-session-id"), Some(&context.to_string()));
             assert_eq!(conn.headers.get("openai-beta").map(String::as_str), Some("responses_websockets=2026-02-06"));
             assert_eq!(conn.headers.get("user-agent").map(String::as_str), Some(crate::llm::http_user_agent()));
             for refused in ["originator", "thread-id", "x-codex-turn-state", "chatgpt-account-id"] {

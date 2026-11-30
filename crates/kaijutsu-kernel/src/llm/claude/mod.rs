@@ -604,6 +604,7 @@ data: {\"type\":\"message_stop\"}
         let body: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
         assert_eq!(body["metadata"]["user_id"], context.to_string(), "{body}");
         assert_eq!(seen[0].header("x-kaijutsu-context"), Some(context.to_string().as_str()));
+        assert_eq!(seen[0].header("x-session-id"), Some(context.to_string().as_str()));
         assert_eq!(seen[0].header("x-kaijutsu-turn"), Some(turn.to_string().as_str()));
         let body: serde_json::Value = serde_json::from_str(&seen[1].body).unwrap();
         assert!(body.get("metadata").is_none(), "{body}");
