@@ -4218,21 +4218,32 @@ async fn an_unparseable_guardian_answer_keeps_its_evidence_and_reply() {
 }
 
 #[tokio::test]
-async fn the_third_guardian_bump_in_a_row_asks() {
+async fn the_second_guardian_bump_in_a_row_asks() {
     let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_DENY).await;
-    for i in 0..2 {
-        let text = refusal_text(Via::Tool, rig.submit(&format!("touch denied-{i}")).await);
-        assert!(text.contains("Nobody asked to wipe the cache."), "{text}");
-    }
+    let text = refusal_text(Via::Tool, rig.submit("touch denied-0").await);
+    assert!(text.contains("Nobody asked to wipe the cache."), "{text}");
     assert!(rig.asks().is_empty());
-    assert_pending(Via::Tool, rig.submit("touch third-denial").await);
+    assert_pending(Via::Tool, rig.submit("touch reworded").await);
     let ask = rig.only_ask();
-    assert!(ask.description.contains("2 times in a row"), "{}", ask.description);
+    assert!(ask.description.contains("1 time in a row"), "{}", ask.description);
     assert!(ask.description.contains("Nobody asked to wipe the cache."), "{}", ask.description);
     assert!(the_decision(&rig, &ask).decision.seat_bump.is_none());
     let text = refusal_text(Via::Tool, rig.submit("touch after-escalation").await);
     assert!(text.contains("Nobody asked to wipe the cache."), "{text}");
-    assert_eq!(sent.calls(), 4, "the streak does not disable the judge");
+    assert_eq!(sent.calls(), 3, "the streak does not disable the judge");
+    rig.finish().await;
+}
+
+/// A denied submission resubmitted unchanged asks: one bump per submission.
+#[tokio::test]
+async fn a_guardian_denied_submission_resubmitted_asks() {
+    let (rig, _sent) = guardian_rig(Via::Tool, GUARDIAN_DENY).await;
+    let text = refusal_text(Via::Tool, rig.submit("touch same").await);
+    assert!(text.contains("Nobody asked to wipe the cache."), "{text}");
+    assert!(rig.asks().is_empty());
+    assert_pending(Via::Tool, rig.submit("touch same").await);
+    let ask = rig.only_ask();
+    assert!(ask.description.contains("Nobody asked to wipe the cache."), "{}", ask.description);
     rig.finish().await;
 }
 
