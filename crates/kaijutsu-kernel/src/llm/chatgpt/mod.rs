@@ -326,6 +326,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
             assert_eq!(conn.path, "/v1/responses");
             assert_eq!(conn.headers.get("authorization").map(String::as_str), Some("Bearer tok"));
             assert_eq!(conn.headers.get("session-id"), Some(&context.to_string()));
+            assert_eq!(conn.headers.get("x-kaijutsu-context"), Some(&context.to_string()));
             assert_eq!(conn.headers.get("openai-beta").map(String::as_str), Some("responses_websockets=2026-02-06"));
             assert_eq!(conn.headers.get("user-agent").map(String::as_str), Some(crate::llm::http_user_agent()));
             for refused in ["originator", "thread-id", "x-codex-turn-state", "chatgpt-account-id"] {

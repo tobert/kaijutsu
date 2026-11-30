@@ -198,6 +198,7 @@ impl Client {
         for (name, value) in &self.headers {
             request = request.header(*name, *value);
         }
+        request = crate::llm::session::tag(request, &opts);
         if let Some(timeout) = self.request_timeout {
             request = request.timeout(timeout);
         }
@@ -236,7 +237,7 @@ impl Client {
             opts.trace.as_deref(), &self.provider_name, &opts.model, &self.base_url,
             opts.system.as_deref(), &messages, &body,
         );
-        let session = responses::build::cache_session(&opts);
+        let session = crate::llm::session::key(&opts);
         let slot = match (websockets.filter(|pool| !pool.refused()), session.as_deref()) {
             (Some(pool), Some(session)) => {
                 let target = responses::ws::Target { url: responses::ws::Target::url(&self.base_url), headers: &self.headers };
@@ -261,6 +262,7 @@ impl Client {
         if let Some(session) = session {
             request = request.header("session-id", session);
         }
+        request = crate::llm::session::tag(request, &opts);
         if let Some(timeout) = self.request_timeout {
             request = request.timeout(timeout);
         }
@@ -637,6 +639,27 @@ mod tests {
             Some(http_user_agent()),
             "UA must be exactly the kaijutsu identity, not reqwest/none"
         );
+    }
+
+    /// A turn's chat request carries the context and turn headers a gateway
+    /// can index; a one-shot request carries none.
+    #[tokio::test]
+    async fn a_turn_chat_request_carries_the_context_headers() {
+        use crate::llm::request_dump::RequestTrace;
+        use kaijutsu_council::test_server::{serve, sse};
+        use kaijutsu_types::{ContextId, TurnId};
+        let (base, seen) = serve(vec![sse(SIMPLE), sse(SIMPLE)]).await;
+        let client = Client::new("local").with_base_url(&base);
+        let (context, turn) = (ContextId::new(), TurnId::new());
+        let opts = BuildOpts::new("m", 4096).with_trace(RequestTrace::new(context, turn, 1, None));
+        for opts in [opts, BuildOpts::new("m", 4096)] {
+            let mut stream = client.stream(opts, vec![Message::user("hi")]).await.unwrap();
+            while stream.next_event().await.is_some() {}
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].header("x-kaijutsu-context"), Some(context.to_string().as_str()));
+        assert_eq!(seen[0].header("x-kaijutsu-turn"), Some(turn.to_string().as_str()));
+        assert_eq!(seen[1].header("x-kaijutsu-context"), None);
     }
 
     const SIMPLE: &str = "\

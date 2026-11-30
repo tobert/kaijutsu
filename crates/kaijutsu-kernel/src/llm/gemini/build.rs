@@ -91,6 +91,7 @@ pub fn build_request(opts: &BuildOpts, messages: &[Message]) -> LlmResult<Genera
         contents,
         tools,
         generation_config,
+        labels: crate::llm::session::key(opts).map(|context| [("kaijutsu_context".to_string(), context)].into()),
     })
 }
 

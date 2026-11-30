@@ -122,6 +122,7 @@ impl Client {
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .json(&body);
+        request = crate::llm::session::tag(request, &opts);
         if let Some(timeout) = self.request_timeout {
             request = request.timeout(timeout);
         }
@@ -313,6 +314,34 @@ mod tests {
     use super::*;
     use crate::llm::{Provider, http_user_agent};
     use kaijutsu_council::test_server::{serve, sse};
+
+    /// A turn's request labels its context (`labels.kaijutsu_context`) and
+    /// carries the context and turn headers; a one-shot request has neither.
+    ///
+    /// Falsified by a turn request missing either, or a one-shot request
+    /// sending an empty `labels` the API would have to accept.
+    #[tokio::test]
+    async fn a_turn_request_labels_its_context() {
+        use crate::llm::request_dump::RequestTrace;
+        use kaijutsu_types::{ContextId, TurnId};
+        let body = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        let (base, seen) = serve(vec![sse(body), sse(body)]).await;
+        let client = Client::new("gemini", "k").unwrap().with_base_url(&base);
+        let (context, turn) = (ContextId::new(), TurnId::new());
+        let opts = BuildOpts::new("gemini-2.5-flash", 1024).with_trace(RequestTrace::new(context, turn, 1, None));
+        for opts in [opts, BuildOpts::new("gemini-2.5-flash", 1024)] {
+            let mut stream = client.stream(opts, vec![Message::user("hi")]).await.unwrap();
+            while stream.next_event().await.is_some() {}
+        }
+        let seen = seen.lock().unwrap();
+        let wire: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
+        assert_eq!(wire["labels"]["kaijutsu_context"], context.to_string(), "{wire}");
+        assert_eq!(seen[0].header("x-kaijutsu-context"), Some(context.to_string().as_str()));
+        assert_eq!(seen[0].header("x-kaijutsu-turn"), Some(turn.to_string().as_str()));
+        let wire: serde_json::Value = serde_json::from_str(&seen[1].body).unwrap();
+        assert!(wire.get("labels").is_none(), "{wire}");
+        assert_eq!(seen[1].header("x-kaijutsu-context"), None);
+    }
 
     #[tokio::test]
     async fn streams_from_loopback_and_sends_key_and_ua() {

@@ -16,6 +16,10 @@ pub struct GenerateContentRequest {
     pub tools: Option<Vec<Tool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation_config: Option<GenerationConfig>,
+    /// Request labels: lowercase keys and values of at most 63 characters.
+    /// Carries the turn's context as `kaijutsu_context`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub labels: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// One turn or instruction in `contents` / `systemInstruction`.

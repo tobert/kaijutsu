@@ -74,11 +74,22 @@ pub struct MessagesRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<CacheControl>,
 
+    /// The turn's session (`crate::llm::session`): its context id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Metadata>,
+
     /// Beta features this body uses, sent as the `anthropic-beta` header
     /// rather than in the body. The builder adds one for each field that
     /// needs it, so a header never names a feature the body does not use.
     #[serde(skip)]
     pub betas: Vec<&'static str>,
+}
+
+/// Request `metadata`: an opaque id Anthropic documents for abuse detection
+/// (up to 512 characters) and that gateways read as the session.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Metadata {
+    pub user_id: String,
 }
 
 /// `system` field shape — string or block list.
@@ -473,6 +484,7 @@ mod tests {
             output_config: None,
             stop_sequences: vec![],
             cache_control: None,
+            metadata: None,
             betas: Vec::new(),
         };
         let v = serde_json::to_value(&req).unwrap();

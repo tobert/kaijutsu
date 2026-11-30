@@ -16,12 +16,6 @@ use crate::llm::{ContentBlock, Message, MessageContent, Role};
 /// holds a Responses reasoning item's `encrypted_content`.
 pub const REASONING_SIGNATURE_PREFIX: &str = "openai-responses:";
 
-/// The cache session a request belongs to: its context id, when it runs
-/// inside a turn.
-pub fn cache_session(opts: &BuildOpts) -> Option<String> {
-    opts.trace.as_ref().map(|t| t.context.to_string())
-}
-
 /// Build a plan-contract `/v1/responses` body. `backend_label` names the
 /// backend in the warnings for knobs this route drops.
 pub fn build_request(opts: &BuildOpts, messages: &[Message], backend_label: &str) -> Value {
@@ -65,7 +59,7 @@ pub fn build_request(opts: &BuildOpts, messages: &[Message], backend_label: &str
     if let Some(verbosity) = &opts.verbosity {
         body["text"] = json!({ "verbosity": verbosity });
     }
-    if let Some(session) = cache_session(opts) {
+    if let Some(session) = crate::llm::session::key(opts) {
         body["prompt_cache_key"] = Value::String(session);
     }
     if let Some(effort) = &opts.effort {
