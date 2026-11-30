@@ -760,6 +760,8 @@ pub(crate) struct JudgeVerdict {
     judge: Option<super::shadow::JudgeRead>,
     /// A guardian decision's parsed answer, recorded beside the decision.
     assessment: Option<super::guardian::Assessment>,
+    /// What a model judge read and said, by CAS hash.
+    evidence: Option<super::guardian::JudgeEvidence>,
     /// The files a model judge read, by the hash of the bytes it was shown.
     pinned: Vec<super::programs::JudgedFile>,
     /// A guardian allow's key: the guardian and the risk it named.
@@ -999,6 +1001,9 @@ impl JudgeVerdict {
         let id = approval_ledger::council::insert_council_decision_within(conn, &self.record_for(request_id))?;
         if let Some(assessment) = &self.assessment {
             approval_ledger::council::insert_council_assessment_within(conn, &id, &assessment.recorded())?;
+        }
+        if let Some(evidence) = &self.evidence {
+            approval_ledger::council::insert_council_evidence_within(conn, &id, &evidence.recorded())?;
         }
         approval_ledger::council_observation::insert_council_reviewer_skips_within(conn, &id, &self.skips())?;
         let mut rows = Vec::new();
@@ -1466,6 +1471,7 @@ fn build_verdict(
         undo: None,
         judge: None,
         assessment: None,
+        evidence: None,
         allow_by: None,
         pinned: Vec::new(),
         vibe: None,
@@ -2018,6 +2024,7 @@ pub(crate) fn model_judge_verdict(
         None => None,
     };
     let assessment = judged.assessment().cloned();
+    let evidence = judged.evidence.clone();
     JudgeVerdict {
         spec: spec.to_string(),
         outcome: judged.outcome,
@@ -2041,6 +2048,7 @@ pub(crate) fn model_judge_verdict(
         escalation: None,
         judge: None,
         assessment,
+        evidence,
         allow_by,
         pinned,
         vibe: judged.vibe,

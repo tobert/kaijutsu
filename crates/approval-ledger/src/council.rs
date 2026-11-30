@@ -767,6 +767,41 @@ pub fn load_council_assessment(conn: &Connection, decision_id: &[u8]) -> Result<
         .optional()?)
 }
 
+/// What a model judge read and said, by CAS hash: the system text, the
+/// user prompt, and the raw reply when one arrived. A replay re-judges
+/// from these.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CouncilEvidence {
+    pub system_hash: String,
+    pub prompt_hash: String,
+    pub reply_hash: Option<String>,
+}
+
+/// Record `evidence` under `decision_id`, inside the caller's
+/// transaction. An empty system or prompt hash is refused.
+pub fn insert_council_evidence_within(conn: &Connection, decision_id: &[u8], evidence: &CouncilEvidence) -> Result<()> {
+    let e = evidence;
+    if e.system_hash.trim().is_empty() || e.prompt_hash.trim().is_empty() || e.reply_hash.as_deref().is_some_and(|h| h.trim().is_empty()) {
+        return Err(invalid("evidence carries a system hash and a prompt hash, and a reply hash when it has one"));
+    }
+    conn.execute(
+        "INSERT INTO council_evidence (decision_id, system_hash, prompt_hash, reply_hash) VALUES (?1, ?2, ?3, ?4)",
+        params![decision_id, e.system_hash, e.prompt_hash, e.reply_hash],
+    )?;
+    Ok(())
+}
+
+/// The evidence recorded under `decision_id`, or `None` when it has none.
+pub fn load_council_evidence(conn: &Connection, decision_id: &[u8]) -> Result<Option<CouncilEvidence>> {
+    Ok(conn
+        .query_row(
+            "SELECT system_hash, prompt_hash, reply_hash FROM council_evidence WHERE decision_id = ?1",
+            [decision_id],
+            |row| Ok(CouncilEvidence { system_hash: row.get(0)?, prompt_hash: row.get(1)?, reply_hash: row.get(2)? }),
+        )
+        .optional()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1359,5 +1394,31 @@ mod tests {
         assert_eq!(load_council_assessment(&conn, &other).unwrap(), None);
         let empty = CouncilAssessment { rationale: "  ".into(), ..assessment };
         assert!(insert_council_assessment_within(&conn, &other, &empty).is_err(), "a rationale is required");
+    }
+
+    /// The evidence a judge read round-trips under its decision; an empty
+    /// system or prompt hash is refused, and a reply may be absent.
+    #[test]
+    fn a_judges_evidence_round_trips_under_its_decision() {
+        let conn = open_memory();
+        let mut input = decision();
+        input.reads.clear();
+        input.pooled.clear();
+        input.control_text.clear();
+        input.threshold = None;
+        input.agreement = None;
+        input.outcome = CouncilOutcome::Ask;
+        let id = insert_council_decision(&conn, &input).unwrap();
+        let evidence = CouncilEvidence { system_hash: "sys".into(), prompt_hash: "prompt".into(), reply_hash: Some("reply".into()) };
+        insert_council_evidence_within(&conn, &id, &evidence).unwrap();
+        assert_eq!(load_council_evidence(&conn, &id).unwrap(), Some(evidence.clone()));
+
+        let other = insert_council_decision(&conn, &input).unwrap();
+        assert_eq!(load_council_evidence(&conn, &other).unwrap(), None);
+        let empty = CouncilEvidence { prompt_hash: " ".into(), ..evidence.clone() };
+        assert!(insert_council_evidence_within(&conn, &other, &empty).is_err(), "a prompt hash is required");
+        let no_reply = CouncilEvidence { reply_hash: None, ..evidence };
+        insert_council_evidence_within(&conn, &other, &no_reply).unwrap();
+        assert_eq!(load_council_evidence(&conn, &other).unwrap(), Some(no_reply));
     }
 }

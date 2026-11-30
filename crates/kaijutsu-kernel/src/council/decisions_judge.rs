@@ -181,7 +181,11 @@ pub(crate) async fn judge(
         Err(cause) => return judged.missed(started, cause),
     };
     let question = question(&evidence.policy);
-    judged.policy_digest = super::gate::text_digest(&serde_json::json!([question.instructions, question.options]).to_string());
+    let instructions = serde_json::json!([question.instructions, question.options]).to_string();
+    judged.policy_digest = super::gate::text_digest(&instructions);
+    if let Err(cause) = judged.keep_evidence(kernel, &instructions, &evidence.prompt) {
+        return judged.missed(started, cause);
+    }
     let provider = kernel.llm().read().await.get(&bound.backend);
     let Some(client) = provider.as_deref().and_then(crate::llm::Provider::decisions) else {
         let cause = format!("backend {} has no decisions client in the kernel's registry", bound.backend);
@@ -213,6 +217,10 @@ pub(crate) async fn judge(
         let cause = format!("{} failed: the reply has no verdict", judged.name());
         return judged.missed(started, cause);
     };
+    let reply = serde_json::json!({"choice": answer.choice, "probabilities": answer.probabilities, "confidence": answer.confidence});
+    if let Err(cause) = judged.keep_reply(kernel, &reply.to_string()) {
+        return judged.missed(started, cause);
+    }
     let p = match Probabilities::of(answer) {
         Ok(p) => p,
         Err(cause) => {
