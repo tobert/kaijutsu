@@ -81,6 +81,9 @@ pub struct ChatRequest {
     /// `reasoning_content` into the model's context. Sent when thinking is on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preserve_thinking: Option<bool>,
+    /// The turn's context, for cache affinity; hosted OpenAI only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<String>,
 }
 
 /// DeepSeek's structural thinking mode override. Only the `Disabled` variant
@@ -459,6 +462,7 @@ mod tests {
             enable_thinking: None,
             thinking_budget: None,
             preserve_thinking: None,
+            prompt_cache_key: None,
         };
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v["model"], "deepseek-v4-flash");
@@ -498,6 +502,7 @@ mod tests {
             enable_thinking: None,
             thinking_budget: None,
             preserve_thinking: None,
+            prompt_cache_key: None,
         };
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v["stream"], true);
@@ -697,6 +702,7 @@ mod tests {
             enable_thinking: None,
             thinking_budget: None,
             preserve_thinking: None,
+            prompt_cache_key: None,
         };
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v["reasoning_effort"], "high");
@@ -721,6 +727,7 @@ mod tests {
             enable_thinking: None,
             thinking_budget: None,
             preserve_thinking: None,
+            prompt_cache_key: None,
         };
         let v = serde_json::to_value(&req).unwrap();
         assert!(v.get("max_tokens").is_none(), "hosted dialect must omit max_tokens entirely");

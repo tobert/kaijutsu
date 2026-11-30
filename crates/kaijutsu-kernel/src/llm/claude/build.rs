@@ -218,6 +218,9 @@ pub fn build_request(
         output_config: None, // and this, when the adaptive tier carries effort
         stop_sequences: vec![],
         cache_control,
+        metadata: crate::llm::session::key(opts)
+            .filter(|_| dialect == Dialect::Anthropic)
+            .map(|user_id| super::types::Metadata { user_id }),
         betas,
     })
 }
@@ -691,6 +694,22 @@ mod tests {
     }
 
     const SIGNATURE: &str = "EqQBCgIYAhIMc2lnbmF0dXJl+/==";
+
+    /// A turn's context rides as `metadata.user_id` on Anthropic's API only;
+    /// the DeepSeek dialect is another server.
+    ///
+    /// Falsified by `metadata` on a DeepSeek request.
+    #[test]
+    fn only_the_anthropic_dialect_carries_metadata() {
+        use crate::llm::request_dump::RequestTrace;
+        use kaijutsu_types::{ContextId, TurnId};
+        let context = ContextId::new();
+        let o = opts("m").with_trace(RequestTrace::new(context, TurnId::new(), 1, None));
+        let messages = [Message::user("hi")];
+        let anthropic = super::build_request(&o, &messages, true, Dialect::Anthropic).unwrap();
+        assert_eq!(anthropic.metadata.map(|m| m.user_id), Some(context.to_string()));
+        assert_eq!(super::build_request(&o, &messages, true, Dialect::DeepSeek).unwrap().metadata, None);
+    }
 
     #[test]
     fn minimal_user_message_round_trips() {

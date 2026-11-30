@@ -156,6 +156,7 @@ pub fn build_request(
         enable_thinking: alibaba.as_ref().and_then(|a| a.enable_thinking),
         thinking_budget: alibaba.as_ref().and_then(|a| a.thinking_budget),
         preserve_thinking: alibaba.as_ref().is_some_and(|a| a.on).then_some(true),
+        prompt_cache_key: crate::llm::session::key(opts).filter(|_| dialect == Dialect::HostedOpenAi),
     })
 }
 
@@ -456,6 +457,30 @@ mod tests {
     ) -> ChatRequest {
         let dialect = if reasoning_required { Dialect::DeepSeek } else { Dialect::Generic };
         super::build_request(opts, messages, streaming, dialect, "test").unwrap()
+    }
+
+    /// Hosted OpenAI takes a turn's context as `prompt_cache_key`; other
+    /// dialects, whose servers may refuse unknown fields, are sent none.
+    ///
+    /// Falsified by a hosted turn request without the key, or a key on
+    /// another dialect or on a one-shot request.
+    #[test]
+    fn only_a_hosted_turn_request_carries_a_prompt_cache_key() {
+        use crate::llm::request_dump::RequestTrace;
+        use kaijutsu_types::{ContextId, TurnId};
+        let context = ContextId::new();
+        let turn = opts().with_trace(RequestTrace::new(context, TurnId::new(), 1, None));
+        for (dialect, o, expected) in [
+            (Dialect::HostedOpenAi, &turn, Some(context.to_string())),
+            (Dialect::HostedOpenAi, &opts(), None),
+            (Dialect::Generic, &turn, None),
+            (Dialect::DeepSeek, &turn, None),
+            (Dialect::Alibaba, &turn, None),
+        ] {
+            let req = super::build_request(o, &[Message::user("hi")], false, dialect, "test").unwrap();
+            let v = serde_json::to_value(&req).unwrap();
+            assert_eq!(v.get("prompt_cache_key").and_then(|k| k.as_str()).map(str::to_string), expected, "{dialect:?}");
+        }
     }
 
     /// A kernel instruction is a `system` message on hosted OpenAI and a
