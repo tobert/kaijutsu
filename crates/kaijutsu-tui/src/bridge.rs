@@ -205,15 +205,6 @@ impl KernelBridge {
         self.create_child_as(parent, label, &performer).await
     }
 
-    /// Create the `Ctrl+Z` context `label` from `parent` and join it: `kj
-    /// context create <person>`, performed by `person`, the person at this
-    /// seat (`whoami`), and answering to `parent`. `--character` does not
-    /// apply: a person's context runs no model, and the person typing in it
-    /// is the one acting there. The caller must not print.
-    pub async fn create_shell_child(&self, parent: ContextId, label: &str, person: &str) -> Result<(ContextInfo, Option<String>)> {
-        self.create_child_as(parent, label, person).await
-    }
-
     async fn create_child_as(
         &self,
         parent: ContextId,
@@ -364,6 +355,46 @@ impl KernelBridge {
             .execute_kj(context_id, argv)
             .await
             .context("execute addressed kj command")
+    }
+
+    /// Attach to (or create) the persistent kernel kaish REPL for `context_id`.
+    pub async fn repl_attach(
+        &self,
+        context_id: ContextId,
+        client_label: String,
+    ) -> Result<kaijutsu_client::ReplSnapshot> {
+        self.actor
+            .repl_attach(context_id, client_label)
+            .await
+            .context("repl attach")
+    }
+
+    /// Execute one kaish statement in a kernel REPL.
+    pub async fn repl_exec(
+        &self,
+        repl_id: u64,
+        code: String,
+    ) -> Result<kaijutsu_client::ReplExecReply> {
+        self.actor
+            .repl_exec(repl_id, code)
+            .await
+            .context("repl exec")
+    }
+
+    /// Interrupt any running foreground command in a kernel REPL.
+    pub async fn repl_interrupt(&self, repl_id: u64) -> Result<bool> {
+        self.actor
+            .repl_interrupt(repl_id)
+            .await
+            .context("repl interrupt")
+    }
+
+    /// Reset a kernel REPL to a fresh shell while keeping its context binding.
+    pub async fn repl_reset(&self, repl_id: u64) -> Result<kaijutsu_client::ReplSnapshot> {
+        self.actor
+            .repl_reset(repl_id)
+            .await
+            .context("repl reset")
     }
 
     /// Execute `argv` authoring no block: a client's own read, never a

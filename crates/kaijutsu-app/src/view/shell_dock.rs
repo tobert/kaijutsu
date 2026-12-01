@@ -229,6 +229,7 @@ pub fn build_shell_dock_glyphs(
     text_metrics: Res<TextMetrics>,
     mut atlas: Option<ResMut<crate::text::msdf::MsdfAtlas>>,
     mut font_data_map: ResMut<FontDataMap>,
+    repl: Option<Res<crate::commands::ctrl_z::ReplDockState>>,
 ) {
     let Some(font) = fonts.get(&font_handles.mono) else {
         return;
@@ -255,14 +256,51 @@ pub fn build_shell_dock_glyphs(
                 continue;
             }
 
-            // Shell dock display: "$ " prefix + text (mode is in the dock HUD)
-            let display = if overlay.is_empty() {
-                "$ ".to_string()
-            } else {
-                format!("$ {}", overlay.text)
-            };
-
-            let cursor_byte_offset = 2 + overlay.cursor; // "$ " = 2 bytes
+            // Build REPL transcript preview above the live prompt line when attached.
+            let mut prefix = String::new();
+            if let Some(ref repl) = repl
+                && repl.repl_id.is_some()
+            {
+                let bg = repl.running_bg_jobs();
+                let jobs_note = if bg > 0 { format!("  [{bg} bg]") } else { String::new() };
+                prefix.push_str(&format!(
+                    "kaish  {}  $?={}{}\n",
+                    repl.cwd, repl.last_exit_code, jobs_note
+                ));
+                let mut tail_lines: Vec<String> = Vec::new();
+                for entry in repl.entries.iter().rev().take(6).rev() {
+                    let mark = if entry.exit_code == 0 {
+                        format!("✓ {}ms", entry.elapsed_ms)
+                    } else {
+                        format!("✗ {}", entry.exit_code)
+                    };
+                    tail_lines.push(format!("❯ {}  [{mark}]", entry.command));
+                    let out_lines: Vec<&str> = entry.stdout.lines().collect();
+                    for line in out_lines.iter().take(6) {
+                        tail_lines.push(format!("  {line}"));
+                    }
+                    if out_lines.len() > 6 {
+                        tail_lines.push(format!("  … {} more lines", out_lines.len() - 6));
+                    }
+                    let err_lines: Vec<&str> = entry.stderr.lines().collect();
+                    for line in err_lines.iter().take(4) {
+                        tail_lines.push(format!("  ! {line}"));
+                    }
+                    if err_lines.len() > 4 {
+                        tail_lines.push(format!("  ! … {} more lines", err_lines.len() - 4));
+                    }
+                }
+                if let Some(ref cmd) = repl.running {
+                    tail_lines.push(format!("❯ {cmd}  [running…]"));
+                }
+                for line in tail_lines {
+                    prefix.push_str(&line);
+                    prefix.push('\n');
+                }
+            }
+            let prompt_prefix = "❯ ";
+            let display = format!("{prefix}{prompt_prefix}{}", overlay.text);
+            let cursor_byte_offset = prefix.len() + prompt_prefix.len() + overlay.cursor;
 
             let width_changed = (rtt.built_width - width).abs() > 1.0;
             let text_changed = block_scene.text != display;

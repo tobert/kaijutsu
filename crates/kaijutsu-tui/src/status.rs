@@ -195,6 +195,17 @@ pub struct StatusModel {
     pub notice: Option<String>,
     /// `bar.beat` + pulse for the playing track, or `None` when stopped.
     pub track: Option<TrackFigure>,
+    /// Present when the kaish REPL surface is active; swaps the right-hand
+    /// token/cost/cache figures for `kaish`, cwd, bg job count, and `$?`.
+    pub repl: Option<ReplStatus>,
+}
+
+/// REPL-mode right-hand status bar figures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplStatus {
+    pub cwd: String,
+    pub bg_jobs: usize,
+    pub exit_code: i32,
 }
 
 /// Tokens the last completed call used, and the window it ran against.
@@ -322,16 +333,32 @@ impl StatusModel {
         if !self.mode.is_empty() {
             figures.push(Figure::ok(self.mode.clone()));
         }
-        if let Some(tokens) = &self.tokens {
-            figures.push(tokens.figure());
-        }
-        if let Some(cost) = &self.cost {
-            figures.push(cost_figure(cost));
-        }
-        figures.push(self.cache.share_figure());
-        figures.push(self.cache.age_figure());
-        if let Some(track) = &self.track {
-            figures.push(track.figure());
+        if let Some(repl) = &self.repl {
+            figures.push(Figure::ok("kaish"));
+            if !repl.cwd.is_empty() {
+                figures.push(Figure::ok(repl.cwd.clone()));
+            }
+            if repl.bg_jobs > 0 {
+                let word = if repl.bg_jobs == 1 { "job" } else { "jobs" };
+                figures.push(Figure::at(Severity::Warning, format!("{} {word}", repl.bg_jobs)));
+            }
+            if repl.exit_code == 0 {
+                figures.push(Figure::ok("✓0"));
+            } else {
+                figures.push(Figure::at(Severity::Alarm, format!("✗{}", repl.exit_code)));
+            }
+        } else {
+            if let Some(tokens) = &self.tokens {
+                figures.push(tokens.figure());
+            }
+            if let Some(cost) = &self.cost {
+                figures.push(cost_figure(cost));
+            }
+            figures.push(self.cache.share_figure());
+            figures.push(self.cache.age_figure());
+            if let Some(track) = &self.track {
+                figures.push(track.figure());
+            }
         }
         // A healthy connection says nothing; only trouble earns a figure.
         if !matches!(self.connection, Some(ConnectionStatus::Connected { .. })) {
@@ -646,6 +673,7 @@ mod tests {
             connection: None,
             notice: None,
             track: None,
+            repl: None,
         };
         let line = status_line(&model, 100, &palette);
         let rendered = text(&line);

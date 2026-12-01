@@ -228,6 +228,7 @@ struct LoopState {
     ledger: tokio::sync::watch::Receiver<kaijutsu_client::LedgerState>,
     asks: AskPlumbing,
     overlay: OverlayPlumbing,
+    repl: ReplPlumbing,
     stop_signals: StopSignals,
     refresh: Refresh,
     frame: Frame,
@@ -250,6 +251,24 @@ struct AskPlumbing {
 struct OverlayPlumbing {
     tx: mpsc::UnboundedSender<OverlayLanded>,
     landed: mpsc::UnboundedReceiver<OverlayLanded>,
+}
+
+/// Asynchronous kernel REPL calls land here so attaches and commands never block the loop.
+pub(super) enum ReplLanded {
+    Attached {
+        context_id: kaijutsu_types::ContextId,
+        client_label: String,
+        result: std::result::Result<kaijutsu_client::ReplSnapshot, String>,
+    },
+    Executed {
+        repl_id: u64,
+        result: std::result::Result<kaijutsu_client::ReplExecReply, String>,
+    },
+}
+
+struct ReplPlumbing {
+    tx: mpsc::UnboundedSender<ReplLanded>,
+    landed: mpsc::UnboundedReceiver<ReplLanded>,
 }
 
 /// The background refresh round: the cadence, the round in flight and
@@ -285,12 +304,14 @@ impl LoopState {
         ledger.mark_changed();
         let (read_tx, landed) = mpsc::unbounded_channel::<AskLanded>();
         let (overlay_tx, overlay_landed) = mpsc::unbounded_channel::<OverlayLanded>();
+        let (repl_tx, repl_landed) = mpsc::unbounded_channel::<ReplLanded>();
         Ok(Self {
             key_state: KeyState::new(),
             status,
             ledger,
             asks: AskPlumbing { read_tx, landed, card_read: None },
             overlay: OverlayPlumbing { tx: overlay_tx, landed: overlay_landed },
+            repl: ReplPlumbing { tx: repl_tx, landed: repl_landed },
             stop_signals: StopSignals::listen().context("listen for SIGTERM and SIGHUP")?,
             refresh: Refresh { interval: tokio::time::interval(REFRESH), task: None, wanted: false },
             frame: Frame {
@@ -356,6 +377,59 @@ async fn event_loop(
             Some(open) = wires.editor_opens.recv() => {
                 editor::enter_editor(app, open);
                 ls.frame.dirty = true;
+            }
+            Some(landed) = ls.repl.landed.recv() => {
+                match landed {
+                    ReplLanded::Attached { context_id, client_label, result } => {
+                        if app.current == Some(context_id) {
+                            match result {
+                                Ok(snap) => {
+                                    app.repl = Some(crate::repl::ReplState::from_snapshot(snap, client_label));
+                                    app.clear_notice();
+                                }
+                                Err(err) => app.note(format!("cannot open kaish REPL: {err}")),
+                            }
+                            ls.frame.dirty = true;
+                            ls.frame.answer = true;
+                        }
+                    }
+                    ReplLanded::Executed { repl_id, result } => {
+                        let matches_active = app.repl.as_ref().is_some_and(|r| r.repl_id == repl_id);
+                        if matches_active {
+                            match result {
+                                Ok(reply) => {
+                                    let resume = reply.resume_client;
+                                    let host_suspend = reply.host_suspend;
+                                    if let Some(ref mut repl) = app.repl {
+                                        repl.apply_exec(reply);
+                                    }
+                                    if resume {
+                                        app.repl = None;
+                                        app.clear_notice();
+                                    }
+                                    if host_suspend {
+                                        signals::suspend(terminal, &wires.term_lock)?;
+                                        ls.frame.presented.cursor_shape = None;
+                                        ls.frame.presented.title = None;
+                                        if app.kitty.enabled {
+                                            app.kitty.cell_px = crate::kitty::query_cell_pixels();
+                                            app.kitty.clear();
+                                        }
+                                        app.saw_input();
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Some(ref mut repl) = app.repl {
+                                        repl.running = None;
+                                    }
+                                    app.note(format!("repl exec failed: {err}"));
+                                }
+                            }
+                            ls.frame.dirty = true;
+                            ls.frame.answer = true;
+                        }
+                    }
+                }
             }
             Ok(()) = ls.status.changed() => {
                 on_status_changed(app, &mut ls);

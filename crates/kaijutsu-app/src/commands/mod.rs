@@ -26,10 +26,10 @@ impl Plugin for CommandsPlugin {
                     .chain()
                     .after(crate::input::InputPhase::Dispatch),
             )
-        .init_resource::<ctrl_z::ShellToggleInFlight>()
+        .init_resource::<ctrl_z::ReplDockState>()
         .add_systems(
             Update,
-            (ctrl_z::handle_toggle_shell_context, ctrl_z::handle_shell_toggle_result)
+            (ctrl_z::handle_toggle_shell_context, ctrl_z::handle_repl_results)
                 .chain()
                 .after(crate::input::InputPhase::Dispatch),
         );

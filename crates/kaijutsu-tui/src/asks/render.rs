@@ -398,6 +398,9 @@ fn wrap_plain(text: &str, width: usize) -> Vec<String> {
 /// the transcript, above the band — the same treatment the picker gets
 /// (`crate::render::overlay_lines`). `None` when neither is open.
 pub fn active_view_lines(app: &crate::app::App, width: u16) -> Option<Vec<Line<'static>>> {
+    if app.repl.is_some() {
+        return None;
+    }
     if let Some(card) = &app.ask_card {
         let (context_label, performer) = context_facts(app, card.context_id);
         let summary = &card.detail.summary;

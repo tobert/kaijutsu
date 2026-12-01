@@ -76,23 +76,75 @@ pub(super) async fn on_input(
                 handle_boards_key(app, key, ls.key_state.keys.armed());
             } else if !app.screen.is_full_screen() && app.overlay.stage().is_some() && !ls.key_state.keys.claims(&key) {
                 handle_stage_key(bridge, app, key, feeds).await?;
+            } else if !app.screen.is_full_screen() && app.repl.is_some() && !ls.key_state.keys.claims(&key) {
+                let outcome = app.repl.as_mut().expect("checked").handle_key(key);
+                match outcome {
+                    crate::repl::ReplKeyOutcome::Handled => {}
+                    crate::repl::ReplKeyOutcome::Execute(code) => {
+                        if let Some(ref repl) = app.repl {
+                            let repl_id = repl.repl_id;
+                            let actor = bridge.actor().clone();
+                            let tx = ls.repl.tx.clone();
+                            tokio::task::spawn_local(async move {
+                                let result = actor
+                                    .repl_exec(repl_id, code)
+                                    .await
+                                    .map_err(|e| e.to_string());
+                                let _ = tx.send(super::ReplLanded::Executed { repl_id, result });
+                            });
+                        }
+                    }
+                    crate::repl::ReplKeyOutcome::Interrupt => {
+                        if let Some(ref repl) = app.repl {
+                            let repl_id = repl.repl_id;
+                            let actor = bridge.actor().clone();
+                            tokio::task::spawn_local(async move {
+                                let _ = actor.repl_interrupt(repl_id).await;
+                            });
+                        }
+                    }
+                    crate::repl::ReplKeyOutcome::ResumeClient => {
+                        app.repl = None;
+                        app.clear_notice();
+                    }
+                    crate::repl::ReplKeyOutcome::HostSuspend => {
+                        suspend(terminal, term_lock)?;
+                        ls.frame.presented.cursor_shape = None;
+                        ls.frame.presented.title = None;
+                        if app.kitty.enabled {
+                            app.kitty.cell_px = crate::kitty::query_cell_pixels();
+                            app.kitty.clear();
+                        }
+                        app.saw_input();
+                    }
+                    crate::repl::ReplKeyOutcome::Notice(msg) => {
+                        app.note(msg);
+                    }
+                }
             } else {
                 let width = terminal.size()?.width;
-                if act(bridge, app, &mut ls.key_state, key, feeds, term_lock, width)
-                    .await?
-                    == Acted::Suspend
-                {
-                    suspend(terminal, term_lock)?;
-                    ls.key_state.ctrl_z_tap.reset();
-                    ls.frame.presented.cursor_shape = None;
-                    ls.frame.presented.title = None;
-                    if app.kitty.enabled {
-                        app.kitty.cell_px = crate::kitty::query_cell_pixels();
-                        app.kitty.clear();
+                match act(bridge, app, &mut ls.key_state, key, feeds, term_lock, width).await? {
+                    Acted::Continue => {}
+                    Acted::OpenRepl => {
+                        if let Some(ctx) = app.current {
+                            let label = format!("kaijutsu-tui ({})", app.label_for(ctx));
+                            let actor = bridge.actor().clone();
+                            let tx = ls.repl.tx.clone();
+                            tokio::task::spawn_local(async move {
+                                let result = actor
+                                    .repl_attach(ctx, label.clone())
+                                    .await
+                                    .map_err(|e| e.to_string());
+                                let _ = tx.send(super::ReplLanded::Attached {
+                                    context_id: ctx,
+                                    client_label: label,
+                                    result,
+                                });
+                            });
+                        } else {
+                            app.note("no context attached");
+                        }
                     }
-                    // `fg` put this terminal back in front of
-                    // the player; a report may never say so.
-                    app.saw_input();
                 }
             }
             // Whatever the key wrote to the vi registers goes to the kernel
@@ -111,7 +163,13 @@ pub(super) async fn on_input(
             ls.frame.dirty = true;
             ls.frame.answer = true;
             app.saw_input();
-            paste_text(app, text);
+            if !app.screen.is_full_screen() && app.repl.is_some() {
+                if let Some(ref mut repl) = app.repl {
+                    repl.paste(&text);
+                }
+            } else {
+                paste_text(app, text);
+            }
         }
         // The frame is rebuilt at the new size on the next tick:
         // the transcript re-wraps and the band follows.

@@ -88,7 +88,13 @@ pub(super) fn spawn_key_reader(term_lock: TermLock, tx: mpsc::Sender<Event>) -> 
 /// Cursor shape for the current screen mode (`Block` for reading surfaces).
 pub(super) fn wanted_cursor_shape(app: &App) -> CursorShape {
     match &app.screen {
-        ScreenMode::Conversation => app.compose.cursor_shape(),
+        ScreenMode::Conversation => match &app.repl {
+            Some(repl) => match repl.mode {
+                crate::repl::ReplViMode::Insert => CursorShape::Bar,
+                crate::repl::ReplViMode::Normal => CursorShape::Block,
+            },
+            None => app.compose.cursor_shape(),
+        },
         ScreenMode::Editor(screen) => CursorShape::for_mode(screen.state.mode.as_deref()),
         ScreenMode::Diff(_) | ScreenMode::Score(_) => CursorShape::Block,
     }

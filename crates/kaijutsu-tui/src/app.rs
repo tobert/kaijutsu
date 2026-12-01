@@ -267,6 +267,9 @@ pub struct App {
     submitted: HashMap<ContextId, BlockId>,
     /// Active screen mode; full-screen modes claim raw keys.
     pub screen: crate::editor::ScreenMode,
+    /// Active kernel-hosted kaish REPL (`Ctrl+Z`), swapping the conversation
+    /// transcript + compose while keeping the status bar and `Ctrl+A` chords.
+    pub repl: Option<crate::repl::ReplState>,
     /// Full-screen surfaces parked per context across seat switches.
     pub parked_screens: HashMap<ContextId, crate::editor::ScreenMode>,
     /// Open asks across all contexts, folded from [`kaijutsu_client::LedgerState`].
@@ -349,6 +352,7 @@ impl App {
             turns_running: HashSet::new(),
             submitted: HashMap::new(),
             screen: crate::editor::ScreenMode::Conversation,
+            repl: None,
             parked_screens: HashMap::new(),
             open_asks: BTreeMap::new(),
             asks_set_aside: HashSet::new(),
@@ -491,6 +495,8 @@ impl App {
         // it down. The ask stays open and its card comes up again on return
         // (`crate::asks::card_candidate`).
         self.ask_card = None;
+        // Leaving a seat parks its REPL on the kernel and shows the new seat's conversation.
+        self.repl = None;
     }
 
     /// The transcript view of the context on screen. `None` when nothing is
@@ -772,9 +778,20 @@ impl App {
             })
             .collect();
         let info = self.current_info();
+        let (mode, repl_status) = match &self.repl {
+            Some(repl) => (
+                repl.mode.status_label().to_string(),
+                Some(crate::status::ReplStatus {
+                    cwd: repl.short_cwd(),
+                    bg_jobs: repl.running_bg_jobs(),
+                    exit_code: repl.last_exit_code,
+                }),
+            ),
+            None => (self.compose.mode_banner(), None),
+        };
         StatusModel {
             seats,
-            mode: self.compose.mode_banner(),
+            mode,
             tokens: info.and_then(|c| {
                 c.context_used_tokens.map(|used| crate::status::TokenFigure { used, window: c.context_window })
             }),
@@ -784,6 +801,7 @@ impl App {
             connection: self.connection.clone(),
             notice: self.notice.clone(),
             track: self.track_figure(),
+            repl: repl_status,
         }
     }
 

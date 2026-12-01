@@ -1,36 +1,92 @@
-//! `Ctrl+Z`: the toggle between a person's root console (or the console) and
-//! a context the person performs under it. The decision is
-//! `kaijutsu_client::shell_toggle`, shared with `kaijutsu-tui`
-//! (`docs/character.md`, "A person, the console, MCP sessions, the judge").
+//! `Ctrl+Z`: kernel-hosted persistent kaish REPL in the shell dock.
 //!
-//! The systems below run it on the kernel in an async task, make the `create`
-//! call when the decision says so, and move the screen through the ordinary
-//! `ContextSwitchRequested` path.
+//! Pressing `Ctrl+Z` from any context attaches to (or creates) that context's
+//! persistent kernel REPL (`actor.repl_attach`) and opens the bottom shell dock
+//! (`ActiveSurface::Shell` + `FocusArea::Compose`). Pressing `Ctrl+Z` again or
+//! running `fg` / `fg app` / `fg %0` returns to the conversation while keeping
+//! the REPL (and any background jobs) alive on the kernel.
 
 use bevy::prelude::*;
-use kaijutsu_client::{ShellToggle, shell_toggle};
+use kaijutsu_client::{ReplEntry, ReplJobInfo, ReplJobKind, ReplSnapshot};
 use kaijutsu_types::ContextId;
 
-use crate::cell::{ContextSwitchRequested, DocumentCache};
+use crate::cell::DocumentCache;
 use crate::connection::{RpcActor, RpcResultChannel, RpcResultMessage};
+use crate::input::focus::{ActiveSurface, FocusArea};
 use crate::input::{Action, ActionFired};
 use crate::view::components::GlobalErrorQueue;
 
-/// True while a toggle's listing and create are on the kernel. A second press
-/// in that window is refused, so it cannot create a second shell child.
-#[derive(Resource, Default)]
-pub struct ShellToggleInFlight(pub bool);
+/// Client-side state for the kernel-hosted kaish REPL shown in the shell dock.
+#[derive(Resource, Default, Debug, Clone)]
+pub struct ReplDockState {
+    pub in_flight: bool,
+    pub repl_id: Option<u64>,
+    pub context_id: Option<ContextId>,
+    pub cwd: String,
+    pub last_exit_code: i32,
+    pub entries: Vec<ReplEntry>,
+    pub jobs: Vec<ReplJobInfo>,
+    pub running: Option<String>,
+    pub client_label: String,
+}
 
-/// Consume `Action::ToggleShellContext`: ask the kernel for the toggle target
-/// in a task, and let [`handle_shell_toggle_result`] move the screen. The
-/// listing is read on the kernel at press time, as the tui's does, so a shell
-/// child made a moment ago is found and not created twice.
+impl ReplDockState {
+    /// Active REPL ID only when attached to `active_context`.
+    pub fn active_repl_id(&self, active_context: Option<ContextId>) -> Option<u64> {
+        if active_context.is_some() && self.context_id == active_context {
+            self.repl_id
+        } else {
+            None
+        }
+    }
+
+    pub fn apply_snapshot(&mut self, snap: ReplSnapshot, client_label: String) {
+        self.repl_id = Some(snap.repl_id);
+        self.context_id = Some(snap.context_id);
+        self.cwd = snap.cwd;
+        self.last_exit_code = snap.last_exit_code;
+        self.entries = snap.entries;
+        self.jobs = snap.jobs;
+        self.running = None;
+        self.client_label = client_label;
+    }
+
+    pub fn apply_exec(&mut self, reply: kaijutsu_client::ReplExecReply) {
+        self.running = None;
+        self.cwd = reply.cwd;
+        self.jobs = reply.jobs;
+        self.last_exit_code = reply.entry.exit_code;
+        if !reply.resume_client {
+            if !self.entries.iter().any(|e| e.id == reply.entry.id) {
+                self.entries.push(reply.entry);
+                if self.entries.len() > 200 {
+                    let excess = self.entries.len() - 200;
+                    self.entries.drain(..excess);
+                }
+            }
+        }
+    }
+
+    pub fn running_bg_jobs(&self) -> usize {
+        self.jobs
+            .iter()
+            .filter(|j| j.kind == ReplJobKind::Kaish && j.status == "Running")
+            .count()
+    }
+}
+
+/// Consume `Action::ToggleShellContext`:
+/// - If the shell REPL dock is already focused, return to the conversation.
+/// - Otherwise attach to the active context's persistent kernel kaish REPL.
+#[allow(clippy::too_many_arguments)]
 pub fn handle_toggle_shell_context(
     mut actions: MessageReader<ActionFired>,
     doc_cache: Res<DocumentCache>,
     actor: Option<Res<RpcActor>>,
     results: Res<RpcResultChannel>,
-    mut in_flight: ResMut<ShellToggleInFlight>,
+    mut repl: ResMut<ReplDockState>,
+    mut focus: ResMut<FocusArea>,
+    mut surface: ResMut<ActiveSurface>,
     mut errors: ResMut<GlobalErrorQueue>,
     time: Res<Time>,
 ) {
@@ -38,8 +94,13 @@ pub fn handle_toggle_shell_context(
         if !matches!(action, Action::ToggleShellContext) {
             continue;
         }
-        if in_flight.0 {
-            errors.push("ctrl+z", "a context toggle is already running", time.elapsed_secs_f64());
+        if matches!(*focus, FocusArea::Compose) && surface.is_shell() {
+            *surface = ActiveSurface::Chat;
+            *focus = FocusArea::Conversation;
+            continue;
+        }
+        if repl.in_flight {
+            errors.push("ctrl+z", "attaching kaish REPL already in flight", time.elapsed_secs_f64());
             continue;
         }
         let Some(current) = doc_cache.active_id() else {
@@ -50,80 +111,72 @@ pub fn handle_toggle_shell_context(
             errors.push("ctrl+z", "not connected to a kernel", time.elapsed_secs_f64());
             continue;
         };
-        in_flight.0 = true;
+        repl.in_flight = true;
         let handle = actor.handle.clone();
         let tx = results.sender();
+        let label = format!("kaijutsu-app ({})", current.short());
+        let label_for_msg = label.clone();
         bevy::tasks::IoTaskPool::get()
             .spawn(async move {
-                let result = toggle_on_kernel(&handle, current).await;
-                let _ = tx.send(RpcResultMessage::ShellToggled { result });
+                let result = handle
+                    .repl_attach(current, label)
+                    .await
+                    .map_err(|e| format!("cannot attach kaish REPL: {e}"));
+                let _ = tx.send(RpcResultMessage::ReplAttached {
+                    client_label: label_for_msg,
+                    result,
+                });
             })
             .detach();
     }
 }
 
-/// The kernel side of one press: list, decide, and create when the decision
-/// says so. The create matches the tui's `create_child`: the client's own
-/// working directory, refused by the kernel, falls back to the parent's.
-async fn toggle_on_kernel(
-    handle: &kaijutsu_client::ActorHandle,
-    current: ContextId,
-) -> Result<ContextId, String> {
-    let contexts = handle
-        .list_contexts()
-        .await
-        .map_err(|e| format!("cannot list contexts: {e}"))?;
-    let on_screen = contexts
-        .iter()
-        .find(|c| c.id == current)
-        .ok_or_else(|| "the context on screen is not in the kernel's listing".to_string())?;
-    let me = handle
-        .whoami()
-        .await
-        .map_err(|e| format!("cannot read who this seat is: {e}"))?
-        .username;
-    match shell_toggle(on_screen, &contexts, &me) {
-        ShellToggle::Switch(id) => Ok(id),
-        ShellToggle::Refuse(why) => Err(why),
-        ShellToggle::Create { parent, label } => {
-            let cwd = std::env::current_dir()
-                .ok()
-                .and_then(|dir| dir.into_os_string().into_string().ok());
-            // `kj context create <person>`: the person at this seat performs
-            // it, and it answers to the context it was opened from. A
-            // person's context runs no model.
-            let created = handle
-                .create_context_in_client_cwd(parent, &label, &me, cwd.as_deref())
-                .await
-                .map_err(|e| format!("cannot create {label}: {e}"))?;
-            if let Some(refused) = created.cwd_refused {
-                warn!("the shell took the parent's cwd; the kernel refused this one: {refused}");
-            }
-            Ok(created.id)
-        }
-    }
-}
-
-/// Drain [`RpcResultMessage::ShellToggled`]: switch to the target, or report
-/// the refusal or failure in the error queue. Either way the next press may
-/// run.
-pub fn handle_shell_toggle_result(
+/// Drain [`RpcResultMessage::ReplAttached`] and [`RpcResultMessage::ReplExecuted`].
+pub fn handle_repl_results(
     mut results: MessageReader<RpcResultMessage>,
-    mut in_flight: ResMut<ShellToggleInFlight>,
-    mut switch: MessageWriter<ContextSwitchRequested>,
+    doc_cache: Res<DocumentCache>,
+    mut repl: ResMut<ReplDockState>,
+    mut focus: ResMut<FocusArea>,
+    mut surface: ResMut<ActiveSurface>,
     mut errors: ResMut<GlobalErrorQueue>,
     time: Res<Time>,
 ) {
     for msg in results.read() {
-        let RpcResultMessage::ShellToggled { result } = msg else {
-            continue;
-        };
-        in_flight.0 = false;
-        match result {
-            Ok(context_id) => {
-                switch.write(ContextSwitchRequested { context_id: *context_id });
+        match msg {
+            RpcResultMessage::ReplAttached { client_label, result } => {
+                repl.in_flight = false;
+                match result {
+                    Ok(snap) => {
+                        // Guard against a context switch while the attach was in flight.
+                        if doc_cache.active_id() == Some(snap.context_id) {
+                            repl.apply_snapshot(snap.clone(), client_label.clone());
+                            *surface = ActiveSurface::Shell;
+                            *focus = FocusArea::Compose;
+                        }
+                    }
+                    Err(why) => errors.push("ctrl+z", why.clone(), time.elapsed_secs_f64()),
+                }
             }
-            Err(why) => errors.push("ctrl+z", why.clone(), time.elapsed_secs_f64()),
+            RpcResultMessage::ReplExecuted { repl_id, result } => {
+                if repl.repl_id != Some(*repl_id) {
+                    continue;
+                }
+                match result {
+                    Ok(reply) => {
+                        let resume = reply.resume_client;
+                        repl.apply_exec(reply.clone());
+                        if resume {
+                            *surface = ActiveSurface::Chat;
+                            *focus = FocusArea::Conversation;
+                        }
+                    }
+                    Err(why) => {
+                        repl.running = None;
+                        errors.push("kaish", why.clone(), time.elapsed_secs_f64());
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -131,28 +184,25 @@ pub fn handle_shell_toggle_result(
 #[cfg(test)]
 mod system_tests {
     use super::*;
+    use kaijutsu_client::{ReplExecReply, ReplSnapshot};
 
     fn app() -> App {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .add_message::<ActionFired>()
             .add_message::<RpcResultMessage>()
-            .add_message::<ContextSwitchRequested>()
             .init_resource::<GlobalErrorQueue>()
             .init_resource::<DocumentCache>()
-            .init_resource::<ShellToggleInFlight>()
+            .init_resource::<ReplDockState>()
+            .init_resource::<FocusArea>()
+            .init_resource::<ActiveSurface>()
             .insert_resource(RpcResultChannel::new())
-            .add_systems(Update, (handle_toggle_shell_context, handle_shell_toggle_result).chain());
+            .add_systems(Update, (handle_toggle_shell_context, handle_repl_results).chain());
         app
     }
 
     fn errors(app: &App) -> Vec<String> {
         app.world().resource::<GlobalErrorQueue>().entries.iter().map(|e| e.message.clone()).collect()
-    }
-
-    fn switches(app: &App) -> Vec<ContextId> {
-        let switches = app.world().resource::<Messages<ContextSwitchRequested>>();
-        switches.iter_current_update_messages().map(|s| s.context_id).collect()
     }
 
     fn press(app: &mut App) {
@@ -162,41 +212,60 @@ mod system_tests {
     }
 
     #[test]
-    fn a_resolved_target_moves_the_screen_and_clears_the_guard() {
+    fn repl_attach_opens_shell_dock_and_fg_returns_to_conversation() {
         let mut app = app();
-        let target = ContextId::new();
-        app.world_mut().resource_mut::<ShellToggleInFlight>().0 = true;
-        app.world_mut()
-            .write_message(RpcResultMessage::ShellToggled { result: Ok(target) });
-        app.update();
-        assert_eq!(switches(&app), vec![target]);
-        assert!(!app.world().resource::<ShellToggleInFlight>().0);
-    }
-
-    /// A refusal or a failed create moves nothing and says why.
-    #[test]
-    fn a_refused_toggle_moves_nothing_and_says_why() {
-        let mut app = app();
-        app.world_mut().resource_mut::<ShellToggleInFlight>().0 = true;
-        app.world_mut().write_message(RpcResultMessage::ShellToggled {
-            result: Err("Ctrl+Z toggles a root and its shell; this context is neither".into()),
+        let ctx = ContextId::new();
+        app.world_mut().resource_mut::<DocumentCache>().set_active(ctx);
+        app.world_mut().resource_mut::<ReplDockState>().in_flight = true;
+        app.world_mut().write_message(RpcResultMessage::ReplAttached {
+            client_label: "kaijutsu-app (ctx)".into(),
+            result: Ok(ReplSnapshot {
+                repl_id: 7,
+                context_id: ctx,
+                cwd: "/tmp".into(),
+                last_exit_code: 0,
+                entries: Vec::new(),
+                history: Vec::new(),
+                jobs: Vec::new(),
+            }),
         });
         app.update();
-        assert!(switches(&app).is_empty());
-        assert!(errors(&app).iter().any(|e| e.contains("this context is neither")), "{:?}", errors(&app));
-        assert!(!app.world().resource::<ShellToggleInFlight>().0);
+        assert_eq!(*app.world().resource::<ActiveSurface>(), ActiveSurface::Shell);
+        assert_eq!(*app.world().resource::<FocusArea>(), FocusArea::Compose);
+        assert_eq!(app.world().resource::<ReplDockState>().repl_id, Some(7));
+
+        // `fg` reply returns to conversation.
+        app.world_mut().write_message(RpcResultMessage::ReplExecuted {
+            repl_id: 7,
+            result: Ok(ReplExecReply {
+                entry: ReplEntry {
+                    id: 1,
+                    command: "fg".into(),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                    elapsed_ms: 1,
+                    data_json: None,
+                },
+                cwd: "/tmp".into(),
+                jobs: Vec::new(),
+                resume_client: true,
+                host_suspend: false,
+            }),
+        });
+        app.update();
+        assert_eq!(*app.world().resource::<ActiveSurface>(), ActiveSurface::Chat);
+        assert_eq!(*app.world().resource::<FocusArea>(), FocusArea::Conversation);
     }
 
-    /// The guard: a second press before the first toggle lands is refused, so
-    /// two presses cannot create two shell children.
     #[test]
-    fn a_press_while_a_toggle_is_in_flight_is_refused() {
+    fn ctrl_z_while_in_shell_dock_closes_back_to_conversation() {
         let mut app = app();
-        app.world_mut().resource_mut::<DocumentCache>().set_active(ContextId::new());
-        app.world_mut().resource_mut::<ShellToggleInFlight>().0 = true;
+        *app.world_mut().resource_mut::<ActiveSurface>() = ActiveSurface::Shell;
+        *app.world_mut().resource_mut::<FocusArea>() = FocusArea::Compose;
         press(&mut app);
-        assert!(errors(&app).iter().any(|e| e.contains("already running")), "{:?}", errors(&app));
-        assert!(switches(&app).is_empty());
+        assert_eq!(*app.world().resource::<ActiveSurface>(), ActiveSurface::Chat);
+        assert_eq!(*app.world().resource::<FocusArea>(), FocusArea::Conversation);
     }
 
     #[test]
