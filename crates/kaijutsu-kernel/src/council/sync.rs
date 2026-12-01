@@ -859,7 +859,9 @@ pub(crate) async fn plan_context_seats(
     let Some(council) = crate::kj::gate_policy::council_for_context(&db, &config, context, performer.as_ref())? else {
         return Ok((Vec::new(), None));
     };
-    let (routed, chain) = match super::gate::seat_route(&db, &council, context, row.performer)? {
+    let fallback = config.guardian_character_for(performer.as_ref());
+    let fallback_ref = fallback.as_ref().map(|(n, s)| (n.as_str(), s.as_str()));
+    let (routed, chain) = match super::gate::seat_route_with_fallback(&db, &council, context, row.performer, fallback_ref)? {
         super::gate::SeatRoute::NoCouncil => return Ok((Vec::new(), None)),
         super::gate::SeatRoute::Council(routed, chain) => (routed, chain),
     };
@@ -1809,7 +1811,7 @@ mod tests {
     /// council server, so the startup build and the context plans find a
     /// council for it.
     fn coder_on_the_mock_council(r: &Rig) -> ContextId {
-        use crate::kernel_db::{BackendRow, CharacterRow, CharacterSlotRow};
+        use crate::kernel_db::{BackendRow, CharacterRow};
         use kaijutsu_types::PrincipalId;
         let character = PrincipalId::new();
         let db = r.kernel.kernel_db().lock();
@@ -1834,9 +1836,14 @@ mod tests {
                 created_by: PrincipalId::system(),
             })
             .unwrap();
-        db.set_character_slot(&CharacterSlotRow {
-            principal_id: character,
-            role: "gate".into(),
+        let guardian = PrincipalId::new();
+        db.insert_character(&CharacterRow { rc_dir: Some("guardian".into()), console_ctx: None, mcp_hub_ctx: None,
+            principal_id: guardian, name: "council-coder-guardian".into(), created_at: 0, retired_at: None,
+            handoff_ctx: None, root_ctx: None, root: false,
+        })
+        .unwrap();
+        db.set_character_model(&crate::kernel_db::CharacterModelRow {
+            principal_id: guardian,
             backend_id: backend.backend_id,
             model: "m".into(),
             max_tokens: None,
@@ -1845,8 +1852,10 @@ mod tests {
             effort: None,
             thinking_budget: None,
             thinking_style: None,
+            decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, replay_phase: None,
         })
         .unwrap();
+        db.set_character_guardian(character, Some(guardian)).unwrap();
         drop(db);
         let coder = live_context(&r.kernel, "coder-seat");
         let db = r.kernel.kernel_db().lock();

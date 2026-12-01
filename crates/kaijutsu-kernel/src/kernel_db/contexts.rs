@@ -451,6 +451,60 @@ impl KernelDb {
         )?;
         Ok(count as usize)
     }
+
+    /// The guardian character bound directly to `context_id`, if any.
+    pub fn get_context_guardian(&self, context_id: ContextId) -> KernelDbResult<Option<PrincipalId>> {
+        let bytes: Option<Option<Vec<u8>>> = self
+            .conn
+            .query_row(
+                "SELECT guardian_id FROM contexts WHERE context_id = ?1",
+                params![blob_param(context_id.as_bytes())],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match bytes {
+            Some(Some(b)) => PrincipalId::try_from_slice(&b)
+                .map(Some)
+                .ok_or_else(|| KernelDbError::Validation("invalid contexts.guardian_id bytes".into())),
+            Some(None) => Ok(None),
+            None => Err(KernelDbError::NotFound(format!("context {}", context_id.short()))),
+        }
+    }
+
+    /// Bind or clear a context's guardian character. Takes effect immediately
+    /// on the next gate decision.
+    pub fn set_context_guardian(
+        &self,
+        context_id: ContextId,
+        guardian: Option<PrincipalId>,
+    ) -> KernelDbResult<()> {
+        let row = self
+            .get_context(context_id)?
+            .ok_or_else(|| KernelDbError::NotFound(format!("context {}", context_id.short())))?;
+        if let Some(guardian_id) = guardian {
+            self.validate_guardian_target(guardian_id, row.performer)?;
+        }
+        self.conn.execute(
+            "UPDATE contexts SET guardian_id = ?1 WHERE context_id = ?2",
+            params![guardian.as_ref().map(|id| blob_param(id.as_bytes())), blob_param(context_id.as_bytes())],
+        )?;
+        Ok(())
+    }
+
+    /// Labels (or short ids) of live contexts bound directly to `guardian_id`.
+    pub fn list_contexts_using_guardian(&self, guardian_id: PrincipalId) -> KernelDbResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT context_id, label FROM contexts WHERE guardian_id = ?1 AND archived_at IS NULL ORDER BY created_at",
+        )?;
+        let rows = stmt
+            .query_map(params![blob_param(guardian_id.as_bytes())], |r| {
+                let id = read_context_id(r, 0)?;
+                let label: Option<String> = r.get(1)?;
+                Ok(label.unwrap_or_else(|| id.short()))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
 }
 
 #[cfg(test)]

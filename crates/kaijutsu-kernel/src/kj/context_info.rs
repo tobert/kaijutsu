@@ -273,23 +273,45 @@ fn model_and_slots(view: &InfoView<'_>) -> Result<Option<Section>, String> {
         section = section.line(line);
     }
 
-    // Who judges this context's gate asks, from gate.toml and the performer's
-    // sections. A model judge needs a `gate` slot on a chat backend; the
-    // council needs its own switch.
-    let (judge, judge_error) = match view.gate {
-        Err(e) => (None, Some(format!("gate.toml did not load: {e}"))),
+    // Who judges this context's gate asks, resolved live from the guardian
+    // binding chain (`context -> performer -> senpai`) and `gate.toml`.
+    let (judge, judge_error, inactive_reason) = match view.gate {
+        Err(e) => (None, Some(format!("gate.toml did not load: {e}")), None),
         Ok(config) => match super::gate_policy::performer_of(db, Some(id)) {
-            Err(e) => (None, Some(e)),
+            Err(e) => (None, Some(e), None),
             Ok(performer) => match crate::council::gate::judge_summary(db, config, id, performer.as_ref()) {
-                Ok(judge) => (judge, None),
-                Err(e) => (None, Some(e)),
+                Ok(Some(judge)) => (Some(judge), None, None),
+                Ok(None) => {
+                    let is_console = db.is_console(id).unwrap_or(false)
+                        || db.is_root_console(id).unwrap_or(false);
+                    let fallback = config.guardian_character_for(performer.as_ref());
+                    let fallback_ref = fallback.as_ref().map(|(n, s)| (n.as_str(), s.as_str()));
+                    let why = if is_console {
+                        "console exempt from gate judges".to_string()
+                    } else if let Some(section) = config.guardian_disabled_by(performer.as_ref()) {
+                        format!("guardian opted out by {}", section.header())
+                    } else if let Ok(crate::model_resolution::GuardianLookup::Resolved(g)) =
+                        crate::model_resolution::resolve_guardian_with_config(db, id, fallback_ref)
+                        && g.backend_kind == crate::llm::BackendKind::Council
+                    {
+                        format!(
+                            "guardian {} ({}/{}) is a council server, but council is not enabled in gate.toml",
+                            g.guardian_name, g.backend, g.model
+                        )
+                    } else {
+                        "no guardian bound (bind with `kj character set <char> --guardian <g>` or `kj context set --guardian <g>`)".to_string()
+                    };
+                    (None, None, Some(why))
+                }
+                Err(e) => (None, Some(e), None),
             },
         },
     };
-    section = match (&judge, &judge_error) {
-        (Some(judge), _) => section.line(format!("Gate:     asks are judged by {judge}")),
-        (None, Some(error)) => section.line(format!("Gate:     who judges could not be determined: {error}")),
-        (None, None) => section.line("Gate:     no model judge or council is on for this context"),
+    section = match (&judge, &judge_error, &inactive_reason) {
+        (Some(judge), _, _) => section.line(format!("Gate:     asks are judged by {judge}")),
+        (None, Some(error), _) => section.line(format!("Gate:     who judges could not be determined: {error}")),
+        (None, None, Some(why)) => section.line(format!("Gate:     {why}")),
+        (None, None, None) => section.line("Gate:     no guardian is on for this context"),
     };
     Ok(Some(
         section
@@ -960,7 +982,7 @@ mod tests {
                 rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: who,
                 name: "slotter".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
-            db.seed_test_slot_entries(who, &[("model", "mock", "mock-model"), ("distill", "mock", "mock-small"), ("gate", "mock", "mock-judge")]).unwrap();
+            db.seed_test_slot_entries(who, &[("model", "mock", "mock-model"), ("distill", "mock", "mock-small"), ("image", "mock", "mock-vision")]).unwrap();
             let backend = db.get_backend_by_name("mock").unwrap().unwrap();
             db.set_character_model(&crate::kernel_db::CharacterModelRow {
                 principal_id: who, backend_id: backend.backend_id, model: "mock-model".into(),
@@ -978,14 +1000,14 @@ mod tests {
         }
         assert!(model_line.contains("mock/mock-model"), "{model_line}");
         assert!(text.contains("Slot:     distill mock/mock-small"), "{text}");
-        assert!(text.contains("Slot:     gate mock/mock-judge"), "{text}");
+        assert!(text.contains("Slot:     image mock/mock-vision"), "{text}");
         let slots = json["slots"].as_array().unwrap();
         assert_eq!(slots.len(), 3, "{json}");
         let model = slots.iter().find(|s| s["role"] == "model").unwrap();
         assert_eq!(model["settings"]["effort"], "high");
         assert_eq!(json["resolved_model"], "mock-model", "the existing key keeps its meaning");
-        // No guardian is on, and gate.toml is empty: nobody judges.
-        assert!(text.contains("Gate:     no model judge or council is on"), "{text}");
+        // No guardian is bound: reports why nobody judges.
+        assert!(text.contains("Gate:     no guardian bound"), "{text}");
         assert!(json["gate_judge"].is_null());
     }
 

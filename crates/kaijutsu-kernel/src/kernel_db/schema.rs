@@ -176,7 +176,9 @@ CREATE TABLE IF NOT EXISTS contexts (
     -- NULL. `kj context set <ctx> --senpai <ctx>` is the one writer after creation.
     senpai_ctx   BLOB REFERENCES contexts(context_id),
     persona      TEXT,
-    board_id     BLOB REFERENCES boards(board_id)
+    board_id     BLOB REFERENCES boards(board_id),
+    -- Optional guardian character bound directly to this context.
+    guardian_id  BLOB
 );
 -- Labels are unique among LIVE contexts only. An archived context keeps its
 -- label as history and leaves this index, so the name can be given again.
@@ -930,7 +932,9 @@ CREATE TABLE IF NOT EXISTS characters (
     mcp_hub_ctx      BLOB REFERENCES contexts(context_id) ON DELETE SET NULL,
     -- Whether this character's contexts accept `kj ping` wake signals.
     -- Default 1 (accepted); 0 refuses pings with a clear error.
-    accepts_pings    INTEGER NOT NULL DEFAULT 1
+    accepts_pings    INTEGER NOT NULL DEFAULT 1,
+    -- Default guardian character for contexts performed by this character.
+    guardian_id      BLOB
 );
 
 -- ── Model aliases ──────────────────────────────────────────────

@@ -38,12 +38,10 @@ pub(super) enum CharacterSlotCommand {
         /// The character's name
         character: String,
         /// Role: `distill` for the model that summarizes for `kj fork
-        /// --compact` and `kj drift pull|merge`, `gate` for the model that
-        /// judges the gate (a council or decisions backend, or a chat model
-        /// when `gate.toml` enables the guardian), or `image`, `audio`, or
+        /// --compact` and `kj drift pull|merge`, or `image`, `audio`, or
         /// `video` for the models that read media for the character (`kj
-        /// shadow describe` uses `image`). The character's chat model is `kj
-        /// character model set`
+        /// shadow describe` uses `image`). The character's chat model (or a
+        /// guardian character's judging model) is `kj character model set`
         role: String,
         /// The model as `<backend>/<model>`, split at the first `/`, as `kj
         /// character show` prints it (for example `deepseek/deepseek-flash`).
@@ -76,7 +74,7 @@ pub(super) enum CharacterSlotCommand {
     Unset {
         /// The character's name
         character: String,
-        /// Role: `distill`, `gate`, `image`, `audio`, or `video`
+        /// Role: `distill`, `image`, `audio`, or `video`
         role: String,
     },
     /// List a character's slots.
@@ -792,8 +790,6 @@ mod tests {
         let sized = d.dispatch(&set("distill", &["--max-tokens", "4096"]), &c).await;
         assert!(!sized.message().contains("WARN"), "{}", sized.message());
         // A council server needs no max_tokens, by its backend's kind.
-        let gate = d.dispatch(&argv(&["character", "slot", "set", "house", "gate", "nagaya/gemma"]), &c).await;
-        assert!(gate.is_ok() && !gate.message().contains("WARN"), "{}", gate.message());
         let council_model = d.dispatch(&argv(&["character", "model", "set", "house", "nagaya/gemma"]), &c).await;
         assert!(council_model.is_ok() && !council_model.message().contains("WARN"), "{}", council_model.message());
     }
@@ -1015,7 +1011,7 @@ mod tests {
         let c = test_caller();
         let set = d.dispatch(&argv(&["character", "model", "set", "house", "anthropic/zai-org/GLM-5.3", "--max-tokens", "4096"]), &c).await;
         assert!(set.is_ok(), "{}", set.message());
-        let slot = d.dispatch(&argv(&["character", "slot", "set", "house", "gate", "nagaya/zai-org/GLM-5.3"]), &c).await;
+        let slot = d.dispatch(&argv(&["character", "slot", "set", "house", "image", "nagaya/zai-org/GLM-5.3"]), &c).await;
         assert!(slot.is_ok(), "{}", slot.message());
         let made = d.dispatch(&argv(&["character", "create", "glm", "--rc", "coder", "--model", "anthropic/zai-org/GLM-5.3", "--max-tokens", "4096"]), &c).await;
         assert!(made.is_ok(), "{}", made.message());
@@ -1026,7 +1022,7 @@ mod tests {
             assert_eq!(model.model, "zai-org/GLM-5.3", "{name}");
         }
         let house = db.get_character_by_name("house").unwrap().unwrap();
-        assert_eq!(db.get_character_slot(house.principal_id, "gate").unwrap().unwrap().model, "zai-org/GLM-5.3");
+        assert_eq!(db.get_character_slot(house.principal_id, "image").unwrap().unwrap().model, "zai-org/GLM-5.3");
     }
 
     /// A value with no `/`, or an empty half, refuses with the form and names
@@ -1067,13 +1063,13 @@ mod tests {
         assert!(v["model"].is_null(), "{v}");
 
         d.dispatch(&argv(&["character", "model", "set", "house", "anthropic/claude-opus-5"]), &c).await;
-        d.dispatch(&argv(&["character", "slot", "set", "house", "gate", "nagaya/g"]), &c).await;
+        d.dispatch(&argv(&["character", "slot", "set", "house", "image", "nagaya/g"]), &c).await;
         let shown = d.dispatch(&argv(&["character", "show", "house"]), &c).await;
         let KjResult::Ok { data: Some(v), message, .. } = &shown else { panic!("{shown:?}") };
         assert_eq!(v["model"]["model"], "claude-opus-5");
-        assert_eq!(v["slots"][0]["role"], "gate");
+        assert_eq!(v["slots"][0]["role"], "image");
         assert!(message.contains("Model:") && message.contains("anthropic/claude-opus-5"), "{message}");
-        assert!(message.contains("gate"), "{message}");
+        assert!(message.contains("image"), "{message}");
     }
 
     /// A retired character takes no new slots: nothing will make a context
@@ -1137,7 +1133,10 @@ mod tests {
         assert!(db.list_character_slots(house.principal_id).unwrap().is_empty(), "nothing was written");
         drop(db);
         let gate = d.dispatch(&argv(&["character", "slot", "set", "house", "gate", "anthropic/claude-opus-5"]), &c).await;
-        assert!(gate.is_ok(), "a gate slot on a chat backend names the guardian: {}", gate.message());
+        assert!(
+            matches!(&gate, KjResult::Err(m) if m.contains("no `gate` slot") && m.contains("--guardian")),
+            "retired gate slot must be refused: {gate:?}"
+        );
     }
 
     /// An `image` slot names the model that reads images for the character.
@@ -1309,7 +1308,7 @@ mod tests {
     async fn slot_unset_removes_one_role_and_list_shows_the_rest() {
         let d = seeded().await;
         let c = test_caller();
-        for (role, model) in [("distill", "anthropic/claude-opus-5"), ("gate", "nagaya/gemma")] {
+        for (role, model) in [("distill", "anthropic/claude-opus-5"), ("image", "nagaya/gemma")] {
             let r = d
                 .dispatch(&argv(&["character", "slot", "set", "house", role, model, "--max-tokens", "4096"]), &c)
                 .await;
@@ -1320,7 +1319,7 @@ mod tests {
         let again = d.dispatch(&argv(&["character", "slot", "unset", "house", "distill"]), &c).await;
         assert!(!again.is_ok() && again.message().contains("no slot for 'distill'"), "{}", again.message());
         let listed = d.dispatch(&argv(&["character", "slot", "list", "house"]), &c).await;
-        assert!(listed.message().contains("gate") && !listed.message().contains("distill"), "{}", listed.message());
+        assert!(listed.message().contains("image") && !listed.message().contains("distill"), "{}", listed.message());
     }
 
     #[tokio::test]

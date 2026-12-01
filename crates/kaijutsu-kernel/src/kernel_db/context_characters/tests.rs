@@ -220,7 +220,7 @@ impl World {
                 })
                 .unwrap();
         }
-        for slot in slots.iter().filter(|slot| matches!(slot.role.as_str(), "distill" | "gate")) {
+        for slot in slots.iter().filter(|slot| matches!(slot.role.as_str(), "distill" | "image")) {
             self.db
                 .set_character_slot(&CharacterSlotRow {
                     principal_id: character,
@@ -235,6 +235,25 @@ impl World {
                     thinking_style: slot.thinking_style.clone(),
                 })
                 .unwrap();
+        }
+        if !self.legacy {
+            // Legacy `gate` slots in fixtures map to `image` on the current schema.
+            for slot in slots.iter().filter(|slot| slot.role == "gate") {
+                self.db
+                    .set_character_slot(&CharacterSlotRow {
+                        principal_id: character,
+                        role: "image".into(),
+                        backend_id: slot.backend_id,
+                        model: slot.model.clone(),
+                        max_tokens: slot.max_tokens,
+                        temperature: slot.temperature,
+                        top_p: slot.top_p,
+                        effort: slot.effort.clone(),
+                        thinking_budget: slot.thinking_budget,
+                        thinking_style: slot.thinking_style.clone(),
+                    })
+                    .unwrap();
+            }
         }
     }
 
@@ -390,8 +409,8 @@ fn write_copies_the_cast_and_fills_unset_parameters_from_the_model_row() {
     assert_eq!(slot.effort, None, "an unset parameter stays unset: no value of our own");
     let distill = w.db.context_slot(conv.context_id, "distill").unwrap().unwrap();
     assert_eq!(distill.max_tokens, Some(2048), "the slot's own max_tokens wins over the model row");
-    let gate = w.db.context_slot(conv.context_id, "gate").unwrap().unwrap();
-    assert_eq!((gate.backend_id, gate.max_tokens), (w.nagaya, None), "a council server needs no max_tokens");
+    let image = w.db.context_slot(conv.context_id, "image").unwrap().unwrap();
+    assert_eq!((image.backend_id, image.max_tokens), (w.nagaya, None), "a council server needs no max_tokens");
     assert_eq!(row.persona.as_deref(), Some("be terse"));
     assert_eq!((row.principal_id, row.senpai_ctx), (who, None));
     assert_eq!(w.cc(&conv), Some(row));
@@ -598,12 +617,12 @@ fn a_character_slot_of_another_role_refuses() {
         max_tokens: Some(10), temperature: None, top_p: None, effort: None, thinking_budget: None, thinking_style: None,
     }).unwrap_err().to_string();
     assert!(error.contains("kj character model set old-shape <backend>/<model>"), "{error}");
-    // A `gate` slot on a chat backend names the guardian.
-    w.db.set_character_slot(&CharacterSlotRow {
+    // A retired `gate` slot refuses and points to guardian binding.
+    let gate_err = w.db.set_character_slot(&CharacterSlotRow {
         principal_id: who, role: "gate".into(), backend_id: w.deepseek, model: "ds-flash".into(),
         max_tokens: Some(10), temperature: None, top_p: None, effort: None, thinking_budget: None, thinking_style: None,
-    }).unwrap();
-    w.db.delete_character_slot(who, "gate").unwrap();
+    }).unwrap_err().to_string();
+    assert!(gate_err.contains("no `gate` slot") && gate_err.contains("--guardian"), "{gate_err}");
 
     w.exec(
         "INSERT INTO character_slots (principal_id, role, backend_id, model, max_tokens) VALUES (?1, 'coder', ?2, 'ds-flash', 10)",
@@ -1609,7 +1628,7 @@ fn an_open_carries_the_old_columns_into_context_characters_then_drops_them() {
     assert!(!KernelDb::has_column(&w.db.conn, "characters", "default_cast_id").unwrap());
     assert!(KernelDb::has_column(&w.db.conn, "characters", "root_ctx").unwrap(), "root_ctx is the console's pointer");
     let carried: Vec<String> = w.db.list_character_slots(who).unwrap().into_iter().map(|slot| slot.role).collect();
-    assert_eq!(carried, vec!["coder", "gate", "judge"], "the old default cast's slots moved onto the character");
+    assert_eq!(carried, vec!["coder", "judge"], "the old default cast's non-gate slots moved onto the character");
     assert!(!KernelDb::has_table(&w.db.conn, "casts").unwrap() && !KernelDb::has_table(&w.db.conn, "cast_slots").unwrap(), "the casts are dropped");
     assert!(!KernelDb::has_column(&w.db.conn, "characters", "cast_id").unwrap());
     assert_eq!(w.db.root_console(amy).unwrap(), Some(console.context_id));
@@ -1852,19 +1871,25 @@ fn a_decisions_backend_serves_the_gate_and_never_a_chat_turn() {
         principal_id: judged, backend_id: w.deepseek, model: "ds-flash".into(), max_tokens: Some(1024),
         temperature: None, top_p: None, effort: None, thinking_budget: None, thinking_style: None, decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, replay_phase: None,
     }).unwrap();
-    w.db.set_character_slot(&slot(judged, "gate")).unwrap();
     let error = w.db.set_character_slot(&slot(judged, "distill")).unwrap_err().to_string();
-    assert!(error.contains("jev") && error.contains("decisions") && error.contains("gate"), "{error}");
-    let conv = w.ctx("conv", "coder", None, None);
-    w.db.write_context_character(conv.context_id, judged, None, None).unwrap();
-    let gate = w.db.context_slot(conv.context_id, "gate").unwrap().unwrap();
-    assert_eq!((gate.backend_id, gate.max_tokens), (jev, None), "a decisions gate slot needs no max_tokens");
+    assert!(error.contains("jev") && error.contains("decisions") && error.contains("guardian"), "{error}");
 
     let chat = w.character("chat");
     w.db.set_character_model(&CharacterModelRow {
         principal_id: chat, backend_id: jev, model: "typesafe/jev-1.13".into(), max_tokens: None,
         temperature: None, top_p: None, effort: None, thinking_budget: None, thinking_style: None, decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, replay_phase: None,
     }).unwrap();
+    // Binding the decisions character as a guardian resolves live without max_tokens.
+    w.db.set_character_guardian(judged, Some(chat)).unwrap();
+    let conv = w.ctx("conv", "coder", None, None);
+    w.db.write_context_character(conv.context_id, judged, None, None).unwrap();
+    match crate::model_resolution::resolve_guardian(&w.db, conv.context_id).unwrap() {
+        crate::model_resolution::GuardianLookup::Resolved(g) => {
+            assert_eq!((g.backend.as_str(), g.model.as_str(), g.max_tokens), ("jev", "typesafe/jev-1.13", None));
+        }
+        other => panic!("expected resolved decisions guardian, got {other:?}"),
+    }
+
     let conv = w.ctx("conv2", "coder", None, None);
     let error = w.db.write_context_character(conv.context_id, chat, None, None).unwrap_err().to_string();
     for needle in ["typesafe/jev-1.13", "decisions", "runs no chat turn", "the model of character chat", "kj character model set"] {

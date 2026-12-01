@@ -38,6 +38,10 @@ pub(crate) struct ContextConfigArgs {
     /// Set an env var as KEY=VALUE. Repeat the flag for more than one
     #[arg(long)]
     env: Vec<String>,
+    /// Bind a guardian character directly to this context. Takes effect
+    /// immediately on live contexts and overrides performer/senpai defaults.
+    #[arg(long, value_name = "CHARACTER")]
+    guardian: Option<String>,
 }
 
 impl ContextConfigArgs {
@@ -54,6 +58,7 @@ impl From<ContextConfigArgs> for ContextConfig {
             cwd_spec: a.cwd,
             env_spec: a.env,
             egress: None,
+            guardian_spec: a.guardian.map(Some),
         }
     }
 }
@@ -177,9 +182,13 @@ enum ContextCommand {
         #[arg(
             long,
             value_name = "CONTEXT",
-            conflicts_with_all = ["egress_allow", "egress_deny", "system_prompt", "cwd", "env"]
+            conflicts_with_all = ["egress_allow", "egress_deny", "system_prompt", "cwd", "env", "guardian", "no_guardian"]
         )]
         senpai: Option<String>,
+        /// Clear this context's explicit guardian character (falls back to
+        /// performer or senpai default).
+        #[arg(long = "no-guardian", conflicts_with = "guardian")]
+        no_guardian: bool,
         #[command(flatten)]
         config: ContextConfigArgs,
     },
@@ -362,6 +371,8 @@ struct ContextConfig {
     cwd_spec: Option<String>,
     env_spec: Vec<String>,
     egress: Option<EgressAssignment>,
+    /// `None` = unchanged, `Some(None)` = clear, `Some(Some(name))` = bind to character `name`.
+    guardian_spec: Option<Option<String>>,
 }
 
 /// A validated, authority-checked `--egress-allow`/`--egress-deny` change,
@@ -605,6 +616,24 @@ impl KjDispatcher {
                     }
                 }
 
+                if let Some(guardian_opt) = &cfg.guardian_spec {
+                    match guardian_opt {
+                        Some(name) => {
+                            let guardian = db.get_character_by_name(name)?.ok_or_else(|| {
+                                crate::kernel_db::KernelDbError::NotFound(format!(
+                                    "guardian character '{name}'"
+                                ))
+                            })?;
+                            db.set_context_guardian(target_id, Some(guardian.principal_id))?;
+                            changes.push(format!("guardian={name}"));
+                        }
+                        None => {
+                            db.set_context_guardian(target_id, None)?;
+                            changes.push("guardian=(cleared)".to_string());
+                        }
+                    }
+                }
+
                 Ok(changes)
             });
             applied.map_err(|e| e.to_string())?
@@ -687,8 +716,12 @@ impl KjDispatcher {
             ContextCommand::Set { context, senpai: Some(senpai), .. } => {
                 boxed(|| self.context_set_senpai(context.as_deref(), &senpai, caller)).await
             }
-            ContextCommand::Set { context, egress_allow, egress_deny, senpai: None, config } => {
-                boxed(|| self.context_set(context.as_deref(), &egress_allow, &egress_deny, config.into(), caller)).await
+            ContextCommand::Set { context, egress_allow, egress_deny, senpai: None, no_guardian, config } => {
+                let mut cfg: ContextConfig = config.into();
+                if no_guardian {
+                    cfg.guardian_spec = Some(None);
+                }
+                boxed(|| self.context_set(context.as_deref(), &egress_allow, &egress_deny, cfg, caller)).await
             }
             ContextCommand::Unset { context, env } => {
                 self.context_unset(context.as_deref(), env.as_deref(), caller)

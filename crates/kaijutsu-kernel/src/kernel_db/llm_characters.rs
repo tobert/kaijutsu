@@ -171,10 +171,9 @@ fn validate_decide(decide: Option<&str>) -> KernelDbResult<()> {
 
 impl KernelDb {
     /// Insert or replace one slot of a character. The role is `distill`,
-    /// `gate`, or `image`; anything else refuses, naming the fix. A `gate`
-    /// slot names a council server, a decisions backend, or a chat model (the
-    /// guardian). A decisions backend runs no chat turn, so only a `gate` slot
-    /// may name it.
+    /// `image`, `audio`, or `video`; anything else refuses, naming the fix.
+    /// A decisions backend runs no chat turn, so it cannot fill a slot; set it
+    /// as a guardian character's model instead.
     pub fn set_character_slot(&self, row: &CharacterSlotRow) -> KernelDbResult<()> {
         if row.role.trim().is_empty() {
             return Err(KernelDbError::Validation("role must not be empty".into()));
@@ -184,11 +183,12 @@ impl KernelDb {
         let backend = self.get_backend(row.backend_id)?
             .ok_or_else(|| KernelDbError::NotFound(format!("backend {}", row.backend_id)))?;
         let decisions = backend.kind == crate::llm::BackendKind::Decisions.as_str();
-        if row.role != crate::council::gate::GATE && decisions {
+        if decisions {
             return Err(KernelDbError::Validation(format!(
                 "backend {} has kind decisions, which answers gate decisions and runs no chat turn, so it \
-                 cannot fill a `{}` slot; name it in a `gate` slot",
-                backend.name, row.role
+                 cannot fill a `{}` slot; set it as a guardian character's model with \
+                 `kj character model set <guardian> {}/{}`",
+                backend.name, row.role, backend.name, row.model
             )));
         }
         if row.model.trim().is_empty() {
@@ -464,6 +464,82 @@ impl KernelDb {
     /// Set whether a character's contexts accept `kj ping` wake signals.
     pub fn set_character_accepts_pings(&self, principal_id: PrincipalId, accepts: bool) -> KernelDbResult<()> {
         self.set_character_column("accepts_pings", principal_id, Some(i64::from(accepts)))
+    }
+
+    /// The character's default guardian character, if one is bound.
+    pub fn get_character_guardian(&self, principal_id: PrincipalId) -> KernelDbResult<Option<PrincipalId>> {
+        let bytes: Option<Option<Vec<u8>>> = self
+            .conn
+            .query_row(
+                "SELECT guardian_id FROM characters WHERE principal_id = ?1",
+                params![blob_param(principal_id.as_bytes())],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match bytes {
+            Some(Some(b)) => PrincipalId::try_from_slice(&b)
+                .map(Some)
+                .ok_or_else(|| KernelDbError::Validation("invalid guardian_id bytes".into())),
+            Some(None) => Ok(None),
+            None => Err(KernelDbError::NotFound(format!("character {}", principal_id.short()))),
+        }
+    }
+
+    /// Validate that `guardian_id` is a live, non-root character distinct from `subject`.
+    pub(crate) fn validate_guardian_target(
+        &self,
+        guardian_id: PrincipalId,
+        subject: Option<PrincipalId>,
+    ) -> KernelDbResult<CharacterRow> {
+        let guardian = self
+            .get_character(guardian_id)?
+            .ok_or_else(|| KernelDbError::NotFound(format!("guardian character {}", guardian_id.short())))?;
+        if guardian.retired_at.is_some() {
+            return Err(KernelDbError::Validation(format!(
+                "character `{}` is retired and cannot be bound as a guardian",
+                guardian.name
+            )));
+        }
+        if guardian.root {
+            return Err(KernelDbError::Validation(format!(
+                "root character `{}` cannot be bound as a guardian; root characters run no model",
+                guardian.name
+            )));
+        }
+        if subject == Some(guardian_id) {
+            return Err(KernelDbError::Validation(format!(
+                "character `{}` cannot be its own guardian",
+                guardian.name
+            )));
+        }
+        Ok(guardian)
+    }
+
+    /// Bind or clear a character's default guardian character.
+    pub fn set_character_guardian(
+        &self,
+        principal_id: PrincipalId,
+        guardian: Option<PrincipalId>,
+    ) -> KernelDbResult<()> {
+        if let Some(guardian_id) = guardian {
+            self.validate_guardian_target(guardian_id, Some(principal_id))?;
+        }
+        self.set_character_column(
+            "guardian_id",
+            principal_id,
+            guardian.as_ref().map(|id| blob_param(id.as_bytes())),
+        )
+    }
+
+    /// Names of live characters whose default guardian is `guardian_id`.
+    pub fn list_characters_using_guardian(&self, guardian_id: PrincipalId) -> KernelDbResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name FROM characters WHERE guardian_id = ?1 AND retired_at IS NULL ORDER BY name",
+        )?;
+        let rows = stmt
+            .query_map(params![blob_param(guardian_id.as_bytes())], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// Refuse to point `principal_id`'s `column` at `ctx` while another

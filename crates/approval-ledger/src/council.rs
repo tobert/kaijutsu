@@ -802,6 +802,68 @@ pub fn load_council_evidence(conn: &Connection, decision_id: &[u8]) -> Result<Op
         .optional()?)
 }
 
+/// One recorded model-judge decision with its CAS evidence and any human
+/// approval outcome on the linked ask, for `kj gate replay`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayEvidenceRow {
+    pub decision_id: Vec<u8>,
+    pub request_id: Option<String>,
+    pub spec_name: String,
+    pub engine: String,
+    pub model: String,
+    pub recorded_outcome: String,
+    pub created_at: i64,
+    pub evidence: CouncilEvidence,
+    /// `"allowed"` or `"denied"` when a human decided the linked ask; `None` otherwise.
+    pub human_status: Option<String>,
+}
+
+/// List recent model-judge decisions with CAS evidence, newest first.
+/// When `labeled_only` is true, returns only decisions whose linked ask has a
+/// human `allowed` or `denied` decision (`auto_reason IS NULL`).
+pub fn list_replay_evidence(
+    conn: &Connection,
+    since_ms: Option<i64>,
+    labeled_only: bool,
+    limit: u32,
+) -> Result<Vec<ReplayEvidenceRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT d.decision_id, d.request_id, d.spec_name, d.engine, d.server_model,
+                d.outcome, d.created_at,
+                e.system_hash, e.prompt_hash, e.reply_hash,
+                a.status
+           FROM council_evidence e
+           JOIN council_decisions d ON d.decision_id = e.decision_id
+           LEFT JOIN approvals a ON a.request_id = d.request_id
+                                AND a.auto_reason IS NULL
+                                AND a.status IN ('allowed', 'denied')
+          WHERE (?1 IS NULL OR d.created_at >= ?1)
+            AND (?2 = 0 OR a.status IS NOT NULL)
+          ORDER BY d.created_at DESC
+          LIMIT ?3",
+    )?;
+    let rows = stmt
+        .query_map(params![since_ms, i64::from(labeled_only), i64::from(limit)], |row| {
+            Ok(ReplayEvidenceRow {
+                decision_id: row.get(0)?,
+                request_id: row.get(1)?,
+                spec_name: row.get(2)?,
+                engine: row.get(3)?,
+                model: row.get(4)?,
+                recorded_outcome: row.get(5)?,
+                created_at: row.get(6)?,
+                evidence: CouncilEvidence {
+                    system_hash: row.get(7)?,
+                    prompt_hash: row.get(8)?,
+                    reply_hash: row.get(9)?,
+                },
+                human_status: row.get(10)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

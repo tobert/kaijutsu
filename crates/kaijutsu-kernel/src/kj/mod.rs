@@ -31,6 +31,7 @@ pub mod context;
 mod context_control;
 mod context_info;
 pub mod council;
+pub mod gate_cmd;
 pub mod watch;
 pub mod db;
 pub mod diff;
@@ -726,6 +727,9 @@ impl KjDispatcher {
         // `kj whoami` answers with no context too: it says so.
         if cmd == "whoami" {
             return self.dispatch_whoami(&argv[1..], caller);
+        }
+        if cmd == "gate" {
+            return boxed(|| self.dispatch_gate(&argv[1..], caller)).await;
         }
 
         // Everything else requires an active context

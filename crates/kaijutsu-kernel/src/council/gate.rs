@@ -1835,39 +1835,53 @@ pub(crate) fn council_address(backend: &crate::kernel_db::BackendRow, model: &st
     }
 }
 
-/// The council server and served model for `seat`'s gate decisions when
-/// its context has a [`GATE`] slot. `None` when it has no such slot, so the
-/// seat has no council. `Some(Err)` is a miss cause: the slot's backend is
-/// not a council server, and no other server stands in.
+/// The council server and served model for `seat`'s gate decisions when its
+/// bound guardian character runs on a council backend. `None` when no guardian
+/// is bound, so the seat has no council. `Some(Err)` is a miss cause.
 fn bound_council_server(
     db: &crate::kernel_db::KernelDb,
     seat: ContextId,
+    config_fallback: Option<(&str, &str)>,
 ) -> crate::kernel_db::KernelDbResult<Option<Result<SlotServer, String>>> {
-    let Some((backend, model)) = seat_slot_backend(db, seat, GATE)? else { return Ok(None) };
-    Ok(Some(council_address(&backend, &model).map_err(|why| format!("the seat's binding slot `{GATE}` names {why}"))))
+    use crate::model_resolution::GuardianLookup;
+    match crate::model_resolution::resolve_guardian_with_config(db, seat, config_fallback)? {
+        GuardianLookup::None => Ok(None),
+        GuardianLookup::Misconfigured { reason, .. } => Ok(Some(Err(reason))),
+        GuardianLookup::Resolved(g) => match (g.backend_kind, g.backend_url) {
+            (crate::llm::BackendKind::Council, Some(server)) => {
+                Ok(Some(Ok(SlotServer { server, model: g.model })))
+            }
+            (crate::llm::BackendKind::Council, None) => Ok(Some(Err(format!(
+                "guardian `{}` backend {} has no base URL, so it names no council server",
+                g.guardian_name, g.backend
+            )))),
+            (kind, _) => Ok(Some(Err(format!(
+                "guardian `{}` backend {} is kind {}, not council, so it is not a council server",
+                g.guardian_name, g.backend, kind.as_str()
+            )))),
+        },
+    }
 }
 
 /// Where the gate's decisions for a seat go.
 pub(crate) enum SeatRoute {
-    /// The seat's binding has no [`GATE`] slot: the gate decides without a
-    /// council.
+    /// The seat has no bound guardian: the gate decides without a council.
     NoCouncil,
-    /// The council routed to the server the slot names, and the reviewer
-    /// chain of the actor. A slot that names no council server leaves the
-    /// config unrouted and makes the chain a miss for every decision, before
-    /// any server is asked.
+    /// The council routed to the server the guardian names, and the reviewer
+    /// chain of the actor.
     Council(CouncilConfig, Result<ReviewerContextChain, String>),
 }
 
 /// Where the gate's decisions for `seat` go and what they read along the
 /// reviewer chain of `actor`. `Err` is a fault reading the seat's binding.
-pub(crate) fn seat_route(
+pub(crate) fn seat_route_with_fallback(
     db: &crate::kernel_db::KernelDb,
     council: &CouncilConfig,
     seat: ContextId,
     actor: Option<PrincipalId>,
+    config_fallback: Option<(&str, &str)>,
 ) -> Result<SeatRoute, String> {
-    let bound = bound_council_server(db, seat)
+    let bound = bound_council_server(db, seat, config_fallback)
         .map_err(|e| format!("the council could not read the seat's binding: {e} (fail-closed — a database fault, not a decision)"))?;
     Ok(match bound {
         None => SeatRoute::NoCouncil,
@@ -2057,15 +2071,20 @@ pub(crate) fn model_judge_verdict(
 
 /// Who judges a context's gate asks.
 enum GateJudge {
-    /// The council, on the server the `gate` slot names.
-    Council(CouncilConfig),
-    /// A model judge on the `gate` slot: the guardian on a chat backend, or
-    /// the decisions judge on a `decisions` backend.
-    Model(super::guardian::JudgeKind, crate::kj::gate_policy::GuardianConfig, crate::model_resolution::BoundSlot),
+    /// The council, on the server the bound guardian character's model names.
+    Council(CouncilConfig, crate::model_resolution::ResolvedGuardian),
+    /// A model judge on the bound guardian character: chat guardian or decisions judge.
+    Model(super::guardian::JudgeKind, crate::kj::gate_policy::GuardianConfig, crate::model_resolution::ResolvedGuardian),
+    /// A guardian character is bound, but cannot judge right now (retired, no model, etc.).
+    Misconfigured {
+        guardian_name: String,
+        source: crate::model_resolution::GuardianSource,
+        reason: String,
+    },
 }
 
-/// The model judge for a `gate` slot on a backend of `kind`, or `None` for
-/// a council server, whose pooled decisions the council path classifies.
+/// The model judge for a guardian character on a backend of `kind`, or `None`
+/// for a council server, whose pooled decisions the council path classifies.
 /// Every chat backend is a guardian; a `decisions` backend is the decisions
 /// judge.
 fn model_judge(kind: crate::llm::BackendKind) -> Option<super::guardian::JudgeKind> {
@@ -2085,26 +2104,45 @@ fn model_judge(kind: crate::llm::BackendKind) -> Option<super::guardian::JudgeKi
     }
 }
 
-/// Who judges `context`'s gate asks: a model judge when its `gate` slot is
-/// on a chat or `decisions` backend and `gate.toml` enables the guardian
-/// switch for its performer; otherwise the council when `gate.toml`
-/// enables it; otherwise nobody.
+/// Who judges `context`'s gate asks, resolved live from the guardian binding
+/// chain (`context -> performer -> senpai`).
 fn gate_judge(
     db: &crate::kernel_db::KernelDb,
     config: &crate::kj::gate_policy::GateConfig,
     context: ContextId,
     performer: Option<&crate::kj::gate_policy::GatePerformer>,
 ) -> Result<Option<GateJudge>, String> {
-    let slot = crate::model_resolution::role_slot(db, context, GATE).map_err(|e| {
-        format!("the gate could not read the context's `{GATE}` slot: {e} (fail-closed — a database fault, not a decision)")
+    use crate::model_resolution::GuardianLookup;
+    let fallback = config.guardian_character_for(performer);
+    let fallback_ref = fallback.as_ref().map(|(name, sec)| (name.as_str(), sec.as_str()));
+    let lookup = crate::model_resolution::resolve_guardian_with_config(db, context, fallback_ref).map_err(|e| {
+        format!("the gate could not resolve the context's guardian: {e} (fail-closed — a database fault, not a decision)")
     })?;
-    if let crate::model_resolution::RoleSlot::Slot(bound) = slot
-        && let Some(kind) = model_judge(bound.kind())
-        && let Some(guardian) = crate::kj::gate_policy::guardian_for_context(db, config, context, performer)?
-    {
-        return Ok(Some(GateJudge::Model(kind, guardian, bound)));
+    match lookup {
+        GuardianLookup::None => Ok(None),
+        GuardianLookup::Misconfigured { guardian_name, source, reason } => {
+            let is_console = db
+                .is_console(context)
+                .map_err(|e| format!("the gate could not read whether context {} is a console: {e} (fail-closed)", context.short()))?
+                || db
+                    .is_root_console(context)
+                    .map_err(|e| format!("the gate could not read whether context {} is a root console: {e} (fail-closed)", context.short()))?;
+            if is_console {
+                return Ok(None);
+            }
+            Ok(Some(GateJudge::Misconfigured { guardian_name, source, reason }))
+        }
+        GuardianLookup::Resolved(resolved) => {
+            if let Some(kind) = model_judge(resolved.backend_kind) {
+                if let Some(guardian) = crate::kj::gate_policy::guardian_for_context(db, config, context, performer)? {
+                    return Ok(Some(GateJudge::Model(kind, guardian, resolved)));
+                }
+                return Ok(None);
+            }
+            Ok(crate::kj::gate_policy::council_for_context(db, config, context, performer)?
+                .map(|council| GateJudge::Council(council, resolved)))
+        }
     }
-    Ok(crate::kj::gate_policy::council_for_context(db, config, context, performer)?.map(GateJudge::Council))
 }
 
 /// Who judges `context`'s gate asks, in words, or `None` when nobody does
@@ -2116,13 +2154,18 @@ pub(crate) fn judge_summary(
     performer: Option<&crate::kj::gate_policy::GatePerformer>,
 ) -> Result<Option<String>, String> {
     Ok(gate_judge(db, config, context, performer)?.map(|judge| match judge {
-        GateJudge::Council(_) => "the council".to_string(),
-        GateJudge::Model(kind, _, bound) => {
+        GateJudge::Council(_, g) => {
+            format!("council via guardian {} ({}/{}, from {})", g.guardian_name, g.backend, g.model, g.source)
+        }
+        GateJudge::Model(kind, _, g) => {
             let kind = match kind {
-                super::guardian::JudgeKind::Guardian => "guardian model",
-                super::guardian::JudgeKind::Decisions => "decisions model",
+                super::guardian::JudgeKind::Guardian => "guardian",
+                super::guardian::JudgeKind::Decisions => "decisions guardian",
             };
-            format!("the {kind} {}/{}", bound.backend, bound.slot.model)
+            format!("{kind} {} ({}/{}, from {})", g.guardian_name, g.backend, g.model, g.source)
+        }
+        GateJudge::Misconfigured { guardian_name, source, reason } => {
+            format!("guardian {guardian_name} (from {source}, misconfigured: {reason})")
         }
     }))
 }
@@ -2135,19 +2178,23 @@ pub(crate) fn hud_gate_info(
     performer: Option<&crate::kj::gate_policy::GatePerformer>,
 ) -> Result<Option<(String, Option<u64>, Option<crate::kj::gate_policy::JudgeEscalate>)>, String> {
     Ok(gate_judge(db, config, context, performer)?.map(|judge| match judge {
-        GateJudge::Council(c) => {
+        GateJudge::Council(c, _) => {
             let label = shell_spec(&c)
                 .map(|s| crate::hud::short_judge_label(&s.name))
                 .unwrap_or_else(|| "council".to_string());
             (label, c.bump_limit, c.escalate)
         }
-        GateJudge::Model(_, _, bound) => {
+        GateJudge::Model(_, _, g) => {
             let policy = config.model_judge_policy();
             (
-                crate::hud::short_judge_label(&bound.slot.model),
+                crate::hud::short_judge_label(&g.model),
                 policy.bump_limit,
                 policy.escalate,
             )
+        }
+        GateJudge::Misconfigured { guardian_name, .. } => {
+            let policy = config.model_judge_policy();
+            (format!("{guardian_name}!"), policy.bump_limit, policy.escalate)
         }
     }))
 }
@@ -2177,7 +2224,7 @@ async fn consult_model_judge(
     cwd: Option<&str>,
     guardian: &crate::kj::gate_policy::GuardianConfig,
     policy: crate::kj::gate_policy::JudgePolicy,
-    bound: &crate::model_resolution::BoundSlot,
+    resolved: &crate::model_resolution::ResolvedGuardian,
 ) -> JudgeVerdict {
     let resolve_cwd = cwd.map(str::to_owned).unwrap_or_else(|| crate::runtime::shell_state::no_cwd_dir().to_string_lossy().into_owned());
     let facts = super::shell_case::gather(kernel, caller, context_id, command, planned, &resolve_cwd).await;
@@ -2189,7 +2236,7 @@ async fn consult_model_judge(
     let programs = match super::guardian::shown_programs(read) {
         Ok(programs) => programs,
         Err(cause) => {
-            let judged = super::guardian::Judged::begin(kind, bound, guardian).missed(Instant::now(), cause);
+            let judged = super::guardian::Judged::begin(kind, resolved, guardian).missed(Instant::now(), cause);
             return model_judge_verdict(caller, case, judged, policy, Vec::new());
         }
     };
@@ -2197,15 +2244,16 @@ async fn consult_model_judge(
     let state = &case.state;
     let judged = match kind {
         super::guardian::JudgeKind::Guardian => {
-            super::guardian::judge(kernel, bound, guardian, context_id, state, &programs).await
+            super::guardian::judge(kernel, resolved, guardian, context_id, state, &programs).await
         }
         super::guardian::JudgeKind::Decisions => {
-            super::decisions_judge::judge(kernel, bound, guardian, context_id, state, &programs).await
+            super::decisions_judge::judge(kernel, resolved, guardian, context_id, state, &programs).await
         }
     };
     tracing::info!(
         target: "kaijutsu::council",
         judge = kind.noun(),
+        guardian = %resolved.guardian_name,
         model = %judged.name(),
         outcome = other_word(&judged.outcome),
         ms = judged.elapsed.as_millis() as u64,
@@ -2252,22 +2300,50 @@ pub(crate) async fn consult(
         (performer, judge, cwd)
     };
     let _judging = kernel.hud().begin_judging(context_id, &spec.tool);
-    let council = match judge {
-        GateJudge::Council(council) => council,
-        GateJudge::Model(kind, guardian, bound) => {
+    let (council, resolved_council) = match judge {
+        GateJudge::Council(council, resolved) => (council, resolved),
+        GateJudge::Model(kind, guardian, resolved) => {
             // Boxed so the model judge's state does not grow every gate
             // caller's future.
             let verdict = Box::pin(consult_model_judge(
-                kernel, kind, caller, context_id, command, &spec.planned, performer.as_ref(), cwd.as_deref(), &guardian, config.model_judge_policy(), &bound,
+                kernel, kind, caller, context_id, command, &spec.planned, performer.as_ref(), cwd.as_deref(), &guardian, config.model_judge_policy(), &resolved,
             ))
             .await;
             return Ok(Some(verdict));
         }
+        GateJudge::Misconfigured { guardian_name, reason, .. } => {
+            let judged = super::guardian::Judged {
+                kind: super::guardian::JudgeKind::Guardian,
+                outcome: Outcome::Miss(reason),
+                answer: None,
+                backend: String::new(),
+                model: guardian_name,
+                policy_digest: String::new(),
+                deadline_ms: config.guardian_config().deadline_ms,
+                elapsed: Duration::ZERO,
+                vibe: None,
+                evidence: None,
+            };
+            let case = CaseInput { state: serde_json::Value::Null, text: command.to_string() };
+            return Ok(Some(model_judge_verdict(caller, case, judged, config.model_judge_policy(), Vec::new())));
+        }
     };
     let Some(shell) = shell_spec(&council) else { return Ok(None) };
-    let (routed, chain) = match seat_route(&kernel.kernel_db().lock(), &council, context_id, Some(caller.actor_id))? {
-        SeatRoute::NoCouncil => return Ok(None),
-        SeatRoute::Council(routed, chain) => (routed, chain),
+    let (routed, chain) = {
+        let db = kernel.kernel_db().lock();
+        match resolved_council.backend_url {
+            Some(server) => (
+                CouncilConfig { server, model: Some(resolved_council.model), ..council.clone() },
+                super::reviewer_contexts::reviewer_context_chain(&db, &council, context_id, caller.actor_id),
+            ),
+            None => (
+                council.clone(),
+                Err(format!(
+                    "guardian `{}` backend {} has no base URL, so it names no council server",
+                    resolved_council.guardian_name, resolved_council.backend
+                )),
+            ),
+        }
     };
     let council = &routed;
     let resolve_cwd = cwd.clone().unwrap_or_else(|| crate::runtime::shell_state::no_cwd_dir().to_string_lossy().into_owned());

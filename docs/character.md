@@ -16,7 +16,8 @@ Design and current behavior. Built: the sheet, the keyring, attribution, the han
 | Context | Carries `performer`, `senpai_ctx`, `persona`, and copied `context_slots`. Created via `kj character create <character>`. |
 | Gate layers | `gate.toml` layers: `[global]`, `[rc.<dir>]`, `[root]`, and `[character.<name>]`. Narrowest decides. |
 | Senpai edge | Every context answers to one senpai context (`contexts.senpai_ctx`), except a root console. |
-| Model | One model (`character_models`) plus `distill`, `gate`, `image`, `audio`, `video`, `speech` slots (`character_slots`). Copied to `context_slots` at creation. |
+| Model | One model (`character_models`) plus `distill`, `image`, `audio`, `video`, `speech` slots (`character_slots`). Copied to `context_slots` at creation. |
+| Guardian | Optional `guardian_id` on `characters` and `contexts` (`kj character set --guardian`, `kj context set --guardian`), resolved live (`context → performer → senpai`). |
 | Approval | Asks snapshot performer and reviewer. Reviewer alone decides; performer cannot approve except self-confirmation. |
 | Standing rules | `kj ledger allow <id> --remember character [--family]` binds a rule to the performer. |
 | Retirement | `kj character retire <name>` concludes and archives live contexts performed by the character in one transaction. |
@@ -29,7 +30,7 @@ Design and current behavior. Built: the sheet, the keyring, attribution, the han
 A context has no type; what it does comes from its character: the rc directory shapes its lifecycle, gate layers govern its statements, and model slots answer its turns.
 
 - **A context**: `performer`, `senpai_ctx`, `persona`, `forked_from`, label, and copied `context_slots`.
-- **A character's sheet**: name, `root` flag, `rc_dir`, model, slots (`distill`, `gate`, `image`, `audio`, `video`, `speech`), and pointers (`root_ctx`, `console_ctx`, `mcp_hub_ctx`, `handoff_ctx`).
+- **A character's sheet**: name, `root` flag, `rc_dir`, model, slots (`distill`, `image`, `audio`, `video`, `speech`), `guardian_id`, and pointers (`root_ctx`, `console_ctx`, `mcp_hub_ctx`, `handoff_ctx`).
 - **rc directory**: `/config/rc/<rc_dir>/`. Defaults to character name, or `person` for roots.
 - **The judge**: character `judge` whose model is a council server. Judge shadows are recorded in `context_shadows` (kind `judge`).
 
@@ -162,7 +163,7 @@ Every context answers to one senpai context (`contexts.senpai_ctx`), except a ro
   - **Review routing**: Asks climb `senpai_ctx` to the first live character reviewer.
   - **Drift permissions**: `kj drift push .senpai` is allowed in `gate.toml`.
   - **Authority**: The context's performer or any character along its senpai chain up to the lineage root may move, conclude, promote/demote, or archive the context.
-- **Model slots**: `model`, `distill`, `gate`, `image`, `audio`, `video`, and `speech` live on the character (`character_models`, `character_slots`) and are copied into `context_slots` at context creation. There are no fallbacks and no mid-context recasts.
+- **Model slots**: `model`, `distill`, `image`, `audio`, `video`, and `speech` live on the character (`character_models`, `character_slots`) and are copied into `context_slots` at context creation. There are no fallbacks and no mid-context recasts. Gate judging binds a guardian character (`guardian_id`) and resolves live.
 
 ### The bridge identity: a key per model character
 `credentials` is keyed by fingerprint (`auth_db.rs:44`), so the string selecting a key from the agent finds the principal. `kaijutsu-mcp` gains `--key-fingerprint` and `--key-file` to connect as a named model character rather than defaulting to `amy`.
