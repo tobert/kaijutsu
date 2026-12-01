@@ -8,7 +8,6 @@ pub mod ask_arming;
 pub mod colon;
 pub mod constants;
 pub mod context_create;
-pub mod shell_toggle;
 pub mod context_feed;
 pub mod document_store;
 pub mod draft_ledger;
@@ -44,6 +43,7 @@ pub use rpc::{
     ContextMcpServerDecl, ContextMembership,
     EditorKeysReply, EditorState, EditorYank, FileAttr, HistoryEntry, Identity, InputState, KernelConfig, KernelHandle, KernelInfo,
     McpResource, MountSpec, PeerInfo, PresetInfo,
+    ReplEntry, ReplExecReply, ReplJobInfo, ReplJobKind, ReplSnapshot,
     RpcClient, RpcError, ShellSubmission, ShellValue, SimilarContext,
     SnapshotNode, SnapshotResult, StagedDriftInfo, SubmitResult, ToolSchema, TrackInfo,
     VersionSnapshot, VfsActivityEntry, VfsFileType,
@@ -54,7 +54,6 @@ pub use context_feed::{
 };
 pub use context_create::{CreateContextError, CreatedContext, ParentChoice, ParentSource, archive_runs_from, choose_parent, context_archive_argv, context_create_argv, context_id_from_create_result};
 pub use session_attach::{AttachError, AttachedSession, SessionAttach};
-pub use shell_toggle::{ShellToggle, shell_label, shell_toggle};
 pub use document_store::{DocumentEntry, DocumentStore, FeedSignal};
 pub use rehydrate::{RehydrateKind, RehydrateRequest, RehydrateTracker};
 pub use draft_outbox::{DraftEdit, DraftOutbox, DraftSink};

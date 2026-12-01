@@ -22,6 +22,10 @@ pub const BAND_ROWS: u16 = 3;
 /// Rows the band takes at `width` right now: the strip, the draft's own rows
 /// (capped at a third of the screen), and the status bar.
 pub fn band_rows(app: &App, width: u16) -> u16 {
+    if let Some(ref repl) = app.repl {
+        let rows = repl.prompt_rows().clamp(1, compose_rows_cap(app).max(1));
+        return BAND_ROWS.saturating_sub(1).saturating_add(u16::try_from(rows).unwrap_or(u16::MAX));
+    }
     let draft = crate::compose::input_lines(app, width, &app.palette)
         .len()
         .clamp(1, compose_rows_cap(app).max(1));
@@ -38,6 +42,9 @@ pub fn third_of_screen(app: &App) -> u16 {
 pub fn strip_animating(app: &App) -> bool {
     if !app.focused {
         return false;
+    }
+    if app.repl.as_ref().is_some_and(|r| r.running.is_some()) {
+        return true;
     }
     if app.overlay.stage().is_some() && app.playing_track().is_some() {
         return true;
@@ -590,6 +597,22 @@ fn band_lines(app: &mut App, width: u16, now_millis: u64, armed: bool) -> Vec<Li
 /// the armed prefix legend) and the status line.
 pub fn band_frame(app: &mut App, width: u16, now_millis: u64, armed: bool) -> BandFrame {
     let palette = app.palette;
+    if let Some(ref repl) = app.repl {
+        let mut lines = Vec::new();
+        lines.push(repl.render_separator(width, &palette));
+        let cursor = if armed {
+            lines.push(legend_line(width, &palette));
+            None
+        } else {
+            let first = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+            let (prompt_lines, (row, col)) = repl.render_prompt(width, &palette);
+            lines.extend(prompt_lines);
+            (!overlay_holds_keys(app) && repl.running.is_none())
+                .then_some((first.saturating_add(row), col))
+        };
+        lines.push(status_line(&app.status_model(now_millis), width, &palette));
+        return BandFrame { lines, cursor };
+    }
     let mut lines = Vec::new();
 
     // The separator / in-flight strip: one row, always, so the band never
@@ -772,7 +795,11 @@ pub fn prepare_screen(
     // The transcript is rendered first: it is what settles the scrolled
     // view, and the band's status row reads the settled position. Built the
     // other way round, the readout showed the frame before.
-    let transcript = transcript_window(app, width, transcript_rows);
+    let transcript = if let Some(ref repl) = app.repl {
+        repl.render_transcript(width, transcript_rows, now_millis, &app.palette)
+    } else {
+        transcript_window(app, width, transcript_rows)
+    };
     let band = band_frame(app, width, now_millis, armed);
     let band_rows = u16::try_from(band.lines.len()).unwrap_or(u16::MAX).min(height);
     PreparedScreen {

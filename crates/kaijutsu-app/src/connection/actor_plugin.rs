@@ -311,12 +311,15 @@ pub enum RpcResultMessage {
         principal_id: Option<kaijutsu_types::PrincipalId>,
         chair: Option<String>,
     },
-    /// The `Ctrl+Z` context toggle resolved on the kernel: the context to
-    /// switch to (a live shell child, a shell's root, or one just created),
-    /// or why the toggle refused or failed. Drained by
-    /// `commands::ctrl_z::handle_shell_toggle_result`.
-    ShellToggled {
-        result: Result<ContextId, String>,
+    /// The `Ctrl+Z` kernel REPL attach resolved (`commands::ctrl_z::handle_repl_results`).
+    ReplAttached {
+        client_label: String,
+        result: Result<kaijutsu_client::ReplSnapshot, String>,
+    },
+    /// One kaish statement finished in the kernel REPL (`commands::ctrl_z::handle_repl_results`).
+    ReplExecuted {
+        repl_id: u64,
+        result: Result<kaijutsu_client::ReplExecReply, String>,
     },
     /// Restore the last-viewed context on (re)connect, read from the kernel KV
     /// (`<client-id>.current_context`). Drained into a `ContextSwitchRequested`

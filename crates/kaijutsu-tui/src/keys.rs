@@ -32,8 +32,8 @@ pub enum Intent {
     /// `crossterm::event::KeyEvent`) and because what `Enter` or `Esc` means
     /// depends on the vi mode, which this module deliberately does not know.
     InputKey(KeyEvent),
-    /// `Ctrl+Z` — toggle between a root context and its shell child, or suspend
-    /// on double-tap (`crate::ctrl_z`).
+    /// `Ctrl+Z` — open the active context's kernel kaish REPL (`crate::repl`),
+    /// or suspend the client when pressed inside the REPL.
     CtrlZ,
     /// `Ctrl+A r` / `A` / `'` — prefill the `:` bar up to the argument.
     PrefillKj(&'static str),

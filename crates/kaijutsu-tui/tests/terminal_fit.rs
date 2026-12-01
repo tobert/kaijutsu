@@ -1654,16 +1654,13 @@ fn ctrl_z_suspends_and_sigcont_resumes_a_responsive_client() {
     );
 }
 
-// l2. `Ctrl+Z` from a root console makes the shell child the human plays
+// l2. `Ctrl+Z` opens the kernel-hosted kaish REPL and `fg` returns to the TUI
 
-/// A root session with no `--character`, the way a person starts the client
-/// on a new install. `Ctrl+Z` in the root's console creates
-/// `<root-label>-shell`, performed by the human who pressed it: a person's
-/// context runs no model, so `--character` does not apply to it. `Ctrl+Z`
-/// from it returns to the root console, even when the background refresh
-/// read its listing before the create.
+/// Pressing `Ctrl+Z` opens the active context's persistent kernel kaish REPL
+/// (creating no child context), starts in Insert mode, persists shell state
+/// across `fg` and re-entry, and lets `jobs` / `fg` manage the suspended TUI.
 #[test]
-fn ctrl_z_in_a_root_console_creates_a_shell_child_the_human_performs() {
+fn ctrl_z_opens_kernel_kaish_repl_and_fg_returns_to_conversation() {
     let _serial = serial();
     let server = EphemeralServer::start();
     let key_dir = tempfile::tempdir().expect("tempdir for the ephemeral key");
@@ -1671,45 +1668,80 @@ fn ctrl_z_in_a_root_console_creates_a_shell_child_the_human_performs() {
     let mut session = TuiSession::spawn_as_root(server.addr, &key_path, 24, 120);
     wait_for_attach(&session);
 
+    let before_contexts = contexts_and_performers(&server).len();
+
+    // Ctrl+Z opens the REPL immediately in Insert mode.
     session.send("\x1a");
-    let root = kaijutsu_server::SshServerConfig::EPHEMERAL_ROOT;
-    let shell = format!("{root}-shell");
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let mut contexts = contexts_and_performers(&server);
-    while !contexts.iter().any(|(label, _, _)| *label == shell) && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
-        contexts = contexts_and_performers(&server);
-    }
-    let created = contexts.iter().find(|(label, _, _)| *label == shell).unwrap_or_else(|| {
-        panic!("Ctrl+Z created no {shell}; contexts {contexts:?}: {}", session.dump("after Ctrl+Z"))
+    let opened = session.wait_until(Duration::from_secs(5), |screen| {
+        screen_contains_str(screen, "kaish") && screen_contains_str(screen, "-- INSERT --")
     });
-    assert!(created.1, "{shell} is not reported as a person's context: {contexts:?}");
-    assert_eq!(created.2.as_deref(), Some(root), "the human plays the shell child: {contexts:?}");
+    assert!(opened, "Ctrl+Z did not open kaish REPL: {}", session.dump("after Ctrl+Z"));
 
-    // The shell child runs the human's command; no model turn and no ask.
-    // Enter submits from normal mode; `Esc` goes on its own.
-    session.send("iecho \"shell-child-$((40 + 2))\"");
-    let typed = session.wait_until(Duration::from_secs(5), |screen| screen_contains_str(screen, "shell-child-$"));
-    assert!(typed, "{}", session.dump("typing"));
-    session.send("\x1b");
-    let normal = session.wait_until(Duration::from_secs(5), |screen| screen_contains_str(screen, "-- NORMAL --"));
-    assert!(normal, "{}", session.dump("after Esc"));
-    session.send("\r");
-    let ran = session.wait_until(Duration::from_secs(10), |screen| screen_contains_str(screen, "shell-child-42"));
-    assert!(ran, "the shell child did not run the command: {}", session.dump("after submit"));
-    let cleared = session.wait_until(Duration::from_secs(10), |screen| {
-        screen.rows(0, screen.size().1).any(|line| line.trim_end() == "\u{276f}")
+    // No child context was created.
+    assert_eq!(
+        contexts_and_performers(&server).len(),
+        before_contexts,
+        "Ctrl+Z must not create a child context"
+    );
+
+    // Type immediately (Insert mode) and execute a shell variable assignment + echo.
+    session.send("ANSWER=42\r");
+    let set_ok = session.wait_until(Duration::from_secs(5), |screen| {
+        screen_contains_str(screen, "ANSWER=42") && screen_contains_str(screen, "✓")
     });
-    assert!(cleared, "the draft stayed after the submit: {}", session.dump("draft after submit"));
+    assert!(set_ok, "ASSIGN did not complete: {}", session.dump("after ANSWER=42"));
 
-    // Ctrl+Z from the shell goes back to the root.
-    std::thread::sleep(Duration::from_millis(600));
+    session.send("echo \"repl-$ANSWER\"\r");
+    let echoed = session.wait_until(Duration::from_secs(5), |screen| {
+        screen_contains_str(screen, "repl-42")
+    });
+    assert!(echoed, "echo did not print repl-42: {}", session.dump("after echo"));
+
+    // `jobs` lists the suspended TUI as [0]+ Stopped.
+    session.send("jobs\r");
+    let jobs_ok = session.wait_until(Duration::from_secs(5), |screen| {
+        screen_contains_str(screen, "❯ jobs") && screen_contains_str(screen, "[0]+     Stopped")
+    });
+    assert!(jobs_ok, "jobs did not list kaijutsu-tui: {}", session.dump("after jobs"));
+
+    // `fg` returns smoothly to the conversation.
+    session.send("fg\r");
+    let returned = session.wait_until(Duration::from_secs(5), |screen| {
+        !screen_contains_str(screen, "[0]+  Stopped")
+    });
+    assert!(returned, "fg did not return to conversation: {}", session.dump("after fg"));
+
+    // Re-entering with Ctrl+Z restores the same persistent REPL (history & $ANSWER kept).
     session.send("\x1a");
-    let back = session.wait_until(Duration::from_secs(5), |screen| screen_contains_str(screen, &format!("0 {root}*")));
-    assert!(back, "Ctrl+Z did not return to the root: {}", session.dump("toggle back"));
+    let reopened = session.wait_until(Duration::from_secs(5), |screen| {
+        screen_contains_str(screen, "repl-42") && screen_contains_str(screen, "kaish")
+    });
+    assert!(reopened, "second Ctrl+Z did not restore REPL state: {}", session.dump("reopen"));
 
-    // Past the double-tap window, so `:q` is not read as a second press.
-    std::thread::sleep(Duration::from_millis(600));
+    // Ctrl+A 1 switches seat while inside the REPL (parking the REPL on the kernel).
+    session.send("\x011");
+    let switched = session.wait_until(Duration::from_secs(5), |screen| {
+        !screen_contains_str(screen, "[0]+  Stopped") && screen_contains_str(screen, "1 mcp/tester*")
+    });
+    assert!(switched, "Ctrl+A 1 did not switch seat from REPL: {}", session.dump("after Ctrl+A 1"));
+
+    // Ctrl+A 0 switches back, Ctrl+Z re-opens the REPL, and Ctrl+D returns to conversation.
+    session.send("\x010");
+    let back_to_zero = session.wait_until(Duration::from_secs(5), |screen| {
+        screen_contains_str(screen, "0 tester*")
+    });
+    assert!(back_to_zero, "Ctrl+A 0 did not return to seat 0: {}", session.dump("after Ctrl+A 0"));
+    session.send("\x1a");
+    let reopened2 = session.wait_until(Duration::from_secs(5), |screen| {
+        screen_contains_str(screen, "[0]+  Stopped")
+    });
+    assert!(reopened2, "Ctrl+Z did not reopen REPL after seat switch: {}", session.dump("reopen2"));
+    session.send("\x04");
+    let returned_eof = session.wait_until(Duration::from_secs(5), |screen| {
+        !screen_contains_str(screen, "[0]+  Stopped")
+    });
+    assert!(returned_eof, "Ctrl+D did not return to conversation: {}", session.dump("after Ctrl+D"));
+
     quit(&mut session);
 }
 

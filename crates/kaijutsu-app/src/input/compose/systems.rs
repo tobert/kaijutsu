@@ -40,6 +40,7 @@ pub struct ComposeIo<'w, 's> {
     session_principal: Res<'w, SessionPrincipal>,
     actor: Option<Res<'w, RpcActor>>,
     rpc_results: Res<'w, RpcResultChannel>,
+    repl: Option<ResMut<'w, crate::commands::ctrl_z::ReplDockState>>,
     scroll: ResMut<'w, ConversationScrollState>,
     errors: ResMut<'w, GlobalErrorQueue>,
     clipboard_out: Option<Res<'w, ClipboardWriter>>,
@@ -236,12 +237,35 @@ impl ComposeIo<'_, '_> {
         *self.focus = FocusArea::Conversation;
     }
 
-    /// Submit the shell line. A plain `kj` line runs through `execute_kj`, so
-    /// its result data can say where to go next; any other line runs in the
-    /// shell. The line is cleared at once and restored if the call fails.
+    /// Submit the shell line. When the kernel kaish REPL is attached (`Ctrl+Z`),
+    /// runs directly against that persistent REPL session (keeping focus in the
+    /// shell dock until `fg` or `Ctrl+Z` returns). Otherwise falls back to
+    /// `execute_kj` / `shell_execute`.
     fn submit_shell(&mut self) {
         let code = self.compose.shell.text();
         if code.trim().is_empty() {
+            return;
+        }
+        if let Some(repl_id) = self.repl.as_ref().and_then(|r| r.active_repl_id(self.doc_cache.active_id())) {
+            let Some(actor) = self.actor.as_ref() else {
+                self.error("shell", "not connected; nothing was run");
+                return;
+            };
+            if let Some(ref mut repl) = self.repl {
+                repl.running = Some(code.clone());
+            }
+            let handle = actor.handle.clone();
+            let tx = self.rpc_results.sender();
+            IoTaskPool::get()
+                .spawn(async move {
+                    let result = handle
+                        .repl_exec(repl_id, code)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(RpcResultMessage::ReplExecuted { repl_id, result });
+                })
+                .detach();
+            self.compose.shell = ComposeBuffer::default();
             return;
         }
         let (Some(actor), Some(context)) = (self.actor.as_ref(), self.doc_cache.active_id()) else {
@@ -410,7 +434,27 @@ pub fn compose_dispatch_keys(
         // interrupt ladder, the root/shell context toggle, and the clipboard
         // paste.
         let bypass = match event.key_code {
-            KeyCode::KeyC if ctrl => Some(Action::InterruptContext { immediate: false }),
+            KeyCode::KeyC if ctrl => {
+                // If a kernel REPL command is running in the shell dock, interrupt it directly.
+                if io.surface.is_shell()
+                    && let Some(repl_id) = io
+                        .repl
+                        .as_ref()
+                        .filter(|r| r.running.is_some())
+                        .and_then(|r| r.active_repl_id(io.doc_cache.active_id()))
+                {
+                    if let Some(actor) = io.actor.as_ref() {
+                        let handle = actor.handle.clone();
+                        IoTaskPool::get()
+                            .spawn(async move {
+                                let _ = handle.repl_interrupt(repl_id).await;
+                            })
+                            .detach();
+                    }
+                    continue;
+                }
+                Some(Action::InterruptContext { immediate: false })
+            }
             KeyCode::KeyZ if ctrl => Some(Action::ToggleShellContext),
             KeyCode::KeyV if ctrl => Some(Action::Paste),
             _ => None,

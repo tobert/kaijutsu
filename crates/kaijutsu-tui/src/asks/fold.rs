@@ -82,7 +82,7 @@ pub fn fold_ledger(app: &mut App, state: &LedgerState) -> Option<LedgerFold> {
 /// and whose last card read did not miss. A card is never raised for a seat
 /// you are not looking at.
 pub fn card_candidate(app: &App) -> Option<String> {
-    if app.ask_card.is_some() || app.overlay.ledger().is_some() {
+    if app.ask_card.is_some() || app.overlay.ledger().is_some() || app.repl.is_some() {
         return None;
     }
     let current = app.current?;

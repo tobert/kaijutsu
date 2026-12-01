@@ -9,7 +9,6 @@ use crate::asks;
 use crate::boards::{BoardsModel, BoardsOutcome};
 use crate::overlay_work::{OverlayWork, topic_verb_done};
 use crate::bridge::KernelBridge;
-use crate::ctrl_z;
 use crate::interrupt;
 use crate::keys::{Intent, Keys};
 use crate::picker::Outcome as PickerOutcome;
@@ -22,7 +21,7 @@ use crate::diff::{self, DiffKey};
 use crate::editor::{self, ScreenMode};
 
 use super::feeds::{Feeds, start_hydrate};
-use super::seat::{apply_kj_completion, close_and_demote, handle_colon_line, interrupt_ctrl_c, mirror_ops, switch_seat, toggle_shell};
+use super::seat::{apply_kj_completion, close_and_demote, handle_colon_line, interrupt_ctrl_c, mirror_ops, switch_seat};
 use super::surfaces::act_open_diff;
 use super::terminal::{TermLock, write_osc52};
 
@@ -157,19 +156,18 @@ pub(super) fn refresh_boards_after_editor(app: &mut App) {
     }
 }
 
-/// Whether a key asked the loop to hand the terminal back to the host shell.
+/// Whether a key asked the loop to open the REPL asynchronously.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Acted {
     Continue,
-    Suspend,
+    OpenRepl,
 }
 
 /// What the key path remembers from one key to the next: the `Ctrl+A`
-/// prefix, the `Ctrl+C` ladder and the `Ctrl+Z` double tap.
+/// prefix and the `Ctrl+C` ladder.
 pub(super) struct KeyState {
     pub(super) keys: Keys,
     interrupt_ladder: interrupt::Ladder,
-    pub(super) ctrl_z_tap: ctrl_z::Tap,
 }
 
 impl KeyState {
@@ -177,7 +175,6 @@ impl KeyState {
         Self {
             keys: Keys::new(),
             interrupt_ladder: interrupt::Ladder::new(),
-            ctrl_z_tap: ctrl_z::Tap::new(),
         }
     }
 }
@@ -192,7 +189,7 @@ pub(super) async fn act(
     term_lock: &TermLock,
     width: u16,
 ) -> Result<Acted> {
-    let KeyState { keys, interrupt_ladder, ctrl_z_tap } = key_state;
+    let KeyState { keys, interrupt_ladder } = key_state;
     // Full-screen vi surfaces own all raw keys except `Ctrl+A` prefix chords (`docs/input.md`).
     if editor::route_key(app, keys.claims(&key)) == editor::KeyRoute::FullScreen {
         act_full_screen(app, key, term_lock);
@@ -285,12 +282,10 @@ pub(super) async fn act(
             TailKey::Nothing => {}
             TailKey::LeaveTail(step) => leave_tail(app, width, step),
         },
-        // First press toggles now; second within the window suspends.
+        // `Ctrl+Z` opens the active context's kernel kaish REPL asynchronously
+        // (swapping conversation for REPL while keeping the status bar and Ctrl+A chords).
         Intent::CtrlZ => {
-            if ctrl_z_tap.press(Instant::now()) {
-                return Ok(Acted::Suspend);
-            }
-            toggle_shell(bridge, app, feeds).await;
+            return Ok(Acted::OpenRepl);
         }
         Intent::SwitchSeat(n) => match app.seat_context(n) {
             Some(id) => switch_seat(bridge, app, id, feeds).await,

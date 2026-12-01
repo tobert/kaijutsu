@@ -1,4 +1,4 @@
-//! The seat: switching contexts, the shell toggle, closing, the `:` bar,
+//! The seat: switching contexts, closing, the `:` bar,
 //! interrupts, and the draft's own edits.
 
 use std::time::{Duration, Instant};
@@ -11,7 +11,6 @@ use crate::cmdline::{self, ColonVerb};
 use kaijutsu_client::{DraftEdit, follow_target};
 use kaijutsu_client::draft_outbox::Landed;
 use crate::completion;
-use kaijutsu_client::{ShellToggle, shell_toggle};
 use crate::interrupt::{self, Step as InterruptStep};
 
 use super::feeds::{Feeds, release_cold, watch_context};
@@ -75,64 +74,6 @@ pub(super) async fn remember_view(bridge: &KernelBridge, id: ContextId) {
 /// than carrying the old context's text along — `load_draft` keeps the `:`
 /// line's own history, which is this session's, not this draft's.
 ///
-/// `Ctrl+Z`'s toggle: a root console or the console to the live context the
-/// person performs under it (created on first use), a person's context back
-/// to the context it was opened from, and a notice from anywhere else
-/// (`kaijutsu_client::shell_toggle`).
-///
-/// The listing is asked for here rather than read from the app, so a shell
-/// child made a moment ago is found and not created twice. The switch goes
-/// through [`switch_seat`] like every other.
-pub(super) async fn toggle_shell(bridge: &KernelBridge, app: &mut App, feeds: &mut Feeds) {
-    let Some(current) = app.current_info().cloned() else {
-        app.note("no context attached");
-        return;
-    };
-    let contexts = match bridge.list_contexts().await {
-        Ok(contexts) => contexts,
-        Err(e) => {
-            app.note(format!("cannot list contexts: {e:#}"));
-            return;
-        }
-    };
-    let me = match bridge.identity().await {
-        Ok(me) => me.username,
-        Err(e) => {
-            app.note(format!("cannot read who this seat is: {e:#}"));
-            return;
-        }
-    };
-    let target = match shell_toggle(&current, &contexts, &me) {
-        ShellToggle::Switch(id) => id,
-        ShellToggle::Refuse(why) => {
-            app.note(why);
-            return;
-        }
-        ShellToggle::Create { parent, label } => {
-            match bridge.create_shell_child(parent, &label, &me).await {
-                Ok((info, cwd_refused)) => {
-                    if let Some(refused) = cwd_refused {
-                        tracing::warn!(%refused, "the shell took the parent's cwd; the kernel refused this one");
-                    }
-                    // The app's listing predates the create; the screen,
-                    // the submit and the next Ctrl+Z read the new context's
-                    // facts from it before the next refresh lands.
-                    let id = info.id;
-                    let mut contexts = contexts;
-                    contexts.push(info);
-                    app.set_contexts(contexts);
-                    id
-                }
-                Err(e) => {
-                    app.note(format!("cannot create {label}: {e:#}"));
-                    return;
-                }
-            }
-        }
-    };
-    switch_seat(bridge, app, target, feeds).await;
-}
-
 /// **Every path that changes the context on screen goes through here**: the
 /// prefix chords, `Ctrl+A Ctrl+A`, and the picker. A path that watched and
 /// switched on its own got the switch without the draft, and
