@@ -432,6 +432,38 @@ impl EmbeddedKaish {
             false,
             external_exec,
             output,
+            None,
+            configure_tools,
+        )
+    }
+
+    /// Like [`Self::with_identity`], but binds a dedicated `JobManager` instead
+    /// of the context's shared one (used by persistent REPL sessions so their
+    /// background jobs stay isolated from LLM turns and survive rotations).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_identity_and_jobs(
+        name: &str,
+        blocks: SharedBlockStore,
+        kernel: Arc<KaijutsuKernel>,
+        project_root: Option<PathBuf>,
+        identity: ShellIdentity,
+        session_contexts: SessionContextMap,
+        external_exec: ExternalExec,
+        output: OutputProfile,
+        jobs: Arc<kaish_kernel::scheduler::JobManager>,
+        configure_tools: impl FnOnce(SessionContextMap, SessionId, &mut kaish_kernel::ToolRegistry),
+    ) -> Result<Self> {
+        Self::with_identity_mode(
+            name,
+            blocks,
+            kernel,
+            project_root,
+            identity,
+            session_contexts,
+            false,
+            external_exec,
+            output,
+            Some(jobs),
             configure_tools,
         )
     }
@@ -466,6 +498,7 @@ impl EmbeddedKaish {
             ExternalExec::LookupOnly { path },
             // The read-only shell is always model-facing.
             OutputProfile::Agent(preview),
+            None,
             configure_tools,
         )
     }
@@ -487,6 +520,7 @@ impl EmbeddedKaish {
         read_only: bool,
         external_exec: ExternalExec,
         output: OutputProfile,
+        jobs_override: Option<Arc<kaish_kernel::scheduler::JobManager>>,
         configure_tools: impl FnOnce(SessionContextMap, SessionId, &mut kaish_kernel::ToolRegistry),
     ) -> Result<Self> {
         let ShellIdentity { context: context_id, session: session_id, .. } = identity;
@@ -570,7 +604,7 @@ impl EmbeddedKaish {
         // every call retains its own identity, backend, and tool registry.
         // A background program therefore remains observable after this
         // throwaway shell instance drops without crossing context boundaries.
-        let context_jobs = kernel.context_job_manager(context_id);
+        let context_jobs = jobs_override.unwrap_or_else(|| kernel.context_job_manager(context_id));
         config = config.with_job_manager(context_jobs.clone());
 
         config.initial_vars = super::context_shell::initial_environment(&external_exec);

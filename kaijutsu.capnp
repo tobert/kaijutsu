@@ -1866,6 +1866,50 @@ struct ShellVar {
   value @1 :ShellValue;
 }
 
+# ── Kernel-hosted kaish REPL sessions (Ctrl+Z) ──────────────────────────────
+
+enum ReplJobKind {
+  client @0;
+  kaish @1;
+  editor @2;
+}
+
+struct ReplJobInfo {
+  id @0 :UInt64;
+  kind @1 :ReplJobKind;
+  status @2 :Text;
+  command @3 :Text;
+  current @4 :Bool;
+}
+
+struct ReplEntry {
+  id @0 :UInt64;
+  command @1 :Text;
+  stdout @2 :Text;
+  stderr @3 :Text;
+  exitCode @4 :Int32;
+  elapsedMs @5 :UInt64;
+  dataJson @6 :Text;
+}
+
+struct ReplSnapshot {
+  replId @0 :UInt64;
+  contextId @1 :Data;
+  cwd @2 :Text;
+  lastExitCode @3 :Int32;
+  entries @4 :List(ReplEntry);
+  history @5 :List(Text);
+  jobs @6 :List(ReplJobInfo);
+}
+
+struct ReplExecReply {
+  entry @0 :ReplEntry;
+  cwd @1 :Text;
+  jobs @2 :List(ReplJobInfo);
+  resumeClient @3 :Bool;
+  hostSuspend @4 :Bool;
+}
+
 struct KernelOutputEvent {
   execId @0 :UInt64;
   event @1 :OutputEvent;
@@ -2811,4 +2855,19 @@ interface Kernel {
   # above the current reviewer.
   escalateAsk @110 (requestId :Text, to :Data, trace :TraceContext)
       -> (outcome :AskAnswerOutcome);
+
+  # ── Kernel-hosted kaish REPL sessions (Ctrl+Z) ──────────────────────────
+  # Attach to (or create) the persistent kaish REPL associated with `contextId`.
+  replAttach @113 (contextId :Data, clientLabel :Text, trace :TraceContext)
+      -> (snapshot :ReplSnapshot);
+
+  # Execute one kaish statement in a REPL session.
+  replExec @114 (replId :UInt64, code :Text, trace :TraceContext)
+      -> (reply :ReplExecReply);
+
+  # Cancel any running foreground command in a REPL session without closing it.
+  replInterrupt @115 (replId :UInt64, trace :TraceContext) -> (interrupted :Bool);
+
+  # Replace a REPL session with a fresh shell while keeping its context binding.
+  replReset @116 (replId :UInt64, trace :TraceContext) -> (snapshot :ReplSnapshot);
 }

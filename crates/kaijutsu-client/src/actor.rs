@@ -453,6 +453,26 @@ enum RpcCommand {
         reply: oneshot::Sender<Result<crate::rpc::AskAnswer, CallError>>,
     },
 
+    // ── Kernel-hosted kaish REPL (Ctrl+Z) ────────────────────────────────
+    ReplAttach {
+        context_id: ContextId,
+        client_label: String,
+        reply: oneshot::Sender<Result<crate::rpc::ReplSnapshot, CallError>>,
+    },
+    ReplExec {
+        repl_id: u64,
+        code: String,
+        reply: oneshot::Sender<Result<crate::rpc::ReplExecReply, CallError>>,
+    },
+    ReplInterrupt {
+        repl_id: u64,
+        reply: oneshot::Sender<Result<bool, CallError>>,
+    },
+    ReplReset {
+        repl_id: u64,
+        reply: oneshot::Sender<Result<crate::rpc::ReplSnapshot, CallError>>,
+    },
+
     // ── Shell Variables ──────────────────────────────────────────────────
     GetShellVar {
         name: String,
@@ -712,6 +732,10 @@ impl RpcCommand {
             Self::GetAsk { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::DecideAsk { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::EscalateAsk { reply, .. } => { let _ = reply.send(Err(err)); }
+            Self::ReplAttach { reply, .. } => { let _ = reply.send(Err(err)); }
+            Self::ReplExec { reply, .. } => { let _ = reply.send(Err(err)); }
+            Self::ReplInterrupt { reply, .. } => { let _ = reply.send(Err(err)); }
+            Self::ReplReset { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::GetShellVar { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::SetShellVar { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ListShellVars { reply, .. } => { let _ = reply.send(Err(err)); }
@@ -1400,6 +1424,36 @@ impl ActorHandle {
     #[tracing::instrument(skip(self))]
     pub async fn escalate_ask(&self, request_id: String, to: Option<kaijutsu_types::PrincipalId>) -> Result<crate::rpc::AskAnswer, CallError> {
         self.send(|reply| RpcCommand::EscalateAsk { request_id, to, reply }).await
+    }
+
+    // ── Kernel-hosted kaish REPL (Ctrl+Z) ──
+
+    #[tracing::instrument(skip(self))]
+    pub async fn repl_attach(
+        &self,
+        context_id: ContextId,
+        client_label: String,
+    ) -> Result<crate::rpc::ReplSnapshot, CallError> {
+        self.send(|reply| RpcCommand::ReplAttach { context_id, client_label, reply }).await
+    }
+
+    #[tracing::instrument(skip(self, code))]
+    pub async fn repl_exec(
+        &self,
+        repl_id: u64,
+        code: String,
+    ) -> Result<crate::rpc::ReplExecReply, CallError> {
+        self.send(|reply| RpcCommand::ReplExec { repl_id, code, reply }).await
+    }
+
+    #[tracing::instrument(skip(self))]
+    pub async fn repl_interrupt(&self, repl_id: u64) -> Result<bool, CallError> {
+        self.send(|reply| RpcCommand::ReplInterrupt { repl_id, reply }).await
+    }
+
+    #[tracing::instrument(skip(self))]
+    pub async fn repl_reset(&self, repl_id: u64) -> Result<crate::rpc::ReplSnapshot, CallError> {
+        self.send(|reply| RpcCommand::ReplReset { repl_id, reply }).await
     }
 
     #[tracing::instrument(skip(self))]
@@ -3498,6 +3552,25 @@ async fn dispatch_kernel_command(
         }
         RpcCommand::EscalateAsk { request_id, to, reply } => {
             dispatch!(kernel, reply, close_tx, k, k.escalate_ask(&request_id, to));
+        }
+        RpcCommand::ReplAttach { context_id, client_label, reply } => {
+            dispatch!(kernel, reply, close_tx, k, k.repl_attach(context_id, &client_label));
+        }
+        RpcCommand::ReplExec { repl_id, code, reply } => {
+            dispatch_deadline!(
+                kernel,
+                reply,
+                close_tx,
+                k,
+                std::time::Duration::from_secs(600),
+                k.repl_exec(repl_id, &code)
+            );
+        }
+        RpcCommand::ReplInterrupt { repl_id, reply } => {
+            dispatch!(kernel, reply, close_tx, k, k.repl_interrupt(repl_id));
+        }
+        RpcCommand::ReplReset { repl_id, reply } => {
+            dispatch!(kernel, reply, close_tx, k, k.repl_reset(repl_id));
         }
         RpcCommand::GetKjCommandCatalog { context_id, reply } => {
             dispatch!(kernel, reply, close_tx, k, k.get_kj_command_catalog(context_id));

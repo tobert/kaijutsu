@@ -2874,6 +2874,7 @@ impl KjDispatcher {
         self.archived_in_router(std::iter::once(predecessor));
         self.delete_persisted_attachments(commit.shadows.iter().copied().chain(std::iter::once(predecessor)));
         self.attach_from_rows(successor, None);
+        self.kernel().repls().rebind_context(predecessor, successor);
         let label_error = label.and_then(|label| {
             let mut drift = self.drift_router().write();
             drift.rename(successor, Some(label)).err().map(|e| e.to_string())

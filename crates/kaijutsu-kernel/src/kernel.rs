@@ -135,6 +135,8 @@ pub struct Kernel {
     ledger_flows: SharedLedgerFlowBus,
     /// Durable shell receipts and context-owned kaish jobs.
     shell_operations: Arc<crate::shell_operations::ShellOperationRegistry>,
+    /// Persistent kernel-hosted kaish REPL sessions (`Ctrl+Z`).
+    repls: crate::repl::ReplManager,
     /// Durable rc results and live owners of post-execution write faults.
     rc_settlements: crate::rc::settlement::RcSettlements,
     turn_state: Arc<crate::runtime::turn_state::TurnState>,
@@ -363,6 +365,7 @@ impl Kernel {
                 operations.recover_result_reviews().expect("recover interrupted result reviews");
                 Arc::new(operations)
             },
+            repls: crate::repl::ReplManager::new(),
             rc_settlements,
             turn_state: Arc::new(crate::runtime::turn_state::TurnState::default()),
             held_asks: Default::default(),
@@ -961,6 +964,10 @@ impl Kernel {
 
     pub fn shell_operations(&self) -> &Arc<crate::shell_operations::ShellOperationRegistry> {
         &self.shell_operations
+    }
+
+    pub fn repls(&self) -> &crate::repl::ReplManager {
+        &self.repls
     }
 
     pub fn context_job_manager(&self, context_id: ContextId) -> Arc<kaish_kernel::scheduler::JobManager> {
@@ -2167,6 +2174,15 @@ impl Kernel {
         let (id, state) = self.editor_open_list(paths, opener).await?;
         self.signal_open_editor(id, &state, submitter).await;
         Ok((id, state))
+    }
+
+    /// Return the submitter's most recent open editor session (id and path), if any.
+    pub fn most_recent_editor(
+        &self,
+        submitter: kaijutsu_types::PrincipalId,
+    ) -> Option<(crate::editor::EditorSessionId, String)> {
+        let sessions = self.editor_sessions.lock();
+        sessions.0.latest_session_for(submitter)
     }
 
     /// Re-foreground the submitter's most recent editor session (or any session if headless).

@@ -46,6 +46,7 @@ pub mod order_repair;
 pub mod roster;
 pub mod roster_sources;
 pub mod rc;
+pub mod repl;
 pub mod runtime;
 pub mod secret_source;
 pub mod seed_presets;

@@ -1576,6 +1576,59 @@ impl KernelHandle {
     }
 
     // =========================================================================
+    // Kernel-hosted kaish REPL sessions (Ctrl+Z)
+    // =========================================================================
+
+    #[tracing::instrument(skip(self), name = "rpc_client.repl_attach")]
+    pub async fn repl_attach(
+        &self,
+        context_id: ContextId,
+        client_label: &str,
+    ) -> Result<ReplSnapshot, RpcError> {
+        let mut request = self.kernel.repl_attach_request();
+        request.get().set_context_id(context_id.as_bytes());
+        request.get().set_client_label(client_label);
+        set_trace(request.get().init_trace());
+        let response = request.send().promise.await?;
+        read_repl_snapshot(response.get()?.get_snapshot()?)
+    }
+
+    #[tracing::instrument(skip(self, code), name = "rpc_client.repl_exec")]
+    pub async fn repl_exec(&self, repl_id: u64, code: &str) -> Result<ReplExecReply, RpcError> {
+        let mut request = self.kernel.repl_exec_request();
+        request.get().set_repl_id(repl_id);
+        request.get().set_code(code);
+        set_trace(request.get().init_trace());
+        let response = request.send().promise.await?;
+        let r = response.get()?.get_reply()?;
+        Ok(ReplExecReply {
+            entry: read_repl_entry(r.get_entry()?)?,
+            cwd: r.get_cwd()?.to_str()?.to_owned(),
+            jobs: read_repl_jobs(r.get_jobs()?)?,
+            resume_client: r.get_resume_client(),
+            host_suspend: r.get_host_suspend(),
+        })
+    }
+
+    #[tracing::instrument(skip(self), name = "rpc_client.repl_interrupt")]
+    pub async fn repl_interrupt(&self, repl_id: u64) -> Result<bool, RpcError> {
+        let mut request = self.kernel.repl_interrupt_request();
+        request.get().set_repl_id(repl_id);
+        set_trace(request.get().init_trace());
+        let response = request.send().promise.await?;
+        Ok(response.get()?.get_interrupted())
+    }
+
+    #[tracing::instrument(skip(self), name = "rpc_client.repl_reset")]
+    pub async fn repl_reset(&self, repl_id: u64) -> Result<ReplSnapshot, RpcError> {
+        let mut request = self.kernel.repl_reset_request();
+        request.get().set_repl_id(repl_id);
+        set_trace(request.get().init_trace());
+        let response = request.send().promise.await?;
+        read_repl_snapshot(response.get()?.get_snapshot()?)
+    }
+
+    // =========================================================================
     // Timeline / Fork operations
     // =========================================================================
 
@@ -3997,6 +4050,116 @@ pub struct StagedDriftInfo {
     pub source_model: String,
     pub drift_kind: DriftKind,
     pub created_at: u64,
+}
+
+/// Which kind of job a [`ReplJobInfo`] row represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplJobKind {
+    Client,
+    Kaish,
+    Editor,
+}
+
+/// One row in a kernel REPL's unified job table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplJobInfo {
+    pub id: u64,
+    pub kind: ReplJobKind,
+    pub status: String,
+    pub command: String,
+    pub current: bool,
+}
+
+/// One executed command and its captured output in a kernel REPL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplEntry {
+    pub id: u64,
+    pub command: String,
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    pub elapsed_ms: u64,
+    pub data_json: Option<String>,
+}
+
+/// Full snapshot returned by `repl_attach` or `repl_reset`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplSnapshot {
+    pub repl_id: u64,
+    pub context_id: ContextId,
+    pub cwd: String,
+    pub last_exit_code: i32,
+    pub entries: Vec<ReplEntry>,
+    pub history: Vec<String>,
+    pub jobs: Vec<ReplJobInfo>,
+}
+
+/// Result of executing one kaish statement in a kernel REPL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplExecReply {
+    pub entry: ReplEntry,
+    pub cwd: String,
+    pub jobs: Vec<ReplJobInfo>,
+    pub resume_client: bool,
+    pub host_suspend: bool,
+}
+
+fn read_repl_entry(r: crate::kaijutsu_capnp::repl_entry::Reader<'_>) -> Result<ReplEntry, RpcError> {
+    let data = r.get_data_json()?.to_str()?;
+    Ok(ReplEntry {
+        id: r.get_id(),
+        command: r.get_command()?.to_str()?.to_owned(),
+        stdout: r.get_stdout()?.to_str()?.to_owned(),
+        stderr: r.get_stderr()?.to_str()?.to_owned(),
+        exit_code: r.get_exit_code(),
+        elapsed_ms: r.get_elapsed_ms(),
+        data_json: if data.is_empty() { None } else { Some(data.to_owned()) },
+    })
+}
+
+fn read_repl_jobs(
+    list: capnp::struct_list::Reader<'_, crate::kaijutsu_capnp::repl_job_info::Owned>,
+) -> Result<Vec<ReplJobInfo>, RpcError> {
+    let mut out = Vec::with_capacity(list.len() as usize);
+    for r in list.iter() {
+        let kind = match r.get_kind()? {
+            crate::kaijutsu_capnp::ReplJobKind::Client => ReplJobKind::Client,
+            crate::kaijutsu_capnp::ReplJobKind::Kaish => ReplJobKind::Kaish,
+            crate::kaijutsu_capnp::ReplJobKind::Editor => ReplJobKind::Editor,
+        };
+        out.push(ReplJobInfo {
+            id: r.get_id(),
+            kind,
+            status: r.get_status()?.to_str()?.to_owned(),
+            command: r.get_command()?.to_str()?.to_owned(),
+            current: r.get_current(),
+        });
+    }
+    Ok(out)
+}
+
+fn read_repl_snapshot(
+    r: crate::kaijutsu_capnp::repl_snapshot::Reader<'_>,
+) -> Result<ReplSnapshot, RpcError> {
+    let context_id = ContextId::try_from_slice(r.get_context_id()?)
+        .ok_or_else(|| RpcError::ServerError("invalid context_id in ReplSnapshot".into()))?;
+    let mut entries = Vec::new();
+    for e in r.get_entries()?.iter() {
+        entries.push(read_repl_entry(e)?);
+    }
+    let mut history = Vec::new();
+    for h in r.get_history()?.iter() {
+        history.push(h?.to_str()?.to_owned());
+    }
+    Ok(ReplSnapshot {
+        repl_id: r.get_repl_id(),
+        context_id,
+        cwd: r.get_cwd()?.to_str()?.to_owned(),
+        last_exit_code: r.get_last_exit_code(),
+        entries,
+        history,
+        jobs: read_repl_jobs(r.get_jobs()?)?,
+    })
 }
 
 /// Shell variable value (mirrors kaish `ast::Value`).

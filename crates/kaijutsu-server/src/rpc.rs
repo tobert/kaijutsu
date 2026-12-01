@@ -3643,6 +3643,143 @@ impl kernel::Server for KernelImpl {
         Promise::ok(())
     }
 
+    fn repl_attach(
+        self: Rc<Self>,
+        params: kernel::ReplAttachParams,
+        mut results: kernel::ReplAttachResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let trace_span = extract_rpc_trace(p.get_trace(), "repl_attach");
+        let context_id = pry!(
+            ContextId::try_from_slice(pry!(p.get_context_id()))
+                .ok_or_else(|| capnp::Error::failed("invalid context ID".into()))
+        );
+        pry!(require_context_exists(&self.kernel, context_id));
+        let client_label = pry!(pry!(p.get_client_label()).to_str()).to_owned();
+        let client_label = if client_label.is_empty() { None } else { Some(client_label) };
+        let (principal, session_id) = {
+            let conn = self.connection.borrow();
+            (conn.principal, conn.session_id)
+        };
+        let kernel = self.kernel.clone();
+        Promise::from_future(
+            async move {
+                let semantic_index = kernel.kj_dispatcher.semantic_index();
+                let block_source = Arc::new(BlockStoreSource(kernel.documents.clone()));
+                let repl = kernel
+                    .kernel
+                    .repls()
+                    .get_or_create(
+                        &kernel.kj_dispatcher,
+                        context_id,
+                        principal,
+                        session_id,
+                        client_label,
+                        semantic_index,
+                        block_source,
+                    )
+                    .await
+                    .map_err(|e| capnp::Error::failed(format!("repl_attach: {e:#}")))?;
+                let snap = repl.snapshot(&kernel.kernel).await;
+                write_repl_snapshot(results.get().init_snapshot(), &snap);
+                Ok(())
+            }
+            .instrument(trace_span),
+        )
+    }
+
+    fn repl_exec(
+        self: Rc<Self>,
+        params: kernel::ReplExecParams,
+        mut results: kernel::ReplExecResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let trace_span = extract_rpc_trace(p.get_trace(), "repl_exec");
+        let repl_id = kaijutsu_kernel::repl::ReplId(p.get_repl_id());
+        let code = pry!(pry!(p.get_code()).to_str()).to_owned();
+        let principal = self.connection.borrow().principal;
+        let kernel = self.kernel.clone();
+        Promise::from_future(
+            async move {
+                let repl = kernel
+                    .kernel
+                    .repls()
+                    .get(repl_id)
+                    .ok_or_else(|| capnp::Error::failed(format!("repl {repl_id} not found")))?;
+                if repl.principal() != principal {
+                    return Err(capnp::Error::failed(format!("repl {repl_id} belongs to another principal")));
+                }
+                let reply = repl.execute(&kernel.kernel, &code).await;
+                let mut b = results.get().init_reply();
+                write_repl_entry(b.reborrow().init_entry(), &reply.entry);
+                b.set_cwd(&reply.cwd);
+                write_repl_jobs(b.reborrow().init_jobs(reply.jobs.len() as u32), &reply.jobs);
+                b.set_resume_client(reply.resume_client);
+                b.set_host_suspend(reply.host_suspend);
+                Ok(())
+            }
+            .instrument(trace_span),
+        )
+    }
+
+    fn repl_interrupt(
+        self: Rc<Self>,
+        params: kernel::ReplInterruptParams,
+        mut results: kernel::ReplInterruptResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let _span = extract_rpc_trace(p.get_trace(), "repl_interrupt").entered();
+        let repl_id = kaijutsu_kernel::repl::ReplId(p.get_repl_id());
+        let principal = self.connection.borrow().principal;
+        let interrupted = self
+            .kernel
+            .kernel
+            .repls()
+            .get(repl_id)
+            .filter(|r| r.principal() == principal)
+            .is_some_and(|r| r.interrupt());
+        results.get().set_interrupted(interrupted);
+        Promise::ok(())
+    }
+
+    fn repl_reset(
+        self: Rc<Self>,
+        params: kernel::ReplResetParams,
+        mut results: kernel::ReplResetResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let trace_span = extract_rpc_trace(p.get_trace(), "repl_reset");
+        let repl_id = kaijutsu_kernel::repl::ReplId(p.get_repl_id());
+        let (principal, session_id) = {
+            let conn = self.connection.borrow();
+            (conn.principal, conn.session_id)
+        };
+        let kernel = self.kernel.clone();
+        Promise::from_future(
+            async move {
+                let semantic_index = kernel.kj_dispatcher.semantic_index();
+                let block_source = Arc::new(BlockStoreSource(kernel.documents.clone()));
+                let fresh = kernel
+                    .kernel
+                    .repls()
+                    .reset(
+                        &kernel.kj_dispatcher,
+                        repl_id,
+                        principal,
+                        session_id,
+                        semantic_index,
+                        block_source,
+                    )
+                    .await
+                    .map_err(|e| capnp::Error::failed(format!("repl_reset: {e:#}")))?;
+                let snap = fresh.snapshot(&kernel.kernel).await;
+                write_repl_snapshot(results.get().init_snapshot(), &snap);
+                Ok(())
+            }
+            .instrument(trace_span),
+        )
+    }
+
     fn declare_context_mcp_servers(
         self: Rc<Self>,
         params: kernel::DeclareContextMcpServersParams,
@@ -6169,6 +6306,62 @@ pub(crate) fn build_output_data(
             Err(e) => log::error!("build_output_data: rich_json serialize failed: {e}"),
         }
     }
+}
+
+fn write_repl_entry(
+    mut b: crate::kaijutsu_capnp::repl_entry::Builder<'_>,
+    entry: &kaijutsu_kernel::repl::ReplEntry,
+) {
+    b.set_id(entry.id);
+    b.set_command(&entry.command);
+    b.set_stdout(&entry.stdout);
+    b.set_stderr(&entry.stderr);
+    b.set_exit_code(entry.exit_code);
+    b.set_elapsed_ms(entry.elapsed_ms);
+    if let Some(ref data) = entry.data_json {
+        b.set_data_json(data);
+    }
+}
+
+fn write_repl_jobs(
+    mut list: capnp::struct_list::Builder<'_, crate::kaijutsu_capnp::repl_job_info::Owned>,
+    jobs: &[kaijutsu_kernel::repl::ReplJobInfo],
+) {
+    for (i, job) in jobs.iter().enumerate() {
+        let mut b = list.reborrow().get(i as u32);
+        b.set_id(job.id);
+        b.set_kind(match job.kind {
+            kaijutsu_kernel::repl::ReplJobKind::Client => crate::kaijutsu_capnp::ReplJobKind::Client,
+            kaijutsu_kernel::repl::ReplJobKind::Kaish => crate::kaijutsu_capnp::ReplJobKind::Kaish,
+            kaijutsu_kernel::repl::ReplJobKind::Editor => crate::kaijutsu_capnp::ReplJobKind::Editor,
+        });
+        b.set_status(&job.status);
+        b.set_command(&job.command);
+        b.set_current(job.current);
+    }
+}
+
+fn write_repl_snapshot(
+    mut b: crate::kaijutsu_capnp::repl_snapshot::Builder<'_>,
+    snap: &kaijutsu_kernel::repl::ReplSnapshot,
+) {
+    b.set_repl_id(snap.repl_id.as_u64());
+    b.set_context_id(snap.context_id.as_bytes());
+    b.set_cwd(&snap.cwd);
+    b.set_last_exit_code(snap.last_exit_code);
+    {
+        let mut entries = b.reborrow().init_entries(snap.entries.len() as u32);
+        for (i, entry) in snap.entries.iter().enumerate() {
+            write_repl_entry(entries.reborrow().get(i as u32), entry);
+        }
+    }
+    {
+        let mut hist = b.reborrow().init_history(snap.history.len() as u32);
+        for (i, line) in snap.history.iter().enumerate() {
+            hist.set(i as u32, line);
+        }
+    }
+    write_repl_jobs(b.reborrow().init_jobs(snap.jobs.len() as u32), &snap.jobs);
 }
 
 #[cfg(test)]
