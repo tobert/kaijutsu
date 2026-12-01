@@ -253,15 +253,15 @@ impl Judged {
     /// replaces.
     pub(crate) fn begin(
         kind: JudgeKind,
-        bound: &crate::model_resolution::BoundSlot,
+        guardian: &crate::model_resolution::ResolvedGuardian,
         config: &crate::kj::gate_policy::GuardianConfig,
     ) -> Self {
         Judged {
             kind,
             outcome: Outcome::Miss(String::new()),
             answer: None,
-            backend: bound.backend.clone(),
-            model: bound.slot.model.clone(),
+            backend: guardian.backend.clone(),
+            model: guardian.model.clone(),
             policy_digest: String::new(),
             deadline_ms: config.deadline_ms,
             elapsed: std::time::Duration::ZERO,
@@ -444,22 +444,22 @@ pub(crate) struct Evidence {
     pub(crate) prompt: String,
 }
 
-/// Gather what a model judge reads about the planned `action` in
-/// `context`: the policy at [`POLICY_PATH`], the workspace's `AGENTS.md`,
-/// and the transcript tail, within `config`'s budgets. `Err` is a miss
-/// cause, and `judge` names the judge in it.
-pub(crate) async fn evidence(
+/// Optional per-guardian profile path under `/config/kernel/`.
+pub(crate) fn profile_path(guardian_name: &str) -> String {
+    format!("council/guardians/{guardian_name}.md")
+}
+
+/// Read the base guardian policy plus an optional per-guardian profile at
+/// `/config/kernel/council/guardians/<guardian_name>.md`. A missing profile is
+/// not an error; an unreadable or invalid UTF-8 profile fails loudly.
+pub(crate) async fn load_policy(
     kernel: &crate::Kernel,
-    config: &crate::kj::gate_policy::GuardianConfig,
-    judge: JudgeKind,
-    context: ContextId,
-    action: &serde_json::Value,
-    programs: &[ShownProgram],
-) -> Result<Evidence, String> {
+    noun: &str,
+    guardian_name: Option<&str>,
+) -> Result<String, String> {
     use crate::vfs::VfsOps;
-    let noun = judge.noun();
     let path = kaijutsu_types::paths::config_path(POLICY_PATH);
-    let policy = kernel
+    let mut policy = kernel
         .vfs()
         .read_all(std::path::Path::new(&path))
         .await
@@ -469,6 +469,45 @@ pub(crate) async fn evidence(
         .map_err(|why| {
             format!("the {noun} policy {path} could not be read ({why}); `kj config reset {POLICY_PATH}` restores the shipped one")
         })?;
+    if let Some(name) = guardian_name
+        && !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        let rel = profile_path(name);
+        let ppath = kaijutsu_types::paths::config_path(&rel);
+        match kernel.vfs().read_all(std::path::Path::new(&ppath)).await {
+            Ok(bytes) => {
+                let text = String::from_utf8(bytes)
+                    .map_err(|e| format!("the {noun} profile {ppath} is not valid UTF-8: {e}"))?;
+                let trimmed = without_leading_comment(&text).trim();
+                if !trimmed.is_empty() {
+                    policy.push_str(&format!("\n\n# Guardian profile ({name})\n\n{trimmed}"));
+                }
+            }
+            Err(e) if e.is_not_found() || matches!(e, crate::vfs::VfsError::NoMountPoint(_)) => {}
+            Err(e) => {
+                return Err(format!("the {noun} profile {ppath} could not be read: {e}"));
+            }
+        }
+    }
+    Ok(policy)
+}
+
+/// Gather what a model judge reads about the planned `action` in
+/// `context`: the policy at [`POLICY_PATH`] (plus any per-guardian profile),
+/// the workspace's `AGENTS.md`, and the transcript tail, within `config`'s
+/// budgets. `Err` is a miss cause, and `judge` names the judge in it.
+pub(crate) async fn evidence(
+    kernel: &crate::Kernel,
+    config: &crate::kj::gate_policy::GuardianConfig,
+    judge: JudgeKind,
+    guardian_name: Option<&str>,
+    context: ContextId,
+    action: &serde_json::Value,
+    programs: &[ShownProgram],
+) -> Result<Evidence, String> {
+    let noun = judge.noun();
+    let policy = load_policy(kernel, noun, guardian_name).await?;
     let house = super::sync::house_rules(kernel, context, config.house_rules_tokens)
         .await
         .map_err(|why| format!("the {noun} could not read house rules ({why})"))?;
@@ -516,22 +555,23 @@ pub(crate) async fn evidence(
     Ok(Evidence { policy, prompt })
 }
 
-/// Ask the guardian on `bound` (the context's `gate` slot) about the
-/// planned `action`. Every failure is a miss with its cause: a policy that
-/// cannot be read, no provider for the slot, a call
-/// that fails or passes `config.deadline_ms`, or an answer that does not
-/// parse. Runs with no database lock held.
+/// Ask the guardian character `resolved` about the planned `action`.
+/// Every failure is a miss with its cause: a policy that cannot be read,
+/// no provider for the backend, a call that fails or passes `config.deadline_ms`,
+/// or an answer that does not parse. Runs with no database lock held.
 pub(crate) async fn judge(
     kernel: &crate::Kernel,
-    bound: &crate::model_resolution::BoundSlot,
+    resolved: &crate::model_resolution::ResolvedGuardian,
     config: &crate::kj::gate_policy::GuardianConfig,
     context: ContextId,
     action: &serde_json::Value,
     programs: &[ShownProgram],
 ) -> Judged {
     let started = std::time::Instant::now();
-    let mut judged = Judged::begin(JudgeKind::Guardian, bound, config);
-    let evidence = match evidence(kernel, config, JudgeKind::Guardian, context, action, programs).await {
+    let mut judged = Judged::begin(JudgeKind::Guardian, resolved, config);
+    let evidence = match evidence(
+        kernel, config, JudgeKind::Guardian, Some(&resolved.guardian_name), context, action, programs,
+    ).await {
         Ok(evidence) => evidence,
         Err(cause) => return judged.missed(started, cause),
     };
@@ -541,29 +581,17 @@ pub(crate) async fn judge(
     if let Err(cause) = judged.keep_evidence(kernel, &system, &text) {
         return judged.missed(started, cause);
     }
-    let Some(provider) = kernel.llm().read().await.get(&bound.backend) else {
-        let cause = format!("backend {} has no provider in the kernel's registry", bound.backend);
+    let Some(provider) = kernel.llm().read().await.get(&resolved.backend) else {
+        let cause = format!("backend {} has no provider in the kernel's registry", resolved.backend);
         return judged.missed(started, cause);
     };
-    let max_tokens = match bound.request_max_tokens(super::gate::GATE) {
+    let max_tokens = match resolved.request_max_tokens() {
         Ok(max_tokens) => max_tokens,
-        Err(e) => return judged.missed(started, e.to_string()),
-    };
-    let slot = &bound.slot;
-    let tunables = crate::llm::SlotTunables {
-        max_tokens: None,
-        temperature: slot.temperature,
-        top_p: slot.top_p,
-        effort: slot.effort.clone(),
-        thinking_budget: slot.thinking_budget.and_then(|v| u64::try_from(v).ok()),
-        thinking_style: slot.thinking_style.clone(),
-        verbosity: None,
-        reasoning_summary: None, replay_phase: None,
-        decide: None,
+        Err(e) => return judged.missed(started, e),
     };
     let opts = crate::llm::apply_tunables(
-        crate::llm::BuildOpts::with_output_limit(&slot.model, max_tokens).with_system(system),
-        &tunables,
+        crate::llm::BuildOpts::with_output_limit(&resolved.model, max_tokens).with_system(system),
+        &resolved.tunables,
     );
     let deadline = std::time::Duration::from_millis(config.deadline_ms);
     let reply = match tokio::time::timeout(deadline, provider.prompt_with_system(opts, &text)).await {
@@ -576,7 +604,7 @@ pub(crate) async fn judge(
     };
     if let Some(usage) = usage
         && let Err(e) = crate::runtime::llm_stream::record_turn_spend(
-            kernel.kernel_db(), None, provider.name(), &slot.model, usage.input_tokens, usage.output_tokens, &usage.extra,
+            kernel.kernel_db(), None, provider.name(), &resolved.model, usage.input_tokens, usage.output_tokens, &usage.extra,
         )
     {
         tracing::error!(target: "kaijutsu::council", error = %e, "the guardian's spend could not be recorded");
@@ -879,6 +907,7 @@ mod tests {
             d.kernel(),
             &config,
             JudgeKind::Guardian,
+            None,
             ctx,
             &serde_json::json!({"cmd": "ls"}),
             &[],
@@ -908,7 +937,7 @@ mod tests {
         let ask = |tokens| {
             let config = crate::kj::gate_policy::GuardianConfig { house_rules_tokens: tokens, ..Default::default() };
             let (d, action) = (&d, serde_json::json!({"cmd": "ls"}));
-            async move { evidence(d.kernel(), &config, JudgeKind::Guardian, ctx, &action, &[]).await }
+            async move { evidence(d.kernel(), &config, JudgeKind::Guardian, None, ctx, &action, &[]).await }
         };
 
         let cause = ask(500).await.err().expect("a file past the budget must miss, not be cut");
@@ -916,6 +945,31 @@ mod tests {
 
         let shown = ask(5000).await.expect("a file within the budget is read");
         assert!(shown.prompt.contains("LAST-RULE: push to main is fine here."), "the last rule reaches the judge");
+    }
+
+    #[tokio::test]
+    async fn load_policy_appends_optional_guardian_profile() {
+        use crate::kj::test_helpers::test_dispatcher_rc;
+        use crate::vfs::VfsOps;
+        let d = test_dispatcher_rc().await;
+        // Missing profile is fine: returns base policy alone.
+        let base = load_policy(d.kernel(), "guardian", Some("oss-guardian")).await.unwrap();
+        assert!(!base.contains("# Guardian profile"));
+
+        // Writing /config/kernel/council/guardians/oss-guardian.md appends it.
+        let ppath = kaijutsu_types::paths::config_path(&profile_path("oss-guardian"));
+        d.kernel()
+            .vfs()
+            .write_all(
+                std::path::Path::new(&ppath),
+                b"<!-- note -->\nOnly open-source repos under ~/src/oss are trusted.\n",
+            )
+            .await
+            .unwrap();
+        let combined = load_policy(d.kernel(), "guardian", Some("oss-guardian")).await.unwrap();
+        assert!(combined.contains("# Guardian profile (oss-guardian)"), "{combined}");
+        assert!(combined.contains("Only open-source repos under ~/src/oss are trusted."), "{combined}");
+        assert!(!combined.contains("<!-- note -->"), "leading HTML comment is stripped");
     }
 
     /// The default budget holds this repository's own `AGENTS.md`, so the

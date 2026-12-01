@@ -28,13 +28,12 @@ pub const AUDIO: &str = "audio";
 pub const VIDEO: &str = "video";
 
 /// The roles a character's slots may hold: `distill` (a cheaper model for
-/// `kj fork --compact` and `kj drift pull|merge`), `gate` (the council
-/// server that judges the gate), and `image` / `audio` / `video` (the models
-/// that read media for the character). The character's chat model is its one
-/// model (`character_models`), not a slot.
+/// `kj fork --compact` and `kj drift pull|merge`), and `image` / `audio` /
+/// `video` (the models that read media for the character). The character's
+/// chat model (or a guardian character's judging model) is its one model
+/// (`character_models`), not a slot.
 pub const CHARACTER_SLOT_ROLES: &[&str] = &[
     DISTILL,
-    crate::council::gate::GATE,
     IMAGE,
     AUDIO,
     VIDEO,
@@ -55,6 +54,14 @@ pub fn refuse_character_slot_role(role: &str, character: &str) -> Result<(), Str
     if CHARACTER_SLOT_ROLES.contains(&role) {
         return Ok(());
     }
+    if role == crate::council::gate::GATE {
+        return Err(format!(
+            "a character holds no `gate` slot: bind a guardian character with \
+             `kj character set {character} --guardian <guardian>` or \
+             `kj context set <ctx> --guardian <guardian>` (create a guardian with \
+             `kj character create <name> --rc guardian --model <backend>/<model>`)"
+        ));
+    }
     if role == crate::council::shadow::JUDGE {
         return Err(
             "a character holds no `judge` slot: the judge is a character, `judge` on a shipped host. \
@@ -65,7 +72,7 @@ pub fn refuse_character_slot_role(role: &str, character: &str) -> Result<(), Str
     }
     Err(format!(
         "a character has one model; `kj character model set {character} <backend>/<model>`. \
-         A character's slots are `distill`, `gate`, `image`, `audio`, and `video`, not `{role}`"
+         A character's slots are `distill`, `image`, `audio`, and `video`, not `{role}`"
     ))
 }
 
@@ -485,4 +492,252 @@ pub fn turn_media_slots(db: &KernelDb, context_id: ContextId) -> KernelDbResult<
         audio: media_target(AUDIO)?,
         video: media_target(VIDEO)?,
     })
+}
+
+/// Where a context's guardian binding came from (most specific wins:
+/// context -> performer -> nearest senpai ancestor -> gate.toml).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuardianSource {
+    /// Bound directly on the context (`contexts.guardian_id`).
+    Context,
+    /// Inherited from the context's performer (`characters.guardian_id`).
+    Performer(String),
+    /// Inherited from a senpai context (`contexts.guardian_id` along `senpai_ctx`).
+    Senpai(String),
+    /// Declared in `gate.toml` (`[guardian]`, `[rc.<dir>.guardian]`, `[root.guardian]`, or `[character.<name>.guardian]`).
+    GateConfig(String),
+}
+
+impl std::fmt::Display for GuardianSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Context => f.write_str("context"),
+            Self::Performer(name) => write!(f, "performer ({name})"),
+            Self::Senpai(label) => write!(f, "senpai ({label})"),
+            Self::GateConfig(section) => write!(f, "gate.toml {section}"),
+        }
+    }
+}
+
+/// A live guardian character resolved to its current backend, model, and tunables.
+/// Read live on every gate decision so changes to the guardian's model or binding
+/// take effect immediately without context rotation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedGuardian {
+    pub guardian_id: kaijutsu_types::PrincipalId,
+    pub guardian_name: String,
+    pub source: GuardianSource,
+    pub backend: String,
+    pub backend_kind: BackendKind,
+    pub backend_url: Option<String>,
+    pub model: String,
+    pub max_tokens: Option<u64>,
+    pub tunables: SlotTunables,
+}
+
+impl ResolvedGuardian {
+    /// Maximum output tokens to send on a chat-guardian request.
+    /// Fails if the backend requires an output limit and neither the guardian's
+    /// model row nor its `backend_models` row sets `max_tokens`.
+    pub fn request_max_tokens(&self) -> Result<Option<u64>, String> {
+        match self.max_tokens {
+            Some(n) => Ok(Some(n)),
+            None if !self.backend_kind.requires_slot_output_limit() => Ok(None),
+            None => Err(format!(
+                "guardian `{}` model `{}/{}` has no max_tokens; set it with \
+                 `kj character model set {} {}/{} --max-tokens <n>`",
+                self.guardian_name, self.backend, self.model,
+                self.guardian_name, self.backend, self.model
+            )),
+        }
+    }
+}
+
+/// Result of resolving which guardian character judges a context.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GuardianLookup {
+    /// No guardian character is bound on the context, its performer, or its senpai chain.
+    None,
+    /// A live guardian character with a configured model.
+    Resolved(ResolvedGuardian),
+    /// A guardian character is bound, but cannot judge right now (retired, missing model, etc.).
+    Misconfigured {
+        guardian_name: String,
+        source: GuardianSource,
+        reason: String,
+    },
+}
+
+/// Resolve a guardian character by `guardian_id` to its live backend, model, and tunables.
+pub fn resolve_guardian_character(
+    db: &KernelDb,
+    guardian_id: kaijutsu_types::PrincipalId,
+    source: GuardianSource,
+) -> KernelDbResult<GuardianLookup> {
+    let Some(sheet) = db.get_character(guardian_id)? else {
+        return Ok(GuardianLookup::Misconfigured {
+            guardian_name: guardian_id.short(),
+            source,
+            reason: format!("guardian character {} does not exist", guardian_id.short()),
+        });
+    };
+    if sheet.retired_at.is_some() {
+        return Ok(GuardianLookup::Misconfigured {
+            guardian_name: sheet.name.clone(),
+            source,
+            reason: format!("guardian character `{}` is retired", sheet.name),
+        });
+    }
+    if sheet.root {
+        return Ok(GuardianLookup::Misconfigured {
+            guardian_name: sheet.name.clone(),
+            source,
+            reason: format!("guardian character `{}` is a root character and runs no model", sheet.name),
+        });
+    }
+    let Some(char_model) = db.get_character_model(guardian_id)? else {
+        return Ok(GuardianLookup::Misconfigured {
+            guardian_name: sheet.name.clone(),
+            source,
+            reason: format!(
+                "guardian character `{}` has no model; run `kj character model set {} <backend>/<model>`",
+                sheet.name, sheet.name
+            ),
+        });
+    };
+    let Some(backend) = db.get_backend(char_model.backend_id)? else {
+        return Ok(GuardianLookup::Misconfigured {
+            guardian_name: sheet.name.clone(),
+            source,
+            reason: format!(
+                "guardian character `{}` points at missing backend {}",
+                sheet.name, char_model.backend_id
+            ),
+        });
+    };
+    let backend_kind = match BackendKind::parse(&backend.kind) {
+        Ok(k) => k,
+        Err(e) => {
+            return Ok(GuardianLookup::Misconfigured {
+                guardian_name: sheet.name.clone(),
+                source,
+                reason: format!("guardian character `{}` backend `{}` has unknown kind: {e}", sheet.name, backend.name),
+            });
+        }
+    };
+    let model_row = db
+        .list_backend_models(char_model.backend_id)?
+        .into_iter()
+        .find(|m| m.model_id == char_model.model);
+    let defaults = model_row.as_ref().map(|m| &m.tunables);
+    let max_tokens = char_model.max_tokens.or_else(|| defaults.and_then(|d| d.max_tokens));
+    let temperature = char_model.temperature.or_else(|| defaults.and_then(|d| d.temperature));
+    let top_p = char_model.top_p.or_else(|| defaults.and_then(|d| d.top_p));
+    let effort = char_model.effort.clone().or_else(|| defaults.and_then(|d| d.effort.clone()));
+    let thinking_budget = char_model.thinking_budget.or_else(|| defaults.and_then(|d| d.thinking_budget));
+    let thinking_style = char_model.thinking_style.clone().or_else(|| defaults.and_then(|d| d.thinking_style.clone()));
+    Ok(GuardianLookup::Resolved(ResolvedGuardian {
+        guardian_id,
+        guardian_name: sheet.name,
+        source,
+        backend: backend.name,
+        backend_kind,
+        backend_url: backend.base_url,
+        model: char_model.model,
+        max_tokens: non_negative(max_tokens),
+        tunables: SlotTunables {
+            max_tokens: None,
+            temperature,
+            top_p,
+            effort,
+            thinking_budget: non_negative(thinking_budget),
+            thinking_style,
+            verbosity: char_model.verbosity,
+            reasoning_summary: char_model.reasoning_summary,
+            replay_phase: char_model.replay_phase,
+            decide: None,
+        },
+    }))
+}
+
+/// Resolve the guardian character for `context_id`, live:
+/// 1. Explicit `contexts.guardian_id` on `context_id`
+/// 2. Default `characters.guardian_id` on `context_id`'s performer
+/// 3. Nearest `contexts.guardian_id` climbing `contexts.senpai_ctx`
+pub fn resolve_guardian(db: &KernelDb, context_id: ContextId) -> KernelDbResult<GuardianLookup> {
+    resolve_guardian_with_config(db, context_id, None)
+}
+
+/// Like [`resolve_guardian`], with an optional `gate.toml` fallback
+/// `(guardian_character_name, section_header)` applied when no context,
+/// performer, or senpai binding is set.
+pub fn resolve_guardian_with_config(
+    db: &KernelDb,
+    context_id: ContextId,
+    config_fallback: Option<(&str, &str)>,
+) -> KernelDbResult<GuardianLookup> {
+    let Some(row) = db.get_context(context_id)? else {
+        return Ok(GuardianLookup::None);
+    };
+    if let Some(gid) = db.get_context_guardian(context_id)? {
+        return resolve_guardian_character(db, gid, GuardianSource::Context);
+    }
+    if let Some(performer_id) = row.performer
+        && let Some(gid) = db.get_character_guardian(performer_id)?
+    {
+        return resolve_guardian_character(db, gid, GuardianSource::Performer(db.name_for(performer_id)));
+    }
+    let mut visited = std::collections::HashSet::from([context_id]);
+    let mut cursor = row.senpai_ctx;
+    let mut self_matched_senpai: Option<(String, GuardianSource)> = None;
+    while let Some(senpai_id) = cursor {
+        if !visited.insert(senpai_id) || visited.len() > 64 {
+            break;
+        }
+        let Some(senpai_row) = db.get_context(senpai_id)? else { break };
+        if let Some(gid) = db.get_context_guardian(senpai_id)? {
+            let label = senpai_row.label.unwrap_or_else(|| senpai_id.short());
+            if row.performer != Some(gid) {
+                return resolve_guardian_character(db, gid, GuardianSource::Senpai(label));
+            }
+            if self_matched_senpai.is_none() {
+                self_matched_senpai = Some((db.name_for(gid), GuardianSource::Senpai(label)));
+            }
+        }
+        cursor = senpai_row.senpai_ctx;
+    }
+    if let Some((gname, section)) = config_fallback {
+        let source = GuardianSource::GateConfig(section.to_string());
+        let Some(sheet) = db.get_character_by_name(gname)? else {
+            return Ok(GuardianLookup::Misconfigured {
+                guardian_name: gname.to_string(),
+                source,
+                reason: format!(
+                    "no character named `{gname}` (named in gate.toml {section}); create it with \
+                     `kj character create {gname} --rc guardian --model <backend>/<model>`"
+                ),
+            });
+        };
+        if row.performer == Some(sheet.principal_id) {
+            return Ok(GuardianLookup::Misconfigured {
+                guardian_name: sheet.name.clone(),
+                source,
+                reason: format!(
+                    "guardian `{}` (from gate.toml {section}) is this context's own performer and cannot judge itself",
+                    sheet.name
+                ),
+            });
+        }
+        return resolve_guardian_character(db, sheet.principal_id, source);
+    }
+    if let Some((guardian_name, source)) = self_matched_senpai {
+        return Ok(GuardianLookup::Misconfigured {
+            guardian_name: guardian_name.clone(),
+            source: source.clone(),
+            reason: format!(
+                "inherited guardian `{guardian_name}` (from {source}) is this context's own performer and cannot judge itself"
+            ),
+        });
+    }
+    Ok(GuardianLookup::None)
 }

@@ -333,6 +333,27 @@ impl KernelDb {
             if let Some(board_id) = row.board_id {
                 db.set_context_board_id(successor, board_id)?;
             }
+            if let Some(guardian_id) = db.get_context_guardian(predecessor)?
+                && db.get_context_guardian(successor)?.is_none()
+            {
+                let successor_performer = db.get_context(successor)?.and_then(|r| r.performer);
+                match db.validate_guardian_target(guardian_id, successor_performer) {
+                    Ok(_) => {
+                        db.conn.execute(
+                            "UPDATE contexts SET guardian_id = ?1 WHERE context_id = ?2",
+                            params![blob_param(guardian_id.as_bytes()), blob_param(successor.as_bytes())],
+                        )?;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            predecessor = %predecessor.short(),
+                            successor = %successor.short(),
+                            error = %e,
+                            "rotation did not carry invalid guardian binding to successor"
+                        );
+                    }
+                }
+            }
             let archived = db.archive_with_shadows(predecessor)?;
             if !archived.context {
                 return Err(KernelDbError::Validation(format!(

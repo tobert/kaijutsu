@@ -92,6 +92,7 @@ rc              lifecycle scripts under /config/rc
 config          read or reset files under /config/kernel and /config/client
 system          kernel status and processes; quiesce and resume new turns
 council         build this context's council seats before its first gate decision
+gate            inspect gate guardians, validate gate.toml, and replay judge evidence
 mcp             external MCP servers: list, reload, restart
 hook            the broker's hook tables, edited directly
 policy          per-call limits for a registered tool instance

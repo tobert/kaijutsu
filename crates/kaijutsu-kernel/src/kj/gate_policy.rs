@@ -359,9 +359,17 @@ struct TierTable {
     uncovered: Option<UncoveredTier>,
     /// This section's council block, when it has one. `[global]` has none.
     council: Option<CouncilBlock>,
-    /// This section's guardian switch, `[<section>.guardian] enabled`, when
-    /// it has one. `[global]` has none.
-    guardian: Option<bool>,
+    /// This section's guardian block, `[<section>.guardian]`, when it has one.
+    /// `[global]` has none.
+    guardian: Option<GuardianBlock>,
+}
+
+/// One section's guardian block, `[<section>.guardian]`: opt-out/opt-in switch
+/// and/or default guardian character name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GuardianBlock {
+    enabled: Option<bool>,
+    character: Option<String>,
 }
 
 /// One section's council block, `[<section>.council]`: the keys it states.
@@ -404,6 +412,8 @@ pub(crate) struct GateConfig {
     council: Option<CouncilConfig>,
     /// `[guardian]`, or its defaults when the file has none.
     guardian: GuardianConfig,
+    /// Optional global default guardian character (`[guardian] character = "<name>"`).
+    guardian_character: Option<String>,
     judge: Option<JudgePolicy>,
     /// Treat pure fd-dup redirects (`2>&1`, `1>&2`) and output redirects to
     /// literal `/dev/null` as inert for `allow` shape checks. Defaults to `true`.
@@ -422,6 +432,7 @@ impl Default for GateConfig {
             root: None,
             council: None,
             guardian: GuardianConfig::default(),
+            guardian_character: None,
             judge: None,
             ignore_inert_redirects: true,
             nobody: Vec::new(),
@@ -556,21 +567,6 @@ struct CouncilToml {
     house_rules: bool,
     #[serde(default = "default_house_rules_tokens")]
     house_rules_tokens: i64,
-    /// Keys the seat context used. Parsed only to refuse them with the new
-    /// names.
-    #[serde(default)]
-    seat: Option<toml::Value>,
-    #[serde(default)]
-    seat_tokens: Option<toml::Value>,
-    /// The key `reviewer_contexts` replaced. Parsed only to refuse it with
-    /// the new name.
-    #[serde(default)]
-    voices: Option<toml::Value>,
-    mode: Option<String>,
-    #[serde(default)]
-    bump_limit: Option<i64>,
-    #[serde(default)]
-    escalate: Option<JudgeEscalateToml>,
     #[serde(default)]
     spec: Vec<CouncilSpecToml>,
     #[serde(default)]
@@ -651,15 +647,6 @@ struct CouncilThresholdToml {
     spec: String,
     allow_at: f64,
     mass_floor: f64,
-    // Read only to refuse with a message that says to delete them.
-    #[serde(default)]
-    weight_hash: Option<toml::Value>,
-    #[serde(default)]
-    engine: Option<toml::Value>,
-    #[serde(default)]
-    tokenizer_hash: Option<toml::Value>,
-    #[serde(default)]
-    template: Option<toml::Value>,
 }
 
 /// `[rc.<dir>.council]`, `[character.<name>.council]` or `[root.council]`.
@@ -679,6 +666,7 @@ struct CouncilSwitchToml {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GuardianToml {
+    character: Option<String>,
     deadline_ms: Option<i64>,
     transcript_tokens: Option<i64>,
     house_rules_tokens: Option<i64>,
@@ -690,7 +678,8 @@ struct GuardianToml {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GuardianSwitchToml {
-    enabled: bool,
+    enabled: Option<bool>,
+    character: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -710,10 +699,6 @@ struct GateToml {
     character: BTreeMap<String, TierToml>,
     #[serde(default)]
     root: Option<TierToml>,
-    /// The sections the kernel no longer reads. Parsed only to refuse them
-    /// with their replacements.
-    #[serde(default)]
-    context_type: Option<toml::Value>,
     council: Option<CouncilToml>,
     guardian: Option<GuardianToml>,
     judge: Option<JudgePolicyToml>,
@@ -777,26 +762,10 @@ pub(crate) fn no_config() -> GateConfigLoad {
 
 impl GateConfig {
     /// Parse a `gate.toml` body. Unknown sections and verdict words, and a
-    /// `kj` key that names no live verb, fail with the section and key
-    /// named. A `[context_type.<type>]` section fails naming its
-    /// replacements.
+    /// `kj` key that names no live verb, fail with the section and key named.
     pub(crate) fn parse(text: &str) -> Result<Self, GateConfigError> {
         let raw: GateToml =
             toml::from_str(text).map_err(|e| GateConfigError::Parse(e.to_string()))?;
-        if let Some(value) = &raw.context_type {
-            let name = value.as_table().and_then(|t| t.keys().next());
-            return Err(GateConfigError::Parse(match name {
-                Some(name) => format!(
-                    "[context_type.{name}]: the kernel no longer reads context_type sections; write \
-                     [rc.{name}] for every character whose rc directory is {name}, or \
-                     [character.<name>] for one character"
-                ),
-                None => "[context_type]: the kernel no longer reads context_type sections; write \
-                         [rc.<dir>] for every character whose rc directory is <dir>, or \
-                         [character.<name>] for one character"
-                    .to_string(),
-            }));
-        }
         if raw.global.council.is_some() {
             return Err(GateConfigError::Parse(
                 "[global.council]: the council has no global switch; enable it per rc directory \
@@ -806,19 +775,17 @@ impl GateConfig {
         }
         if raw.global.guardian.is_some() {
             return Err(GateConfigError::Parse(
-                "[global.guardian]: the guardian has no global switch; enable it per rc directory \
+                "[global.guardian]: the guardian has no global switch; opt out per rc directory \
                  with [rc.<dir>.guardian] or per character with [character.<name>.guardian]"
                     .into(),
             ));
         }
-        let guardian = raw.guardian.as_ref().map(Self::guardian_from).transpose()?.unwrap_or_default();
+        let (guardian, guardian_character) = match raw.guardian.as_ref() {
+            Some(g) => Self::guardian_from(g)?,
+            None => (GuardianConfig::default(), None),
+        };
         let judge = raw.judge.as_ref().map(|raw|
             Self::judge_policy("[judge]", &raw.mode, raw.bump_limit, raw.escalate.as_ref())).transpose()?;
-        if judge.is_some() && raw.council.as_ref().is_some_and(|c|
-            c.mode.is_some() || c.bump_limit.is_some() || c.escalate.is_some())
-        {
-            return Err(GateConfigError::Parse("move mode, bump_limit, and escalate from [council] to [judge]; do not set them in both".into()));
-        }
         let council = raw.council.as_ref().map(|raw| Self::council_from(raw, judge)).transpose()?;
         let table = |tier: &TierToml, section: Section| Self::table_from(tier, &section, council.as_ref());
         let mut config = GateConfig {
@@ -828,6 +795,7 @@ impl GateConfig {
             root: raw.root.as_ref().map(|tier| table(tier, Section::Root)).transpose()?,
             council: None,
             guardian,
+            guardian_character,
             judge,
             ignore_inert_redirects: raw.ignore_inert_redirects,
             nobody: Vec::new(),
@@ -895,14 +863,21 @@ impl GateConfig {
         Ok(CouncilBlock { enabled: switch.enabled, contexts: switch.contexts.clone(), judge: switch.judge.clone() })
     }
 
-    fn guardian_from(raw: &GuardianToml) -> Result<GuardianConfig, GateConfigError> {
+    fn guardian_from(raw: &GuardianToml) -> Result<(GuardianConfig, Option<String>), GateConfigError> {
         let defaults = GuardianConfig::default();
         let positive = |key: &str, value: Option<i64>, default: u64| match value {
             None => Ok(default),
             Some(v) if v > 0 => Ok(v as u64),
             Some(v) => Err(GateConfigError::Parse(format!("[guardian] {key}: {v} must be an integer greater than 0"))),
         };
-        Ok(GuardianConfig {
+        let character = match &raw.character {
+            Some(name) if name.trim().is_empty() => {
+                return Err(GateConfigError::Parse("[guardian] character: name a guardian character".into()));
+            }
+            Some(name) => Some(name.trim().to_string()),
+            None => None,
+        };
+        let cfg = GuardianConfig {
             deadline_ms: positive("deadline_ms", raw.deadline_ms, defaults.deadline_ms)?,
             transcript_tokens: positive("transcript_tokens", raw.transcript_tokens, defaults.transcript_tokens)?,
             house_rules_tokens: positive("house_rules_tokens", raw.house_rules_tokens, defaults.house_rules_tokens)?,
@@ -912,7 +887,33 @@ impl GateConfig {
                 Some(v) => return Err(GateConfigError::Parse(format!("[guardian] allow_at: {v} must satisfy 0 < allow_at <= 1"))),
             },
             vibe: raw.vibe.unwrap_or(defaults.vibe),
-        })
+        };
+        Ok((cfg, character))
+    }
+
+    fn guardian_block(
+        raw: &GuardianSwitchToml,
+        section: &Section,
+    ) -> Result<GuardianBlock, GateConfigError> {
+        let header = format!("{}.guardian]", section.header().trim_end_matches(']'));
+        if raw.enabled.is_none() && raw.character.is_none() {
+            return Err(GateConfigError::Parse(format!(
+                "{header}: specify `enabled` or `character` (or remove the empty section)"
+            )));
+        }
+        let character = match &raw.character {
+            Some(name) if name.trim().is_empty() => {
+                return Err(GateConfigError::Parse(format!("{header} character: name a guardian character")));
+            }
+            Some(name) => Some(name.trim().to_string()),
+            None => None,
+        };
+        if raw.enabled == Some(false) && character.is_some() {
+            return Err(GateConfigError::Parse(format!(
+                "{header}: guardian is enabled = false, so `character` would do nothing; remove it or omit enabled = false"
+            )));
+        }
+        Ok(GuardianBlock { enabled: raw.enabled, character })
     }
 
     fn judge_policy(
@@ -1001,25 +1002,17 @@ impl GateConfig {
                 raw.deadline_ms
             )));
         }
-        if raw.seat.is_some() {
-            return Err(err("[council] seat: the seat context is gone; the key is now `house_rules`".into()));
-        }
-        if raw.seat_tokens.is_some() {
-            return Err(err("[council] seat_tokens: the seat context is gone; the key is now `house_rules_tokens`".into()));
-        }
-        if raw.voices.is_some() {
-            return Err(err("[council] voices: the key is now `reviewer_contexts`".into()));
-        }
         if raw.house_rules_tokens <= 0 {
             return Err(err(format!(
                 "[council] house_rules_tokens: {} must be an integer greater than 0",
                 raw.house_rules_tokens
             )));
         }
-        let JudgePolicy { mode, bump_limit, escalate } = match judge {
-            Some(judge) => judge,
-            None => Self::judge_policy("[council]", raw.mode.as_deref().unwrap_or("gatekeeper"), raw.bump_limit, raw.escalate.as_ref())?,
-        };
+        let JudgePolicy { mode, bump_limit, escalate } = judge.unwrap_or(JudgePolicy {
+            mode: JudgeMode::Gatekeeper,
+            bump_limit: Some(DEFAULT_BUMP_LIMIT),
+            escalate: None,
+        });
         if raw.spec.is_empty() {
             return Err(err("[council]: declare at least one [[council.spec]]".into()));
         }
@@ -1075,19 +1068,6 @@ impl GateConfig {
                     "[[council.threshold]] spec: `{}` names no [[council.spec]]",
                     t.spec
                 )));
-            }
-            for (field, value) in [
-                ("weight_hash", &t.weight_hash),
-                ("engine", &t.engine),
-                ("tokenizer_hash", &t.tokenizer_hash),
-                ("template", &t.template),
-            ] {
-                if value.is_some() {
-                    return Err(err(format!(
-                        "{at} {field}: a threshold no longer names the council server's identity; \
-                         delete weight_hash, engine, tokenizer_hash and template"
-                    )));
-                }
             }
             if !(t.allow_at.is_finite() && t.allow_at > 0.0 && t.allow_at <= 1.0) {
                 return Err(err(format!(
@@ -1200,17 +1180,85 @@ impl GateConfig {
         enabled.then_some(council)
     }
 
-    /// The guardian settings for a context `performer` plays, when its
-    /// sections enable the guardian: the last section with a guardian
-    /// switch decides. A caller with no performer has none.
+    /// The `[guardian]` settings (or defaults when the file has none).
+    pub(crate) fn guardian_config(&self) -> GuardianConfig {
+        self.guardian
+    }
+
+    /// Whether `gate.toml` declares a `[council]` section.
+    pub(crate) fn has_council(&self) -> bool {
+        self.council.is_some()
+    }
+
+    /// The guardian settings for a context `performer` plays. Model judges are
+    /// on by default whenever a guardian is bound; a `[<section>.guardian]`
+    /// block with `enabled = false` opts out, and a later section's
+    /// `enabled = true` re-enables it.
     pub(crate) fn guardian_for(&self, performer: Option<&GatePerformer>) -> Option<GuardianConfig> {
-        let mut enabled = false;
-        for section in performer?.sections() {
-            if let Some(switch) = self.table(&section).and_then(|t| t.guardian) {
-                enabled = switch;
+        self.guardian_disabled_by(performer).is_none().then_some(self.guardian)
+    }
+
+    /// The narrowest section that opted `performer` out of the guardian
+    /// (`enabled = false`), or `None` when the guardian is allowed.
+    pub(crate) fn guardian_disabled_by(&self, performer: Option<&GatePerformer>) -> Option<Section> {
+        let mut disabled_by: Option<Section> = None;
+        if let Some(performer) = performer {
+            for section in performer.sections() {
+                if let Some(block) = self.table(&section).and_then(|t| t.guardian.as_ref()) {
+                    if let Some(enabled) = block.enabled {
+                        disabled_by = if enabled { None } else { Some(section) };
+                    } else if block.character.is_some() {
+                        // Naming a guardian character in a narrower section re-enables it.
+                        disabled_by = None;
+                    }
+                }
             }
         }
-        enabled.then_some(self.guardian)
+        disabled_by
+    }
+
+    /// The default guardian character declared in `gate.toml` for `performer`,
+    /// returning `(character_name, section_header)`. Narrowest section wins:
+    /// `[character.<name>.guardian]` -> `[root.guardian]` -> `[rc.<dir>.guardian]` -> `[guardian]`.
+    pub(crate) fn guardian_character_for(&self, performer: Option<&GatePerformer>) -> Option<(String, String)> {
+        let mut chosen = self
+            .guardian_character
+            .as_ref()
+            .map(|name| (name.clone(), "[guardian]".to_string()));
+        if let Some(performer) = performer {
+            for section in performer.sections() {
+                if let Some(block) = self.table(&section).and_then(|t| t.guardian.as_ref())
+                    && let Some(name) = &block.character
+                {
+                    let header = format!("{}.guardian]", section.header().trim_end_matches(']'));
+                    chosen = Some((name.clone(), header));
+                }
+            }
+        }
+        chosen
+    }
+
+    /// Every `(section_header, guardian_character_name)` referenced in `gate.toml`,
+    /// for `kj gate check`.
+    pub(crate) fn referenced_guardian_characters(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if let Some(name) = &self.guardian_character {
+            out.push(("[guardian]".to_string(), name.clone()));
+        }
+        for (dir, table) in &self.rc {
+            if let Some(name) = table.guardian.as_ref().and_then(|b| b.character.as_ref()) {
+                out.push((format!("[rc.{dir}.guardian]"), name.clone()));
+            }
+        }
+        if let Some(name) = self.root.as_ref().and_then(|t| t.guardian.as_ref()).and_then(|b| b.character.as_ref()) {
+            out.push(("[root.guardian]".to_string(), name.clone()));
+        }
+        for (ch, table) in &self.character {
+            if let Some(name) = table.guardian.as_ref().and_then(|b| b.character.as_ref()) {
+                out.push((format!("[character.{ch}.guardian]"), name.clone()));
+            }
+        }
+        out
     }
 
     fn table_from(tier: &TierToml, section: &Section, council: Option<&CouncilConfig>) -> Result<TierTable, GateConfigError> {
@@ -1238,7 +1286,11 @@ impl GateConfig {
             Some(switch) => Some(Self::council_block(switch, section, council)?),
             None => None,
         };
-        Ok(TierTable { entries, uncovered, council, guardian: tier.guardian.as_ref().map(|g| g.enabled) })
+        let guardian = match &tier.guardian {
+            Some(raw) => Some(Self::guardian_block(raw, section)?),
+            None => None,
+        };
+        Ok(TierTable { entries, uncovered, council, guardian })
     }
 
     /// The uncovered tier in force for a context `performer` plays, and the
@@ -1270,6 +1322,11 @@ impl GateConfig {
             .filter(|name| !characters.contains(name))
             .map(|name| Section::Character(name.clone()));
         self.nobody = dirs.chain(names).collect();
+    }
+
+    /// Populate [`Self::applies_to_nobody`] against live rc dirs and characters.
+    pub(crate) fn check_nobody(&mut self, rc_dirs: &[String], characters: &[String]) {
+        self.find_nobody(rc_dirs, characters);
     }
 
     /// The sections that name no rc directory or character, so apply to
@@ -3833,35 +3890,6 @@ uncovered = "allow"
     /// The `[context_type.*]` sections are gone: one fails the load, naming both
     /// replacements, through the error every unknown section takes.
     ///
-    /// Falsified by accepting the section, or by refusing it as an unknown
-    /// field with no replacement named.
-    #[test]
-    fn a_context_type_section_fails_the_load_naming_its_replacements() {
-        for text in [
-            "[context_type.coder]\nallow = [\"rg\"]\n",
-            "[global]\nallow = [\"rg\"]\n[context_type.coder.council]\nenabled = false\n",
-        ] {
-            let err = GateConfig::parse(text).unwrap_err();
-            let GateConfigError::Parse(m) = &err else { panic!("{err:?}") };
-            assert!(m.contains("[context_type.coder]") && m.contains("[rc.coder]") && m.contains("[character.<name>]"), "{m}");
-            assert!(err.to_string().contains("kj config reset gate.toml"), "{err}");
-        }
-    }
-
-    /// A bare `[context_type]` header, or an empty `context_type` table, is
-    /// the same removed section with no type named: it fails the load
-    /// naming both replacements.
-    ///
-    /// Falsified by refusing only a non-empty table.
-    #[test]
-    fn a_bare_context_type_header_fails_the_load_naming_its_replacements() {
-        for text in ["[context_type]\n", "[global]\nallow = [\"rg\"]\n[context_type]\n", "context_type = {}\n"] {
-            let err = GateConfig::parse(text).unwrap_err();
-            let GateConfigError::Parse(m) = &err else { panic!("{text}: {err:?}") };
-            assert!(m.contains("[context_type]") && m.contains("[rc.") && m.contains("[character.<name>]"), "{text}: {m}");
-        }
-    }
-
     #[tokio::test]
     async fn a_section_that_applies_to_nobody_loads_is_listed_and_warns_when_the_set_changes() {
         let (vfs, _rc, config) = rc_tree(&["coder", "director", "lib"]).await;
@@ -4100,59 +4128,34 @@ enabled = false
         assert!(m.contains("house_rules"), "{m}");
     }
 
-    /// A gate.toml written for the seat context fails to parse, and the
-    /// message names the key that replaces each old one.
     #[test]
-    fn the_old_seat_keys_fail_and_name_their_replacements() {
-        let m = council_err(&council_with("deadline_ms = 700", "deadline_ms = 700\nseat = true"));
-        assert!(m.contains("[council] seat") && m.contains("house_rules"), "{m}");
-        let m = council_err(&council_with("deadline_ms = 700", "deadline_ms = 700\nseat_tokens = 500"));
-        assert!(m.contains("[council] seat_tokens") && m.contains("house_rules_tokens"), "{m}");
-    }
-
-    /// A gate.toml that still says `voices` fails to parse, and the message
-    /// names `reviewer_contexts`.
-    #[test]
-    fn the_old_voices_key_fails_and_names_its_replacement() {
-        let m = council_err(&council_with("deadline_ms = 700", "deadline_ms = 700\nvoices = true"));
-        assert!(m.contains("[council] voices") && m.contains("reviewer_contexts"), "{m}");
-    }
-
-    #[test]
-    fn the_council_mode_defaults_to_gatekeeper_and_parses_bumper() {
+    fn judge_policy_defaults_and_parses_modes() {
         let c = config(COUNCIL_FULL);
         assert_eq!(c.council().unwrap().mode, JudgeMode::Gatekeeper);
         assert_eq!(c.council().unwrap().bump_limit, Some(DEFAULT_BUMP_LIMIT));
-        let bumper = config(&council_with("deadline_ms = 700", "deadline_ms = 700\nmode = \"bumper\"\nbump_limit = 5"));
-        assert_eq!(bumper.council().unwrap().mode, JudgeMode::Bumper);
-        assert_eq!(bumper.council().unwrap().bump_limit, Some(5));
-        let gatekeeper = config(&council_with("deadline_ms = 700", "deadline_ms = 700\nmode = \"gatekeeper\""));
-        assert_eq!(gatekeeper.council().unwrap().mode, JudgeMode::Gatekeeper);
-    }
+        assert_eq!(c.model_judge_policy(), JudgePolicy::MODEL_DEFAULT);
 
-    #[test]
-    fn judge_policy_is_shared_and_legacy_council_mode_does_not_override_model_defaults() {
-        let legacy = config(&council_with("deadline_ms = 700", "deadline_ms = 700\nmode = \"bump-only\""));
-        assert_eq!(legacy.council().unwrap().mode, JudgeMode::BumpOnly);
-        assert_eq!(legacy.model_judge_policy(), JudgePolicy::MODEL_DEFAULT);
-        let shared = config(&format!("{COUNCIL_FULL}\n[judge]\nmode = \"bumper\"\nbump_limit = 2\nescalate = {{ bumps = 4, minutes = 15 }}"));
-        let council = shared.council().unwrap();
-        assert_eq!(shared.model_judge_policy(), JudgePolicy {
+        let bumper = config(&format!("{COUNCIL_FULL}\n[judge]\nmode = \"bumper\"\nbump_limit = 5\nescalate = {{ bumps = 4, minutes = 15 }}"));
+        let council = bumper.council().unwrap();
+        assert_eq!(council.mode, JudgeMode::Bumper);
+        assert_eq!(council.bump_limit, Some(5));
+        assert_eq!(council.escalate, Some(JudgeEscalate { bumps: 4, minutes: 15 }));
+        assert_eq!(bumper.model_judge_policy(), JudgePolicy {
             mode: council.mode, bump_limit: council.bump_limit, escalate: council.escalate,
         });
-        assert_eq!(council.escalate, Some(JudgeEscalate { bumps: 4, minutes: 15 }));
-        let conflict = council_err(&(council_with("deadline_ms = 700", "deadline_ms = 700\nmode = \"bump-only\"")
-            + "\n[judge]\nmode = \"bumper\""));
-        assert!(conflict.contains("do not set them in both"), "{conflict}");
+
+        let gatekeeper = config(&format!("{COUNCIL_FULL}\n[judge]\nmode = \"gatekeeper\""));
+        assert_eq!(gatekeeper.council().unwrap().mode, JudgeMode::Gatekeeper);
+        assert_eq!(gatekeeper.model_judge_policy().mode, JudgeMode::Gatekeeper);
     }
 
     #[test]
-    fn the_council_mode_and_bump_limit_reject_junk() {
-        let m = council_err(&council_with("deadline_ms = 700", "deadline_ms = 700\nmode = \"bouncer\""));
-        assert!(m.contains("mode") && m.contains("bouncer") && m.contains("gatekeeper, bumper"), "{m}");
-        let m = council_err(&council_with("deadline_ms = 700", "deadline_ms = 700\nbump_limit = 0"));
+    fn judge_mode_and_bump_limit_reject_junk() {
+        let m = council_err("[judge]\nmode = \"bouncer\"");
+        assert!(m.contains("mode") && m.contains("bouncer") && m.contains("gatekeeper, bumper, bump-only"), "{m}");
+        let m = council_err("[judge]\nmode = \"bumper\"\nbump_limit = 0");
         assert!(m.contains("bump_limit"), "{m}");
-        let m = council_err(&council_with("deadline_ms = 700", "deadline_ms = 700\nbump_limit = \"three\""));
+        let m = council_err("[judge]\nmode = \"bumper\"\nbump_limit = \"three\"");
         assert!(m.contains("bump_limit"), "{m}");
     }
 
@@ -4160,27 +4163,26 @@ enabled = false
     /// which it would ignore.
     #[test]
     fn bump_only_mode_parses_and_takes_no_bump_limit() {
-        let c = config(&council_with("deadline_ms = 700", "deadline_ms = 700\nmode = \"bump-only\""));
+        let c = config(&format!("{COUNCIL_FULL}\n[judge]\nmode = \"bump-only\""));
         assert_eq!(c.council().unwrap().mode, JudgeMode::BumpOnly);
-        let m = council_err(&council_with("deadline_ms = 700", "deadline_ms = 700\nmode = \"bump-only\"\nbump_limit = 3"));
+        assert_eq!(c.council().unwrap().bump_limit, None);
+        let m = council_err("[judge]\nmode = \"bump-only\"\nbump_limit = 3");
         assert!(m.contains("bump_limit") && m.contains("bump-only"), "{m}");
-        let m = council_err(&council_with("deadline_ms = 700", "deadline_ms = 700\nmode = \"bouncer\""));
-        assert!(m.contains("bump-only"), "the error lists every mode: {m}");
     }
 
     /// `escalate` opens an ask after N bumps in a row within M minutes. It
     /// is off unless set, belongs to the bumper modes, and refuses zeros.
     #[test]
     fn escalate_parses_in_the_bumper_modes_and_rejects_junk() {
-        assert_eq!(config(&council_with("deadline_ms = 700", "deadline_ms = 700\nmode = \"bump-only\"")).council().unwrap().escalate, None);
-        let c = config(&council_with("deadline_ms = 700", "deadline_ms = 700\nmode = \"bump-only\"\nescalate = { bumps = 4, minutes = 10 }"));
+        assert_eq!(config(&format!("{COUNCIL_FULL}\n[judge]\nmode = \"bump-only\"")).council().unwrap().escalate, None);
+        let c = config(&format!("{COUNCIL_FULL}\n[judge]\nmode = \"bump-only\"\nescalate = {{ bumps = 4, minutes = 10 }}"));
         assert_eq!(c.council().unwrap().escalate, Some(JudgeEscalate { bumps: 4, minutes: 10 }));
-        let c = config(&council_with("deadline_ms = 700", "deadline_ms = 700\nmode = \"bumper\"\nescalate = { bumps = 2, minutes = 1 }"));
+        let c = config(&format!("{COUNCIL_FULL}\n[judge]\nmode = \"bumper\"\nescalate = {{ bumps = 2, minutes = 1 }}"));
         assert_eq!(c.council().unwrap().escalate, Some(JudgeEscalate { bumps: 2, minutes: 1 }));
-        let m = council_err(&council_with("deadline_ms = 700", "deadline_ms = 700\nescalate = { bumps = 4, minutes = 10 }"));
+        let m = council_err("[judge]\nmode = \"gatekeeper\"\nescalate = { bumps = 4, minutes = 10 }");
         assert!(m.contains("escalate") && m.contains("gatekeeper"), "{m}");
         for junk in ["{ bumps = 0, minutes = 10 }", "{ bumps = 3, minutes = 0 }", "{ bumps = 5000000000, minutes = 10 }", "{ bumps = 3 }", "{ bumps = 3, minutes = 5, extra = 1 }"] {
-            let m = council_err(&council_with("deadline_ms = 700", &format!("deadline_ms = 700\nmode = \"bump-only\"\nescalate = {junk}")));
+            let m = council_err(&format!("[judge]\nmode = \"bump-only\"\nescalate = {junk}"));
             assert!(m.contains("escalate"), "{junk}: {m}");
         }
     }
@@ -4202,19 +4204,20 @@ enabled = false
         assert!(!cfg.council().unwrap().require_agree);
     }
 
-    /// The guardian is off unless a performer's sections enable it, and
-    /// needs no `[guardian]` section: its settings have defaults.
+    /// The guardian is on by default whenever a guardian is bound, and needs no
+    /// `[guardian]` section; `[rc.<dir>.guardian] enabled = false` opts out.
     #[test]
-    fn the_guardian_is_enabled_per_rc_directory_with_defaults() {
+    fn the_guardian_is_on_by_default_and_opts_out_per_section() {
         let cfg = config("[rc.sol.guardian]\nenabled = true\n\n[rc.toolie.guardian]\nenabled = false\n");
         let guardian = cfg.guardian_for(Some(&dir("sol"))).expect("enabled for sol");
         assert_eq!(guardian, GuardianConfig::default());
         assert_eq!(guardian.deadline_ms, 30_000);
         assert!(cfg.guardian_for(Some(&dir("toolie"))).is_none(), "enabled = false");
-        assert!(cfg.guardian_for(Some(&dir("coder"))).is_none(), "unmentioned directory");
-        assert!(cfg.guardian_for(None).is_none(), "no performer");
+        assert_eq!(cfg.guardian_disabled_by(Some(&dir("toolie"))), Some(Section::Rc("toolie".into())));
+        assert!(cfg.guardian_for(Some(&dir("coder"))).is_some(), "unmentioned directory is on by default");
+        assert!(cfg.guardian_for(None).is_some(), "no performer is on by default");
         let shipped = config(crate::config_seed::DEFAULT_GATE_CONFIG);
-        assert!(shipped.guardian_for(Some(&dir("sol"))).is_none(), "the shipped default is guardian-off");
+        assert!(shipped.guardian_for(Some(&dir("sol"))).is_some(), "shipped default allows bound guardians");
     }
 
     /// A later section's switch reads over an earlier one: a character can
@@ -4264,6 +4267,28 @@ enabled = false
         assert!(on.guardian_for(Some(&dir("sol"))).unwrap().vibe);
         let off = config("[guardian]\nvibe = false\n[rc.sol.guardian]\nenabled = true\n");
         assert!(!off.guardian_for(Some(&dir("sol"))).unwrap().vibe);
+    }
+
+    #[test]
+    fn guardian_character_defaults_layer_from_global_to_rc_to_character() {
+        let cfg = config(
+            "[guardian]\ncharacter = \"default-g\"\n\
+             [rc.kohai.guardian]\ncharacter = \"oss-g\"\n\
+             [character.crusoe-kohai.guardian]\ncharacter = \"crusoe-g\"\n\
+             [rc.toolie.guardian]\nenabled = false\n",
+        );
+        let kohai = GatePerformer { name: "kohai".into(), rc_dir: Some("kohai".into()), root: false };
+        let crusoe = GatePerformer { name: "crusoe-kohai".into(), rc_dir: Some("kohai".into()), root: false };
+        let coder = GatePerformer { name: "coder".into(), rc_dir: Some("coder".into()), root: false };
+        assert_eq!(cfg.guardian_character_for(Some(&coder)), Some(("default-g".into(), "[guardian]".into())));
+        assert_eq!(cfg.guardian_character_for(Some(&kohai)), Some(("oss-g".into(), "[rc.kohai.guardian]".into())));
+        assert_eq!(cfg.guardian_character_for(Some(&crusoe)), Some(("crusoe-g".into(), "[character.crusoe-kohai.guardian]".into())));
+        assert!(cfg.guardian_for(Some(&dir("toolie"))).is_none());
+
+        // Validation: empty character, empty table, or enabled = false with character are refused.
+        assert!(council_err("[guardian]\ncharacter = \"\"\n").contains("name a guardian character"));
+        assert!(council_err("[rc.kohai.guardian]\n").contains("specify `enabled` or `character`"));
+        assert!(council_err("[rc.kohai.guardian]\nenabled = false\ncharacter = \"oss-g\"\n").contains("enabled = false"));
     }
 
     #[test]
@@ -4514,8 +4539,10 @@ enabled = false
 [global]
 uncovered = "ask"
 
-[council]
+[judge]
 mode = "bump-only"
+
+[council]
 contexts = ["council-system"]
 pool = { method = "loglinear", weights = "mass" }
 deadline_ms = 20000
@@ -4606,16 +4633,6 @@ enabled = true
         );
         let m = council_err(&second);
         assert!(m.contains("shell-gate") && m.contains("one threshold per spec"), "{m}");
-    }
-
-    /// The old identity lines fail the parse with a message that says to
-    /// delete them, rather than an unknown-field error.
-    #[test]
-    fn the_old_identity_fields_fail_naming_what_to_delete() {
-        for field in ["weight_hash", "engine", "tokenizer_hash", "template"] {
-            let m = council_err(&council_with("allow_at = 0.98", &format!("{field} = \"x\"\nallow_at = 0.98")));
-            assert!(m.contains(field) && m.contains("delete"), "{field}: {m}");
-        }
     }
 
     #[test]

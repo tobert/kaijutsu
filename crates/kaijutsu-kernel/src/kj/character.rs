@@ -57,6 +57,10 @@ enum CharacterCommand {
         /// character's name, or `person` for a root, checked the same way.
         #[arg(long = "rc", value_name = "DIR")]
         rc_dir: Option<String>,
+        /// Default guardian character that judges this character's gated shell
+        /// submissions. Takes effect immediately on live contexts.
+        #[arg(long, value_name = "CHARACTER")]
+        guardian: Option<String>,
     },
     /// List the live (non-retired) characters.
     #[command(alias = "ls")]
@@ -117,6 +121,13 @@ enum CharacterCommand {
         /// Refuse `kj ping` wake signals sent to this character's contexts.
         #[arg(long = "no-pings", conflicts_with = "pings")]
         no_pings: bool,
+        /// Bind a default guardian character for this character's contexts.
+        /// Takes effect immediately on live contexts.
+        #[arg(long, value_name = "CHARACTER", conflicts_with = "no_guardian")]
+        guardian: Option<String>,
+        /// Clear this character's default guardian character.
+        #[arg(long = "no-guardian", conflicts_with = "guardian")]
+        no_guardian: bool,
     },
     /// The model a character runs. A context copies it when it is made, so a
     /// change reaches a running context at `kj context rotate`.
@@ -195,13 +206,13 @@ impl KjDispatcher {
         }
 
         match parsed.command {
-            CharacterCommand::Create { name, root, model, max_tokens, rc_dir } => {
-                self.character_create(&name, root, model.as_deref(), max_tokens, rc_dir.as_deref(), caller).await
+            CharacterCommand::Create { name, root, model, max_tokens, rc_dir, guardian } => {
+                self.character_create(&name, root, model.as_deref(), max_tokens, rc_dir.as_deref(), guardian.as_deref(), caller).await
             }
             CharacterCommand::List { all, json } => self.character_list(all, json),
             CharacterCommand::Show { name } => self.character_show(&name),
-            CharacterCommand::Set { name, root, no_root, rc_dir, console, no_console, pings, no_pings } => {
-                let change = SetChange { root, no_root, rc_dir, console, no_console, pings, no_pings };
+            CharacterCommand::Set { name, root, no_root, rc_dir, console, no_console, pings, no_pings, guardian, no_guardian } => {
+                let change = SetChange { root, no_root, rc_dir, console, no_console, pings, no_pings, guardian, no_guardian };
                 self.character_set(&name, change, caller).await
             }
             CharacterCommand::Model(cmd) => self.character_model(cmd),
@@ -250,6 +261,7 @@ impl KjDispatcher {
         model: Option<&str>,
         max_tokens: Option<u64>,
         rc_dir: Option<&str>,
+        guardian: Option<&str>,
         caller: &KjCaller,
     ) -> KjResult {
         let model = match model.map(super::slot::split_backend_model).transpose() {
@@ -318,6 +330,24 @@ impl KjDispatcher {
                 }
             };
 
+            let guardian_id = match guardian {
+                None => None,
+                Some(gname) => match db.get_character_by_name(gname) {
+                    Ok(Some(g)) => {
+                        if let Err(e) = db.validate_guardian_target(g.principal_id, None) {
+                            return KjResult::Err(format!("kj character create: --guardian: {e}"));
+                        }
+                        Some(g.principal_id)
+                    }
+                    Ok(None) => {
+                        return KjResult::Err(format!(
+                            "kj character create: --guardian: no character named '{gname}'; nothing was created"
+                        ));
+                    }
+                    Err(e) => return KjResult::Err(format!("kj character create: --guardian: {e}")),
+                },
+            };
+
             let row = CharacterRow { console_ctx: None, mcp_hub_ctx: None,
                 principal_id: PrincipalId::new(),
                 name: name.to_string(),
@@ -329,6 +359,14 @@ impl KjDispatcher {
             };
             if let Err(e) = db.insert_character(&row) {
                 return KjResult::Err(format!("kj character create: {e}"));
+            }
+            if let Some(gid) = guardian_id
+                && let Err(e) = db.set_character_guardian(row.principal_id, Some(gid))
+            {
+                return KjResult::Err(format!(
+                    "kj character create: created {name} ({}) but could not bind guardian: {e}",
+                    row.principal_id.short()
+                ));
             }
             if let Some((backend_id, model_id)) = model_row
                 && let Err(e) = db.set_character_model(&crate::kernel_db::CharacterModelRow {
@@ -888,6 +926,26 @@ impl KjDispatcher {
                         pointer(row.mcp_hub_ctx),
                     ));
                 }
+                let guardian_name = match db.get_character_guardian(row.principal_id) {
+                    Ok(Some(gid)) => Some(db.name_for(gid)),
+                    Ok(None) => None,
+                    Err(e) => return KjResult::Err(format!("kj character show: guardian: {e}")),
+                };
+                let guarding_chars = db.list_characters_using_guardian(row.principal_id).unwrap_or_default();
+                let guarding_ctxs = db.list_contexts_using_guardian(row.principal_id).unwrap_or_default();
+                if let Some(g) = &guardian_name {
+                    text.push_str(&format!("\nGuardian:        {g}"));
+                }
+                if !guarding_chars.is_empty() || !guarding_ctxs.is_empty() {
+                    let mut parts = Vec::new();
+                    if !guarding_chars.is_empty() {
+                        parts.push(format!("characters: {}", guarding_chars.join(", ")));
+                    }
+                    if !guarding_ctxs.is_empty() {
+                        parts.push(format!("contexts: {}", guarding_ctxs.join(", ")));
+                    }
+                    text.push_str(&format!("\nGuarding:        {}", parts.join("; ")));
+                }
                 text.push_str(&format!("\nHandoff:         {}", pointer(row.handoff_ctx)));
                 text.push_str(&format!("\nLive contexts:   {}", if context_names.is_empty() { "-".to_string() } else { context_names.join(", ") }));
                 let notes: Vec<_> = match db.context_character_migration_report() {
@@ -899,6 +957,8 @@ impl KjDispatcher {
                 }
                 let mut data = character_to_json(&row);
                 data["accepts_pings"] = serde_json::json!(accepts_pings);
+                data["guardian"] = serde_json::json!(guardian_name);
+                data["guarding"] = serde_json::json!({ "characters": guarding_chars, "contexts": guarding_ctxs });
                 data["migration_notes"] = serde_json::Value::Array(
                     notes.iter().map(|n| serde_json::json!({ "kind": n.kind, "note": n.note })).collect(),
                 );
@@ -930,12 +990,12 @@ impl KjDispatcher {
     /// is checked before anything commits (`docs/character.md`, "The type
     /// melts into the character").
     async fn character_set(&self, name: &str, change: SetChange, caller: &KjCaller) -> KjResult {
-        let SetChange { root, no_root, rc_dir, console, no_console, pings, no_pings } = change;
+        let SetChange { root, no_root, rc_dir, console, no_console, pings, no_pings, guardian, no_guardian } = change;
         let rc_dir = rc_dir.as_deref();
         let change_rc_dir_named = rc_dir.is_some();
-        if !root && !no_root && rc_dir.is_none() && console.is_none() && !no_console && !pings && !no_pings {
+        if !root && !no_root && rc_dir.is_none() && console.is_none() && !no_console && !pings && !no_pings && guardian.is_none() && !no_guardian {
             return KjResult::Err(
-                "kj character set: specify --root, --no-root, --rc <dir>, --console <context>, --no-console, --pings or --no-pings"
+                "kj character set: specify --root, --no-root, --rc <dir>, --console <context>, --no-console, --pings, --no-pings, --guardian <character> or --no-guardian"
                     .to_string(),
             );
         }
@@ -1025,6 +1085,23 @@ impl KjDispatcher {
                     Err(e) => return KjResult::Err(format!("kj character set: {e}")),
                 }
             }
+            let guardian_id = match guardian.as_deref() {
+                None => None,
+                Some(gname) => match db.get_character_by_name(gname) {
+                    Ok(Some(g)) => {
+                        if let Err(e) = db.validate_guardian_target(g.principal_id, Some(row.principal_id)) {
+                            return KjResult::Err(format!("kj character set: --guardian: {e}"));
+                        }
+                        Some(g.principal_id)
+                    }
+                    Ok(None) => {
+                        return KjResult::Err(format!(
+                            "kj character set: --guardian: no character named '{gname}'"
+                        ));
+                    }
+                    Err(e) => return KjResult::Err(format!("kj character set: --guardian: {e}")),
+                },
+            };
             let console_ctx = match console.as_deref().map(|c| check_console(&db, &row, c, caller)).transpose() {
                 Ok(c) => c,
                 Err(e) => return KjResult::Err(format!("kj character set: --console: {e}")),
@@ -1044,6 +1121,11 @@ impl KjDispatcher {
                 }
                 if pings || no_pings {
                     db.set_character_accepts_pings(row.principal_id, pings)?;
+                }
+                if let Some(gid) = guardian_id {
+                    db.set_character_guardian(row.principal_id, Some(gid))?;
+                } else if no_guardian {
+                    db.set_character_guardian(row.principal_id, None)?;
                 }
                 Ok(())
             }) {
@@ -1098,10 +1180,21 @@ impl KjDispatcher {
         } else if no_pings {
             changes.push("refuses pings".to_string());
         }
+        if let Some(g) = &guardian {
+            changes.push(format!("uses guardian {g}"));
+        } else if no_guardian {
+            changes.push("has no default guardian".to_string());
+        }
         let msg = format!("{name} {}", changes.join(" and "));
-        let accepts_pings = self.kernel_db().lock().character_accepts_pings(principal_id).unwrap_or(true);
+        let (accepts_pings, guardian_name) = {
+            let db = self.kernel_db().lock();
+            let p = db.character_accepts_pings(principal_id).unwrap_or(true);
+            let g = db.get_character_guardian(principal_id).ok().flatten().map(|id| db.name_for(id));
+            (p, g)
+        };
         let mut data = character_to_json(&updated);
         data["accepts_pings"] = serde_json::json!(accepts_pings);
+        data["guardian"] = serde_json::json!(guardian_name);
         KjResult::ok_with_data(msg, data)
     }
 
@@ -1297,6 +1390,8 @@ struct SetChange {
     no_console: bool,
     pings: bool,
     no_pings: bool,
+    guardian: Option<String>,
+    no_guardian: bool,
 }
 
 /// Resolve `--console <context>` for a root character: the character must be a

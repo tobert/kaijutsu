@@ -396,8 +396,8 @@ impl KernelDb {
     /// Copy the model and slots of `principal_id` into `context_id`: the
     /// character's model under `model`, and under `distill` when the
     /// character has no `distill` slot and the model is no council server;
-    /// then its `distill` and `gate` slots under their roles. A character
-    /// with no model gives the context no `model` slot. An unset parameter
+    /// then its `distill` and media (`image`/`audio`/`video`) slots under
+    /// their roles. A character with no model gives the context no `model` slot. An unset parameter
     /// takes the model's `backend_models` value. Backends that send an output
     /// limit require `max_tokens`, except that council slots may serve the gate
     /// without a limit. When a limit is required, `thinking_style=budget`
@@ -412,7 +412,7 @@ impl KernelDb {
         let slots = self.list_character_slots(principal_id)?;
         if let Some(stray) = slots.iter().find(|slot| !CHARACTER_SLOT_ROLES.contains(&slot.role.as_str())) {
             return Err(KernelDbError::Validation(format!(
-                "character {who} holds a `{}` slot, and a character's slots are `distill`, `gate`, `image`, `audio`, and `video`; \
+                "character {who} holds a `{}` slot, and a character's slots are `distill`, `image`, `audio`, and `video`; \
                  `kj character slot unset {who} {}` removes it",
                 stray.role, stray.role
             )));
@@ -481,7 +481,7 @@ impl KernelDb {
         let backend = self.get_backend(backend_id)?
             .ok_or_else(|| KernelDbError::NotFound(format!("backend {backend_id}")))?;
         let kind = crate::llm::BackendKind::parse(&backend.kind).map_err(KernelDbError::Validation)?;
-        if !kind.runs_chat_turns() && role != crate::council::gate::GATE {
+        if !kind.runs_chat_turns() {
             let fix = if subject.starts_with("slot") {
                 format!("`kj character slot set` names a chat backend for the `{role}` slot")
             } else {
@@ -489,7 +489,7 @@ impl KernelDb {
             };
             return Err(KernelDbError::Validation(format!(
                 "{subject} runs model {model} on backend {}, whose kind {} answers gate decisions and runs no chat \
-                 turn, so it cannot fill the `{role}` slot; {fix}, and a `gate` slot may keep {}/{model}",
+                 turn, so it cannot fill the `{role}` slot; {fix}, and bind a guardian character for {}/{model}",
                 backend.name, backend.kind, backend.name
             )));
         }

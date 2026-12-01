@@ -13,7 +13,7 @@
 /// Top-level verbs that need the `house` capability (kernel administration).
 pub(crate) const HOUSE_VERBS: &[&str] = &[
     "alias", "attach", "audio", "backend", "binding", "cc", "config", "council", "cp",
-    "db", "doc", "embedding", "hook", "mcp", "midi", "play", "policy",
+    "db", "doc", "embedding", "gate", "hook", "mcp", "midi", "play", "policy",
     "preset", "price", "rc", "roster", "swap", "system", "transport",
 ];
 

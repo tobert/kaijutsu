@@ -483,15 +483,30 @@ impl Default for Setup {
 }
 
 fn gate_toml(setup: &Setup) -> String {
+    let judge_section = match (setup.bump_only, setup.bump_limit) {
+        (true, _) => {
+            let esc = setup.escalate.map_or_else(String::new, |(bumps, minutes)| {
+                format!("\nescalate = {{ bumps = {bumps}, minutes = {minutes} }}")
+            });
+            format!("[judge]\nmode = \"bump-only\"{esc}\n")
+        }
+        (false, Some(limit)) => {
+            let esc = setup.escalate.map_or_else(String::new, |(bumps, minutes)| {
+                format!("\nescalate = {{ bumps = {bumps}, minutes = {minutes} }}")
+            });
+            format!("[judge]\nmode = \"bumper\"\nbump_limit = {limit}{esc}\n")
+        }
+        (false, None) => String::new(),
+    };
     format!(
         r#"[global]
 {global}
 
+{judge_section}
 [council]
 contexts = {contexts}
 reviewer_contexts = {reviewer_contexts}
 house_rules = {house_rules}
-{mode}
 pool = {{ method = "loglinear", weights = "mass" }}
 deadline_ms = {deadline}
 
@@ -514,13 +529,6 @@ enabled = {enabled}
         contexts = if setup.chain { r#"["council-system"]"# } else { r#"["reviewer", "system-rules"]"# },
         reviewer_contexts = setup.reviewer_contexts,
         house_rules = setup.house_rules,
-        mode = match (setup.bump_only, setup.bump_limit) {
-            (true, _) => "mode = \"bump-only\"".to_string(),
-            (false, Some(limit)) => format!("mode = \"bumper\"\nbump_limit = {limit}"),
-            (false, None) => String::new(),
-        } + &setup.escalate.map_or_else(String::new, |(bumps, minutes)| {
-            format!("\nescalate = {{ bumps = {bumps}, minutes = {minutes} }}")
-        }),
         shell = if setup.bump_limit.is_some() || setup.bump_only { "shell-bump" } else { "shell-gate" },
         deadline = setup.deadline_ms,
         enabled = setup.enabled,
@@ -584,10 +592,9 @@ fn spec_backend(db: &crate::kernel_db::KernelDb, gate_server: &str, spec: &SlotS
     .unwrap()
 }
 
-/// Give `character` the council slot a seat needs, so an instance started
-/// for it afterwards runs on it: a `gate` slot (the default one at
-/// `gate_server` unless `gate` replaces it), and the model `mock-model` when
-/// `chat` is set. The character is created.
+/// Create `character` and bind a guardian character running `gate` (or the
+/// default council server at `gate_server`), plus `mock-model` when `chat` is
+/// set.
 fn bind_seat(
     db: &crate::kernel_db::KernelDb,
     character: PrincipalId,
@@ -596,7 +603,7 @@ fn bind_seat(
     gate: Option<&SlotSpec>,
     chat: bool,
 ) {
-    use crate::kernel_db::{CharacterModelRow, CharacterSlotRow};
+    use crate::kernel_db::CharacterModelRow;
     db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
         principal_id: character, name: name.into(), created_at: 0, retired_at: None,
         handoff_ctx: None, root_ctx: None, root: false,
@@ -604,20 +611,35 @@ fn bind_seat(
     .unwrap();
     let gate = gate.cloned().unwrap_or(SlotSpec::council("gate-council", Base::Gate));
     let backend = spec_backend(db, gate_server, &gate);
-    // A gate slot on a chat backend is the guardian's, and carries max_tokens.
-    db.set_character_slot(&CharacterSlotRow {
-        principal_id: character,
-        role: super::gate::GATE.into(),
+    let guardian_id = PrincipalId::new();
+    let guardian_name = format!("{name}-guardian");
+    db.insert_character(&crate::kernel_db::CharacterRow {
+        rc_dir: Some("guardian".into()),
+        console_ctx: None,
+        mcp_hub_ctx: None,
+        principal_id: guardian_id,
+        name: guardian_name,
+        created_at: 0,
+        retired_at: None,
+        handoff_ctx: None,
+        root_ctx: None,
+        root: false,
+    })
+    .unwrap();
+    db.set_character_model(&CharacterModelRow {
+        principal_id: guardian_id,
         backend_id: backend.backend_id,
         model: gate.model.into(),
-        max_tokens: (gate.kind != "council").then_some(4096),
+        max_tokens: (gate.kind != "council" && gate.kind != "decisions").then_some(4096),
         temperature: None,
         top_p: None,
         effort: None,
         thinking_budget: None,
         thinking_style: None,
+        decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, replay_phase: None,
     })
     .unwrap();
+    db.set_character_guardian(character, Some(guardian_id)).unwrap();
     if chat {
         let mock = spec_backend(db, gate_server, &SlotSpec { model: "mock-model", backend: "mock", kind: "mock", base: Base::None });
         db.set_character_model(&CharacterModelRow {
@@ -3765,7 +3787,7 @@ async fn a_seat_with_no_gate_slot_has_no_council() {
 #[tokio::test]
 async fn a_gate_slot_that_names_no_council_server_is_a_miss_naming_it() {
     let cases: [(&str, &str, Option<&str>, &str); 2] = [
-        ("chat-backend", "anthropic", Some("http://127.0.0.1:1"), "kind anthropic, not council"),
+        ("chat-backend", "anthropic", Some("http://127.0.0.1:1"), "has no provider"),
         ("no-address", "council", None, "has no base URL"),
     ];
     for (backend, kind, base_url, cause) in cases {
@@ -4247,17 +4269,29 @@ async fn a_guardian_denied_submission_resubmitted_asks() {
     rig.finish().await;
 }
 
-/// A chat-kind `gate` slot with the guardian off is the council's as
-/// before: with the council on, the decision misses because the slot names
-/// no council server.
+/// A chat guardian is on by default with no `[rc.<dir>.guardian]` block in
+/// `gate.toml`, and `[rc.<dir>.guardian] enabled = false` opts out.
 #[tokio::test]
-async fn a_chat_gate_slot_without_the_guardian_stays_a_council_miss() {
+async fn a_chat_guardian_is_on_by_default_and_opts_out_via_gate_toml() {
+    use crate::vfs::VfsOps;
     let gate = SlotSpec { model: "guardian-model", backend: "guardian", kind: "mock", base: Base::None };
     let rig = rig(Via::Tool, Setup { gate_slot: Some(gate), ..Setup::default() }).await;
+    // With no `[rc.coder.guardian]` switch, the chat guardian runs by default (and misses here because no mock provider is registered).
     assert_pending(Via::Tool, rig.submit("touch notes.txt").await);
     let decision = the_decision(&rig, &rig.only_ask());
-    assert_eq!(decision.decision.spec_name, "shell-gate");
-    assert!(decision.decision.miss_cause.unwrap().contains("not council"));
+    assert_eq!(decision.decision.spec_name, "guardian");
+    assert!(decision.decision.miss_cause.unwrap().contains("has no provider"));
+
+    // Opting out in gate.toml turns off the guardian for coder without unbinding it.
+    let path = kaijutsu_types::paths::config_path(crate::kj::gate_policy::GATE_CONFIG_FILE);
+    rig.d
+        .kernel()
+        .vfs()
+        .write_all(std::path::Path::new(&path), b"[rc.coder.guardian]\nenabled = false\n")
+        .await
+        .unwrap();
+    assert_pending(Via::Tool, rig.submit("touch opted-out.txt").await);
+    assert_eq!(decisions_in(&rig, &rig.ctx).len(), 1, "no second judge decision after opt-out");
     rig.finish().await;
 }
 

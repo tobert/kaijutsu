@@ -125,6 +125,8 @@ impl KernelDb {
             "ALTER TABLE context_slots ADD COLUMN replay_phase TEXT CHECK (replay_phase IS NULL OR replay_phase IN ('on', 'off'))",
             "ALTER TABLE contexts ADD COLUMN board_id BLOB REFERENCES boards(board_id)",
             "ALTER TABLE characters ADD COLUMN accepts_pings INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE contexts ADD COLUMN guardian_id BLOB",
+            "ALTER TABLE characters ADD COLUMN guardian_id BLOB",
         ];
         for sql in alters {
             match conn.execute(sql, []) {
@@ -217,7 +219,18 @@ impl KernelDb {
         Self::migrate_council_backends(conn)?;
         Self::migrate_context_shadows(conn)?;
         Self::migrate_shell_facade_swap(conn)?;
+        Self::drop_retired_gate_slots(conn)?;
         Self::ensure_context_guards(conn)?;
+        Ok(())
+    }
+
+    /// Remove retired `gate` character slots; judging now binds a guardian
+    /// character via `characters.guardian_id` / `contexts.guardian_id`.
+    fn drop_retired_gate_slots(conn: &Connection) -> KernelDbResult<()> {
+        let removed = conn.execute("DELETE FROM character_slots WHERE role = 'gate'", [])?;
+        if removed > 0 {
+            tracing::info!(removed, "dropped retired `gate` character slots; bind a guardian character instead");
+        }
         Ok(())
     }
 

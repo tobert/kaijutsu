@@ -1,6 +1,6 @@
-//! The decisions judge: a hosted Decisions API on a context's `gate` slot
+//! The decisions judge: a hosted Decisions API on a bound guardian character
 //! that judges a shell submission the gate's static rules escalate
-//! (`docs/approval-identity.md`, "The guardian").
+//! (`docs/approval-identity.md`, "Guardian characters and model judges").
 //!
 //! It reads what the guardian reads ([`super::guardian::evidence`]) as the
 //! decision's state, with the guardian's policy as the question's
@@ -161,22 +161,23 @@ fn classify(choice: &str, p: Probabilities, allow_at: f64) -> Outcome {
     }
 }
 
-/// Ask the decisions judge on `bound` (the context's `gate` slot) about the
-/// planned `action`. Every failure is a miss with its cause: a tripped
-/// missing evidence, a slot whose backend is not a decisions client, a
-/// failed request, or an answer that does not match the question. Runs with
-/// no database lock held.
+/// Ask the decisions judge on `resolved` (the bound guardian character) about
+/// the planned `action`. Every failure is a miss with its cause: missing
+/// evidence, a backend with no decisions client, a failed request, or an answer
+/// that does not match the question. Runs with no database lock held.
 pub(crate) async fn judge(
     kernel: &crate::Kernel,
-    bound: &crate::model_resolution::BoundSlot,
+    resolved: &crate::model_resolution::ResolvedGuardian,
     config: &crate::kj::gate_policy::GuardianConfig,
     context: kaijutsu_types::ContextId,
     action: &serde_json::Value,
     programs: &[ShownProgram],
 ) -> Judged {
     let started = std::time::Instant::now();
-    let mut judged = Judged::begin(JudgeKind::Decisions, bound, config);
-    let evidence = match super::guardian::evidence(kernel, config, JudgeKind::Decisions, context, action, programs).await {
+    let mut judged = Judged::begin(JudgeKind::Decisions, resolved, config);
+    let evidence = match super::guardian::evidence(
+        kernel, config, JudgeKind::Decisions, Some(&resolved.guardian_name), context, action, programs,
+    ).await {
         Ok(evidence) => evidence,
         Err(cause) => return judged.missed(started, cause),
     };
@@ -186,9 +187,9 @@ pub(crate) async fn judge(
     if let Err(cause) = judged.keep_evidence(kernel, &instructions, &evidence.prompt) {
         return judged.missed(started, cause);
     }
-    let provider = kernel.llm().read().await.get(&bound.backend);
+    let provider = kernel.llm().read().await.get(&resolved.backend);
     let Some(client) = provider.as_deref().and_then(crate::llm::Provider::decisions) else {
-        let cause = format!("backend {} has no decisions client in the kernel's registry", bound.backend);
+        let cause = format!("backend {} has no decisions client in the kernel's registry", resolved.backend);
         return judged.missed(started, cause);
     };
     let deadline = std::time::Duration::from_millis(config.deadline_ms);
@@ -199,7 +200,7 @@ pub(crate) async fn judge(
     {
         questions.insert(VIBE_QUESTION.to_string(), vibe_q);
     }
-    let response = match client.decide(&bound.slot.model, state, questions, deadline).await {
+    let response = match client.decide(&resolved.model, state, questions, deadline).await {
         Ok(response) => response,
         Err(e) => {
             let cause = format!("{} failed: {e}", judged.name());
@@ -208,7 +209,7 @@ pub(crate) async fn judge(
     };
     let usage = &response.usage;
     if let Err(e) = crate::runtime::llm_stream::record_turn_spend(
-        kernel.kernel_db(), None, client.provider_name(), &bound.slot.model,
+        kernel.kernel_db(), None, client.provider_name(), &resolved.model,
         Some(usage.input_tokens), Some(usage.output_tokens), &None,
     ) {
         tracing::error!(target: "kaijutsu::council", error = %e, "the decisions judge's spend could not be recorded");
