@@ -1971,7 +1971,9 @@ impl KaijutsuMcp {
     }
 }
 
-#[tool_handler]
+// The instance's router, which `with_structured_output` edits; the macro's
+// default builds a fresh one and would serve the static output schema.
+#[tool_handler(router = self.tool_router)]
 #[prompt_handler]
 impl ServerHandler for KaijutsuMcp {
     /// Every tool call tracks cancellation by `RequestId` and dispatches
@@ -2846,6 +2848,10 @@ mod tests {
         assert!(host.tool_router.map["shell"].attr.output_schema.is_none());
         let script = KaijutsuMcp::new().with_structured_output(true);
         assert!(script.tool_router.map["shell"].attr.output_schema.is_some());
+        // What the handler serves (`tools/list`, `get_tool`), not only the map.
+        let served = |mcp: &KaijutsuMcp| ServerHandler::get_tool(mcp, "shell").expect("shell is served").output_schema;
+        assert!(served(&host).is_none(), "an agent host is served no output schema");
+        assert!(served(&script).is_some(), "a script is served the output schema");
     }
 
     fn envelope(status: ShellStatus) -> ShellEnvelope {
