@@ -696,6 +696,43 @@ mod tests {
         assert_eq!(cont.input, [json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "two" }] })]);
     }
 
+    /// A reply that searched continues like any other: the replayed
+    /// `web_search_call` item matches the server's, and the next turn sends
+    /// only its new message.
+    ///
+    /// Falsified by a full resend because the search item or the cited
+    /// text compares unequal.
+    #[test]
+    fn a_reply_that_searched_continues() {
+        use crate::llm::{ProviderRaw, RESPONSES_DIALECT};
+        let mut opts = opts();
+        opts.hosted = vec![crate::llm::stream::HostedToolSpec {
+            name: "web_search".into(), wire_type: "web_search".into(), max_uses: None,
+            allowed_domains: Vec::new(), blocked_domains: Vec::new(),
+        }];
+        let search = json!({ "id": "ws_1", "type": "web_search_call", "status": "completed",
+            "action": { "type": "search", "query": "rust", "sources": [{ "type": "url", "url": "https://rust-lang.org" }] } });
+        let raw = ProviderRaw { dialect: RESPONSES_DIALECT.into(), block: search.clone() };
+        let first = [Message::user("one")];
+        let server = vec![
+            json!({ "type": "reasoning", "id": "rs_1", "encrypted_content": "R1", "summary": [] }),
+            search.clone(),
+            json!({ "type": "message", "id": "msg_1", "status": "completed", "role": "assistant",
+                "content": [{ "type": "output_text", "text": "Rust 1.100", "logprobs": [],
+                    "annotations": [{ "type": "url_citation", "url": "https://rust-lang.org", "start_index": 0, "end_index": 4, "title": "Rust" }] }] }),
+        ];
+        let last = Exchange::after(&body(&opts, &first), &server, "resp_1".into());
+        let reply = Message::assistant_reply(vec![
+            ContentBlock::Reasoning { text: String::new(), signature: Some(format!("{REASONING_SIGNATURE_PREFIX}R1")) },
+            ContentBlock::HostedCall { id: "ws_1".into(), name: "web_search".into(), input: search["action"].clone(), raw: raw.clone() },
+            ContentBlock::HostedResult { call_id: "ws_1".into(), name: "web_search".into(), content: "searched: rust".into(), is_error: false, raw },
+            ContentBlock::CitedText { text: "Rust 1.100".into(), citations: ProviderRaw { dialect: RESPONSES_DIALECT.into(), block: json!([]) } },
+        ]).unwrap();
+        let next = [Message::user("one"), reply, Message::user("two")];
+        let cont = continuation(&last, &body(&opts, &next)).expect("a reply that searched continues");
+        assert_eq!(cont.input, [json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "two" }] })]);
+    }
+
     /// The second step of a turn continues from the first step's request,
     /// whose input held reasoning.
     #[test]
