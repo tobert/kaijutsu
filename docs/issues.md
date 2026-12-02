@@ -494,6 +494,7 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
 ## Server-side tools & Alibaba backend (2026-11-06)
 
 - **Hosted tools.** Provider-run tools (Alibaba web search, Anthropic server tool use) are in progress: `docs/hosted-tools.md`.
+- **The Gemini decoder drops a trailing signature.** After text, Gemini ends a reply with an empty text part carrying a `thoughtSignature`; `gemini/stream.rs` keeps it only while a thinking block is open, so a text reply's signature never goes back. Gemini calls returning it recommended, not required (a hosted-search replay was accepted without it, 2026-12-02).
 - **A context's hosted tools are not shown.** `kj character show` lists a character's; nothing lists the copy in a context's `model` slot (`context_slot_hosted_tools`). `kj context info` is the natural home.
 - **Five kernel tests fail on main 218f0f5a.** `migrate_slot_roles::a_character_s_type_slot_becomes_its_model_and_the_rest_are_reported`, `kj::context::banto_stance_names_its_senpai_from_the_kernel_fact`, `context_create_as_preserves_character_names_in_rc_and_handoff_advice`, `context_create_as_records_performer_and_loads_director_handoff`, and `house_verb_tests::help_fits_the_model_preview_for_every_seat` (house `kj help` is 4173 bytes, over 4096). Found 2026-12-02 from the hosted-tools worktree; uncommitted work on main touched the same files.
 - **Alibaba backend.** Cache write details and Token Plan credit billing need live validation against captured responses.

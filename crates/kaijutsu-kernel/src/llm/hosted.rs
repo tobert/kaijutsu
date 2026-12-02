@@ -32,7 +32,8 @@ impl HostedOffer {
 /// blocks the decoder records. `web_search_20260209` filters results with
 /// code execution, whose blocks the decoder refuses, so it waits for a live
 /// capture (docs/hosted-tools.md, "Open"). Responses filters by allowed
-/// domain only and caps calls per response, not per tool.
+/// domain only and caps calls per response, not per tool; Gemini grounding
+/// takes no options.
 pub fn offers(kind: BackendKind) -> &'static [HostedOffer] {
     match kind {
         BackendKind::Anthropic => {
@@ -47,6 +48,13 @@ pub fn offers(kind: BackendKind) -> &'static [HostedOffer] {
             wire_types: &["web_search"],
             max_uses: false,
             allowed_domains: true,
+            blocked_domains: false,
+        }],
+        BackendKind::Gemini => &[HostedOffer {
+            name: "web_search",
+            wire_types: &["google_search"],
+            max_uses: false,
+            allowed_domains: false,
             blocked_domains: false,
         }],
         _ => &[],
@@ -194,6 +202,7 @@ mod tests {
     fn each_kind_runs_its_own_search_with_the_options_it_takes() {
         assert!(check_offer(BackendKind::Anthropic, "a", &spec("web_search", "web_search_20250305")).is_ok());
         assert!(check_offer(BackendKind::ChatGpt, "c", &spec("web_search", "web_search")).is_ok());
+        assert!(check_offer(BackendKind::Gemini, "g", &spec("web_search", "google_search")).is_ok());
         assert!(check_offer(BackendKind::ChatGpt, "c", &spec("web_search", "web_search_20250305")).is_err());
         assert!(check_offer(BackendKind::DeepSeek, "d", &spec("web_search", "web_search")).is_err());
 
@@ -211,6 +220,9 @@ mod tests {
         let mut blocked = spec("web_search", "web_search");
         blocked.blocked_domains = vec!["example.com".into()];
         assert!(check_offer(BackendKind::ChatGpt, "c", &blocked).unwrap_err().contains("blocked"));
+        let mut gemini = spec("web_search", "google_search");
+        gemini.allowed_domains = vec!["rust-lang.org".into()];
+        assert!(check_offer(BackendKind::Gemini, "g", &gemini).unwrap_err().contains("allowed"));
     }
 
     use super::*;

@@ -8,6 +8,8 @@
 //! - [`stream`] — SSE → kaijutsu `StreamEvent` state machine.
 
 pub mod build;
+#[cfg(test)]
+mod live;
 pub mod models;
 pub mod sse;
 pub mod stream;

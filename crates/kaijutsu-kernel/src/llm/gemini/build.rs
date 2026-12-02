@@ -30,9 +30,21 @@ fn own_signature(signature: Option<&str>) -> Option<String> {
 pub fn build_request(opts: &BuildOpts, messages: &[Message]) -> LlmResult<GenerateContentRequest> {
     // Hosted content another dialect wrote arrives as ordinary tool calls
     // (docs/hosted-tools.md); nothing below sees a hosted block.
-    let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, "gemini");
+    let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, crate::llm::GEMINI_DIALECT);
     let (opts, messages) = lowered.as_ref().map_or((opts, messages), |(opts, messages)| (opts, messages.as_slice()));
     crate::llm::openai::build::warn_response_shape_dropped(opts, "gemini");
+    for msg in messages {
+        let MessageContent::Blocks(blocks) = &msg.content else { continue };
+        for block in blocks {
+            if let ContentBlock::HostedCall { raw, .. } | ContentBlock::HostedResult { raw, .. } = block
+                && let Err(error) = serde_json::from_value::<Part>(raw.block.clone())
+            {
+                return Err(crate::llm::LlmError::InvalidRequest(format!(
+                    "a recorded Gemini tool part does not parse ({error}), and leaving it out would change the history its signatures bind"
+                )));
+            }
+        }
+    }
     if !opts.cache_breakpoints.is_empty() {
         tracing::debug!(
             count = opts.cache_breakpoints.len(),
@@ -68,8 +80,9 @@ pub fn build_request(opts: &BuildOpts, messages: &[Message]) -> LlmResult<Genera
         }
     }
 
-    let tools = (!opts.tools.is_empty()).then(|| {
-        vec![Tool {
+    let mut tools: Vec<Tool> = Vec::new();
+    if !opts.tools.is_empty() {
+        tools.push(Tool {
             function_declarations: opts
                 .tools
                 .iter()
@@ -79,8 +92,21 @@ pub fn build_request(opts: &BuildOpts, messages: &[Message]) -> LlmResult<Genera
                     parameters_json_schema: Some(t.input_schema.clone()),
                 })
                 .collect(),
-        }]
-    });
+            google_search: None,
+        });
+    }
+    for tool in &opts.hosted {
+        match tool.wire_type.as_str() {
+            "google_search" => tools.push(Tool { function_declarations: Vec::new(), google_search: Some(serde_json::json!({})) }),
+            other => {
+                return Err(crate::llm::LlmError::InvalidRequest(format!(
+                    "gemini runs no hosted tool of type {other}; the context's model slot names one its backend does not run"
+                )));
+            }
+        }
+    }
+    let tool_config = (!opts.hosted.is_empty()).then(|| serde_json::json!({ "includeServerSideToolInvocations": true }));
+    let tools = (!tools.is_empty()).then_some(tools);
 
     let thinking_config = resolve_thinking(opts)?;
     let generation_config = Some(GenerationConfig {
@@ -94,6 +120,7 @@ pub fn build_request(opts: &BuildOpts, messages: &[Message]) -> LlmResult<Genera
         system_instruction,
         contents,
         tools,
+        tool_config,
         generation_config,
         labels: crate::llm::session::key(opts).map(|context| [("kaijutsu_context".to_string(), context)].into()),
     })
@@ -209,7 +236,10 @@ fn build_assistant_block(
             })
         }
         ContentBlock::ToolResult { .. } | ContentBlock::Media { .. } => None,
-        ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => unreachable!("build_request lowers hosted content first"),
+        // Lowering left only this dialect's own: each part goes back as
+        // written, with its signature.
+        // `build_request` refused any that does not parse.
+        ContentBlock::HostedCall { raw, .. } | ContentBlock::HostedResult { raw, .. } => serde_json::from_value::<Part>(raw.block.clone()).ok(),
     }
 }
 
@@ -217,6 +247,56 @@ fn build_assistant_block(
 mod tests {
     use super::*;
     use crate::llm::ToolDefinition;
+
+    /// Hosted search: the request offers `googleSearch` beside the function
+    /// tools and includes server-side invocations; a reply this dialect
+    /// wrote replays its signed tool parts as written, then its text; a
+    /// reply Claude wrote reads as an ordinary call and response.
+    ///
+    /// Falsified by a missing tool or tool config, a part or signature
+    /// changed or dropped, or a Claude block reaching the request.
+    #[test]
+    fn hosted_search_is_offered_replayed_and_lowered() {
+        use crate::llm::{ProviderRaw, ANTHROPIC_DIALECT, GEMINI_DIALECT};
+        let mut opts = BuildOpts::new("gemini-3.5-flash", 1024);
+        opts.tools = vec![ToolDefinition { name: "ls".into(), description: "list".into(), input_schema: serde_json::json!({ "type": "object" }) }];
+        opts.hosted = vec![crate::llm::stream::HostedToolSpec {
+            name: "web_search".into(),
+            wire_type: "google_search".into(),
+            max_uses: None,
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
+        }];
+        let call_part = serde_json::json!({ "toolCall": { "toolType": "GOOGLE_SEARCH_WEB", "args": { "queries": ["rust"] }, "id": "call_1" }, "thoughtSignature": "cSig" });
+        let response_part = serde_json::json!({ "toolResponse": { "toolType": "GOOGLE_SEARCH_WEB", "response": {}, "id": "call_1" }, "thoughtSignature": "rSig" });
+        let own = Message::assistant_reply(vec![
+            ContentBlock::HostedCall { id: "call_1".into(), name: "web_search".into(), input: serde_json::json!({ "queries": ["rust"] }),
+                raw: ProviderRaw { dialect: GEMINI_DIALECT.into(), block: call_part.clone() } },
+            ContentBlock::HostedResult { call_id: "call_1".into(), name: "web_search".into(), content: "searched: rust".into(), is_error: false,
+                raw: ProviderRaw { dialect: GEMINI_DIALECT.into(), block: response_part.clone() } },
+            ContentBlock::CitedText { text: "Rust 1.100".into(), citations: ProviderRaw { dialect: GEMINI_DIALECT.into(), block: serde_json::json!({}) } },
+        ]).unwrap();
+        let claude = Message::assistant_reply(vec![
+            ContentBlock::HostedCall { id: "srvtoolu_1".into(), name: "web_search".into(), input: serde_json::json!({ "query": "q" }),
+                raw: ProviderRaw { dialect: ANTHROPIC_DIALECT.into(), block: serde_json::json!({ "type": "server_tool_use" }) } },
+            ContentBlock::HostedResult { call_id: "srvtoolu_1".into(), name: "web_search".into(), content: "A <https://a>".into(), is_error: false,
+                raw: ProviderRaw { dialect: ANTHROPIC_DIALECT.into(), block: serde_json::json!({ "type": "web_search_tool_result" }) } },
+            ContentBlock::Text { text: "done".into() },
+        ]).unwrap();
+        let req = build_request(&opts, &[Message::user("q"), own, Message::user("again"), claude, Message::user("more")]).unwrap();
+        let body = serde_json::to_value(&req).unwrap();
+
+        assert_eq!(body["tools"][1], serde_json::json!({ "googleSearch": {} }), "{body}");
+        assert_eq!(body["tools"][0]["functionDeclarations"][0]["name"], "ls");
+        assert_eq!(body["toolConfig"], serde_json::json!({ "includeServerSideToolInvocations": true }));
+        let model = &body["contents"][1];
+        assert_eq!(model["role"], "model");
+        assert_eq!(model["parts"][0], call_part, "{model}");
+        assert_eq!(model["parts"][1], response_part, "{model}");
+        assert_eq!(model["parts"][2]["text"], "Rust 1.100");
+        let text = body.to_string();
+        assert!(text.contains("srvtoolu_1") && text.contains("A <https://a>") && !text.contains("server_tool_use"), "{body}");
+    }
 
     #[test]
     fn correlates_tool_result_name_and_preserves_thought_signature() {

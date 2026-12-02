@@ -295,6 +295,8 @@ pub struct ProviderRaw {
 pub const ANTHROPIC_DIALECT: &str = "anthropic";
 /// The dialect of the OpenAI Responses API (`llm/openai/responses/`).
 pub const RESPONSES_DIALECT: &str = "openai-responses";
+/// The dialect of the native Gemini API (`llm/gemini/`).
+pub const GEMINI_DIALECT: &str = "gemini";
 
 impl ContentBlock {
     /// Whether this block can carry an assistant reply on its own: text, a
@@ -1000,7 +1002,7 @@ impl Provider {
                 opts.controls.len()
             )));
         }
-        if !opts.hosted.is_empty() && !matches!(self, Self::Claude(c) if c.dialect() == claude::Dialect::Anthropic) && !matches!(self, Self::ChatGpt(_)) {
+        if !opts.hosted.is_empty() && !matches!(self, Self::Claude(c) if c.dialect() == claude::Dialect::Anthropic) && !matches!(self, Self::ChatGpt(_) | Self::Gemini(_)) {
             let names: Vec<&str> = opts.hosted.iter().map(|tool| tool.name.as_str()).collect();
             return Err(LlmError::InvalidRequest(format!(
                 "provider '{}' runs no hosted tools, and this request offers {}; \
