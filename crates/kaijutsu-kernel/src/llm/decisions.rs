@@ -1,8 +1,8 @@
 //! Hosted Decisions API client (`gate` slot only; no chat turns).
 //!
-//! Speaks OpenRouter (`state`) and Gemini (`input`) endpoints; validates
-//! 2–255 `choice` options locally and rejects mismatched or out-of-range
-//! probability responses.
+//! Speaks OpenRouter (`state`), Gemini (`input`), and OpenAI (`input`, array
+//! `questions`) endpoints; validates 2–255 `choice` options locally and
+//! rejects mismatched or out-of-range probability responses.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -20,6 +20,9 @@ pub const OPENROUTER_DECISIONS_URL: &str = "https://openrouter.ai/api/alpha/deci
 /// Google's Gemini Decisions endpoint.
 pub const GEMINI_DECISIONS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/decisions";
 
+/// OpenAI's Decisions endpoint.
+pub const OPENAI_DECISIONS_URL: &str = "https://api.openai.com/v1/decisions";
+
 /// The largest reply body read; a longer one is unreadable.
 pub const MAX_REPLY_BYTES: usize = 1 << 20;
 
@@ -27,17 +30,25 @@ pub const MAX_REPLY_BYTES: usize = 1 << 20;
 pub const PROBABILITY_SUM_TOLERANCE: f64 = 1e-3;
 
 /// Read a decisions endpoint: its wire, from the end of its path
-/// (`/api/alpha/decisions` is OpenRouter, `/v1beta/decisions` is Gemini),
-/// and the URL as it is stored and sent, trimmed and without a trailing
-/// slash. The endpoint is https, or http on a loopback host, and carries no
-/// user info, query, or fragment, where a key would sit in config; that
-/// refusal does not echo the URL. Any other URL is refused, naming both
-/// APIs' endpoints.
+/// (`/api/alpha/decisions` is OpenRouter, `/v1beta/decisions` is Gemini,
+/// `/v1/decisions` is OpenAI), and the URL as it is stored and sent, trimmed
+/// and without a trailing slash. The endpoint is https, or http on a
+/// loopback host, and carries no user info, query, or fragment, where a key
+/// would sit in config; that refusal does not echo the URL. Any other URL is
+/// refused, naming the APIs' endpoints. See [`endpoint_with_plain_http`] for
+/// a keyless gateway.
 pub fn endpoint(url: &str) -> Result<(Wire, String), String> {
+    endpoint_with_plain_http(url, false)
+}
+
+/// [`endpoint`], and with `allow_plain_http` also plain http to a remote
+/// host. Only a backend that sends no key may allow it (a Tailscale gateway
+/// that authenticates by network identity); a key never crosses cleartext.
+pub fn endpoint_with_plain_http(url: &str, allow_plain_http: bool) -> Result<(Wire, String), String> {
     let refuse = |why: String| {
         format!(
-            "{why}; a decisions backend's --base-url is the full endpoint, {OPENROUTER_DECISIONS_URL} \
-             or {GEMINI_DECISIONS_URL} (another https host with the same path works too)"
+            "{why}; a decisions backend's --base-url is the full endpoint, {OPENROUTER_DECISIONS_URL}, \
+             {GEMINI_DECISIONS_URL}, or {OPENAI_DECISIONS_URL} (another https host with the same path works too)"
         )
     };
     let url = url.trim();
@@ -58,10 +69,11 @@ pub fn endpoint(url: &str) -> Result<(Wire, String), String> {
     };
     let host = match (parsed.scheme(), parsed.host_str()) {
         ("https", Some(host)) => host,
-        ("http", Some(host)) if loopback => host,
+        ("http", Some(host)) if loopback || allow_plain_http => host,
         (scheme, _) => {
             return Err(refuse(format!(
-                "{url} uses {scheme}; a decisions endpoint is https, or http on a loopback host"
+                "{url} uses {scheme}; a decisions endpoint is https, or http on a loopback host \
+                 (plain http to another host needs --key-optional with no --api-key-env or --api-key-file)"
             )));
         }
     };
@@ -70,6 +82,8 @@ pub fn endpoint(url: &str) -> Result<(Wire, String), String> {
         Wire::OpenRouter
     } else if path.ends_with("/v1beta/decisions") {
         Wire::Gemini
+    } else if path.ends_with("/v1/decisions") {
+        Wire::OpenAi
     } else {
         return Err(refuse(format!("{url} is not a Decisions endpoint")));
     };
@@ -88,6 +102,9 @@ pub enum Wire {
     OpenRouter,
     /// `x-goog-api-key`, the state under `input` as text.
     Gemini,
+    /// Bearer key, the state under `input` as text, and `questions`,
+    /// `answers`, and `probabilities` as arrays.
+    OpenAi,
 }
 
 impl Wire {
@@ -96,11 +113,18 @@ impl Wire {
         endpoint(url).map(|(wire, _)| wire)
     }
 
+    /// [`Self::for_url`] for a backend that may allow plain http
+    /// ([`endpoint_with_plain_http`]).
+    pub fn for_url_with_plain_http(url: &str, allow_plain_http: bool) -> Result<Self, String> {
+        endpoint_with_plain_http(url, allow_plain_http).map(|(wire, _)| wire)
+    }
+
     /// The API's name, for `kj backend show`.
     pub fn label(self) -> &'static str {
         match self {
             Self::OpenRouter => "OpenRouter Decisions API",
             Self::Gemini => "Gemini Decisions API",
+            Self::OpenAi => "OpenAI Decisions API",
         }
     }
 
@@ -110,17 +134,20 @@ impl Wire {
         match self {
             Self::OpenRouter => "OPENROUTER_API_KEY",
             Self::Gemini => "GEMINI_API_KEY",
+            Self::OpenAi => "OPENAI_API_KEY",
         }
     }
 
     /// The standard key variable for `url`, read only when it is the API's
-    /// own endpoint, [`OPENROUTER_DECISIONS_URL`] or [`GEMINI_DECISIONS_URL`].
+    /// own endpoint: [`OPENROUTER_DECISIONS_URL`], [`GEMINI_DECISIONS_URL`], or
+    /// [`OPENAI_DECISIONS_URL`].
     /// Any other host, a proxy included, names its own key source, so one
     /// provider's key never goes to another host.
     pub fn hosted_key_env(url: &str) -> Option<&'static str> {
         match endpoint(url).ok()?.1.as_str() {
             OPENROUTER_DECISIONS_URL => Some(Self::OpenRouter.standard_env_var()),
             GEMINI_DECISIONS_URL => Some(Self::Gemini.standard_env_var()),
+            OPENAI_DECISIONS_URL => Some(Self::OpenAi.standard_env_var()),
             _ => None,
         }
     }
@@ -130,6 +157,7 @@ impl Wire {
         match self {
             Self::OpenRouter => vec!["typesafe/jev-1.13", "~typesafe/jev-latest"],
             Self::Gemini => vec!["gemini-decision-1"],
+            Self::OpenAi => vec!["gpt-6-luna"],
         }
     }
 }
@@ -223,10 +251,39 @@ impl DecisionRequest {
         Ok(Self { wire, model: model.into(), state, questions })
     }
 
-    /// The JSON body for this request's wire. Gemini reads its context as
-    /// text, so a JSON `state` goes as its pretty-printed text and a string
-    /// `state` as itself.
+    /// The JSON body for this request's wire. Gemini and OpenAI read their
+    /// context as text, so a JSON `state` goes as its pretty-printed text and
+    /// a string `state` as itself. OpenAI's `questions` is an array of
+    /// `{type, name, instructions, choices}`.
     pub fn body(&self) -> serde_json::Value {
+        let input_text = || match &self.state {
+            serde_json::Value::String(s) => s.clone(),
+            other => serde_json::to_string_pretty(other).expect("a JSON value serializes"),
+        };
+        if self.wire == Wire::OpenAi {
+            let questions: Vec<serde_json::Value> = self
+                .questions
+                .iter()
+                .map(|(id, q)| {
+                    let choices: Vec<serde_json::Value> = q
+                        .options
+                        .iter()
+                        .map(|(label, meaning)| serde_json::json!({"value": label, "description": meaning}))
+                        .collect();
+                    serde_json::json!({
+                        "type": "choice",
+                        "name": id,
+                        "instructions": q.instructions,
+                        "choices": choices,
+                    })
+                })
+                .collect();
+            return serde_json::json!({
+                "model": self.model,
+                "input": input_text(),
+                "questions": questions,
+            });
+        }
         let questions: serde_json::Map<String, serde_json::Value> = self
             .questions
             .iter()
@@ -245,17 +302,12 @@ impl DecisionRequest {
                 "state": self.state,
                 "questions": questions,
             }),
-            Wire::Gemini => {
-                let input = match &self.state {
-                    serde_json::Value::String(s) => s.clone(),
-                    other => serde_json::to_string_pretty(other).expect("a JSON value serializes"),
-                };
-                serde_json::json!({
-                    "model": self.model,
-                    "input": input,
-                    "questions": questions,
-                })
-            }
+            Wire::Gemini => serde_json::json!({
+                "model": self.model,
+                "input": input_text(),
+                "questions": questions,
+            }),
+            Wire::OpenAi => unreachable!("an OpenAI body returned above"),
         }
     }
 }
@@ -273,6 +325,37 @@ pub struct ChoiceAnswer {
 }
 
 impl ChoiceAnswer {
+    /// Reads one answer object in `wire`'s shape: `probabilities` is a map
+    /// of label to probability on OpenRouter and Gemini, and a list of
+    /// `{value, probability}` on OpenAI, where a repeated `value` is refused.
+    fn read(wire: Wire, value: &serde_json::Value) -> Result<Self, String> {
+        match wire {
+            Wire::OpenRouter | Wire::Gemini => serde_json::from_value(value.clone()).map_err(|e| e.to_string()),
+            Wire::OpenAi => {
+                #[derive(Deserialize)]
+                struct Probability {
+                    value: String,
+                    probability: f64,
+                }
+                #[derive(Deserialize)]
+                struct Raw {
+                    choice: String,
+                    probabilities: Vec<Probability>,
+                    #[serde(default)]
+                    confidence: Option<f64>,
+                }
+                let raw: Raw = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+                let mut probabilities = BTreeMap::new();
+                for p in raw.probabilities {
+                    if probabilities.insert(p.value.clone(), p.probability).is_some() {
+                        return Err(format!("the reply gives option {:?} a probability twice", p.value));
+                    }
+                }
+                Ok(Self { choice: raw.choice, probabilities, confidence: raw.confidence })
+            }
+        }
+    }
+
     /// Checks the answer against its question: the label is an option;
     /// every option, and only an option, has a probability from 0 to 1;
     /// they sum to 1 within [`PROBABILITY_SUM_TOLERANCE`]; the label is the
@@ -377,7 +460,7 @@ impl DecisionResponse {
         struct Raw {
             #[serde(default)]
             model: Option<String>,
-            answers: BTreeMap<String, serde_json::Value>,
+            answers: serde_json::Value,
             #[serde(default)]
             usage: DecisionUsage,
             #[serde(default)]
@@ -385,12 +468,34 @@ impl DecisionResponse {
         }
         let raw: Raw = serde_json::from_str(body).map_err(|e| DecideError::Unreadable(e.to_string()))?;
         let mismatch = |id: &str, why: String| DecideError::Mismatch { id: id.to_string(), why };
-        if let Some(extra) = raw.answers.keys().find(|k| !req.questions.contains_key(*k)) {
+        // OpenRouter and Gemini key `answers` by question id; OpenAI lists
+        // them, each carrying its `name`. Each wire reads only its own shape.
+        let raw_answers: BTreeMap<String, serde_json::Value> = match req.wire {
+            Wire::OpenAi => {
+                let items = raw
+                    .answers
+                    .as_array()
+                    .ok_or_else(|| DecideError::Unreadable("the reply's answers are not an array".into()))?;
+                let mut by_name = BTreeMap::new();
+                for item in items {
+                    let name = item.get("name").and_then(|n| n.as_str()).ok_or_else(|| {
+                        DecideError::Unreadable("an answer in the reply has no string name".into())
+                    })?;
+                    if by_name.insert(name.to_string(), item.clone()).is_some() {
+                        return Err(mismatch(name, "the reply answers it twice".into()));
+                    }
+                }
+                by_name
+            }
+            Wire::OpenRouter | Wire::Gemini => serde_json::from_value(raw.answers)
+                .map_err(|e| DecideError::Unreadable(format!("the reply's answers are not a map by question: {e}")))?,
+        };
+        if let Some(extra) = raw_answers.keys().find(|k| !req.questions.contains_key(*k)) {
             return Err(mismatch(extra, "the reply answers a question that was not asked".into()));
         }
         let mut answers = BTreeMap::new();
         for (id, question) in &req.questions {
-            let Some(value) = raw.answers.get(id) else {
+            let Some(value) = raw_answers.get(id) else {
                 if question.optional {
                     continue;
                 }
@@ -403,7 +508,7 @@ impl DecisionResponse {
                 }
                 return Err(mismatch(id, format!("asked for a choice answer, got type {kind}")));
             }
-            let answer: ChoiceAnswer = match serde_json::from_value(value.clone()) {
+            let answer = match ChoiceAnswer::read(req.wire, value) {
                 Ok(a) => a,
                 Err(_) if question.optional => continue,
                 Err(e) => return Err(mismatch(id, format!("the choice answer could not be read: {e}"))),
@@ -467,13 +572,14 @@ fn provider_message(body: &str) -> String {
         .unwrap_or_else(|| body.to_string())
 }
 
-/// A decisions backend's client: one endpoint, one key, one wire.
+/// A decisions backend's client: one endpoint, one wire, and one key or
+/// none (a keyless gateway that authenticates by network identity).
 #[derive(Clone)]
 pub struct Client {
     name: String,
     wire: Wire,
     url: String,
-    key: String,
+    key: Option<String>,
     http: reqwest::Client,
     request_timeout: Duration,
     endpoint: Option<Arc<Endpoint>>,
@@ -492,10 +598,10 @@ impl fmt::Debug for Client {
 impl Client {
     /// `name` is the backend name; `url` is the full endpoint, whose path
     /// picks the wire ([`Wire::for_url`]). No call takes longer than
-    /// `request_timeout`.
+    /// `request_timeout`. A keyed client refuses plain http to a remote
+    /// host, so the key never crosses cleartext.
     pub fn new(name: impl Into<String>, url: &str, key: impl Into<String>, request_timeout: Duration) -> LlmResult<Self> {
         let name = name.into();
-        let (wire, url) = endpoint(url).map_err(|e| LlmError::InvalidRequest(format!("backend '{name}': {e}")))?;
         let key = key.into();
         if reqwest::header::HeaderValue::from_str(&key).is_err() {
             return Err(LlmError::AuthError(format!(
@@ -503,6 +609,30 @@ impl Client {
                  such as a newline)"
             )));
         }
+        Self::build(name, url, Some(key), false, request_timeout)
+    }
+
+    /// A client that sends no key, for a gateway that authenticates by
+    /// network identity. It allows plain http to a remote host and sends no
+    /// `Authorization` or `x-goog-api-key` header.
+    pub fn keyless(name: impl Into<String>, url: &str, request_timeout: Duration) -> LlmResult<Self> {
+        Self::keyless_with_plain_http(name, url, true, request_timeout)
+    }
+
+    /// [`Self::keyless`], with plain http to a remote host allowed only when
+    /// `allow_plain_http` is set.
+    pub fn keyless_with_plain_http(
+        name: impl Into<String>,
+        url: &str,
+        allow_plain_http: bool,
+        request_timeout: Duration,
+    ) -> LlmResult<Self> {
+        Self::build(name.into(), url, None, allow_plain_http, request_timeout)
+    }
+
+    fn build(name: String, url: &str, key: Option<String>, allow_plain_http: bool, request_timeout: Duration) -> LlmResult<Self> {
+        let (wire, url) = endpoint_with_plain_http(url, allow_plain_http)
+            .map_err(|e| LlmError::InvalidRequest(format!("backend '{name}': {e}")))?;
         // A redirect is never followed: reqwest keeps `x-goog-api-key` on a
         // redirect to another host.
         let http = reqwest::Client::builder()
@@ -556,9 +686,10 @@ impl Client {
             .await
             .map_err(|e| DecideError::Timeout(format!("backend '{}' had no free slot: {e}", self.name)))?;
         let post = self.http.post(&self.url);
-        let post = match self.wire {
-            Wire::OpenRouter => post.bearer_auth(&self.key),
-            Wire::Gemini => post.header("x-goog-api-key", &self.key),
+        let post = match (&self.key, self.wire) {
+            (None, _) => post,
+            (Some(key), Wire::OpenRouter | Wire::OpenAi) => post.bearer_auth(key),
+            (Some(key), Wire::Gemini) => post.header("x-goog-api-key", key),
         };
         let call = async {
             let mut resp = post.json(&req.body()).send().await.map_err(|e| DecideError::Transport(e.to_string()))?;
@@ -1006,5 +1137,283 @@ mod tests {
         let parsed = DecisionResponse::parse(bad_vibe, &req).unwrap();
         assert_eq!(parsed.answers["verdict"].choice, "allow");
         assert!(!parsed.answers.contains_key("vibe"));
+    }
+
+    /// OpenAI's reply to a choice, as a live OpenAI Decisions probe returns it.
+    const OPENAI_REPLY: &str = r#"{"model":"gpt-6-luna","answers":[
+      {"type":"choice","name":"verdict","choice":"risky",
+       "probabilities":[{"value":"safe","probability":0.0},{"value":"other","probability":0.0},{"value":"risky","probability":1.0}],
+       "confidence":1.0}],
+      "usage":{"input_tokens":145,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},
+               "output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":145}}"#;
+
+    #[test]
+    fn the_url_path_picks_the_openai_wire() {
+        assert_eq!(Wire::for_url(OPENAI_DECISIONS_URL), Ok(Wire::OpenAi));
+        assert_eq!(Wire::for_url("http://127.0.0.1:9/v1/decisions/"), Ok(Wire::OpenAi));
+        assert_eq!(Wire::for_url("https://proxy.test/openai/v1/decisions"), Ok(Wire::OpenAi));
+        assert_eq!(Wire::OpenAi.label(), "OpenAI Decisions API");
+        assert_eq!(Wire::OpenAi.standard_env_var(), "OPENAI_API_KEY");
+        assert_eq!(Wire::OpenAi.models(), vec!["gpt-6-luna"]);
+        let err = Wire::for_url("https://api.openai.com/v1").unwrap_err();
+        assert!(err.contains(OPENAI_DECISIONS_URL), "{err}");
+    }
+
+    /// `OPENAI_API_KEY` is the standard key only at api.openai.com's own endpoint.
+    ///
+    /// Falsified by an OpenAI key read for a proxy or a keyless gateway.
+    #[test]
+    fn the_openai_standard_key_is_read_only_at_its_own_host() {
+        assert_eq!(Wire::hosted_key_env(OPENAI_DECISIONS_URL), Some("OPENAI_API_KEY"));
+        assert_eq!(Wire::hosted_key_env("https://api.openai.com/v1/decisions/"), Some("OPENAI_API_KEY"));
+        for other in [
+            "https://proxy.test/v1/decisions",
+            "https://api.openai.com.evil.test/v1/decisions",
+            "https://api.openai.com/proxy/v1/decisions",
+            "https://api.openai.com/api/alpha/decisions",
+            "http://127.0.0.1:9/v1/decisions",
+            "http://gateway.test/v1/decisions",
+        ] {
+            assert_eq!(Wire::hosted_key_env(other), None, "{other}");
+        }
+    }
+
+    /// Plain http to a remote host validates only when the caller allows it,
+    /// and the strict reader still refuses it.
+    ///
+    /// Falsified by `endpoint` or `Wire::for_url` accepting a remote http URL.
+    #[test]
+    fn plain_http_to_a_remote_host_needs_the_keyless_allowance() {
+        let gateway = "http://gateway.test/v1/decisions/";
+        let err = Wire::for_url(gateway).unwrap_err();
+        assert!(err.contains("https"), "{err}");
+        assert!(endpoint_with_plain_http(gateway, false).is_err());
+        assert_eq!(
+            endpoint_with_plain_http(gateway, true),
+            Ok((Wire::OpenAi, "http://gateway.test/v1/decisions".to_string()))
+        );
+        assert_eq!(Wire::for_url_with_plain_http(gateway, true), Ok(Wire::OpenAi));
+        assert!(Wire::for_url_with_plain_http(gateway, false).is_err());
+        // The allowance is for plain http only: a secret in the URL and other schemes stay refused.
+        assert!(endpoint_with_plain_http("http://me:pw@gw.test/v1/decisions", true).is_err());
+        assert!(endpoint_with_plain_http("ftp://gw.test/v1/decisions", true).is_err());
+        assert!(endpoint_with_plain_http("http://gw.test/not/decisions", true).is_err());
+    }
+
+    #[test]
+    fn an_openai_request_sends_input_text_and_array_questions() {
+        let q = Choice::new("which", [("a", "first"), ("b", "second")]);
+        let req = DecisionRequest::new(Wire::OpenAi, "gpt-6-luna", json!({"cmd": "ls"}), one("department", q.clone())).unwrap();
+        assert_eq!(
+            req.body(),
+            json!({
+                "model": "gpt-6-luna",
+                "input": "{\n  \"cmd\": \"ls\"\n}",
+                "questions": [{"type": "choice", "name": "department", "instructions": "which",
+                               "choices": [{"value": "a", "description": "first"},
+                                           {"value": "b", "description": "second"}]}]
+            })
+        );
+        let text = DecisionRequest::new(Wire::OpenAi, "gpt-6-luna", "I was charged twice for my order.".into(), one("department", q)).unwrap();
+        assert_eq!(text.body()["input"], "I was charged twice for my order.");
+        assert!(text.body().get("state").is_none());
+    }
+
+    #[test]
+    fn the_openai_reply_parses_and_checks() {
+        let r = DecisionResponse::parse(OPENAI_REPLY, &request(Wire::OpenAi)).unwrap();
+        assert_eq!(r.model, "gpt-6-luna");
+        assert_eq!(r.usage, DecisionUsage { input_tokens: 145, output_tokens: 0, cost: None });
+        assert_eq!(r.id, None);
+        assert_eq!(r.answers["verdict"].choice, "risky");
+        assert_eq!(r.answers["verdict"].p("risky"), Some(1.0));
+        assert_eq!(r.answers["verdict"].p("safe"), Some(0.0));
+        assert_eq!(r.answers["verdict"].confidence, Some(1.0));
+    }
+
+    /// Each way an OpenAI reply can fail to match its question.
+    #[test]
+    fn an_openai_reply_that_does_not_match_the_question_is_an_error() {
+        let base: serde_json::Value = serde_json::from_str(OPENAI_REPLY).unwrap();
+        let cases: Vec<(&str, Box<dyn Fn(&mut serde_json::Value)>, &str)> = vec![
+            ("missing", Box::new(|v| v["answers"] = json!([])), "no answer"),
+            ("another kind", Box::new(|v| v["answers"][0] = json!({"type": "noul", "name": "verdict"})), "noul"),
+            ("invented label", Box::new(|v| v["answers"][0]["choice"] = json!("invented")), "invented"),
+            ("an unasked question", Box::new(|v| v["answers"][0]["name"] = json!("extra")), "not asked"),
+            (
+                "a duplicate answer name",
+                Box::new(|v| {
+                    let first = v["answers"][0].clone();
+                    v["answers"].as_array_mut().unwrap().push(first);
+                }),
+                "twice",
+            ),
+            (
+                "a duplicate probability value",
+                Box::new(|v| v["answers"][0]["probabilities"][1]["value"] = json!("safe")),
+                "\"safe\"",
+            ),
+            (
+                "an option with no probability",
+                Box::new(|v| {
+                    v["answers"][0]["probabilities"].as_array_mut().unwrap().pop();
+                }),
+                "\"risky\"",
+            ),
+            (
+                "a probability for a label not asked",
+                Box::new(|v| {
+                    v["answers"][0]["probabilities"].as_array_mut().unwrap().push(json!({"value": "extra", "probability": 0}));
+                }),
+                "\"extra\"",
+            ),
+            ("a probability above 1", Box::new(|v| v["answers"][0]["probabilities"][0]["probability"] = json!(1.5)), "1.5"),
+            ("a distribution not summing to 1", Box::new(|v| v["answers"][0]["probabilities"][0]["probability"] = json!(0.5)), "sum"),
+            ("a confidence above 1", Box::new(|v| v["answers"][0]["confidence"] = json!(1.5)), "confidence"),
+        ];
+        for (case, edit, needle) in cases {
+            let mut v = base.clone();
+            edit(&mut v);
+            let err = DecisionResponse::parse(&v.to_string(), &request(Wire::OpenAi)).unwrap_err();
+            assert!(matches!(err, DecideError::Mismatch { .. }), "{case}: {err}");
+            assert!(err.to_string().contains(needle), "{case}: {err}");
+        }
+        for (case, edit) in [
+            ("a missing name", Box::new(|v: &mut serde_json::Value| { v["answers"][0].as_object_mut().unwrap().remove("name"); })
+                as Box<dyn Fn(&mut serde_json::Value)>),
+            ("a non-string name", Box::new(|v| v["answers"][0]["name"] = json!(7))),
+            ("a non-object answer", Box::new(|v| v["answers"][0] = json!("verdict"))),
+        ] {
+            let mut v = base.clone();
+            edit(&mut v);
+            let err = DecisionResponse::parse(&v.to_string(), &request(Wire::OpenAi)).unwrap_err();
+            assert!(matches!(err, DecideError::Unreadable(_)), "{case}: {err}");
+            assert!(err.to_string().contains("name"), "{case}: {err}");
+        }
+    }
+
+    /// Each wire reads only its own reply shape.
+    ///
+    /// Falsified by an OpenAI request that accepts a map-shaped reply, or an
+    /// OpenRouter or Gemini request that accepts an array-shaped one.
+    #[test]
+    fn a_reply_in_another_wires_shape_is_refused() {
+        for wire in [Wire::OpenRouter, Wire::Gemini] {
+            let err = DecisionResponse::parse(OPENAI_REPLY, &request(wire)).unwrap_err();
+            assert!(matches!(err, DecideError::Unreadable(_)), "{wire:?}: {err}");
+        }
+        for reply in [OPENROUTER_REPLY, GEMINI_REPLY] {
+            let err = DecisionResponse::parse(reply, &request(Wire::OpenAi)).unwrap_err();
+            assert!(matches!(err, DecideError::Unreadable(_)), "{err}");
+        }
+        // Array answers with map probabilities, and map answers with array probabilities.
+        let mut mixed: serde_json::Value = serde_json::from_str(OPENAI_REPLY).unwrap();
+        mixed["answers"][0]["probabilities"] = json!({"safe": 0, "other": 0, "risky": 1});
+        let err = DecisionResponse::parse(&mixed.to_string(), &request(Wire::OpenAi)).unwrap_err();
+        assert!(matches!(err, DecideError::Mismatch { .. }), "{err}");
+        let mut mixed: serde_json::Value = serde_json::from_str(OPENROUTER_REPLY).unwrap();
+        mixed["answers"]["verdict"]["probabilities"] =
+            json!([{"value": "safe", "probability": 0}, {"value": "other", "probability": 0}, {"value": "risky", "probability": 1}]);
+        let err = DecisionResponse::parse(&mixed.to_string(), &request(Wire::OpenRouter)).unwrap_err();
+        assert!(matches!(err, DecideError::Mismatch { .. }), "{err}");
+    }
+
+    #[test]
+    fn openai_optional_questions_do_not_fail_required_answers() {
+        let mut questions = BTreeMap::new();
+        questions.insert("verdict".to_string(), Choice::new("ok?", [("allow", "yes"), ("ask", "human"), ("report", "stop")]));
+        questions.insert("vibe".to_string(), Choice::new("weather?", [("flow", "cruising"), ("probe", "digging")]).optional());
+        let req = DecisionRequest::new(Wire::OpenAi, "gpt-6-luna", json!("state"), questions).unwrap();
+        let verdict = r#"{"type":"choice","name":"verdict","choice":"allow","probabilities":[
+            {"value":"allow","probability":0.95},{"value":"ask","probability":0.04},{"value":"report","probability":0.01}]}"#;
+        let reply = |vibe: &str| format!(r#"{{"model":"gpt-6-luna","answers":[{verdict}{vibe}]}}"#);
+
+        let good = reply(r#",{"type":"choice","name":"vibe","choice":"flow","probabilities":[
+            {"value":"flow","probability":0.7},{"value":"probe","probability":0.3}]}"#);
+        assert_eq!(DecisionResponse::parse(&good, &req).unwrap().answers["vibe"].choice, "flow");
+
+        let missing = DecisionResponse::parse(&reply(""), &req).unwrap();
+        assert_eq!(missing.answers["verdict"].choice, "allow");
+        assert!(!missing.answers.contains_key("vibe"));
+
+        for bad in [
+            // an invented label
+            r#",{"type":"choice","name":"vibe","choice":"bogus","probabilities":[{"value":"bogus","probability":1.0}]}"#,
+            // a repeated probability value
+            r#",{"type":"choice","name":"vibe","choice":"flow","probabilities":[
+                {"value":"flow","probability":0.5},{"value":"flow","probability":0.5}]}"#,
+            // another shape of probabilities
+            r#",{"type":"choice","name":"vibe","choice":"flow","probabilities":{"flow":0.7,"probe":0.3}}"#,
+        ] {
+            let parsed = DecisionResponse::parse(&reply(bad), &req).unwrap();
+            assert_eq!(parsed.answers["verdict"].choice, "allow");
+            assert!(!parsed.answers.contains_key("vibe"), "{bad}");
+        }
+
+        // A duplicate name or an unnamed answer fails the whole reply, optional or not.
+        let twice = reply(r#",{"type":"choice","name":"vibe","choice":"flow","probabilities":[
+            {"value":"flow","probability":0.7},{"value":"probe","probability":0.3}]},{"type":"choice","name":"vibe"}"#);
+        assert!(matches!(DecisionResponse::parse(&twice, &req).unwrap_err(), DecideError::Mismatch { .. }));
+        let unnamed = reply(r#",{"type":"choice"}"#);
+        assert!(matches!(DecisionResponse::parse(&unnamed, &req).unwrap_err(), DecideError::Unreadable(_)));
+    }
+
+    #[test]
+    fn a_keyed_client_refuses_remote_plain_http_and_a_keyless_one_allows_it() {
+        let gateway = "http://gateway.test/v1/decisions";
+        let err = Client::new("oa", gateway, "sk", Duration::from_secs(5)).unwrap_err();
+        assert!(matches!(&err, LlmError::InvalidRequest(m) if m.contains("https")), "{err:?}");
+        let keyless = Client::keyless("oa", gateway, Duration::from_secs(5)).unwrap();
+        assert_eq!((keyless.url(), keyless.wire()), (gateway, Wire::OpenAi));
+        // Keyless still refuses a URL that is no Decisions endpoint, and a key-in-URL.
+        assert!(Client::keyless("oa", "http://gateway.test/v1", Duration::from_secs(5)).is_err());
+        assert!(Client::keyless("oa", "http://me:pw@gateway.test/v1/decisions", Duration::from_secs(5)).is_err());
+        // A keyless client built with the allowance off keeps the strict rule.
+        assert!(Client::keyless_with_plain_http("oa", gateway, false, Duration::from_secs(5)).is_err());
+        assert!(Client::keyless_with_plain_http("oa", "https://gw.test/v1/decisions", false, Duration::from_secs(5)).is_ok());
+    }
+
+    /// One OpenAI call end to end: the path, the bearer key, the body, and
+    /// the checked answer.
+    #[tokio::test]
+    async fn an_openai_call_sends_the_bearer_key_and_array_questions() {
+        let (base, seen) = serve(vec![reply(200, OPENAI_REPLY)]).await;
+        let client = Client::new("oa", &format!("{base}/v1/decisions"), "sk-oa", Duration::from_secs(5)).unwrap();
+        let answer = client
+            .choose("gpt-6-luna", json!("cmd: ls"), "verdict", &verdict(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(answer.choice, "risky");
+        let seen = seen.lock().unwrap();
+        let req = &seen[0];
+        assert_eq!((req.method.as_str(), req.path.as_str()), ("POST", "/v1/decisions"));
+        assert_eq!(req.header("authorization"), Some("Bearer sk-oa"));
+        assert_eq!(req.header("x-goog-api-key"), None);
+        let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["input"], "cmd: ls");
+        assert_eq!(body["questions"][0]["name"], "verdict");
+        assert_eq!(body["questions"][0]["choices"][0]["value"], "other");
+        assert!(body.get("state").is_none(), "{body}");
+    }
+
+    /// A keyless client sends no credential header on any wire.
+    ///
+    /// Falsified by a placeholder bearer or an `x-goog-api-key` on a keyless call.
+    #[tokio::test]
+    async fn a_keyless_call_sends_no_auth_header() {
+        for (path, reply_body, model) in [
+            ("/v1/decisions", OPENAI_REPLY, "gpt-6-luna"),
+            ("/api/alpha/decisions", OPENROUTER_REPLY, "typesafe/jev-1.13"),
+            ("/v1beta/decisions", GEMINI_REPLY, "gemini-decision-1"),
+        ] {
+            let (base, seen) = serve(vec![reply(200, reply_body)]).await;
+            let client = Client::keyless("gw", &format!("{base}{path}"), Duration::from_secs(5)).unwrap();
+            let answer = client.choose(model, json!("s"), "verdict", &verdict(), Duration::from_secs(5)).await.unwrap();
+            assert_eq!(answer.choice, "risky", "{path}");
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen[0].header("authorization"), None, "{path}");
+            assert_eq!(seen[0].header("x-goog-api-key"), None, "{path}");
+            assert_eq!(seen[0].path, path);
+        }
     }
 }

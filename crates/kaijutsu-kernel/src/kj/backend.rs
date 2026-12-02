@@ -63,9 +63,10 @@ enum BackendCommand {
         /// ALIBABA_API_KEY. council is a council v2 server, such as a nagaya,
         /// which serves chat turns, gate decisions and embeddings. gemini is
         /// Google's native Gemini API; its key defaults to GEMINI_API_KEY.
-        /// decisions is a hosted Decisions API, which answers gate decisions
-        /// with probabilities and runs no chat turn; bind a guardian character
-        /// on it with `kj character set '<name>' --guardian '<guardian>'`.
+        /// decisions is a Decisions API (OpenRouter, Gemini, or OpenAI), which
+        /// answers gate decisions with probabilities and runs no chat turn;
+        /// bind a guardian character on it with
+        /// `kj character set '<name>' --guardian '<guardian>'`.
         #[arg(long)]
         kind: String,
         /// Endpoint URL. REQUIRED for --kind openai (it says WHICH
@@ -75,9 +76,14 @@ enum BackendCommand {
         /// unnecessary for deepseek; required for council (the server
         /// address, such as http://100.65.47.5:8091) and for decisions, as
         /// the full endpoint, https://openrouter.ai/api/alpha/decisions (key
-        /// defaults to OPENROUTER_API_KEY) or
+        /// defaults to OPENROUTER_API_KEY),
         /// https://generativelanguage.googleapis.com/v1beta/decisions (key
-        /// defaults to GEMINI_API_KEY).
+        /// defaults to GEMINI_API_KEY), or https://api.openai.com/v1/decisions
+        /// (key defaults to OPENAI_API_KEY). A decisions gateway on a
+        /// tailnet may be plain http, such as
+        /// http://gateway.example.ts.net/v1/decisions, with --key-optional and
+        /// no --api-key-env or --api-key-file; a keyed backend needs https
+        /// (http on localhost is fine).
         #[arg(long = "base-url")]
         base_url: Option<String>,
         /// Environment variable NAME holding the API key (never the key)
@@ -88,7 +94,8 @@ enum BackendCommand {
         #[arg(long = "api-key-file")]
         api_key_file: Option<String>,
         /// Register even with no resolvable key, using a placeholder — for
-        /// gateways where auth is network identity, not a bearer token.
+        /// gateways where auth is network identity, not a bearer token. A
+        /// decisions backend with no resolved key sends no auth header.
         #[arg(long = "key-optional")]
         key_optional: bool,
         /// Total seconds one call may take, HTTP and stream alike. Unset
@@ -140,7 +147,8 @@ enum BackendCommand {
     Decide {
         /// Backend name (kind decisions)
         name: String,
-        /// The model, such as typesafe/jev-1.13 or gemini-decision-1
+        /// The model, such as typesafe/jev-1.13 (OpenRouter), gemini-decision-1
+        /// (Gemini), or gpt-6-luna (OpenAI)
         model: String,
         /// The state the question is about, sent as text
         #[arg(long)]
@@ -623,7 +631,9 @@ impl KjDispatcher {
         if let Some(u) = &backend.base_url {
             lines.push(format!("Base URL: {u}"));
             if backend.kind == BackendKind::Decisions.as_str() {
-                lines.push(match crate::llm::decisions::Wire::for_url(u) {
+                let allow_plain_http =
+                    backend.key_optional && backend.api_key_env.is_none() && backend.api_key_file.is_none();
+                lines.push(match crate::llm::decisions::Wire::for_url_with_plain_http(u, allow_plain_http) {
                     Ok(wire) => format!("Speaks: {}", wire.label()),
                     Err(e) => format!("Speaks: nothing ({e})"),
                 });
@@ -774,6 +784,11 @@ impl KjDispatcher {
         // Reuse the one structural validator every write surface shares.
         let mut probe = crate::llm::BackendConfig::new(name, parsed_kind);
         probe.base_url = base_url.clone();
+        // The key source decides whether a decisions endpoint may be remote
+        // plain http (`BackendConfig::allows_plain_http`).
+        probe.api_key_env = api_key_env.clone();
+        probe.api_key_file = api_key_file.clone();
+        probe.key_optional = key_optional;
         probe.request_timeout_secs = request_timeout;
         probe.idle_timeout_secs = idle_timeout;
         probe.max_concurrent = max_concurrent;
@@ -781,9 +796,13 @@ impl KjDispatcher {
             return KjResult::Err(format!("kj backend set: {msg}"));
         }
         // A decisions endpoint is stored as the wire was read from it.
+        let allow_plain_http = probe.allows_plain_http();
         let base_url = match parsed_kind {
-            BackendKind::Decisions => base_url
-                .map(|url| crate::llm::decisions::endpoint(&url).map(|(_, normalized)| normalized).unwrap_or(url)),
+            BackendKind::Decisions => base_url.map(|url| {
+                crate::llm::decisions::endpoint_with_plain_http(&url, allow_plain_http)
+                    .map(|(_, normalized)| normalized)
+                    .unwrap_or(url)
+            }),
             _ => base_url,
         };
 
@@ -1238,6 +1257,173 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The emitted `--help` of `set` and `decide` names the OpenAI endpoint, key
+    /// variable and model, and the keyless plain-http gateway rule.
+    ///
+    /// Falsified by help text that omits OpenAI or leaves the plain-http
+    /// condition unstated.
+    #[tokio::test]
+    async fn help_names_openai_decisions_and_the_keyless_gateway_rule() {
+        let d = seeded().await;
+        let c = test_caller();
+        let set = match d.dispatch(&argv(&["backend", "set", "--help"]), &c).await {
+            KjResult::Ok { message, .. } => message,
+            other => panic!("{other:?}"),
+        };
+        for needle in [
+            "OpenRouter, Gemini, or OpenAI",
+            "https://api.openai.com/v1/decisions",
+            "OPENAI_API_KEY",
+            "http://gateway.example.ts.net/v1/decisions",
+            "--key-optional",
+            "no --api-key-env or --api-key-file",
+            "sends no auth header",
+        ] {
+            let flat = set.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(flat.contains(needle), "set --help lacks {needle:?}:\n{set}");
+        }
+        let decide = match d.dispatch(&argv(&["backend", "decide", "--help"]), &c).await {
+            KjResult::Ok { message, .. } => message,
+            other => panic!("{other:?}"),
+        };
+        let flat = decide.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("gpt-6-luna (OpenAI)"), "decide --help lacks gpt-6-luna:\n{decide}");
+    }
+
+    /// `kj backend set --kind decisions` takes OpenAI's hosted endpoint with
+    /// a key file; `show` names the API and `OPENAI_API_KEY`, and the
+    /// registry offers its model.
+    ///
+    /// Falsified by an OpenAI Decisions URL that does not register, or a
+    /// `show` that names another API or key variable.
+    #[tokio::test]
+    async fn set_registers_an_openai_decisions_backend_and_show_names_its_api() {
+        let d = seeded().await;
+        let c = test_caller();
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("openai-key");
+        std::fs::write(&key, "sk-openai\n").unwrap();
+        let url = format!("{}/", crate::llm::decisions::OPENAI_DECISIONS_URL);
+        let set = d
+            .dispatch(&argv(&["backend", "set", "oa", "--kind", "decisions", "--base-url", &url,
+                "--api-key-file", key.to_str().unwrap()]), &c)
+            .await;
+        assert!(matches!(&set, KjResult::Ok { .. }), "{set:?}");
+        let stored = d.kernel_db().lock().get_backend_by_name("oa").unwrap().unwrap().base_url;
+        assert_eq!(stored.as_deref(), Some(crate::llm::decisions::OPENAI_DECISIONS_URL));
+        let provider = d.kernel().llm().read().await.get("oa").expect("the decisions backend registered");
+        assert_eq!(provider.decisions().map(|c| c.wire()), Some(crate::llm::decisions::Wire::OpenAi));
+        assert_eq!(provider.available_models(), vec!["gpt-6-luna"]);
+        match d.dispatch(&argv(&["backend", "show", "oa"]), &c).await {
+            KjResult::Ok { message, .. } => {
+                assert!(message.contains("Speaks: OpenAI Decisions API"), "{message}");
+                assert!(message.contains("Key env: OPENAI_API_KEY"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A decisions gateway on remote plain http is accepted only with
+    /// `--key-optional` and no key source, and it registers a client that
+    /// sends no key. Every other spelling is refused and writes nothing.
+    ///
+    /// Falsified by remote http that registers without `--key-optional`, or
+    /// beside `--api-key-env` or `--api-key-file`, or a `show` that cannot
+    /// read the endpoint it stored.
+    #[tokio::test]
+    async fn set_allows_remote_plain_http_only_for_a_keyless_decisions_backend() {
+        let d = seeded().await;
+        let c = test_caller();
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("key");
+        std::fs::write(&key, "sk-test\n").unwrap();
+        let key = key.to_str().unwrap();
+        let gateway = "http://gateway.test/v1/decisions";
+
+        for (case, flags) in [
+            ("no --key-optional", vec![]),
+            ("--key-optional with --api-key-env", vec!["--key-optional", "--api-key-env", "OPENAI_API_KEY"]),
+            ("--key-optional with --api-key-file", vec!["--key-optional", "--api-key-file", key]),
+            ("a key file without --key-optional", vec!["--api-key-file", key]),
+        ] {
+            let mut words = vec!["backend", "set", "gw", "--kind", "decisions", "--base-url", gateway];
+            words.extend(flags);
+            match d.dispatch(&argv(&words), &c).await {
+                KjResult::Err(m) => assert!(m.contains("http") && m.contains("kind 'decisions'"), "{case}: {m}"),
+                other => panic!("{case}: remote plain http must be refused: {other:?}"),
+            }
+            assert!(d.kernel_db().lock().get_backend_by_name("gw").unwrap().is_none(), "{case}: nothing was written");
+        }
+
+        let with_slash = format!("{gateway}/");
+        let set = d
+            .dispatch(&argv(&["backend", "set", "gw", "--kind", "decisions", "--base-url", &with_slash, "--key-optional"]), &c)
+            .await;
+        assert!(matches!(&set, KjResult::Ok { message, .. } if message.contains("registered and live")), "{set:?}");
+        let stored = d.kernel_db().lock().get_backend_by_name("gw").unwrap().unwrap().base_url;
+        assert_eq!(stored.as_deref(), Some(gateway), "the stored URL is normalized");
+        let provider = d.kernel().llm().read().await.get("gw").expect("the keyless gateway registered");
+        assert_eq!(provider.decisions().map(|c| c.wire()), Some(crate::llm::decisions::Wire::OpenAi));
+        match d.dispatch(&argv(&["backend", "show", "gw"]), &c).await {
+            KjResult::Ok { message, .. } => {
+                assert!(message.contains("Speaks: OpenAI Decisions API"), "{message}");
+                assert!(message.contains("Key optional: true") && message.contains("Key env: (none)"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // Re-declaring it with a key source drops the allowance: the row is refused and the old one stays.
+        let rekeyed = d
+            .dispatch(&argv(&["backend", "set", "gw", "--kind", "decisions", "--base-url", gateway, "--key-optional",
+                "--api-key-file", key]), &c)
+            .await;
+        assert!(matches!(&rekeyed, KjResult::Err(_)), "{rekeyed:?}");
+        assert!(d.kernel().llm().read().await.get("gw").is_some());
+    }
+
+    /// `kj backend decide` over the OpenAI wire on a keyless backend sends the
+    /// array-shaped request with no auth header and prints the array-shaped
+    /// reply's probabilities.
+    ///
+    /// Falsified by a keyless decide that sends a placeholder key, or an
+    /// OpenAI decide that reads the reply as a map.
+    #[tokio::test]
+    async fn decide_asks_the_openai_wire_keyless() {
+        use kaijutsu_council::test_server::{reply, serve};
+        let d = seeded().await;
+        let c = test_caller();
+        let answer = r#"{"model":"gpt-6-luna","answers":[{"type":"choice","name":"q","choice":"ask",
+            "probabilities":[{"value":"allow","probability":0.25},{"value":"ask","probability":0.75}],"confidence":0.75}],
+            "usage":{"input_tokens":145,"output_tokens":0,"total_tokens":145}}"#;
+        let (base, seen) = serve(vec![reply(200, answer)]).await;
+        let url = format!("{base}/v1/decisions");
+        let set = d
+            .dispatch(&argv(&["backend", "set", "gw", "--kind", "decisions", "--base-url", &url, "--key-optional"]), &c)
+            .await;
+        assert!(matches!(&set, KjResult::Ok { .. }), "{set:?}");
+
+        let asked = d
+            .dispatch(&argv(&["backend", "decide", "gw", "gpt-6-luna", "--state", "I was charged twice for my order.",
+                "--question", "Which department?", "--option", "allow=billing", "--option", "ask=technical"]), &c)
+            .await;
+        match asked {
+            KjResult::Ok { message, .. } => {
+                for needle in ["choice: ask", "allow 0.250", "ask   0.750", "model: gpt-6-luna", "145 in"] {
+                    assert!(message.contains(needle), "missing {needle:?}: {message}");
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].path, "/v1/decisions");
+        assert_eq!(seen[0].header("authorization"), None);
+        assert_eq!(seen[0].header("x-goog-api-key"), None);
+        let body: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
+        assert_eq!(body["input"], "I was charged twice for my order.");
+        assert_eq!(body["questions"][0]["name"], "q");
+        assert_eq!(body["questions"][0]["choices"][1], serde_json::json!({"value": "ask", "description": "technical"}));
     }
 
     /// `kj backend decide` asks a decisions backend one choice question and

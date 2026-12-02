@@ -819,11 +819,21 @@ impl Provider {
             }
             BackendKind::Decisions => {
                 let url = config.base_url.as_deref().unwrap_or_default();
-                let api_key = resolve_key_or_placeholder(config, "Decisions")?;
-                Ok(Self::Decisions(
-                    decisions::Client::new(config.name.clone(), url, api_key, resolve_request_timeout(config))?
-                        .with_endpoint(endpoint()?),
-                ))
+                let timeout = resolve_request_timeout(config);
+                // No key and `key_optional` is a keyless gateway: no auth
+                // header goes out, and plain http is allowed only when the row
+                // names no key source (`BackendConfig::allows_plain_http`).
+                let client = match config.resolve_api_key() {
+                    Some(key) => decisions::Client::new(config.name.clone(), url, key, timeout)?,
+                    None if config.key_optional => decisions::Client::keyless_with_plain_http(
+                        config.name.clone(),
+                        url,
+                        config.allows_plain_http(),
+                        timeout,
+                    )?,
+                    None => return Err(LlmError::AuthError("No API key for Decisions".to_string())),
+                };
+                Ok(Self::Decisions(client.with_endpoint(endpoint()?)))
             }
             #[cfg(any(test, feature = "test-mock"))]
             BackendKind::Mock => {
@@ -2362,6 +2372,46 @@ mod tests {
         let anthropic = BackendConfig::new("a", BackendKind::Anthropic).with_api_key_file(key_file.to_str().unwrap());
         let other = Provider::from_backend(&anthropic, &endpoint::Endpoints::default(), &test_credentials()).unwrap();
         assert!(other.decisions().is_none());
+    }
+
+    /// A keyless `decisions` backend on a plain-http gateway builds a client
+    /// that sends no key; a keyed one, or one that names a key source, does
+    /// not build on that URL, and no key without `key_optional` is an auth error.
+    ///
+    /// Falsified by a remote http URL that builds beside a key or a named key
+    /// source, or by a missing key that builds without `key_optional`.
+    #[test]
+    fn a_keyless_decisions_backend_builds_on_plain_http_and_a_keyed_one_does_not() {
+        let gateway = "http://gateway.test/v1/decisions";
+        let build = |config: &BackendConfig| Provider::from_backend(config, &endpoint::Endpoints::default(), &test_credentials());
+        let base = BackendConfig::new("oa", BackendKind::Decisions).with_base_url(gateway);
+
+        let provider = build(&base.clone().with_key_optional(true)).unwrap();
+        let client = provider.decisions().expect("a decisions backend has a Decisions client");
+        assert_eq!((client.wire(), client.url()), (decisions::Wire::OpenAi, gateway));
+        assert_eq!(provider.available_models(), vec!["gpt-6-luna"]);
+
+        let err = build(&base).err().expect("no key and no key_optional must not build");
+        assert!(matches!(err, LlmError::AuthError(_)), "{err:?}");
+
+        // A key that resolves wins over key_optional and is never sent over plain http.
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("key");
+        std::fs::write(&key_file, "sk-oa\n").unwrap();
+        let keyed = base.clone().with_key_optional(true).with_api_key_file(key_file.to_str().unwrap());
+        let err = build(&keyed).err().expect("a key must not go over remote plain http");
+        assert!(matches!(&err, LlmError::InvalidRequest(m) if m.contains("https")), "{err:?}");
+
+        // A named key source that does not resolve is not a keyless gateway either.
+        let unset = base.with_key_optional(true).with_api_key_env("KAIJUTSU_TEST_DECISIONS_KEY_NEVER_SET");
+        let err = build(&unset).err().expect("a named key source forbids remote plain http");
+        assert!(matches!(&err, LlmError::InvalidRequest(m) if m.contains("https")), "{err:?}");
+
+        // The hosted endpoint builds keyed over https.
+        let hosted = BackendConfig::new("oa", BackendKind::Decisions)
+            .with_base_url(decisions::OPENAI_DECISIONS_URL)
+            .with_api_key_file(key_file.to_str().unwrap());
+        assert_eq!(build(&hosted).unwrap().decisions().map(|c| c.wire()), Some(decisions::Wire::OpenAi));
     }
 
     #[test]

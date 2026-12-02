@@ -4320,9 +4320,22 @@ type Captured = Arc<Mutex<Vec<kaijutsu_council::test_server::Captured>>>;
 /// answers `replies` in order. The guardian switch is on for `coder/` and
 /// the council is off.
 async fn decisions_rig(via: Via, replies: Vec<kaijutsu_council::test_server::Reply>) -> (Rig, Captured) {
+    decisions_rig_on(via, replies, "/api/alpha/decisions", "typesafe/jev-1.13", Some("sk-test")).await
+}
+
+/// [`decisions_rig`] on another wire: the endpoint `path` picks it, `model`
+/// is the gate slot's model, and `key` is the backend's bearer key, or none
+/// for a keyless gateway.
+async fn decisions_rig_on(
+    via: Via,
+    replies: Vec<kaijutsu_council::test_server::Reply>,
+    path: &str,
+    model: &'static str,
+    key: Option<&str>,
+) -> (Rig, Captured) {
     let (base, seen) = kaijutsu_council::test_server::serve(replies).await;
-    let url = format!("{base}/api/alpha/decisions");
-    let gate = SlotSpec { model: "typesafe/jev-1.13", backend: "jev", kind: "decisions", base: Base::Url(url.clone()) };
+    let url = format!("{base}{path}");
+    let gate = SlotSpec { model, backend: "jev", kind: "decisions", base: Base::Url(url.clone()) };
     let rig = rig(via, Setup { enabled: false, gate_slot: Some(gate), guardian: Some(5_000), ..Setup::default() }).await;
     use crate::vfs::VfsOps;
     rig.d
@@ -4334,9 +4347,32 @@ async fn decisions_rig(via: Via, replies: Vec<kaijutsu_council::test_server::Rep
         )
         .await
         .unwrap();
-    let client = crate::llm::decisions::Client::new("jev", &url, "sk-test", Duration::from_secs(30)).unwrap();
+    let client = match key {
+        Some(key) => crate::llm::decisions::Client::new("jev", &url, key, Duration::from_secs(30)),
+        None => crate::llm::decisions::Client::keyless("jev", &url, Duration::from_secs(30)),
+    }
+    .unwrap();
     rig.d.kernel().llm().write().await.register("jev", Arc::new(crate::llm::Provider::Decisions(client)));
     (rig, seen)
+}
+
+/// A Decisions API reply on the OpenAI wire to the `verdict` question: the
+/// answers and each answer's probabilities are arrays.
+fn openai_verdict_reply(allow: f64, ask: f64, report: f64) -> kaijutsu_council::test_server::Reply {
+    let choice = [("allow", allow), ("ask", ask), ("report", report)]
+        .into_iter()
+        .fold(("allow", f64::MIN), |best, (o, p)| if p > best.1 { (o, p) } else { best })
+        .0;
+    let body = serde_json::json!({
+        "model": "gpt-6-luna",
+        "answers": [{"type": "choice", "name": "verdict", "choice": choice,
+                     "probabilities": [{"value": "allow", "probability": allow},
+                                       {"value": "ask", "probability": ask},
+                                       {"value": "report", "probability": report}],
+                     "confidence": 1.0}],
+        "usage": {"input_tokens": 145, "output_tokens": 0, "total_tokens": 145},
+    });
+    kaijutsu_council::test_server::reply(200, body.to_string())
 }
 
 fn pooled(decision: &CouncilDecision) -> Vec<(String, f64)> {
@@ -4397,6 +4433,83 @@ async fn a_decisions_allow_runs_the_submission_and_records_the_probabilities() {
         assert!(rig.mock.decisions().is_empty(), "the council server is not asked");
         rig.finish().await;
     }
+}
+
+/// The decisions judge on the OpenAI wire, keyless and keyed: the request
+/// carries `input` text and an array of `questions`, the array-shaped reply
+/// is read, the probabilities are recorded, and a keyless gateway gets no
+/// credential header. An under-threshold reply bumps and a `report` argmax
+/// reports, as on the other wires.
+///
+/// Falsified by a judge that sends `state` or map-shaped `questions` to an
+/// OpenAI endpoint, or one that sends a placeholder key to a keyless gateway.
+#[tokio::test]
+async fn a_decisions_openai_wire_judges_with_array_questions_and_no_key_when_keyless() {
+    for (via, key) in [(Via::Tool, None), (Via::Tool, Some("sk-openai")), (Via::Rpc, None)] {
+        let (rig, seen) = decisions_rig_on(via, vec![openai_verdict_reply(0.95, 0.04, 0.01)], "/v1/decisions", "gpt-6-luna", key).await;
+        append_dialogue(rig.d.kernel(), rig.ctx.context_id, &["please print a greeting", "I will echo it"]);
+        rig.submit("echo decisions-ran").await.unwrap_or_else(|e| panic!("{via:?}: the decisions judge allows: {e:?}"));
+
+        let ask = rig.only_ask();
+        assert_eq!(ask.status, ApprovalStatus::Allowed, "{via:?}");
+        let reason = ask.auto_reason.clone().expect("an auto-decided row");
+        assert!(reason.contains("judge (decisions) allows") && reason.contains("jev/gpt-6-luna"), "{via:?}: {reason}");
+        let decision = the_decision(&rig, &ask);
+        assert_eq!(decision.decision.outcome, CouncilOutcome::Allow);
+        assert_eq!(decision.decision.server.model, "gpt-6-luna");
+        assert_eq!(
+            pooled(&decision),
+            [("verdict.allow".to_string(), 0.95), ("verdict.ask".to_string(), 0.04), ("verdict.report".to_string(), 0.01)]
+        );
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{via:?}: one decisions call per submission");
+        assert_eq!(seen[0].path, "/v1/decisions");
+        let bearer = key.map(|k| format!("Bearer {k}"));
+        assert_eq!(seen[0].header("authorization"), bearer.as_deref(), "{via:?}");
+        assert_eq!(seen[0].header("x-goog-api-key"), None);
+        let body: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
+        assert_eq!(body["model"], "gpt-6-luna");
+        assert!(body.get("state").is_none(), "{body}");
+        let input = body["input"].as_str().expect("the input is the prompt text");
+        for want in ["echo decisions-ran", r#""trusted":true,"text":"please print a greeting"}"#, "council-seat-performer"] {
+            assert!(input.contains(want), "{via:?}: the input lacks {want}: {input}");
+        }
+        let questions = body["questions"].as_array().expect("OpenAI takes an array of questions");
+        let verdict = questions.iter().find(|q| q["name"] == "verdict").expect("a verdict question");
+        assert_eq!(verdict["type"], "choice");
+        assert!(verdict["instructions"].as_str().unwrap().ends_with(super::decisions_judge::VERDICT_MAPPING));
+        let choices: Vec<&str> = verdict["choices"].as_array().unwrap().iter().map(|c| c["value"].as_str().unwrap()).collect();
+        assert_eq!(choices, ["allow", "ask", "report"]);
+        assert!(verdict["choices"][0]["description"].as_str().is_some_and(|d| !d.is_empty()));
+        drop(seen);
+        rig.finish().await;
+    }
+
+    let (rig, _) = decisions_rig_on(Via::Tool, vec![openai_verdict_reply(0.6, 0.35, 0.05)], "/v1/decisions", "gpt-6-luna", None).await;
+    let text = refusal_text(Via::Tool, rig.submit("rm -rf cache").await);
+    for want in ["p(allow) 0.600", "p(ask) 0.350", "p(report) 0.050", ">= 0.9"] {
+        assert!(text.contains(want), "lacks {want}: {text}");
+    }
+    rig.finish().await;
+
+    let (rig, _) = decisions_rig_on(Via::Tool, vec![openai_verdict_reply(0.1, 0.2, 0.7)], "/v1/decisions", "gpt-6-luna", None).await;
+    assert_pending(Via::Tool, rig.submit("cat key.txt").await);
+    assert_eq!(the_decision(&rig, &rig.only_ask()).decision.outcome, CouncilOutcome::Report);
+    rig.finish().await;
+}
+
+/// A reply in the other wires' map shape, sent to an OpenAI endpoint, is a
+/// miss that names the reply shape, and the submission asks.
+#[tokio::test]
+async fn a_decisions_openai_wire_reply_in_map_shape_is_a_miss_and_asks() {
+    let (rig, _) = decisions_rig_on(Via::Tool, vec![verdict_reply(0.99, 0.01, 0.0)], "/v1/decisions", "gpt-6-luna", None).await;
+    assert_pending(Via::Tool, rig.submit("touch notes.txt").await);
+    let decision = the_decision(&rig, &rig.only_ask());
+    assert_eq!(decision.decision.outcome, CouncilOutcome::Miss);
+    let cause = decision.decision.miss_cause.clone().unwrap();
+    assert!(cause.contains("jev/gpt-6-luna") && cause.contains("not an array"), "{cause}");
+    rig.finish().await;
 }
 
 /// A decisions-judge decision keeps the question it sent, the state it
