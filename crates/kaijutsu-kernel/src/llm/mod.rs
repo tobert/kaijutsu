@@ -353,6 +353,33 @@ impl Message {
         }
     }
 
+    /// The assistant message that replays one reply, its blocks in the order
+    /// the provider streamed them, each text block on its own. The live turn
+    /// and hydration both build replies here so their requests agree.
+    ///
+    /// Reasoning without a continuity signature and text with no
+    /// non-whitespace character are left out, since providers reject both.
+    /// `None` when nothing is left that can stand as a reply (text or a tool
+    /// call). A reply that is one text block is a plain text message.
+    pub fn assistant_reply(content: Vec<ContentBlock>) -> Option<Self> {
+        let content: Vec<ContentBlock> = content
+            .into_iter()
+            .filter(|block| match block {
+                ContentBlock::Reasoning { signature, .. } => signature.as_deref().is_some_and(|s| !s.is_empty()),
+                ContentBlock::Text { text } => !text.trim().is_empty(),
+                _ => true,
+            })
+            .collect();
+        if !content.iter().any(|block| matches!(block, ContentBlock::Text { .. } | ContentBlock::ToolUse { .. })) {
+            return None;
+        }
+        Some(match <[ContentBlock; 1]>::try_from(content) {
+            Ok([ContentBlock::Text { text }]) => Self::assistant(text),
+            Ok(single) => Self { role: Role::Assistant, content: MessageContent::Blocks(single.into()), turn_scoped: false },
+            Err(content) => Self { role: Role::Assistant, content: MessageContent::Blocks(content), turn_scoped: false },
+        })
+    }
+
     /// Get text content if this is a simple text message.
     pub fn as_text(&self) -> Option<&str> {
         match &self.content {
@@ -2695,8 +2722,10 @@ mod tests {
             assert_eq!(msgs[1].as_text(), Some("kept reply"));
         }
 
+        /// Consecutive model text blocks are one assistant message with
+        /// each block on its own, as the provider streamed them.
         #[test]
-        fn consecutive_model_text_merged() {
+        fn consecutive_model_text_stays_separate_blocks() {
             let c = ctx();
             let u = user();
             let m = model();
@@ -2709,7 +2738,12 @@ mod tests {
 
             let msgs = hydrate_from_blocks(&blocks);
             assert_eq!(msgs.len(), 2);
-            assert_eq!(msgs[1].as_text(), Some("Part 1\nPart 2"));
+            let MessageContent::Blocks(blocks) = &msgs[1].content else { panic!("{:?}", msgs[1]) };
+            let texts: Vec<&str> = blocks.iter().map(|b| match b {
+                ContentBlock::Text { text } => text.as_str(),
+                other => panic!("{other:?}"),
+            }).collect();
+            assert_eq!(texts, ["Part 1", "Part 2"]);
         }
 
         #[test]

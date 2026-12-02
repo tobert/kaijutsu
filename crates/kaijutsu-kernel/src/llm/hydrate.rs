@@ -39,10 +39,9 @@ pub(crate) fn project_diff_for_hydration(content: &str) -> String {
 #[derive(Clone)]
 pub(crate) struct HydrationState {
     messages: Vec<Message>,
-    assistant_text: Option<String>,
-    /// Signed `(text, signature)` entries per Thinking block (unmerged; Anthropic verifies per block).
-    assistant_reasoning: Vec<(String, Option<String>)>,
-    tool_uses: Vec<ContentBlock>,
+    /// The reply being folded, in log order: signed reasoning, each text
+    /// block, and tool calls ([`Message::assistant_reply`]).
+    assistant: Vec<ContentBlock>,
     tool_results: Vec<ContentBlock>,
     /// Pending user-initiated shell commands keyed by `ToolCall` `BlockId`.
     user_shell_pending: HashMap<BlockId, String>,
@@ -279,9 +278,7 @@ impl HydrationState {
     pub(crate) fn in_form(form: InstructionForm) -> Self {
         Self {
             messages: Vec::new(),
-            assistant_text: None,
-            assistant_reasoning: Vec::new(),
-            tool_uses: Vec::new(),
+            assistant: Vec::new(),
             tool_results: Vec::new(),
             user_shell_pending: HashMap::new(),
             deferred: Vec::new(),
@@ -299,23 +296,22 @@ impl HydrationState {
             return;
         }
         // Reasoning with no reply to carry it is dropped, as at any flush.
-        if self.assistant_text.is_none() && self.tool_uses.is_empty() {
+        if !self.has_reply() {
             self.flush_assistant();
         }
         let entry = system_message_entry(block);
-        let idle = self.assistant_text.is_none() && self.tool_uses.is_empty()
-            && self.tool_results.is_empty() && self.deferred.is_empty();
+        let idle = !self.has_reply() && self.tool_results.is_empty() && self.deferred.is_empty();
         if idle && join_system_messages(&mut self.messages, std::slice::from_ref(&entry)) {
             return;
         }
         self.flush_tool_results();
-        if !self.tool_uses.is_empty() {
+        if self.has_tool_uses() {
             self.flush_assistant();
         }
         let id = format!("{SYSTEM_CALL_PREFIX}{}_{}", block.id.principal_id.short(), block.id.seq);
         // The call joins a reply still being folded, as the live turn joins
         // it to the reply it replays.
-        self.tool_uses.push(ContentBlock::ToolUse { id: id.clone(), name: SYSTEM_MESSAGES_TOOL.to_string(),
+        self.assistant.push(ContentBlock::ToolUse { id: id.clone(), name: SYSTEM_MESSAGES_TOOL.to_string(),
             input: serde_json::json!({}), signature: None });
         self.flush_assistant();
         self.messages.push(Message::tool_results(vec![ContentBlock::ToolResult {
@@ -372,30 +368,21 @@ impl HydrationState {
                 // unanswered tool calls (e.g. interrupted before results ran),
                 // flush that assistant batch first so the two turns do not merge.
                 self.flush_tool_results();
-                if !self.tool_uses.is_empty() {
+                if self.has_tool_uses() {
                     self.flush_assistant();
                 }
-                // One entry per Thinking block — preserved separately so each
-                // signature stays paired with its own text (no merging).
-                self.assistant_reasoning
-                    .push((block.content.clone(), Some(signature)));
+                // One entry per Thinking block, in log order, so each
+                // signature stays paired with its own text.
+                self.assistant.push(ContentBlock::Reasoning { text: block.content.clone(), signature: Some(signature) });
             }
             (BlockRole::Model, BlockKind::Text) => {
                 // Flush pending tool results (or an unanswered tool-call batch
                 // from a prior turn) before accumulating assistant text.
                 self.flush_tool_results();
-                if !self.tool_uses.is_empty() {
+                if self.has_tool_uses() {
                     self.flush_assistant();
                 }
-                match &mut self.assistant_text {
-                    Some(text) => {
-                        text.push('\n');
-                        text.push_str(&block.content);
-                    }
-                    None => {
-                        self.assistant_text = Some(block.content.clone());
-                    }
-                }
+                self.assistant.push(ContentBlock::Text { text: block.content.clone() });
             }
             (BlockRole::Model, BlockKind::ToolCall) => {
                 // Flush pending tool results before accumulating tool uses
@@ -413,7 +400,7 @@ impl HydrationState {
                     .as_ref()
                     .and_then(|s| serde_json::from_str(s).ok())
                     .unwrap_or(serde_json::Value::Null);
-                self.tool_uses.push(ContentBlock::ToolUse {
+                self.assistant.push(ContentBlock::ToolUse {
                     id: tool_use_id,
                     name,
                     input,
@@ -693,34 +680,28 @@ impl HydrationState {
 
     /// Flush any pending assistant reasoning + text + tool_uses into a message.
     fn flush_assistant(&mut self) {
-        // Always reset reasoning, even on the drop paths below.
-        let reasoning = std::mem::take(&mut self.assistant_reasoning);
-        if self.assistant_text.is_none() && self.tool_uses.is_empty() {
+        let content = std::mem::take(&mut self.assistant);
+        let reasoning = content.iter().filter(|b| matches!(b, ContentBlock::Reasoning { .. })).count();
+        match Message::assistant_reply(content) {
+            Some(message) => self.messages.push(message),
             // Lone Reasoning blocks can't stand as an assistant message (the
             // API requires accompanying text or tool_use), so they're dropped.
-            if !reasoning.is_empty() {
-                tracing::warn!(
-                    blocks = reasoning.len(),
-                    "dropping Thinking with no text or tool use to carry it from hydration"
-                );
-            }
-            return;
+            None if reasoning > 0 => tracing::warn!(
+                blocks = reasoning,
+                "dropping Thinking with no text or tool use to carry it from hydration"
+            ),
+            None => {}
         }
-        let text = self.assistant_text.take();
-        let tool_uses = std::mem::take(&mut self.tool_uses);
-        if reasoning.is_empty() && tool_uses.is_empty() {
-            // Plain text assistant message — keep the simple Text representation
-            // so existing single-text-turn behavior is unchanged.
-            if let Some(text) = text {
-                self.messages.push(Message::assistant(text));
-            }
-        } else {
-            // Reasoning and/or tool uses present: emit a Blocks message with
-            // reasoning first, then text, then tool uses.
-            self.messages.push(Message::with_reasoning_text_and_tool_uses(
-                reasoning, text, tool_uses,
-            ));
-        }
+    }
+
+    /// Whether the reply being folded has text or a tool call to stand on.
+    fn has_reply(&self) -> bool {
+        self.assistant.iter().any(|b| matches!(b, ContentBlock::Text { .. } | ContentBlock::ToolUse { .. }))
+    }
+
+    /// Whether the reply being folded made tool calls.
+    fn has_tool_uses(&self) -> bool {
+        self.assistant.iter().any(|b| matches!(b, ContentBlock::ToolUse { .. }))
     }
 
     /// Flush any pending tool results into a user message.
@@ -735,7 +716,7 @@ impl HydrationState {
     /// Push `message` now, or defer it while a model's tool batch is open
     /// (calls or results not yet flushed), so it follows the batch's results.
     fn push_after_open_batch(&mut self, message: Message) {
-        if self.tool_uses.is_empty() && self.tool_results.is_empty() {
+        if !self.has_tool_uses() && self.tool_results.is_empty() {
             self.flush_all();
             self.messages.push(message);
         } else {

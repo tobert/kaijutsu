@@ -1051,37 +1051,6 @@ impl CeilingStop {
     }
 }
 
-/// Replayable reasoning blocks (those carrying a continuity signature, matching `llm/hydrate.rs`).
-fn replayable_reasoning(
-    reasoning: Vec<(String, Option<String>)>,
-) -> Vec<(String, Option<String>)> {
-    reasoning
-        .into_iter()
-        .filter(|(_, signature)| signature.as_deref().is_some_and(|s| !s.is_empty()))
-        .collect()
-}
-
-/// Assistant message replayed when continuing after a no-tool response, or `None` if text is empty
-/// (providers reject reasoning-only turns without text or tool calls, matching `flush_assistant`).
-fn replayed_assistant(
-    reasoning: Vec<(String, Option<String>)>,
-    text: &str,
-) -> Option<LlmMessage> {
-    if text.trim().is_empty() {
-        return None;
-    }
-    let reasoning = replayable_reasoning(reasoning);
-    Some(if reasoning.is_empty() {
-        LlmMessage::assistant(text)
-    } else {
-        LlmMessage::with_reasoning_text_and_tool_uses(
-            reasoning,
-            Some(text.to_string()),
-            Vec::new(),
-        )
-    })
-}
-
 #[cfg(test)]
 mod ceiling_decision_tests {
     use super::*;
@@ -1146,6 +1115,16 @@ mod continuation_replay_tests {
 
     fn signed(text: &str) -> (String, Option<String>) {
         (text.to_string(), Some("signed".to_string()))
+    }
+
+    /// A reply of `reasoning` then `text`, replayed as the live turn does.
+    fn replayed_assistant(reasoning: Vec<(String, Option<String>)>, text: &str) -> Option<LlmMessage> {
+        let mut content: Vec<ContentBlock> = reasoning
+            .into_iter()
+            .map(|(text, signature)| ContentBlock::Reasoning { text, signature })
+            .collect();
+        content.push(ContentBlock::Text { text: text.to_string() });
+        LlmMessage::assistant_reply(content)
     }
 
     fn blocks(message: &LlmMessage) -> Vec<&ContentBlock> {
@@ -2156,7 +2135,6 @@ struct PendingCall {
     id: String,
     name: String,
     input: serde_json::Value,
-    signature: Option<String>,
     call: kaijutsu_types::BlockId,
     unparsed: Option<String>,
 }
@@ -3463,10 +3441,9 @@ async fn run_llm_stream(
         // parse carries the error it is answered with instead of dispatching;
         // it keeps its place so live and hydrated requests agree.
         let mut tool_calls: Vec<PendingCall> = vec![];
-        // Collect text output for conversation history
-        let mut assistant_text = String::new();
-        // Keep one `(text, signature)` entry per thinking block (Anthropic verifies signatures per block).
-        let mut assistant_reasoning: Vec<(String, Option<String>)> = Vec::new();
+        // This inference's reply in stream order, for the next request
+        // ([`LlmMessage::assistant_reply`], which hydration also uses).
+        let mut assistant_content: Vec<ContentBlock> = Vec::new();
         // The provider stopped this inference at the output ceiling. Set by
         // the terminal `Done`; read at the bottom of the loop, where the turn
         // either continues with a notice or ends as `MaxTokens`.
@@ -3552,7 +3529,7 @@ async fn run_llm_stream(
                 StreamEvent::ThinkingStart => {
                     // Open a fresh reasoning entry for this block (its deltas
                     // append here; ThinkingEnd stamps its signature).
-                    assistant_reasoning.push((String::new(), None));
+                    assistant_content.push(ContentBlock::Reasoning { text: String::new(), signature: None });
                     advance_past_non_history_blocks(&documents, context_id, &mut last_block_id);
                     let block_id = documents.insert_block_as(
                         context_id,
@@ -3573,7 +3550,10 @@ async fn run_llm_stream(
                 StreamEvent::ThinkingDelta(text) => {
                     let block_id = open_content.expect("validated thinking delta").id();
                     documents.append_text_as(context_id, &block_id, &text, Some(actor_principal))?;
-                    assistant_reasoning.last_mut().expect("ThinkingStart opened reasoning").0.push_str(&text);
+                    let Some(ContentBlock::Reasoning { text: open, .. }) = assistant_content.last_mut() else {
+                        unreachable!("ThinkingStart opened reasoning")
+                    };
+                    open.push_str(&text);
                 }
 
                 StreamEvent::ThinkingEnd { signature } => {
@@ -3581,10 +3561,17 @@ async fn run_llm_stream(
                     // Hydration needs the same bytes and verifier as this call.
                     if let Some(signature) = signature.filter(|signature| !signature.is_empty()) {
                         documents.set_signature(context_id, &block_id, Some(signature.clone()))?;
-                        assistant_reasoning.last_mut().expect("ThinkingStart opened reasoning").1 = Some(signature);
+                        let Some(ContentBlock::Reasoning { signature: open, .. }) = assistant_content.last_mut() else {
+                            unreachable!("ThinkingStart opened reasoning")
+                        };
+                        *open = Some(signature);
                     }
                     // Display-only summary precedes the completion status.
-                    if let Some(summary) = assistant_reasoning.last().and_then(|(text, _)| summarize_thinking(text))
+                    let thought = match assistant_content.last() {
+                        Some(ContentBlock::Reasoning { text, .. }) => text.as_str(),
+                        _ => unreachable!("ThinkingStart opened reasoning"),
+                    };
+                    if let Some(summary) = summarize_thinking(thought)
                         && let Err(error) = documents.set_summary(context_id, &block_id, summary) {
                         tracing::warn!(%error, "Failed to persist thinking summary");
                     }
@@ -3607,6 +3594,7 @@ async fn run_llm_stream(
                     turn_lease.track_block(block_id);
                     last_block_id = block_id;
                     open_content = Some(OpenContent::Text(block_id));
+                    assistant_content.push(ContentBlock::Text { text: String::new() });
                     step_text_block = Some(block_id);
                     // This is the turn's model-text output. A later text
                     // block in the same turn supersedes it — Completed
@@ -3617,7 +3605,10 @@ async fn run_llm_stream(
                 StreamEvent::TextDelta(text) => {
                     let block_id = open_content.expect("validated text delta").id();
                     documents.append_text_as(context_id, &block_id, &text, Some(actor_principal))?;
-                    assistant_text.push_str(&text);
+                    let Some(ContentBlock::Text { text: open }) = assistant_content.last_mut() else {
+                        unreachable!("TextStart opened text")
+                    };
+                    open.push_str(&text);
                 }
 
                 StreamEvent::TextEnd => {
@@ -3634,7 +3625,8 @@ async fn run_llm_stream(
                     }
                     turn_lease.track_block(call);
                     last_block_id = call;
-                    tool_calls.push(PendingCall { id, name, input, signature, call, unparsed: None });
+                    assistant_content.push(ContentBlock::ToolUse { id: id.clone(), name: name.clone(), input: input.clone(), signature });
+                    tool_calls.push(PendingCall { id, name, input, call, unparsed: None });
                 }
 
                 StreamEvent::ToolUseInvalid { id, name, arguments, error } => {
@@ -3662,7 +3654,8 @@ async fn run_llm_stream(
                         Some(id.clone()), None)?;
                     turn_lease.track_block(call);
                     last_block_id = call;
-                    tool_calls.push(PendingCall { id, name, input, signature: None, call, unparsed: Some(detail) });
+                    assistant_content.push(ContentBlock::ToolUse { id: id.clone(), name: name.clone(), input: input.clone(), signature: None });
+                    tool_calls.push(PendingCall { id, name, input, call, unparsed: Some(detail) });
                 }
 
                 StreamEvent::ToolResult { .. } => {
@@ -3884,10 +3877,7 @@ async fn run_llm_stream(
                 if signoff.is_none() {
                     signoff = signoff_surface(&kernel, context_id, &tool_ctx).await;
                 }
-                if let Some(assistant) = replayed_assistant(
-                    std::mem::take(&mut assistant_reasoning),
-                    &assistant_text,
-                ) {
+                if let Some(assistant) = LlmMessage::assistant_reply(std::mem::take(&mut assistant_content)) {
                     messages.push(assistant);
                 }
                 let notice = rotation_signoff_notice(
@@ -3913,10 +3903,7 @@ async fn run_llm_stream(
             if stop.continues() {
                 ceiling_continuations += 1;
                 // Replay what arrived so the model can continue from it.
-                if let Some(assistant) = replayed_assistant(
-                    std::mem::take(&mut assistant_reasoning),
-                    &assistant_text,
-                ) {
+                if let Some(assistant) = LlmMessage::assistant_reply(std::mem::take(&mut assistant_content)) {
                     messages.push(assistant);
                 }
                 let limit = if provider.sends_output_limit() && let Some(max) = build_opts.max_tokens {
@@ -3959,10 +3946,7 @@ async fn run_llm_stream(
                     "Output ceiling reached and the turn does not continue"
                 );
             }
-            if let Some(assistant) = replayed_assistant(
-                std::mem::take(&mut assistant_reasoning),
-                &assistant_text,
-            ) {
+            if let Some(assistant) = LlmMessage::assistant_reply(std::mem::take(&mut assistant_content)) {
                 messages.push(assistant);
             }
             // A turn that runs to `done` ends its task by calling it. Text
@@ -4003,19 +3987,6 @@ async fn run_llm_stream(
 
         // Execute tools concurrently — the kernel sequences concurrent block inserts
         tracing::debug!("Executing {} tool calls concurrently", tool_calls.len());
-
-        // Build assistant tool uses (for conversation history). A call whose
-        // arguments did not parse is one of them: the provider sent it, so the
-        // assistant turn carries it and the reply below answers it.
-        let assistant_tool_uses: Vec<ContentBlock> = tool_calls
-            .iter()
-            .map(|pending| ContentBlock::ToolUse {
-                id: pending.id.clone(),
-                name: pending.name.clone(),
-                input: pending.input.clone(),
-                signature: pending.signature.clone(),
-            })
-            .collect();
 
         // A completed shell call can change the durable cwd during a turn.
         // Use one snapshot for both file ordering and dispatch in this batch.
@@ -4131,14 +4102,8 @@ async fn run_llm_stream(
             last_block_id = anchor;
         }
 
-        // Preserve signed reasoning blocks (one per thinking block) for live continuity.
-        let reasoning = replayable_reasoning(std::mem::take(&mut assistant_reasoning));
-        let text = (!assistant_text.is_empty()).then(|| std::mem::take(&mut assistant_text));
-        messages.push(LlmMessage::with_reasoning_text_and_tool_uses(
-            reasoning,
-            text,
-            assistant_tool_uses,
-        ));
+        // The reply as it streamed; it made tool calls, so it stands.
+        messages.extend(LlmMessage::assistant_reply(std::mem::take(&mut assistant_content)));
 
         // The report of the `done` call that succeeded, for the `done` rc verb.
         // A sibling's failure does not hide it: a rotation signoff refuses
@@ -6239,6 +6204,65 @@ mod publish_tests {
                     let replayed = serde_json::to_value(&rehydrated[..request.len()]).unwrap();
                     assert_eq!(live, replayed, "{shape}: live and rehydrated differ");
                 }
+            })
+            .await;
+    }
+
+    /// A reply that interleaves thinking and text before a tool call goes
+    /// back as the provider sent it: each block in stream order, each text
+    /// block on its own. The live request after the call and hydration from
+    /// the block log carry the same assistant message.
+    ///
+    /// Falsified by reasoning hoisted ahead of the text, two text blocks
+    /// joined into one, or a live request that differs from the rehydrated one.
+    #[tokio::test]
+    async fn an_interleaved_reply_keeps_its_order_live_and_hydrated() {
+        use crate::llm::{ContentBlock, MessageContent, Role as LlmRole, StreamEvent as E};
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let kernel = Arc::new(Kernel::new_ephemeral("interleaved-order").await);
+                let thought = |text: &str, sig: &str| [
+                    E::ThinkingStart,
+                    E::ThinkingDelta(text.into()),
+                    E::ThinkingEnd { signature: Some(sig.into()) },
+                ];
+                let said = |text: &str| [E::TextStart, E::TextDelta(text.into()), E::TextEnd];
+                let mut reply: Vec<E> = Vec::new();
+                reply.extend(thought("first thought", "sig-1"));
+                reply.extend(said("first words"));
+                reply.extend(thought("second thought", "sig-2"));
+                reply.extend(said("second words"));
+                reply.push(E::ToolUse { id: "call_1".into(), name: "missing_tool".into(), input: serde_json::json!({}), signature: None });
+                reply.push(E::Done { stop_reason: Some("tool_use".into()), input_tokens: Some(10), output_tokens: Some(5), extra: None });
+                let mut finish: Vec<E> = said("finished").into();
+                finish.push(E::Done { stop_reason: Some("end_turn".into()), input_tokens: Some(20), output_tokens: Some(5), extra: None });
+                let (mock, sent) = MockClient::new("unused")
+                    .with_scripted_stream(vec![reply, finish])
+                    .recording_sent_messages();
+                let (documents, ctx, _player) =
+                    drive_turn_with(TurnOrigin::Interactive, kernel.clone(), Provider::Mock(mock), |_| {}).await;
+
+                let sent = sent.lock();
+                assert_eq!(sent.len(), 2, "one inference after the call");
+                let request = &sent[1];
+                let assistant = request.iter().find(|m| m.role == LlmRole::Assistant).expect("the reply is replayed");
+                let MessageContent::Blocks(blocks) = &assistant.content else { panic!("{assistant:?}") };
+                let shape: Vec<String> = blocks.iter().map(|b| match b {
+                    ContentBlock::Reasoning { text, .. } => format!("reasoning:{text}"),
+                    ContentBlock::Text { text } => format!("text:{text}"),
+                    ContentBlock::ToolUse { id, .. } => format!("call:{id}"),
+                    other => format!("{other:?}"),
+                }).collect();
+                assert_eq!(shape, [
+                    "reasoning:first thought", "text:first words",
+                    "reasoning:second thought", "text:second words", "call:call_1",
+                ]);
+
+                let rehydrated = crate::llm::hydrate_from_blocks(&documents.block_snapshots(ctx).unwrap());
+                let live = serde_json::to_value(request).unwrap();
+                let replayed = serde_json::to_value(&rehydrated[..request.len()]).unwrap();
+                assert_eq!(live, replayed, "live and rehydrated differ");
             })
             .await;
     }
