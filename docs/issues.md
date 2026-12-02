@@ -493,7 +493,7 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
 
 ## Server-side tools & Alibaba backend (2026-11-06)
 
-- **Server-side tools.** Provider-run tools (Alibaba web search, Anthropic server tool use) lack kernel tool representations or receipt tracking.
+- **Hosted tools.** Provider-run tools (Alibaba web search, Anthropic server tool use) are in progress: `docs/hosted-tools.md`.
 - **Alibaba backend.** Cache write details and Token Plan credit billing need live validation against captured responses.
 
 ## Type melt M2–M8 remaining items (2026-11-05)

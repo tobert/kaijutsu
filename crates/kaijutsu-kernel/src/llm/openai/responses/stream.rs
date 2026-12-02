@@ -2,7 +2,8 @@
 //!
 //! Brackets reasoning (`ThinkingEnd{encrypted_content}` behind [`REASONING_SIGNATURE_PREFIX`])
 //! and text items directly, holds tool calls until `response.completed` / `response.incomplete`,
-//! ignores unknown event types, and emits nothing after the first `Error`.
+//! ignores unknown event types, fails on an output item it cannot record, and emits nothing after
+//! the first `Error`.
 
 use serde_json::Value;
 
@@ -258,7 +259,12 @@ impl StateMachine {
                     arguments: field("arguments"),
                 });
             }
-            _ => {}
+            // A provider-run item (a `web_search_call`) would vanish from the
+            // block log and the next request; see docs/hosted-tools.md.
+            other => out.push(StreamEvent::Error(StreamError::new(
+                StreamErrorKind::Protocol,
+                format!("the response carried a `{other}` output item, which this client cannot record"),
+            ))),
         }
     }
 
@@ -585,6 +591,25 @@ mod tests {
             completed(),
         ]);
         assert!(matches!(&out[0], StreamEvent::ToolUseInvalid { id, .. } if id == "c"), "{out:?}");
+    }
+
+    /// An output item this decoder cannot record (a provider-run
+    /// `web_search_call`) fails the response as a protocol error naming the
+    /// item type, and the tool calls before it do not run.
+    ///
+    /// Falsified by a `Done` after the item, a non-protocol kind, or a
+    /// message that does not name the type.
+    #[test]
+    fn an_unrecorded_output_item_fails_the_response() {
+        let out = run(vec![
+            json!({ "type": "response.output_item.done", "item": { "type": "function_call", "call_id": "c", "name": "n", "arguments": "{}" } }),
+            json!({ "type": "response.output_item.added", "item": { "type": "web_search_call", "id": "ws_1" } }),
+            json!({ "type": "response.output_item.done", "item": { "type": "web_search_call", "id": "ws_1", "status": "completed" } }),
+            completed(),
+        ]);
+        let [StreamEvent::Error(error)] = out.as_slice() else { panic!("{out:?}") };
+        assert_eq!(error.kind, StreamErrorKind::Protocol);
+        assert!(error.message.contains("web_search_call"), "{}", error.message);
     }
 
     /// A failure with no error object still says something readable.
