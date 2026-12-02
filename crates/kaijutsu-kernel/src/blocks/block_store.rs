@@ -1035,6 +1035,19 @@ impl BlockDocument {
         Ok(())
     }
 
+    /// Set the provider's own record of a block (see
+    /// [`kaijutsu_types::BlockSnapshot::provider_payload`]); `None` clears it.
+    pub fn set_provider_payload(&mut self, id: &BlockId, payload: Option<String>) -> Result<()> {
+        let block = self
+            .blocks
+            .get_mut(id)
+            .filter(|b| !b.is_deleted())
+            .ok_or(BlockDocumentError::BlockNotFound(*id))?;
+        block.set_provider_payload(payload);
+        self.version += 1;
+        Ok(())
+    }
+
     /// Set the shell envelope record on a ToolResult block (see
     /// [`kaijutsu_types::BlockSnapshot::shell_envelope`]); `None` clears it.
     pub fn set_shell_envelope(&mut self, id: &BlockId, envelope: Option<String>) -> Result<()> {

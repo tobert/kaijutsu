@@ -95,6 +95,7 @@ enum ToolKind {
   shell @0;     # kaish shell execution (shell_execute RPC)
   mcp @1;       # MCP tool invocation (via registered MCP server)
   builtin @2;   # Kernel builtin tool (no external process)
+  hosted @3;    # Provider-run tool inside the model's reply (never run by the kernel)
 }
 
 # How a drift block arrived from another context.

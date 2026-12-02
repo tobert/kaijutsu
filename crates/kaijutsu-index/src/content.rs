@@ -120,6 +120,7 @@ mod tests {
             edge_shown: None,
             model_content: None,
             shell_envelope: None,
+            provider_payload: None,
         }
     }
 

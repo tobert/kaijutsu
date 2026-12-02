@@ -209,6 +209,9 @@ pub struct BlockContent {
     /// The shell envelope record; see
     /// [`kaijutsu_types::BlockSnapshot::shell_envelope`].
     shell_envelope: Option<String>,
+    /// The provider's own record of the block; see
+    /// [`kaijutsu_types::BlockSnapshot::provider_payload`].
+    provider_payload: Option<String>,
     source_context: Option<kaijutsu_types::ContextId>,
     source_model: Option<String>,
     drift_kind: Option<kaijutsu_types::DriftKind>,
@@ -268,6 +271,7 @@ impl BlockContent {
             edge_shown: None,
             model_content: None,
             shell_envelope: None,
+            provider_payload: None,
             source_context: None,
             source_model: None,
             drift_kind: None,
@@ -326,6 +330,7 @@ impl BlockContent {
         block.edge_shown = snap.edge_shown;
         block.model_content = snap.model_content.clone();
         block.shell_envelope = snap.shell_envelope.clone();
+        block.provider_payload = snap.provider_payload.clone();
         block.source_context = snap.source_context;
         block.source_model = snap.source_model.clone();
         block.drift_kind = snap.drift_kind;
@@ -628,6 +633,11 @@ impl BlockContent {
         self.shell_envelope = envelope;
     }
 
+    /// Set the provider's own record of the block; `None` clears it.
+    pub fn set_provider_payload(&mut self, payload: Option<String>) {
+        self.provider_payload = payload;
+    }
+
     /// Set the player's edge (see [`kaijutsu_types::BlockSnapshot::edge_block`]).
     /// Write-once at draft promotion; `None` clears both fields. A
     /// snapshot-only field, like `set_summary`/`set_stderr` above — does not
@@ -713,6 +723,7 @@ impl BlockContent {
             edge_shown: self.edge_shown,
             model_content: self.model_content.clone(),
             shell_envelope: self.shell_envelope.clone(),
+            provider_payload: self.provider_payload.clone(),
         }
     }
 

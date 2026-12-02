@@ -47,6 +47,25 @@ pub enum StreamEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
+    /// The citations of the open text block, before its `TextEnd`.
+    TextCitations(super::ProviderRaw),
+    /// The provider called one of its hosted tools; the kernel records it
+    /// and never runs it.
+    HostedCall {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+        raw: super::ProviderRaw,
+    },
+    /// The provider's result for a `HostedCall`. `content` is the readable
+    /// summary.
+    HostedResult {
+        call_id: String,
+        name: String,
+        content: String,
+        is_error: bool,
+        raw: super::ProviderRaw,
+    },
     /// Tool call whose arguments failed to parse as JSON (often output-ceiling truncation).
     ToolUseInvalid {
         id: String,
@@ -117,6 +136,9 @@ pub fn request_shape(opts: &BuildOpts, messages: &[super::Message]) -> String {
                             media += 1;
                             ("media", 0)
                         }
+                        ContentBlock::HostedCall { raw, .. } => ("hosted_call", raw.block.to_string().len()),
+                        ContentBlock::HostedResult { raw, .. } => ("hosted_result", raw.block.to_string().len()),
+                        ContentBlock::CitedText { text, .. } => ("cited_text", text.len()),
                         ContentBlock::Reasoning { text, .. } => {
                             reasoning += 1;
                             ("reasoning", text.len())
@@ -331,6 +353,9 @@ pub struct BuildOpts {
     pub ride_vibe: bool,
     pub live_council: Option<std::sync::Arc<LiveCouncilStats>>,
     pub tools: Vec<ToolDefinition>,
+    /// Hosted tools the provider runs inside its reply (docs/hosted-tools.md).
+    /// Only a provider that runs them accepts a request offering any.
+    pub hosted: Vec<HostedToolSpec>,
     pub cache_breakpoints: Vec<CacheTarget>,
     /// Ordered steering controls (`council` backends declaring `control_vectors` only; refused elsewhere).
     pub controls: Vec<gogi_proto::control::Control>,
@@ -363,6 +388,7 @@ impl BuildOpts {
             ride_vibe: true,
             live_council: None,
             tools: Vec::new(),
+            hosted: Vec::new(),
             cache_breakpoints: Vec::new(),
             controls: Vec::new(),
             trace: None,
@@ -482,6 +508,23 @@ pub fn apply_tunables(mut opts: BuildOpts, tunables: &SlotTunables) -> BuildOpts
     opts
 }
 
+/// A hosted tool a request offers its provider, which runs it inside the
+/// reply (docs/hosted-tools.md).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedToolSpec {
+    /// The tool's name on the wire, which its calls carry (`web_search`).
+    pub name: String,
+    /// The provider's versioned tool type (`web_search_20260209`).
+    pub wire_type: String,
+    /// The most calls the provider may make for one request; `None` leaves
+    /// it to the provider.
+    pub max_uses: Option<u32>,
+    /// Hosts the tool may reach; empty allows every host not blocked.
+    pub allowed_domains: Vec<String>,
+    /// Hosts the tool may not reach.
+    pub blocked_domains: Vec<String>,
+}
+
 /// Claude/Alibaba prompt-cache breakpoint target (Anthropic allows up to 4 per request).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheTarget {
@@ -553,6 +596,16 @@ pub enum UsageExtra {
     Gemini(GeminiUsageExtra),
 }
 
+impl UsageExtra {
+    /// Hosted tool calls this call ran, by tool, that bill per call.
+    pub fn hosted_tool_uses(&self) -> Vec<(&str, u64)> {
+        match self {
+            Self::Claude(claude) => claude.server_tool_use.iter().map(|(tool, &n)| (tool.as_str(), n)).collect(),
+            Self::OpenAiCompat(_) | Self::Council(_) | Self::Gemini(_) => Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaudeUsageExtra {
     pub cache_read_input_tokens: u64,
@@ -563,6 +616,10 @@ pub struct ClaudeUsageExtra {
     /// billed at 1.25 times. 0 when the API reported no split.
     #[serde(default)]
     pub cache_creation_1h_input_tokens: u64,
+    /// Hosted tool calls the API ran and bills per call, by tool name
+    /// (`web_search`), from `usage.server_tool_use`.
+    #[serde(default)]
+    pub server_tool_use: std::collections::BTreeMap<String, u64>,
 }
 
 /// Usage extras for OpenAI-compatible chat-completions providers.

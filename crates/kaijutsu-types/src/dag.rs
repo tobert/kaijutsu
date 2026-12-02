@@ -417,6 +417,7 @@ mod tests {
             edge_shown: None,
             model_content: None,
             shell_envelope: None,
+            provider_payload: None,
         };
         let snap_b = BlockSnapshot {
             id: id_b,
@@ -461,6 +462,7 @@ mod tests {
             edge_shown: None,
             model_content: None,
             shell_envelope: None,
+            provider_payload: None,
         };
 
         // Build DAG manually (from_snapshots would not create cycles)

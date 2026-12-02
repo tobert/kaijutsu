@@ -1,0 +1,234 @@
+//! Hosted tools in a conversation bound for another dialect.
+//!
+//! A hosted call and its result ride inside the assistant reply that made
+//! them, in the provider's own form. Only the dialect that wrote them can
+//! replay that form; every other dialect reads the call and result as an
+//! ordinary tool call answered by a tool result, and cited text as plain
+//! text. See docs/hosted-tools.md.
+
+use std::collections::HashSet;
+
+use super::stream::{BuildOpts, CacheTarget};
+use super::{ContentBlock, Message, MessageContent, Role};
+
+/// Whether `block` is hosted content another dialect than `dialect` wrote.
+fn is_foreign(block: &ContentBlock, dialect: &str) -> bool {
+    match block {
+        ContentBlock::HostedCall { raw, .. } | ContentBlock::HostedResult { raw, .. } => raw.dialect != dialect,
+        ContentBlock::CitedText { citations, .. } => citations.dialect != dialect,
+        _ => false,
+    }
+}
+
+/// `messages` as `dialect` reads them, or `None` when nothing in them was
+/// written by another dialect (the caller keeps its own `opts` and messages).
+///
+/// A foreign reply splits at each hosted result: the reply up to the call,
+/// with the call as a `ToolUse`; a user message holding the result as a
+/// `ToolResult`; then the rest of the reply. A call with no result in the
+/// reply (one a paused reply left open) is left out, since providers refuse
+/// a call nobody answered. The returned options carry each message-index
+/// cache breakpoint onto the last message its original became.
+pub fn lower_foreign_hosted(opts: &BuildOpts, messages: &[Message], dialect: &str) -> Option<(BuildOpts, Vec<Message>)> {
+    let (out, last_of) = lower_messages(messages, dialect)?;
+    let mut opts = opts.clone();
+    for target in &mut opts.cache_breakpoints {
+        if let CacheTarget::MessageIndex(index, _) = target {
+            *index = last_of.get(*index).copied().unwrap_or(*index);
+        }
+    }
+    Some((opts, out))
+}
+
+/// [`lower_foreign_hosted`] for a builder that places no cache breakpoints.
+pub fn lower_foreign_hosted_messages(messages: &[Message], dialect: &str) -> Option<Vec<Message>> {
+    lower_messages(messages, dialect).map(|(out, _)| out)
+}
+
+/// The lowered messages and, for each original, the index of the last
+/// message it became.
+fn lower_messages(messages: &[Message], dialect: &str) -> Option<(Vec<Message>, Vec<usize>)> {
+    let foreign = |message: &Message| {
+        matches!(&message.content, MessageContent::Blocks(blocks) if blocks.iter().any(|b| is_foreign(b, dialect)))
+    };
+    if !messages.iter().any(foreign) {
+        return None;
+    }
+    let mut out: Vec<Message> = Vec::with_capacity(messages.len() + 2);
+    let mut last_of: Vec<usize> = Vec::with_capacity(messages.len());
+    for message in messages {
+        match (&message.content, message.role) {
+            (MessageContent::Blocks(blocks), Role::Assistant) if foreign(message) => lower_reply(blocks, dialect, &mut out),
+            _ => out.push(message.clone()),
+        }
+        last_of.push(out.len().saturating_sub(1));
+    }
+    Some((out, last_of))
+}
+
+fn lower_reply(blocks: &[ContentBlock], dialect: &str, out: &mut Vec<Message>) {
+    let answered: HashSet<&str> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::HostedResult { call_id, raw, .. } if raw.dialect != dialect => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut called: HashSet<&str> = HashSet::new();
+    let mut segment: Vec<ContentBlock> = Vec::new();
+    for block in blocks {
+        match block {
+            ContentBlock::CitedText { text, citations } if citations.dialect != dialect => {
+                segment.push(ContentBlock::Text { text: text.clone() });
+            }
+            ContentBlock::HostedCall { id, name, input, raw } if raw.dialect != dialect => {
+                if answered.contains(id.as_str()) {
+                    called.insert(id);
+                    segment.push(ContentBlock::ToolUse { id: id.clone(), name: name.clone(), input: input.clone(), signature: None });
+                } else {
+                    tracing::debug!(call = %id, tool = %name, "leaving out a hosted call with no result in its reply");
+                }
+            }
+            ContentBlock::HostedResult { call_id, name, content, is_error, raw } if raw.dialect != dialect => {
+                if !called.contains(call_id.as_str()) {
+                    tracing::warn!(call = %call_id, tool = %name, "leaving out a hosted result with no call before it");
+                    continue;
+                }
+                out.extend(Message::assistant_reply(std::mem::take(&mut segment)));
+                out.push(Message::tool_results(vec![ContentBlock::ToolResult {
+                    tool_use_id: call_id.clone(),
+                    content: content.clone(),
+                    is_error: *is_error,
+                }]));
+            }
+            other => segment.push(other.clone()),
+        }
+    }
+    out.extend(Message::assistant_reply(segment));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::stream::CacheTtl;
+    use crate::llm::{ANTHROPIC_DIALECT, ProviderRaw};
+    use serde_json::json;
+
+    fn raw(block: serde_json::Value) -> ProviderRaw {
+        ProviderRaw { dialect: ANTHROPIC_DIALECT.into(), block }
+    }
+
+    fn call(id: &str) -> ContentBlock {
+        ContentBlock::HostedCall {
+            id: id.into(),
+            name: "web_search".into(),
+            input: json!({ "query": "rust" }),
+            raw: raw(json!({ "type": "server_tool_use", "id": id })),
+        }
+    }
+
+    fn result(id: &str) -> ContentBlock {
+        ContentBlock::HostedResult {
+            call_id: id.into(),
+            name: "web_search".into(),
+            content: "Rust <https://rust-lang.org>".into(),
+            is_error: false,
+            raw: raw(json!({ "type": "web_search_tool_result", "tool_use_id": id })),
+        }
+    }
+
+    fn reply(blocks: Vec<ContentBlock>) -> Message {
+        Message { role: Role::Assistant, content: MessageContent::Blocks(blocks), turn_scoped: false }
+    }
+
+    fn shape(messages: &[Message]) -> Vec<String> {
+        messages
+            .iter()
+            .map(|m| {
+                let blocks = match &m.content {
+                    MessageContent::Text(t) => vec![format!("text:{t}")],
+                    MessageContent::Blocks(bs) => bs
+                        .iter()
+                        .map(|b| match b {
+                            ContentBlock::Text { text } => format!("text:{text}"),
+                            ContentBlock::ToolUse { id, .. } => format!("call:{id}"),
+                            ContentBlock::ToolResult { tool_use_id, content, .. } => format!("result:{tool_use_id}:{content}"),
+                            ContentBlock::Reasoning { text, .. } => format!("reasoning:{text}"),
+                            other => format!("{other:?}"),
+                        })
+                        .collect(),
+                };
+                format!("{:?}[{}]", m.role, blocks.join(","))
+            })
+            .collect()
+    }
+
+    /// The dialect that wrote the blocks keeps them: nothing to lower.
+    #[test]
+    fn its_own_dialect_keeps_the_reply() {
+        let messages = vec![Message::user("find it"), reply(vec![call("s1"), result("s1")])];
+        assert!(lower_foreign_hosted(&BuildOpts::new("m", 1), &messages, ANTHROPIC_DIALECT).is_none());
+    }
+
+    /// Another dialect reads text, call, result, cited text as a call, its
+    /// answer, and the rest of the reply, in order.
+    ///
+    /// Falsified by a hosted block left in place, a result outside a user
+    /// message, cited text that keeps its citations, or a reordered reply.
+    #[test]
+    fn another_dialect_reads_a_call_and_its_answer() {
+        let cited = ContentBlock::CitedText { text: "It is a language.".into(), citations: raw(json!([{ "url": "u" }])) };
+        let messages = vec![
+            Message::user("find it"),
+            reply(vec![
+                ContentBlock::Reasoning { text: "plan".into(), signature: Some("sig".into()) },
+                ContentBlock::Text { text: "Searching.".into() },
+                call("s1"),
+                result("s1"),
+                cited,
+            ]),
+            Message::user("thanks"),
+        ];
+        let (_, lowered) = lower_foreign_hosted(&BuildOpts::new("m", 1), &messages, "deepseek").expect("lowered");
+        assert_eq!(shape(&lowered), [
+            "User[text:find it]",
+            "Assistant[reasoning:plan,text:Searching.,call:s1]",
+            "User[result:s1:Rust <https://rust-lang.org>]",
+            "Assistant[text:It is a language.]",
+            "User[text:thanks]",
+        ]);
+    }
+
+    /// A call the reply left open (a paused reply) is left out, and a reply
+    /// with nothing else to stand on goes with it.
+    #[test]
+    fn an_open_call_is_left_out() {
+        let messages = vec![Message::user("find it"), reply(vec![ContentBlock::Text { text: "Searching.".into() }, call("s1")])];
+        let (_, lowered) = lower_foreign_hosted(&BuildOpts::new("m", 1), &messages, "deepseek").expect("lowered");
+        assert_eq!(shape(&lowered), ["User[text:find it]", "Assistant[text:Searching.]"]);
+    }
+
+    /// A message-index breakpoint moves to the last message its original
+    /// became, so it caches the same history.
+    #[test]
+    fn breakpoints_follow_the_split() {
+        let messages = vec![
+            Message::user("find it"),
+            reply(vec![call("s1"), result("s1"), ContentBlock::Text { text: "Found.".into() }]),
+            Message::user("thanks"),
+        ];
+        let mut opts = BuildOpts::new("m", 1);
+        opts.cache_breakpoints = vec![
+            CacheTarget::System(CacheTtl::Ephemeral),
+            CacheTarget::MessageIndex(1, CacheTtl::Ephemeral),
+            CacheTarget::MessageIndex(2, CacheTtl::Extended),
+        ];
+        let (opts, lowered) = lower_foreign_hosted(&opts, &messages, "deepseek").expect("lowered");
+        assert_eq!(lowered.len(), 5);
+        assert_eq!(opts.cache_breakpoints, [
+            CacheTarget::System(CacheTtl::Ephemeral),
+            CacheTarget::MessageIndex(3, CacheTtl::Ephemeral),
+            CacheTarget::MessageIndex(4, CacheTtl::Extended),
+        ]);
+    }
+}

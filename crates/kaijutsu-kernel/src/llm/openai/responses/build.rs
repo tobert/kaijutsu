@@ -19,6 +19,10 @@ pub const REASONING_SIGNATURE_PREFIX: &str = "openai-responses:";
 /// Build a plan-contract `/v1/responses` body. `backend_label` names the
 /// backend in the warnings for knobs this route drops.
 pub fn build_request(opts: &BuildOpts, messages: &[Message], backend_label: &str) -> Value {
+    // Hosted content another dialect wrote arrives as ordinary tool calls
+    // (docs/hosted-tools.md); nothing below sees a hosted block.
+    let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, "openai-responses");
+    let (opts, messages) = lowered.as_ref().map_or((opts, messages), |(opts, messages)| (opts, messages.as_slice()));
     let turn_start = messages.iter().rposition(opens_a_turn).unwrap_or(0);
     let mut input = Vec::with_capacity(messages.len() + 1);
     if let Some(system) = &opts.system {
@@ -205,6 +209,7 @@ fn translate_user(msg: &Message, out: &mut Vec<Value>) {
                 }
             }
             ContentBlock::ToolUse { .. } | ContentBlock::Reasoning { .. } => {}
+            ContentBlock::CitedText { .. } | ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => {}
         }
     }
     if !parts.is_empty() {
@@ -231,7 +236,9 @@ fn translate_assistant(msg: &Message, out: &mut Vec<Value>, keep_reasoning: bool
     };
     for block in blocks {
         match block {
-            ContentBlock::Text { text: t } => text.push(json!({ "type": "output_text", "text": t })),
+            ContentBlock::Text { text: t } | ContentBlock::CitedText { text: t, .. } => {
+                text.push(json!({ "type": "output_text", "text": t }))
+            }
             ContentBlock::Reasoning { text: summary, signature } => {
                 let Some(encrypted) = signature.as_deref().and_then(|s| s.strip_prefix(REASONING_SIGNATURE_PREFIX))
                 else {
@@ -258,6 +265,7 @@ fn translate_assistant(msg: &Message, out: &mut Vec<Value>, keep_reasoning: bool
                 }));
             }
             ContentBlock::ToolResult { .. } | ContentBlock::Media { .. } => {}
+            ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => unreachable!("build_request lowers hosted content first"),
         }
     }
     flush(&mut text, out);

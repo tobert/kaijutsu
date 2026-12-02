@@ -104,8 +104,9 @@ pub fn acp_tool_kind(kind: Option<KjToolKind>, name: Option<&str>) -> AcpToolKin
     }
     match kind {
         Some(KjToolKind::Shell) => AcpToolKind::Execute,
-        // MCP and builtin tools are too varied to guess an affordance for.
-        Some(KjToolKind::Mcp) | Some(KjToolKind::Builtin) | None => AcpToolKind::Other,
+        // MCP, builtin, and hosted tools are too varied to guess an
+        // affordance for.
+        Some(KjToolKind::Mcp) | Some(KjToolKind::Builtin) | Some(KjToolKind::Hosted) | None => AcpToolKind::Other,
     }
 }
 
@@ -707,6 +708,7 @@ fn tool_title(block: &BlockSnapshot) -> String {
             Some(KjToolKind::Shell) => "shell".to_string(),
             Some(KjToolKind::Mcp) => "mcp tool".to_string(),
             Some(KjToolKind::Builtin) => "builtin".to_string(),
+            Some(KjToolKind::Hosted) => "hosted tool".to_string(),
             None => "tool".to_string(),
         })
 }

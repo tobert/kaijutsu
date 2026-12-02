@@ -11,6 +11,7 @@ pub mod decisions;
 pub mod deepseek;
 pub mod endpoint;
 pub mod gemini;
+pub mod hosted;
 pub(crate) mod hydrate;
 pub mod prefix;
 pub mod media_cache;
@@ -252,6 +253,54 @@ pub enum ContentBlock {
         text: String,
         signature: Option<String>,
     },
+    /// A call the provider made to one of its hosted tools inside the reply.
+    /// The kernel never runs it.
+    HostedCall {
+        id: String,
+        name: String,
+        input: serde_json::Value,
+        raw: ProviderRaw,
+    },
+    /// The provider's result for a [`ContentBlock::HostedCall`], inside the
+    /// same reply. `content` is the readable summary.
+    HostedResult {
+        call_id: String,
+        name: String,
+        content: String,
+        is_error: bool,
+        raw: ProviderRaw,
+    },
+    /// Reply text carrying the provider's citations (`citations.block` is
+    /// the citation list). Other dialects read it as plain text.
+    CitedText {
+        text: String,
+        citations: ProviderRaw,
+    },
+}
+
+/// A provider's own record of a block, replayed byte for byte only to the
+/// dialect that wrote it (see docs/hosted-tools.md). Other dialects read the
+/// block's plain fields instead.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderRaw {
+    /// The wire dialect that produced `block`, such as [`ANTHROPIC_DIALECT`].
+    pub dialect: String,
+    /// The provider's JSON for the block.
+    pub block: serde_json::Value,
+}
+
+/// The [`ProviderRaw::dialect`] of the Anthropic Messages API.
+pub const ANTHROPIC_DIALECT: &str = "anthropic";
+
+impl ContentBlock {
+    /// Whether this block can carry an assistant reply on its own: text, a
+    /// tool call, or the provider's hosted call or result. Reasoning cannot.
+    pub fn stands_as_reply(&self) -> bool {
+        matches!(
+            self,
+            Self::Text { .. } | Self::CitedText { .. } | Self::ToolUse { .. } | Self::HostedCall { .. } | Self::HostedResult { .. }
+        )
+    }
 }
 
 /// Message content - either simple text or structured blocks.
@@ -359,8 +408,9 @@ impl Message {
     ///
     /// Reasoning without a continuity signature and text with no
     /// non-whitespace character are left out, since providers reject both.
-    /// `None` when nothing is left that can stand as a reply (text or a tool
-    /// call). A reply that is one text block is a plain text message.
+    /// `None` when nothing is left that can stand as a reply (text, a tool
+    /// call, or a hosted call or result). A reply that is one text block is
+    /// a plain text message.
     pub fn assistant_reply(content: Vec<ContentBlock>) -> Option<Self> {
         let content: Vec<ContentBlock> = content
             .into_iter()
@@ -370,7 +420,7 @@ impl Message {
                 _ => true,
             })
             .collect();
-        if !content.iter().any(|block| matches!(block, ContentBlock::Text { .. } | ContentBlock::ToolUse { .. })) {
+        if !content.iter().any(ContentBlock::stands_as_reply) {
             return None;
         }
         Some(match <[ContentBlock; 1]>::try_from(content) {
@@ -850,6 +900,12 @@ impl Provider {
                 StreamEvent::TextDelta(delta) => text.push_str(&delta),
                 StreamEvent::Done { stop_reason, input_tokens, output_tokens, extra } => {
                     let usage = SpentUsage { input_tokens, output_tokens, extra };
+                    // A one-shot offers no hosted tools, so nothing resumes a
+                    // reply paused inside one: it is incomplete.
+                    if stop_reason.as_deref() == Some("pause_turn") {
+                        let error = LlmError::CompletionError("the reply paused inside a hosted tool loop, which a one-shot prompt does not resume".into());
+                        return Err(OneShotError { error, usage: Some(usage) });
+                    }
                     return Ok(OneShotReply { text, usage, stop_reason });
                 }
                 StreamEvent::Error(error) => {
@@ -896,6 +952,8 @@ impl Provider {
     /// off unless `opts` names an effort or a thinking style.
     fn one_shot_opts(&self, mut opts: BuildOpts) -> BuildOpts {
         opts.decide = None;
+        // Hosted tools belong to a context's model turns only.
+        opts.hosted.clear();
         if opts.effort.is_some() || opts.thinking_style.is_some() {
             return opts;
         }
@@ -936,6 +994,15 @@ impl Provider {
                  run `kj context control clear` to send none, or give the context a council backend",
                 self.name(),
                 opts.controls.len()
+            )));
+        }
+        if !opts.hosted.is_empty() && !matches!(self, Self::Claude(c) if c.dialect() == claude::Dialect::Anthropic) {
+            let names: Vec<&str> = opts.hosted.iter().map(|tool| tool.name.as_str()).collect();
+            return Err(LlmError::InvalidRequest(format!(
+                "provider '{}' runs no hosted tools, and this request offers {}; \
+                 the context's model slot names hosted tools its backend does not run",
+                self.name(),
+                names.join(", ")
             )));
         }
         if let Some(program) = &opts.decide

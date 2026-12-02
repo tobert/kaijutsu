@@ -2576,6 +2576,25 @@ impl BlockStore {
         })
     }
 
+    /// Set the provider's own record of a block (see
+    /// [`kaijutsu_types::BlockSnapshot::provider_payload`]): a hosted call or
+    /// result, or reply text's citations. Write-once, like the signature.
+    pub fn set_provider_payload(
+        &self,
+        context_id: ContextId,
+        block_id: &BlockId,
+        payload: Option<String>,
+    ) -> BlockStoreResult<()> {
+        self.accept(context_id, |entry| {
+            entry.doc.set_provider_payload(block_id, payload)?;
+            entry.touch(self.principal_id());
+            let snapshot = entry.doc.get_block_snapshot(block_id).expect(
+                "block must exist: the mutation against it just succeeded under this same guard",
+            );
+            Ok((SyncPayload::from_updated_snapshot(snapshot), Vec::new(), ()))
+        })
+    }
+
     /// Record pre-transform bytes for `(block, transform)` in `block_provenance`
     /// before accepting projected spans (no-op on replica stores without a db).
     pub fn store_provenance(

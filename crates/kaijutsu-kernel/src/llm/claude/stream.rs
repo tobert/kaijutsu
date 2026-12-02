@@ -22,11 +22,8 @@ pub(super) fn check_stop_reason(stop_reason: Option<&str>) -> Result<(), StreamE
         Err(StreamError::new(StreamErrorKind::Truncated(reason.to_string()), message))
     };
     match stop_reason {
-        Some("end_turn" | "stop_sequence" | "tool_use" | "max_tokens" | "refusal") => Ok(()),
-        Some("pause_turn") => truncated(
-            "pause_turn",
-            "the reply paused inside a server-tool loop, which this client does not continue",
-        ),
+        // A paused reply is complete so far; the runtime resumes it.
+        Some("end_turn" | "stop_sequence" | "tool_use" | "max_tokens" | "refusal" | "pause_turn") => Ok(()),
         Some("model_context_window_exceeded") => truncated(
             "model_context_window_exceeded",
             "the reply filled the model's context window and is truncated",
@@ -34,6 +31,37 @@ pub(super) fn check_stop_reason(stop_reason: Option<&str>) -> Result<(), StreamE
         Some(other) => truncated(other, "unknown stop_reason; the reply may be incomplete"),
         None => truncated("no_stop_reason", "the message ended without a stop_reason"),
     }
+}
+
+/// `block` as Anthropic's own record.
+fn anthropic_raw(block: serde_json::Value) -> crate::llm::ProviderRaw {
+    crate::llm::ProviderRaw { dialect: crate::llm::ANTHROPIC_DIALECT.into(), block }
+}
+
+/// The event for a hosted tool's result block: the tool it answers (the
+/// block type less `_tool_result`), a summary people and other dialects can
+/// read, and the block itself. An error result's `content` is an object
+/// with an `error_code`; a search's is a list of results.
+fn hosted_result(block: serde_json::Value) -> StreamEvent {
+    let field = |value: &serde_json::Value, key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let call_id = field(&block, "tool_use_id");
+    let name = field(&block, "type").strip_suffix("_tool_result").unwrap_or("hosted").to_string();
+    let (content, is_error) = match block.get("content") {
+        Some(serde_json::Value::Array(results)) => {
+            let lines: Vec<String> = results
+                .iter()
+                .map(|r| {
+                    let age = field(r, "page_age");
+                    let age = if age.is_empty() { String::new() } else { format!(" ({age})") };
+                    format!("{} <{}>{age}", field(r, "title"), field(r, "url"))
+                })
+                .collect();
+            (lines.join("\n"), false)
+        }
+        Some(error) => (format!("{name} error: {}", field(error, "error_code")), true),
+        None => (format!("{name} returned no content"), true),
+    };
+    StreamEvent::HostedResult { call_id, name, content, is_error, raw: anthropic_raw(block) }
 }
 
 /// The error for an event that breaks the wire contract.
@@ -45,7 +73,8 @@ fn protocol(message: String) -> StreamEvent {
 /// `delta`, and `stop` events.
 #[derive(Debug, Clone)]
 enum BlockState {
-    Text,
+    /// Text, with the citations its `citations_delta` events carried.
+    Text { citations: Vec<serde_json::Value> },
     /// A `redacted_thinking` block: its opaque `data`, surfaced at stop.
     RedactedThinking {
         data: String,
@@ -70,6 +99,16 @@ enum BlockState {
         /// — we synthesize `{}` so the model's tool call still validates.
         partial_input: String,
     },
+    /// A `server_tool_use` block: a hosted call whose input streams like a
+    /// tool_use block's.
+    ServerToolUse {
+        id: String,
+        name: String,
+        start_input: Option<serde_json::Value>,
+        partial_input: String,
+    },
+    /// A hosted tool's result, complete at its start.
+    HostedResult { raw: serde_json::Value },
 }
 
 /// State-machine driver. Takes a [`ClaudeSseEvent`], updates internal
@@ -96,6 +135,10 @@ pub struct StateMachine {
     cache_creation_input_tokens: u64,
     /// The part of the cache writes billed at the 1-hour rate.
     cache_creation_1h_input_tokens: u64,
+    /// Hosted tool calls the API ran, by tool (`web_search`), from the
+    /// cumulative `usage.server_tool_use` on `message_delta`. Zero counts
+    /// are left out.
+    server_tool_use: std::collections::BTreeMap<String, u64>,
     /// An `Error` was emitted. Nothing follows it.
     failed: bool,
 }
@@ -144,15 +187,17 @@ impl StateMachine {
         })
     }
 
-    /// The cache counts, when the provider reported any.
+    /// The cache counts and hosted tool calls, when the provider reported any.
     fn usage_extra(&self) -> Option<crate::llm::stream::UsageExtra> {
-        (self.cache_read_input_tokens > 0 || self.cache_creation_input_tokens > 0).then(|| {
-            crate::llm::stream::UsageExtra::Claude(crate::llm::stream::ClaudeUsageExtra {
-                cache_read_input_tokens: self.cache_read_input_tokens,
-                cache_creation_input_tokens: self.cache_creation_input_tokens,
-                cache_creation_1h_input_tokens: self.cache_creation_1h_input_tokens,
+        (self.cache_read_input_tokens > 0 || self.cache_creation_input_tokens > 0 || !self.server_tool_use.is_empty())
+            .then(|| {
+                crate::llm::stream::UsageExtra::Claude(crate::llm::stream::ClaudeUsageExtra {
+                    cache_read_input_tokens: self.cache_read_input_tokens,
+                    cache_creation_input_tokens: self.cache_creation_input_tokens,
+                    cache_creation_1h_input_tokens: self.cache_creation_1h_input_tokens,
+                    server_tool_use: self.server_tool_use.clone(),
+                })
             })
-        })
     }
 
     fn dispatch(&mut self, event: ClaudeSseEvent) -> Vec<StreamEvent> {
@@ -198,6 +243,14 @@ impl StateMachine {
                 if let Some(split) = p.usage.cache_creation {
                     self.cache_creation_1h_input_tokens = split.ephemeral_1h_input_tokens;
                 }
+                // Cumulative, like the token counts: the last report stands.
+                if let Some(counts) = p.usage.server_tool_use {
+                    self.server_tool_use = counts
+                        .into_iter()
+                        .filter(|&(_, n)| n > 0)
+                        .map(|(counter, n)| (counter.strip_suffix("_requests").unwrap_or(&counter).to_string(), n))
+                        .collect();
+                }
                 vec![]
             }
             ClaudeSseEvent::MessageStop => {
@@ -241,7 +294,7 @@ impl StateMachine {
         }
         match block {
             StartedBlock::Text { text } => {
-                self.blocks.insert(index, BlockState::Text);
+                self.blocks.insert(index, BlockState::Text { citations: Vec::new() });
                 let mut out = vec![StreamEvent::TextStart];
                 if !text.is_empty() {
                     out.push(StreamEvent::TextDelta(text));
@@ -282,6 +335,19 @@ impl StateMachine {
                 );
                 vec![]
             }
+            StartedBlock::ServerToolUse { id, name, input } => {
+                let start_input = match input {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::Object(ref map) if map.is_empty() => None,
+                    other => Some(other),
+                };
+                self.blocks.insert(index, BlockState::ServerToolUse { id, name, start_input, partial_input: String::new() });
+                vec![]
+            }
+            StartedBlock::HostedResult { raw } => {
+                self.blocks.insert(index, BlockState::HostedResult { raw });
+                vec![]
+            }
         }
     }
 
@@ -295,8 +361,11 @@ impl StateMachine {
             ))];
         };
         match (state, delta) {
-            (BlockState::Text, BlockDelta::TextDelta { text }) => vec![StreamEvent::TextDelta(text)],
-            (BlockState::Text, BlockDelta::CitationsDelta {}) => vec![],
+            (BlockState::Text { .. }, BlockDelta::TextDelta { text }) => vec![StreamEvent::TextDelta(text)],
+            (BlockState::Text { citations }, BlockDelta::CitationsDelta { citation }) => {
+                citations.push(citation);
+                vec![]
+            }
             (BlockState::Thinking { .. }, BlockDelta::ThinkingDelta { thinking }) => {
                 vec![StreamEvent::ThinkingDelta(thinking)]
             }
@@ -308,7 +377,7 @@ impl StateMachine {
                 vec![]
             }
             (
-                BlockState::ToolUse { partial_input, .. },
+                BlockState::ToolUse { partial_input, .. } | BlockState::ServerToolUse { partial_input, .. },
                 BlockDelta::InputJsonDelta { partial_json },
             ) => {
                 partial_input.push_str(&partial_json);
@@ -327,7 +396,30 @@ impl StateMachine {
             ))];
         };
         match state {
-            BlockState::Text => vec![StreamEvent::TextEnd],
+            BlockState::Text { citations } if citations.is_empty() => vec![StreamEvent::TextEnd],
+            BlockState::Text { citations } => vec![
+                StreamEvent::TextCitations(anthropic_raw(serde_json::Value::Array(citations))),
+                StreamEvent::TextEnd,
+            ],
+            BlockState::ServerToolUse { id, name, start_input, partial_input } => {
+                // The API already ran this call: an input that does not parse
+                // cannot be recorded or replayed, so the reply fails.
+                let input = if partial_input.is_empty() {
+                    Ok(start_input.unwrap_or_else(|| serde_json::Value::Object(Default::default())))
+                } else {
+                    serde_json::from_str::<serde_json::Value>(&partial_input)
+                };
+                match input {
+                    Ok(input) => {
+                        let raw = anthropic_raw(serde_json::json!({
+                            "type": "server_tool_use", "id": id, "name": name, "input": input,
+                        }));
+                        vec![StreamEvent::HostedCall { id, name, input, raw }]
+                    }
+                    Err(e) => vec![protocol(format!("the input of hosted call {id} ({name}) did not parse: {e}"))],
+                }
+            }
+            BlockState::HostedResult { raw } => vec![hosted_result(raw)],
             BlockState::RedactedThinking { data } => vec![StreamEvent::ThinkingEnd {
                 signature: Some(format!("{REDACTED_THINKING_PREFIX}{data}")),
             }],
@@ -445,6 +537,125 @@ data: {\"type\":\"message_stop\"}
                 },
             ]
         );
+    }
+
+    const WEB_SEARCH: &str = "\
+event: message_start
+data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ws\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-haiku-5-5\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":40,\"output_tokens\":1,\"server_tool_use\":{\"web_search_requests\":0}}}}
+
+event: content_block_start
+data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}
+
+event: content_block_delta
+data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Searching.\"}}
+
+event: content_block_stop
+data: {\"type\":\"content_block_stop\",\"index\":0}
+
+event: content_block_start
+data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_01\",\"name\":\"web_search\",\"input\":{}}}
+
+event: content_block_delta
+data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\": \\\"rust\"}}
+
+event: content_block_delta
+data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\" lang\\\"}\"}}
+
+event: content_block_stop
+data: {\"type\":\"content_block_stop\",\"index\":1}
+
+event: content_block_start
+data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srvtoolu_01\",\"content\":[{\"type\":\"web_search_result\",\"title\":\"Rust\",\"url\":\"https://rust-lang.org\",\"encrypted_content\":\"ENC1\",\"page_age\":\"2 days ago\"},{\"type\":\"web_search_result\",\"title\":\"Docs\",\"url\":\"https://doc.rust-lang.org\",\"encrypted_content\":\"ENC2\"}]}}
+
+event: content_block_stop
+data: {\"type\":\"content_block_stop\",\"index\":2}
+
+event: content_block_start
+data: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}
+
+event: content_block_delta
+data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"citations_delta\",\"citation\":{\"type\":\"web_search_result_location\",\"cited_text\":\"A language\",\"url\":\"https://rust-lang.org\",\"title\":\"Rust\",\"encrypted_index\":\"EI\"}}}
+
+event: content_block_delta
+data: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"text_delta\",\"text\":\"Rust is a language.\"}}
+
+event: content_block_stop
+data: {\"type\":\"content_block_stop\",\"index\":3}
+
+event: message_delta
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":30,\"server_tool_use\":{\"web_search_requests\":1}}}
+
+event: message_stop
+data: {\"type\":\"message_stop\"}
+
+";
+
+    /// A web-search reply: the call, its result (summarized for people,
+    /// kept whole for replay), cited text, and the billed search count.
+    ///
+    /// Falsified by a hosted block that fails the stream, a call whose
+    /// streamed input is lost, a result not kept verbatim, citations
+    /// dropped, or a search count missing from the usage.
+    #[tokio::test]
+    async fn a_web_search_reply_decodes_to_hosted_events() {
+        use crate::llm::{ANTHROPIC_DIALECT, ProviderRaw};
+        let raw = |block: serde_json::Value| ProviderRaw { dialect: ANTHROPIC_DIALECT.into(), block };
+        let events = run(WEB_SEARCH).await;
+        let result_block = serde_json::json!({
+            "type": "web_search_tool_result",
+            "tool_use_id": "srvtoolu_01",
+            "content": [
+                { "type": "web_search_result", "title": "Rust", "url": "https://rust-lang.org", "encrypted_content": "ENC1", "page_age": "2 days ago" },
+                { "type": "web_search_result", "title": "Docs", "url": "https://doc.rust-lang.org", "encrypted_content": "ENC2" },
+            ],
+        });
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::TextStart,
+                StreamEvent::TextDelta("Searching.".into()),
+                StreamEvent::TextEnd,
+                StreamEvent::HostedCall {
+                    id: "srvtoolu_01".into(),
+                    name: "web_search".into(),
+                    input: serde_json::json!({ "query": "rust lang" }),
+                    raw: raw(serde_json::json!({ "type": "server_tool_use", "id": "srvtoolu_01", "name": "web_search", "input": { "query": "rust lang" } })),
+                },
+                StreamEvent::HostedResult {
+                    call_id: "srvtoolu_01".into(),
+                    name: "web_search".into(),
+                    content: "Rust <https://rust-lang.org> (2 days ago)\nDocs <https://doc.rust-lang.org>".into(),
+                    is_error: false,
+                    raw: raw(result_block),
+                },
+                StreamEvent::TextStart,
+                StreamEvent::TextDelta("Rust is a language.".into()),
+                StreamEvent::TextCitations(raw(serde_json::json!([{
+                    "type": "web_search_result_location", "cited_text": "A language",
+                    "url": "https://rust-lang.org", "title": "Rust", "encrypted_index": "EI",
+                }]))),
+                StreamEvent::TextEnd,
+                StreamEvent::Done {
+                    stop_reason: Some("end_turn".into()),
+                    input_tokens: Some(40),
+                    output_tokens: Some(30),
+                    extra: Some(crate::llm::UsageExtra::Claude(crate::llm::stream::ClaudeUsageExtra {
+                        server_tool_use: [("web_search".to_string(), 1)].into(),
+                        ..Default::default()
+                    })),
+                },
+            ]
+        );
+    }
+
+    /// A search the API could not run comes back as an error result, not a
+    /// failed stream.
+    #[tokio::test]
+    async fn a_web_search_error_is_an_error_result() {
+        let payload = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"s1\",\"name\":\"web_search\",\"input\":{\"query\":\"q\"}}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"s1\",\"content\":{\"type\":\"web_search_tool_result_error\",\"error_code\":\"max_uses_exceeded\"}}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n";
+        let events = run(payload).await;
+        assert!(matches!(&events[1], StreamEvent::HostedResult { is_error: true, content, .. }
+            if content == "web_search error: max_uses_exceeded"), "{events:?}");
     }
 
     const TOOL_USE: &str = "\
@@ -772,7 +983,7 @@ data: {\"type\":\"message_stop\"}
     /// reason; the runtime tells them apart by it.
     #[tokio::test]
     async fn completing_stop_reasons_end_in_done_with_the_reason() {
-        for reason in ["end_turn", "stop_sequence", "tool_use", "max_tokens", "refusal"] {
+        for reason in ["end_turn", "stop_sequence", "tool_use", "max_tokens", "refusal", "pause_turn"] {
             let events = run(&stopped_with(&format!("\"{reason}\""))).await;
             match events.as_slice() {
                 [StreamEvent::Done { stop_reason, .. }] => {
@@ -788,7 +999,6 @@ data: {\"type\":\"message_stop\"}
     #[tokio::test]
     async fn incomplete_stop_reasons_end_in_a_named_error() {
         let cases = [
-            ("\"pause_turn\"", "pause_turn"),
             ("\"model_context_window_exceeded\"", "model_context_window_exceeded"),
             ("\"some_new_reason\"", "some_new_reason"),
             ("null", "no_stop_reason"),
@@ -817,7 +1027,7 @@ event: message_start
 data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-haiku-4-5\",\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":12,\"output_tokens\":1,\"cache_read_input_tokens\":30,\"cache_creation_input_tokens\":4}}}
 
 event: message_delta
-data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"pause_turn\"},\"usage\":{\"output_tokens\":5}}
+data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"model_context_window_exceeded\"},\"usage\":{\"output_tokens\":5}}
 
 event: message_stop
 data: {\"type\":\"message_stop\"}
@@ -832,6 +1042,7 @@ data: {\"type\":\"message_stop\"}
                     extra: Some(crate::llm::UsageExtra::Claude(crate::llm::stream::ClaudeUsageExtra {
                         cache_read_input_tokens: 30,
                         cache_creation_input_tokens: 4, cache_creation_1h_input_tokens: 0,
+                        ..Default::default()
                     })),
                 })
             ),
@@ -924,6 +1135,7 @@ data: {\"type\":\"content_block_stop\",\"index\":0}
                     crate::llm::stream::ClaudeUsageExtra {
                         cache_read_input_tokens: 40,
                         cache_creation_input_tokens: 2, cache_creation_1h_input_tokens: 0,
+                        ..Default::default()
                     }
                 )),
             }]
