@@ -228,6 +228,13 @@ impl BackendConfig {
         std::env::var(env_var).ok()
     }
 
+    /// Whether a decisions endpoint may be plain http to a remote host: only
+    /// a keyless gateway (`key_optional` with no key source named), so a key
+    /// never crosses cleartext.
+    pub fn allows_plain_http(&self) -> bool {
+        self.key_optional && self.api_key_env.is_none() && self.api_key_file.is_none()
+    }
+
     /// Write-time structural validation.
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty() {
@@ -241,7 +248,7 @@ impl BackendConfig {
             ));
         }
         if self.kind == BackendKind::Decisions {
-            crate::llm::decisions::Wire::for_url(self.base_url.as_deref().unwrap_or(""))
+            crate::llm::decisions::Wire::for_url_with_plain_http(self.base_url.as_deref().unwrap_or(""), self.allows_plain_http())
                 .map_err(|e| format!("backend '{}' has kind 'decisions': {e}", self.name))?;
         }
         if self.kind.requires_base_url() && self.base_url.as_deref().unwrap_or("").trim().is_empty()
@@ -458,6 +465,53 @@ mod tests {
         assert!(!kind.requires_slot_output_limit());
         assert!(!kind.runs_chat_turns());
         assert!(BackendKind::Council.runs_chat_turns());
+    }
+
+    #[test]
+    fn decisions_kind_speaks_openai_and_reads_openai_api_key() {
+        use crate::llm::decisions::OPENAI_DECISIONS_URL;
+        let kind = BackendKind::Decisions;
+        let bare = BackendConfig::new("oa", BackendKind::Decisions);
+        assert!(bare.clone().with_base_url(OPENAI_DECISIONS_URL).validate().is_ok());
+        assert_eq!(kind.standard_env_var(Some(OPENAI_DECISIONS_URL)), Some("OPENAI_API_KEY"));
+        assert_eq!(kind.standard_env_var(Some("https://proxy.test/v1/decisions")), None, "a proxy names its own key");
+        assert_eq!(kind.standard_env_var(Some("http://gateway.test/v1/decisions")), None);
+        let err = bare.with_base_url("https://api.openai.com/v1").validate().unwrap_err();
+        assert!(err.contains(OPENAI_DECISIONS_URL), "{err}");
+    }
+
+    /// A remote plain-http decisions endpoint validates only for a keyless
+    /// gateway: `key_optional` with neither `api_key_env` nor `api_key_file`.
+    ///
+    /// Falsified by a remote http URL that validates without `key_optional`,
+    /// or beside a named key source.
+    #[test]
+    fn remote_plain_http_validates_only_for_a_keyless_backend() {
+        let gateway = "http://gateway.test/v1/decisions";
+        let bare = BackendConfig::new("oa", BackendKind::Decisions).with_base_url(gateway);
+        assert!(!bare.allows_plain_http());
+        let err = bare.validate().unwrap_err();
+        assert!(err.contains("http") && err.contains("--key-optional"), "{err}");
+
+        let keyless = bare.clone().with_key_optional(true);
+        assert!(keyless.allows_plain_http());
+        assert!(keyless.validate().is_ok());
+
+        for keyed in [
+            keyless.clone().with_api_key_env("OPENAI_API_KEY"),
+            keyless.clone().with_api_key_file("/k"),
+            bare.clone().with_api_key_env("OPENAI_API_KEY"),
+            bare.clone().with_api_key_file("/k"),
+        ] {
+            assert!(!keyed.allows_plain_http());
+            let err = keyed.validate().unwrap_err();
+            assert!(err.contains("http"), "{err}");
+        }
+        // Loopback http stays valid for any backend.
+        let loopback = BackendConfig::new("oa", BackendKind::Decisions)
+            .with_base_url("http://127.0.0.1:9/v1/decisions")
+            .with_api_key_env("K");
+        assert!(loopback.validate().is_ok());
     }
 
     #[test]
