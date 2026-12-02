@@ -241,3 +241,82 @@ async fn live_anthropic_effort_is_accepted_beside_adaptive_thinking() {
         assert!(!turn.text.is_empty(), "{turn:?}");
     }
 }
+
+/// One streamed reply as the ordered blocks the runtime keeps, plus the
+/// billed hosted calls.
+async fn collect_reply(client: &Client, opts: BuildOpts, messages: Vec<Message>) -> (Vec<ContentBlock>, Option<String>, Option<UsageExtra>) {
+    let mut stream = client.stream(opts, messages).await.expect("the stream opens");
+    let mut content: Vec<ContentBlock> = Vec::new();
+    while let Some(event) = stream.next_event().await {
+        match event {
+            StreamEvent::ThinkingStart => content.push(ContentBlock::Reasoning { text: String::new(), signature: None }),
+            StreamEvent::ThinkingDelta(t) => match content.last_mut() {
+                Some(ContentBlock::Reasoning { text, .. }) => text.push_str(&t),
+                other => panic!("thinking delta outside thinking: {other:?}"),
+            },
+            StreamEvent::ThinkingEnd { signature } => match content.last_mut() {
+                Some(ContentBlock::Reasoning { signature: open, .. }) => *open = signature,
+                other => panic!("thinking end outside thinking: {other:?}"),
+            },
+            StreamEvent::TextStart => content.push(ContentBlock::Text { text: String::new() }),
+            StreamEvent::TextDelta(t) => match content.last_mut() {
+                Some(ContentBlock::Text { text }) => text.push_str(&t),
+                other => panic!("text delta outside text: {other:?}"),
+            },
+            StreamEvent::TextCitations(citations) => match content.pop() {
+                Some(ContentBlock::Text { text }) => content.push(ContentBlock::CitedText { text, citations }),
+                other => panic!("citations outside text: {other:?}"),
+            },
+            StreamEvent::TextEnd => {}
+            StreamEvent::HostedCall { id, name, input, raw } => content.push(ContentBlock::HostedCall { id, name, input, raw }),
+            StreamEvent::HostedResult { call_id, name, content: summary, is_error, raw } => {
+                println!("hosted {name} result ({}): {summary}", if is_error { "error" } else { "ok" });
+                content.push(ContentBlock::HostedResult { call_id, name, content: summary, is_error, raw });
+            }
+            StreamEvent::Done { stop_reason, extra, .. } => {
+                println!("{content:#?}");
+                return (content, stop_reason, extra);
+            }
+            StreamEvent::Error(e) => panic!("live stream error: {e}"),
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+    panic!("the stream ended without Done: {content:?}");
+}
+
+/// A web search turn decodes into hosted blocks and a billed count, and
+/// the next request replays the reply verbatim with thinking on: the API
+/// takes it and reports no thinking block changed.
+///
+/// `KJ_LIVE_ANTHROPIC_WEB_SEARCH` names the tool type (default the basic
+/// `web_search_20250305`, which Haiku takes).
+#[tokio::test]
+#[ignore = "live: needs KJ_LIVE_ANTHROPIC_KEY_FILE; bills one web search"]
+async fn live_anthropic_web_search_replays_verbatim() {
+    let Some((client, model)) = anthropic() else { return };
+    let (log, _guard) = crate::test_logs::capture_logs();
+    let search = crate::llm::stream::HostedToolSpec {
+        name: "web_search".into(),
+        wire_type: model_from("KJ_LIVE_ANTHROPIC_WEB_SEARCH", "web_search_20250305"),
+        max_uses: Some(1),
+        allowed_domains: Vec::new(),
+        blocked_domains: Vec::new(),
+    };
+    let opts = || {
+        let mut opts = thinking_opts(&model);
+        opts.hosted = vec![search.clone()];
+        opts
+    };
+    let ask = Message::user("Search the web once for the latest stable Rust release and name its version in one sentence.");
+    let (content, stop, extra) = collect_reply(&client, opts(), vec![ask.clone()]).await;
+    assert_eq!(stop.as_deref(), Some("end_turn"), "{content:?}");
+    assert!(content.iter().any(|b| matches!(b, ContentBlock::HostedCall { .. })), "a hosted call: {content:?}");
+    assert!(content.iter().any(|b| matches!(b, ContentBlock::HostedResult { is_error: false, .. })), "a result: {content:?}");
+    let Some(UsageExtra::Claude(claude)) = &extra else { panic!("Claude usage: {extra:?}") };
+    assert_eq!(claude.server_tool_use.get("web_search"), Some(&1), "{claude:?}");
+
+    let reply = Message::assistant_reply(content).expect("the reply stands");
+    let (second, stop, _) = collect_reply(&client, opts(), vec![ask, reply, Message::user("Thanks. In which year was that release?")]).await;
+    assert_eq!(stop.as_deref(), Some("end_turn"), "{second:?}");
+    assert!(!log.text().contains("the API changed a thinking block"), "the replay changed history: {}", log.text());
+}
