@@ -24,7 +24,10 @@ pub struct HostedOffer {
 /// capture (docs/hosted-tools.md, "Open").
 pub fn offers(kind: BackendKind) -> &'static [HostedOffer] {
     match kind {
-        BackendKind::Anthropic => &[HostedOffer { name: "web_search", wire_types: &["web_search_20250305"] }],
+        BackendKind::Anthropic => &[
+            HostedOffer { name: "web_search", wire_types: &["web_search_20250305"] },
+            HostedOffer { name: "web_fetch", wire_types: &["web_fetch_20250910"] },
+        ],
         _ => &[],
     }
 }

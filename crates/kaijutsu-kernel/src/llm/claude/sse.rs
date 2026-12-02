@@ -121,7 +121,7 @@ pub enum StartedBlock {
 }
 
 /// The hosted tool result block types this client records.
-pub const HOSTED_RESULT_BLOCKS: &[&str] = &["web_search_tool_result"];
+pub const HOSTED_RESULT_BLOCKS: &[&str] = &["web_search_tool_result", "web_fetch_tool_result"];
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ContentBlockDeltaPayload {
@@ -317,7 +317,7 @@ pub fn decode_event(event: &eventsource_stream::Event) -> Result<ClaudeSseEvent,
         "content_block_start" => {
             check_tag(&event.data, "/content_block/type", SseDecodeError::UnsupportedBlock, &[
                 "text", "thinking", "redacted_thinking", "tool_use", "server_tool_use",
-                "web_search_tool_result",
+                "web_search_tool_result", "web_fetch_tool_result",
             ])?;
             if let Some(start) = hosted_result_start(&event.event, &event.data)? {
                 return Ok(ClaudeSseEvent::ContentBlockStart(start));

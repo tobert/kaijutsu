@@ -284,39 +284,53 @@ async fn collect_reply(client: &Client, opts: BuildOpts, messages: Vec<Message>)
     panic!("the stream ended without Done: {content:?}");
 }
 
-/// A web search turn decodes into hosted blocks and a billed count, and
-/// the next request replays the reply verbatim with thinking on: the API
-/// takes it and reports no thinking block changed.
-///
+/// One hosted tool turn and its replay: the reply decodes into a hosted
+/// call, a successful result, and a billed count, and the next request
+/// replays it with thinking on; the API must report no thinking block
+/// changed (with the thinking-binding beta it lists every drop).
+async fn hosted_round_trip(client: &Client, model: &str, tool: crate::llm::stream::HostedToolSpec, ask: &str, follow_up: &str) {
+    let (log, _guard) = crate::test_logs::capture_logs();
+    let name = tool.name.clone();
+    let opts = || {
+        let mut opts = thinking_opts(model);
+        opts.hosted = vec![tool.clone()];
+        opts
+    };
+    let ask = Message::user(ask);
+    let (content, stop, extra) = collect_reply(client, opts(), vec![ask.clone()]).await;
+    assert_eq!(stop.as_deref(), Some("end_turn"), "{content:?}");
+    assert!(content.iter().any(|b| matches!(b, ContentBlock::HostedCall { name: n, .. } if *n == name)), "a hosted call: {content:?}");
+    assert!(content.iter().any(|b| matches!(b, ContentBlock::HostedResult { is_error: false, .. })), "a result: {content:?}");
+    let Some(UsageExtra::Claude(claude)) = &extra else { panic!("Claude usage: {extra:?}") };
+    assert_eq!(claude.server_tool_use.get(&name), Some(&1), "{claude:?}");
+
+    let reply = Message::assistant_reply(content).expect("the reply stands");
+    let (second, stop, _) = collect_reply(client, opts(), vec![ask, reply, Message::user(follow_up)]).await;
+    assert_eq!(stop.as_deref(), Some("end_turn"), "{second:?}");
+    assert!(!log.text().contains("the API changed a thinking block"), "the replay changed history: {}", log.text());
+}
+
+fn hosted(name: &str, wire_type: String) -> crate::llm::stream::HostedToolSpec {
+    crate::llm::stream::HostedToolSpec { name: name.into(), wire_type, max_uses: Some(1), allowed_domains: Vec::new(), blocked_domains: Vec::new() }
+}
+
 /// `KJ_LIVE_ANTHROPIC_WEB_SEARCH` names the tool type (default the basic
 /// `web_search_20250305`, which Haiku takes).
 #[tokio::test]
 #[ignore = "live: needs KJ_LIVE_ANTHROPIC_KEY_FILE; bills one web search"]
 async fn live_anthropic_web_search_replays_verbatim() {
     let Some((client, model)) = anthropic() else { return };
-    let (log, _guard) = crate::test_logs::capture_logs();
-    let search = crate::llm::stream::HostedToolSpec {
-        name: "web_search".into(),
-        wire_type: model_from("KJ_LIVE_ANTHROPIC_WEB_SEARCH", "web_search_20250305"),
-        max_uses: Some(1),
-        allowed_domains: Vec::new(),
-        blocked_domains: Vec::new(),
-    };
-    let opts = || {
-        let mut opts = thinking_opts(&model);
-        opts.hosted = vec![search.clone()];
-        opts
-    };
-    let ask = Message::user("Search the web once for the latest stable Rust release and name its version in one sentence.");
-    let (content, stop, extra) = collect_reply(&client, opts(), vec![ask.clone()]).await;
-    assert_eq!(stop.as_deref(), Some("end_turn"), "{content:?}");
-    assert!(content.iter().any(|b| matches!(b, ContentBlock::HostedCall { .. })), "a hosted call: {content:?}");
-    assert!(content.iter().any(|b| matches!(b, ContentBlock::HostedResult { is_error: false, .. })), "a result: {content:?}");
-    let Some(UsageExtra::Claude(claude)) = &extra else { panic!("Claude usage: {extra:?}") };
-    assert_eq!(claude.server_tool_use.get("web_search"), Some(&1), "{claude:?}");
+    let tool = hosted("web_search", model_from("KJ_LIVE_ANTHROPIC_WEB_SEARCH", "web_search_20250305"));
+    hosted_round_trip(&client, &model, tool,
+        "Search the web once for the latest stable Rust release and name its version in one sentence.",
+        "Thanks. In which year was that release?").await;
+}
 
-    let reply = Message::assistant_reply(content).expect("the reply stands");
-    let (second, stop, _) = collect_reply(&client, opts(), vec![ask, reply, Message::user("Thanks. In which year was that release?")]).await;
-    assert_eq!(stop.as_deref(), Some("end_turn"), "{second:?}");
-    assert!(!log.text().contains("the API changed a thinking block"), "the replay changed history: {}", log.text());
+#[tokio::test]
+#[ignore = "live: needs KJ_LIVE_ANTHROPIC_KEY_FILE; bills one web fetch"]
+async fn live_anthropic_web_fetch_replays_verbatim() {
+    let Some((client, model)) = anthropic() else { return };
+    hosted_round_trip(&client, &model, hosted("web_fetch", "web_fetch_20250910".into()),
+        "Fetch https://example.com once and quote its first sentence.",
+        "Thanks. What is the page's title?").await;
 }
