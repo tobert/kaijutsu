@@ -1903,7 +1903,7 @@ fn a_decisions_backend_serves_the_gate_and_never_a_chat_turn() {
 fn web_search() -> crate::llm::stream::HostedToolSpec {
     crate::llm::stream::HostedToolSpec {
         name: "web_search".into(),
-        wire_type: "web_search_20260209".into(),
+        wire_type: "web_search_20250305".into(),
         max_uses: Some(3),
         allowed_domains: vec!["doc.rust-lang.org".into(), "rust-lang.org".into()],
         blocked_domains: Vec::new(),
@@ -1983,7 +1983,7 @@ fn an_unchecked_hosted_tool_is_refused_when_a_context_is_made() {
     let who = w.character("edited");
     w.give_model(who, w.deepseek, "ds-flash", Some(1024));
     w.exec(
-        "INSERT INTO character_model_hosted_tools (principal_id, name, wire_type) VALUES (?1, 'web_search', 'web_search_20260209')",
+        "INSERT INTO character_model_hosted_tools (principal_id, name, wire_type) VALUES (?1, 'web_search', 'web_search_20250305')",
         rusqlite::params![who.as_bytes().to_vec()],
     );
     let conv = w.ctx("conv", "coder", None, None);

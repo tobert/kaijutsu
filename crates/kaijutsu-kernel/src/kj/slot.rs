@@ -192,10 +192,8 @@ pub(super) enum HostedToolCommand {
     /// `kj character model hosted set 'coder' 'web_search' --type 'web_search_20250305' --max-uses 3`
     ///
     /// The model's backend must run it: an `anthropic` backend
-    /// runs `web_search` as `web_search_20250305` (every model) or
-    /// `web_search_20260209` (with result filtering, on the models that take
-    /// it). Each call is billed by the provider; `kj price set-tool` prices
-    /// it for `kj context info`
+    /// runs `web_search` as `web_search_20250305`. Each call is billed by
+    /// the provider; `kj price set-tool` prices it for `kj context info`
     Set {
         /// The character's name
         character: String,
@@ -1003,7 +1001,7 @@ mod tests {
             async move { d.dispatch(&argv(args), c).await }
         };
         assert!(run(&["character", "model", "set", "house", "anthropic/claude-opus-5", "--max-tokens", "1024"]).await.is_ok());
-        let set = run(&["character", "model", "hosted", "set", "house", "web_search", "--type", "web_search_20260209",
+        let set = run(&["character", "model", "hosted", "set", "house", "web_search", "--type", "web_search_20250305",
             "--max-uses", "3", "--allow-domain", "rust-lang.org"]).await;
         assert!(set.is_ok(), "{}", set.message());
 
@@ -1011,7 +1009,7 @@ mod tests {
         assert!(shown.message().contains("web_search"), "{}", shown.message());
         let KjResult::Ok { data: Some(v), .. } = &shown else { panic!("{shown:?}") };
         assert_eq!(v["hosted"], serde_json::json!([{
-            "name": "web_search", "wire_type": "web_search_20260209", "max_uses": 3,
+            "name": "web_search", "wire_type": "web_search_20250305", "max_uses": 3,
             "allowed_domains": ["rust-lang.org"], "blocked_domains": [],
         }]));
 

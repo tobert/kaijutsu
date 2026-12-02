@@ -515,7 +515,7 @@ pub fn apply_tunables(mut opts: BuildOpts, tunables: &SlotTunables) -> BuildOpts
 pub struct HostedToolSpec {
     /// The tool's name on the wire, which its calls carry (`web_search`).
     pub name: String,
-    /// The provider's versioned tool type (`web_search_20260209`).
+    /// The provider's versioned tool type (`web_search_20250305`).
     pub wire_type: String,
     /// The most calls the provider may make for one request; `None` leaves
     /// it to the provider.
