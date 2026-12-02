@@ -194,7 +194,8 @@ pub(super) enum HostedToolCommand {
     /// The model's backend must run it, with the options its provider
     /// takes: `anthropic` runs `web_search` as `web_search_20250305` and
     /// `web_fetch` as `web_fetch_20250910` (every option); `chatgpt` runs
-    /// `web_search` as `web_search` (allowed domains only). Each call is
+    /// `web_search` as `web_search` (allowed domains only); `gemini` runs
+    /// `web_search` as `google_search` (no options). Each call is
     /// billed by the provider; `kj price set-tool` prices it for `kj context
     /// info`
     Set {

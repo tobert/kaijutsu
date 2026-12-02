@@ -46,8 +46,11 @@ ships and when.
   `tools[]` after the client tools; the Responses builder adds `{"type":
   "web_search"}` (with `filters.allowed_domains`) and asks for
   `web_search_call.action.sources`. `Provider::stream` refuses a request
-  offering hosted tools to any provider but the Anthropic dialect and
-  `chatgpt`, and one-shot prompts clear them. Each offer in
+  offering hosted tools to any provider but the Anthropic dialect,
+  `chatgpt`, and `gemini`, and one-shot prompts clear them. The Gemini
+  builder adds `{"googleSearch": {}}` and `toolConfig.
+  includeServerSideToolInvocations`, which the API requires beside
+  function calling and which streams the search as parts. Each offer in
   `llm::hosted::offers` names the options its provider honors; Responses
   has no per-tool `max_uses` and no blocked domains, and `check_offer`
   refuses them.
@@ -98,6 +101,16 @@ ships and when.
   the item once, from the call, and skips the result. `url_citation`
   annotations become the text's citations; they are recorded, not
   replayed, since the API takes plain `output_text`.
+- **Gemini parts.** A search arrives as a signed `toolCall` part
+  (`GOOGLE_SEARCH_WEB`, its queries) and a signed `toolResponse` part,
+  which carries only the rendered suggestions. Each becomes a hosted block
+  keeping its part, replayed as written. The sources arrive on the last
+  chunk as `groundingMetadata`, which becomes the text's citations (less
+  the suggestions widget); their URIs are expiring redirects. Each query
+  is billed as one `web_search`. A part with a field this client does not
+  know fails the response. Live, a later turn sees no search results,
+  only its cited text, and Gemini 3.5 Flash searched again when asked a
+  follow-up.
 - **`pause_turn`.** Anthropic stops at its server-side loop limit with
   `pause_turn`. The runtime resumes it up to 5 times per turn by sending
   the conversation again with the paused reply last and no new message; a
@@ -130,8 +143,9 @@ ships and when.
   on Haiku 5.5; a fetched page's summary carries its text up to 32 KiB);
   Responses `web_search` (done, verified live on GPT-6 luna through the
   platform API with the same body and decoder, replay with `store: false`
-  accepted; a ChatGPT plan sign-in is not tested); Gemini web search;
-  Alibaba search.
+  accepted; a ChatGPT plan sign-in is not tested); Gemini `google_search`
+  (done, verified live on Gemini 3.5 Flash beside a function tool; replay
+  accepted); Alibaba search.
 
 ## Open
 
