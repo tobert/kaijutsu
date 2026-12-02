@@ -20,6 +20,9 @@ use super::{ContentBlock, Message, MessageContent, ToolDefinition};
 pub struct SentPrefix {
     head: u64,
     messages: Vec<u64>,
+    /// The last message's blocks, one fingerprint each, when it is an
+    /// assistant reply: a paused reply the next request continues.
+    open_reply: Option<Vec<u64>>,
 }
 
 /// Where a request stops extending the previous one.
@@ -48,7 +51,8 @@ impl SentPrefix {
             tool.description.hash(&mut head);
             tool.input_schema.to_string().hash(&mut head);
         }
-        Self { head: head.finish(), messages: messages.iter().map(fingerprint).collect() }
+        let open_reply = messages.last().and_then(reply_blocks);
+        Self { head: head.finish(), messages: messages.iter().map(fingerprint).collect(), open_reply }
     }
 
     /// Where `next`, sent with `messages`, stops extending this request.
@@ -58,6 +62,14 @@ impl SentPrefix {
             None
         } else {
             let first = self.messages.iter().zip(&next.messages).position(|(a, b)| a != b)?;
+            // Continuing the reply a request ended with (a resume) extends it.
+            let continued = first + 1 == self.messages.len()
+                && self.open_reply.as_ref().is_some_and(|open| {
+                    messages.get(first).and_then(reply_blocks).is_some_and(|blocks| blocks.starts_with(open))
+                });
+            if continued {
+                return None;
+            }
             Some(first)
         };
         let from = at.unwrap_or(0).min(messages.len());
@@ -97,6 +109,31 @@ pub fn edit_cost_note(tokens: u64, thinking: usize) -> String {
     )
 }
 
+/// An assistant reply's blocks, one fingerprint each; `None` for any other
+/// message.
+fn reply_blocks(message: &Message) -> Option<Vec<u64>> {
+    match (&message.content, message.role) {
+        (MessageContent::Blocks(blocks), super::Role::Assistant) => Some(blocks.iter().map(block_fingerprint).collect()),
+        _ => None,
+    }
+}
+
+fn block_fingerprint(block: &ContentBlock) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    hash_block(block, &mut h);
+    h.finish()
+}
+
+fn hash_block(block: &ContentBlock, h: &mut impl Hasher) {
+    match block {
+        ContentBlock::Media { hash, .. } => {
+            "media".hash(h);
+            hash.hash(h);
+        }
+        other => serde_json::to_string(other).unwrap_or_default().hash(h),
+    }
+}
+
 /// One message's fingerprint. A media part counts by its content hash, not
 /// the bytes or the type the resolver filled from CAS, so resolving it again
 /// is not a change.
@@ -112,13 +149,7 @@ fn fingerprint(message: &Message) -> u64 {
         MessageContent::Blocks(blocks) => {
             1u8.hash(&mut h);
             for block in blocks {
-                match block {
-                    ContentBlock::Media { hash, .. } => {
-                        "media".hash(&mut h);
-                        hash.hash(&mut h);
-                    }
-                    other => serde_json::to_string(other).unwrap_or_default().hash(&mut h),
-                }
+                hash_block(block, &mut h);
             }
         }
     }
@@ -128,6 +159,23 @@ fn fingerprint(message: &Message) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request that continues the reply the last one ended with extends
+    /// it; one that changes that reply does not.
+    ///
+    /// Falsified by a continuation reported as a divergence, or a changed
+    /// reply let through.
+    #[test]
+    fn continuing_the_last_reply_extends_and_changing_it_diverges() {
+        let reply = |blocks: Vec<ContentBlock>| Message::assistant_reply(blocks).unwrap();
+        let text = |t: &str| ContentBlock::Text { text: t.into() };
+        let paused = vec![Message::user("q"), reply(vec![text("one"), text("two")])];
+        let first = SentPrefix::of(None, &[], &paused);
+        let continued = vec![Message::user("q"), reply(vec![text("one"), text("two"), text("three")]), Message::user("next")];
+        assert_eq!(first.divergence(&SentPrefix::of(None, &[], &continued), &continued), None);
+        let changed = vec![Message::user("q"), reply(vec![text("uno"), text("two"), text("three")]), Message::user("next")];
+        assert_eq!(first.divergence(&SentPrefix::of(None, &[], &changed), &changed).and_then(|d| d.at), Some(1));
+    }
 
     fn reasoning() -> Message {
         Message {

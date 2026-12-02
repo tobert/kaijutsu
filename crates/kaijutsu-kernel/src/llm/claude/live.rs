@@ -277,9 +277,23 @@ fn hosted(name: &str, wire_type: String) -> crate::llm::stream::HostedToolSpec {
 async fn live_anthropic_web_search_replays_verbatim() {
     let Some((client, model)) = anthropic() else { return };
     let tool = hosted("web_search", model_from("KJ_LIVE_ANTHROPIC_WEB_SEARCH", "web_search_20250305"));
-    hosted_round_trip(&client, &model, tool,
+    hosted_round_trip(&client, &model, tool.clone(),
         "Search the web once for the latest stable Rust release and name its version in one sentence.",
         "Thanks. In which year was that release?").await;
+
+    // A cache breakpoint that lands on a raw `server_tool_use` block: the
+    // request ends with the reply cut after the call, as a paused reply does
+    // (the API resumes a trailing call; it refuses any other trailing reply).
+    let mut opts = thinking_opts(&model);
+    opts.hosted = vec![tool];
+    let ask = Message::user("Search the web once for the latest stable Rust release and name its version in one sentence.");
+    let (content, _, _) = collect_reply(&client, opts.clone(), vec![ask.clone()]).await;
+    let cut = content.iter().position(|b| matches!(b, ContentBlock::HostedCall { .. })).expect("a call") + 1;
+    let paused = Message::assistant_reply(content[..cut].to_vec()).expect("the cut reply stands");
+    opts.cache_breakpoints = vec![crate::llm::stream::CacheTarget::MessageIndex(1, crate::llm::stream::CacheTtl::Ephemeral)];
+    let (resumed, stop, _) = collect_reply(&client, opts, vec![ask, paused]).await;
+    assert_eq!(stop.as_deref(), Some("end_turn"), "{resumed:?}");
+    assert!(matches!(resumed.first(), Some(ContentBlock::HostedResult { .. })), "the resume answers the paused call: {resumed:?}");
 }
 
 #[tokio::test]

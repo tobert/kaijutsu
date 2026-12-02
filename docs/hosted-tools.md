@@ -82,7 +82,9 @@ ships and when.
   never change once written. `llm::hosted::offers` names what each backend
   kind runs, and `check_offer` refuses anything else at `kj character model
   hosted set`, at `kj character model set` (a move to a backend that cannot
-  run the character's tools), and when a context copies the model. A fork
+  run the character's tools), and when a context copies the model. The
+  check is by backend kind, not model: a model of the right kind that
+  lacks the tool fails at the provider. A fork
   copies its source's slot tools verbatim. Model resolution reads the
   `model` slot's tools into `SlotTunables::hosted`, and `apply_tunables`
   puts them on the request.
@@ -113,9 +115,20 @@ ships and when.
   follow-up.
 - **`pause_turn`.** Anthropic stops at its server-side loop limit with
   `pause_turn`. The runtime resumes it up to 5 times per turn by sending
-  the conversation again with the paused reply last and no new message; a
-  result in the next reply joins the call the paused one made. A one-shot
-  prompt that ends paused is an error, since it offers no hosted tools.
+  the conversation again with the paused reply last and no new message;
+  the API resumes from a trailing `server_tool_use` (it refuses any other
+  trailing reply on Claude 5 models, which take no prefill). The
+  continuation joins the paused reply as one message, as hydration reads
+  the log, and the prefix check counts continuing the last request's final
+  reply as an extension. A one-shot prompt that ends paused is an error,
+  since it offers no hosted tools. Verified live on Haiku 5.5: a request
+  ending in the paused call, with a cache breakpoint on that raw block, is
+  answered with the call's result first.
+- **Raw blocks.** `server_tool_use` and the result blocks are kept as the
+  API sent them (the call with its streamed input patched in), so a field
+  this client does not know replays. A cache breakpoint may land on a raw
+  block; the API accepted one on `server_tool_use` live, and result blocks
+  are unverified.
 
 ## Providers
 
