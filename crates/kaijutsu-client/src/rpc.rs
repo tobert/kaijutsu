@@ -165,6 +165,7 @@ fn tool_kind_to_capnp(tk: ToolKind) -> crate::kaijutsu_capnp::ToolKind {
         ToolKind::Shell => crate::kaijutsu_capnp::ToolKind::Shell,
         ToolKind::Mcp => crate::kaijutsu_capnp::ToolKind::Mcp,
         ToolKind::Builtin => crate::kaijutsu_capnp::ToolKind::Builtin,
+        ToolKind::Hosted => crate::kaijutsu_capnp::ToolKind::Hosted,
     }
 }
 
@@ -3712,6 +3713,7 @@ pub(crate) fn parse_block_snapshot(
             crate::kaijutsu_capnp::ToolKind::Shell => ToolKind::Shell,
             crate::kaijutsu_capnp::ToolKind::Mcp => ToolKind::Mcp,
             crate::kaijutsu_capnp::ToolKind::Builtin => ToolKind::Builtin,
+            crate::kaijutsu_capnp::ToolKind::Hosted => ToolKind::Hosted,
         };
         builder = builder.tool_kind(tool_kind);
     }
@@ -4745,6 +4747,7 @@ mod tests {
                 ToolKind::Shell => crate::kaijutsu_capnp::ToolKind::Shell,
                 ToolKind::Mcp => crate::kaijutsu_capnp::ToolKind::Mcp,
                 ToolKind::Builtin => crate::kaijutsu_capnp::ToolKind::Builtin,
+                ToolKind::Hosted => crate::kaijutsu_capnp::ToolKind::Hosted,
             });
         }
 

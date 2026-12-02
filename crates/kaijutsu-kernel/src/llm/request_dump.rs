@@ -97,6 +97,8 @@ fn block_chars(b: &ContentBlock) -> usize {
         ContentBlock::ToolResult { content, .. } => content.chars().count(),
         ContentBlock::Reasoning { text, .. } => text.chars().count(),
         ContentBlock::Media { .. } => 0,
+        ContentBlock::HostedCall { raw, .. } | ContentBlock::HostedResult { raw, .. } => raw.block.to_string().chars().count(),
+        ContentBlock::CitedText { text, .. } => text.chars().count(),
     }
 }
 

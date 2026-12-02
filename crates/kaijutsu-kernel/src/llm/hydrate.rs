@@ -270,6 +270,20 @@ fn standalone_error(block: &BlockSnapshot, envelope: String) -> Message {
     }
 }
 
+/// The provider's record a block carries. One that is missing or does not
+/// parse cannot be replayed verbatim; it is named and goes to every dialect
+/// as foreign, as an ordinary call or plain text.
+fn provider_raw(block: &BlockSnapshot) -> crate::llm::ProviderRaw {
+    match block.provider_payload.as_deref().map(serde_json::from_str::<crate::llm::ProviderRaw>) {
+        Some(Ok(raw)) => raw,
+        other => {
+            tracing::error!(block_id = %block.id.to_key(), parsed = ?other.map(|r| r.map(|_| ())),
+                "a hosted block's provider record is missing or unreadable; it hydrates as an ordinary call");
+            crate::llm::ProviderRaw { dialect: "unrecorded".into(), block: serde_json::Value::Null }
+        }
+    }
+}
+
 impl HydrationState {
     pub(crate) fn new() -> Self {
         Self::in_form(InstructionForm::default())
@@ -336,6 +350,38 @@ impl HydrationState {
         }
 
         match (block.role, block.kind) {
+            // A hosted call and its result ride inside the reply that made
+            // them, in place; they open no tool batch.
+            (_, BlockKind::ToolCall) if block.tool_kind == Some(kaijutsu_types::ToolKind::Hosted) => {
+                self.flush_tool_results();
+                let input = block.tool_input.as_deref().and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                self.assistant.push(ContentBlock::HostedCall {
+                    id: block.tool_use_id.clone().unwrap_or_else(|| block.id.to_key()),
+                    name: block.tool_name.clone().unwrap_or_default(),
+                    input,
+                    raw: provider_raw(block),
+                });
+            }
+            (_, BlockKind::ToolResult) if block.tool_kind == Some(kaijutsu_types::ToolKind::Hosted) => {
+                let call_id = block.tool_use_id.clone().unwrap_or_default();
+                let name = self.assistant.iter().find_map(|b| match b {
+                    ContentBlock::HostedCall { id, name, .. } if *id == call_id => Some(name.clone()),
+                    _ => None,
+                });
+                let Some(name) = name else {
+                    tracing::warn!(block_id = %block.id.to_key(), call = %call_id,
+                        "dropping a hosted result whose call is not in its reply from hydration");
+                    return;
+                };
+                self.assistant.push(ContentBlock::HostedResult {
+                    call_id,
+                    name,
+                    content: block.content.clone(),
+                    is_error: block.is_error,
+                    raw: provider_raw(block),
+                });
+            }
             (BlockRole::User, BlockKind::Text) => {
                 self.flush_all();
                 self.messages.push(Message::user(&block.content));
@@ -382,7 +428,10 @@ impl HydrationState {
                 if self.has_tool_uses() {
                     self.flush_assistant();
                 }
-                self.assistant.push(ContentBlock::Text { text: block.content.clone() });
+                self.assistant.push(match block.provider_payload {
+                    Some(_) => ContentBlock::CitedText { text: block.content.clone(), citations: provider_raw(block) },
+                    None => ContentBlock::Text { text: block.content.clone() },
+                });
             }
             (BlockRole::Model, BlockKind::ToolCall) => {
                 // Flush pending tool results before accumulating tool uses
@@ -696,7 +745,7 @@ impl HydrationState {
 
     /// Whether the reply being folded has text or a tool call to stand on.
     fn has_reply(&self) -> bool {
-        self.assistant.iter().any(|b| matches!(b, ContentBlock::Text { .. } | ContentBlock::ToolUse { .. }))
+        self.assistant.iter().any(ContentBlock::stands_as_reply)
     }
 
     /// Whether the reply being folded made tool calls.
@@ -765,6 +814,12 @@ fn estimate_block(block: &ContentBlock) -> u64 {
             bytes_to_tokens(name.len() + input_len)
         }
         ContentBlock::ToolResult { content, .. } => bytes_to_tokens(content.len()),
+        // The provider bills its own record of the block, encrypted results
+        // included, as input when it is replayed.
+        ContentBlock::HostedCall { raw, .. } | ContentBlock::HostedResult { raw, .. } => {
+            bytes_to_tokens(raw.block.to_string().len())
+        }
+        ContentBlock::CitedText { text, citations } => bytes_to_tokens(text.len() + citations.block.to_string().len()),
         ContentBlock::Media { media_type, .. } => {
             if media_type.starts_with("audio/") || media_type.starts_with("video/") {
                 ESTIMATED_TOKENS_PER_AUDIO_VIDEO
@@ -1629,6 +1684,9 @@ mod withheld_thinking_tests {
                 ContentBlock::ToolResult { .. } => "tool_result",
                 ContentBlock::Text { .. } => "text",
                 ContentBlock::Media { .. } => "image",
+                ContentBlock::HostedCall { .. } => "hosted_call",
+                ContentBlock::HostedResult { .. } => "hosted_result",
+                ContentBlock::CitedText { .. } => "cited_text",
             }).collect(),
         }).collect();
         assert_eq!(shapes, vec![

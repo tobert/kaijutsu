@@ -352,3 +352,28 @@ fn a_context_is_refused_only_while_its_latest_turn_was() {
     db.finish_turn(next.turn_id, 2_500, "failed").unwrap();
     assert!(!db.last_turn_was_refused(ctx.context_id).unwrap(), "an ordinary failure is not a refusal");
 }
+
+/// A call's hosted tool counts land on its turn, so `tool_prices` can price
+/// them; a call that ran none adds no row.
+///
+/// Falsified by a count missing from the turn, a zero-count row, or a row
+/// written for a turn that is not recorded.
+#[test]
+fn a_calls_hosted_tool_uses_land_on_its_turn() {
+    use crate::llm::stream::{ClaudeUsageExtra, UsageExtra};
+    let db = KernelDb::temporary().unwrap();
+    let ws_id = setup_test_db(&db);
+    let row = make_context_row(Some("hosted-spend"));
+    insert_context_with_doc(&db, &row, ws_id);
+    let start = turn_start(row.context_id);
+    db.begin_turn(&start).unwrap();
+    let db = parking_lot::Mutex::new(db);
+    let searched = Some(UsageExtra::Claude(ClaudeUsageExtra {
+        server_tool_use: [("web_search".to_string(), 2)].into(),
+        ..Default::default()
+    }));
+    crate::runtime::llm_stream::record_turn_spend(&db, Some(start.turn_id), "anthropic", "claude-haiku-5-5", Some(10), Some(5), &searched).unwrap();
+    crate::runtime::llm_stream::record_turn_spend(&db, Some(start.turn_id), "anthropic", "claude-haiku-5-5", Some(10), Some(5), &None).unwrap();
+    crate::runtime::llm_stream::record_turn_spend(&db, None, "anthropic", "claude-haiku-5-5", Some(10), Some(5), &searched).unwrap();
+    assert_eq!(db.lock().turn_tool_uses(start.turn_id).unwrap(), vec![("web_search".to_string(), 2)]);
+}

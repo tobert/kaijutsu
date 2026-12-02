@@ -7135,6 +7135,7 @@ fn tool_kind_from_capnp(tk: crate::kaijutsu_capnp::ToolKind) -> kaijutsu_types::
         crate::kaijutsu_capnp::ToolKind::Shell => kaijutsu_types::ToolKind::Shell,
         crate::kaijutsu_capnp::ToolKind::Mcp => kaijutsu_types::ToolKind::Mcp,
         crate::kaijutsu_capnp::ToolKind::Builtin => kaijutsu_types::ToolKind::Builtin,
+        crate::kaijutsu_capnp::ToolKind::Hosted => kaijutsu_types::ToolKind::Hosted,
     }
 }
 
@@ -7160,6 +7161,7 @@ fn tool_kind_to_capnp(tk: kaijutsu_types::ToolKind) -> crate::kaijutsu_capnp::To
         kaijutsu_types::ToolKind::Shell => crate::kaijutsu_capnp::ToolKind::Shell,
         kaijutsu_types::ToolKind::Mcp => crate::kaijutsu_capnp::ToolKind::Mcp,
         kaijutsu_types::ToolKind::Builtin => crate::kaijutsu_capnp::ToolKind::Builtin,
+        kaijutsu_types::ToolKind::Hosted => crate::kaijutsu_capnp::ToolKind::Hosted,
     }
 }
 

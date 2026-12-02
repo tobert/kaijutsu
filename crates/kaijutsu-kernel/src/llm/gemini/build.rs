@@ -28,6 +28,10 @@ fn own_signature(signature: Option<&str>) -> Option<String> {
 
 /// Build a native Gemini `GenerateContentRequest` from `opts` and `messages`.
 pub fn build_request(opts: &BuildOpts, messages: &[Message]) -> LlmResult<GenerateContentRequest> {
+    // Hosted content another dialect wrote arrives as ordinary tool calls
+    // (docs/hosted-tools.md); nothing below sees a hosted block.
+    let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, "gemini");
+    let (opts, messages) = lowered.as_ref().map_or((opts, messages), |(opts, messages)| (opts, messages.as_slice()));
     crate::llm::openai::build::warn_response_shape_dropped(opts, "gemini");
     if !opts.cache_breakpoints.is_empty() {
         tracing::debug!(
@@ -162,6 +166,7 @@ fn build_user_block(
             }
         }
         ContentBlock::ToolUse { .. } | ContentBlock::Reasoning { .. } => None,
+        ContentBlock::CitedText { .. } | ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => None,
     }
 }
 
@@ -189,8 +194,8 @@ fn build_assistant_block(
             let sig = own_signature(signature.as_deref())?;
             Some(Part::thought(text, Some(sig)))
         }
-        ContentBlock::Text { text } if text.is_empty() => None,
-        ContentBlock::Text { text } => Some(Part::text(text)),
+        ContentBlock::Text { text } | ContentBlock::CitedText { text, .. } if text.is_empty() => None,
+        ContentBlock::Text { text } | ContentBlock::CitedText { text, .. } => Some(Part::text(text)),
         ContentBlock::ToolUse { id, name, input, signature } => {
             tool_names.insert(id.clone(), name.clone());
             Some(Part {
@@ -204,6 +209,7 @@ fn build_assistant_block(
             })
         }
         ContentBlock::ToolResult { .. } | ContentBlock::Media { .. } => None,
+        ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => unreachable!("build_request lowers hosted content first"),
     }
 }
 

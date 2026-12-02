@@ -40,35 +40,47 @@ ships and when.
 
 ## Shape
 
-- **Request.** `BuildOpts.hosted: Vec<HostedToolSpec>`, separate from the
-  client `tools` list, so the client tool loop does not change. Each
-  provider module maps a spec to its wire form (a typed `tools[]` entry, or a
-  request flag for Alibaba search).
-- **Stream.** `StreamEvent::HostedCall { id, tool, input, raw }` and
-  `StreamEvent::HostedResult { call_id, tool, summary, raw, is_error }`.
-  `ToolResult` stays a protocol error on the stream; a hosted result is a
-  different event.
-- **Conversation.** `ContentBlock::Hosted` carries the provider name and
-  the raw JSON as opaque data.
+- **Request.** `BuildOpts.hosted: Vec<HostedToolSpec>` (name, wire type,
+  `max_uses`, domain lists), separate from the client `tools` list, so the
+  client tool loop does not change. The Claude builder adds each spec to
+  `tools[]` after the client tools. `Provider::stream` refuses a request
+  offering hosted tools to any provider but the Anthropic dialect, and
+  one-shot prompts clear them.
+- **Stream.** `StreamEvent::HostedCall { id, name, input, raw }`,
+  `StreamEvent::HostedResult { call_id, name, content, is_error, raw }`, and
+  `StreamEvent::TextCitations(raw)` inside an open text block. `ToolResult`
+  stays a protocol error on the stream; a hosted result is a different
+  event.
+- **Conversation.** `ContentBlock::HostedCall`, `HostedResult`, and
+  `CitedText`, each with a `ProviderRaw { dialect, block }`. A reply is an
+  ordered list of blocks, one per streamed block (`Message::assistant_reply`
+  for the live turn and hydration alike).
+- **Lowering.** Every request builder calls `llm::hosted::lower_foreign_hosted`
+  first: hosted content another dialect wrote splits into the reply up to
+  the call, a user tool result, and the rest of the reply, and message-index
+  cache breakpoints move with the split. A call with no result (a paused
+  reply) is left out.
 - **Blocks.** `ToolCall` and `ToolResult` with `ToolKind::Hosted`:
   `tool_name` is the tool (`web_search`), `tool_input` the query, and the
-  result's `content` the summary. The raw payload goes into CAS, and the
-  block holds its hash, because fetch and code-execution results are large.
-  The hydrator places hosted calls and results inside the assistant message.
+  result's `content` the summary. The provider's JSON rides inline in the
+  kernel-only `BlockSnapshot::provider_payload`, as `model_content` and
+  `shell_envelope` do; cited text carries its citations there too. If
+  payload size becomes a problem, CAS is the next step, with a resolve step
+  that fails loudly on a missing object.
 - **Config.** A `character_model_hosted_tools` child table (tool,
   `wire_type` such as `web_search_20260209`, `max_uses`, plus a child table
   for domain lists) and a matching `context_slot_hosted_tools` filled by the
   slot copy. Each provider module declares the tools and wire types it
   offers, and the `kj` write path checks against that.
-- **Billing.** Anthropic `usage.server_tool_use`, Responses
-  `web_search_call` counts, and the equivalents elsewhere go into the usage
-  extra, and `record_call_usage` writes them through `add_turn_tool_uses`.
-  `tool_prices` and `kj price set-tool` already exist.
+- **Billing.** Anthropic `usage.server_tool_use` becomes
+  `ClaudeUsageExtra::server_tool_use` (`web_search` → count), and
+  `record_turn_spend` writes it to `turn_tool_uses`, which `tool_prices` and
+  `kj price set-tool` price. Responses and Gemini counts follow in S3.
 - **`pause_turn`.** Anthropic stops at its server-side loop limit with
-  `pause_turn`. The runtime continues it by sending the conversation again
-  with the paused assistant message last and no new user message. Until
-  hosted blocks replay, `pause_turn` stays a truncation error
-  (`llm/claude/stream.rs`).
+  `pause_turn`. The runtime resumes it up to 5 times per turn by sending
+  the conversation again with the paused reply last and no new message; a
+  result in the next reply joins the call the paused one made. A one-shot
+  prompt that ends paused is an error, since it offers no hosted tools.
 
 ## Providers
 
@@ -82,12 +94,13 @@ ships and when.
 
 ## Slices
 
-- **S0.** The Responses decoder fails on an output item it cannot record
-  instead of skipping it.
-- **S1.** Stream events, `ContentBlock::Hosted`, blocks, and hydration for
-  Anthropic `web_search`; `pause_turn` continuation; billing capture. Proven
-  by a live Haiku turn with thinking on that replays the hosted blocks on the
-  next request, and a Claude-to-DeepSeek fork test.
+- **S0 (done).** The Responses decoder fails on an output item it cannot
+  record instead of skipping it.
+- **S1 (code done, live run pending).** Ordered replies; stream events,
+  content blocks, blocks, hydration, and lowering for Anthropic
+  `web_search`; `pause_turn` resume; billing capture. Unit and runtime tests
+  cover the wire shapes as documented; a live Haiku turn that replays the
+  hosted blocks on the next request still has to confirm them.
 - **S2.** The character and slot tables, the copy-time refusal, and the `kj`
   verbs.
 - **S3.** `web_fetch`; Responses and Gemini web search; Alibaba search.

@@ -53,13 +53,21 @@ impl OpenContent {
     }
 }
 
+/// A provider's record of a block as `BlockSnapshot::provider_payload` holds it.
+fn provider_payload(raw: &crate::llm::ProviderRaw) -> String {
+    serde_json::to_string(raw).expect("a provider record serializes")
+}
+
 /// Check framing before accepting bytes or dispatching a provider's tool call.
 fn validate_content_event(open: Option<OpenContent>, event: &StreamEvent) -> Result<(), StreamFailure> {
     let valid = match event {
         StreamEvent::ThinkingDelta(_) | StreamEvent::ThinkingEnd { .. } => matches!(open, Some(OpenContent::Thinking(_))),
-        StreamEvent::TextDelta(_) | StreamEvent::TextEnd => matches!(open, Some(OpenContent::Text(_))),
+        StreamEvent::TextDelta(_) | StreamEvent::TextCitations(_) | StreamEvent::TextEnd => {
+            matches!(open, Some(OpenContent::Text(_)))
+        }
         StreamEvent::ThinkingStart | StreamEvent::TextStart | StreamEvent::ToolUse { .. }
             | StreamEvent::ToolUseInvalid { .. }
+            | StreamEvent::HostedCall { .. } | StreamEvent::HostedResult { .. }
             | StreamEvent::Done { .. } => open.is_none(),
         StreamEvent::ToolResult { .. } => return Err(StreamFailure::Protocol("provider emitted ToolResult; only the runtime authors tool results".into())),
         StreamEvent::Error(_) => true,
@@ -69,6 +77,8 @@ fn validate_content_event(open: Option<OpenContent>, event: &StreamEvent) -> Res
         StreamEvent::ThinkingStart => "ThinkingStart", StreamEvent::ThinkingDelta(_) => "ThinkingDelta",
         StreamEvent::ThinkingEnd { .. } => "ThinkingEnd", StreamEvent::TextStart => "TextStart",
         StreamEvent::TextDelta(_) => "TextDelta", StreamEvent::TextEnd => "TextEnd",
+        StreamEvent::TextCitations(_) => "TextCitations",
+        StreamEvent::HostedCall { .. } => "HostedCall", StreamEvent::HostedResult { .. } => "HostedResult",
         StreamEvent::ToolUse { .. } => "ToolUse", StreamEvent::ToolUseInvalid { .. } => "ToolUseInvalid",
         StreamEvent::ToolResult { .. } => "ToolResult", StreamEvent::Done { .. } => "Done", StreamEvent::Error(_) => "Error",
     };
@@ -886,6 +896,10 @@ fn backoff_entropy() -> u64 {
 /// tokens. Each continuation also spends an agentic iteration, so the
 /// iteration cap still bounds the turn.
 const MAX_OUTPUT_CEILING_CONTINUATIONS: u32 = 3;
+
+/// How many times one turn resumes a reply the provider paused inside its
+/// own hosted-tool loop (`pause_turn`). Each resume is another inference.
+const MAX_PAUSE_CONTINUATIONS: u32 = 5;
 
 /// The tool a context calls to end its task: `builtin.turn`'s `done`.
 /// Offering it changes how a turn ends: text with no tool call no longer
@@ -2518,6 +2532,12 @@ pub(crate) fn record_turn_spend(
     {
         kernel_db.lock().add_turn_usage(turn_id, raw)?;
     }
+    // Hosted tool calls bill per call, which tokens cannot price.
+    if let Some(turn_id) = turn_id
+        && let Some(uses) = extra.as_ref().map(crate::llm::UsageExtra::hosted_tool_uses).filter(|uses| !uses.is_empty())
+    {
+        kernel_db.lock().add_turn_tool_uses(turn_id, &uses)?;
+    }
     // The global meter (no-op until OTel is enabled). Both the completed and
     // cancelled paths spend tokens, so record before branching.
     // cache_creation maps from the provider extra (Anthropic cache writes);
@@ -3192,6 +3212,7 @@ async fn run_llm_stream(
     // Output-ceiling continuations spent by this turn, against
     // `MAX_OUTPUT_CEILING_CONTINUATIONS`.
     let mut ceiling_continuations: u32 = 0;
+    let mut pause_continuations: u32 = 0;
     let mut done_nudges: u32 = 0;
     // Max retries for transient LLM provider failures (network blips, rate limits)
     const MAX_LLM_RETRIES: u32 = 2;
@@ -3210,6 +3231,9 @@ async fn run_llm_stream(
     let mut signoff: Option<SignoffSurface> = None;
     let mut signoff_call = false;
 
+    // Hosted calls this turn made, by provider id, for their results: a
+    // reply paused inside the provider's loop gets its result in the next.
+    let mut hosted_calls: std::collections::HashMap<String, kaijutsu_types::BlockId> = std::collections::HashMap::new();
     'agentic: loop {
         if interrupt.cancel.is_cancelled() {
             stop_reason_out = TurnStopReason::Cancelled { immediate: true };
@@ -3448,6 +3472,8 @@ async fn run_llm_stream(
         // the terminal `Done`; read at the bottom of the loop, where the turn
         // either continues with a notice or ends as `MaxTokens`.
         let mut output_ceiling_hit = false;
+        // The provider paused this reply inside its hosted-tool loop.
+        let mut paused = false;
 
         tracing::debug!("Entering stream event loop");
         let mut cancel_deadline = None;
@@ -3611,9 +3637,49 @@ async fn run_llm_stream(
                     open.push_str(&text);
                 }
 
+                StreamEvent::TextCitations(citations) => {
+                    let block_id = open_content.expect("validated text citations").id();
+                    documents.set_provider_payload(context_id, &block_id, Some(provider_payload(&citations)))?;
+                    let Some(open) = assistant_content.last_mut() else { unreachable!("TextStart opened text") };
+                    let ContentBlock::Text { text } = std::mem::replace(open, ContentBlock::Text { text: String::new() }) else {
+                        return Err(StreamFailure::Protocol("a text block carried its citations twice".into()));
+                    };
+                    *open = ContentBlock::CitedText { text, citations };
+                }
+
                 StreamEvent::TextEnd => {
                     let block_id = open_content.take().expect("validated text end").id();
                     documents.set_status(context_id, &block_id, Status::Done)?;
+                }
+
+                // The provider ran these itself: record them where they fell
+                // in the reply, and dispatch nothing.
+                StreamEvent::HostedCall { id, name, input, raw } => {
+                    advance_past_non_history_blocks(&documents, context_id, &mut last_block_id);
+                    let call = documents.insert_tool_call_as(context_id, None, Some(&last_block_id), &name,
+                        input.clone(), Some(TypesToolKind::Hosted), Some(actor_principal), Some(id.clone()), None)?;
+                    documents.set_provider_payload(context_id, &call, Some(provider_payload(&raw)))?;
+                    turn_lease.track_block(call);
+                    last_block_id = call;
+                    hosted_calls.insert(id.clone(), call);
+                    assistant_content.push(ContentBlock::HostedCall { id, name, input, raw });
+                }
+
+                StreamEvent::HostedResult { call_id, name, content, is_error, raw } => {
+                    let Some(call) = hosted_calls.get(&call_id).copied() else {
+                        return Err(StreamFailure::Protocol(format!(
+                            "a hosted {name} result answers call {call_id}, which this reply did not make"
+                        )));
+                    };
+                    advance_past_non_history_blocks(&documents, context_id, &mut last_block_id);
+                    let status = if is_error { Status::Error } else { Status::Done };
+                    let result = documents.insert_tool_result_as(context_id, &call, Some(&last_block_id), content.clone(),
+                        status, None, Some(TypesToolKind::Hosted), Some(actor_principal), Some(call_id.clone()))?;
+                    documents.set_provider_payload(context_id, &result, Some(provider_payload(&raw)))?;
+                    documents.set_status(context_id, &call, Status::Done)?;
+                    turn_lease.track_block(result);
+                    last_block_id = result;
+                    assistant_content.push(ContentBlock::HostedResult { call_id, name, content, is_error, raw });
                 }
 
                 StreamEvent::ToolUse { id, name, input, signature } => {
@@ -3732,6 +3798,7 @@ async fn run_llm_stream(
                     }
                     stop_reason_out = turn_stop_reason(stop_reason.as_deref());
                     output_ceiling_hit = stop_reason_out == TurnStopReason::MaxTokens;
+                    paused = stop_reason.as_deref() == Some("pause_turn");
                     tracing::info!(
                         "LLM stream completed: stop_reason={:?}, tokens_in={:?}, tokens_out={:?}{}",
                         stop_reason,
@@ -3856,6 +3923,19 @@ async fn run_llm_stream(
 
         // Check if we need to execute tools (presence of tool calls signals `tool_use`).
         if tool_calls.is_empty() {
+            // A paused reply resumes when the same request goes again with
+            // the reply last and nothing after it.
+            if paused && !interrupt.cancel.is_cancelled() {
+                if pause_continuations < MAX_PAUSE_CONTINUATIONS {
+                    pause_continuations += 1;
+                    tracing::info!(%context_id, continuation = pause_continuations, limit = MAX_PAUSE_CONTINUATIONS,
+                        "the provider paused its reply inside a hosted tool; resuming it");
+                    messages.extend(LlmMessage::assistant_reply(std::mem::take(&mut assistant_content)));
+                    continue 'agentic;
+                }
+                tracing::warn!(%context_id, limit = MAX_PAUSE_CONTINUATIONS,
+                    "the provider paused its reply again after the resume limit; the turn ends with it paused");
+            }
             // The rotation signoff is one inference and no more: a reply in
             // words ends the turn here, whatever it said. No notice asks for a
             // tool call, no ceiling continuation spends another inference, and
@@ -4207,6 +4287,7 @@ mod usage_log_tests {
         let extra = Some(UsageExtra::Claude(ClaudeUsageExtra {
             cache_read_input_tokens: 12000,
             cache_creation_input_tokens: 345, cache_creation_1h_input_tokens: 0,
+            ..Default::default()
         }));
         assert_eq!(usage_log_suffix(&extra), ", cache_read=12000, cache_write=345");
     }
@@ -6267,6 +6348,150 @@ mod publish_tests {
             .await;
     }
 
+    /// A reply with a hosted web search goes back as the provider sent it:
+    /// text, the provider's call and result, cited text, then the client
+    /// call, in order, live and from the block log. The log records the
+    /// hosted call and result as hosted tool blocks carrying the provider's
+    /// own JSON, and the kernel runs neither.
+    ///
+    /// Falsified by a hosted block missing or moved in either request, a
+    /// live request that differs from the rehydrated one, citations lost on
+    /// the way through the log, or a hosted call dispatched as a tool.
+    #[tokio::test]
+    async fn a_hosted_search_reply_keeps_its_order_live_and_hydrated() {
+        use crate::llm::{ANTHROPIC_DIALECT, ContentBlock, MessageContent, ProviderRaw, Role as LlmRole, StreamEvent as E};
+        let raw = |block: serde_json::Value| ProviderRaw { dialect: ANTHROPIC_DIALECT.into(), block };
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let kernel = Arc::new(Kernel::new_ephemeral("hosted-order").await);
+                let citations = raw(serde_json::json!([{ "type": "web_search_result_location", "url": "https://rust-lang.org" }]));
+                let reply = vec![
+                    E::TextStart, E::TextDelta("Searching.".into()), E::TextEnd,
+                    E::HostedCall {
+                        id: "srvtoolu_1".into(),
+                        name: "web_search".into(),
+                        input: serde_json::json!({ "query": "rust" }),
+                        raw: raw(serde_json::json!({ "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": { "query": "rust" } })),
+                    },
+                    E::HostedResult {
+                        call_id: "srvtoolu_1".into(),
+                        name: "web_search".into(),
+                        content: "Rust <https://rust-lang.org>".into(),
+                        is_error: false,
+                        raw: raw(serde_json::json!({ "type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [] })),
+                    },
+                    E::TextStart, E::TextDelta("Rust is a language.".into()), E::TextCitations(citations.clone()), E::TextEnd,
+                    E::ToolUse { id: "call_1".into(), name: "missing_tool".into(), input: serde_json::json!({}), signature: None },
+                    E::Done { stop_reason: Some("tool_use".into()), input_tokens: Some(10), output_tokens: Some(5), extra: None },
+                ];
+                let finish = vec![
+                    E::TextStart, E::TextDelta("finished".into()), E::TextEnd,
+                    E::Done { stop_reason: Some("end_turn".into()), input_tokens: Some(20), output_tokens: Some(5), extra: None },
+                ];
+                let (mock, sent) = MockClient::new("unused")
+                    .with_scripted_stream(vec![reply, finish])
+                    .recording_sent_messages();
+                let (documents, ctx, _player) =
+                    drive_turn_with(TurnOrigin::Interactive, kernel.clone(), Provider::Mock(mock), |_| {}).await;
+
+                let sent = sent.lock();
+                assert_eq!(sent.len(), 2, "one inference after the client call");
+                let request = &sent[1];
+                let assistant = request.iter().find(|m| m.role == LlmRole::Assistant).expect("the reply is replayed");
+                let MessageContent::Blocks(blocks) = &assistant.content else { panic!("{assistant:?}") };
+                let shape: Vec<String> = blocks.iter().map(|b| match b {
+                    ContentBlock::Text { text } => format!("text:{text}"),
+                    ContentBlock::HostedCall { id, .. } => format!("hosted_call:{id}"),
+                    ContentBlock::HostedResult { call_id, content, .. } => format!("hosted_result:{call_id}:{content}"),
+                    ContentBlock::CitedText { text, citations: c } => format!("cited:{text}:{}", *c == citations),
+                    ContentBlock::ToolUse { id, .. } => format!("call:{id}"),
+                    other => format!("{other:?}"),
+                }).collect();
+                assert_eq!(shape, [
+                    "text:Searching.",
+                    "hosted_call:srvtoolu_1",
+                    "hosted_result:srvtoolu_1:Rust <https://rust-lang.org>",
+                    "cited:Rust is a language.:true",
+                    "call:call_1",
+                ]);
+
+                let log = documents.block_snapshots(ctx).unwrap();
+                let hosted: Vec<_> = log.iter().filter(|b| b.tool_kind == Some(TypesToolKind::Hosted)).collect();
+                assert_eq!(hosted.iter().map(|b| b.kind).collect::<Vec<_>>(), [BlockKind::ToolCall, BlockKind::ToolResult]);
+                assert!(hosted.iter().all(|b| b.provider_payload.is_some()), "{hosted:?}");
+                assert_eq!(hosted[1].status, Status::Done);
+
+                let rehydrated = crate::llm::hydrate_from_blocks(&log);
+                let live = serde_json::to_value(request).unwrap();
+                let replayed = serde_json::to_value(&rehydrated[..request.len()]).unwrap();
+                assert_eq!(live, replayed, "live and rehydrated differ");
+            })
+            .await;
+    }
+
+    /// A reply the provider paused inside its own tool loop continues: the
+    /// next request ends with the paused reply and adds no message after
+    /// it, and the result that arrives in the next reply joins the call
+    /// the paused one made.
+    ///
+    /// Falsified by a turn that ends at the pause, a message after the
+    /// paused reply, or a result refused for a call an earlier reply made.
+    #[tokio::test]
+    async fn a_paused_reply_continues_without_a_new_message() {
+        use crate::llm::{ANTHROPIC_DIALECT, ContentBlock, MessageContent, ProviderRaw, Role as LlmRole, StreamEvent as E};
+        let raw = |block: serde_json::Value| ProviderRaw { dialect: ANTHROPIC_DIALECT.into(), block };
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let kernel = Arc::new(Kernel::new_ephemeral("paused-reply").await);
+                let mut completed = kernel.turn_flows().subscribe("turn.completed");
+                let paused = vec![
+                    E::HostedCall {
+                        id: "srvtoolu_1".into(),
+                        name: "web_search".into(),
+                        input: serde_json::json!({ "query": "rust" }),
+                        raw: raw(serde_json::json!({ "type": "server_tool_use", "id": "srvtoolu_1" })),
+                    },
+                    E::Done { stop_reason: Some("pause_turn".into()), input_tokens: Some(10), output_tokens: Some(5), extra: None },
+                ];
+                let resumed = vec![
+                    E::HostedResult {
+                        call_id: "srvtoolu_1".into(),
+                        name: "web_search".into(),
+                        content: "Rust <https://rust-lang.org>".into(),
+                        is_error: false,
+                        raw: raw(serde_json::json!({ "type": "web_search_tool_result", "tool_use_id": "srvtoolu_1" })),
+                    },
+                    E::TextStart, E::TextDelta("Found it.".into()), E::TextEnd,
+                    E::Done { stop_reason: Some("end_turn".into()), input_tokens: Some(20), output_tokens: Some(5), extra: None },
+                ];
+                let (mock, sent) = MockClient::new("unused")
+                    .with_scripted_stream(vec![paused, resumed])
+                    .recording_sent_messages();
+                let (documents, ctx, _player) =
+                    drive_turn_with(TurnOrigin::Interactive, kernel.clone(), Provider::Mock(mock), |_| {}).await;
+                match completed.try_recv().expect("the turn completes").payload {
+                    TurnFlow::Completed { reason, .. } => assert_eq!(reason, TurnStopReason::EndTurn),
+                    other => panic!("expected Completed, got {other:?}"),
+                }
+
+                let sent = sent.lock();
+                assert_eq!(sent.len(), 2, "the paused reply continues once");
+                let last = sent[1].last().expect("a request");
+                assert_eq!(last.role, LlmRole::Assistant, "the paused reply ends the request");
+                assert!(matches!(&last.content, MessageContent::Blocks(b) if matches!(&b[..], [ContentBlock::HostedCall { .. }])), "{last:?}");
+
+                let log = documents.block_snapshots(ctx).unwrap();
+                let result = log.iter().find(|b| b.kind == BlockKind::ToolResult && b.tool_kind == Some(TypesToolKind::Hosted))
+                    .expect("the result is recorded");
+                let call = log.iter().find(|b| b.kind == BlockKind::ToolCall && b.tool_kind == Some(TypesToolKind::Hosted))
+                    .expect("the call is recorded");
+                assert_eq!(result.tool_call_id, Some(call.id), "the result joins the paused call");
+            })
+            .await;
+    }
+
     /// A hydration failure on an ANNOUNCED turn must still publish exactly one
     /// terminal event (`Failed`). The early `return` on `Err(())` otherwise leaves
     /// the OODA Act handoff with NO signal — silently dropping the turn off the
@@ -7121,6 +7346,7 @@ mod usage_tests {
                             extra: Some(UsageExtra::Claude(ClaudeUsageExtra {
                                 cache_read_input_tokens: 10,
                                 cache_creation_input_tokens: 5, cache_creation_1h_input_tokens: 0,
+                                ..Default::default()
                             })),
                         },
                     ]],
@@ -7170,6 +7396,7 @@ mod usage_tests {
                     extra: Some(UsageExtra::Claude(ClaudeUsageExtra {
                         cache_read_input_tokens: 10,
                         cache_creation_input_tokens: 5, cache_creation_1h_input_tokens: 0,
+                        ..Default::default()
                     })),
                 });
                 let provider = Provider::Mock(
@@ -7212,6 +7439,7 @@ mod usage_tests {
                             extra: Some(UsageExtra::Claude(ClaudeUsageExtra {
                                 cache_read_input_tokens: 10,
                                 cache_creation_input_tokens: 5, cache_creation_1h_input_tokens: 0,
+                                ..Default::default()
                             })),
                         },
                     ]],
@@ -8362,6 +8590,7 @@ mod lifetime_tests {
     fn claude_extra(read: u64, write: u64) -> Option<crate::llm::UsageExtra> {
         Some(crate::llm::UsageExtra::Claude(crate::llm::ClaudeUsageExtra {
             cache_read_input_tokens: read, cache_creation_input_tokens: write, cache_creation_1h_input_tokens: 0,
+            ..Default::default()
         }))
     }
 
@@ -8455,7 +8684,8 @@ mod lifetime_tests {
     fn raw_usage_keeps_each_providers_own_input() {
         use crate::llm::{ClaudeUsageExtra, OpenAiCompatUsageExtra, UsageExtra};
         let claude = raw_usage(Some(10), Some(5), &Some(UsageExtra::Claude(ClaudeUsageExtra {
-            cache_read_input_tokens: 1000, cache_creation_input_tokens: 200, cache_creation_1h_input_tokens: 150 })));
+            cache_read_input_tokens: 1000, cache_creation_input_tokens: 200, cache_creation_1h_input_tokens: 150,
+            ..Default::default() })));
         assert_eq!(claude, crate::RawUsage { input: 10, output: 5, cache_read: 1000, cache_write: 200, cache_write_1h: 150, reasoning: 0 });
         let deepseek = raw_usage(Some(1100), Some(5), &Some(UsageExtra::OpenAiCompat(OpenAiCompatUsageExtra {
             prompt_cache_hit_tokens: 1000, prompt_cache_miss_tokens: 100, reasoning_tokens: 7, prompt_cache_write_tokens: 0 })));

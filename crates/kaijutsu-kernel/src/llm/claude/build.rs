@@ -169,11 +169,19 @@ pub fn build_request(
     dialect: Dialect,
 ) -> Result<MessagesRequest, LlmError> {
     crate::llm::openai::build::warn_response_shape_dropped(opts, "claude");
+    // Hosted content another dialect wrote arrives as ordinary tool calls
+    // (docs/hosted-tools.md); Anthropic's own replays as it came.
+    let own = match dialect {
+        Dialect::Anthropic => crate::llm::ANTHROPIC_DIALECT,
+        Dialect::DeepSeek => "deepseek-anthropic",
+    };
+    let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, own);
+    let (opts, messages) = lowered.as_ref().map_or((opts, messages), |(opts, messages)| (opts, messages.as_slice()));
     let plan = plan_cache(&opts.cache_breakpoints);
 
     // Tools: a single cache_control on the last tool covers the whole
     // array under Anthropic's prefix semantics.
-    let tools = build_tools(&opts.tools, plan.tools);
+    let tools = build_tools(&opts.tools, &opts.hosted, plan.tools);
 
     // System prompt: block list form when caching, plain string otherwise.
     let system = build_system(opts.system.as_deref(), plan.system);
@@ -488,12 +496,20 @@ fn apply_cache_to_last_eligible(blocks: &mut [RequestContent], ttl: CacheTtl) ->
     for block in blocks.iter_mut().rev() {
         match block {
             RequestContent::Text { cache_control, .. }
+            | RequestContent::CitedText { cache_control, .. }
             | RequestContent::Image { cache_control, .. }
             | RequestContent::ToolUse { cache_control, .. }
             | RequestContent::ToolResult { cache_control, .. } => {
                 *cache_control = Some(cc);
                 return true;
             }
+            // Moving a cache marker is not a history edit, so the API's own
+            // block may carry one.
+            RequestContent::Raw(serde_json::Value::Object(block)) => {
+                block.insert("cache_control".into(), serde_json::to_value(cc).expect("cache_control serializes"));
+                return true;
+            }
+            RequestContent::Raw(_) => continue,
             RequestContent::Thinking { .. } | RequestContent::RedactedThinking { .. } => continue,
         }
     }
@@ -502,9 +518,10 @@ fn apply_cache_to_last_eligible(blocks: &mut [RequestContent], ttl: CacheTtl) ->
 
 fn build_tools(
     tools: &[crate::llm::ToolDefinition],
+    hosted: &[crate::llm::stream::HostedToolSpec],
     cache_ttl: Option<CacheTtl>,
 ) -> Vec<RequestTool> {
-    if tools.is_empty() {
+    if tools.is_empty() && hosted.is_empty() {
         if cache_ttl.is_some() {
             tracing::warn!(
                 "Tools cache breakpoint dropped: tools array is empty"
@@ -512,22 +529,40 @@ fn build_tools(
         }
         return Vec::new();
     }
-    let last = tools.len() - 1;
-    tools
-        .iter()
-        .enumerate()
-        .map(|(idx, td)| {
-            let cache_control = cache_ttl
-                .filter(|_| idx == last)
-                .map(cache_control_for);
-            RequestTool {
-                name: td.name.clone(),
-                description: td.description.clone(),
-                input_schema: td.input_schema.clone(),
-                cache_control,
-            }
-        })
-        .collect()
+    let client = tools.iter().map(|td| RequestTool {
+        kind: None,
+        name: td.name.clone(),
+        description: Some(td.description.clone()),
+        input_schema: Some(td.input_schema.clone()),
+        options: serde_json::Map::new(),
+        cache_control: None,
+    });
+    let hosted = hosted.iter().map(|spec| {
+        let mut options = serde_json::Map::new();
+        if let Some(max) = spec.max_uses {
+            options.insert("max_uses".into(), max.into());
+        }
+        if !spec.allowed_domains.is_empty() {
+            options.insert("allowed_domains".into(), spec.allowed_domains.clone().into());
+        }
+        if !spec.blocked_domains.is_empty() {
+            options.insert("blocked_domains".into(), spec.blocked_domains.clone().into());
+        }
+        RequestTool {
+            kind: Some(spec.wire_type.clone()),
+            name: spec.name.clone(),
+            description: None,
+            input_schema: None,
+            options,
+            cache_control: None,
+        }
+    });
+    let mut out: Vec<RequestTool> = client.chain(hosted).collect();
+    // One marker on the last entry caches the whole array.
+    if let Some(last) = out.last_mut() {
+        last.cache_control = cache_ttl.map(cache_control_for);
+    }
+    out
 }
 
 fn build_system(
@@ -643,6 +678,16 @@ fn build_block(block: &ContentBlock, dialect: Dialect) -> Option<RequestContent>
             Err(marker) => Some(RequestContent::Text { text: marker, cache_control: None }),
         },
         ContentBlock::Reasoning { text, signature } => build_reasoning(text, signature.as_deref(), dialect),
+        // build_request lowered every hosted block another dialect wrote, so
+        // these are Anthropic's own.
+        ContentBlock::CitedText { text, citations } => Some(RequestContent::CitedText {
+            text: text.clone(),
+            citations: citations.block.clone(),
+            cache_control: None,
+        }),
+        ContentBlock::HostedCall { raw, .. } | ContentBlock::HostedResult { raw, .. } => {
+            Some(RequestContent::Raw(raw.block.clone()))
+        }
     }
 }
 
@@ -1231,7 +1276,9 @@ mod tests {
             RequestContent::Text { cache_control, .. }
             | RequestContent::Image { cache_control, .. }
             | RequestContent::ToolUse { cache_control, .. }
-            | RequestContent::ToolResult { cache_control, .. } => *cache_control,
+            | RequestContent::ToolResult { cache_control, .. }
+            | RequestContent::CitedText { cache_control, .. } => *cache_control,
+            RequestContent::Raw(block) => block.get("cache_control").map(|_| cache_control_for(CacheTtl::Ephemeral)),
             RequestContent::Thinking { .. } | RequestContent::RedactedThinking { .. } => {
                 panic!("last block is Thinking — not cache-eligible")
             }
@@ -1960,6 +2007,82 @@ mod tests {
             assert_eq!(v["thinking"], serde_json::json!({"type": "disabled"}), "{style:?}");
             assert!(v.get("output_config").is_none(), "{style:?}: {v}");
         }
+    }
+
+    /// A reply that searched, in history.
+    fn searched_reply() -> Vec<Message> {
+        use crate::llm::{ANTHROPIC_DIALECT, ProviderRaw};
+        let raw = |block: serde_json::Value| ProviderRaw { dialect: ANTHROPIC_DIALECT.into(), block };
+        vec![
+            Message::user("what is rust?"),
+            Message {
+                role: crate::llm::Role::Assistant,
+                content: KaiContent::Blocks(vec![
+                    ContentBlock::Text { text: "Searching.".into() },
+                    ContentBlock::HostedCall {
+                        id: "srvtoolu_1".into(),
+                        name: "web_search".into(),
+                        input: serde_json::json!({ "query": "rust" }),
+                        raw: raw(serde_json::json!({ "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": { "query": "rust" } })),
+                    },
+                    ContentBlock::HostedResult {
+                        call_id: "srvtoolu_1".into(),
+                        name: "web_search".into(),
+                        content: "Rust <https://rust-lang.org>".into(),
+                        is_error: false,
+                        raw: raw(serde_json::json!({ "type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [{ "type": "web_search_result", "url": "https://rust-lang.org", "encrypted_content": "ENC" }] })),
+                    },
+                    ContentBlock::CitedText {
+                        text: "A language.".into(),
+                        citations: raw(serde_json::json!([{ "type": "web_search_result_location", "encrypted_index": "EI" }])),
+                    },
+                ]),
+                turn_scoped: false,
+            },
+            Message::user("thanks"),
+        ]
+    }
+
+    /// Anthropic gets its own hosted blocks and citations back verbatim,
+    /// and the hosted tool is offered after the client tools.
+    ///
+    /// Falsified by a hosted block rebuilt or dropped, citations lost, or a
+    /// hosted tool missing its type or options.
+    #[test]
+    fn anthropic_replays_its_hosted_blocks_and_offers_its_hosted_tools() {
+        let mut o = opts("claude-haiku-5-5");
+        o.tools = vec![tool("ls")];
+        o.hosted = vec![crate::llm::stream::HostedToolSpec {
+            name: "web_search".into(),
+            wire_type: "web_search_20260209".into(),
+            max_uses: Some(3),
+            allowed_domains: vec!["rust-lang.org".into()],
+            blocked_domains: Vec::new(),
+        }];
+        let req = crate::llm::claude::build::build_request(&o, &searched_reply(), false, Dialect::Anthropic).unwrap();
+        let body = serde_json::to_value(&req).unwrap();
+        assert_eq!(body["tools"][1], serde_json::json!({
+            "type": "web_search_20260209", "name": "web_search", "max_uses": 3, "allowed_domains": ["rust-lang.org"],
+        }));
+        assert_eq!(body["messages"][1]["content"], serde_json::json!([
+            { "type": "text", "text": "Searching." },
+            { "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": { "query": "rust" } },
+            { "type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [{ "type": "web_search_result", "url": "https://rust-lang.org", "encrypted_content": "ENC" }] },
+            { "type": "text", "text": "A language.", "citations": [{ "type": "web_search_result_location", "encrypted_index": "EI" }] },
+        ]));
+    }
+
+    /// DeepSeek's Anthropic dialect did not write those blocks: it reads the
+    /// search as an ordinary call answered by a tool result.
+    #[test]
+    fn deepseek_reads_a_hosted_search_as_an_ordinary_call() {
+        let req = crate::llm::claude::build::build_request(&deepseek_opts(), &searched_reply(), false, Dialect::DeepSeek).unwrap();
+        let body = serde_json::to_value(&req).unwrap();
+        let types: Vec<Vec<&str>> = body["messages"].as_array().unwrap().iter().map(|m| match &m["content"] {
+            serde_json::Value::Array(blocks) => blocks.iter().map(|b| b["type"].as_str().unwrap()).collect(),
+            _ => vec!["string"],
+        }).collect();
+        assert_eq!(types, vec![vec!["string"], vec!["text", "tool_use"], vec!["tool_result"], vec!["string"], vec!["string"]]);
     }
 
     fn deepseek_opts() -> BuildOpts {

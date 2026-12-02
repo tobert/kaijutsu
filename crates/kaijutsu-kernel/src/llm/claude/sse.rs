@@ -106,7 +106,22 @@ pub enum StartedBlock {
         #[serde(default)]
         input: serde_json::Value,
     },
+    /// A call the API makes to one of its hosted tools; the input streams
+    /// like a tool_use block's.
+    ServerToolUse {
+        id: String,
+        name: String,
+        #[serde(default)]
+        input: serde_json::Value,
+    },
+    /// A hosted tool's result (one of [`HOSTED_RESULT_BLOCKS`]), complete
+    /// at its start: the whole block, kept verbatim for replay.
+    #[serde(skip_deserializing)]
+    HostedResult { raw: serde_json::Value },
 }
+
+/// The hosted tool result block types this client records.
+pub const HOSTED_RESULT_BLOCKS: &[&str] = &["web_search_tool_result"];
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct ContentBlockDeltaPayload {
@@ -133,8 +148,8 @@ pub enum BlockDelta {
     SignatureDelta {
         signature: String,
     },
-    /// Citation metadata for a text block. Nothing downstream reads it.
-    CitationsDelta {},
+    /// One citation for a text block, kept verbatim for replay.
+    CitationsDelta { citation: serde_json::Value },
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -166,6 +181,9 @@ pub struct DeltaUsage {
     pub cache_creation_input_tokens: Option<u64>,
     #[serde(default)]
     pub cache_creation: Option<CacheCreation>,
+    /// Hosted tool calls the API ran, by counter (`web_search_requests`).
+    #[serde(default)]
+    pub server_tool_use: Option<std::collections::BTreeMap<String, u64>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -298,8 +316,12 @@ pub fn decode_event(event: &eventsource_stream::Event) -> Result<ClaudeSseEvent,
         "message_start" => parse_json(&event.event, &event.data).map(ClaudeSseEvent::MessageStart),
         "content_block_start" => {
             check_tag(&event.data, "/content_block/type", SseDecodeError::UnsupportedBlock, &[
-                "text", "thinking", "redacted_thinking", "tool_use",
+                "text", "thinking", "redacted_thinking", "tool_use", "server_tool_use",
+                "web_search_tool_result",
             ])?;
+            if let Some(start) = hosted_result_start(&event.event, &event.data)? {
+                return Ok(ClaudeSseEvent::ContentBlockStart(start));
+            }
             parse_json(&event.event, &event.data).map(ClaudeSseEvent::ContentBlockStart)
         }
         "content_block_delta" => {
@@ -318,6 +340,22 @@ pub fn decode_event(event: &eventsource_stream::Event) -> Result<ClaudeSseEvent,
         "ping" => Ok(ClaudeSseEvent::Ping),
         other => Ok(ClaudeSseEvent::Unknown(other.to_string())),
     }
+}
+
+/// A `content_block_start` that opens a hosted tool's result, with the
+/// block kept whole; `None` for every other block.
+fn hosted_result_start(event: &str, data: &str) -> Result<Option<ContentBlockStartPayload>, SseDecodeError> {
+    #[derive(Deserialize)]
+    struct Start {
+        index: usize,
+        content_block: serde_json::Value,
+    }
+    let start: Start = parse_json(event, data)?;
+    let hosted = start.content_block.get("type").and_then(|t| t.as_str()).is_some_and(|t| HOSTED_RESULT_BLOCKS.contains(&t));
+    Ok(hosted.then(|| ContentBlockStartPayload {
+        index: start.index,
+        content_block: StartedBlock::HostedResult { raw: start.content_block },
+    }))
 }
 
 /// Fail with `unsupported(tag)` when the JSON at `pointer` names a type
@@ -671,7 +709,7 @@ data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\
             }
             other => panic!("expected redacted block, got {other:?}"),
         }
-        assert!(matches!(&events[1], Ok(ClaudeSseEvent::ContentBlockDelta(p)) if p.delta == BlockDelta::CitationsDelta {}));
+        assert!(matches!(&events[1], Ok(ClaudeSseEvent::ContentBlockDelta(p)) if p.delta == BlockDelta::CitationsDelta { citation: serde_json::json!({"x": 1}) }));
     }
 
     #[test]

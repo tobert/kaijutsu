@@ -204,6 +204,19 @@ pub enum RequestContent {
     RedactedThinking {
         data: String,
     },
+    /// Reply text with the citations the API attached to it, replayed as
+    /// it came.
+    #[serde(rename = "text")]
+    CitedText {
+        text: String,
+        citations: serde_json::Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
+    },
+    /// A block the API wrote (a `server_tool_use` or a hosted tool's
+    /// result), replayed verbatim. Its JSON carries its own `type`.
+    #[serde(untagged)]
+    Raw(serde_json::Value),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -214,12 +227,21 @@ pub struct ImageSource {
     pub data: String,
 }
 
-/// Tool definition surfaced to the model.
+/// Tool definition surfaced to the model: a client tool (`description` and
+/// `input_schema`, no `type`) or a hosted tool (`type` and its options).
 #[derive(Debug, Clone, Serialize)]
 pub struct RequestTool {
+    /// A hosted tool's versioned type (`web_search_20260209`).
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     pub name: String,
-    pub description: String,
-    pub input_schema: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<serde_json::Value>,
+    /// A hosted tool's options (`max_uses`, `allowed_domains`).
+    #[serde(flatten)]
+    pub options: serde_json::Map<String, serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<CacheControl>,
 }

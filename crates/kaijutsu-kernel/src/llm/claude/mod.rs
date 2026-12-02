@@ -688,8 +688,8 @@ data: {\"type\":\"message_stop\"}
     #[tokio::test]
     async fn a_stream_that_ends_in_an_error_keeps_the_doubling() {
         use kaijutsu_council::test_server::{serve, sse};
-        let paused = SIMPLE_COMPLETION.replace("end_turn", "pause_turn");
-        let (base, _) = serve(vec![sse(&paused)]).await;
+        let cut = SIMPLE_COMPLETION.replace("end_turn", "model_context_window_exceeded");
+        let (base, _) = serve(vec![sse(&cut)]).await;
         let endpoint = crate::llm::endpoint::Endpoints::default().for_url(&base).unwrap();
         let client = Client::new("k").unwrap().with_base_url(&base).with_endpoint(endpoint.clone());
         let mut stream = client.stream(BuildOpts::new("m", 4096), vec![Message::user("hi")]).await.unwrap();

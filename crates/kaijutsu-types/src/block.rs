@@ -1271,6 +1271,9 @@ pub enum ToolKind {
     Mcp,
     /// Kernel builtin tool (no external process).
     Builtin,
+    /// A tool the model provider runs inside its own reply (web search);
+    /// the kernel records it and never runs it.
+    Hosted,
 }
 
 impl ToolKind {
@@ -1289,6 +1292,7 @@ impl ToolKind {
             ToolKind::Shell => "shell",
             ToolKind::Mcp => "mcp",
             ToolKind::Builtin => "builtin",
+            ToolKind::Hosted => "hosted",
         }
     }
 }
@@ -1740,6 +1744,13 @@ pub struct BlockSnapshot {
     /// `None` on results that are not shell envelopes. Kernel-side only.
     #[serde(default)]
     pub shell_envelope: Option<String>,
+    /// The provider's own JSON record of this block, as a serialized
+    /// `ProviderRaw` (`{"dialect", "block"}`): a hosted tool's call or
+    /// result, or the citations of reply text. Hydration replays it verbatim
+    /// to the dialect that wrote it (docs/hosted-tools.md). `None` on every
+    /// other block. Kernel-side only; not on the wire.
+    #[serde(default)]
+    pub provider_payload: Option<String>,
 }
 
 /// Scalar block metadata carried by the `MetadataChanged` flow / wire event.
@@ -1875,6 +1886,7 @@ impl BlockSnapshot {
             edge_shown: None,
             model_content: None,
             shell_envelope: None,
+            provider_payload: None,
         }
     }
 
@@ -1927,6 +1939,7 @@ impl BlockSnapshot {
             edge_shown: None,
             model_content: None,
             shell_envelope: None,
+            provider_payload: None,
         }
     }
 
@@ -1991,6 +2004,7 @@ impl BlockSnapshot {
             edge_shown: None,
             model_content: None,
             shell_envelope: None,
+            provider_payload: None,
         }
     }
 
@@ -2055,6 +2069,7 @@ impl BlockSnapshot {
             edge_shown: None,
             model_content: None,
             shell_envelope: None,
+            provider_payload: None,
         }
     }
 
@@ -2126,6 +2141,7 @@ impl BlockSnapshot {
             edge_shown: None,
             model_content: None,
             shell_envelope: None,
+            provider_payload: None,
         }
     }
 
@@ -2185,6 +2201,7 @@ impl BlockSnapshot {
             edge_shown: None,
             model_content: None,
             shell_envelope: None,
+            provider_payload: None,
         }
     }
 
@@ -2242,6 +2259,7 @@ impl BlockSnapshot {
             edge_shown: None,
             model_content: None,
             shell_envelope: None,
+            provider_payload: None,
         }
     }
 
@@ -2299,6 +2317,7 @@ impl BlockSnapshot {
             edge_shown: None,
             model_content: None,
             shell_envelope: None,
+            provider_payload: None,
         }
     }
 
@@ -2352,6 +2371,7 @@ impl BlockSnapshot {
             edge_shown: None,
             model_content: None,
             shell_envelope: None,
+            provider_payload: None,
         }
     }
 
@@ -2416,6 +2436,7 @@ impl BlockSnapshot {
             edge_shown: None,
             model_content: None,
             shell_envelope: None,
+            provider_payload: None,
         }
     }
 
@@ -2479,6 +2500,7 @@ impl BlockSnapshot {
             edge_shown: None,
             model_content: None,
             shell_envelope: None,
+            provider_payload: None,
         }
     }
 
@@ -2541,6 +2563,7 @@ impl BlockSnapshot {
             edge_shown: None,
             model_content: None,
             shell_envelope: None,
+            provider_payload: None,
         }
     }
 
@@ -2674,6 +2697,7 @@ impl BlockSnapshotBuilder {
                 edge_shown: None,
                 model_content: None,
                 shell_envelope: None,
+                provider_payload: None,
             },
         }
     }

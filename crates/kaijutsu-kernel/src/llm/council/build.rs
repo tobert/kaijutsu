@@ -47,6 +47,10 @@ pub(super) fn tools(tools: &[ToolDefinition]) -> LlmResult<Vec<CouncilTool>> {
 /// Convert the system prompt and history into council v2 messages with snapshot boundaries (`snap`
 /// marks the system message, the last tool result of each run, and the end of each user turn).
 pub(super) fn messages(system: Option<&str>, history: &[Message], objects: &Objects) -> LlmResult<Vec<CouncilMessage>> {
+    // Hosted content another dialect wrote arrives as ordinary tool calls
+    // (docs/hosted-tools.md); nothing below sees a hosted block.
+    let lowered = crate::llm::hosted::lower_foreign_hosted_messages(history, "council");
+    let history = lowered.as_deref().unwrap_or(history);
     let mut out: Vec<CouncilMessage> = walk(system, history, objects)?
         .into_iter()
         .map(|m| -> LlmResult<CouncilMessage> { Ok(match m {
@@ -146,7 +150,7 @@ fn assistant(index: usize, content: &MessageContent) -> LlmResult<(Walked, Vec<S
             let mut calls = Vec::new();
             for block in blocks {
                 match block {
-                    ContentBlock::Text { text: t } => join(&mut text, t),
+                    ContentBlock::Text { text: t } | ContentBlock::CitedText { text: t, .. } => join(&mut text, t),
                     ContentBlock::Reasoning { text: r, .. } => join(&mut reasoning, r),
                     ContentBlock::ToolUse { id, name, input, .. } => {
                         if !input.is_object() {
@@ -160,6 +164,9 @@ fn assistant(index: usize, content: &MessageContent) -> LlmResult<(Walked, Vec<S
                         ids.push(id.clone());
                     }
                     ContentBlock::ToolResult { .. } | ContentBlock::Media { .. } => {}
+                    ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => {
+                        unreachable!("messages lowers hosted content first")
+                    }
                 }
             }
             Walked::Assistant { content: Some(text), reasoning: (!reasoning.is_empty()).then_some(reasoning), calls }
@@ -195,6 +202,7 @@ fn user(index: usize, content: &MessageContent, objects: &Objects, calls: &mut V
                 None => push_text(&mut parts, &format!("[media {hash} ({media_type}) omitted: its bytes were not found]")),
             },
             ContentBlock::ToolUse { .. } | ContentBlock::Reasoning { .. } => {}
+            ContentBlock::CitedText { .. } | ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => {}
         }
     }
     if results.len() != calls.len() {

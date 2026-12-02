@@ -44,6 +44,10 @@ pub fn build_request(
     dialect: Dialect,
     backend_label: &str,
 ) -> LlmResult<ChatRequest> {
+    // Hosted content another dialect wrote arrives as ordinary tool calls
+    // (docs/hosted-tools.md); nothing below sees a hosted block.
+    let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, "openai");
+    let (opts, messages) = lowered.as_ref().map_or((opts, messages), |(opts, messages)| (opts, messages.as_slice()));
     let hosted_openai = dialect == Dialect::HostedOpenAi;
     let mut wire: Vec<RequestMessage> = Vec::with_capacity(messages.len() + 1);
 
@@ -293,6 +297,7 @@ fn translate_user(msg: &Message, out: &mut Vec<RequestMessage>) {
                     // A user turn carrying ToolUse / Reasoning is nonsensical
                     // (those are assistant-side); ignore defensively.
                     ContentBlock::ToolUse { .. } | ContentBlock::Reasoning { .. } => {}
+                    ContentBlock::CitedText { .. } | ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => {}
                 }
             }
             if !parts.is_empty() {
@@ -349,7 +354,7 @@ fn translate_assistant(msg: &Message, out: &mut Vec<RequestMessage>, dialect: Di
             let mut tool_calls: Vec<RequestToolCall> = Vec::new();
             for block in blocks {
                 match block {
-                    ContentBlock::Text { text: t } => {
+                    ContentBlock::Text { text: t } | ContentBlock::CitedText { text: t, .. } => {
                         if !text.is_empty() {
                             text.push('\n');
                         }
@@ -381,6 +386,7 @@ fn translate_assistant(msg: &Message, out: &mut Vec<RequestMessage>, dialect: Di
                     // Tool results never appear in an assistant turn.
                     ContentBlock::ToolResult { .. } => {}
                     ContentBlock::Media { .. } => {}
+                    ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => unreachable!("build_request lowers hosted content first"),
                 }
             }
             // Real reasoning rides verbatim, except to hosted OpenAI, which

@@ -443,6 +443,7 @@ mod tests {
             verbosity: None,
             reasoning_summary: None, replay_phase: None,
             tools: Vec::new(),
+            hosted: Vec::new(),
             cache_breakpoints: Vec::new(),
             controls: Vec::new(),
             decide: None,
