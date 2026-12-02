@@ -43,9 +43,14 @@ ships and when.
 - **Request.** `BuildOpts.hosted: Vec<HostedToolSpec>` (name, wire type,
   `max_uses`, domain lists), separate from the client `tools` list, so the
   client tool loop does not change. The Claude builder adds each spec to
-  `tools[]` after the client tools. `Provider::stream` refuses a request
-  offering hosted tools to any provider but the Anthropic dialect, and
-  one-shot prompts clear them.
+  `tools[]` after the client tools; the Responses builder adds `{"type":
+  "web_search"}` (with `filters.allowed_domains`) and asks for
+  `web_search_call.action.sources`. `Provider::stream` refuses a request
+  offering hosted tools to any provider but the Anthropic dialect and
+  `chatgpt`, and one-shot prompts clear them. Each offer in
+  `llm::hosted::offers` names the options its provider honors; Responses
+  has no per-tool `max_uses` and no blocked domains, and `check_offer`
+  refuses them.
 - **Stream.** `StreamEvent::HostedCall { id, name, input, raw }`,
   `StreamEvent::HostedResult { call_id, name, content, is_error, raw }`, and
   `StreamEvent::TextCitations(raw)` inside an open text block. `ToolResult`
@@ -85,7 +90,14 @@ ships and when.
 - **Billing.** Anthropic `usage.server_tool_use` becomes
   `ClaudeUsageExtra::server_tool_use` (`web_search` → count), and
   `record_turn_spend` writes it to `turn_tool_uses`, which `tool_prices` and
-  `kj price set-tool` price. Responses and Gemini counts follow in S3.
+  `kj price set-tool` price. Responses `tool_usage.<tool>.num_requests`
+  lands in `OpenAiCompatUsageExtra::hosted_tool_uses` the same way.
+- **Responses items.** A `web_search_call` item is the call and its answer
+  at once. It decodes to a `HostedCall` carrying the item and a
+  `HostedResult` summarizing the query and sources; the builder replays
+  the item once, from the call, and skips the result. `url_citation`
+  annotations become the text's citations; they are recorded, not
+  replayed, since the API takes plain `output_text`.
 - **`pause_turn`.** Anthropic stops at its server-side loop limit with
   `pause_turn`. The runtime resumes it up to 5 times per turn by sending
   the conversation again with the paused reply last and no new message; a
@@ -116,7 +128,10 @@ ships and when.
   `kj` verbs.
 - **S3.** Anthropic `web_fetch` (`web_fetch_20250910`, done, verified live
   on Haiku 5.5; a fetched page's summary carries its text up to 32 KiB);
-  Responses and Gemini web search; Alibaba search.
+  Responses `web_search` (done, verified live on GPT-6 luna through the
+  platform API with the same body and decoder, replay with `store: false`
+  accepted; a ChatGPT plan sign-in is not tested); Gemini web search;
+  Alibaba search.
 
 ## Open
 

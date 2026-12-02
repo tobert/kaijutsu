@@ -602,7 +602,9 @@ impl UsageExtra {
     pub fn hosted_tool_uses(&self) -> Vec<(&str, u64)> {
         match self {
             Self::Claude(claude) => claude.server_tool_use.iter().map(|(tool, &n)| (tool.as_str(), n)).collect(),
-            Self::OpenAiCompat(_) | Self::Council(_) | Self::Gemini(_) => Vec::new(),
+            Self::OpenAiCompat(compat) => compat.hosted_tool_uses.iter().map(|(tool, &n)| (tool.as_str(), n)).collect(),
+            Self::Gemini(gemini) => gemini.hosted_tool_uses.iter().map(|(tool, &n)| (tool.as_str(), n)).collect(),
+            Self::Council(_) => Vec::new(),
         }
     }
 }
@@ -640,6 +642,10 @@ pub struct OpenAiCompatUsageExtra {
     pub reasoning_tokens: u64,
     #[serde(default)]
     pub prompt_cache_write_tokens: u64,
+    /// Calls each hosted tool made (`web_search`), from the Responses
+    /// `tool_usage`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub hosted_tool_uses: std::collections::BTreeMap<String, u64>,
 }
 
 /// Usage extras for a council v2 server. `kept` prompt tokens came from a
@@ -679,6 +685,9 @@ pub struct GeminiUsageExtra {
     pub thoughts_tokens: u64,
     #[serde(default)]
     pub tool_use_prompt_tokens: u64,
+    /// Searches grounding ran (`web_search`), one per query.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub hosted_tool_uses: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

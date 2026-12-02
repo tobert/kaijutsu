@@ -21,7 +21,7 @@ pub const REASONING_SIGNATURE_PREFIX: &str = "openai-responses:";
 pub fn build_request(opts: &BuildOpts, messages: &[Message], backend_label: &str) -> Value {
     // Hosted content another dialect wrote arrives as ordinary tool calls
     // (docs/hosted-tools.md); nothing below sees a hosted block.
-    let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, "openai-responses");
+    let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, crate::llm::RESPONSES_DIALECT);
     let (opts, messages) = lowered.as_ref().map_or((opts, messages), |(opts, messages)| (opts, messages.as_slice()));
     let turn_start = messages.iter().rposition(opens_a_turn).unwrap_or(0);
     let mut input = Vec::with_capacity(messages.len() + 1);
@@ -69,8 +69,11 @@ pub fn build_request(opts: &BuildOpts, messages: &[Message], backend_label: &str
     if let Some(effort) = &opts.effort {
         body["reasoning"]["effort"] = Value::String(effort.clone());
     }
-    if !opts.tools.is_empty() {
-        let tools: Vec<Value> = opts
+    if opts.hosted.iter().any(|tool| tool.name == "web_search") {
+        body["include"].as_array_mut().expect("include is a list").push(json!("web_search_call.action.sources"));
+    }
+    if !opts.tools.is_empty() || !opts.hosted.is_empty() {
+        let mut tools: Vec<Value> = opts
             .tools
             .iter()
             .map(|t| {
@@ -83,6 +86,13 @@ pub fn build_request(opts: &BuildOpts, messages: &[Message], backend_label: &str
                 })
             })
             .collect();
+        tools.extend(opts.hosted.iter().map(|tool| {
+            let mut entry = json!({ "type": tool.wire_type });
+            if !tool.allowed_domains.is_empty() {
+                entry["filters"] = json!({ "allowed_domains": tool.allowed_domains });
+            }
+            entry
+        }));
         body["tools"] = Value::Array(tools);
         body["tool_choice"] = Value::String("auto".into());
         body["parallel_tool_calls"] = Value::Bool(true);
@@ -265,7 +275,13 @@ fn translate_assistant(msg: &Message, out: &mut Vec<Value>, keep_reasoning: bool
                 }));
             }
             ContentBlock::ToolResult { .. } | ContentBlock::Media { .. } => {}
-            ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => unreachable!("build_request lowers hosted content first"),
+            // Lowering left only this dialect's own: the item is the call
+            // and its answer, so it goes back once, as written.
+            ContentBlock::HostedCall { raw, .. } => {
+                flush(&mut text, out);
+                out.push(raw.block.clone());
+            }
+            ContentBlock::HostedResult { .. } => {}
         }
     }
     flush(&mut text, out);
@@ -278,6 +294,52 @@ mod tests {
 
     fn body(opts: BuildOpts, messages: &[Message]) -> Value {
         build_request(&opts, messages, "test")
+    }
+
+    /// Hosted web search: the request offers it with its domain filter and
+    /// asks for the search sources; a reply this dialect wrote replays its
+    /// `web_search_call` item once, verbatim, then its text; a reply Claude
+    /// wrote reads as an ordinary call and output.
+    ///
+    /// Falsified by a missing tool, filter, or include; an item replayed
+    /// twice, changed, or dropped; or a Claude block reaching the request.
+    #[test]
+    fn hosted_web_search_is_offered_replayed_and_lowered() {
+        use crate::llm::{ProviderRaw, RESPONSES_DIALECT, ANTHROPIC_DIALECT};
+        let mut opts = BuildOpts::new("gpt-6-luna", 4096);
+        opts.hosted = vec![crate::llm::stream::HostedToolSpec {
+            name: "web_search".into(),
+            wire_type: "web_search".into(),
+            max_uses: None,
+            allowed_domains: vec!["rust-lang.org".into()],
+            blocked_domains: Vec::new(),
+        }];
+        let item = json!({ "id": "ws_1", "type": "web_search_call", "status": "completed",
+            "action": { "type": "search", "query": "rust", "sources": [{ "type": "url", "url": "https://rust-lang.org" }] } });
+        let raw = ProviderRaw { dialect: RESPONSES_DIALECT.into(), block: item.clone() };
+        let own = Message::assistant_reply(vec![
+            ContentBlock::HostedCall { id: "ws_1".into(), name: "web_search".into(), input: item["action"].clone(), raw: raw.clone() },
+            ContentBlock::HostedResult { call_id: "ws_1".into(), name: "web_search".into(), content: "searched: rust".into(), is_error: false, raw },
+            ContentBlock::CitedText { text: "Rust 1.100".into(), citations: ProviderRaw { dialect: RESPONSES_DIALECT.into(), block: json!([]) } },
+        ]).unwrap();
+        let claude = Message::assistant_reply(vec![
+            ContentBlock::HostedCall { id: "srvtoolu_1".into(), name: "web_search".into(), input: json!({ "query": "q" }),
+                raw: ProviderRaw { dialect: ANTHROPIC_DIALECT.into(), block: json!({ "type": "server_tool_use" }) } },
+            ContentBlock::HostedResult { call_id: "srvtoolu_1".into(), name: "web_search".into(), content: "A <https://a>".into(), is_error: false,
+                raw: ProviderRaw { dialect: ANTHROPIC_DIALECT.into(), block: json!({ "type": "web_search_tool_result" }) } },
+            ContentBlock::Text { text: "done".into() },
+        ]).unwrap();
+        let b = body(opts, &[Message::user("q"), own, Message::user("again"), claude, Message::user("more")]);
+
+        assert_eq!(b["tools"], json!([{ "type": "web_search", "filters": { "allowed_domains": ["rust-lang.org"] } }]));
+        assert!(b["include"].as_array().unwrap().contains(&json!("web_search_call.action.sources")), "{}", b["include"]);
+        let input = b["input"].as_array().unwrap();
+        assert_eq!(input.iter().filter(|i| **i == item).count(), 1, "{input:#?}");
+        let at = input.iter().position(|i| *i == item).unwrap();
+        assert_eq!(input[at + 1]["content"][0]["text"], "Rust 1.100", "{input:#?}");
+        assert!(input.iter().any(|i| i["type"] == "function_call" && i["call_id"] == "srvtoolu_1"), "{input:#?}");
+        assert!(input.iter().any(|i| i["type"] == "function_call_output" && i["call_id"] == "srvtoolu_1" && i["output"] == "A <https://a>"), "{input:#?}");
+        assert!(!b.to_string().contains("server_tool_use"), "{b}");
     }
 
     /// The plan contract's fixed fields ride on every request, and the system

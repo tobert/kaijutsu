@@ -4298,7 +4298,7 @@ mod usage_log_tests {
             prompt_cache_hit_tokens: 900,
             prompt_cache_miss_tokens: 100,
             reasoning_tokens: 7,
-            prompt_cache_write_tokens: 0,
+            prompt_cache_write_tokens: 0, ..Default::default()
         }));
         assert_eq!(usage_log_suffix(&extra), ", cache_hit=900, cache_miss=100");
     }
@@ -7488,7 +7488,7 @@ mod usage_tests {
                                 prompt_cache_hit_tokens: 80,
                                 prompt_cache_miss_tokens: 20,
                                 reasoning_tokens: 0,
-                                prompt_cache_write_tokens: 0,
+                                prompt_cache_write_tokens: 0, ..Default::default()
                             })),
                         },
                     ]],
@@ -7531,7 +7531,7 @@ mod usage_tests {
                                 prompt_cache_hit_tokens: 80,
                                 prompt_cache_miss_tokens: 20,
                                 reasoning_tokens: 3,
-                                prompt_cache_write_tokens: 0,
+                                prompt_cache_write_tokens: 0, ..Default::default()
                             })),
                         },
                     ]],
@@ -8668,7 +8668,7 @@ mod lifetime_tests {
     async fn a_turn_records_deepseek_input_as_reported() {
         let extra = Some(crate::llm::UsageExtra::OpenAiCompat(crate::llm::OpenAiCompatUsageExtra {
             prompt_cache_hit_tokens: 1000, prompt_cache_miss_tokens: 100, reasoning_tokens: 50,
-            prompt_cache_write_tokens: 0,
+            prompt_cache_write_tokens: 0, ..Default::default()
         }));
         let (kernel, context, turn_id) = run_recorded_turn(vec![call_with("end_turn", 1100, 80, extra)]).await;
         let db = kernel.kernel_db().lock();
@@ -8688,10 +8688,10 @@ mod lifetime_tests {
             ..Default::default() })));
         assert_eq!(claude, crate::RawUsage { input: 10, output: 5, cache_read: 1000, cache_write: 200, cache_write_1h: 150, reasoning: 0 });
         let deepseek = raw_usage(Some(1100), Some(5), &Some(UsageExtra::OpenAiCompat(OpenAiCompatUsageExtra {
-            prompt_cache_hit_tokens: 1000, prompt_cache_miss_tokens: 100, reasoning_tokens: 7, prompt_cache_write_tokens: 0 })));
+            prompt_cache_hit_tokens: 1000, prompt_cache_miss_tokens: 100, reasoning_tokens: 7, prompt_cache_write_tokens: 0, ..Default::default() })));
         assert_eq!(deepseek, crate::RawUsage { input: 1100, output: 5, cache_read: 1000, cache_write: 0, cache_write_1h: 0, reasoning: 7 });
         let alibaba = raw_usage(Some(3019), Some(104), &Some(UsageExtra::OpenAiCompat(OpenAiCompatUsageExtra {
-            prompt_cache_hit_tokens: 1024, prompt_cache_miss_tokens: 1995, reasoning_tokens: 0, prompt_cache_write_tokens: 1500 })));
+            prompt_cache_hit_tokens: 1024, prompt_cache_miss_tokens: 1995, reasoning_tokens: 0, prompt_cache_write_tokens: 1500, ..Default::default() })));
         assert_eq!(alibaba, crate::RawUsage { input: 3019, output: 104, cache_read: 1024, cache_write: 1500, cache_write_1h: 0, reasoning: 0 });
         assert_eq!(raw_usage(None, None, &None), crate::RawUsage::default());
     }

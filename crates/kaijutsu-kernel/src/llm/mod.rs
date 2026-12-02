@@ -12,6 +12,8 @@ pub mod deepseek;
 pub mod endpoint;
 pub mod gemini;
 pub mod hosted;
+#[cfg(test)]
+pub(crate) mod live_support;
 pub(crate) mod hydrate;
 pub mod prefix;
 pub mod media_cache;
@@ -291,6 +293,8 @@ pub struct ProviderRaw {
 
 /// The [`ProviderRaw::dialect`] of the Anthropic Messages API.
 pub const ANTHROPIC_DIALECT: &str = "anthropic";
+/// The dialect of the OpenAI Responses API (`llm/openai/responses/`).
+pub const RESPONSES_DIALECT: &str = "openai-responses";
 
 impl ContentBlock {
     /// Whether this block can carry an assistant reply on its own: text, a
@@ -996,7 +1000,7 @@ impl Provider {
                 opts.controls.len()
             )));
         }
-        if !opts.hosted.is_empty() && !matches!(self, Self::Claude(c) if c.dialect() == claude::Dialect::Anthropic) {
+        if !opts.hosted.is_empty() && !matches!(self, Self::Claude(c) if c.dialect() == claude::Dialect::Anthropic) && !matches!(self, Self::ChatGpt(_)) {
             let names: Vec<&str> = opts.hosted.iter().map(|tool| tool.name.as_str()).collect();
             return Err(LlmError::InvalidRequest(format!(
                 "provider '{}' runs no hosted tools, and this request offers {}; \
@@ -1828,7 +1832,7 @@ mod tests {
                     prompt_cache_hit_tokens: 20,
                     prompt_cache_miss_tokens: 10,
                     reasoning_tokens: 4,
-                    prompt_cache_write_tokens: 0,
+                    prompt_cache_write_tokens: 0, ..Default::default()
                 }))
             );
 

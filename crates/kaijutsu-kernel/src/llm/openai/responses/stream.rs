@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::llm::stream::{OpenAiCompatUsageExtra, SpentUsage, StreamError, StreamErrorKind, StreamEvent, UsageExtra};
 
 use super::build::REASONING_SIGNATURE_PREFIX;
+use crate::llm::{ProviderRaw, RESPONSES_DIALECT};
 
 /// Where ChatGPT plan usage and per-app limits are shown.
 pub const PLAN_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
@@ -38,6 +39,8 @@ pub struct StateMachine {
     summary_index: Option<u64>,
     tool_calls: Vec<ToolCall>,
     usage: Option<Value>,
+    /// The response's `tool_usage`: hosted tool calls, by tool.
+    tool_usage: Option<Value>,
     ended: bool,
     failed: bool,
     /// The backend and model the response comes from, for what the server
@@ -132,6 +135,16 @@ impl StateMachine {
         Some(SpentUsage { input_tokens, output_tokens, extra })
     }
 
+    /// Hosted tool calls by tool, from `tool_usage` (`web_search.num_requests`).
+    fn hosted_tool_uses(&self) -> std::collections::BTreeMap<String, u64> {
+        let Some(tools) = self.tool_usage.as_ref().and_then(Value::as_object) else { return Default::default() };
+        tools
+            .iter()
+            .filter_map(|(tool, usage)| Some((tool.clone(), usage.get("num_requests")?.as_u64()?)))
+            .filter(|(_, n)| *n > 0)
+            .collect()
+    }
+
     fn usage_counts(&self) -> Option<(Option<u64>, Option<u64>, Option<UsageExtra>)> {
         let usage = self.usage.as_ref()?;
         let input = usage.get("input_tokens").and_then(Value::as_u64);
@@ -145,6 +158,7 @@ impl StateMachine {
             prompt_cache_miss_tokens: input.unwrap_or(0).saturating_sub(cached).saturating_sub(written),
             reasoning_tokens: reasoning,
             prompt_cache_write_tokens: written,
+            hosted_tool_uses: self.hosted_tool_uses(),
         });
         Some((input, output, Some(extra)))
     }
@@ -179,12 +193,14 @@ impl StateMachine {
             "response.output_item.done" => self.item_done(event, &mut out),
             "response.completed" => {
                 self.usage = event.pointer("/response/usage").cloned();
+                self.tool_usage = event.pointer("/response/tool_usage").cloned();
                 self.close_open(&mut out);
                 let stop_reason = if self.tool_calls.is_empty() { "completed" } else { "tool_calls" };
                 self.finish(stop_reason, &mut out);
             }
             "response.incomplete" => {
                 self.usage = event.pointer("/response/usage").cloned();
+                self.tool_usage = event.pointer("/response/tool_usage").cloned();
                 self.close_open(&mut out);
                 let reason = event
                     .pointer("/response/incomplete_details/reason")
@@ -204,6 +220,7 @@ impl StateMachine {
             }
             "response.failed" => {
                 self.usage = event.pointer("/response/usage").cloned();
+                self.tool_usage = event.pointer("/response/tool_usage").cloned();
                 self.close_open(&mut out);
                 let error = event.pointer("/response/error").cloned().unwrap_or(Value::Null);
                 out.push(StreamEvent::Error(error_from(&error)));
@@ -248,7 +265,26 @@ impl StateMachine {
                 if let Some(phase) = item.get("phase").and_then(Value::as_str) {
                     self.note_server_phase(phase);
                 }
+                let annotations: Vec<Value> = item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|part| part.get("annotations").and_then(Value::as_array))
+                    .flatten()
+                    .cloned()
+                    .collect();
+                if self.phase == Phase::Text && !annotations.is_empty() {
+                    out.push(StreamEvent::TextCitations(ProviderRaw {
+                        dialect: RESPONSES_DIALECT.into(),
+                        block: Value::Array(annotations),
+                    }));
+                }
                 self.close_open(out)
+            }
+            "web_search_call" => {
+                self.close_open(out);
+                web_search_call(item, out);
             }
             "function_call" => {
                 self.close_open(out);
@@ -259,8 +295,8 @@ impl StateMachine {
                     arguments: field("arguments"),
                 });
             }
-            // A provider-run item (a `web_search_call`) would vanish from the
-            // block log and the next request; see docs/hosted-tools.md.
+            // An item nothing records would vanish from the block log and the
+            // next request; see docs/hosted-tools.md.
             other => out.push(StreamEvent::Error(StreamError::new(
                 StreamErrorKind::Protocol,
                 format!("the response carried a `{other}` output item, which this client cannot record"),
@@ -384,6 +420,31 @@ pub fn with_guidance(code: &str, message: String) -> String {
     }
 }
 
+/// The events for a `web_search_call` item, the call and its answer at
+/// once: a hosted call carrying the item, which the next request replays,
+/// then a result naming the query and each source for people and other
+/// dialects. A call that did not complete is an error result.
+fn web_search_call(item: &Value, out: &mut Vec<StreamEvent>) {
+    let id = item.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+    let action = item.get("action").cloned().unwrap_or_else(|| Value::Object(Default::default()));
+    let raw = ProviderRaw { dialect: RESPONSES_DIALECT.into(), block: item.clone() };
+    let status = item.get("status").and_then(Value::as_str).unwrap_or("unknown");
+    let (content, is_error) = if status == "completed" {
+        let query = action.get("query").and_then(Value::as_str).unwrap_or_default();
+        let mut lines = vec![format!("searched: {query}")];
+        for source in action.get("sources").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(url) = source.get("url").and_then(Value::as_str) {
+                lines.push(format!("<{url}>"));
+            }
+        }
+        (lines.join("\n"), false)
+    } else {
+        (format!("web_search error: the search ended {status}"), true)
+    };
+    out.push(StreamEvent::HostedCall { id: id.clone(), name: "web_search".into(), input: action, raw: raw.clone() });
+    out.push(StreamEvent::HostedResult { call_id: id, name: "web_search".into(), content, is_error, raw });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +470,54 @@ mod tests {
         json!({ "type": "response.completed", "response": { "status": "completed", "usage": usage() } })
     }
 
+
+    /// A `web_search_call` item is the call and its answer at once: it
+    /// decodes to a hosted call carrying the item, then a result whose
+    /// summary names the query and each source. A message's `url_citation`
+    /// annotations ride on its text, and `tool_usage` bills the searches.
+    ///
+    /// Falsified by the item failing the response, the sources missing from
+    /// the summary, the citations dropped, or the count not reaching usage.
+    #[test]
+    fn a_web_search_call_decodes_to_a_hosted_call_and_its_result() {
+        let item = json!({
+            "id": "ws_1", "type": "web_search_call", "status": "completed",
+            "action": { "type": "search", "query": "latest rust", "sources": [
+                { "type": "url", "url": "https://blog.rust-lang.org/a" },
+                { "type": "url", "url": "https://blog.rust-lang.org/b" },
+            ] },
+        });
+        let annotation = json!({ "type": "url_citation", "start_index": 0, "end_index": 4, "title": "A", "url": "https://blog.rust-lang.org/a" });
+        let events = run(vec![
+            json!({ "type": "response.output_item.added", "item": { "id": "ws_1", "type": "web_search_call", "status": "in_progress" } }),
+            json!({ "type": "response.output_item.done", "item": item }),
+            json!({ "type": "response.output_item.added", "item": { "type": "message", "role": "assistant", "content": [] } }),
+            json!({ "type": "response.output_text.delta", "delta": "Rust" }),
+            json!({ "type": "response.output_item.done", "item": { "type": "message", "role": "assistant",
+                "content": [{ "type": "output_text", "text": "Rust", "annotations": [annotation] }] } }),
+            json!({ "type": "response.completed", "response": { "status": "completed", "usage": usage(),
+                "tool_usage": { "web_search": { "num_requests": 1 }, "image_gen": { "total_tokens": 0 } } } }),
+        ]);
+        let call = events.iter().position(|e| matches!(e, StreamEvent::HostedCall { id, name, input, raw }
+            if id == "ws_1" && name == "web_search" && input["query"] == "latest rust" && raw.block == item && raw.dialect == RESPONSES_DIALECT));
+        let result = events.iter().position(|e| matches!(e, StreamEvent::HostedResult { call_id, is_error: false, content, .. }
+            if call_id == "ws_1" && content.contains("latest rust") && content.contains("https://blog.rust-lang.org/b")));
+        let cited = events.iter().position(|e| matches!(e, StreamEvent::TextCitations(raw) if raw.block == json!([annotation])));
+        let text_end = events.iter().position(|e| matches!(e, StreamEvent::TextEnd));
+        assert!(call < result && result.is_some() && cited.is_some() && cited < text_end, "{events:?}");
+        let Some(StreamEvent::Done { extra: Some(extra), .. }) = events.iter().find(|e| matches!(e, StreamEvent::Done { .. })) else { panic!("{events:?}") };
+        assert_eq!(extra.hosted_tool_uses(), vec![("web_search", 1)], "{extra:?}");
+    }
+
+    /// A search the provider could not finish is an error result.
+    #[test]
+    fn a_failed_web_search_call_is_an_error_result() {
+        let events = run(vec![
+            json!({ "type": "response.output_item.done", "item": { "id": "ws_2", "type": "web_search_call", "status": "failed", "action": { "type": "search", "query": "q" } } }),
+            completed(),
+        ]);
+        assert!(events.iter().any(|e| matches!(e, StreamEvent::HostedResult { is_error: true, content, .. } if content.contains("failed"))), "{events:?}");
+    }
     /// A `phase` the server puts on a message item is logged once per
     /// backend, model and value, under `llm.server_phase`, with no message
     /// text. It tells whether the route emits `phase` at all.
@@ -508,7 +617,7 @@ mod tests {
                         prompt_cache_hit_tokens: 60,
                         prompt_cache_miss_tokens: 40,
                         reasoning_tokens: 8,
-                        prompt_cache_write_tokens: 0,
+                        prompt_cache_write_tokens: 0, ..Default::default()
                     })),
                 },
             ]
@@ -594,7 +703,7 @@ mod tests {
     }
 
     /// An output item this decoder cannot record (a provider-run
-    /// `web_search_call`) fails the response as a protocol error naming the
+    /// `image_generation_call`) fails the response as a protocol error naming the
     /// item type, and the tool calls before it do not run.
     ///
     /// Falsified by a `Done` after the item, a non-protocol kind, or a
@@ -603,13 +712,13 @@ mod tests {
     fn an_unrecorded_output_item_fails_the_response() {
         let out = run(vec![
             json!({ "type": "response.output_item.done", "item": { "type": "function_call", "call_id": "c", "name": "n", "arguments": "{}" } }),
-            json!({ "type": "response.output_item.added", "item": { "type": "web_search_call", "id": "ws_1" } }),
-            json!({ "type": "response.output_item.done", "item": { "type": "web_search_call", "id": "ws_1", "status": "completed" } }),
+            json!({ "type": "response.output_item.added", "item": { "type": "image_generation_call", "id": "ig_1" } }),
+            json!({ "type": "response.output_item.done", "item": { "type": "image_generation_call", "id": "ig_1", "status": "completed" } }),
             completed(),
         ]);
         let [StreamEvent::Error(error)] = out.as_slice() else { panic!("{out:?}") };
         assert_eq!(error.kind, StreamErrorKind::Protocol);
-        assert!(error.message.contains("web_search_call"), "{}", error.message);
+        assert!(error.message.contains("image_generation_call"), "{}", error.message);
     }
 
     /// A failure with no error object still says something readable.

@@ -65,6 +65,7 @@ impl StateMachine {
 
     fn usage_extra(&self) -> Option<UsageExtra> {
         Some(UsageExtra::Gemini(GeminiUsageExtra {
+            hosted_tool_uses: Default::default(),
             cached_content_tokens: self.usage.cached_content_token_count.unwrap_or(0),
             thoughts_tokens: self.usage.thoughts_token_count.unwrap_or(0),
             tool_use_prompt_tokens: self.usage.tool_use_prompt_token_count.unwrap_or(0),

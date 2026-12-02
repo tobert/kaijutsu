@@ -11,23 +11,44 @@ use std::collections::HashSet;
 use super::stream::{BuildOpts, CacheTarget, HostedToolSpec};
 use super::{BackendKind, ContentBlock, Message, MessageContent, Role};
 
-/// A hosted tool a backend kind runs, and the versioned wire types it takes.
+/// A hosted tool a backend kind runs, the versioned wire types it takes,
+/// and which of a [`HostedToolSpec`]'s options its provider honors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostedOffer {
     pub name: &'static str,
     pub wire_types: &'static [&'static str],
+    pub max_uses: bool,
+    pub allowed_domains: bool,
+    pub blocked_domains: bool,
+}
+
+impl HostedOffer {
+    const fn every_option(name: &'static str, wire_types: &'static [&'static str]) -> Self {
+        Self { name, wire_types, max_uses: true, allowed_domains: true, blocked_domains: true }
+    }
 }
 
 /// The hosted tools a backend kind runs, in the wire types whose reply
 /// blocks the decoder records. `web_search_20260209` filters results with
 /// code execution, whose blocks the decoder refuses, so it waits for a live
-/// capture (docs/hosted-tools.md, "Open").
+/// capture (docs/hosted-tools.md, "Open"). Responses filters by allowed
+/// domain only and caps calls per response, not per tool.
 pub fn offers(kind: BackendKind) -> &'static [HostedOffer] {
     match kind {
-        BackendKind::Anthropic => &[
-            HostedOffer { name: "web_search", wire_types: &["web_search_20250305"] },
-            HostedOffer { name: "web_fetch", wire_types: &["web_fetch_20250910"] },
-        ],
+        BackendKind::Anthropic => {
+            const ANTHROPIC: &[HostedOffer] = &[
+                HostedOffer::every_option("web_search", &["web_search_20250305"]),
+                HostedOffer::every_option("web_fetch", &["web_fetch_20250910"]),
+            ];
+            ANTHROPIC
+        }
+        BackendKind::ChatGpt => &[HostedOffer {
+            name: "web_search",
+            wire_types: &["web_search"],
+            max_uses: false,
+            allowed_domains: true,
+            blocked_domains: false,
+        }],
         _ => &[],
     }
 }
@@ -48,6 +69,15 @@ pub fn check_offer(kind: BackendKind, backend: &str, tool: &HostedToolSpec) -> R
             offer.wire_types.join(" or "),
             tool.wire_type
         ));
+    }
+    for (option, set, taken) in [
+        ("max_uses", tool.max_uses.is_some(), offer.max_uses),
+        ("allowed domains", !tool.allowed_domains.is_empty(), offer.allowed_domains),
+        ("blocked domains", !tool.blocked_domains.is_empty(), offer.blocked_domains),
+    ] {
+        if set && !taken {
+            return Err(format!("backend {backend} ({}) runs {} without {option}; leave it unset", kind.as_str(), tool.name));
+        }
     }
     Ok(())
 }
@@ -150,6 +180,39 @@ fn lower_reply(blocks: &[ContentBlock], dialect: &str, out: &mut Vec<Message>) {
 
 #[cfg(test)]
 mod tests {
+
+    fn spec(name: &str, wire_type: &str) -> HostedToolSpec {
+        HostedToolSpec { name: name.into(), wire_type: wire_type.into(), max_uses: None, allowed_domains: Vec::new(), blocked_domains: Vec::new() }
+    }
+
+    /// Each backend kind runs its own wire type of `web_search`, and an
+    /// option its provider does not take is refused by name.
+    ///
+    /// Falsified by a kind running another's wire type, or a `max_uses` or
+    /// blocked domain list accepted where the provider has none.
+    #[test]
+    fn each_kind_runs_its_own_search_with_the_options_it_takes() {
+        assert!(check_offer(BackendKind::Anthropic, "a", &spec("web_search", "web_search_20250305")).is_ok());
+        assert!(check_offer(BackendKind::ChatGpt, "c", &spec("web_search", "web_search")).is_ok());
+        assert!(check_offer(BackendKind::ChatGpt, "c", &spec("web_search", "web_search_20250305")).is_err());
+        assert!(check_offer(BackendKind::DeepSeek, "d", &spec("web_search", "web_search")).is_err());
+
+        let mut anthropic = spec("web_search", "web_search_20250305");
+        anthropic.max_uses = Some(2);
+        anthropic.blocked_domains = vec!["example.com".into()];
+        assert!(check_offer(BackendKind::Anthropic, "a", &anthropic).is_ok());
+
+        let mut responses = spec("web_search", "web_search");
+        responses.allowed_domains = vec!["rust-lang.org".into()];
+        assert!(check_offer(BackendKind::ChatGpt, "c", &responses).is_ok());
+        responses.max_uses = Some(2);
+        let refused = check_offer(BackendKind::ChatGpt, "c", &responses).unwrap_err();
+        assert!(refused.contains("max_uses"), "{refused}");
+        let mut blocked = spec("web_search", "web_search");
+        blocked.blocked_domains = vec!["example.com".into()];
+        assert!(check_offer(BackendKind::ChatGpt, "c", &blocked).unwrap_err().contains("blocked"));
+    }
+
     use super::*;
     use crate::llm::stream::CacheTtl;
     use crate::llm::{ANTHROPIC_DIALECT, ProviderRaw};

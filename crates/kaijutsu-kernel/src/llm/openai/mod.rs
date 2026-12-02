@@ -705,7 +705,7 @@ data: [DONE]
                         prompt_cache_hit_tokens: 0,
                         prompt_cache_miss_tokens: 7,
                         reasoning_tokens: 0,
-                        prompt_cache_write_tokens: 0,
+                        prompt_cache_write_tokens: 0, ..Default::default()
                     }))
                 );
             }

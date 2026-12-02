@@ -4,6 +4,8 @@
 //! token refresh and strips the bearer token from all error messages.
 
 pub mod build;
+#[cfg(test)]
+mod live;
 pub mod stream;
 pub mod ws;
 

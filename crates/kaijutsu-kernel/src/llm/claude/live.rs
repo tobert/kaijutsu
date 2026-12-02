@@ -4,27 +4,12 @@
 use std::time::Duration;
 
 use super::Client;
+use crate::llm::live_support::{fold_event, key_from, model_from};
 use crate::llm::stream::{BuildOpts, StreamEvent, UsageExtra};
 use crate::llm::{ContentBlock, Message, ToolDefinition};
 
 /// A live request that outlasts this is a hang, not a slow answer.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// The key in the file named by `var`, or `None` (with a message) when `var`
-/// is unset. A set variable that names an unreadable file fails the test.
-fn key_from(var: &str) -> Option<String> {
-    let Some(path) = std::env::var_os(var).filter(|p| !p.is_empty()) else {
-        eprintln!("skipped: {var} is not set");
-        return None;
-    };
-    let key = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("{var} names {path:?}, which cannot be read: {e}"));
-    Some(key.trim().to_string())
-}
-
-fn model_from(var: &str, default: &str) -> String {
-    std::env::var(var).ok().filter(|m| !m.is_empty()).unwrap_or_else(|| default.to_string())
-}
 
 /// Everything one streamed reply carried.
 #[derive(Debug, Default)]
@@ -248,37 +233,8 @@ async fn collect_reply(client: &Client, opts: BuildOpts, messages: Vec<Message>)
     let mut stream = client.stream(opts, messages).await.expect("the stream opens");
     let mut content: Vec<ContentBlock> = Vec::new();
     while let Some(event) = stream.next_event().await {
-        match event {
-            StreamEvent::ThinkingStart => content.push(ContentBlock::Reasoning { text: String::new(), signature: None }),
-            StreamEvent::ThinkingDelta(t) => match content.last_mut() {
-                Some(ContentBlock::Reasoning { text, .. }) => text.push_str(&t),
-                other => panic!("thinking delta outside thinking: {other:?}"),
-            },
-            StreamEvent::ThinkingEnd { signature } => match content.last_mut() {
-                Some(ContentBlock::Reasoning { signature: open, .. }) => *open = signature,
-                other => panic!("thinking end outside thinking: {other:?}"),
-            },
-            StreamEvent::TextStart => content.push(ContentBlock::Text { text: String::new() }),
-            StreamEvent::TextDelta(t) => match content.last_mut() {
-                Some(ContentBlock::Text { text }) => text.push_str(&t),
-                other => panic!("text delta outside text: {other:?}"),
-            },
-            StreamEvent::TextCitations(citations) => match content.pop() {
-                Some(ContentBlock::Text { text }) => content.push(ContentBlock::CitedText { text, citations }),
-                other => panic!("citations outside text: {other:?}"),
-            },
-            StreamEvent::TextEnd => {}
-            StreamEvent::HostedCall { id, name, input, raw } => content.push(ContentBlock::HostedCall { id, name, input, raw }),
-            StreamEvent::HostedResult { call_id, name, content: summary, is_error, raw } => {
-                println!("hosted {name} result ({}): {summary}", if is_error { "error" } else { "ok" });
-                content.push(ContentBlock::HostedResult { call_id, name, content: summary, is_error, raw });
-            }
-            StreamEvent::Done { stop_reason, extra, .. } => {
-                println!("{content:#?}");
-                return (content, stop_reason, extra);
-            }
-            StreamEvent::Error(e) => panic!("live stream error: {e}"),
-            other => panic!("unexpected event {other:?}"),
+        if let Some((stop, extra)) = fold_event(&mut content, event) {
+            return (content, stop, extra);
         }
     }
     panic!("the stream ended without Done: {content:?}");
