@@ -231,7 +231,7 @@ pub struct ImageSource {
 /// `input_schema`, no `type`) or a hosted tool (`type` and its options).
 #[derive(Debug, Clone, Serialize)]
 pub struct RequestTool {
-    /// A hosted tool's versioned type (`web_search_20260209`).
+    /// A hosted tool's versioned type (`web_search_20250305`).
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     pub name: String,

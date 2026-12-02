@@ -125,3 +125,7 @@ ships and when.
   that is not in the current `tools` list. The cross-provider test in S1
   checks DeepSeek; other servers are unverified.
 - **`web_fetch` domain lists** might come from `context_egress`. Unverified.
+- **`web_search_20260209`** (Opus/Sonnet-class models) filters results by
+  running code execution inside the search, so its replies may carry
+  code-execution blocks the decoder refuses. `offers` lists only
+  `web_search_20250305` until a live capture shows those blocks.

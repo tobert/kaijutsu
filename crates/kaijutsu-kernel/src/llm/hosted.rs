@@ -18,12 +18,13 @@ pub struct HostedOffer {
     pub wire_types: &'static [&'static str],
 }
 
-/// The hosted tools a backend kind runs. The basic `web_search_20250305`
-/// serves every model; `web_search_20260209` adds dynamic filtering on the
-/// models that take it (the API refuses it elsewhere).
+/// The hosted tools a backend kind runs, in the wire types whose reply
+/// blocks the decoder records. `web_search_20260209` filters results with
+/// code execution, whose blocks the decoder refuses, so it waits for a live
+/// capture (docs/hosted-tools.md, "Open").
 pub fn offers(kind: BackendKind) -> &'static [HostedOffer] {
     match kind {
-        BackendKind::Anthropic => &[HostedOffer { name: "web_search", wire_types: &["web_search_20250305", "web_search_20260209"] }],
+        BackendKind::Anthropic => &[HostedOffer { name: "web_search", wire_types: &["web_search_20250305"] }],
         _ => &[],
     }
 }
