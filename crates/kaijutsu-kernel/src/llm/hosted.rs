@@ -8,8 +8,45 @@
 
 use std::collections::HashSet;
 
-use super::stream::{BuildOpts, CacheTarget};
-use super::{ContentBlock, Message, MessageContent, Role};
+use super::stream::{BuildOpts, CacheTarget, HostedToolSpec};
+use super::{BackendKind, ContentBlock, Message, MessageContent, Role};
+
+/// A hosted tool a backend kind runs, and the versioned wire types it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostedOffer {
+    pub name: &'static str,
+    pub wire_types: &'static [&'static str],
+}
+
+/// The hosted tools a backend kind runs. The basic `web_search_20250305`
+/// serves every model; `web_search_20260209` adds dynamic filtering on the
+/// models that take it (the API refuses it elsewhere).
+pub fn offers(kind: BackendKind) -> &'static [HostedOffer] {
+    match kind {
+        BackendKind::Anthropic => &[HostedOffer { name: "web_search", wire_types: &["web_search_20250305", "web_search_20260209"] }],
+        _ => &[],
+    }
+}
+
+/// Whether a backend of `kind`, named `backend`, runs `tool` with its wire
+/// type; the refusal names what it does offer.
+pub fn check_offer(kind: BackendKind, backend: &str, tool: &HostedToolSpec) -> Result<(), String> {
+    let offered = offers(kind);
+    let Some(offer) = offered.iter().find(|offer| offer.name == tool.name) else {
+        let names: Vec<&str> = offered.iter().map(|offer| offer.name).collect();
+        let runs = if names.is_empty() { "no hosted tools".to_string() } else { names.join(", ") };
+        return Err(format!("backend {backend} ({}) does not run the hosted tool {}; it runs {runs}", kind.as_str(), tool.name));
+    };
+    if !offer.wire_types.contains(&tool.wire_type.as_str()) {
+        return Err(format!(
+            "backend {backend} runs {} as {}, not {}",
+            tool.name,
+            offer.wire_types.join(" or "),
+            tool.wire_type
+        ));
+    }
+    Ok(())
+}
 
 /// Whether `block` is hosted content another dialect than `dialect` wrote.
 fn is_foreign(block: &ContentBlock, dialect: &str) -> bool {

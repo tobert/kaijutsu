@@ -407,6 +407,7 @@ pub fn context_model(db: &KernelDb, context_id: ContextId) -> KernelDbResult<Con
                 context_window: non_negative(slot.context_window),
                 tunables: SlotTunables {
                     max_tokens: None,
+                    hosted: db.context_slot_hosted_tools(context_id, MODEL)?,
                     temperature: slot.temperature,
                     top_p: slot.top_p,
                     effort: slot.effort.clone(),
@@ -646,6 +647,7 @@ pub fn resolve_guardian_character(
         model: char_model.model,
         max_tokens: non_negative(max_tokens),
         tunables: SlotTunables {
+            hosted: Vec::new(),
             max_tokens: None,
             temperature,
             top_p,

@@ -67,11 +67,21 @@ ships and when.
   `shell_envelope` do; cited text carries its citations there too. If
   payload size becomes a problem, CAS is the next step, with a resolve step
   that fails loudly on a missing object.
-- **Config.** A `character_model_hosted_tools` child table (tool,
-  `wire_type` such as `web_search_20260209`, `max_uses`, plus a child table
-  for domain lists) and a matching `context_slot_hosted_tools` filled by the
-  slot copy. Each provider module declares the tools and wire types it
-  offers, and the `kj` write path checks against that.
+- **Config.** `character_model_hosted_tools` (name, `wire_type` such as
+  `web_search_20250305`, `max_uses`) with `character_model_hosted_tool_domains`
+  (`allow` or `block`, never both on one tool), and the matching
+  `context_slot_hosted_tools` and `context_slot_hosted_tool_domains`, which
+  never change once written. `llm::hosted::offers` names what each backend
+  kind runs, and `check_offer` refuses anything else at `kj character model
+  hosted set`, at `kj character model set` (a move to a backend that cannot
+  run the character's tools), and when a context copies the model. A fork
+  copies its source's slot tools verbatim. Model resolution reads the
+  `model` slot's tools into `SlotTunables::hosted`, and `apply_tunables`
+  puts them on the request.
+- **Verbs.** `kj character model hosted set '<character>' '<tool>' --type
+  '<wire_type>' [--max-uses N] [--allow-domain H]… [--block-domain H]…` and
+  `kj character model hosted remove '<character>' '<tool>'`; `kj character
+  model show` and `kj character show` list them.
 - **Billing.** Anthropic `usage.server_tool_use` becomes
   `ClaudeUsageExtra::server_tool_use` (`web_search` → count), and
   `record_turn_spend` writes it to `turn_tool_uses`, which `tool_prices` and
@@ -101,8 +111,8 @@ ships and when.
   `web_search`; `pause_turn` resume; billing capture. Unit and runtime tests
   cover the wire shapes as documented; a live Haiku turn that replays the
   hosted blocks on the next request still has to confirm them.
-- **S2.** The character and slot tables, the copy-time refusal, and the `kj`
-  verbs.
+- **S2 (done).** The character and slot tables, the refusals, and the
+  `kj` verbs.
 - **S3.** `web_fetch`; Responses and Gemini web search; Alibaba search.
 
 ## Open

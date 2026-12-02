@@ -174,6 +174,57 @@ pub(super) enum CharacterModelCommand {
         /// The character's name
         character: String,
     },
+    /// Hosted tools the character's model offers: tools the model provider
+    /// runs inside its own reply, such as web search, which the kernel
+    /// records and never runs. A context copies them into its `model` slot
+    /// when it is made, so a change reaches a running context at `kj
+    /// context rotate`
+    #[command(subcommand)]
+    Hosted(HostedToolCommand),
+}
+
+/// `kj character model hosted`: hosted tools on a character's model.
+#[derive(Subcommand, Debug)]
+pub(super) enum HostedToolCommand {
+    /// Offer a hosted tool on the character's model, replacing one of the
+    /// same name.
+    ///
+    /// `kj character model hosted set 'coder' 'web_search' --type 'web_search_20250305' --max-uses 3`
+    ///
+    /// The model's backend must run it: an `anthropic` backend
+    /// runs `web_search` as `web_search_20250305` (every model) or
+    /// `web_search_20260209` (with result filtering, on the models that take
+    /// it). Each call is billed by the provider; `kj price set-tool` prices
+    /// it for `kj context info`
+    Set {
+        /// The character's name
+        character: String,
+        /// The tool's name, which its calls carry, such as `web_search`
+        tool: String,
+        /// The provider's versioned tool type, such as `web_search_20250305`
+        #[arg(long = "type", value_name = "WIRE_TYPE")]
+        wire_type: String,
+        /// The most calls the provider may make for one request, 1 or more.
+        /// Omit to leave it to the provider
+        #[arg(long = "max-uses", value_parser = clap::value_parser!(u32).range(1..))]
+        max_uses: Option<u32>,
+        /// A host the tool may reach (repeat for more). With any, it reaches
+        /// only these. Conflicts with --block-domain
+        #[arg(long = "allow-domain", value_name = "HOST", conflicts_with = "block")]
+        allow: Vec<String>,
+        /// A host the tool may not reach (repeat for more)
+        #[arg(long = "block-domain", value_name = "HOST")]
+        block: Vec<String>,
+    },
+    /// Take a hosted tool off the character's model. Contexts keep the copy
+    /// they made until they are rotated
+    #[command(alias = "rm")]
+    Remove {
+        /// The character's name
+        character: String,
+        /// The tool's name, such as `web_search`
+        tool: String,
+    },
 }
 
 /// Split a `<backend>/<model>` value at the first `/`. Backend names hold no
@@ -374,16 +425,80 @@ impl KjDispatcher {
                     Ok(b) => b.into_iter().map(|b| (b.backend_id, b.name)).collect(),
                     Err(e) => return KjResult::Err(format!("kj character model show: {e}")),
                 };
-                let text = match &model {
+                let hosted = match db.character_hosted_tools(sheet.principal_id) {
+                    Ok(h) => h,
+                    Err(e) => return KjResult::Err(format!("kj character model show: {e}")),
+                };
+                let mut text = match &model {
                     Some(m) => format!("{character}: {}", model_summary(m, &backends)),
                     None => format!(
                         "{character} has no model (`kj character model set {character} BACKEND/MODEL`)"
                     ),
                 };
-                KjResult::ok_with_data(text, model_data(model.as_ref(), &backends))
+                for tool in &hosted {
+                    text.push_str(&format!("\n  hosted {}", hosted_summary(tool)));
+                }
+                let mut data = model_data(model.as_ref(), &backends);
+                if let Some(object) = data.as_object_mut() {
+                    object.insert("hosted".into(), serde_json::to_value(&hosted).expect("hosted tools serialize"));
+                }
+                KjResult::ok_with_data(text, data)
             }
+            CharacterModelCommand::Hosted(cmd) => hosted_tool(&db, cmd),
         }
     }
+}
+
+/// `kj character model hosted set|remove`.
+fn hosted_tool(db: &crate::kernel_db::KernelDb, cmd: HostedToolCommand) -> KjResult {
+    let (verb, character) = match &cmd {
+        HostedToolCommand::Set { character, .. } => ("set", character.clone()),
+        HostedToolCommand::Remove { character, .. } => ("remove", character.clone()),
+    };
+    let sheet = match db.get_character_by_name(&character) {
+        Ok(Some(sheet)) if sheet.retired_at.is_none() => sheet,
+        Ok(Some(_)) => return KjResult::Err(format!("kj character model hosted {verb}: '{character}' is retired")),
+        Ok(None) => return KjResult::Err(format!("kj character model hosted {verb}: character '{character}' not found")),
+        Err(e) => return KjResult::Err(format!("kj character model hosted {verb}: {e}")),
+    };
+    match cmd {
+        HostedToolCommand::Set { tool, wire_type, max_uses, allow, block, .. } => {
+            let spec = crate::llm::stream::HostedToolSpec {
+                name: tool,
+                wire_type,
+                max_uses,
+                allowed_domains: allow,
+                blocked_domains: block,
+            };
+            match db.set_character_hosted_tool(sheet.principal_id, &spec) {
+                Ok(()) => KjResult::ok(format!(
+                    "{character}'s model offers hosted {}; contexts made from now on copy it",
+                    hosted_summary(&spec)
+                )),
+                Err(e) => KjResult::Err(format!("kj character model hosted set: {e}")),
+            }
+        }
+        HostedToolCommand::Remove { tool, .. } => match db.remove_character_hosted_tool(sheet.principal_id, &tool) {
+            Ok(true) => KjResult::ok(format!("{character}'s model no longer offers hosted {tool}; contexts keep their copy")),
+            Ok(false) => KjResult::Err(format!("kj character model hosted remove: {character} has no hosted tool {tool}")),
+            Err(e) => KjResult::Err(format!("kj character model hosted remove: {e}")),
+        },
+    }
+}
+
+/// `name (wire_type) [options]` for a hosted tool.
+pub(super) fn hosted_summary(tool: &crate::llm::stream::HostedToolSpec) -> String {
+    let mut out = format!("{} ({})", tool.name, tool.wire_type);
+    if let Some(max) = tool.max_uses {
+        out.push_str(&format!(" max_uses={max}"));
+    }
+    if !tool.allowed_domains.is_empty() {
+        out.push_str(&format!(" allow={}", tool.allowed_domains.join(",")));
+    }
+    if !tool.blocked_domains.is_empty() {
+        out.push_str(&format!(" block={}", tool.blocked_domains.join(",")));
+    }
+    out
 }
 
 /// Write-time warnings against the values a context would copy: the
@@ -596,7 +711,7 @@ impl Classify for CharacterSlotCommand {
 impl Classify for CharacterModelCommand {
     fn effect(&self) -> Effect {
         match self {
-            Self::Set { .. } | Self::Unset { .. } => Effect::Write,
+            Self::Set { .. } | Self::Unset { .. } | Self::Hosted(_) => Effect::Write,
             Self::Show { .. } => Effect::Read,
         }
     }
@@ -868,6 +983,47 @@ mod tests {
         assert!(d.dispatch(&argv(&["character", "model", "unset", "house"]), &c).await.is_ok());
         let again = d.dispatch(&argv(&["character", "model", "unset", "house"]), &c).await;
         assert!(matches!(&again, KjResult::Err(m) if m.contains("has no model")), "{again:?}");
+    }
+
+    /// `model hosted set` offers a hosted tool the model's backend runs;
+    /// `model show` lists it, structured; moving the model to a backend that
+    /// cannot run it is refused; `remove` takes it off, and a second
+    /// `remove` says there is none.
+    ///
+    /// Falsified by a tool or option not written, a show that omits it, a
+    /// model move that strands it, or a wire type the backend does not take
+    /// accepted.
+    #[tokio::test]
+    async fn model_hosted_set_show_and_remove_round_trip() {
+        let d = seeded().await;
+        let c = test_caller();
+        let run = |args: &'static [&'static str]| {
+            let d = &d;
+            let c = &c;
+            async move { d.dispatch(&argv(args), c).await }
+        };
+        assert!(run(&["character", "model", "set", "house", "anthropic/claude-opus-5", "--max-tokens", "1024"]).await.is_ok());
+        let set = run(&["character", "model", "hosted", "set", "house", "web_search", "--type", "web_search_20260209",
+            "--max-uses", "3", "--allow-domain", "rust-lang.org"]).await;
+        assert!(set.is_ok(), "{}", set.message());
+
+        let shown = run(&["character", "model", "show", "house"]).await;
+        assert!(shown.message().contains("web_search"), "{}", shown.message());
+        let KjResult::Ok { data: Some(v), .. } = &shown else { panic!("{shown:?}") };
+        assert_eq!(v["hosted"], serde_json::json!([{
+            "name": "web_search", "wire_type": "web_search_20260209", "max_uses": 3,
+            "allowed_domains": ["rust-lang.org"], "blocked_domains": [],
+        }]));
+
+        let moved = run(&["character", "model", "set", "house", "deepseek/deepseek-flash"]).await;
+        assert!(matches!(&moved, KjResult::Err(m) if m.contains("web_search") && m.contains("hosted remove")), "{moved:?}");
+
+        let old = run(&["character", "model", "hosted", "set", "house", "web_search", "--type", "web_search_19990101"]).await;
+        assert!(matches!(&old, KjResult::Err(m) if m.contains("web_search_19990101")), "{old:?}");
+
+        assert!(run(&["character", "model", "hosted", "remove", "house", "web_search"]).await.is_ok());
+        let again = run(&["character", "model", "hosted", "remove", "house", "web_search"]).await;
+        assert!(matches!(&again, KjResult::Err(m) if m.contains("no hosted tool web_search")), "{again:?}");
     }
 
     /// `model set --decide` stores the program path beside the other settings,

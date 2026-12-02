@@ -1897,3 +1897,119 @@ fn a_decisions_backend_serves_the_gate_and_never_a_chat_turn() {
     }
     assert!(w.roles(&conv).is_empty(), "the refused write left no slot");
 }
+
+// ── hosted tools ────────────────────────────────────────────────────
+
+fn web_search() -> crate::llm::stream::HostedToolSpec {
+    crate::llm::stream::HostedToolSpec {
+        name: "web_search".into(),
+        wire_type: "web_search_20260209".into(),
+        max_uses: Some(3),
+        allowed_domains: vec!["doc.rust-lang.org".into(), "rust-lang.org".into()],
+        blocked_domains: Vec::new(),
+    }
+}
+
+/// A character model's hosted tools reach its context's `model` slot and
+/// from there the turn's request; the `distill` copy runs one-shot prompts
+/// and gets none.
+///
+/// Falsified by a copy that drops a tool or its options, one that gives
+/// hosted tools to `distill`, or a turn whose request lacks them.
+#[test]
+fn a_character_models_hosted_tools_reach_the_model_slot_and_the_turn() {
+    let w = world();
+    w.house();
+    let who = w.character("searcher");
+    w.give_model(who, w.anthropic, "claude-haiku-5-5", Some(1024));
+    w.db.set_character_hosted_tool(who, &web_search()).unwrap();
+    assert_eq!(w.db.character_hosted_tools(who).unwrap(), vec![web_search()]);
+    let conv = w.ctx("conv", "coder", None, None);
+
+    w.db.write_context_character(conv.context_id, who, None, None).unwrap();
+
+    assert_eq!(w.db.context_slot_hosted_tools(conv.context_id, "model").unwrap(), vec![web_search()]);
+    assert!(w.db.context_slot_hosted_tools(conv.context_id, "distill").unwrap().is_empty());
+    let crate::model_resolution::ContextModelLookup::Model(bound) =
+        crate::model_resolution::context_model(&w.db, conv.context_id).unwrap()
+    else {
+        panic!("the context has a model");
+    };
+    let opts = crate::llm::apply_tunables(crate::llm::BuildOpts::with_output_limit(&bound.model, bound.max_tokens), &bound.tunables);
+    assert_eq!(opts.hosted, vec![web_search()]);
+}
+
+/// A hosted tool the character's backend does not run, or a wire type it
+/// does not offer, is refused when it is set, naming the tool.
+#[test]
+fn a_hosted_tool_the_backend_does_not_run_is_refused() {
+    let w = world();
+    let who = w.character("ds-searcher");
+    w.give_model(who, w.deepseek, "ds-flash", Some(1024));
+    let err = w.db.set_character_hosted_tool(who, &web_search()).unwrap_err().to_string();
+    assert!(err.contains("web_search") && err.contains("deepseek"), "{err}");
+
+    let claude = w.character("old-type");
+    w.give_model(claude, w.anthropic, "claude-haiku-5-5", Some(1024));
+    let mut unknown = web_search();
+    unknown.wire_type = "web_search_19990101".into();
+    let err = w.db.set_character_hosted_tool(claude, &unknown).unwrap_err().to_string();
+    assert!(err.contains("web_search_19990101"), "{err}");
+    assert!(w.db.character_hosted_tools(claude).unwrap().is_empty(), "a refusal writes nothing");
+}
+
+/// Moving a character to a backend that cannot run its hosted tools is
+/// refused; the model it had stays.
+#[test]
+fn a_model_change_to_a_backend_without_its_hosted_tools_is_refused() {
+    let w = world();
+    let who = w.character("mover");
+    w.give_model(who, w.anthropic, "claude-haiku-5-5", Some(1024));
+    w.db.set_character_hosted_tool(who, &web_search()).unwrap();
+    let mut onto_deepseek = w.db.get_character_model(who).unwrap().unwrap();
+    onto_deepseek.backend_id = w.deepseek;
+    onto_deepseek.model = "ds-flash".into();
+    let err = w.db.set_character_model(&onto_deepseek).unwrap_err().to_string();
+    assert!(err.contains("web_search"), "{err}");
+    assert_eq!(w.db.get_character_model(who).unwrap().unwrap().backend_id, w.anthropic);
+}
+
+/// A hosted tool row the write path never checked (the database edited
+/// behind the kernel's back) is refused when a context copies the model.
+#[test]
+fn an_unchecked_hosted_tool_is_refused_when_a_context_is_made() {
+    let w = world();
+    w.house();
+    let who = w.character("edited");
+    w.give_model(who, w.deepseek, "ds-flash", Some(1024));
+    w.exec(
+        "INSERT INTO character_model_hosted_tools (principal_id, name, wire_type) VALUES (?1, 'web_search', 'web_search_20260209')",
+        rusqlite::params![who.as_bytes().to_vec()],
+    );
+    let conv = w.ctx("conv", "coder", None, None);
+    let err = w.db.write_context_character(conv.context_id, who, None, None).unwrap_err().to_string();
+    assert!(err.contains("web_search"), "{err}");
+    assert!(w.slots(&conv).is_empty(), "a refused copy writes no slot");
+}
+
+/// A fork copies the source's hosted tools verbatim; removing one from the
+/// character later changes no context already made.
+#[test]
+fn a_fork_copies_hosted_tools_and_a_removal_moves_no_context() {
+    let w = world();
+    w.house();
+    let who = w.character("forker");
+    w.give_model(who, w.anthropic, "claude-haiku-5-5", Some(1024));
+    w.db.set_character_hosted_tool(who, &web_search()).unwrap();
+    let parent = w.ctx("parent", "coder", None, None);
+    w.db.write_context_character(parent.context_id, who, None, None).unwrap();
+    let child = w.ctx("child", "coder", None, Some(&parent));
+    w.db.copy_context_character(parent.context_id, child.context_id).unwrap();
+
+    assert!(w.db.remove_character_hosted_tool(who, "web_search").unwrap());
+    assert!(!w.db.remove_character_hosted_tool(who, "web_search").unwrap(), "nothing left to remove");
+    assert!(w.db.character_hosted_tools(who).unwrap().is_empty());
+    for ctx in [&parent, &child] {
+        assert_eq!(w.db.context_slot_hosted_tools(ctx.context_id, "model").unwrap(), vec![web_search()], "{}", ctx.label.as_deref().unwrap_or(""));
+    }
+}

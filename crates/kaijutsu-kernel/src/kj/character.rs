@@ -194,6 +194,7 @@ impl KjDispatcher {
                 | CharacterCommand::Retire { .. }
                 | CharacterCommand::Model(super::slot::CharacterModelCommand::Set { .. })
                 | CharacterCommand::Model(super::slot::CharacterModelCommand::Unset { .. })
+                | CharacterCommand::Model(super::slot::CharacterModelCommand::Hosted(_))
                 | CharacterCommand::Slot(super::slot::CharacterSlotCommand::Set { .. })
                 | CharacterCommand::Slot(super::slot::CharacterSlotCommand::Unset { .. })
         );
@@ -945,6 +946,14 @@ impl KjDispatcher {
                     }
                     text.push_str(&format!("\nGuarding:        {}", parts.join("; ")));
                 }
+                let hosted = match db.character_hosted_tools(row.principal_id) {
+                    Ok(h) => h,
+                    Err(e) => return KjResult::Err(format!("kj character show: hosted tools: {e}")),
+                };
+                if !hosted.is_empty() {
+                    let tools: Vec<String> = hosted.iter().map(super::slot::hosted_summary).collect();
+                    text.push_str(&format!("\nHosted tools:    {}", tools.join("; ")));
+                }
                 text.push_str(&format!("\nHandoff:         {}", pointer(row.handoff_ctx)));
                 text.push_str(&format!("\nLive contexts:   {}", if context_names.is_empty() { "-".to_string() } else { context_names.join(", ") }));
                 let notes: Vec<_> = match db.context_character_migration_report() {
@@ -962,6 +971,7 @@ impl KjDispatcher {
                     notes.iter().map(|n| serde_json::json!({ "kind": n.kind, "note": n.note })).collect(),
                 );
                 data["model"] = super::slot::model_data(model.as_ref(), &backends);
+                data["hosted"] = serde_json::to_value(&hosted).expect("hosted tools serialize");
                 data["slots"] = super::slot::slot_data(&slots, &backends);
                 data["contexts"] = serde_json::Value::Array(
                     contexts.iter().map(|c| serde_json::json!({

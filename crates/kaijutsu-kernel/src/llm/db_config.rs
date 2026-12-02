@@ -45,6 +45,7 @@ pub fn load_backends(db: &KernelDb) -> LlmResult<Vec<BackendConfig>> {
                     context_window: m.context_window.and_then(|w| u64::try_from(w).ok()),
                     extra: m.extra,
                     tunables: SlotTunables {
+                        hosted: Vec::new(),
                         max_tokens: m.tunables.max_tokens.and_then(|v| u64::try_from(v).ok()),
                         temperature: m.tunables.temperature,
                         top_p: m.tunables.top_p,

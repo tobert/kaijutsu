@@ -1749,6 +1749,26 @@ mod tests {
         use super::*;
         use kaijutsu_council::test_server::{serve, sse};
 
+        /// A provider that runs no hosted tools refuses a request offering
+        /// one, naming it, before any work.
+        #[tokio::test]
+        async fn a_provider_without_hosted_tools_refuses_a_request_offering_one() {
+            let mut opts = BuildOpts::new("m", 64);
+            opts.hosted = vec![crate::llm::stream::HostedToolSpec {
+                name: "web_search".into(),
+                wire_type: "web_search_20250305".into(),
+                max_uses: None,
+                allowed_domains: Vec::new(),
+                blocked_domains: Vec::new(),
+            }];
+            let provider = Provider::Mock(MockClient::new("unused"));
+            match provider.stream(opts, vec![Message::user("hi")]).await {
+                Err(LlmError::InvalidRequest(why)) => assert!(why.contains("web_search"), "{why}"),
+                Err(other) => panic!("expected InvalidRequest, got {other:?}"),
+                Ok(_) => panic!("the request was sent"),
+            }
+        }
+
         /// An OpenAI-compatible stream: `reasoning`, then `text`, ending in
         /// `finish` (no `finish_reason` chunk when `None`), then usage.
         fn openai_sse(text: &str, finish: Option<&str>) -> String {
