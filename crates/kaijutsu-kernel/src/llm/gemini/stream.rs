@@ -30,6 +30,9 @@ pub struct StateMachine {
     searches: std::collections::HashMap<String, Vec<String>>,
     /// Calls each hosted tool made, for billing.
     hosted_uses: std::collections::BTreeMap<String, u64>,
+    /// The last call no response has answered: a response without a wire
+    /// id answers it.
+    unanswered: Option<String>,
 }
 
 /// The kaijutsu name of a server-side tool type this client records.
@@ -148,6 +151,7 @@ impl StateMachine {
             .collect();
         *self.hosted_uses.entry(name.to_string()).or_default() += queries.len().max(1) as u64;
         self.searches.insert(id.clone(), queries);
+        self.unanswered = Some(id.clone());
         out.push(StreamEvent::HostedCall { id, name: name.into(), input: args, raw: hosted_part("toolCall", call, signature) });
         Ok(())
     }
@@ -157,7 +161,13 @@ impl StateMachine {
     fn hosted_response(&mut self, response: &Value, signature: Option<&str>, out: &mut Vec<StreamEvent>) -> Result<(), StreamError> {
         let name = Self::tool_type(response)?;
         self.close_open(out);
-        let id = response.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let id = match response.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
+            Some(id) => id.to_string(),
+            None => self.unanswered.clone().unwrap_or_default(),
+        };
+        if self.unanswered.as_deref() == Some(id.as_str()) {
+            self.unanswered = None;
+        }
         let Some(queries) = self.searches.get(&id) else {
             return Err(StreamError::new(StreamErrorKind::Protocol, format!("a `toolResponse` answers call `{id}`, which this response did not make")));
         };
@@ -417,6 +427,21 @@ mod tests {
         assert!(call.is_some() && call < result && cited.is_some() && cited < text_end, "{events:?}");
         let Some(StreamEvent::Done { extra: Some(extra), .. }) = events.last() else { panic!("{events:?}") };
         assert_eq!(extra.hosted_tool_uses(), vec![("web_search", 2)], "{extra:?}");
+    }
+
+    /// A call and response without wire ids pair by order: the response
+    /// answers the call it follows, under the id the call was given.
+    ///
+    /// Falsified by the response failing, or answering another id.
+    #[test]
+    fn a_search_without_ids_pairs_by_order() {
+        let mut sm = StateMachine::new();
+        let mut events = sm.step(chunk_event(
+            r#"{"candidates":[{"content":{"role":"model","parts":[{"toolCall":{"toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["q"]}}},{"toolResponse":{"toolType":"GOOGLE_SEARCH_WEB","response":{}}}]}}]}"#,
+        ));
+        events.extend(sm.finish());
+        let call = events.iter().find_map(|e| match e { StreamEvent::HostedCall { id, .. } => Some(id.clone()), _ => None }).expect("a call");
+        assert!(events.iter().any(|e| matches!(e, StreamEvent::HostedResult { call_id, is_error: false, .. } if *call_id == call)), "{events:?}");
     }
 
     /// A part this client does not know fails the response, naming it,

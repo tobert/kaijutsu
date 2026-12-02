@@ -35,7 +35,7 @@ pub(crate) fn fold_event(content: &mut Vec<ContentBlock>, event: StreamEvent) ->
         },
         StreamEvent::TextStart => content.push(ContentBlock::Text { text: String::new() }),
         StreamEvent::TextDelta(t) => match content.last_mut() {
-            Some(ContentBlock::Text { text }) => text.push_str(&t),
+            Some(ContentBlock::Text { text } | ContentBlock::CitedText { text, .. }) => text.push_str(&t),
             other => panic!("text delta outside text: {other:?}"),
         },
         StreamEvent::TextCitations(citations) => match content.pop() {

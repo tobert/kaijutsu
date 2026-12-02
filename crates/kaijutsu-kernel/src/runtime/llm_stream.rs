@@ -3234,6 +3234,9 @@ async fn run_llm_stream(
     // Hosted calls this turn made, by provider id, for their results: a
     // reply paused inside the provider's loop gets its result in the next.
     let mut hosted_calls: std::collections::HashMap<String, kaijutsu_types::BlockId> = std::collections::HashMap::new();
+    // A paused reply, last in `messages` while its continuation streams; the
+    // continuation joins it, so the turn holds one reply as hydration does.
+    let mut paused_reply: Vec<ContentBlock> = Vec::new();
     'agentic: loop {
         if interrupt.cancel.is_cancelled() {
             stop_reason_out = TurnStopReason::Cancelled { immediate: true };
@@ -3631,7 +3634,8 @@ async fn run_llm_stream(
                 StreamEvent::TextDelta(text) => {
                     let block_id = open_content.expect("validated text delta").id();
                     documents.append_text_as(context_id, &block_id, &text, Some(actor_principal))?;
-                    let Some(ContentBlock::Text { text: open }) = assistant_content.last_mut() else {
+                    // Citations may arrive before the block's last text.
+                    let Some(ContentBlock::Text { text: open } | ContentBlock::CitedText { text: open, .. }) = assistant_content.last_mut() else {
                         unreachable!("TextStart opened text")
                     };
                     open.push_str(&text);
@@ -3921,6 +3925,20 @@ async fn run_llm_stream(
             kernel.turns().settle_input(context_id, turn_id, &std::mem::take(&mut carried_input));
         }
 
+        if !paused_reply.is_empty() {
+            match messages.pop() {
+                Some(paused) if paused.role == crate::llm::Role::Assistant => {}
+                other => {
+                    return Err(StreamFailure::Protocol(format!(
+                        "a resumed reply expected its paused reply last in the request, found {other:?}"
+                    )));
+                }
+            }
+            let mut reply = std::mem::take(&mut paused_reply);
+            reply.append(&mut assistant_content);
+            assistant_content = reply;
+        }
+
         // Check if we need to execute tools (presence of tool calls signals `tool_use`).
         if tool_calls.is_empty() {
             // A paused reply resumes when the same request goes again with
@@ -3930,7 +3948,11 @@ async fn run_llm_stream(
                     pause_continuations += 1;
                     tracing::info!(%context_id, continuation = pause_continuations, limit = MAX_PAUSE_CONTINUATIONS,
                         "the provider paused its reply inside a hosted tool; resuming it");
-                    messages.extend(LlmMessage::assistant_reply(std::mem::take(&mut assistant_content)));
+                    paused_reply = std::mem::take(&mut assistant_content);
+                    let Some(reply) = LlmMessage::assistant_reply(paused_reply.clone()) else {
+                        return Err(StreamFailure::Protocol("the provider paused a reply that holds nothing to resume".into()));
+                    };
+                    messages.push(reply);
                     continue 'agentic;
                 }
                 tracing::warn!(%context_id, limit = MAX_PAUSE_CONTINUATIONS,
@@ -6488,6 +6510,96 @@ mod publish_tests {
                 let call = log.iter().find(|b| b.kind == BlockKind::ToolCall && b.tool_kind == Some(TypesToolKind::Hosted))
                     .expect("the call is recorded");
                 assert_eq!(result.tool_call_id, Some(call.id), "the result joins the paused call");
+            })
+            .await;
+    }
+
+    /// Text that keeps streaming after its citations arrived (a provider
+    /// that grounds mid-block) joins the cited text, in the block log and in
+    /// the reply the next request carries.
+    ///
+    /// Falsified by a panic, a lost delta, or the citations dropped.
+    #[tokio::test]
+    async fn text_after_its_citations_joins_the_cited_text() {
+        use crate::llm::{ContentBlock, GEMINI_DIALECT, MessageContent, ProviderRaw, Role as LlmRole, StreamEvent as E};
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let kernel = Arc::new(Kernel::new_ephemeral("late-text").await);
+                let citations = ProviderRaw { dialect: GEMINI_DIALECT.into(), block: serde_json::json!({ "webSearchQueries": ["q"] }) };
+                let reply = vec![
+                    E::TextStart, E::TextDelta("Rust ".into()), E::TextCitations(citations.clone()), E::TextDelta("1.100.".into()), E::TextEnd,
+                    E::ToolUse { id: "call_1".into(), name: "missing_tool".into(), input: serde_json::json!({}), signature: None },
+                    E::Done { stop_reason: Some("tool_use".into()), input_tokens: Some(10), output_tokens: Some(5), extra: None },
+                ];
+                let answer = vec![
+                    E::TextStart, E::TextDelta("Done.".into()), E::TextEnd,
+                    E::Done { stop_reason: Some("end_turn".into()), input_tokens: Some(20), output_tokens: Some(5), extra: None },
+                ];
+                let (mock, sent) = MockClient::new("unused").with_scripted_stream(vec![reply, answer]).recording_sent_messages();
+                let (documents, ctx, _player) =
+                    drive_turn_with(TurnOrigin::Interactive, kernel.clone(), Provider::Mock(mock), |_| {}).await;
+                let sent = sent.lock();
+                let reply = sent[1].iter().find(|m| m.role == LlmRole::Assistant).expect("the reply");
+                let MessageContent::Blocks(blocks) = &reply.content else { panic!("{reply:?}") };
+                assert!(matches!(&blocks[0], ContentBlock::CitedText { text, citations: c } if text == "Rust 1.100." && *c == citations), "{blocks:?}");
+                let log = documents.block_snapshots(ctx).unwrap();
+                assert!(log.iter().any(|b| b.content == "Rust 1.100." && b.provider_payload.is_some()), "{log:?}");
+            })
+            .await;
+    }
+
+    /// A resumed reply is the paused one continued: when the continuation
+    /// calls a client tool, the next request carries one reply holding the
+    /// call, the result, and the tool use, exactly as hydration reads the
+    /// log, and the prefix check sees an extension.
+    ///
+    /// Falsified by the paused reply and its continuation sent as two
+    /// messages, or by live and rehydrated messages differing.
+    #[tokio::test]
+    async fn a_resumed_reply_is_one_message_live_and_hydrated() {
+        use crate::llm::{ANTHROPIC_DIALECT, ProviderRaw, Role as LlmRole, StreamEvent as E};
+        let raw = |block: serde_json::Value| ProviderRaw { dialect: ANTHROPIC_DIALECT.into(), block };
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let kernel = Arc::new(Kernel::new_ephemeral("resumed-reply").await);
+                let paused = vec![
+                    E::HostedCall { id: "srvtoolu_1".into(), name: "web_search".into(), input: serde_json::json!({ "query": "rust" }),
+                        raw: raw(serde_json::json!({ "type": "server_tool_use", "id": "srvtoolu_1" })) },
+                    E::Done { stop_reason: Some("pause_turn".into()), input_tokens: Some(10), output_tokens: Some(5), extra: None },
+                ];
+                let resumed = vec![
+                    E::HostedResult { call_id: "srvtoolu_1".into(), name: "web_search".into(), content: "Rust <https://rust-lang.org>".into(),
+                        is_error: false, raw: raw(serde_json::json!({ "type": "web_search_tool_result", "tool_use_id": "srvtoolu_1" })) },
+                    E::ToolUse { id: "call_1".into(), name: "missing_tool".into(), input: serde_json::json!({}), signature: None },
+                    E::Done { stop_reason: Some("tool_use".into()), input_tokens: Some(20), output_tokens: Some(5), extra: None },
+                ];
+                let answer = vec![
+                    E::TextStart, E::TextDelta("Done.".into()), E::TextEnd,
+                    E::Done { stop_reason: Some("end_turn".into()), input_tokens: Some(30), output_tokens: Some(5), extra: None },
+                ];
+                let (mock, sent) = MockClient::new("unused")
+                    .with_scripted_stream(vec![paused, resumed, answer])
+                    .recording_sent_messages();
+                let (documents, ctx, _player) =
+                    drive_turn_with(TurnOrigin::Interactive, kernel.clone(), Provider::Mock(mock), |_| {}).await;
+
+                let sent = sent.lock();
+                assert_eq!(sent.len(), 3, "{sent:#?}");
+                let request = &sent[2];
+                let replies: Vec<_> = request.iter().filter(|m| m.role == LlmRole::Assistant).collect();
+                assert_eq!(replies.len(), 1, "one reply: {request:#?}");
+
+                let log = documents.block_snapshots(ctx).unwrap();
+                let rehydrated = crate::llm::hydrate_from_blocks(&log);
+                let live = serde_json::to_value(request).unwrap();
+                let replayed = serde_json::to_value(&rehydrated[..request.len()]).unwrap();
+                assert_eq!(live, replayed, "live and rehydrated differ");
+
+                let first = crate::llm::prefix::SentPrefix::of(None, &[], &sent[1]);
+                let next = crate::llm::prefix::SentPrefix::of(None, &[], request);
+                assert_eq!(first.divergence(&next, request), None, "a resumed reply extends the paused request");
             })
             .await;
     }

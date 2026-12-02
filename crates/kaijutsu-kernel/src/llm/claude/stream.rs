@@ -126,6 +126,8 @@ enum BlockState {
         name: String,
         start_input: Option<serde_json::Value>,
         partial_input: String,
+        /// The start block as the API sent it.
+        start: serde_json::Value,
     },
     /// A hosted tool's result, complete at its start.
     HostedResult { raw: serde_json::Value },
@@ -355,13 +357,13 @@ impl StateMachine {
                 );
                 vec![]
             }
-            StartedBlock::ServerToolUse { id, name, input } => {
+            StartedBlock::ServerToolUse { id, name, input, start } => {
                 let start_input = match input {
                     serde_json::Value::Null => None,
                     serde_json::Value::Object(ref map) if map.is_empty() => None,
                     other => Some(other),
                 };
-                self.blocks.insert(index, BlockState::ServerToolUse { id, name, start_input, partial_input: String::new() });
+                self.blocks.insert(index, BlockState::ServerToolUse { id, name, start_input, partial_input: String::new(), start });
                 vec![]
             }
             StartedBlock::HostedResult { raw } => {
@@ -421,7 +423,7 @@ impl StateMachine {
                 StreamEvent::TextCitations(anthropic_raw(serde_json::Value::Array(citations))),
                 StreamEvent::TextEnd,
             ],
-            BlockState::ServerToolUse { id, name, start_input, partial_input } => {
+            BlockState::ServerToolUse { id, name, start_input, partial_input, start } => {
                 // The API already ran this call: an input that does not parse
                 // cannot be recorded or replayed, so the reply fails.
                 let input = if partial_input.is_empty() {
@@ -431,9 +433,15 @@ impl StateMachine {
                 };
                 match input {
                     Ok(input) => {
-                        let raw = anthropic_raw(serde_json::json!({
-                            "type": "server_tool_use", "id": id, "name": name, "input": input,
-                        }));
+                        let mut block = match start {
+                            serde_json::Value::Object(block) => block,
+                            _ => serde_json::Map::new(),
+                        };
+                        block.insert("type".into(), "server_tool_use".into());
+                        block.insert("id".into(), id.clone().into());
+                        block.insert("name".into(), name.clone().into());
+                        block.insert("input".into(), input.clone());
+                        let raw = anthropic_raw(serde_json::Value::Object(block));
                         vec![StreamEvent::HostedCall { id, name, input, raw }]
                     }
                     Err(e) => vec![protocol(format!("the input of hosted call {id} ({name}) did not parse: {e}"))],
@@ -573,7 +581,7 @@ event: content_block_stop
 data: {\"type\":\"content_block_stop\",\"index\":0}
 
 event: content_block_start
-data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_01\",\"name\":\"web_search\",\"input\":{}}}
+data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_01\",\"name\":\"web_search\",\"input\":{},\"caller\":{\"type\":\"direct\"}}}
 
 event: content_block_delta
 data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\": \\\"rust\"}}
@@ -639,7 +647,8 @@ data: {\"type\":\"message_stop\"}
                     id: "srvtoolu_01".into(),
                     name: "web_search".into(),
                     input: serde_json::json!({ "query": "rust lang" }),
-                    raw: raw(serde_json::json!({ "type": "server_tool_use", "id": "srvtoolu_01", "name": "web_search", "input": { "query": "rust lang" } })),
+                    // A field this client does not know is kept: the block replays whole.
+                    raw: raw(serde_json::json!({ "type": "server_tool_use", "id": "srvtoolu_01", "name": "web_search", "input": { "query": "rust lang" }, "caller": { "type": "direct" } })),
                 },
                 StreamEvent::HostedResult {
                     call_id: "srvtoolu_01".into(),

@@ -113,6 +113,10 @@ pub enum StartedBlock {
         name: String,
         #[serde(default)]
         input: serde_json::Value,
+        /// The whole start block, which replays with the streamed input in
+        /// place, so a field this client does not know survives.
+        #[serde(skip_deserializing)]
+        start: serde_json::Value,
     },
     /// A hosted tool's result (one of [`HOSTED_RESULT_BLOCKS`]), complete
     /// at its start: the whole block, kept verbatim for replay.
@@ -351,8 +355,17 @@ fn hosted_result_start(event: &str, data: &str) -> Result<Option<ContentBlockSta
         content_block: serde_json::Value,
     }
     let start: Start = parse_json(event, data)?;
-    let hosted = start.content_block.get("type").and_then(|t| t.as_str()).is_some_and(|t| HOSTED_RESULT_BLOCKS.contains(&t));
-    Ok(hosted.then(|| ContentBlockStartPayload {
+    let kind = start.content_block.get("type").and_then(|t| t.as_str()).unwrap_or_default();
+    if kind == "server_tool_use" {
+        let field = |name: &str| start.content_block.get(name).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let (id, name) = (field("id"), field("name"));
+        let input = start.content_block.get("input").cloned().unwrap_or_default();
+        return Ok(Some(ContentBlockStartPayload {
+            index: start.index,
+            content_block: StartedBlock::ServerToolUse { id, name, input, start: start.content_block },
+        }));
+    }
+    Ok(HOSTED_RESULT_BLOCKS.contains(&kind).then(|| ContentBlockStartPayload {
         index: start.index,
         content_block: StartedBlock::HostedResult { raw: start.content_block },
     }))

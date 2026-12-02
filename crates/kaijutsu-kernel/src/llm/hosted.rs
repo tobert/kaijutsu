@@ -111,11 +111,18 @@ fn is_foreign(block: &ContentBlock, dialect: &str) -> bool {
 pub fn lower_foreign_hosted(opts: &BuildOpts, messages: &[Message], dialect: &str) -> Option<(BuildOpts, Vec<Message>)> {
     let (out, last_of) = lower_messages(messages, dialect)?;
     let mut opts = opts.clone();
-    for target in &mut opts.cache_breakpoints {
-        if let CacheTarget::MessageIndex(index, _) = target {
-            *index = last_of.get(*index).copied().unwrap_or(*index);
+    opts.cache_breakpoints.retain_mut(|target| {
+        let CacheTarget::MessageIndex(index, _) = target else { return true };
+        match last_of.get(*index) {
+            Some(Some(last)) => *index = *last,
+            Some(None) => {
+                tracing::warn!(index = *index, "a cache breakpoint's message lowered to nothing, with nothing before it; dropped");
+                return false;
+            }
+            None => {}
         }
-    }
+        true
+    });
     Some((opts, out))
 }
 
@@ -125,8 +132,8 @@ pub fn lower_foreign_hosted_messages(messages: &[Message], dialect: &str) -> Opt
 }
 
 /// The lowered messages and, for each original, the index of the last
-/// message it became.
-fn lower_messages(messages: &[Message], dialect: &str) -> Option<(Vec<Message>, Vec<usize>)> {
+/// message it became (`None` when it and everything before it became none).
+fn lower_messages(messages: &[Message], dialect: &str) -> Option<(Vec<Message>, Vec<Option<usize>>)> {
     let foreign = |message: &Message| {
         matches!(&message.content, MessageContent::Blocks(blocks) if blocks.iter().any(|b| is_foreign(b, dialect)))
     };
@@ -134,13 +141,13 @@ fn lower_messages(messages: &[Message], dialect: &str) -> Option<(Vec<Message>, 
         return None;
     }
     let mut out: Vec<Message> = Vec::with_capacity(messages.len() + 2);
-    let mut last_of: Vec<usize> = Vec::with_capacity(messages.len());
+    let mut last_of: Vec<Option<usize>> = Vec::with_capacity(messages.len());
     for message in messages {
         match (&message.content, message.role) {
             (MessageContent::Blocks(blocks), Role::Assistant) if foreign(message) => lower_reply(blocks, dialect, &mut out),
             _ => out.push(message.clone()),
         }
-        last_of.push(out.len().saturating_sub(1));
+        last_of.push(out.len().checked_sub(1));
     }
     Some((out, last_of))
 }
@@ -386,5 +393,20 @@ mod tests {
             CacheTarget::MessageIndex(3, CacheTtl::Ephemeral),
             CacheTarget::MessageIndex(4, CacheTtl::Extended),
         ]);
+    }
+
+    /// A breakpoint on a first message that lowered to nothing (a paused
+    /// reply's open call) has nothing to cache and is dropped, not moved
+    /// onto the next message.
+    ///
+    /// Falsified by the breakpoint landing on message 0, which is another.
+    #[test]
+    fn a_breakpoint_on_a_message_that_vanished_is_dropped() {
+        let messages = vec![reply(vec![call("s1")]), Message::user("go on")];
+        let mut opts = BuildOpts::new("m", 1);
+        opts.cache_breakpoints = vec![CacheTarget::MessageIndex(0, CacheTtl::Ephemeral), CacheTarget::MessageIndex(1, CacheTtl::Ephemeral)];
+        let (opts, lowered) = lower_foreign_hosted(&opts, &messages, "deepseek").expect("lowered");
+        assert_eq!(lowered.len(), 1, "{lowered:?}");
+        assert_eq!(opts.cache_breakpoints, [CacheTarget::MessageIndex(0, CacheTtl::Ephemeral)]);
     }
 }
