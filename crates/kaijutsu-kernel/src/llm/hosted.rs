@@ -208,6 +208,46 @@ mod tests {
         assert_eq!(shape(&lowered), ["User[text:find it]", "Assistant[text:Searching.]"]);
     }
 
+    /// DeepSeek takes a Claude search reply as an ordinary call and its
+    /// answer, with thinking on (its V4 reasoning echo applies to the new
+    /// tool-call turn) and no `web_search` tool offered, and answers from
+    /// the result.
+    #[tokio::test]
+    #[ignore = "live: needs KJ_LIVE_DEEPSEEK_KEY_FILE"]
+    async fn live_deepseek_reads_a_claude_search() {
+        let Some(path) = std::env::var_os("KJ_LIVE_DEEPSEEK_KEY_FILE").filter(|p| !p.is_empty()) else {
+            eprintln!("skipped: KJ_LIVE_DEEPSEEK_KEY_FILE is not set");
+            return;
+        };
+        let key = std::fs::read_to_string(&path).expect("the key file reads").trim().to_string();
+        let model = std::env::var("KJ_LIVE_DEEPSEEK_MODEL").ok().filter(|m| !m.is_empty()).unwrap_or_else(|| "deepseek-flash".into());
+        let provider = crate::llm::Provider::DeepSeek(
+            crate::llm::deepseek::Client::new(key).with_request_timeout(std::time::Duration::from_secs(120)),
+        );
+        let messages = vec![
+            Message::user("What is the latest stable Rust release?"),
+            reply(vec![
+                ContentBlock::Text { text: "Searching.".into() },
+                call("srvtoolu_1"),
+                ContentBlock::HostedResult {
+                    call_id: "srvtoolu_1".into(),
+                    name: "web_search".into(),
+                    content: "Announcing Rust 1.99.0 <https://blog.rust-lang.org/2026/11/27/Rust-1.99.0/> (5 days ago)".into(),
+                    is_error: false,
+                    raw: raw(json!({ "type": "web_search_tool_result", "tool_use_id": "srvtoolu_1" })),
+                },
+                ContentBlock::CitedText { text: "Rust 1.99.0 is the latest stable release.".into(), citations: raw(json!([])) },
+            ]),
+            Message::user("Reply with only that version number."),
+        ];
+        let reply = provider
+            .prompt_messages(BuildOpts::new(&model, 1024).with_effort("high"), messages)
+            .await
+            .unwrap_or_else(|e| panic!("DeepSeek refused the lowered history: {e:?}"));
+        println!("{reply:?}");
+        assert!(reply.text.contains("1.99"), "{reply:?}");
+    }
+
     /// A message-index breakpoint moves to the last message its original
     /// became, so it caches the same history.
     #[test]
