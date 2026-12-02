@@ -38,10 +38,15 @@ fn anthropic_raw(block: serde_json::Value) -> crate::llm::ProviderRaw {
     crate::llm::ProviderRaw { dialect: crate::llm::ANTHROPIC_DIALECT.into(), block }
 }
 
+/// The most page text a fetched page's summary carries; the provider's own
+/// block keeps all of it.
+const FETCHED_TEXT_LIMIT: usize = 32 * 1024;
+
 /// The event for a hosted tool's result block: the tool it answers (the
 /// block type less `_tool_result`), a summary people and other dialects can
 /// read, and the block itself. An error result's `content` is an object
-/// with an `error_code`; a search's is a list of results.
+/// with an `error_code`; a search's is a list of results; a fetch's is a
+/// `web_fetch_result` holding the page as a document.
 fn hosted_result(block: serde_json::Value) -> StreamEvent {
     let field = |value: &serde_json::Value, key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let call_id = field(&block, "tool_use_id");
@@ -58,7 +63,22 @@ fn hosted_result(block: serde_json::Value) -> StreamEvent {
                 .collect();
             (lines.join("\n"), false)
         }
-        Some(error) => (format!("{name} error: {}", field(error, "error_code")), true),
+        Some(error) if error.get("error_code").is_some() => (format!("{name} error: {}", field(error, "error_code")), true),
+        Some(page) if field(page, "type") == "web_fetch_result" => {
+            let document = page.get("content").cloned().unwrap_or_default();
+            let source = document.get("source").cloned().unwrap_or_default();
+            let text = if field(&source, "type") == "text" {
+                let data = field(&source, "data");
+                match data.char_indices().nth(FETCHED_TEXT_LIMIT) {
+                    Some((cut, _)) => format!("{}\n[cut: {} of {} bytes shown]", &data[..cut], cut, data.len()),
+                    None => data,
+                }
+            } else {
+                format!("[{} document]", field(&source, "media_type"))
+            };
+            (format!("{} <{}>\n\n{text}", field(&document, "title"), field(page, "url")), false)
+        }
+        Some(other) => (format!("{name} returned content of type {}, which this client does not summarize", field(other, "type")), true),
         None => (format!("{name} returned no content"), true),
     };
     StreamEvent::HostedResult { call_id, name, content, is_error, raw: anthropic_raw(block) }
@@ -656,6 +676,27 @@ data: {\"type\":\"message_stop\"}
         let events = run(payload).await;
         assert!(matches!(&events[1], StreamEvent::HostedResult { is_error: true, content, .. }
             if content == "web_search error: max_uses_exceeded"), "{events:?}");
+    }
+
+    /// A fetched page is a successful result whose summary carries the
+    /// page text, so another dialect can read what was fetched; a fetch the
+    /// API could not make is an error result.
+    ///
+    /// Falsified by a fetched page reported as an error, its text missing
+    /// from the summary, or a failed fetch reported as a success.
+    #[tokio::test]
+    async fn a_web_fetch_result_decodes_with_its_text() {
+        let start = |index: usize, block: &str| format!("event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{index},\"content_block\":{block}}}\n\nevent: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":{index}}}\n\n");
+        let call = start(0, r#"{"type":"server_tool_use","id":"f1","name":"web_fetch","input":{"url":"https://example.com"}}"#);
+        let page = start(1, r#"{"type":"web_fetch_tool_result","tool_use_id":"f1","content":{"type":"web_fetch_result","url":"https://example.com","content":{"type":"document","source":{"type":"text","media_type":"text/plain","data":"Example Domain. This domain is for use in examples."},"title":"Example Domain"},"retrieved_at":"2026-12-02T00:00:00Z"}}"#);
+        let events = run(&format!("{call}{page}")).await;
+        assert!(matches!(&events[1], StreamEvent::HostedResult { name, is_error: false, content, .. }
+            if name == "web_fetch" && content.starts_with("Example Domain <https://example.com>") && content.contains("for use in examples")), "{events:?}");
+
+        let failed = start(1, r#"{"type":"web_fetch_tool_result","tool_use_id":"f1","content":{"type":"web_fetch_tool_result_error","error_code":"url_not_accessible"}}"#);
+        let events = run(&format!("{call}{failed}")).await;
+        assert!(matches!(&events[1], StreamEvent::HostedResult { is_error: true, content, .. }
+            if content == "web_fetch error: url_not_accessible"), "{events:?}");
     }
 
     const TOOL_USE: &str = "\

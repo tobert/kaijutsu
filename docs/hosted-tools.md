@@ -106,14 +106,17 @@ ships and when.
 
 - **S0 (done).** The Responses decoder fails on an output item it cannot
   record instead of skipping it.
-- **S1 (code done, live run pending).** Ordered replies; stream events,
-  content blocks, blocks, hydration, and lowering for Anthropic
-  `web_search`; `pause_turn` resume; billing capture. Unit and runtime tests
-  cover the wire shapes as documented; a live Haiku turn that replays the
-  hosted blocks on the next request still has to confirm them.
+- **S1 (done, verified live).** Ordered replies; stream events, content
+  blocks, blocks, hydration, and lowering for Anthropic `web_search`;
+  `pause_turn` resume; billing capture. Live on Haiku 5.5: the replay with
+  thinking on drops no thinking block, and a deliberately edited replay
+  makes the API report `thinking_dropped`, so the check can fail. DeepSeek
+  Flash answers from a lowered Claude search.
 - **S2 (done).** The character and slot tables, the refusals, and the
   `kj` verbs.
-- **S3.** `web_fetch`; Responses and Gemini web search; Alibaba search.
+- **S3.** Anthropic `web_fetch` (`web_fetch_20250910`, done, verified live
+  on Haiku 5.5; a fetched page's summary carries its text up to 32 KiB);
+  Responses and Gemini web search; Alibaba search.
 
 ## Open
 
