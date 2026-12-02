@@ -213,6 +213,7 @@ impl StateMachine {
                 Some(u.prompt_tokens),
                 Some(u.completion_tokens),
                 Some(UsageExtra::OpenAiCompat(OpenAiCompatUsageExtra {
+                    hosted_tool_uses: Default::default(),
                     prompt_cache_hit_tokens: u.cache_hit_tokens(),
                     prompt_cache_miss_tokens: u.cache_miss_tokens(),
                     reasoning_tokens: u.reasoning_tokens(),
@@ -414,7 +415,7 @@ data: [DONE]
                         prompt_cache_hit_tokens: 8,
                         prompt_cache_miss_tokens: 2,
                         reasoning_tokens: 0,
-                        prompt_cache_write_tokens: 0,
+                        prompt_cache_write_tokens: 0, ..Default::default()
                     })),
                 },
             ]
@@ -475,7 +476,7 @@ data: [DONE]
                     prompt_cache_hit_tokens: 1024,
                     prompt_cache_miss_tokens: 1995,
                     reasoning_tokens: 0,
-                    prompt_cache_write_tokens: 1500,
+                    prompt_cache_write_tokens: 1500, ..Default::default()
                 })),
             })
         );
@@ -494,7 +495,7 @@ data: [DONE]
                     prompt_cache_hit_tokens: 1920,
                     prompt_cache_miss_tokens: 86,
                     reasoning_tokens: 0,
-                    prompt_cache_write_tokens: 0,
+                    prompt_cache_write_tokens: 0, ..Default::default()
                 })),
             })
         );
@@ -522,7 +523,7 @@ data: [DONE]
                         prompt_cache_hit_tokens: 0,
                         prompt_cache_miss_tokens: 0,
                         reasoning_tokens: 6,
-                        prompt_cache_write_tokens: 0,
+                        prompt_cache_write_tokens: 0, ..Default::default()
                     })),
                 },
             ]
@@ -955,7 +956,7 @@ data: [DONE]
                             prompt_cache_hit_tokens: 32,
                             prompt_cache_miss_tokens: 8,
                             reasoning_tokens: 0,
-                            prompt_cache_write_tokens: 0,
+                            prompt_cache_write_tokens: 0, ..Default::default()
                         })),
                         "{finish}"
                     );

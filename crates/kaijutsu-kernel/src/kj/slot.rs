@@ -191,9 +191,12 @@ pub(super) enum HostedToolCommand {
     ///
     /// `kj character model hosted set 'coder' 'web_search' --type 'web_search_20250305' --max-uses 3`
     ///
-    /// The model's backend must run it: an `anthropic` backend
-    /// runs `web_search` as `web_search_20250305`. Each call is billed by
-    /// the provider; `kj price set-tool` prices it for `kj context info`
+    /// The model's backend must run it, with the options its provider
+    /// takes: `anthropic` runs `web_search` as `web_search_20250305` and
+    /// `web_fetch` as `web_fetch_20250910` (every option); `chatgpt` runs
+    /// `web_search` as `web_search` (allowed domains only). Each call is
+    /// billed by the provider; `kj price set-tool` prices it for `kj context
+    /// info`
     Set {
         /// The character's name
         character: String,
