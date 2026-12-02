@@ -60,7 +60,7 @@ use crate::vfs::VfsOps;
         With one path, diffs the bytes on disk against the kernel document that \
         owns that path's text — the recovery view: what have edits changed that \
         the backing store has not seen? With two paths, diffs both documents. \
-        With --from, diffs a point in the document's journalled history \
+        With --from, diffs a point in the document's journaled history \
         (the `.data` payload of any `kj diff` reports the available seq range).\n\
         \n\
         Output is a typed diff block: the conversation renders it, and models \

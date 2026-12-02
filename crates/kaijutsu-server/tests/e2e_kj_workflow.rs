@@ -691,23 +691,23 @@ fn test_rpc_created_context_runs_rc_create() {
         // the same path the GUI app and MCP facade take. Its rc create
         // lifecycle (`/config/rc/coder/create/S00-stance.kai`) emits the coder
         // stance as a System/Text block via `kj block create`.
-        let ctx = create_context_with_rc_dir(&kernel, "rc-coder", "coder")
+        let ctx = create_context_with_rc_dir(&kernel, "rc-kohai", "kohai")
             .await
             .expect("create_context_with_rc_dir");
         let _ = kernel.join_context(ctx, "test").await.unwrap();
 
-        let coder_stance = kaijutsu_kernel::seed_scripts::seed_body("/config/rc/coder/create/S00-stance.md")
-            .expect("coder stance seed")
+        let kohai_stance = kaijutsu_kernel::seed_scripts::seed_body("/config/rc/kohai/create/S00-stance.md")
+            .expect("kohai stance seed")
             .trim();
         let blocks = get_all_blocks(&kernel, ctx).await;
         let has_stance = blocks.iter().any(|b| {
             b.role == Role::System
                 && b.kind == BlockKind::Text
-                && b.content.contains(coder_stance)
+                && b.content.contains(kohai_stance)
         });
         assert!(
             has_stance,
-            "expected coder stance block from rc create lifecycle on an \
+            "expected kohai stance block from rc create lifecycle on an \
              RPC-created context; got {} blocks: {:#?}",
             blocks.len(),
             blocks
@@ -739,8 +739,8 @@ fn test_rpc_created_assistant_context_runs_its_stance() {
         let assistant_stance = kaijutsu_kernel::seed_scripts::seed_body("/config/rc/assistant/create/S00-stance.md")
             .expect("assistant stance seed")
             .trim();
-        let coder_stance = kaijutsu_kernel::seed_scripts::seed_body("/config/rc/coder/create/S00-stance.md")
-            .expect("coder stance seed")
+        let kohai_stance = kaijutsu_kernel::seed_scripts::seed_body("/config/rc/kohai/create/S00-stance.md")
+            .expect("kohai stance seed")
             .trim();
         let blocks = get_all_blocks(&kernel, ctx).await;
         let has_stance = blocks.iter().any(|b| {
@@ -756,12 +756,9 @@ fn test_rpc_created_assistant_context_runs_its_stance() {
             blocks
         );
 
-        // The coder stance must not leak into a different bucket — the same
-        // negative the default-context test makes, in the direction a
-        // copy-pasted bucket would actually break.
         assert!(
-            !blocks.iter().any(|b| b.content.contains(coder_stance)),
-            "assistant context must not get the coder stance"
+            !blocks.iter().any(|b| b.content.contains(kohai_stance)),
+            "assistant context must not get the kohai stance"
         );
     });
 }
@@ -778,13 +775,13 @@ fn test_rpc_plain_context_does_not_get_the_coder_stance() {
         let ctx = create_context(&kernel, "plain").await.unwrap();
         let _ = kernel.join_context(ctx, "test").await.unwrap();
 
-        let coder_stance = kaijutsu_kernel::seed_scripts::seed_body("/config/rc/coder/create/S00-stance.md")
-            .expect("coder stance seed")
+        let kohai_stance = kaijutsu_kernel::seed_scripts::seed_body("/config/rc/kohai/create/S00-stance.md")
+            .expect("kohai stance seed")
             .trim();
         let blocks = get_all_blocks(&kernel, ctx).await;
         assert!(
-            !blocks.iter().any(|b| b.content.contains(coder_stance)),
-            "a banto-performed context must not get the coder stance; got {} blocks: {:#?}",
+            !blocks.iter().any(|b| b.content.contains(kohai_stance)),
+            "a banto-performed context must not get the kohai stance; got {} blocks: {:#?}",
             blocks.len(),
             blocks
         );
@@ -804,7 +801,7 @@ fn test_coder_stance_is_the_same_for_every_model() {
         let addr = start_server_with_mock_llm_model(model).await;
         let client = connect_client(addr).await;
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
-        let ctx = create_context_with_rc_dir(&kernel, "rc-coder-stance", "coder")
+        let ctx = create_context_with_rc_dir(&kernel, "rc-kohai-stance", "kohai")
             .await
             .expect("create_context_with_rc_dir");
         let _ = kernel.join_context(ctx, "test").await.unwrap();
@@ -813,13 +810,13 @@ fn test_coder_stance_is_the_same_for_every_model() {
             !blocks.iter().any(|b| b.kind == BlockKind::Trace && b.content.contains("tier")),
             "no stance tier is chosen for {model}: {blocks:#?}"
         );
-        let coder_stance = kaijutsu_kernel::seed_scripts::seed_body("/config/rc/coder/create/S00-stance.md")
-            .expect("coder stance seed")
+        let kohai_stance = kaijutsu_kernel::seed_scripts::seed_body("/config/rc/kohai/create/S00-stance.md")
+            .expect("kohai stance seed")
             .trim();
         blocks
             .into_iter()
-            .find(|b| b.role == Role::System && b.kind == BlockKind::Text && b.content.contains(coder_stance))
-            .unwrap_or_else(|| panic!("no coder stance for {model}"))
+            .find(|b| b.role == Role::System && b.kind == BlockKind::Text && b.content.contains(kohai_stance))
+            .unwrap_or_else(|| panic!("no kohai stance for {model}"))
             .content
     };
     run_local(move || async move {

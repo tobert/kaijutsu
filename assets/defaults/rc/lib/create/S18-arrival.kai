@@ -26,7 +26,9 @@ info="$(kj context info --json)"
 rc=$?
 set -e
 if test "$rc" -ne 0; then
-  kj block create --role system --kind notification --content "Arrival card unavailable: kj context info failed. Run 'kj context info' yourself." || true
+  kj block create --role system --kind notification --content "<arrival>
+Arrival card unavailable: `kj context info` failed. Run `kj context info` yourself.
+</arrival>" || true
   echo "arrival: context info failed"
   exit 0
 fi
@@ -38,76 +40,79 @@ reviewer="$(jq -n -r --argjson i "$info" '$i | .reviewer_name // empty' || true)
 senpai_label="$(jq -n -r --argjson i "$info" '$i | .senpai | if . == null then empty else (.label // (.context[0:8]) // "") end' || true)"
 senpai_character="$(jq -n -r --argjson i "$info" '$i | .senpai | if . == null then empty else (.character // "") end' || true)"
 
+out="<arrival>"
 if test -n "$character"; then
-  out="=== You are '$label' ($character) ==="
+  out="$out
+context: '$label' ($character)"
 else
-  out="=== You are '$label' ==="
+  out="$out
+context: '$label'"
 fi
 
 if test -n "$senpai_label"; then
-  line="You answer to '$senpai_label'"
+  line="senpai: '$senpai_label'"
   if test -n "$senpai_character"; then
     line="$line ($senpai_character)"
   fi
 else
-  line="You answer to no senpai context; this is a root context"
+  line="senpai: none (root context)"
 fi
 if test -n "$reviewer"; then
-  line="$line. $reviewer reviews your asks."
+  line="$line; reviewer: $reviewer"
 else
-  line="$line. No one is set to review your asks; ask the person."
+  line="$line; reviewer: none (ask the person)"
 fi
 out="$out
 $line"
 
-# A rotation names its predecessor, like a colleague handing over the desk: a
-# label in full, an id in its short form.
 prev="$(jq -n -r --argjson i "$info" '$i | (.env.ROTATED_FROM // empty) | if test("^[0-9a-f]{32}$") then .[0:8] else . end' || true)"
 if test -n "$prev"; then
   out="$out
-You are taking over from '$prev'."
+rotated_from: '$prev'"
 fi
 
 if test -n "$cwd"; then
   out="$out
-You are working in $cwd."
+cwd: $cwd"
 else
   out="$out
-You have no working directory, so your shell starts where the kernel runs."
+cwd: none (no working directory; shell starts where the kernel runs)"
 fi
 
-# Asks wait kernel-wide, not per reviewer; count the pending ones and say so.
-asks="unknown"
-set +e
-raw_asks="$(kj ledger list --json)"
-rc=$?
-set -e
-if test "$rc" -eq 0; then
-  asks="$(jq -n -r --arg a "$raw_asks" '$a | fromjson? | if type == "array" then length else "unknown" end' || true)"
-fi
-case "$asks" in
-  0) asks_text="no asks" ;;
-  1) asks_text="1 ask" ;;
-  unknown|"") asks_text="asks unknown (run 'kj ledger list')" ;;
-  *) asks_text="$asks asks" ;;
-esac
+# Only contexts with coordination/admin roles (not kohai) need ask & worker counts.
+if test "${KJ_RC_DIR:-}" != "kohai"; then
+  asks="unknown"
+  set +e
+  raw_asks="$(kj ledger list --json)"
+  rc=$?
+  set -e
+  if test "$rc" -eq 0; then
+    asks="$(jq -n -r --arg a "$raw_asks" '$a | fromjson? | if type == "array" then length else "unknown" end' || true)"
+  fi
+  case "$asks" in
+    0) asks_text="no asks" ;;
+    1) asks_text="1 ask" ;;
+    unknown|"") asks_text="asks unknown (run `kj ledger list`)" ;;
+    *) asks_text="$asks asks" ;;
+  esac
 
-workers="unknown"
-set +e
-raw_workers="$(kj context list --senpai . --json)"
-rc=$?
-set -e
-if test "$rc" -eq 0; then
-  workers="$(jq -n -r --arg a "$raw_workers" '$a | fromjson? | if type == "array" then length else "unknown" end' || true)"
+  workers="unknown"
+  set +e
+  raw_workers="$(kj context list --senpai . --json)"
+  rc=$?
+  set -e
+  if test "$rc" -eq 0; then
+    workers="$(jq -n -r --arg a "$raw_workers" '$a | fromjson? | if type == "array" then length else "unknown" end' || true)"
+  fi
+  case "$workers" in
+    0) workers_text="no workers" ;;
+    1) workers_text="1 worker" ;;
+    unknown|"") workers_text="workers unknown (run `kj context list --senpai .`)" ;;
+    *) workers_text="$workers workers" ;;
+  esac
+  out="$out
+pending_asks: $asks_text; workers: $workers_text"
 fi
-case "$workers" in
-  0) workers_text="no workers" ;;
-  1) workers_text="1 worker" ;;
-  unknown|"") workers_text="workers unknown (run 'kj context list --senpai .')" ;;
-  *) workers_text="$workers workers" ;;
-esac
-out="$out
-Asks pending on this kernel: $asks_text. Workers answering to you: $workers_text."
 
 # Named routes, from the optional companion file.
 routes=""
@@ -125,7 +130,7 @@ if test -n "$routes"; then
     roster="$(jq -n -c --arg a "$raw_roster" '$a | fromjson? | if type == "array" then . else [] end' || true)"
   fi
   out="$out
-Where to send what you cannot do:"
+routes:"
   for i in 0 1 2 3 4 5 6 7; do
     what="$(jq -n -r --arg r "$routes" --argjson i "$i" '$r | split("\n") | map(select(contains(": "))) | .[$i] // "" | split(": ")[0] // "" | .[0:80]' || true)"
     target="$(jq -n -r --arg r "$routes" --argjson i "$i" '$r | split("\n") | map(select(contains(": "))) | .[$i] // "" | split(": ")[1:] | join(": ") | gsub("^ +| +$"; "") | .[0:80]' || true)"
@@ -147,10 +152,10 @@ Where to send what you cannot do:"
       fi
       if test -n "$tid"; then
         out="$out
-  $what: $target (live, $tid)"
+  $what: '$target' (live, $tid)"
       else
         out="$out
-  $what: $target (live)"
+  $what: '$target' (live)"
       fi
     else
       out="$out
@@ -159,6 +164,8 @@ Where to send what you cannot do:"
   done
 fi
 
+out="$out
+</arrival>"
 kj block create --role system --kind notification --content "$out" || true
 echo "arrival: card written for $label"
 exit 0

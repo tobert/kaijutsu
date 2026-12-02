@@ -64,8 +64,8 @@ enum BackendCommand {
         /// which serves chat turns, gate decisions and embeddings. gemini is
         /// Google's native Gemini API; its key defaults to GEMINI_API_KEY.
         /// decisions is a hosted Decisions API, which answers gate decisions
-        /// with probabilities and runs no chat turn; name it in a character's
-        /// `gate` slot.
+        /// with probabilities and runs no chat turn; bind a guardian character
+        /// on it with `kj character set '<name>' --guardian '<guardian>'`.
         #[arg(long)]
         kind: String,
         /// Endpoint URL. REQUIRED for --kind openai (it says WHICH

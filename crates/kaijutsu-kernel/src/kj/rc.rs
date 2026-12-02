@@ -66,8 +66,8 @@ enum RcCommand {
         path: String,
     },
     /// Mark the active rc script as conditionally skipped (`[ skip ]`).
-    /// Only valid inside an rc lifecycle script (`rc_depth > 0`); exiting
-    /// with code 77 also marks a script skipped.
+    /// Only valid inside an rc lifecycle script; exiting with code 77 also
+    /// marks a script skipped.
     Skip {
         /// Optional reason why the script skipped its work
         reason: Option<String>,
@@ -715,11 +715,11 @@ mod tests {
         use crate::kj::test_helpers::*;
         let d = test_dispatcher_rc().await;
         let caller = test_caller();
-        let path = "/config/rc/coder/create/S00-stance.md";
+        let path = "/config/rc/kohai/create/S00-stance.md";
         let shown = d.dispatch(&["rc", "show", path].map(String::from), &caller).await;
         assert!(shown.is_ok(), "{}", shown.message());
         assert!(shown.message().contains("kind:       data"));
-        let listed = d.dispatch(&["rc", "list", "--dir", "coder"].map(String::from), &caller).await;
+        let listed = d.dispatch(&["rc", "list", "--dir", "kohai"].map(String::from), &caller).await;
         assert!(listed.is_ok(), "{}", listed.message());
         assert!(listed.message().contains(&format!("{path} [in-sync] [data]")));
         assert!(matches!(parse_rc_entry(path).unwrap(), RcEntry::Data(_)));
@@ -1200,13 +1200,13 @@ mod tests {
 
         let result = d
             .dispatch(
-                &[s("rc"), s("list"), s("--dir"), s("coder"), s("--verb"), s("create")],
+                &[s("rc"), s("list"), s("--dir"), s("kohai"), s("--verb"), s("create")],
                 &c,
             )
             .await;
         match result {
             KjResult::Ok { message, .. } => assert!(
-                message.contains("/config/rc/coder/create/S00-stance.kai [in-sync]"),
+                message.contains("/config/rc/kohai/create/S00-stance.kai [in-sync]"),
                 "expected in-sync marker: {message}"
             ),
             other => panic!("expected Ok, got {other:?}"),
@@ -1230,19 +1230,19 @@ mod tests {
         let c = test_caller();
         let s = |v: &str| v.to_string();
 
-        d.write_rc_file("/config/rc/coder/create/S00-stance.kai", "# user override")
+        d.write_rc_file("/config/rc/kohai/create/S00-stance.kai", "# user override")
             .await
             .expect("writing an rc script is an ordinary file write");
 
         let result = d
             .dispatch(
-                &[s("rc"), s("list"), s("--dir"), s("coder"), s("--verb"), s("create")],
+                &[s("rc"), s("list"), s("--dir"), s("kohai"), s("--verb"), s("create")],
                 &c,
             )
             .await;
         match result {
             KjResult::Ok { message, .. } => assert!(
-                message.contains("/config/rc/coder/create/S00-stance.kai [differs from seed]"),
+                message.contains("/config/rc/kohai/create/S00-stance.kai [differs from seed]"),
                 "expected differs marker: {message}"
             ),
             other => panic!("expected Ok, got {other:?}"),
@@ -1372,14 +1372,14 @@ mod tests {
 
         let result = d
             .dispatch(
-                &[s("rc"), s("list"), s("--dir"), s("coder"), s("--verb"), s("create")],
+                &[s("rc"), s("list"), s("--dir"), s("kohai"), s("--verb"), s("create")],
                 &c,
             )
             .await;
         match result {
             KjResult::Ok { message, .. } => assert!(
                 message.contains(
-                    "/config/rc/coder/create/S20-cache.kai → ../../lib/create/S20-cache.kai [in-sync]"
+                    "/config/rc/kohai/create/S20-cache.kai → ../../lib/create/S20-cache.kai [in-sync]"
                 ),
                 "expected in-sync symlink marker: {message}"
             ),
@@ -1405,7 +1405,7 @@ mod tests {
         // `unlink_removes_the_link_not_its_target` in `vfs/backends/local.rs`).
         let removed = d
             .dispatch(
-                &[s("rc"), s("rm"), s("/config/rc/coder/create/S20-cache.kai")],
+                &[s("rc"), s("rm"), s("/config/rc/kohai/create/S20-cache.kai")],
                 &c,
             )
             .await;
@@ -1418,7 +1418,7 @@ mod tests {
             &[
                 s("rc"),
                 s("add"),
-                s("/config/rc/coder/create/S20-cache.kai"),
+                s("/config/rc/kohai/create/S20-cache.kai"),
                 s("--content"),
                 s("# diverged, no longer a link"),
             ],
@@ -1428,18 +1428,18 @@ mod tests {
 
         let result = d
             .dispatch(
-                &[s("rc"), s("list"), s("--dir"), s("coder"), s("--verb"), s("create")],
+                &[s("rc"), s("list"), s("--dir"), s("kohai"), s("--verb"), s("create")],
                 &c,
             )
             .await;
         match result {
             KjResult::Ok { message, .. } => {
                 assert!(
-                    message.contains("/config/rc/coder/create/S20-cache.kai [differs from seed]"),
+                    message.contains("/config/rc/kohai/create/S20-cache.kai [differs from seed]"),
                     "expected differs marker: {message}"
                 );
                 assert!(
-                    !message.contains("/config/rc/coder/create/S20-cache.kai →"),
+                    !message.contains("/config/rc/kohai/create/S20-cache.kai →"),
                     "should no longer show a symlink annotation: {message}"
                 );
             }
@@ -1462,13 +1462,13 @@ mod tests {
         let d = test_dispatcher_rc().await;
         let c = test_caller();
         let s = |v: &str| v.to_string();
-        let path = "/config/rc/coder/create/S00-stance.kai";
+        let path = "/config/rc/kohai/create/S00-stance.kai";
 
         d.dispatch(&[s("rc"), s("rm"), s(path)], &c).await;
 
         let result = d
             .dispatch(
-                &[s("rc"), s("list"), s("--dir"), s("coder"), s("--verb"), s("create")],
+                &[s("rc"), s("list"), s("--dir"), s("kohai"), s("--verb"), s("create")],
                 &c,
             )
             .await;
@@ -1511,7 +1511,7 @@ mod tests {
         let c = test_caller();
         let s = |v: &str| v.to_string();
         let target = "/config/rc/lib/create/S20-cache.kai";
-        let link = "/config/rc/coder/create/S20-cache.kai";
+        let link = "/config/rc/kohai/create/S20-cache.kai";
         // The listing shows the real on-disk symlink target, which
         // `reseed_rc_files` writes host-relative — not the absolute
         // `target` path above (used below for the `rc rm` VFS call).
@@ -1520,7 +1520,7 @@ mod tests {
         // Precondition: the link is a real seed symlink onto the shared target.
         let before = d
             .dispatch(
-                &[s("rc"), s("list"), s("--dir"), s("coder"), s("--verb"), s("create")],
+                &[s("rc"), s("list"), s("--dir"), s("kohai"), s("--verb"), s("create")],
                 &c,
             )
             .await;
@@ -1544,7 +1544,7 @@ mod tests {
         // ...and the listing says so instead of calling it healthy.
         let after = d
             .dispatch(
-                &[s("rc"), s("list"), s("--dir"), s("coder"), s("--verb"), s("create")],
+                &[s("rc"), s("list"), s("--dir"), s("kohai"), s("--verb"), s("create")],
                 &c,
             )
             .await;

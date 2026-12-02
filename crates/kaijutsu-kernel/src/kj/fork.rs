@@ -1463,7 +1463,7 @@ mod tests {
         assert_eq!(
             slim.model_content.as_deref(),
             Some(format!(
-                "[dropped: 20000 bytes of output; read with: kj block read {}]\n[cwd now /src]",
+                "[dropped: 20000 bytes of output; read with: kj block read '{}']\n[cwd now /src]",
                 big_result.to_key()
             ).as_str()),
             "the shell result keeps its fact lines"
@@ -1576,7 +1576,7 @@ mod tests {
         };
         assert_eq!(
             read(shot),
-            format!("[dropped: 5000 bytes; read with: kj block read {}]", shot.to_key())
+            format!("[dropped: 5000 bytes; read with: kj block read '{}']", shot.to_key())
         );
         assert_eq!(read(shell), big, "another tool's result stays whole");
 

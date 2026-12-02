@@ -44,7 +44,7 @@ case "$last" in
     block="$(echo "$line" | cut -d' ' -f1)"
     report=""
     case "$block" in
-      *"#"*) report="$(kj block read -c "$last" "$block" --range 0:60 || true)" ;;
+      *"#"*) report="$(kj block read -c "$last" "$block" --range '1:60' || true)" ;;
     esac
     case "$report" in
       *"FINDING:"*)

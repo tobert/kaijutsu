@@ -6667,7 +6667,6 @@ fn kj_command_catalog() -> Vec<KjCatalogEntry> {
         KjCatalogEntry { name: "context-current", description: "Show the current context", input_hint: "", argv_prefix: &["context", "current"] },
         KjCatalogEntry { name: "context-log", description: "Show context history", input_hint: "[context]", argv_prefix: &["context", "log"] },
         KjCatalogEntry { name: "context-prompt", description: "Show the hydrated context prompt", input_hint: "[context]", argv_prefix: &["context", "prompt"] },
-        KjCatalogEntry { name: "model", description: "Show effective model information", input_hint: "[--context <context>]", argv_prefix: &["model"] },
         KjCatalogEntry { name: "models", description: "List available models", input_hint: "", argv_prefix: &["models"] },
     ]
 }
@@ -6699,7 +6698,7 @@ mod kj_rpc_tests {
         let names: Vec<_> = catalog.iter().map(|c| c.name).collect();
         assert_eq!(names, vec![
             "help", "context-list", "context-info", "context-current",
-            "context-log", "context-prompt", "model", "models",
+            "context-log", "context-prompt", "models",
         ]);
         assert!(catalog.iter().all(|c| !matches!(c.argv_prefix, ["attach"] | ["context", "switch"])));
         assert_eq!(catalog[0].argv_prefix, &["help"]);

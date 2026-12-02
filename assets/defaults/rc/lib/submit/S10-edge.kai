@@ -25,7 +25,7 @@ kind="$(echo "$info" | jq -r '.kind')"
 # from inside it, where it reacts at the failing command itself — a trailing
 # `||` on the assignment reads only its last substitution's status. An
 # unreadable edge block still lets the notification land, empty excerpt.
-line="$(kj block read --no-line-numbers --range 0:1 "$KJ_EDGE_BLOCK" || true)"
+line="$(kj block read --no-line-numbers --range '1:1' "$KJ_EDGE_BLOCK" || true)"
 excerpt="$(echo "$line" | cut -c1-80)"
 if test "${#line}" -gt 80; then
   excerpt="${excerpt}…"
@@ -33,9 +33,9 @@ fi
 
 shown=""
 if test -n "$KJ_EDGE_SHOWN"; then
-  shown=", $KJ_EDGE_SHOWN characters shown"
+  shown=", $KJ_EDGE_SHOWN chars shown"
 fi
 
-content="The player wrote the message above while looking at an earlier point in this context: $role $kind \"$excerpt\" (block $KJ_EDGE_BLOCK$shown). Blocks after it had not been read."
+content="The person wrote the message above while looking at an earlier point in this context: $role $kind \"$excerpt\" (block $KJ_EDGE_BLOCK$shown). Blocks after it had not been read."
 
 kj block create --role system --kind notification --content "$content"

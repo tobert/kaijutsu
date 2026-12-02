@@ -27,11 +27,12 @@ if test -z "$found"; then
   exit 0
 fi
 
-out="House rules from $found, read at context create. They are this project's standing instructions.
-
-$(cat "$found")"
-out="$(jq -n -r --arg s "$out" --argjson cap "$cap" 'if ($s | length) > $cap then $s[:$cap] + "\n[house rules cut at \($cap) characters]" else $s end')"
+body="$(cat "$found")"
+body="$(jq -n -r --arg s "$body" --argjson cap "$cap" 'if ($s | length) > $cap then $s[:$cap] + "\n[house rules cut at \($cap) chars]" else $s end')"
+out="<house_rules path=\"$found\">
+$body
+</house_rules>"
 
 kj block create --role system --kind text --content-type text/markdown --content "$out"
-echo "house-rules: $(jq -n -r --arg s "$out" '$s | length') characters from $found"
+echo "house-rules: $(jq -n -r --arg s "$out" '$s | length') chars from $found"
 exit 0

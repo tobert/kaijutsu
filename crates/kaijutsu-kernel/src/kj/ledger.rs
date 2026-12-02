@@ -89,7 +89,7 @@ enum OriginArg {
     ShellGate,
     /// A privileged `kj` verb gated itself.
     KjVerb,
-    /// A drift into the console waits for its human.
+    /// A drift into a console waits for its person.
     Drift,
     /// A refused context waits for its reviewer.
     Refusal,

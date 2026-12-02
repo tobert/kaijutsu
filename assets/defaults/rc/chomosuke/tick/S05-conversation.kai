@@ -28,7 +28,7 @@ for block in $(echo "$blocks" | jq -r '.[]'); do
     *) continue ;;
   esac
   hash="$(kj block read -c "$context" "$block" --no-line-numbers | checksum --sha256 | cut -d' ' -f1)"
-  excerpt="$(kj block read -c "$context" "$block" --no-line-numbers --range 0:8 | cut -c 1-160)"
+  excerpt="$(kj block read -c "$context" "$block" --no-line-numbers --range '1:8' | cut -c 1-160)"
   basis="$basis $block:$hash"
   observations="$observations
 $role, block $block:

@@ -356,4 +356,59 @@ mod builtin_tool_registry_tests {
             "offset must not be required: {required:?}"
         );
     }
+
+    fn collect_descriptions(value: &Value, path: &str, out: &mut Vec<(String, String)>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(Value::String(desc)) = map.get("description") {
+                    out.push((path.to_string(), desc.clone()));
+                }
+                for (k, v) in map {
+                    collect_descriptions(v, &format!("{path}/{k}"), out);
+                }
+            }
+            Value::Array(items) => {
+                for (i, v) in items.iter().enumerate() {
+                    collect_descriptions(v, &format!("{path}[{i}]"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Published builtin MCP tool descriptions and parameter docs must not leak
+    /// internal Rust module/type paths (`::`) or use `character` as a text-length
+    /// unit (docs/writing.md, "Terms").
+    #[tokio::test]
+    async fn published_builtin_tool_prose_has_no_rust_paths_or_character_length_units() {
+        let tools = all_builtin_tools().await;
+        let mut offenders = Vec::new();
+        for tool in &tools {
+            let mut texts = Vec::new();
+            if let Some(ref desc) = tool.description {
+                texts.push(("description".to_string(), desc.clone()));
+            }
+            collect_descriptions(&tool.input_schema, "$", &mut texts);
+            for (loc, text) in texts {
+                // Allow tracing targets like `kaijutsu::hooks` explicitly documented
+                // on Log.target; catch any other Rust path leaks (`BlockKind::`, etc.).
+                let scrubbed = text.replace("`kaijutsu::hooks`", "");
+                if scrubbed.contains("::") {
+                    offenders.push(format!("{}.{} ({loc}): contains `::`: {text}", tool.instance, tool.name));
+                }
+                let lower = text.to_lowercase();
+                if lower.contains("character offset")
+                    || lower.contains("character positions")
+                    || lower.contains("characters")
+                {
+                    offenders.push(format!("{}.{} ({loc}): uses `character` for text unit: {text}", tool.instance, tool.name));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "builtin tool prose violations:\n{}",
+            offenders.join("\n")
+        );
+    }
 }

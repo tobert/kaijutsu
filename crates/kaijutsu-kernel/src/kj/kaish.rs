@@ -17,7 +17,7 @@ use super::{KjDispatcher, KjResult, clap_help_for};
 #[derive(Parser, Debug)]
 #[command(
     name = "kaish",
-    about = "kaish guidance composed from kaish-help",
+    about = "Print kaish language guidance for agents",
     disable_help_subcommand = true,
     no_binary_name = true
 )]
@@ -28,8 +28,7 @@ pub(crate) struct KaishArgs {
 
 #[derive(Subcommand, Debug)]
 enum KaishCommand {
-    /// Print the composed agent-onboarding primer (model + operating
-    /// contract + builtins).
+    /// Print the kaish language model primer.
     Primer,
 }
 

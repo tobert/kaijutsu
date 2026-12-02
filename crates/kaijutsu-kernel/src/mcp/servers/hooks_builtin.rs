@@ -44,10 +44,10 @@ pub enum HookActionWire {
     /// Resolve a named builtin hook body from the broker registry.
     BuiltinInvoke { name: String },
     /// Run inline kaish source when this hook fires. Exit 0 continues; exit 3
-    /// asks for approval using the last 512 stderr characters. Exit 124 or a
+    /// asks for approval using the last 512 stderr chars. Exit 124 or a
     /// runtime fault also asks for approval; other nonzero exits deny.
     /// Owner cancellation stops evaluation and waits for cleanup without
-    /// creating a new ask. Control characters in diagnostics are escaped.
+    /// creating a new ask. Control chars in diagnostics are escaped.
     Kaish { body: String },
     /// Snapshot a stored script when adding the hook. Later edits to that
     /// script do not change installed hooks; re-add the hook to take a new
@@ -66,7 +66,9 @@ pub enum HookActionWire {
     Deny { reason: String },
     /// Emit a tracing event at this level without writing a block.
     Log {
+        /// Optional tracing target (default: `kaijutsu::hooks`).
         target: Option<String>,
+        /// Tracing level: `trace`, `debug`, `info`, `warn`, or `error`.
         level: String,
     },
     /// Ask for approval before continuing this phase. An omitted description
@@ -80,11 +82,17 @@ pub enum HookActionWire {
 pub struct HookAddParams {
     /// `pre_call`, `post_call`, `on_error`, `on_notification`, or `list_tools`.
     pub phase: String,
+    /// Optional glob matching the MCP instance id (e.g. `builtin.*`).
     pub match_instance: Option<String>,
+    /// Optional glob matching the tool name (e.g. `shell*`).
     pub match_tool: Option<String>,
+    /// Optional exact context id (hex). Does not accept globs.
     pub match_context: Option<String>,
+    /// Optional exact principal id (hex). Does not accept globs.
     pub match_principal: Option<String>,
+    /// Ordering priority (default: `0`; lower numbers run earlier).
     pub priority: Option<i32>,
+    /// Action to take when the hook matches.
     pub action: HookActionWire,
     /// Caller-supplied id; else a UUID v4 is generated.
     pub hook_id: Option<String>,

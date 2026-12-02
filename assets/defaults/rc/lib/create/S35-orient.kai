@@ -248,8 +248,8 @@ $head_lines"
   fi
 done
 
-out="$(jq -n -r --arg s "$out" --argjson cap "$cap" 'if ($s | length) > $cap then $s[:$cap] + "\n[orientation cut at \($cap) characters]" else $s end')"
+out="$(jq -n -r --arg s "$out" --argjson cap "$cap" 'if ($s | length) > $cap then $s[:$cap] + "\n[orientation cut at \($cap) chars]" else $s end')"
 
 kj block create --role system --kind notification --content "$out"
-echo "orient: $(jq -n -r --arg s "$out" '$s | length') characters for $cwd"
+echo "orient: $(jq -n -r --arg s "$out" '$s | length') chars for $cwd"
 exit 0

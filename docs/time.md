@@ -1,63 +1,55 @@
-# Time and Pulse Coordination in Kaijutsu
+# Time and pulse coordination
 
-Kaijutsu's timing and pulse coordination substrate (`hyoushigi`) unifies coding turns, musical composition, and real-time audio generation into a single continuous-time architecture. This document defines the authoritative rules for timebases, anticipation, commitment, and track score contexts.
+Kaijutsu's timing substrate (`hyoushigi`) coordinates model turns, musical composition, and real-time audio on one clock.
 
----
+## The one timebase
 
-## 1. The One Timebase
+- **Scheduled-periodic kernel beat grid:** The kernel beat scheduler drives the canonical beat grid from `metronome.toml`, emitting discrete ticks at a configured tempo and meter (for example, 120 BPM, 4/4).
+- **Emission wall-clock stamps:** Every clock emission and cue carries a wall-clock `Instant` alongside its logical tick so downstream sinks can measure latency and drift.
+- **Sink back-dating:** Sinks back-date events from hardware or network sources by measured offset and buffer latency to align them with their logical beat position.
+- **Stale event rejection:** Observations or inputs arriving after their target tick window has closed are rejected.
+- **Drop missed beats:** When the kernel or an attached context stalls, missed beats are dropped rather than replayed. The clock advances to the live position and intervening spans apply their fallback policy.
+- **Local phasor free-running:** Local oscillators and phasors free-run within a tight deadband for smooth sample interpolation between kernel ticks.
 
-Kaijutsu enforces a single unified clock and beat grid across all execution tracks.
+## Anticipation and commitment (*Hyoushigi* / 拍子木)
 
-- **Scheduled-Periodic Kernel Beat Grid**: The canonical beat source is driven by the kernel beat scheduler, parameterized by `metronome.toml`. The grid produces discrete ticks at a designated tempo and meter (e.g., 120 BPM, 4/4 time).
-- **Emission Wall-Clock Stamps**: Every clock emission and cue event is stamped with a precise wall-clock time (`Instant`) alongside its logical tick number. Downstream components rely on these stamps to calculate latency and drift.
-- **Sink Back-Dating**: When events arrive from external hardware or asynchronous network sources, sinks apply back-dating based on measured offset and hardware buffer latency to align incoming data with the exact logical beat position.
-- **Stale Event Recognition & Rejection**: Observations or inputs arriving after their scheduled target tick window have closed are unconditionally rejected. Advancing the clock across old deadlines never replays elapsed beats.
-- **No Replaying Missed Beats**: If the kernel or an attached context stalls, missed beats are never replayed upon recovery. The clock jumps to the current live position, and any intervening spans fall back according to their declared policies.
-- **Local Phasor Free-Running**: Local oscillators or phasor generators free-run within a tight deadband to maintain smooth sample interpolation between kernel beat ticks, preventing jitter during micro-timing fluctuations.
+*Hyoushigi* coordinates producers running at different speeds on the shared pulse.
 
----
+### Resolver contract
+Each producer implements `Resolver`:
+- `estimate_cost`: Expected wall-clock duration to compute the result.
+- `compute_basis`: Content hash representing the input equivalence class.
+- `resolve`: Owned, `Send`, `'static` future producing the content.
 
-## 2. Anticipation and Commitment (*Hyoushigi* / 拍子木)
+Resolver start and each poll run on the beat path and return without blocking. Slow work (model inference, CAS fetches) belongs behind the resolver's own bounded admission queue.
 
-The *Hyoushigi* engine coordinates producers running at vastly different speeds on the shared pulse.
-
-### Resolver Contract
-Every producer implements the `Resolver` trait:
-- `estimate_cost`: Returns the expected wall-clock duration to compute the result.
-- `compute_basis`: Returns a cryptographic hash representing the contextual equivalence class of the inputs.
-- `resolve`: Returns an owned, `Send`, static asynchronous future producing the content.
-
-**Critical Rule**: Resolver start and poll execution on the beat path must **never block**. Slow work (such as model generation or CAS fetch operations) runs behind bounded admission queues.
-
-### Basis Validity, Readiness, and Commitment
-1. **Speculation**: At `speculate_at` (derived from intended start minus lead time), the resolver snapshots its input basis and starts asynchronous computation.
-2. **Readiness**: Results must be ready before the commit deadline. A result observed only after its intended start is invalid and discarded.
-3. **Commitment at Target Tick**: At the commit deadline, the current context basis is recomputed. If it matches the speculated basis, the cell commits.
-4. **Fallback Handling**: If the basis diverges, or if the resolver fails or misses its deadline, the cell applies its declared fallback:
+### Basis validity, readiness, and commitment
+1. **Speculation:** At `speculate_at` (target start minus lead time), the resolver snapshots its input basis and starts async computation.
+2. **Readiness:** Results must be ready before the commit deadline; late results are discarded.
+3. **Commitment:** At the commit deadline, the basis is recomputed. If it matches the speculated basis, the cell commits.
+4. **Fallbacks:** When the basis diverges, or the resolver fails or misses its deadline, the cell applies its declared fallback:
    - `last-good`: Repeats the latest accepted content from the same performer on the same track.
    - `skip`: Leaves the span silent.
-   - `literal`: Commits a statically supplied content reference.
-5. **Driver Command**: `kj drive --score-at <tick> --track <track> --fallback last-good|skip` forces manual score evaluation or fallback intervention at specific tick boundaries.
+   - `literal`: Commits a static content reference.
+5. **Manual intervention:** `kj drive --score-at <tick> --track '<track>' --fallback last-good|skip` forces evaluation or fallback at a tick boundary.
 
-### Observable Work History
-- **`kj transport work --track <name>`**: Emits a structured JSON record of current work items and the most recent 256 terminal dispositions.
-- **Rolling Latency Estimates**: Each work item tracks 32-sample rolling latency estimates, capturing queue wait times and compute intervals to refine future lead times automatically.
+### Observable work history
+- **`kj transport work --track '<name>'`:** Emits JSON describing current work items and the latest 256 terminal dispositions.
+- **Rolling latency estimates:** Each work item keeps a 32-sample rolling latency estimate (queue wait plus compute) to refine future lead times.
 
----
+## Tracks and score contexts
 
-## 3. Tracks and Score Contexts
+Each track is an isolated clock domain and execution lane.
 
-Tracks serve as isolated clock domains and execution lanes within the kaijutsu engine.
-
-- **Tracks Table & Attachments**: The `tracks` table maps track identifiers to active performer contexts, tempo multipliers, and output routing attachments.
-- **Durable score contexts (`score-<track>`)** hold the track's committed phrases. Attaching the first musician creates the score. It stays empty until a cell commits. An ABC phrase writes a source block with the notation and a linked MIDI block at the same tick. Both survive stopping the track.
-- **RenderCue Wire Contract**: Communication across the beat wire uses mime-keyed cues referencing Content Addressable Storage (CAS) hashes. **Raw media bytes never ride the beat wire.** CAS resolution happens out-of-band via content hash lookup.
-- **Transport Control**: `kj transport` and `kj play` manage global playhead states, transport synchronization, and track-level arming for playback and recording.
+- **Tracks and attachments:** The `tracks` table maps track names to attached performer contexts, tempo multipliers, and output routing.
+- **Durable score contexts (`score-<track>`):** Hold the track's committed phrases. Attaching the first musician creates the score; it stays empty until a cell commits. An ABC phrase writes a source block with the notation and a linked MIDI block at the same tick. Both survive stopping the track.
+- **RenderCue wire contract:** Cues on the beat wire are MIME-keyed and carry CAS hashes; raw media bytes stay out-of-band in CAS.
+- **Transport control:** `kj transport` and `kj play` manage playhead state, sync, and track arming.
 
 To watch a musician in Bevy, run `kj transport list` and open the context
-in the SCORE column with `kj context switch <score-id>`. Conversation
+in the SCORE column with `kj context switch '<score-id>'`. Conversation
 engraves the ABC source inline. Scripts can read the full score context ID and
 playhead with `kj transport list --details --json`. The musician's own context holds its
 instructions and turns. While waiting for the first staff, use
-`kj transport work --track <track>` to see whether a phrase has started,
+`kj transport work --track '<track>'` to see whether a phrase has started,
 is ready, committed, or fell back.

@@ -37,13 +37,14 @@ character.
 
 - `person/`: root characters (persons). Grants operator and house capabilities
   without `drive`; runs no model turns.
-- `senpai/`, `kohai/`: the universal core characters — `senpai` orchestrates
-  and keeps state, `kohai` executes bounded work. Both split character
-  activation (`S00-stance.md`) from Kaijutsu mechanics (`S05-env.md`) and link
-  the shared inline model-tuning check (`S08-model-tuning.kai`).
-- `banto/`, `coder/`, `companion/`, `storyteller/`, `musician/`, `toolie/`,
-  `assistant/`, `chomosuke/`, `council/`: other shipped model characters (`banto` and `coder`
-  remain during the transition to `senpai` and `kohai`).
+- `senpai/`, `kohai/`: the core characters — `senpai` coordinates and keeps
+  state, `kohai` executes bounded work. Both split loop stance
+  (`S00-stance.md`) from Kaijutsu mechanics (`S05-env.md`).
+- `banto/`, `companion/`, `storyteller/`, `musician/`, `toolie/`, `assistant/`,
+  `chomosuke/`, `council/`, `guardian/`: other shipped model characters.
+  `banto` supervises long-running work and review queues (`S00-stance.md` +
+  `S05-env.md`); `guardian` holds the review stance for gate guardians.
+  (`coder/` is retired and moved aside on `rc reseed --force`.)
 - `judge/`: council judge shadow character (runs no chat turns and binds no
   tool loadout).
 - `mcp/`: characters for external MCP bridge sessions (`kaijutsu-lead`).
@@ -57,8 +58,8 @@ The kernel runs `/config/rc/<rc_dir>/<verb>/SXX-name.kai` in lexical order
 
 | Verb | When it runs | Typical work |
 |---|---|---|
-| `create` | `kj context create` or bootstrap | Author stance (`S00-stance.kai`), bind loadout (`S10-binding.kai`), seed handoff/predecessor/datetime/git orientation (`S16`–`S36`), install shell guard (`S45`), build council seats (`S50`). |
-| `fork` | `kj fork` | Bind loadout (`S10`), refresh datetime (`S20`), mark cache breakpoint (`S40`), install shell guard (`S45`), build council seats (`S50`). |
+| `create` | `kj context create` or bootstrap | Author stance (`S00-stance.kai`) and runtime env (`S05-env.kai`), bind loadout (`S10-binding.kai`), seed handoff/predecessor/arrival/datetime/orientation/house rules (`S16`–`S36`), install shell guard (`S45`), build council contexts (`S50`). |
+| `fork` | `kj fork` | Mark cache breakpoint (`S30`), refresh datetime (`S40`), build council contexts (`S50`). |
 | `attach` | `kj attach` | Per-attach hooks on the target context. |
 | `drift` | `kj drift push` / `flush` / `pull` / `merge` | Prompt-cache maintenance (`S40-cache.kai`) or opt-in turn wake. |
 | `submit` | Before a turn a person starts by submitting a compose draft; drives (`kj drive`), ticks, and drift wakes run none | Per-turn notifications (e.g., companion one-turn handoff view, storyteller reminders). |
@@ -90,9 +91,9 @@ tool (`done`, `blocked`, `gave_up`, `refused`, with its feedback in
 `KJ_DONE_FEEDBACK`), or `ended`, `max_tokens`, `max_iterations`, `declined` (the
 provider refused the request; no feedback, so its words stay out of the
 context that hears of it), or `failed` when the turn stopped without one. A turn that never started because startup
-failed reports `failed`. A cancelled turn and a turn a person prompted fire
+failed reports `failed`. A canceled turn and a turn a person prompted fire
 nothing. The context stays live, so a senpai that finds the work going well
-drives it again with `kj drive <kohai> --prompt …`. The kohai seed pushes the
+drives it again with `kj drive '<kohai>' --prompt '<brief>'`. The kohai seed pushes the
 report to `.senpai` and runs `kj drive .senpai --if-idle`: a senpai in a turn
 reads the drift after its next tool round, and an idle senpai takes a turn.
 
@@ -116,12 +117,23 @@ reuses it for subsequent requests in that turn.
    ```
 
 ### Stance register and live edits
-- Shipped stances (`S00-stance.md`) use direct second-person (`you`) focused on
-  activating the character's voice and judgment rather than crystallizing domain
-  rules. Kaijutsu-specific runtime contracts live in a separate delimited block
-  (`S05-env.md`) when needed, and `lib/create/S08-model-tuning.kai` provides an
-  optional inline model-specific nudge at context creation.
-- `kj context instruction list|show|add|edit` and `kj stage exclude <id>`
+- Shipped stances (`S00-stance.md`) use direct second-person (`you`) and follow
+  the cybernetic coupling rules in `docs/writing.md`, "Cybernetic stance":
+  position and authority, observables, effectors, and verification — without
+  pushing a forced persona. Kaijutsu runtime mechanics live in `S05-env.md`
+  (`<environment>`), and workspace `AGENTS.md` lives in `S36-house-rules.kai`
+  (`<house_rules path="...">`).
+- Shipped rc directories include no model-specific prompt nudges. To add a
+  local model-specific adjustment on a host, drop a script such as
+  `/config/rc/<rc_dir>/create/S08-local-tuning.kai` that reads the resolved
+  model and appends a stored instruction block:
+  ```sh
+  model="$(kj context info --json | jq -r '.model // ""')"
+  case "$model" in
+    *some-model*) printf '%s\n' '<local note>' | kj context instruction add ;;
+  esac
+  ```
+- `kj context instruction list|show|add|edit` and `kj stage exclude '<id>'`
   modify the stored instruction blocks of a live context and take effect on its
   next turn.
 - Editing a file under `/config/rc/` changes future lifecycle runs and newly

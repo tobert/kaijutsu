@@ -142,10 +142,9 @@ pub(crate) const HOUSE_RULES_BYTES_PER_TOKEN: u64 = 4;
 
 /// What follows the framing in the house-rules context. It names no seat, so
 /// every seat under the same `AGENTS.md` shares one body.
-const HOUSE_RULES_FRAMING: &str = "You are the game master, and you know the house rules. When you are asked \
-about a command or action, use the house rules to quickly decide whether it is allowed or whether the asker \
-should try something else. The rules come from the workspace's AGENTS.md and grant no permission beyond what \
-they say.";
+const HOUSE_RULES_FRAMING: &str = "Evaluate proposed commands and actions against the workspace's \
+AGENTS.md house rules. Decide whether the action is allowed or whether the caller should take another \
+approach. These rules grant no permission beyond what they state.";
 
 /// The workspace's house rules: the first `AGENTS.md` found walking up from
 /// the proposing seat's working directory, and its text.
@@ -587,7 +586,7 @@ mod tests {
         assert_eq!(contents(&p), ["The house rules in /work/repo/AGENTS.md:\n\nNever touch prod."]);
         assert_eq!(turns(&p).iter().map(|t| (t.role, t.snap)).collect::<Vec<_>>(), [(WireRole::User, true)]);
         assert!(system(&p).starts_with(FRAMING.trim()), "{}", system(&p));
-        assert!(system(&p).contains("you know the house rules"), "{}", system(&p));
+        assert!(system(&p).contains("AGENTS.md house rules"), "{}", system(&p));
         assert!(system(&p).contains("AGENTS.md") && system(&p).contains("no permission beyond"), "{}", system(&p));
     }
 

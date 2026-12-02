@@ -81,7 +81,7 @@ impl DropSpec {
 
 /// The command that reads a dropped block's original text.
 fn read_command(source_key: &str) -> String {
-    format!("kj block read {source_key}")
+    format!("kj block read '{source_key}'")
 }
 
 /// Slim a tool result in place. Returns the bytes no longer sent, or `None`
@@ -245,7 +245,7 @@ mod tests {
         assert_eq!(
             snap.model_content.as_deref(),
             Some(
-                "[dropped: 5000 bytes of output; read with: kj block read src_key_7]\n\
+                "[dropped: 5000 bytes of output; read with: kj block read 'src_key_7']\n\
                  [exit 2]\n[data] {\"rows\":3}\n[cwd now /src]"
             )
         );
@@ -262,7 +262,7 @@ mod tests {
         slim_tool_result(&mut snap, 1024, KEY).expect("slimmed");
         assert_eq!(
             snap.model_content.as_deref(),
-            Some("[dropped: 2 bytes of output and 3011 bytes of data; read with: kj block read src_key_7]")
+            Some("[dropped: 2 bytes of output and 3011 bytes of data; read with: kj block read 'src_key_7']")
         );
         let record: ShellEnvelope = serde_json::from_str(snap.shell_envelope.as_deref().unwrap()).unwrap();
         assert_eq!(record.data, None, "the record matches what is sent");
@@ -279,7 +279,7 @@ mod tests {
         assert_eq!(slim["count"], 3);
         assert!(slim.get("text").is_none(), "{slim}");
         assert_eq!(slim["dropped"]["fields"]["text"], 5000);
-        assert_eq!(slim["dropped"]["read"], format!("kj block read {KEY}"));
+        assert_eq!(slim["dropped"]["read"], format!("kj block read '{KEY}'"));
     }
 
     /// Fields that fit stay in their original order; the largest go first.
@@ -317,7 +317,7 @@ mod tests {
         slim_tool_result(&mut snap, 1024, KEY).expect("slimmed");
         assert_eq!(
             snap.model_content.as_deref(),
-            Some(format!("[dropped: {} bytes; read with: kj block read {KEY}]", text.len()).as_str())
+            Some(format!("[dropped: {} bytes; read with: kj block read '{KEY}']", text.len()).as_str())
         );
     }
 

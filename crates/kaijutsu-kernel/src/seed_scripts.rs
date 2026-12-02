@@ -212,19 +212,18 @@ pub struct RcSeedReport {
 /// its links are gone; the mcp stance went because an outside agent's own
 /// system prompt is the only one its model reads.
 pub const RETIRED_RC_SEEDS: &[&str] = &[
-    "coder/create/S15-recall.kai",
     "lib/create/S00-base.kai",
     "lib/create/S00-base.md",
-    "coder/create/S00-base.kai",
-    "coder/create/S00-base.md",
     "mcp/create/S00-stance.kai",
     "mcp/create/S00-stance.md",
-    "coder/create/S05-kaish.kai",
-    "coder/create/S11-done.kai",
     "lib/create/S05-kaish.kai",
     "mcp/create/S05-kaish.kai",
     "toolie/create/S05-kaish.kai",
-    "coder/create/S50-lfm2d.kai",
+    "lib/create/S08-model-tuning.kai",
+    "kohai/create/S08-model-tuning.kai",
+    "senpai/create/S08-model-tuning.kai",
+    "banto/create/S06-kj-help.kai",
+    "banto/create/S06-kj-help.md",
     "lib/create/S50-lfm2d.kai",
     "lib/hooks/lfm2d.kai",
     "mcp/create/S50-lfm2d.kai",
@@ -234,12 +233,11 @@ pub const RETIRED_RC_SEEDS: &[&str] = &[
 ];
 
 /// Directories, relative to the rc root, that earlier seeds installed and the
-/// embedded set no longer carries: the characters' directories absorbed them
-/// (`person/` took `root/` and `shell/`, `banto/` took `director/` and
-/// `console/`, and `default/` contexts run `coder/`). [`reseed_rc_files`]
-/// names each one still present, with a trailing `/`, and removes it and
-/// moves it aside under `force`. Sorted.
-pub const RETIRED_RC_DIRS: &[&str] = &["console", "default", "director", "root", "shell", "sol"];
+/// embedded set no longer carries: `person/` took `root/` and `shell/`,
+/// `banto/` took `director/` and `console/`, and `kohai/` took `coder/` and
+/// `default/`. [`reseed_rc_files`] names each one still present, with a
+/// trailing `/`, and moves it aside under `force`. Sorted.
+pub const RETIRED_RC_DIRS: &[&str] = &["coder", "console", "default", "director", "root", "shell", "sol"];
 
 /// Write the embedded seed tree into `root` (the host directory mounted at
 /// `/config/rc`).
@@ -606,9 +604,10 @@ mod tests {
     #[test]
     fn each_character_directory_ships_a_character() {
         let shipped = shipped_characters();
-        for name in ["senpai", "kohai", "coder", "judge", "toolie"] {
+        for name in ["senpai", "kohai", "banto", "judge", "toolie"] {
             assert!(shipped.contains(&name), "{name} ships: {shipped:?}");
         }
+        assert!(!shipped.contains(&"coder"), "coder is retired: {shipped:?}");
         for name in NON_CHARACTER_RC_DIRS {
             assert!(RC_SEED_DIR.get_dir(name).is_some(), "{name}/ is a seed directory");
             assert!(!shipped.contains(name), "{name} is no character: {shipped:?}");
@@ -621,29 +620,29 @@ mod tests {
     #[test]
     fn reseed_adds_instruction_scripts_without_overwriting_custom_data() {
         let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().join("coder/create/S00-stance.md");
+        let data = dir.path().join("kohai/create/S00-stance.md");
         std::fs::create_dir_all(data.parent().unwrap()).unwrap();
         std::fs::write(&data, "custom instructions\n").unwrap();
         let report = reseed_rc_files(dir.path(), false).unwrap();
-        assert!(report.diverged.contains(&"coder/create/S00-stance.md".to_string()));
+        assert!(report.diverged.contains(&"kohai/create/S00-stance.md".to_string()));
         assert_eq!(std::fs::read_to_string(&data).unwrap(), "custom instructions\n");
-        assert!(read(dir.path(), "coder/create/S00-stance.kai").unwrap().contains("kj block create"));
-        assert!(dir.path().join("coder/create/S20-cache.kai").is_symlink());
+        assert!(read(dir.path(), "kohai/create/S00-stance.kai").unwrap().contains("kj block create"));
+        assert!(dir.path().join("kohai/create/S20-cache.kai").is_symlink());
         reseed_rc_files(dir.path(), true).unwrap();
-        assert_eq!(std::fs::read_to_string(data).unwrap(), seed_body("/config/rc/coder/create/S00-stance.md").unwrap());
+        assert_eq!(std::fs::read_to_string(data).unwrap(), seed_body("/config/rc/kohai/create/S00-stance.md").unwrap());
     }
 
     #[test]
-    fn fresh_tree_gets_the_shared_and_coder_seeds() {
+    fn fresh_tree_gets_the_shared_and_kohai_seeds() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let n = ensure_rc_seed_files(dir.path()).expect("seed");
         assert_eq!(n, seed_files().len(), "every seed file should be written");
 
         for rel in [
-            "coder/create/S20-cache.kai",
-            "coder/fork/S30-cache.kai",
-            "coder/drift/S40-cache.kai",
-            "coder/create/S00-stance.kai",
+            "kohai/create/S20-cache.kai",
+            "kohai/fork/S30-cache.kai",
+            "kohai/drift/S40-cache.kai",
+            "kohai/create/S00-stance.kai",
             "banto/create/S20-cache.kai",
             // The init.d-style canonical bodies the per-type scripts link to.
             "lib/create/S20-cache.kai",
@@ -659,7 +658,7 @@ mod tests {
         // reaches the same body. `composed_seeds_become_real_symlinks` pins
         // the link-ness; this pins that the composition resolves.
         assert_eq!(
-            read(dir.path(), "coder/create/S20-cache.kai"),
+            read(dir.path(), "kohai/create/S20-cache.kai"),
             read(dir.path(), "lib/create/S20-cache.kai"),
             "composed seed must read as its canonical body"
         );
@@ -694,7 +693,7 @@ mod tests {
     /// contexts created for it have a loadout.
     #[test]
     fn every_shipped_character_directory_binds_a_loadout_except_judge() {
-        for dir in ["banto", "coder", "companion", "kohai", "musician", "senpai", "storyteller", "toolie", "assistant", "council", "person", "mcp"] {
+        for dir in ["banto", "companion", "kohai", "musician", "senpai", "storyteller", "toolie", "assistant", "council", "person", "mcp"] {
             let path = format!("/config/rc/{dir}/create/S10-binding.kai");
             assert!(
                 seed_body(&path).is_some(),
@@ -713,7 +712,7 @@ mod tests {
         // Diverge a real script, and replace a composed link with a file.
         let script = root.join("lib/create/S20-cache.kai");
         std::fs::write(&script, "# diverged\n").expect("diverge");
-        let link = root.join("coder/create/S20-cache.kai");
+        let link = root.join("kohai/create/S20-cache.kai");
         std::fs::remove_file(&link).expect("remove link");
         std::fs::write(&link, "# not a link any more\n").expect("clobber");
 
@@ -818,17 +817,17 @@ mod tests {
         std::fs::write(&script, "# mine\n").expect("diverge");
         std::fs::write(root.join("lib/create/S20-cache.kai.keep"), "").expect("keep");
         // A composed link replaced by a local file is kept the same way.
-        let link = root.join("coder/create/S20-cache.kai");
+        let link = root.join("kohai/create/S20-cache.kai");
         std::fs::remove_file(&link).expect("remove link");
         std::fs::write(&link, "# local, not a link\n").expect("clobber");
-        std::fs::write(root.join("coder/create/S20-cache.kai.keep"), "").expect("keep");
+        std::fs::write(root.join("kohai/create/S20-cache.kai.keep"), "").expect("keep");
 
         for force in [false, true] {
             let report = reseed_rc_files(root, force).expect("reseed");
             assert_eq!(
                 report.kept,
                 vec![
-                    "coder/create/S20-cache.kai".to_string(),
+                    "kohai/create/S20-cache.kai".to_string(),
                     "lib/create/S20-cache.kai".to_string()
                 ],
                 "force={force}: {report:?}"
@@ -903,7 +902,7 @@ mod tests {
 
         // The per-type copy is a composed link, not a file whose body is a
         // path. Reading through it reaches the canonical body in lib/.
-        let link = root.join("coder/create/S20-cache.kai");
+        let link = root.join("kohai/create/S20-cache.kai");
         let md = std::fs::symlink_metadata(&link).expect("stat link");
         assert!(
             md.file_type().is_symlink(),
@@ -1001,7 +1000,7 @@ mod tests {
             "the shared body is what a write through the link reaches"
         );
         assert_eq!(
-            std::fs::read_to_string(root.join("coder/create/S20-cache.kai")).unwrap(),
+            std::fs::read_to_string(root.join("kohai/create/S20-cache.kai")).unwrap(),
             "# edited\n",
             "and every other linking type sees it"
         );
@@ -1019,8 +1018,8 @@ mod tests {
         let paths: Vec<String> = seed_files().into_iter().map(|(p, _)| p).collect();
         // Spot-check the roles the embedded tree ships.
         for expected in [
-            "/config/rc/coder/create/S20-cache.kai",
-            "/config/rc/coder/create/S00-stance.kai",
+            "/config/rc/kohai/create/S20-cache.kai",
+            "/config/rc/kohai/create/S00-stance.kai",
             "/config/rc/musician/tick/S10-drive.kai",
             "/config/rc/musician/create/S00-stance.md",
         ] {
@@ -1042,7 +1041,7 @@ mod tests {
         // …and a per-type path's seed body is just the link target (a seed
         // symlink — reconstructed into an actual link by `reseed_rc_files`).
         assert_eq!(
-            seed_body("/config/rc/coder/create/S20-cache.kai").unwrap().trim(),
+            seed_body("/config/rc/kohai/create/S20-cache.kai").unwrap().trim(),
             "/config/rc/lib/create/S20-cache.kai"
         );
         // …and a path with no embedded seed is None, which is what marks it
@@ -1288,7 +1287,7 @@ mod tests {
                 assert!(!flat.contains(stale), "{dir}'s stance still speaks of {stale:?}: {flat}");
             }
         }
-        let help = seed_body("/config/rc/banto/create/S06-kj-help.md").expect("banto kj help");
+        let help = seed_body("/config/rc/banto/create/S05-env.md").expect("banto env");
         let help_flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
         for stale in stale_words {
             assert!(!help_flat.contains(stale), "banto's kj help still speaks of {stale:?}: {help_flat}");
@@ -1299,7 +1298,7 @@ mod tests {
     /// that absorbed earlier roles carry their bindings.
     #[test]
     fn the_retired_directories_ship_nothing_and_their_successors_bind() {
-        assert_eq!(RETIRED_RC_DIRS, ["console", "default", "director", "root", "shell", "sol"]);
+        assert_eq!(RETIRED_RC_DIRS, ["coder", "console", "default", "director", "root", "shell", "sol"]);
         for (path, _) in seed_files() {
             let rel = rc_relpath(&path).unwrap();
             let dir = rel.split('/').next().unwrap();
@@ -1314,7 +1313,7 @@ mod tests {
         }
         let shared_input = seed_body("/config/rc/lib/create/S11-person-input.kai").expect("shared person input");
         assert!(shared_input.contains("kj binding allow \"facade:submit_input\"\n"));
-        for dir in ["assistant", "banto", "coder", "companion", "council", "kohai", "person", "senpai", "storyteller", "toolie"] {
+        for dir in ["assistant", "banto", "companion", "council", "kohai", "person", "senpai", "storyteller", "toolie"] {
             let link = seed_body(&format!("/config/rc/{dir}/create/S11-person-input.kai"))
                 .unwrap_or_else(|| panic!("{dir}/create/S11-person-input.kai missing"));
             if dir == "toolie" {
@@ -1325,7 +1324,7 @@ mod tests {
         }
         assert!(banto.contains("kj binding allow \"drive\"\n"), "banto drives the contexts it starts");
         assert!(!person.contains("kj binding allow \"drive\"\n"), "a person refuses drives");
-        for script in ["S06-kj-help.kai", "S16-handoff.kai", "S17-predecessor.kai", "S20-cache.kai", "S25-datetime.kai",
+        for script in ["S05-env.kai", "S16-handoff.kai", "S17-predecessor.kai", "S20-cache.kai", "S25-datetime.kai",
                        "S45-shell-guard.kai", "S50-council-seats.kai"] {
             assert!(seed_body(&format!("/config/rc/banto/create/{script}")).is_some(), "banto/create/{script}");
         }
@@ -1555,7 +1554,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         ensure_rc_seed_files(dir.path()).unwrap();
         plant_retired(dir.path());
-        let mine = dir.path().join("coder/create/S60-mine.kai");
+        let mine = dir.path().join("kohai/create/S60-mine.kai");
         std::fs::write(&mine, "kj context set . --env MINE=1\n").unwrap();
         let report = reseed_rc_files(dir.path(), true).unwrap();
         assert_eq!(report.removed.len(), RETIRED_RC_SEEDS.len(), "{report:?}");

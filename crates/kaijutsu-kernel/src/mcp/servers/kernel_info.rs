@@ -59,7 +59,7 @@ impl McpServerLike for KernelInfoServer {
         Ok(vec![KernelTool {
             instance: self.instance_id.clone(),
             name: "whoami".to_string(),
-            description: Some("Show current context identity: ID, label, model, performer, trace, parent".to_string()),
+            description: Some("Show current context identity: ID, label, model, provider, performer, senpai, trace, parent.".to_string()),
             input_schema: tool_input_schema::<WhoamiParams>(),
         }])
     }
@@ -101,10 +101,20 @@ impl McpServerLike for KernelInfoServer {
             )));
         }
 
-        // The performer's name; `null` for a context with no performer.
-        let performer = match row.and_then(|row| row.performer) {
-            Some(performer) => Some(self.kernel_db.lock().name_for(performer)),
-            None => None,
+        let (performer, senpai) = {
+            let db = self.kernel_db.lock();
+            let performer = row.as_ref().and_then(|r| r.performer).map(|p| db.name_for(p));
+            let senpai = row.as_ref().and_then(|r| r.senpai_ctx).map(|s_id| {
+                let s_row = db.get_context(s_id).ok().flatten();
+                let s_char = s_row.as_ref().and_then(|r| r.performer).map(|p| db.name_for(p));
+                serde_json::json!({
+                    "context_id": s_id.to_hex(),
+                    "context_id_short": s_id.short(),
+                    "label": s_row.and_then(|r| r.label),
+                    "character": s_char,
+                })
+            });
+            (performer, senpai)
         };
         // The model of the context's `model` slot; absent when it has none.
         let bound = crate::model_resolution::context_model(&self.kernel_db.lock(), ctx.context_id)
@@ -121,6 +131,7 @@ impl McpServerLike for KernelInfoServer {
             "model": model,
             "provider": provider,
             "performer": performer,
+            "senpai": senpai,
             "trace_id": handle.map(|h| hex32(h.trace_id)),
             "forked_from": handle.and_then(|h| h.forked_from.map(|p| p.short())),
         });

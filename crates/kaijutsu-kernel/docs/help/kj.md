@@ -12,8 +12,8 @@ verb you are about to use:
 
 A `<ctx>` argument takes `.` (this context, the default), `.parent`, `.senpai`
 (the context this one answers to), a chain of those (`.parent.senpai`), a
-label, or a hex prefix of an id. Quote ids and labels. A root console has no
-senpai.
+label, or a hex prefix of an id. Single-quote ids, labels, and placeholders.
+A root console has no senpai.
 
 ## Commands
 
@@ -22,8 +22,8 @@ senpai.
 ```
 whoami          who you are, where, and whom you answer to
 context (ctx)   make, list, inspect, switch, rotate, archive contexts; set senpai
-fork            fork this context into a child; we stay on the parent
-stage           leave blocks out of what models read; commit a staged fork
+fork            fork this context into a child; stays on the parent
+stage           exclude blocks from model hydration; commit a staged fork
 attach          attach to a context and run its rc attach lifecycle
 workspace (ws)  group host paths and bind them to contexts
 preset          fork presets: what a child copies
@@ -48,14 +48,14 @@ session         bind an agent session to its context
 ### Blocks and files
 
 ```
-block           read, append to, and edit the blocks of a context
+block           read, append, and edit blocks (1-indexed lines)
 shadow          describe an image block; list shadows
 search          regex search across blocks
 diff            diff a kernel file against disk, a file, or history
-vi              kernel-owned vi editor sessions for agents and scripts
+vi              kernel-owned vi editor sessions
 vfs             VFS snapshot listings and directory activity totals
 cas             content-addressed storage: put, get, list, remove
-cache           Claude prompt-cache breakpoints on the current context
+cache           prompt-cache breakpoints on the current context
 cp              copy a file between VFS paths
 doc             kernel documents of every kind (the storage layer)
 swap            keep or discard a recovered file buffer
@@ -66,7 +66,7 @@ swap            keep or discard a recovered file buffer
 ```
 models          list providers, their models, and aliases
 synth           synthesize context keywords; inspect the semantic index
-kaish           print the kaish agent primer
+kaish           print the kaish language primer
 character       the someone a name resolves to, its model, and its media slots
 backend         LLM endpoints and the models on each
 alias           short names for a backend and model
@@ -91,7 +91,7 @@ binding         a context's loadout: the capabilities it holds
 rc              lifecycle scripts under /config/rc
 config          read or reset files under /config/kernel and /config/client
 system          kernel status and processes; quiesce and resume new turns
-council         build this context's council seats before its first gate decision
+council         build this context's council contexts before its first gate decision
 gate            inspect gate guardians, validate gate.toml, and replay judge evidence
 mcp             external MCP servers: list, reload, restart
 hook            the broker's hook tables, edited directly

@@ -18,12 +18,12 @@ async fn house_rules_block(label: &str, cwd: &Path) -> Option<BlockSnapshot> {
     let client = connect_client(addr).await;
     let (kj, _) = client.bind_kernel().await.unwrap();
     let parent = choose_parent(None, &kj.list_contexts().await.unwrap()).unwrap();
-    let performer = common::rc_performer(&kj, "coder").await.unwrap();
+    let performer = common::rc_performer(&kj, "kohai").await.unwrap();
     let argv = context_create_argv(label, &performer, Some(cwd.to_str().unwrap()));
     let result = kj.execute_kj_quiet(parent.context_id, &argv).await.unwrap();
-    let coder = context_id_from_create_result(&result).expect("kj context create succeeds");
-    kj.get_blocks(coder, &BlockQuery::All).await.unwrap()
-        .into_iter().find(|b| b.content.starts_with("House rules from "))
+    let kohai = context_id_from_create_result(&result).expect("kj context create succeeds");
+    kj.get_blocks(kohai, &BlockQuery::All).await.unwrap()
+        .into_iter().find(|b| b.content.starts_with("<house_rules "))
 }
 
 /// A coder created in a project with an `AGENTS.md` gets the file as a cached
@@ -80,6 +80,6 @@ fn a_long_agents_md_is_cut_and_says_so() {
         let block = house_rules_block("house-rules-long", cwd.path()).await
             .unwrap_or_else(|| panic!("no house-rules block for a long AGENTS.md"));
         assert!(block.content.len() < 33_000, "the block is bounded: {} bytes", block.content.len());
-        assert!(block.content.contains("[house rules cut at 32000 characters]"), "the cut is visible");
+        assert!(block.content.contains("[house rules cut at 32000 chars]"), "the cut is visible");
     });
 }

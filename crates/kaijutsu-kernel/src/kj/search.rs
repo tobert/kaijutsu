@@ -23,6 +23,7 @@ use super::{KjCaller, KjDispatcher, KjResult};
 #[command(
     name = "search",
     about = "Regex search across block content",
+    disable_help_subcommand = true,
     no_binary_name = true
 )]
 pub(crate) struct SearchArgs {
@@ -103,8 +104,28 @@ impl KjDispatcher {
             }
         };
 
-        let kind_filter = parsed.kind.as_deref().and_then(parse_kind);
-        let role_filter = parsed.role.as_deref().and_then(Role::from_str);
+        let kind_filter = match parsed.kind.as_deref() {
+            None => None,
+            Some(raw) => match parse_kind(raw) {
+                Some(k) => Some(k),
+                None => {
+                    return KjResult::Err(format!(
+                        "kj search: unknown --kind '{raw}' (expected text|thinking|tool_call|tool_result|drift|file|error|notification|resource|trace|task)"
+                    ));
+                }
+            },
+        };
+        let role_filter = match parsed.role.as_deref() {
+            None => None,
+            Some(raw) => match Role::from_str(raw) {
+                Some(r) => Some(r),
+                None => {
+                    return KjResult::Err(format!(
+                        "kj search: unknown --role '{raw}' (expected user|model|system|tool|asset)"
+                    ));
+                }
+            },
+        };
 
         let mut matches: Vec<SearchMatch> = Vec::new();
         let cl = parsed.context_lines as usize;
@@ -147,7 +168,7 @@ impl KjDispatcher {
                     matches.push(SearchMatch {
                         context_id: ctx_id.to_hex(),
                         block_id: snap.id.to_key(),
-                        line: idx as u32,
+                        line: idx as u32 + 1,
                         content: (*line).to_string(),
                         before,
                         after,
@@ -174,8 +195,6 @@ impl KjDispatcher {
         }
         let mut out = String::new();
         for m in &matches {
-            // 1-indexed line numbers for display; the JSON keeps 0-indexed
-            // to round-trip with MCP kernel_search.
             for b in &m.before {
                 out.push_str(&format!("  {b}\n"));
             }
@@ -183,7 +202,7 @@ impl KjDispatcher {
                 "{ctx_short}:{block_short}:{lineno}:{content}\n",
                 ctx_short = short_ctx(&m.context_id),
                 block_short = short_block(&m.block_id),
-                lineno = m.line + 1,
+                lineno = m.line,
                 content = m.content,
             ));
             for a in &m.after {
@@ -440,6 +459,26 @@ mod tests {
             "expected 'invalid regex' message: {}",
             result.message()
         );
+    }
+
+    #[tokio::test]
+    async fn search_rejects_unknown_kind_and_role_loudly() {
+        let d = test_dispatcher().await;
+        let principal = PrincipalId::new();
+        let ctx = register_context_with_doc(&d, Some("c"), principal);
+        let c = caller_with_context(ctx);
+
+        let bad_kind = d
+            .dispatch(&[s("search"), s("foo"), s("--kind"), s("bogus")], &c)
+            .await;
+        assert!(!bad_kind.is_ok());
+        assert!(bad_kind.message().contains("unknown --kind"), "got: {}", bad_kind.message());
+
+        let bad_role = d
+            .dispatch(&[s("search"), s("foo"), s("--role"), s("bogus")], &c)
+            .await;
+        assert!(!bad_role.is_ok());
+        assert!(bad_role.message().contains("unknown --role"), "got: {}", bad_role.message());
     }
 
     #[tokio::test]

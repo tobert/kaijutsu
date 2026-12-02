@@ -32,7 +32,7 @@ Every context that does work answers to one other context: its **senpai**. The s
 3. **Performer config**: `[rc.<dir>]`, `[root]`, `[character.<name>]`. Narrowest decides.
 4. **User explicit**: Learned rules (`approval_rules` and `approval_rule_families`) via `kj ledger allow --remember`.
 
-Top wins. A learned human allow overrides config deny. Structural conditions (redirects, background flags, heredocs) drop family-keyed allows to Uncovered, whereas exact digest-keyed rules override them. Verbs decided by their target check literal arguments against the database (e.g., `kj drift push`, `kj context archive`, `kj context demote`, `kj character set --no-root`, and character retirement).
+Top wins. A learned person allow overrides config deny. Structural conditions (redirects, background flags, heredocs) drop family-keyed allows to Uncovered, whereas exact digest-keyed rules override them. Verbs decided by their target check literal arguments against the database (e.g., `kj drift push`, `kj context archive`, `kj context demote`, `kj character set --no-root`, and character retirement).
 
 ## The council gate and Council v2 backend
 
@@ -46,7 +46,7 @@ When enabled in `gate.toml`, the gate consults the council for statements left U
 
 ### Council contexts and backend
 - **Council contexts**: `council-<character>` and `council-system` along the reviewer chain. Root and system contexts vote; character contexts observe.
-- **Council v2 backend (`kaijutsu-council`)**: Speaks Council v2 (`gogi-proto`). The kernel pins council seats under `kernel-<kernel_id>`, reads `/council/v2/identity`, streams `/council/v2/generations` for chat turns, and sends control vectors and CAS media objects.
+- **Council v2 backend (`kaijutsu-council`)**: Speaks Council v2 (`gogi-proto`). The kernel pins council contexts under `kernel-<kernel_id>`, reads `/council/v2/identity`, streams `/council/v2/generations` for chat turns, and sends control vectors and CAS media objects.
 - **House rules**: Enabled via `[council] house_rules = true`, reading the first `AGENTS.md` up from working directory.
 - **Judge shadows and bump questions**: Council judge shadows give opinions. In a bumper mode, council specs can ask whether to proceed or bump.
 - **Decisions backend (`kind = decisions`)**: A hosted Decisions API, OpenRouter's (`https://openrouter.ai/api/alpha/decisions`, models `typesafe/jev-1.13` and `~typesafe/jev-latest`) or Gemini's (`https://generativelanguage.googleapis.com/v1beta/decisions`, model `gemini-decision-1`). It takes state plus a `choice` question and returns each option's probability (`llm/decisions.rs`). It runs no chat turn, so a context performed by a character whose model is on one is refused at create; bind that character as a guardian instead.
@@ -56,14 +56,14 @@ When enabled in `gate.toml`, the gate consults the council for statements left U
 A **guardian** is a non-root character whose model (`character_models`) names the backend that judges escalated shell submissions:
 
 ```sh
-kj character create oss-guardian --rc guardian --model chatgpt/gpt-6.2-sol
-kj character set kohai --guardian oss-guardian        # default for a performer
-kj context set senpai-lane --guardian oss-guardian    # or bind on a senpai context
+kj character create 'oss-guardian' --rc 'guardian' --model 'chatgpt/gpt-6.2-sol'
+kj character set 'kohai' --guardian 'oss-guardian'        # default for a performer
+kj context set 'senpai-lane' --guardian 'oss-guardian'    # or bind on a senpai context
 ```
 
 - **Binding and inheritance (live).** Most specific wins: `contexts.guardian_id`, then the performer's `characters.guardian_id`, then the nearest `contexts.guardian_id` climbing `contexts.senpai_ctx` (a senpai never overrides a performer's own choice), then `gate.toml` (`[character.<name>.guardian]`, `[root.guardian]`, `[rc.<dir>.guardian]`, `[guardian]` `character = "<name>"`). Binding, `gate.toml` edits, and guardian model changes take effect immediately on live contexts with no rotation. Consoles and root consoles are exempt so a broken judge never locks out an operator.
 - **Default-on for model judges.** When a bound guardian's model is on a chat or `decisions` backend, judging is on by default with no `gate.toml` edit needed. Use `[rc.<dir>.guardian] enabled = false` or `[character.<name>.guardian] enabled = false` to opt out. When a bound guardian's model is on a `council` backend, Council v2 runs when `[council]` and the performer's council switch are enabled in `gate.toml`.
-- **Inspect, validate, and replay.** `kj gate status` shows `gate.toml` health, every guardian character, and every live context's resolved guardian, source, and status. `kj gate check [<path>]` validates `gate.toml` without touching live traffic. `kj gate replay --guardian <name> | --model <backend>/<model> [--policy <path>]` re-judges recorded CAS evidence (`council_evidence`) and scores agreement, false allows, and false denies against human ledger decisions.
+- **Inspect, validate, and replay.** `kj gate status` shows `gate.toml` health, every guardian character, and every live context's resolved guardian, source, and status. `kj gate check ['<path>']` validates `gate.toml` without touching live traffic. `kj gate replay --guardian '<name>' | --model '<backend>/<model>' [--policy '<path>']` re-judges recorded CAS evidence (`council_evidence`) and scores agreement, false allows, and false denies against person ledger decisions.
 
 | Guardian character's backend | Judge | It answers | Recorded spec |
 |---|---|---|---|
@@ -92,15 +92,15 @@ Both model judges read the same evidence and share the `[guardian]` provider set
 
 ## Denying an ask
 
-`kj ledger deny <id> --reason "Use the generated report instead."` denies the
-ask and includes the reason in the denial the model reads. `kj ledger show <id>`
+`kj ledger deny '<id>' --reason 'Use the generated report instead.'` denies the
+ask and includes the reason in the denial the model reads. `kj ledger show '<id>'`
 shows the recorded reason. Omit `--reason` to deny without one. With `--remember`,
 the reason belongs to this decision, not to future denials by the rule.
 
 ## Standing rules for a character
 
-`kj ledger allow <request-id> --remember character [--family]` binds a rule to the character performing the ask. Scope `session` covers the context and requester; scope `always` covers everyone.
+`kj ledger allow '<request-id>' --remember character [--family]` binds a rule to the character performing the ask. Scope `session` covers the context and requester; scope `always` covers everyone.
 
 ## Continuation windows and async work
 
-A **continuation window** governs automatic model resumption after yielding (default 30 minutes after the last provider inference request). `kj handoff signoff <note>` closes it immediately. `kj interrupt <target>` stops the loop from outside. A provider's policy refusal also stops it: the turn records stop reason `refused`, and while that is a context's latest turn no drive or wake is admitted (`kj drive` says so before writing anything); a person's prompt starts a newer turn and lifts the hold. The refusal also opens one `refusal` ask for the context's reviewer: `kj ledger allow` lifts the hold and requests a turn on a new epoch, `kj ledger deny` leaves it held, and a person's prompt withdraws a pending ask. Async shell operations return a stable receipt naming the operation and approval dependency.
+A **continuation window** governs automatic model resumption after yielding (default 30 minutes after the last provider inference request). `kj handoff signoff '<note>'` closes it immediately. `kj interrupt '<target>'` stops the loop from outside. A provider's policy refusal also stops it: the turn records stop reason `refused`, and while that is a context's latest turn no drive or wake is admitted (`kj drive` says so before writing anything); a person's prompt starts a newer turn and lifts the hold. The refusal also opens one `refusal` ask for the context's reviewer: `kj ledger allow` lifts the hold and requests a turn on a new epoch, `kj ledger deny` leaves it held, and a person's prompt withdraws a pending ask. Async shell operations return a stable receipt naming the operation and approval dependency.

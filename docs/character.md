@@ -13,14 +13,14 @@ Design and current behavior. Built: the sheet, the keyring, attribution, the han
 | Console | Context `console_ctx` names on a person's sheet. Performed by a non-root character, answering to the person's root console. |
 | Wire facts | `ContextHandleInfo` carries `performer`, `performedByPerson`, `isRootConsole`, `isConsole`, and `isMcpSession`, computed in kernel. |
 | Credentials | `auth.db` binds fingerprints to principals; `add-key --as <character>` binds to an existing character. |
-| Context | Carries `performer`, `senpai_ctx`, `persona`, and copied `context_slots`. Created via `kj character create <character>`. |
+| Context | Carries `performer`, `senpai_ctx`, `persona`, and copied `context_slots`. Created via `kj context create '<character>'`. |
 | Gate layers | `gate.toml` layers: `[global]`, `[rc.<dir>]`, `[root]`, and `[character.<name>]`. Narrowest decides. |
 | Senpai edge | Every context answers to one senpai context (`contexts.senpai_ctx`), except a root console. |
 | Model | One model (`character_models`) plus `distill`, `image`, `audio`, `video`, `speech` slots (`character_slots`). Copied to `context_slots` at creation. |
 | Guardian | Optional `guardian_id` on `characters` and `contexts` (`kj character set --guardian`, `kj context set --guardian`), resolved live (`context → performer → senpai`). |
 | Approval | Asks snapshot performer and reviewer. Reviewer alone decides; performer cannot approve except self-confirmation. |
-| Standing rules | `kj ledger allow <id> --remember character [--family]` binds a rule to the performer. |
-| Retirement | `kj character retire <name>` concludes and archives live contexts performed by the character in one transaction. |
+| Standing rules | `kj ledger allow '<id>' --remember character [--family]` binds a rule to the performer. |
+| Retirement | `kj character retire '<name>'` concludes and archives live contexts performed by the character in one transaction. |
 | Handoff | Ordinary context referenced by `handoff_ctx`, created on first note. |
 | Rc | Runs `/config/rc/<rc_dir>/<verb>/`. Scripts read `KJ_CHARACTER` and `KJ_RC_DIR`. |
 | Rotation | `kj context rotate [<context>]` creates a successor with the predecessor's character, senpai, slots, env, and cwd. |
@@ -41,7 +41,7 @@ reads the previous post and recent source blocks. The next reader can follow
 the block references back to the conversation or score.
 
 Create a context for the configured character with
-`kj context create chomosuke --name rehearsal-reader --env KJ_SUMMARY_CONTEXT=rehearsal`
+`kj context create 'chomosuke' --name 'rehearsal-reader' --env 'KJ_SUMMARY_CONTEXT=rehearsal'`
 to summarize that conversation. Each tick samples its latest 12 included, completed
 user and model text blocks. The memory topic is
 `chomosuke/memory/context-<source-context-id>`. Omit `KJ_SUMMARY_CONTEXT`
@@ -64,7 +64,7 @@ kj board post '@track/band' --title 'handoff' 'Leave beat four of the last chord
 ```
 
 Use `kj board reply '@track/band/handoff' '<direction>'` for later cues.
-Each musician that opted in reads up to 600 characters of the latest vibe
+Each musician that opted in reads up to 600 chars of the latest vibe
 when it starts a phrase. A turn already in progress keeps the observation it read.
 Read the target tick in that musician's prompt, then check the ABC in
 `score-band` and the outcome in `kj transport work --track 'band'`.
@@ -84,11 +84,11 @@ With a General MIDI SoundFont at
 `$XDG_DATA_HOME/kaijutsu/models/soundfont/default.sf2`, each fresh score
 observation can include up to eight seconds from the start of the mix of
 recent committed phrases. At 130 BPM, 256 beats gives the observer about
-two minutes between listens while the players wake every 64 beats. The
+two minutes between listens while the musicians wake every 64 beats. The
 listener replaces its previous clip. The
 track handoff and played ABC still supply the written directions and score.
 
-Chomosuke’s create rc composes its stance with the instructions for the
+Chomosuke's create rc composes its stance with the instructions for the
 source. A conversation reader tracks decisions and open questions. A score
 reader describes one attack, rest, or phrase length in the score or rendered
 clip. It receives parts from the latest played tick on each track so it can
@@ -111,12 +111,12 @@ kj board reply '@track/band/sound' 'Engineer request: Check whether the three ch
 
 The example assumes a Toolie character with the `toolie` rc directory and
 a tool-calling model. For plain LFM3 on Nagaya, set the character model
-with `kj character model set toolie nagaya/lfm3 --max-tokens 256 --effort none`
+with `kj character model set 'toolie' 'nagaya/lfm3' --max-tokens 256 --effort none`
 before creating or rotating Toolie. On this backend `--effort none` sends
 `thinking: false`. Register `contrib/rehearsal_desk.py` with Python as
-the stdio server `rehearsal_desk` in the rehearsal kernel’s `mcp.toml`,
+the stdio server `rehearsal_desk` in the rehearsal kernel's `mcp.toml`,
 then run `kj mcp reload`. An `Engineer request:` gives Toolie the status
-tool. An `Engineer change:` also gives it tools to set a chair’s MIDI
+tool. An `Engineer change:` also gives it tools to set a chair's MIDI
 control and restore its baseline for that turn. To give the desk a control,
 run the script locally with `--establish chords pan 64`, for example. This
 sends the baseline to the synth. Use the same state path and destination for
@@ -124,8 +124,8 @@ the local command and the server. MIDI controller values sent by a score or
 another operator can supersede a desk setting.
 
 Chomosuke writes one observation in plain text. Its rc posts the note to
-the musicians’ vibe and forwards it to the configured desk as an inspection
-request. Toolie decides whether a measurement would help. The listener’s
+the musicians' vibe and forwards it to the configured desk as an inspection
+request. Toolie decides whether a measurement would help. The listener's
 prompt contains the score, optional clip, and any new track handoff. The
 desk keeps its own timing receipts and mixer controls.
 
@@ -134,7 +134,7 @@ and attach it to that track. Its only model tool is `add_note`. The score
 excerpt shows the opening of each part, up to two bars. The listener posts
 a short take and copies an explicit `@Toolie` address into the note. A successful
 call writes to `chomosuke/music-notes/band`. Its rc mirrors the posted body
-to the musicians’ vibe when the turn ends with a final reply. Configure
+to the musicians' vibe when the turn ends with a final reply. Configure
 Toolie with `KJ_OBSERVER_NOTES=chomosuke/music-notes/band` at creation.
 On its next wake, Toolie reads new notes. An opening `@Toolie` in the body
 sends a note to the sound desk with its source block ID. An ordinary note
@@ -142,7 +142,7 @@ requires no engineer turn. Toolie can read board topics with `notes`.
 
 Toolie wakes every 32 beats
 and rotates every eight track phrases in this example. Its claim and result
-refer to the original post. The result carries the desk tool’s recorded
+refer to the original post. The result carries the desk tool's recorded
 output and block references. A turn without a desk call reports that it
 recorded no measurement or change. A successor reports an interrupted claim and
 leaves the decision to retry with the requester.
@@ -158,7 +158,7 @@ A character is one continuous lineage of interactions made of contexts, models, 
 
 Every context answers to one senpai context (`contexts.senpai_ctx`), except a root console (`characters.root_ctx`).
 
-- **Setting and moving the senpai edge**: Set at context creation or fork. Moved with `kj context set <ctx> --senpai <target>`. The kernel refuses cycles and archived targets.
+- **Setting and moving the senpai edge**: Set at context creation or fork. Moved with `kj context set '<ctx>' --senpai '<target>'`. The kernel refuses cycles and archived targets.
 - **What the senpai edge governs**:
   - **Review routing**: Asks climb `senpai_ctx` to the first live character reviewer.
   - **Drift permissions**: `kj drift push .senpai` is allowed in `gate.toml`.
@@ -166,19 +166,19 @@ Every context answers to one senpai context (`contexts.senpai_ctx`), except a ro
 - **Model slots**: `model`, `distill`, `image`, `audio`, `video`, and `speech` live on the character (`character_models`, `character_slots`) and are copied into `context_slots` at context creation. There are no fallbacks and no mid-context recasts. Gate judging binds a guardian character (`guardian_id`) and resolves live.
 
 ### The bridge identity: a key per model character
-`credentials` is keyed by fingerprint (`auth_db.rs:44`), so the string selecting a key from the agent finds the principal. `kaijutsu-mcp` gains `--key-fingerprint` and `--key-file` to connect as a named model character rather than defaulting to `amy`.
+`credentials` is keyed by fingerprint (`auth_db.rs`), so the string selecting a key from the agent finds the principal. `kaijutsu-mcp` takes `--key-fingerprint` and `--key-file` to connect as a named model character rather than defaulting to `amy`.
 
 ```sh
 ssh-keygen -t ed25519 -N "" -C "kaijutsu-lead" -f ~/.ssh/kaijutsu-lead
-kj character create kaijutsu-lead --rc mcp
+kj character create 'kaijutsu-lead' --rc 'mcp'
 kaijutsu-server add-key ~/.ssh/kaijutsu-lead.pub --as kaijutsu-lead
 ssh-add ~/.ssh/kaijutsu-lead
 ```
 
 ### The handoff is an ordinary context
 Each character gets a handoff log: a context with no performer, pointed at by `handoff_ctx`, created by the first `kj handoff note`.
-- `kj handoff note "…"` appends one block to the handoff context.
-- `kj handoff tail [--window N] [<character>]` reads the last N notes.
+- `kj handoff note '<note>'` appends one block to the handoff context.
+- `kj handoff tail [--window N] ['<character>']` reads the last N notes.
 
 ### Bootstrap: the person creates themself
 `kaijutsu-server init --as <name> --key <pubkey-file>` creates a root character with a minted id. Roots are equal: 1 is typical, more than one possible. Adding keys stays host-only, with no anonymous auth.

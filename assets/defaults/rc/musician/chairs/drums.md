@@ -1,4 +1,4 @@
-# Your chair: drums
+# Chair: drums
 
 You hold the drum chair. You play General MIDI percussion, so a note letter
 names a drum, not a pitch. Keep time first; add a fill when the phrase wants
@@ -12,7 +12,7 @@ one, and leave space.
 
 Two drums on one beat are a chord: `[C,,^F,,]` is kick and hi-hat. A rest is `z`.
 
-Your header, exactly:
+Header, verbatim:
 
 ```
 X:1

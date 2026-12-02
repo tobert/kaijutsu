@@ -23,37 +23,37 @@ pub(crate) struct BlockArgs {
 
 #[derive(Subcommand, Debug)]
 enum EditOp {
-    /// Insert text before line N (0-indexed). N == line_count appends.
+    /// Insert text before 1-indexed line N (`1` inserts at start; `line_count + 1` appends).
     Insert {
-        /// Line to insert before (0-indexed; equals line_count to append)
+        /// 1-indexed line to insert before (`line_count + 1` appends at end)
         #[arg(long)]
         line: u32,
         /// Text to insert. A trailing newline is added if missing.
         #[arg(long)]
         content: String,
     },
-    /// Delete lines [start, end) — end exclusive, 0-indexed.
+    /// Delete 1-indexed lines `start..=end` (inclusive).
     Delete {
-        /// First line to delete (0-indexed, inclusive)
+        /// First line to delete (1-indexed, inclusive)
         #[arg(long = "start")]
         start_line: u32,
-        /// First line past the deletion (0-indexed, exclusive)
+        /// Last line to delete (1-indexed, inclusive)
         #[arg(long = "end")]
         end_line: u32,
     },
-    /// Replace lines [start, end) with new content. `--expected` adds
-    /// compare-and-set validation against the current text in that range.
+    /// Replace 1-indexed lines `start..=end` (inclusive) with new content.
+    /// `--expected` checks the current text in that range before writing.
     Replace {
-        /// First line to replace (0-indexed, inclusive)
+        /// First line to replace (1-indexed, inclusive)
         #[arg(long = "start")]
         start_line: u32,
-        /// First line past the replacement (0-indexed, exclusive)
+        /// Last line to replace (1-indexed, inclusive)
         #[arg(long = "end")]
         end_line: u32,
         /// Replacement content. A trailing newline is added if missing.
         #[arg(long)]
         content: String,
-        /// CAS — fail unless the current range matches this text exactly
+        /// Fail unless the current range matches this text
         #[arg(long)]
         expected: Option<String>,
     },
@@ -101,14 +101,14 @@ enum BlockCommand {
         /// Target context: . (default) | .parent | <label> | <hex prefix>
         #[arg(long, short = 'c')]
         context: Option<String>,
-        /// Filter by kind
+        /// Filter by kind: text|thinking|tool_call|tool_result|drift|file|error|notification|resource|trace|task
         #[arg(long)]
         kind: Option<String>,
-        /// Filter by role
+        /// Filter by role: user|model|system|tool|asset
         #[arg(long)]
         role: Option<String>,
     },
-    /// Read a block's full content. Line numbers by default; `--range start:end` for half-open slices (0-indexed).
+    /// Read a block's content. Shows 1-indexed line numbers by default; `--range 'start:end'` reads a 1-indexed inclusive slice.
     Read {
         /// Block id
         block_id: String,
@@ -120,7 +120,7 @@ enum BlockCommand {
         /// Suppress line numbers (default: show them)
         #[arg(long = "no-line-numbers")]
         no_line_numbers: bool,
-        /// Line range "start:end" — 0-indexed, end exclusive. Omit to read all.
+        /// 1-indexed inclusive line range `'start:end'` (e.g. `'1:20'`, `':10'`, `'5:'`). Omit to read all.
         #[arg(long)]
         range: Option<String>,
     },
@@ -786,10 +786,9 @@ impl KjDispatcher {
             }
         };
 
-        // Range parse: "start:end" — 0-indexed, end exclusive (mirrors
-        // BlockReadRequest.range in kaijutsu-mcp's models.rs).
+        // Range parse: "start:end" — 1-indexed, inclusive on both ends.
         let (start, end) = match range {
-            None => (0usize, usize::MAX),
+            None => (1usize, usize::MAX),
             Some(spec) => match parse_range_spec(spec) {
                 Ok(pair) => pair,
                 Err(e) => return KjResult::Err(format!("kj block read: {e}")),
@@ -804,14 +803,12 @@ impl KjDispatcher {
                 "kj block read: range start {start} > clamped end {end_clamped} (block has {total} lines)"
             ));
         }
-        let slice = &all_lines[start..end_clamped];
+        let slice = &all_lines[(start - 1)..end_clamped];
 
         let mut out = String::new();
         for (i, line) in slice.iter().enumerate() {
             if line_numbers {
-                // Display 1-indexed line numbers (matches MCP block_read
-                // convention; range itself stays 0-indexed for slicing).
-                let lineno = start + i + 1;
+                let lineno = start + i;
                 out.push_str(&format!("{:>5}  {}\n", lineno, line));
             } else {
                 out.push_str(line);
@@ -1479,16 +1476,13 @@ impl KjDispatcher {
                 expected,
             } => {
                 if let Some(ref want) = expected {
-                    let actual: String = content
-                        .lines()
-                        .skip(start_line as usize)
-                        .take(end_line.saturating_sub(start_line) as usize)
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    if actual.trim() != want.trim() {
-                        return KjResult::Err(format!(
-                            "kj block edit replace: CAS mismatch — expected {want:?} but found {actual:?}"
-                        ));
+                    if let Err(e) = crate::block_tools::translate::validate_expected_text(
+                        &content,
+                        start_line,
+                        end_line,
+                        want,
+                    ) {
+                        return KjResult::Err(format!("kj block edit replace: CAS mismatch — {e}"));
                     }
                 }
                 let (start, end) = match line_range_to_char_range(&content, start_line, end_line) {
@@ -1843,19 +1837,25 @@ impl KjDispatcher {
 fn parse_range_spec(spec: &str) -> Result<(usize, usize), String> {
     let (lhs, rhs) = spec
         .split_once(':')
-        .ok_or_else(|| format!("range '{spec}' must contain ':' (e.g. '5:10')"))?;
+        .ok_or_else(|| format!("range '{spec}' must contain ':' (e.g. '1:20')"))?;
     let start: usize = if lhs.is_empty() {
-        0
+        1
     } else {
         lhs.parse()
-            .map_err(|_| format!("range start '{lhs}' is not a non-negative integer"))?
+            .map_err(|_| format!("range start '{lhs}' is not a positive integer"))?
     };
+    if start == 0 {
+        return Err("line numbers are 1-indexed (got 0)".to_string());
+    }
     let end: usize = if rhs.is_empty() {
         usize::MAX
     } else {
         rhs.parse()
-            .map_err(|_| format!("range end '{rhs}' is not a non-negative integer"))?
+            .map_err(|_| format!("range end '{rhs}' is not a positive integer"))?
     };
+    if end == 0 {
+        return Err("line numbers are 1-indexed (got 0)".to_string());
+    }
     if end < start {
         return Err(format!("range end {end} < start {start}"));
     }
@@ -2793,7 +2793,7 @@ mod tests {
         let bid = insert_text_block(&d, ctx, "0\n1\n2\n3\n4");
         let c = caller_with_context(ctx);
 
-        // Range "1:3" → lines at indices 1 and 2 ("1" and "2"). End exclusive.
+        // Range "2:3" → lines 2 and 3 ("1" and "2"), 1-indexed inclusive.
         let result = d
             .dispatch(
                 &[
@@ -2801,7 +2801,7 @@ mod tests {
                     s("read"),
                     bid.to_key(),
                     s("--range"),
-                    s("1:3"),
+                    s("2:3"),
                     s("--no-line-numbers"),
                 ],
                 &c,
@@ -2852,7 +2852,7 @@ mod tests {
         match result {
             KjResult::Ok { data: Some(v), .. } => {
                 assert_eq!(v["total_lines"], 3);
-                assert_eq!(v["range_start"], 0);
+                assert_eq!(v["range_start"], 1);
                 assert_eq!(v["range_end"], 3);
                 assert_eq!(v["kind"], "text");
                 assert_eq!(v["role"], "user");
@@ -4275,7 +4275,7 @@ mod tests {
                     bid.to_key(),
                     s("insert"),
                     s("--line"),
-                    s("1"),
+                    s("2"),
                     s("--content"),
                     s("second"),
                 ],
@@ -4304,7 +4304,7 @@ mod tests {
         // 4 lines so we have something to drop.
         let bid = insert_text_block(&d, ctx, "a\nb\nc\nd");
 
-        // Delete lines [1, 3) → drops b and c, keeps a and d.
+        // Delete lines 2..=3 (1-indexed inclusive) → drops b and c, keeps a and d.
         let result = d
             .dispatch(
                 &[
@@ -4313,7 +4313,7 @@ mod tests {
                     bid.to_key(),
                     s("delete"),
                     s("--start"),
-                    s("1"),
+                    s("2"),
                     s("--end"),
                     s("3"),
                 ],
@@ -4332,8 +4332,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn block_edit_delete_empty_range_is_noop() {
-        use crate::kj::KjResult;
+    async fn block_edit_rejects_zero_line_number() {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
@@ -4351,18 +4350,13 @@ mod tests {
                     s("--start"),
                     s("0"),
                     s("--end"),
-                    s("0"),
+                    s("1"),
                 ],
                 &c,
             )
             .await;
-        match result {
-            KjResult::Ok { data: Some(v), .. } => {
-                assert_eq!(v["no_op"], true, "expected no_op marker: {v}");
-            }
-            other => panic!("expected Ok with data, got {other:?}"),
-        }
-        // Content unchanged.
+        assert!(!result.is_ok(), "line 0 must fail loudly");
+        assert!(result.message().contains("1-indexed"), "got: {}", result.message());
         let snap = d
             .block_store()
             .block_snapshots(ctx)
@@ -4382,7 +4376,7 @@ mod tests {
         c.principal_id = principal;
         let bid = insert_text_block(&d, ctx, "alpha\nbeta\ngamma");
 
-        // Replace line [1, 2) with "BETA"
+        // Replace line 2..=2 (1-indexed inclusive) with "BETA"
         let result = d
             .dispatch(
                 &[
@@ -4391,7 +4385,7 @@ mod tests {
                     bid.to_key(),
                     s("replace"),
                     s("--start"),
-                    s("1"),
+                    s("2"),
                     s("--end"),
                     s("2"),
                     s("--content"),
@@ -4443,7 +4437,7 @@ mod tests {
                     bid.to_key(),
                     s("insert"),
                     s("--line"),
-                    s("1"),
+                    s("2"),
                     s("--content"),
                     s("INSERTED"),
                 ],
@@ -4485,7 +4479,7 @@ mod tests {
                     bid.to_key(),
                     s("insert"),
                     s("--line"),
-                    s("1"),
+                    s("2"),
                     s("--content"),
                     s("y"),
                 ],
@@ -4526,7 +4520,7 @@ mod tests {
                     bid.to_key(),
                     s("delete"),
                     s("--start"),
-                    s("1"),
+                    s("2"),
                     s("--end"),
                     s("2"),
                 ],
@@ -4568,7 +4562,7 @@ mod tests {
                     bid.to_key(),
                     s("replace"),
                     s("--start"),
-                    s("1"),
+                    s("2"),
                     s("--end"),
                     s("2"),
                     s("--content"),
@@ -4613,7 +4607,7 @@ mod tests {
                     bid.to_key(),
                     s("replace"),
                     s("--start"),
-                    s("1"),
+                    s("2"),
                     s("--end"),
                     s("2"),
                     s("--content"),
@@ -4653,7 +4647,7 @@ mod tests {
                     bid.to_key(),
                     s("replace"),
                     s("--start"),
-                    s("0"),
+                    s("1"),
                     s("--end"),
                     s("2"),
                     s("--content"),
@@ -4692,7 +4686,7 @@ mod tests {
                     bid.to_key(),
                     s("replace"),
                     s("--start"),
-                    s("0"),
+                    s("1"),
                     s("--end"),
                     s("1"),
                     s("--content"),
@@ -4727,7 +4721,7 @@ mod tests {
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
         c.principal_id = principal;
-        // 3 lines → valid append positions include line=3 (one past last).
+        // 3 lines → append position is line=4 (`line_count + 1`).
         let bid = insert_text_block(&d, ctx, "a\nb\nc");
 
         let result = d
@@ -4738,7 +4732,7 @@ mod tests {
                     bid.to_key(),
                     s("insert"),
                     s("--line"),
-                    s("3"),
+                    s("4"),
                     s("--content"),
                     s("d"),
                 ],
@@ -5155,13 +5149,14 @@ mod tests {
 
     #[test]
     fn parse_range_spec_basic() {
-        assert_eq!(parse_range_spec("0:5").unwrap(), (0, 5));
+        assert_eq!(parse_range_spec("1:5").unwrap(), (1, 5));
         assert_eq!(parse_range_spec("10:20").unwrap(), (10, 20));
+        assert!(parse_range_spec("0:5").unwrap_err().contains("1-indexed"));
     }
 
     #[test]
     fn parse_range_spec_open_ended() {
-        assert_eq!(parse_range_spec(":7").unwrap(), (0, 7));
+        assert_eq!(parse_range_spec(":7").unwrap(), (1, 7));
         let (start, end) = parse_range_spec("3:").unwrap();
         assert_eq!(start, 3);
         assert_eq!(end, usize::MAX);

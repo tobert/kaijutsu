@@ -61,24 +61,18 @@ echo "quiet=$quiet"
 # -- probes: raw data only, with pointers. Failures are data, not exits.
 signal=0
 
-# Overridable so the signal path can be exercised on demand: point it at a
-# missing file and this tick MUST raise. That proof-run is a landing
-# requirement, not a nicety — the failure branch had never once been observed
-# to fire, and a green tick log is not evidence that it can.
-queue_path="${KJ_ASSISTANT_QUEUE:-/home/atobey/exomemory/queue.md}"
-
-# queue: does anything await Amy? Trap 1 — rc on the next line, not `||`.
-# `$queue_path` is deliberately UNQUOTED inside the substitution: kaish does no
-# token pasting, so an inner `"$var"` inside `$( )` is a parse error, not a
-# quoting nicety. (Trap 4, and the proof-run below is what caught it — the
-# quoted form was in this script until the first run refused to parse.)
-# Consequence: keep the queue path space-free.
-set +e
-queue_head="$(head -20 $queue_path)"
-rc=$?
-set -e
-if [[ "$rc" -ne 0 ]]; then
-  queue_head="READ-FAIL: $queue_path"
+# Optional queue file (`KJ_ASSISTANT_QUEUE`). Skip when unset so shipped
+# defaults carry no host-specific personal path.
+queue_path="${KJ_ASSISTANT_QUEUE:-}"
+queue_head="(no queue configured)"
+if test -n "$queue_path"; then
+  set +e
+  queue_head="$(head -20 $queue_path)"
+  rc=$?
+  set -e
+  if [[ "$rc" -ne 0 ]]; then
+    queue_head="READ-FAIL: $queue_path"
+  fi
 fi
 echo "queue head: $queue_head"
 

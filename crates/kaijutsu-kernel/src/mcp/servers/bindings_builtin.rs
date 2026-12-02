@@ -166,9 +166,8 @@ impl McpServerLike for BuiltinBindingsServer {
                 instance: self.instance_id.clone(),
                 name: "bind".to_string(),
                 description: Some(
-                    "Add a registered MCP instance to the calling context's tool \
-                     binding. Fires tool_added notifications for every tool the \
-                     instance exposes."
+                    "Add a registered MCP instance to the calling context's \
+                     loadout. Requires the `admin` capability."
                         .to_string(),
                 ),
                 input_schema: instance_value.clone(),
@@ -177,9 +176,7 @@ impl McpServerLike for BuiltinBindingsServer {
                 instance: self.instance_id.clone(),
                 name: "unbind".to_string(),
                 description: Some(
-                    "Remove an MCP instance from the calling context's tool binding. \
-                     Fires tool_removed notifications for every tool that was \
-                     visible through that instance."
+                    "Remove an MCP instance from the calling context's loadout."
                         .to_string(),
                 ),
                 input_schema: instance_value,
@@ -188,8 +185,8 @@ impl McpServerLike for BuiltinBindingsServer {
                 instance: self.instance_id.clone(),
                 name: "show".to_string(),
                 description: Some(
-                    "Return the calling context's current binding — allowed \
-                     instances in order plus the sticky visible-name map."
+                    "Return the calling context's current loadout: allowed \
+                     instances and resolved tool names."
                         .to_string(),
                 ),
                 input_schema: show_value,

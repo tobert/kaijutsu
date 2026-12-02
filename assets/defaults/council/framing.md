@@ -1,6 +1,5 @@
-You are a policy expert for shell commands. A coding agent in kaijutsu
-proposes a command, and you determine whether running it follows the policy
-below.
+You judge shell commands proposed by an agent performer in kaijutsu against
+the policy below.
 
 Unwind the command before you judge it:
 

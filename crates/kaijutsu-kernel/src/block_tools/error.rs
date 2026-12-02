@@ -9,26 +9,26 @@ use thiserror::Error;
 #[derive(Debug, Error, PartialEq)]
 pub enum EditError {
     /// The requested line number is out of range.
-    #[error("line {requested} is out of range (file has {max} lines)")]
+    #[error("line {requested} is out of range (block has {max} lines)")]
     LineOutOfRange {
-        /// The line number that was requested.
+        /// The 1-indexed line number that was requested.
         requested: u32,
-        /// The maximum valid line number (0-indexed count).
+        /// The maximum valid 1-indexed line position.
         max: u32,
     },
 
     /// Content mismatch during compare-and-set validation.
     #[error(
-        "content mismatch at lines {start_line}..{end_line}\nexpected:\n{expected}\nactual:\n{actual}"
+        "content mismatch at lines {start_line}..={end_line}\nexpected:\n{expected}\nactual:\n{actual}"
     )]
     ContentMismatch {
         /// The expected content.
         expected: String,
         /// The actual content found.
         actual: String,
-        /// Start line of the range.
+        /// 1-indexed start line of the range.
         start_line: u32,
-        /// End line of the range (exclusive).
+        /// 1-indexed end line of the range (inclusive).
         end_line: u32,
     },
 
