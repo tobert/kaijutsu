@@ -332,19 +332,20 @@ mod tests {
         text_block(BlockRole::Model, s)
     }
 
-    fn assistant_text_of(msg: &Message) -> Option<&str> {
+    /// The assistant message's text, its text blocks joined by newlines.
+    fn assistant_text_of(msg: &Message) -> Option<String> {
         if msg.role != Role::Assistant {
             return None;
         }
         match &msg.content {
-            MessageContent::Text(t) => Some(t.as_str()),
-            MessageContent::Blocks(blocks) => blocks.iter().find_map(|b| {
-                if let ContentBlock::Text { text } = b {
-                    Some(text.as_str())
-                } else {
-                    None
-                }
-            }),
+            MessageContent::Text(t) => Some(t.clone()),
+            MessageContent::Blocks(blocks) => {
+                let texts: Vec<&str> = blocks.iter().filter_map(|b| match b {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                }).collect();
+                (!texts.is_empty()).then(|| texts.join("\n"))
+            }
         }
     }
 
@@ -717,11 +718,11 @@ mod tests {
     }
 
     #[test]
-    fn many_model_text_blocks_concatenate_within_one_assistant_turn() {
+    fn many_model_text_blocks_share_one_assistant_turn() {
         // Streaming assistant text arrives as multiple Model+Text blocks
-        // before the next user prompt boundary. The translator joins
-        // them into a single assistant message — verify the mailbox
-        // preserves that behavior incrementally.
+        // before the next user prompt boundary. The translator puts them
+        // in one assistant message, one text block each; verify the
+        // mailbox preserves that behavior incrementally.
         let blocks = vec![
             user_text("explain it"),
             model_text("part one"),
