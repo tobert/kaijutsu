@@ -61,6 +61,7 @@ mod tracks;
 mod documents;
 mod lineage;
 mod llm_backends;
+mod hosted_tools;
 mod llm_characters;
 mod approvals;
 mod review;

@@ -283,6 +283,14 @@ impl KernelDb {
         validate_choice("verbosity", row.verbosity.as_deref(), &VERBOSITIES)?;
         validate_choice("reasoning_summary", row.reasoning_summary.as_deref(), &REASONING_SUMMARIES)?;
         validate_choice("replay_phase", row.replay_phase.as_deref(), &REPLAY_PHASES)?;
+        // The hosted tools stay with the model; a backend that cannot run
+        // them is refused rather than left to fail at the next context.
+        self.check_backend_runs(row.backend_id, &self.character_hosted_tools(row.principal_id)?).map_err(|error| match error {
+            KernelDbError::Validation(why) => KernelDbError::Validation(format!(
+                "{why}; `kj character model hosted remove` takes the tool off before the model moves"
+            )),
+            other => other,
+        })?;
         if let Some(kib) = row.preview_kib {
             use crate::runtime::embedded_kaish::PreviewLimit;
             let (min, max) = (PreviewLimit::MIN_KIB as i64, PreviewLimit::MAX_KIB as i64);

@@ -897,6 +897,58 @@ CREATE TABLE IF NOT EXISTS character_models (
 );
 CREATE INDEX IF NOT EXISTS idx_character_models_backend ON character_models(backend_id);
 
+-- ── Hosted tools ───────────────────────────────────────────────
+-- Tools the model provider runs inside its reply (web search), offered by
+-- a character's model (docs/hosted-tools.md). A context copies them into
+-- its `model` slot when it is made; the copy refuses a tool the slot's
+-- backend does not run. `wire_type` is the provider's versioned tool type.
+CREATE TABLE IF NOT EXISTS character_model_hosted_tools (
+    principal_id BLOB    NOT NULL REFERENCES characters(principal_id),
+    name         TEXT    NOT NULL CHECK (name <> ''),
+    wire_type    TEXT    NOT NULL CHECK (wire_type <> ''),
+    max_uses     INTEGER CHECK (max_uses IS NULL OR max_uses > 0),
+    PRIMARY KEY (principal_id, name)
+);
+
+-- The hosts a hosted tool may reach (`allow`) or may not (`block`).
+CREATE TABLE IF NOT EXISTS character_model_hosted_tool_domains (
+    principal_id BLOB NOT NULL,
+    name         TEXT NOT NULL,
+    domain       TEXT NOT NULL CHECK (domain <> ''),
+    rule         TEXT NOT NULL CHECK (rule IN ('allow', 'block')),
+    PRIMARY KEY (principal_id, name, domain),
+    FOREIGN KEY (principal_id, name) REFERENCES character_model_hosted_tools(principal_id, name) ON DELETE CASCADE
+);
+
+-- A context slot's copy of its hosted tools, fixed with the slot.
+CREATE TABLE IF NOT EXISTS context_slot_hosted_tools (
+    context_id BLOB    NOT NULL,
+    role       TEXT    NOT NULL,
+    name       TEXT    NOT NULL CHECK (name <> ''),
+    wire_type  TEXT    NOT NULL CHECK (wire_type <> ''),
+    max_uses   INTEGER CHECK (max_uses IS NULL OR max_uses > 0),
+    PRIMARY KEY (context_id, role, name),
+    FOREIGN KEY (context_id, role) REFERENCES context_slots(context_id, role)
+);
+
+CREATE TABLE IF NOT EXISTS context_slot_hosted_tool_domains (
+    context_id BLOB NOT NULL,
+    role       TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    domain     TEXT NOT NULL CHECK (domain <> ''),
+    rule       TEXT NOT NULL CHECK (rule IN ('allow', 'block')),
+    PRIMARY KEY (context_id, role, name, domain),
+    FOREIGN KEY (context_id, role, name) REFERENCES context_slot_hosted_tools(context_id, role, name)
+);
+CREATE TRIGGER IF NOT EXISTS context_slot_hosted_tools_never_changed_u BEFORE UPDATE ON context_slot_hosted_tools
+BEGIN SELECT RAISE(ABORT, 'context_slot_hosted_tools rows are never changed'); END;
+CREATE TRIGGER IF NOT EXISTS context_slot_hosted_tools_never_changed_d BEFORE DELETE ON context_slot_hosted_tools
+BEGIN SELECT RAISE(ABORT, 'context_slot_hosted_tools rows are never changed'); END;
+CREATE TRIGGER IF NOT EXISTS context_slot_hosted_tool_domains_never_changed_u BEFORE UPDATE ON context_slot_hosted_tool_domains
+BEGIN SELECT RAISE(ABORT, 'context_slot_hosted_tool_domains rows are never changed'); END;
+CREATE TRIGGER IF NOT EXISTS context_slot_hosted_tool_domains_never_changed_d BEFORE DELETE ON context_slot_hosted_tool_domains
+BEGIN SELECT RAISE(ABORT, 'context_slot_hosted_tool_domains rows are never changed'); END;
+
 -- ── Characters (principal + sheet) ──────────────────────────────
 -- The persistent someone a name resolves to: a principal id plus a small,
 -- normalized sheet. `principal_id` carries no FK — the kernel never reads

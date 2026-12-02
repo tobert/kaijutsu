@@ -505,12 +505,13 @@ pub fn apply_tunables(mut opts: BuildOpts, tunables: &SlotTunables) -> BuildOpts
     opts.reasoning_summary = tunables.reasoning_summary.clone();
     opts.replay_phase = tunables.replay_phase.clone();
     opts.decide = tunables.decide.clone();
+    opts.hosted = tunables.hosted.clone();
     opts
 }
 
 /// A hosted tool a request offers its provider, which runs it inside the
 /// reply (docs/hosted-tools.md).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostedToolSpec {
     /// The tool's name on the wire, which its calls carry (`web_search`).
     pub name: String,
@@ -874,6 +875,7 @@ mod tests {
 
         fn tunables(max_tokens: Option<u64>) -> SlotTunables {
             SlotTunables {
+                hosted: Vec::new(),
                 max_tokens,
                 temperature: Some(0.5),
                 top_p: Some(0.8),

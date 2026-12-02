@@ -589,6 +589,7 @@ impl KjDispatcher {
             .map_err(|e| format!("could not write the description's turn record: {e}. The call was not made."))?;
         let slot = &bound.slot;
         let tunables = crate::llm::SlotTunables {
+            hosted: Vec::new(),
             max_tokens: None,
             temperature: slot.temperature,
             top_p: slot.top_p,

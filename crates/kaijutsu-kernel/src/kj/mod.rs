@@ -1121,6 +1121,7 @@ impl KjDispatcher {
         // thinking style, the one-shot turns thinking off.
         let slot = &bound.slot;
         let tunables = crate::llm::SlotTunables {
+            hosted: Vec::new(),
             max_tokens: None,
             temperature: slot.temperature,
             top_p: slot.top_p,

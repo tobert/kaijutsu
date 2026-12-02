@@ -309,6 +309,7 @@ pub(super) fn copy_character_into(conn: &Connection, source: ContextId, child: C
          FROM context_slots WHERE context_id = ?1",
         params![blob_param(source.as_bytes()), blob_param(child.as_bytes())],
     )?;
+    super::hosted_tools::copy_slot_hosted_tools(conn, source, child)?;
     Ok(true)
 }
 
@@ -451,6 +452,7 @@ impl KernelDb {
                 replay_phase: model.replay_phase.clone(),
             };
             self.copy_one_slot(context_id, MODEL, &subject, model.backend_id, &model.model, tunables.clone(), model_only)?;
+            self.copy_character_hosted_tools(context_id, principal_id, model.backend_id)?;
             if !slots.iter().any(|slot| slot.role == DISTILL) {
                 self.copy_one_slot(context_id, DISTILL, &subject, model.backend_id, &model.model, tunables, ModelOnly::default())?;
             }
