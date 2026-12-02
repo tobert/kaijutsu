@@ -24,7 +24,7 @@ a context at boundary events (create, fork, cold start, or attach).
 - **Exclusions (`kj stage exclude|include`).** Excluding a system instruction
   block takes effect on the next turn. Excluding conversation history blocks
   takes effect on the next hydration boundary:
-  `kj stage exclude <id> && kj fork` hydrates a child without those blocks.
+  `kj stage exclude '<id>' && kj fork` hydrates a child without those blocks.
 
 ## The context graph: forks, senpai, and drift
 
@@ -51,20 +51,20 @@ Three distinct edges connect contexts:
   `kj stage commit`.
 
 ### Drift and dead letters (`kj drift`)
-- **Immediate by default.** `kj drift push <dst> <content...>` writes a
+- **Immediate by default.** `kj drift push '<dst>' '<content...>'` writes a
   `BlockKind::Drift` block directly into the destination context and runs the
   destination's `drift` rc lifecycle. `.senpai` addresses the caller's
   `senpai_ctx`; `.parent` addresses `forked_from`.
 - **Staging.** `kj drift push --stage` queues a `StagedDrift` in the durable
   drift queue context (`ensure_drift_queue_context`) until `kj drift flush` or
-  `kj drift cancel <id>`.
-- **Distillation.** `kj drift push --summarize`, `kj drift pull <src>`, and
+  `kj drift cancel '<id>'`.
+- **Distillation.** `kj drift push --summarize`, `kj drift pull '<src>'`, and
   `kj drift merge` distill a context using the caller's `distill` slot.
 - **Turn boundary.** A drift never starts or extends a turn on its own unless
   the destination's `drift` rc script calls `kj drive`.
 - **Console gate.** A drift into a person's console (`characters.console_ctx`)
   lands held (`Status::Pending` and `excluded = true`) and opens an ask;
-  `kj ledger allow <id>` releases it.
+  `kj ledger allow '<id>'` releases it.
 - **Retries and `lost+found`.** Failed deliveries retry up to
   `MAX_DRIFT_RETRIES` (5), then move to the durable dead-letter log and drain
   into the well-known `lost+found` context (`ensure_lost_found_context`).
@@ -94,8 +94,8 @@ separate batch before using relative paths in that directory.
   again. `context_rotations` records each rotation until it commits or is
   abandoned, and the kernel's start abandons any it still records, with a
   notice in the predecessor's log.
-- **Archive (`kj context archive <id> --confirm`) and promote
-  (`kj context promote <id>`).** Contexts are never deleted. Archiving runs the
+- **Archive (`kj context archive '<id>' --confirm`) and promote
+  (`kj context promote '<id>'`).** Contexts are never deleted. Archiving runs the
   performer's `archive` rc lifecycle, abandons pending asks for that context,
   and marks `archived_at` while retaining all blocks, lineage, execution
   receipts, and approval history. From the live senpai context it plays, a
@@ -117,7 +117,7 @@ blocks:
   tool outputs or thinking. Archived automatically when its source context is
   archived.
 - **Media description shadows (`kind = 'description'`).** Created on demand by
-  `kj shadow describe <block_id>` and performed by the source context's own
+  `kj shadow describe '<block_id>'` and performed by the source context's own
   character using its `image` (or `audio` / `video`) media slot copied as the
   shadow's `model` slot. Each generated description block is linked in
   `rendition_links` and cached in `rendition_index` by `(cas_hash, kind,
@@ -128,10 +128,10 @@ blocks:
 
 - **Driving, pinging, and waiting.** `kj drive '<ctx>' --prompt '<brief>'` starts one
   autonomous turn on a target context. Without `--prompt`, the turn runs against the
-  context's existing block log. A seat that holds `drive` without `operator` (a kohai)
+  context's existing block log. A context that holds `drive` without `operator` (a kohai)
   may drive only itself and its senpai (`.senpai`); `operator` reaches any
   context. `--if-idle` starts the turn only when the target has none running,
-  and a busy target is left alone with nothing written. `kj ping <ctx>` is an
+  and a busy target is left alone with nothing written. `kj ping '<ctx>'` is an
   opaque worker-level wake signal with no sender-authored message: the kernel
   writes a trusted notice naming the sender and any recent shared board
   activity, then wakes the target (or feeds the running turn's ingress so
@@ -143,7 +143,7 @@ blocks:
   the next wait (`status: idle | ask | running`).
 - **Claude Code peers (`kj cc`).** A bound `kaijutsu-mcp` session attaches in
   the peer registry as `mcp/<label>`. `kj cc list` reads Claude Code's own
-  session files (`~/.claude/sessions/`) and `kj cc send <session> <msg>`
+  session files (`~/.claude/sessions/`) and `kj cc send '<session>' '<msg>'`
   delivers a message into a live session's inbox, behind the ledger.
 
 ## Agent sessions
@@ -183,7 +183,7 @@ mirrors.
 `kjc kj <verb>` or `kjc sh '<command>'`. With no `--context` it binds the
 session `kjc` (agent `kjc`, or `--session <name>`), so every call lands in one
 context performed by the `kjc` character, which `gate.toml` addresses as
-`[character.kjc]`; make it once with `kj character create kjc --rc mcp`. A
+`[character.kjc]`; make it once with `kj character create 'kjc' --rc 'mcp'`. A
 command runs in the context's working directory, never the caller's:
 `kjc sh 'cd ~/src/foo && cat file'`. The bridge caches the
 binding for its connection; a reconnect after a kernel restart attaches again

@@ -24,7 +24,7 @@ selected topic. New activity can reorder the index while you read.
 | Move through boards, topics, or posts | Up / Down | D-pad up / down |
 | Open the selected board or topic | Enter | South (A) |
 | Scroll a post by a page | Page Up / Page Down | Left / right shoulder |
-| Visit Chomosuke’s most recently active notes topic | G | West (X) |
+| Visit Chomosuke's most recently active notes topic | G | West (X) |
 | Return from Chomosuke, go up one level, or leave the board index | Esc | East (B) |
 
 The index covers up to 24 topics active in the last 24 hours. Opening a topic
@@ -52,8 +52,8 @@ at the selected source. Press `v` on a revealed diff to open the full viewer.
 
 A thread joins the selected event to the call's position between dialogue
 turns. If the result contains a patch or the creation receipt names its
-block ID, the thread also reaches that patch. “Earlier call” and “Later
-call” mark calls outside the visible passage. A patch with no recorded
+block ID, the thread also reaches that patch. "Earlier call" and "Later
+call" mark calls outside the visible passage. A patch with no recorded
 link stands alone. A glint runs once along a newly selected thread.
 The Heroic reduced-motion setting keeps the thread still.
 
@@ -107,7 +107,7 @@ and the screen stays as it was.
 **Disk is the source of truth.** File buffers are caches, never replacements for disk.
 - **`dirty_file_buffers` swap table:** Unsaved work is persisted in durable file documents as swap files. On reopen, the kernel announces recovered swaps rather than serving them silently.
 - **W12 changed-on-disk guard:** `:w` refuses to overwrite a file when disk generation has advanced past the buffer's load generation, unless overridden with `:w!`.
-- **`kj swap` management:** Use `kj swap list`, `kj swap ack <path>`, and `kj swap discard <path>` to inspect and resolve recovered swaps explicitly.
+- **`kj swap` management:** Use `kj swap list`, `kj swap ack '<path>'`, and `kj swap discard '<path>'` to inspect and resolve recovered swaps explicitly.
 
 ## Agent control over BRP
 
@@ -121,15 +121,15 @@ the dock's connection text ends with `AGENT CONTROL`.
 stamps the action with the active context that binds it, and with `Global` when
 none does (the `Ctrl+A` chords and wheel scroll fire as `Global` too). While
 control is off it returns error code -23100. It refuses `ToggleAgentControl`:
-the latch belongs to the player. It has no text parameter.
+the latch belongs to the person. It has no text parameter.
 
 `kaijutsu/request_control` takes `{"reason": "<why>"}` and works with control
 off or on. It returns `on`, `pending`, or `requested`, and records the request
 without opening control. While a request waits, the hints line starts with
 `^A g allow | ^A G refuse | agent asks: <reason>` (the reason is clipped to 80
-characters). `Ctrl+A g` allows it and `Ctrl+A G` (`DenyAgentControl`) refuses
+chars). `Ctrl+A g` allows it and `Ctrl+A G` (`DenyAgentControl`) refuses
 it; an unanswered request expires after 60 seconds. `kaijutsu/act` refuses both
-actions: the answer is the player's.
+actions: the answer is the person's.
 
 `kaijutsu/state` is read-only and answers while control is off. It returns the
 screen, the focus area, the active contexts, the active context id, whether

@@ -133,10 +133,9 @@ enum CharacterCommand {
     /// change reaches a running context at `kj context rotate`.
     #[command(subcommand)]
     Model(super::slot::CharacterModelCommand),
-    /// A character's `distill` slot (the model that summarizes), `gate`
-    /// slot (its council server), and media slots (`image`, `audio`, `video`).
-    /// A context copies the slots when it is made, so a change reaches a
-    /// running context at `kj context rotate`.
+    /// A character's `distill` slot (the model that summarizes) and media slots
+    /// (`image`, `audio`, `video`, `speech`). A context copies the slots when
+    /// it is made, so a change reaches a running context at `kj context rotate`.
     #[command(subcommand)]
     Slot(super::slot::CharacterSlotCommand),
     /// Retire a character and conclude and archive every live context it plays.

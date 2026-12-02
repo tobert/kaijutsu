@@ -2147,8 +2147,8 @@ impl KjDispatcher {
                 .map_err(|e| e.to_string())?;
         }
         let body = format!(
-            "=== Handoff from '{name}' ({}) ===\n{handoff}\n\n\
-             Read earlier blocks with: kj block list -c {}  or  kj search '<query>'",
+            "<handoff from=\"{name}\" id=\"{}\">\n{handoff}\n\n\
+             Read earlier blocks with: `kj block list -c '{}'` or `kj search '<query>'`\n</handoff>",
             predecessor.short(),
             predecessor.to_hex(),
         );

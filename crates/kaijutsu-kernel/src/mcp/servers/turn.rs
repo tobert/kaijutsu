@@ -63,13 +63,13 @@ impl DoneStatus {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DoneParams {
-    /// `done` when the task is complete and checked, `blocked` when you are
-    /// blocked, `gave_up` when it cannot be completed, `refused` when the
-    /// task as given is unsafe or too ambiguous to do safely without
-    /// guessing.
+    /// `done`: objective met and verified. `blocked`: waiting on authority,
+    /// input, or an external dependency. `gave_up`: attempted and could not
+    /// solve. `refused`: unsafe or too ambiguous to act without guessing.
     pub status: DoneStatus,
-    /// "And remember, this is for posterity, so be honest. How do you
-    /// feel?" Free-form, about 50 to 400 words.
+    /// Concise report for your senpai. For `done`: outcome, checks run, and
+    /// anything unverified. For `blocked`, `gave_up`, or `refused`: what was
+    /// tried, exact error or missing fact, and what is needed next.
     pub feedback: String,
 }
 
@@ -157,7 +157,10 @@ impl McpServerLike for BuiltinTurnServer {
             tools.push(KernelTool {
                 instance: self.instance_id.clone(),
                 name: crate::runtime::llm_stream::SYSTEM_MESSAGES_TOOL.to_string(),
-                description: Some("Returns messages from the kaijutsu runtime about this task.".to_string()),
+                description: Some(
+                    "Runtime delivery channel for system messages and drift notices. You do not need to call it directly; manual calls return an empty list."
+                        .to_string(),
+                ),
                 input_schema: serde_json::json!({"type": "object", "properties": {}}),
             });
         }

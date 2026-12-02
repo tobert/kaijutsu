@@ -109,13 +109,13 @@ fn held_message(target: &str, ask: &str) -> String {
     about = "Move information between contexts: push text, or distill a context with a model",
     after_help = concat!(
         "Examples:\n",
-        "  kj fork --name approach-a --prompt \"try X\"\n",
-        "      Fork a child that runs its first turn; we stay on the parent.\n",
-        "  kj drift pull approach-a \"summarize what you tried\"\n",
+        "  `kj fork --name 'approach-a' --prompt 'try X'`\n",
+        "      Fork a child that runs its first turn; stays on the parent.\n",
+        "  `kj drift pull 'approach-a' 'summarize what you tried'`\n",
         "      Distill the child's work into this context.\n",
-        "  kj drift push main \"retry logic in client.rs:142 drops errors silently\"\n",
+        "  `kj drift push 'main' 'retry logic in client.rs:142 drops errors silently'`\n",
         "      Send a finding now, with no model. A turn running there reads it after its next tool round.\n",
-        "  kj drift merge\n",
+        "  `kj drift merge`\n",
         "      From inside a fork, distill the fork's work back into its parent.",
     ),
     disable_help_subcommand = true,
@@ -129,10 +129,10 @@ pub(crate) struct DriftArgs {
 #[derive(Subcommand, Debug)]
 enum DriftCommand {
     /// Send content to a target context now: it lands in the target's log,
-    /// and a turn running there reads it after its next tool round. It
-    /// never starts or extends a turn. A drift into the console waits
-    /// for its human instead: it reaches the console's model only after
-    /// `kj ledger allow <id>`. With --summarize, distill the caller's whole
+    /// and a turn running there reads it after its next tool round. It does
+    /// not start or extend a turn on its own. A drift into a console waits
+    /// for its person: it reaches the console's model only after
+    /// `kj ledger allow '<id>'`. With --summarize, distill the caller's whole
     /// context instead of sending literal content. With --stage, queue it for a later
     /// flush instead of delivering now. Refuses an archived or concluded
     /// target.

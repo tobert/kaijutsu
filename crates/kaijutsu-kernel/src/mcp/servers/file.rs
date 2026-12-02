@@ -1,5 +1,5 @@
-//! `FileToolsServer` — virtual MCP server exposing file tools (read, edit,
-//! write, glob, grep) through the broker.
+//! `FileToolsServer` — virtual MCP server exposing file tools (`read`,
+//! `view_image`, `edit`, `write`, `glob`) through the broker.
 
 use std::sync::Arc;
 
@@ -96,7 +96,7 @@ pub struct WriteParams {
 pub struct GlobParams {
     /// Glob pattern (e.g., `**/*.rs`).
     pub pattern: String,
-    /// Directory to search (defaults to VFS root).
+    /// Directory to search (defaults to the context's working directory; walking '/' is refused).
     #[serde(default)]
     pub path: Option<String>,
 }

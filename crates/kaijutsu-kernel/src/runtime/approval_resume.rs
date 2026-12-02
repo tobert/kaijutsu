@@ -166,7 +166,7 @@ mod approval_pair_tests {
         );
 
         assert!(seed.contains("approved the action"), "{seed}");
-        assert!(seed.contains("It did NOT run: no shell could be built"), "{seed}");
+        assert!(seed.contains("It did not run: no shell could be built"), "{seed}");
         assert!(seed.contains(&output.to_key()), "{seed}");
     }
 
@@ -262,7 +262,7 @@ fn unrun_turn_seed(
     };
     format!(
         "{who} {decision} the action you were waiting on: {description}\n\n\
-         It did NOT run. Block {} carries the same message. Do not retry the \
+         It did not run. Block {} carries the same message. Do not retry the \
          {decision} action.",
         output_block_id.to_key()
     )
@@ -283,7 +283,7 @@ fn no_shell_turn_seed(
     };
     format!(
         "{who} approved the action you were waiting on: {description}\n\n\
-         It did NOT run: no shell could be built ({error}). {receipt} Ask \
+         It did not run: no shell could be built ({error}). {receipt} Ask \
          again after fixing the context."
     )
 }
@@ -744,7 +744,7 @@ async fn act_on_executable_answer(
         return if tell {
             ExecAction::Tell(format!(
                 "{who} approved the action you were waiting on: {}\n\n\
-                 It did NOT run: {why}. Block {} carries the same message. Ask again.",
+                 It did not run: {why}. Block {} carries the same message. Ask again.",
                 answer.description,
                 output_block_id.to_key()
             ))

@@ -22,4 +22,4 @@ The kernel's capabilities are **ergonomic nudges, not security**: a deny-by-defa
 
 - **Capabilities:** `Instance`, `Facade`, `Exec`, `Drift`, `Fork`, `Editor`, `House`, `Operator`, `OutputLimit`.
 - **Context loadouts (`ContextToolBinding`):** Restrict what tools and verbs a context can reach, preventing footguns by construction.
-- **House verbs:** The `kj` verbs that run the Kaijutsu house itself (`ledger`, `rc`, `binding`, `cast`, `config`, `transport`, and others in `crates/kaijutsu-kernel/src/kj/house.rs`) require the `house` capability. Worker loadouts (`coder`, `toolie`, `musician`) omit it, hiding those verbs from `kj help` so workers see their tasks and not kernel administration.
+- **House verbs:** The `kj` verbs that run the Kaijutsu house itself (`ledger`, `rc`, `binding`, `cast`, `config`, `transport`, and others in `crates/kaijutsu-kernel/src/kj/house.rs`) require the `house` capability. Worker loadouts (`kohai`, `toolie`, `musician`) omit it, hiding those verbs from `kj help` so workers see their tasks and not kernel administration.

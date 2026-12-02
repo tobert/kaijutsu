@@ -138,7 +138,7 @@ fn warn_if_near_context_window(
          Remedies: exclude large blocks then fork; `kj fork --compact`; if this model's window \
          is wrong, re-pin it with \
          `kj backend model set {provider_name} {model_name} --context-window <N>` and rotate \
-         the instance to bind it."
+         the context to bind it."
     );
     tracing::warn!("{detail}");
 
@@ -2985,16 +2985,16 @@ fn settle_refusal(
 fn turn_end_notice(event: &TurnFlow, refused: bool) -> Option<String> {
     const TAIL: &str = "It gave no complete reply; do not resume it unless asked.";
     if refused && matches!(event, TurnFlow::Failed { .. }) {
-        return Some("(The previous request got no reply because the provider declined it. Continue from the last result.)".into());
+        return Some("[The previous request got no reply because the provider declined it. Continue from the last result.]".into());
     }
     match event {
         TurnFlow::Completed { reason: TurnStopReason::Cancelled { .. }, .. } =>
-            Some(format!("(The previous turn was interrupted before it finished. {TAIL})")),
+            Some(format!("[The previous turn was interrupted before it finished. {TAIL}]")),
         TurnFlow::Failed { error, .. } => {
             let line = error.lines().next().unwrap_or_default().trim().trim_end_matches('.');
             let reason: String = line.chars().take(200).collect();
             let cut = if reason.len() < line.len() { "..." } else { "" };
-            Some(format!("(The previous turn failed before it finished: {reason}{cut}. {TAIL})"))
+            Some(format!("[The previous turn failed before it finished: {reason}{cut}. {TAIL}]"))
         }
         _ => None,
     }
@@ -9869,7 +9869,7 @@ mod lifetime_tests {
             let notice = history.last().unwrap();
             assert_eq!(notice.role, crate::llm::Role::System, "{ending} partial={partial}: {history:#?}");
             let expected = if ending == "cancel" {
-                "(The previous turn was interrupted before it finished. It gave no complete reply; do not resume it unless asked.)"
+                "[The previous turn was interrupted before it finished. It gave no complete reply; do not resume it unless asked.]"
             } else {
                 "(The previous turn failed before it finished: LLM stream error: protocol: provider fell over. It gave no complete reply; do not resume it unless asked.)"
             };
@@ -10101,7 +10101,7 @@ mod lifetime_tests {
         assert_eq!(user_text(sent[1].last().unwrap()), Some("a note"), "{:#?}", sent[1]);
         let notice = &sent[1][sent[1].len() - 2];
         assert_eq!(notice.role, crate::llm::Role::System, "the interrupt notice precedes the note: {:#?}", sent[1]);
-        assert!(notice.as_text().unwrap().starts_with("(The previous turn was interrupted"), "{notice:?}");
+        assert!(notice.as_text().unwrap().starts_with("[The previous turn was interrupted"), "{notice:?}");
         kernel.shutdown_runtime_worker().await.unwrap();
     }
 

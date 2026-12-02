@@ -38,7 +38,7 @@ pub(crate) struct DriveArgs {
     #[arg(long)]
     if_idle: bool,
     /// Target context to drive (label or id; `.senpai` is the context this one
-    /// answers to). A seat without the `operator` capability may drive only
+    /// answers to). A context without the `operator` capability may drive only
     /// itself and its senpai. Defaults to the current context.
     target: Option<String>,
 }

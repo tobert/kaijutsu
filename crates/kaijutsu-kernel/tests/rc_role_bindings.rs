@@ -592,49 +592,44 @@ async fn only_house_seats_hold_the_house_capability_body() {
     let h = harness().await;
     let root = ensure_root(&h, "amy").await;
     let mut seats = vec![("root", root)];
-    for ty in ["mcp", "banto", "senpai", "coder", "kohai", "toolie", "musician"] {
+    for ty in ["mcp", "banto", "senpai", "kohai", "toolie", "musician"] {
         let ctx = create_typed(&h, &format!("seat-{ty}"), ty).await;
         seats.push((ty, ctx));
     }
     for (ty, ctx) in seats {
         let binding = h.kernel.broker().binding(&ctx).await
             .unwrap_or_else(|| panic!("{ty} rc must seed a binding"));
-        let house = !matches!(ty, "senpai" | "coder" | "kohai" | "toolie" | "musician");
+        let house = !matches!(ty, "senpai" | "kohai" | "toolie" | "musician");
         assert_eq!(binding.allows(&Capability::House), house, "{ty}: house");
     }
 }
 
-/// A coder or kohai keeps the work authorities (drift, fork, exec, editor) and
+/// A kohai keeps the work authorities (drift, fork, exec, editor, drive) and
 /// drops the ones that run the instrument: the kj verbs for context lifecycle
-/// and the beat belong to a house seat. A kohai also holds `drive`, which
-/// without `operator` reaches only itself and its senpai (`kj drive`); a coder
-/// does not drive.
+/// and the beat belong to a house context.
 #[test]
-fn coder_loadout_is_a_worker_loadout() {
+fn kohai_loadout_is_a_worker_loadout() {
     run_on_rc_stack(|| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("build current-thread runtime")
-            .block_on(coder_loadout_is_a_worker_loadout_body());
+            .block_on(kohai_loadout_is_a_worker_loadout_body());
     });
 }
 
-async fn coder_loadout_is_a_worker_loadout_body() {
+async fn kohai_loadout_is_a_worker_loadout_body() {
     let h = harness().await;
-    for dir in ["coder", "kohai"] {
-        let ctx = create_typed(&h, &format!("{dir}-seat"), dir).await;
-        let binding = h.kernel.broker().binding(&ctx).await
-            .unwrap_or_else(|| panic!("{dir} rc must seed a binding"));
-        for cap in [Capability::Drift, Capability::Fork, Capability::Exec, Capability::Editor,
-                    Capability::Facade("shell".into())] {
-            assert!(binding.allows(&cap), "{dir} should allow {cap:?}");
-        }
-        for cap in [Capability::House, Capability::Operator, Capability::Transport,
-                    Capability::System, Capability::ConfigWrite, Capability::Admin] {
-            assert!(!binding.allows(&cap), "{dir} must not allow {cap:?}");
-        }
-        assert_eq!(binding.allows(&Capability::Drive), dir == "kohai", "{dir}: drive");
+    let ctx = create_typed(&h, "kohai-seat", "kohai").await;
+    let binding = h.kernel.broker().binding(&ctx).await
+        .expect("kohai rc must seed a binding");
+    for cap in [Capability::Drift, Capability::Fork, Capability::Exec, Capability::Editor,
+                Capability::Drive, Capability::Facade("shell".into())] {
+        assert!(binding.allows(&cap), "kohai should allow {cap:?}");
+    }
+    for cap in [Capability::House, Capability::Operator, Capability::Transport,
+                Capability::System, Capability::ConfigWrite, Capability::Admin] {
+        assert!(!binding.allows(&cap), "kohai must not allow {cap:?}");
     }
 }
 

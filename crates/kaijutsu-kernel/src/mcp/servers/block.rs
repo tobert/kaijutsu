@@ -42,9 +42,6 @@ pub struct BlockCreateParams {
     /// Initial content.
     #[serde(default)]
     pub content: Option<String>,
-    /// Metadata (path, language, tool_name, etc.).
-    #[serde(default)]
-    pub metadata: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -63,15 +60,15 @@ pub struct BlockEditParams {
     pub operations: Vec<EditOp>,
 }
 
-/// Edit operation on a block.
+/// Edit operation on a block (1-indexed line numbers, inclusive ranges).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum EditOp {
-    /// Insert text before a line.
+    /// Insert text before 1-indexed line `line` (`1` inserts at start; `line_count + 1` appends at end).
     Insert { line: u32, content: String },
-    /// Delete lines from start_line to end_line (exclusive).
+    /// Delete 1-indexed lines `start_line..=end_line` (inclusive).
     Delete { start_line: u32, end_line: u32 },
-    /// Replace lines with new content, with optional CAS validation.
+    /// Replace 1-indexed lines `start_line..=end_line` (inclusive) with `content`.
     Replace {
         start_line: u32,
         end_line: u32,
@@ -82,15 +79,15 @@ pub enum EditOp {
     },
 }
 
-// `offset` and `delete_count` are character-indexed (`String::chars()`), not
+// `offset` and `delete_count` are char-indexed (`String::chars()`), not
 // UTF-8 byte offsets.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct BlockSpliceParams {
     /// Block ID to edit.
     pub block_id: String,
-    /// Zero-based character offset (Unicode scalar values, not UTF-8 bytes) where the edit begins.
+    /// Zero-based char offset (Unicode scalar values, not UTF-8 bytes) where the edit begins.
     pub offset: usize,
-    /// Number of characters to delete starting at `offset`.
+    /// Number of chars to delete starting at `offset`.
     pub delete_count: usize,
     /// Text to insert at `offset`.
     pub insert: Option<String>,
@@ -100,10 +97,10 @@ pub struct BlockSpliceParams {
 pub struct BlockReadParams {
     /// Block ID to read.
     pub block_id: String,
-    /// Include line numbers.
+    /// Prepend 1-indexed `N→ ` line numbers (default: true).
     #[serde(default = "default_true")]
     pub line_numbers: bool,
-    /// [start_line, end_line] (0-indexed, exclusive end).
+    /// Optional 1-indexed inclusive `[start_line, end_line]` range matching `block_read` line numbers.
     #[serde(default)]
     pub range: Option<(u32, u32)>,
 }
@@ -144,22 +141,13 @@ pub struct BlockListParams {
     pub kind: Option<String>,
     /// Filter by status: pending, running, waiting, done, error, draft.
     pub status: Option<String>,
-    /// Filter file blocks by path prefix.
-    pub path_prefix: Option<String>,
-    /// DAG traversal depth.
-    #[serde(default = "default_depth")]
-    pub depth: u32,
-}
-
-fn default_depth() -> u32 {
-    1
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct BlockStatusParams {
     /// Block ID to update.
     pub block_id: String,
-    /// New status.
+    /// New status: pending, running, waiting, done, or error (draft is reserved for client compose).
     pub status: String,
 }
 
@@ -407,15 +395,15 @@ impl McpServerLike for BlockToolsServer {
     /// a shared helper first; do not re-derive it.
     async fn list_tools(&self, _ctx: &CallContext) -> McpResult<Vec<KernelTool>> {
         Ok(vec![
-            tool_def::<BlockCreateParams>(&self.instance_id, "block_create", "Create a new block with role, kind, and optional content")?,
-            tool_def::<BlockAppendParams>(&self.instance_id, "block_append", "Append text to a block")?,
-            tool_def::<BlockEditParams>(&self.instance_id, "block_edit", "Edit block content atomically with line operations")?,
-            tool_def::<BlockSpliceParams>(&self.instance_id, "block_splice", "Character-based editing (for programmatic tools). offset/delete_count are whole-block CHARACTER positions, not the line-relative byte offsets block_search reports.")?,
-            tool_def::<BlockReadParams>(&self.instance_id, "block_read", "Read block content with optional line numbers and range")?,
-            tool_def::<BlockSearchParams>(&self.instance_id, "block_search", "Search within a block using regex or literal patterns. match_start/match_end are BYTE offsets within the matched line. block_char_start/block_char_end are the same match as whole-block CHARACTER offsets — feed these directly into block_splice's offset/delete_count.")?,
-            tool_def::<BlockListParams>(&self.instance_id, "block_list", "List blocks with optional filters")?,
-            tool_def::<BlockStatusParams>(&self.instance_id, "block_status", "Set block status: pending, running, waiting, done, or error")?,
-            tool_def::<KernelSearchParams>(&self.instance_id, "kernel_search", "Search across all blocks using regex, with filters and context")?,
+            tool_def::<BlockCreateParams>(&self.instance_id, "block_create", "Create a new block in the current context with role, kind, and optional content.")?,
+            tool_def::<BlockAppendParams>(&self.instance_id, "block_append", "Append text to an existing block.")?,
+            tool_def::<BlockEditParams>(&self.instance_id, "block_edit", "Edit block content atomically with 1-indexed line operations (`insert`, `delete`, `replace`). Ranges are inclusive (`start_line..=end_line`).")?,
+            tool_def::<BlockSpliceParams>(&self.instance_id, "block_splice", "Edit a block by 0-based whole-block `char` (Unicode scalar) offsets (`offset`, `delete_count`), not the line-relative byte offsets `block_search` reports.")?,
+            tool_def::<BlockReadParams>(&self.instance_id, "block_read", "Read block content with 1-indexed line numbers and optional 1-indexed inclusive `range` (`[start_line, end_line]`).")?,
+            tool_def::<BlockSearchParams>(&self.instance_id, "block_search", "Search within a block using regex or literal patterns. Returns 1-indexed `line`, line-relative byte offsets (`match_start`/`match_end`), and whole-block 0-based `char` offsets (`block_char_start`/`block_char_end`) for `block_splice`.")?,
+            tool_def::<BlockListParams>(&self.instance_id, "block_list", "List non-draft blocks across loaded kernel documents with optional `parent_id`, `kind`, and `status` filters.")?,
+            tool_def::<BlockStatusParams>(&self.instance_id, "block_status", "Set a block's status (`pending`, `running`, `waiting`, `done`, or `error`).")?,
+            tool_def::<KernelSearchParams>(&self.instance_id, "kernel_search", "Search across blocks using regex with optional document, kind, and role filters. Returns 1-indexed `line` numbers.")?,
             tool_def::<SvgBlockParams>(&self.instance_id, "svg_block", "Append an SVG block to the current context. Renders as vector graphics inline.")?,
             tool_def::<AbcBlockParams>(&self.instance_id, "abc_block", "Append an ABC music notation block. Validates parse; renders as sheet music inline.")?,
             tool_def::<DiffBlockParams>(&self.instance_id, "diff_block", "Append a unified-diff block to the current context. Validates the diff parses strictly; renders as a diff view inline.")?,
@@ -578,13 +566,25 @@ impl McpServerLike for BlockToolsServer {
                 let total_lines = line_count(content);
 
                 let formatted_content = if let Some((start, end)) = p.range {
+                    if start == 0 || end == 0 {
+                        return Err(McpError::Protocol(
+                            "block_read: line numbers are 1-indexed (got 0)".to_string(),
+                        ));
+                    }
+                    if end < start {
+                        return Err(McpError::Protocol(format!(
+                            "block_read: range end ({end}) must be >= start ({start})"
+                        )));
+                    }
                     if p.line_numbers {
                         extract_lines_with_numbers(content, start, end)
                     } else {
+                        let start_idx = (start - 1) as usize;
+                        let count = (end - start + 1) as usize;
                         content
                             .lines()
-                            .skip(start as usize)
-                            .take((end.saturating_sub(start)) as usize)
+                            .skip(start_idx)
+                            .take(count)
                             .collect::<Vec<_>>()
                             .join("\n")
                     }
@@ -637,11 +637,8 @@ impl McpServerLike for BlockToolsServer {
                         break;
                     }
 
-                    // The whole-block BYTE offset of this line's start, so a
-                    // match's line-relative byte range can be projected into
-                    // block-relative units below. Computed once per line,
-                    // not per match.
-                    let line_byte_start = line_to_byte_offset(content, line_num as u32)
+                    let one_based_line = line_num as u32 + 1;
+                    let line_byte_start = line_to_byte_offset(content, one_based_line)
                         .map_err(|e| McpError::Protocol(format!("block_search: {e}")))?;
 
                     for cap in regex.find_iter(line) {
@@ -649,23 +646,23 @@ impl McpServerLike for BlockToolsServer {
                             break;
                         }
 
-                        let ctx_start = (line_num as u32).saturating_sub(p.context_lines);
-                        let ctx_end = ((line_num as u32) + p.context_lines + 1).min(total_lines);
+                        let ctx_start = one_based_line.saturating_sub(p.context_lines).max(1);
+                        let ctx_end = (one_based_line + p.context_lines).min(total_lines);
 
                         let context_content = extract_lines_with_numbers(content, ctx_start, ctx_end);
 
                         // Project the line-relative BYTE match range into a
-                        // whole-block CHARACTER range: multibyte text earlier
+                        // whole-block char range: multibyte text earlier
                         // in the block (or earlier in this same line) makes
                         // byte and char counts diverge, and `block_splice`
-                        // only accepts characters.
+                        // only accepts chars.
                         let block_char_start =
                             byte_to_char_offset(content, line_byte_start + cap.start());
                         let block_char_end =
                             byte_to_char_offset(content, line_byte_start + cap.end());
 
                         search_matches.push(SearchMatch {
-                            line: line_num as u32,
+                            line: one_based_line,
                             content: context_content,
                             match_start: cap.start() as u32,
                             match_end: cap.end() as u32,
@@ -861,7 +858,7 @@ impl McpServerLike for BlockToolsServer {
                                 search_matches.push(KernelSearchMatch {
                                     document_id: context_id.to_hex(),
                                     block_id: snapshot.id.to_key(),
-                                    line: line_idx as u32,
+                                    line: line_idx as u32 + 1,
                                     content: line.to_string(),
                                     before,
                                     after,
@@ -1477,7 +1474,7 @@ mod tests {
             "block_edit",
             serde_json::json!({
                 "block_id": block_id.to_key(),
-                "operations": [{"op": "insert", "line": 1, "content": "line2"}],
+                "operations": [{"op": "insert", "line": 2, "content": "line2"}],
             }),
         )
         .await;
@@ -1513,7 +1510,7 @@ mod tests {
             "block_edit",
             serde_json::json!({
                 "block_id": block_id.to_key(),
-                "operations": [{"op": "replace", "start_line": 1, "end_line": 2, "content": "rust", "expected_text": "world"}],
+                "operations": [{"op": "replace", "start_line": 2, "end_line": 2, "content": "rust", "expected_text": "world"}],
             }),
         )
         .await;
@@ -1526,7 +1523,7 @@ mod tests {
             "block_edit",
             serde_json::json!({
                 "block_id": block_id.to_key(),
-                "operations": [{"op": "replace", "start_line": 0, "end_line": 1, "content": "goodbye", "expected_text": "wrong"}],
+                "operations": [{"op": "replace", "start_line": 1, "end_line": 1, "content": "goodbye", "expected_text": "wrong"}],
             }),
         )
         .await;
@@ -1619,6 +1616,8 @@ mod tests {
         let response: serde_json::Value = serde_json::from_str(&text_of(&res)).unwrap();
         let matches = response["matches"].as_array().unwrap();
         assert_eq!(matches.len(), 2); // apple and apricot
+        assert_eq!(matches[0]["line"], 1);
+        assert_eq!(matches[1]["line"], 3);
     }
 
     /// No matches is an answer: a success payload with an empty `matches`
@@ -2164,8 +2163,8 @@ mod tests {
             serde_json::json!({
                 "block_id": block_id.to_key(),
                 "operations": [
-                    {"op": "replace", "start_line": 0, "end_line": 1, "content": "AAA", "expected_text": "aaa"},
-                    {"op": "replace", "start_line": 1, "end_line": 2, "content": "BBB", "expected_text": "WRONG"}
+                    {"op": "replace", "start_line": 1, "end_line": 1, "content": "AAA", "expected_text": "aaa"},
+                    {"op": "replace", "start_line": 2, "end_line": 2, "content": "BBB", "expected_text": "WRONG"}
                 ]
             }),
         )
@@ -2195,8 +2194,8 @@ mod tests {
             serde_json::json!({
                 "block_id": block_id.to_key(),
                 "operations": [
-                    {"op": "replace", "start_line": 0, "end_line": 1, "content": "AAA", "expected_text": "aaa"},
-                    {"op": "replace", "start_line": 1, "end_line": 2, "content": "BBB", "expected_text": "bbb"}
+                    {"op": "replace", "start_line": 1, "end_line": 1, "content": "AAA", "expected_text": "aaa"},
+                    {"op": "replace", "start_line": 2, "end_line": 2, "content": "BBB", "expected_text": "bbb"}
                 ]
             }),
         )
@@ -2258,8 +2257,8 @@ mod tests {
             serde_json::json!({
                 "block_id": block_id.to_key(),
                 "operations": [
-                    {"op": "delete", "start_line": 0, "end_line": 1},
-                    {"op": "replace", "start_line": 1, "end_line": 2, "content": "ZZZ"}
+                    {"op": "delete", "start_line": 1, "end_line": 1},
+                    {"op": "replace", "start_line": 2, "end_line": 2, "content": "ZZZ"}
                 ]
             }),
         )
@@ -2592,7 +2591,7 @@ mod tests {
             serde_json::json!({
                 "block_id": block_id.to_key(),
                 "operations": [
-                    {"op": "insert", "line": 1, "content": "INSERTED"}
+                    {"op": "insert", "line": 2, "content": "INSERTED"}
                 ]
             }),
         )
@@ -2619,7 +2618,7 @@ mod tests {
             serde_json::json!({
                 "block_id": block_id.to_key(),
                 "operations": [
-                    {"op": "delete", "start_line": 1, "end_line": 2}
+                    {"op": "delete", "start_line": 2, "end_line": 2}
                 ]
             }),
         )
@@ -2644,7 +2643,7 @@ mod tests {
             serde_json::json!({
                 "block_id": block_id.to_key(),
                 "operations": [
-                    {"op": "replace", "start_line": 1, "end_line": 2, "content": "new"}
+                    {"op": "replace", "start_line": 2, "end_line": 2, "content": "new"}
                 ]
             }),
         )
@@ -2672,7 +2671,7 @@ mod tests {
             serde_json::json!({
                 "block_id": block_id.to_key(),
                 "operations": [
-                    {"op": "replace", "start_line": 1, "end_line": 2,
+                    {"op": "replace", "start_line": 2, "end_line": 2,
                      "content": "fresh", "expected_text": "stale"}
                 ]
             }),

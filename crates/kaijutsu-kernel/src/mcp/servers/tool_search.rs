@@ -18,7 +18,7 @@ use super::super::context::CallContext;
 use super::super::error::{McpError, McpResult};
 use super::super::schema::tool_input_schema;
 use super::super::server_like::{McpServerLike, ServerNotification};
-use super::super::types::{InstanceId, KernelCallParams, KernelTool, KernelToolResult};
+use super::super::types::{InstanceId, KernelCallParams, KernelTool, KernelToolResult, ToolContent};
 
 const DEFAULT_LIMIT: u32 = 20;
 
@@ -156,7 +156,7 @@ impl McpServerLike for BuiltinToolSearchServer {
         });
         Ok(KernelToolResult {
             is_error: false,
-            content: vec![],
+            content: vec![ToolContent::Json(payload.clone())],
             structured: Some(payload),
         })
     }

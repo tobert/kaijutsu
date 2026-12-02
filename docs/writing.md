@@ -1,173 +1,192 @@
 # Writing and terms
 
+Kaijutsu is a cybernetic system: people and models coupled through shared state,
+bounded authority, and verifiable feedback. Model-facing prose — system
+instructions, tool schemas, help text, runtime notices, and error messages — is
+part of that coupling. Read this guide before editing prose, comments, published
+help, schemas, or documentation.
 
-Kaijutsu keeps a small, predictable instrument so existing skill transfers. This
-guide keeps a small, predictable subset of English for the same reason. Read it
-before editing prose, comments, published help, or documentation.
+## Cybernetic stance
 
-Absorbed from kaish's `AGENTS.md` (2026-08-18) and adapted — the rules are
-shared, the vocabulary is ours. Where a rule collided with kaijutsu's existing
-prose, the collision is named below rather than silently resolved.
+Write coupling specifications, not personalities.
 
-## Vocabulary choices
+Frontier models arrive with their own trained dispositions and reasoning styles.
+Kaijutsu's goal is for each model to come through as itself — a Claude as a
+Claude, a Gemini as a Gemini, a GPT as a GPT — rather than wearing a costume.
+Pushing a forced persona, self-honorific (`banto-san`), metaphor (`game master`),
+or feelings prompt (`How do you feel?`) diverts attention into stylistic mimicry
+and degrades reasoning. Role names (`senpai`, `kohai`, `banto`) name a functional
+place in the loop and stop there.
 
-Keep the vocabulary small. This limits the number of distinct words, not the
-length of the text — a familiar word may need a longer sentence.
+Every sentence that faces a model should supply at least one of four things the
+model cannot infer on its own:
 
-Use plain words instead of figures of speech. Make the intended meaning
-available from the words themselves, including in second-language or
-partial-context use.
+1. **Position and authority.** What objective this context owns, whom it answers
+   to (`senpai`, played by either a model or a person), and where its authority
+   stops (`gate`).
+2. **Observables.** Where live state lives (`<situation>`, `kj`, `shell`), how
+   asynchronous signals arrive (`drift`, completion notices), and the separation
+   of observed output, inference, and unverified assumption.
+3. **Effectors and invariants.** What each tool or command does, when to choose
+   it, its units, indexing, defaults, limits, and return shape.
+4. **Verification and closure.** How to check work where it is used, when to
+   repair a local reversible error versus escalating an out-of-scope or
+   irreversible one, and how to close or hand off the turn (`done`, `drift`,
+   `handoff`).
 
-Use an established technical term when kaijutsu gives it one meaning. Those
-terms live in the Terms table below.
+If a line supplies none of these — if it pushes tone, narrates project history,
+or repeats a fact another surface already carries — cut it. State instructions
+positively and calmly; reserve harsh emphasis for genuine invariants rather than
+routine guidance.
 
-Use the public word instead of a tool's private term. Write "18% fewer
-allocations," not "18% fewer blocks," because `block` already names a kaijutsu
-concept — a private term that collides with a public one is the worst case.
+## One fact, one home
 
-Use American spelling to match the corpus: `modeled`, not `modelled`.
+Published text reaches models through distinct surfaces. Put each fact in the
+surface that owns it instead of repeating it across layers:
 
-## One term, one meaning
+- **`<situation>` (`llm/system_prompt.rs`).** Turn-start identity facts
+  (`context`, `model`, `performer`, `senpai`), appended at the end of the
+  system prompt. Static prompts and arrival cards leave these facts to
+  `<situation>` rather than repeating them.
+- **`S00-stance.md` (`/config/rc/<rc_dir>/create/`).** First block of the
+  system prompt (`S00` lexical order). States loop responsibility, authority
+  boundary, epistemic discipline, and verification contract (~80–160 words).
+  Direct second-person (`you`), plain ASCII, zero CLI flags.
+- **`S05-env.md` (`<environment>`).** Second block of the system prompt. States
+  Kaijutsu runtime mechanics for this performer's loadout: how work arrives,
+  how to coordinate with `.senpai` or kohai, and how a turn ends.
+- **`<house_rules>` (`S36-house-rules.kai`).** Workspace `AGENTS.md`, wrapped in
+  XML so markdown headings stay bounded inside the system prompt.
+- **Runtime notifications (`BlockKind::Notification`).** Volatile turn-1 or
+  per-turn facts (`<arrival>`, `<handoff>`, `<predecessor>`, `<orient>`,
+  timestamps) stay out of `BlockKind::Text` so they do not bust prompt caches.
+  Emit only facts absent from `<situation>` and relevant to the context's
+  capabilities. Delimit structured blocks with XML tags (`<arrival>`, `<drift>`)
+  and one-line runtime states with square brackets (`[exit 1]`,
+  `[turn interrupted: ...]`) rather than ASCII banners (`=== ... ===`) or
+  double parentheses (`((...))`).
+- **Tool schemas (`mcp/servers/`, contextual builtins, `kaijutsu-mcp`).**
+  Agent-Computer Interface contracts. Lead with what the tool does and when to
+  use it; state every parameter's units, **1-indexed** line numbers (matching
+  `read`, `kj block`, `kj search`, `grep -n`, and `sed -n`), defaults, and
+  closed value sets; end with the return and error shape.
+- **`kj` help (`crates/kaijutsu-kernel/docs/help/kj.md` and clap `///`).**
+  Progressive reveal: `kj help` maps the verbs in the caller's loadout;
+  `kj <verb> --help` gives exact behavior, defaults, and examples. Every `///`
+  on a clap struct reflects into `kj --help` and `KjBuiltin` schemas — put
+  mechanism, history, and design rationale in `//` comments instead.
+- **Error blocks and refusals.** Read by the model that triggered them. Lead
+  with what happened (`nothing was run`, `line 9 out of range 1..=6`), name the
+  condition, and give the next command when known.
 
-Pick one word for each concept and keep it. Do not vary a word for style.
+Do not infer published text by grepping source alone — check the emitted
+`--help` or tool schema directly. When touching a `kj` verb, audit every `///`
+on its clap struct.
 
-Two words carry kaijutsu meanings that differ from kaish's guide. Ours win in
-this repo:
+## Vocabulary and precision
 
-- **`surface`** is a real kaijutsu noun, not a hedge: a place a player acts on
-  the instrument (the conversation surface, a write surface, the RPC surface,
-  the `kj` surface). It is legitimate when the thing named is a surface. It is
-  a hedge when it stands in for a specific artifact — then name the tool schema,
-  the error message, the help topic, or the RPC method instead.
-- **`seam`** is where two mechanisms are joined and one can be replaced. It is
-  ours and it stays. Use `boundary` for the line that separates available
-  actions from mechanism behind them. They are different words for different
-  things; do not treat them as synonyms.
+Keep the vocabulary small and plain. Make meaning available from the words
+themselves without figures of speech, idioms, or cultural references. Use
+American spelling (`modeled`, `canceled` in prose; preserve wire enum spellings
+like `cancelled` where an API defines them).
 
-Cross-references take one form per target: `` see `kj help <topic>` `` for a
-help topic, and `docs/<file>.md`, "Section name" for a design document. Link
-instead of re-explaining.
+Pick one word for each concept and keep it:
 
-## Provide specific values
+- **`surface`** is a real Kaijutsu noun, not a hedge: an interface where a
+  person or model acts on the instrument (the conversation surface, the RPC
+  surface, the `kj` surface). When you mean a single artifact, name it directly
+  (the tool schema, the error message, the `--help` text, the RPC method).
+- **`seam`** is where two mechanisms join and one can be replaced. Use
+  **`boundary`** for the line separating permitted actions or trust scopes from
+  what lies outside them.
+- **Line numbers are 1-indexed** across file tools, block tools, `kj block`, and
+  `kj search`. Offset-based splices (`block_splice`) use 0-based `char`
+  (Unicode scalar value) positions and say `char` rather than `character`.
 
-Whenever it is practical, give the public exit code, size, flag, default, and
-condition. This saves a round trip and gives a model a clear observation to
-update against.
+Cross-references take one form per target: `` see `kj <verb> --help` `` for CLI
+help, and `docs/<file>.md`, "Section name" for a design document. Link instead
+of re-explaining.
+
+## Specific values and examples
+
+Give specific exit codes, byte or KiB limits, line indexing, flags, defaults,
+and conditions whenever practical. Concrete values save round trips and give a
+model an exact observation to update against:
 
 > Before: Oversize output fails.
 >
-> After: Oversize output spills to a file and exits 3.
+> After: Output over 16 KiB keeps its first 4 KiB and last 12 KiB, with a
+> `[cut: lines A-B, ...]` marker naming the full copy in `/v/cas`.
 
-State the default and the condition too — "reads stdin when no files are given",
-"off by default; applies to `-r` only".
+Use the same prose in human and model contexts. Put the rule before its
+justification so truncation keeps the rule. Repeat a rule in the error that
+enforces it.
 
-## Fast and informative failures
+Show the correct example before explaining it so the example carries the rule:
 
-Make errors, warnings, and failures informative and, where possible,
-instructive. Lead with the consequence, name the condition, and suggest the next
-step when it is known.
-
-**Code comments explain non-obvious intent, constraints, or uncertainty — not
-history or plans.** Keep dates, rulings, quotes, slice numbers, commit hashes,
-and project-wide rules out of Rust and schema comments; those belong in `git
-log`, `docs/devlog.md`, and `docs/issues.md`. Don't restate what the identifier
-or code already says. A `docs/<file>.md` pointer is enough when deeper context
-helps.
-
-Text that faces users, agents, and models must not leak internals. An internal
-module path is unresolvable to its reader and should appear only in an assertion
-or an error that indicates a real defect in kaijutsu.
-
-## Published text
-
-Some of what we write is shipped to models as part of their working context.
-Treat it as a product surface, not as a comment.
-
-Published in kaijutsu:
-
-- **`kj` help.** Every `///` on a clap struct field is reflected out of
-  `kj_command()` into help that agents read. Describe the argument's behavior
-  there. Put mechanism and rationale in `//` comments.
-- **MCP tool schemas.** Tool and parameter descriptions reach every connected
-  client.
-- **`docs/kj-help/`.** Help topics, read by models mid-task.
-- **rc instructions** under `/config/rc` — `.kai` scripts author system-text
-  blocks, reading Markdown companions when needed. This is the most expensive prose in the repo; every token competes.
-- **Error blocks.** `BlockKind::Error` text is read by the model that caused it.
-
-> Before: `/// List rc lifecycle runs (the durable "did the rc lifecycle`
-> `/// actually fire" checklist — approval_ledger::rc_runs), or, with a run`
-> `/// id, show one run's per-script detail. A bare positional (not a --run`
-> `/// flag) to match show <request_id>'s shape ...`
->
-> After: `/// List rc lifecycle runs, most recent first. With a run id, show`
-> `/// that run's per-script detail.`
-
-Do not infer the published text by grepping the source — read what the reflection
-actually emits, by running the command's `--help` or reading the tool schema.
-When you touch a `kj` verb, audit every `///` on its clap struct; the visit
-supplies the context needed to judge each line.
-
-## Write for model context
-
-Use the same prose in human and model contexts. Assume the context may be
-truncated: put the rule before its justification, so a cut keeps the rule.
-Teach syntax with examples. Repeat a rule in the error that enforces it.
-
-## The example is the rule
-
-Show the correct example before explaining it. Make the example carry the rule
-by itself, so the explanation is confirmation rather than the only source.
-
-`kj stage exclude <id> && kj fork` — exclude unwanted conversation history,
-then hydrate a child without it. Stored system instruction exclusions affect
-the next turn directly; see `docs/rc.md`.
+`kj stage exclude '<id>' && kj fork` — exclude unwanted blocks, then hydrate a
+child without them.
 
 Avoid incorrect examples. When one is necessary, put the correct form first and
-mark the error next to it:
-`kj block read 'abc12345#7'`; `kj block read abc12345#7 # error — kaish eats the #`.
+mark the error inline:
+`kj block read 'abc12345#7'`; `kj block read abc12345#7 # error: kaish treats # as a comment`.
 
-## Commands in examples
+### Commands in examples
 
-Show a `kj` or kaish command the way kaish reads it: in backticks, with every id, label, path, and placeholder in single quotes.
+Show a `kj` or kaish command the way kaish parses it: in backticks, with every
+id, label, path, literal argument, and placeholder in single quotes:
 
 `kj block read -c '9d9b3c0b' 'abc12345#7'` and `kj drive '<ctx>' --prompt '<brief>'`.
 
-An id can be read as a number (kaish refuses a leading zero as one) or hold a character that is syntax (`#` starts a comment), so quote it every time, even where it would parse bare. Flags and `.`, `.parent`, `.senpai` need no quotes. Use double quotes only where a variable or substitution must expand. A hint a command prints for the next step follows the same form.
+An unquoted hex id with a leading zero is rejected as an octal/padded number in
+kaish, and `#` starts a comment, so quote ids and placeholders every time. Flags
+and `.`, `.parent`, `.senpai` need no quotes. Use double quotes only when a
+variable or command substitution must expand. Runtime hints printed for the next
+step follow the same quoting rule.
+
+### Comments vs. published text
+
+Code comments (`//`) explain non-obvious intent, constraints, or honest
+uncertainty — leave dates, slice numbers, commit hashes, and rules already in
+`docs/` out of code comments. Keep published text (`///` on clap or `JsonSchema`
+types, RC `.md` files, error strings) free of internal Rust module paths (`::`),
+private struct names, and storage-engine internals.
 
 ## Terms
 
-Terms that carry a guarantee. **This table is the source.** The list grows when
-a collision appears in real prose, not in advance.
+Terms that carry a guarantee. **This table is the source.** Add a term when a
+collision appears in real prose, not in advance.
 
 | Term | Part of speech | Meaning |
 |---|---|---|
-| kernel | noun | The kaijutsu kernel. Not the OS kernel, and not kaish's execution core — say "kaish kernel" when you mean that one. |
-| context | noun | The durable, kernel-sequenced, multi-writer side: block log, exclusions, edits, metadata. |
-| conversation | noun | The live append-only message sequence shipped to the LLM, hydrated from a context at a boundary event. |
-| document | noun | The storage primitive in the block store. A context is metadata on a `Conversation` document; the two words are not interchangeable. |
-| block | noun | One authored unit in a document. Never use it for an allocation, a disk block, or a UI rectangle. |
-| player | noun | Anyone acting on the instrument — human, model, connected app, sibling context. All players are inside one trust boundary. |
-| capability | noun | An ergonomic nudge that narrows focus and removes a footgun. Never a security control, and never a statement that a player is less trusted. |
-| loadout | noun | The set of capabilities a context is given. Where mistake-prevention is routed. |
-| council context | noun | The context labeled `council-<character>` that holds a character's guidance for the council (`docs/approval-identity.md`). The set read along the reviewer chain is "the reviewer contexts". Not "voice", which names a musical voice (ABC `V:`, MIDI). |
-| performer | noun | The character that plays a context (`contexts.performer`), fixed when the context is made (`docs/character.md`). Not "context character" or "character instance", and not "seat", which is the council's word for the context whose calls it gates. |
-| root console | noun | A root character's own context, the one `characters.root_ctx` names: it has no senpai and runs no model turns. Not "the console". |
-| console | noun | The model console a person talks to, the context `characters.console_ctx` names (bootstrap labels it `console`), performed by a non-root character and answering to the person's root console. Not "ROOT" and not "root console". |
-| seat | noun | Only the council's: the context whose calls the council gates (`docs/approval-identity.md`). For a context a character plays, say "context"; for the character in operation, say "performer". |
-| gate | noun, verb | The check that stops a statement to ask its assigned reviewer. The one place that authority lives. |
-| reader's block | noun | The block an act on "the block I am looking at" applies to: the last block that fits the act, at or above the reader's line, or the newest that fits on the live tail (`kaijutsu_present::reader::target`). Not the edge, which is where the player's submit says the context ended. |
-| ask | noun | A durable row a gate leaves behind, waiting for a decision. Answered through `kj ledger`. |
-| continuation window | noun | Policy window for automatically resuming a model conversation after it yields. It lasts 30 minutes from the last actual provider inference request, not a yield. It expresses KV-cache and cost expectations, not a guaranteed cache lifetime or an ask expiry; see `docs/approval-identity.md`, "Continuation windows and async work". |
-| fork | noun, verb | Making a child context. Its parent is `forked_from`; the context graph is a forest. |
-| drift | noun, verb | An overlay edge between contexts, deliberately cyclic. Never unify it with fork. |
-| shadow | noun | Two kinds, named in full where either could be meant. A *context shadow* follows a source context and holds renditions of its blocks (`docs/contexts.md`). A *command shadow* is a builtin that hides a host command of the same name, as `ps` does. |
-| rendition | noun | A block in a shadow made from a source block: speech, a description, an image, a swarm trace. Not "derivative" and not "projection", which is the council's word for a seat's context value. |
-| speech | noun | Audio a model or TTS engine makes from text. Not "voice", which names a musical voice. |
-| hydrate | verb | To build a conversation from a context. Happens only at a boundary event. |
-| sequence | verb, noun | What the kernel does to every accepted mutation. There is exactly one sequencer. |
-| fail loudly | verb phrase | An error is explicit and immediate. We never continue on a wrong assumption, and we prefer crashing to corrupting. |
-| character | noun | The persistent someone a name resolves to; human or model. A principal with a sheet (`docs/character.md`). For a text unit say code point, glyph, or `char`, never character. |
-| headless kernel | noun | A kernel started with `--headless` (`KernelMode::Headless`): it runs with little input from people, as under a harness, and turns on behavior an interactive kernel leaves off, such as asking for `done` after a text-only reply. Not a turn property; for a turn the kernel drove, say autonomous turn. |
-| autonomous turn | noun | A turn no person prompted (`TurnOrigin::Autonomous`): `kj drive`, `kj fork --prompt`, drift delivery. Not "headless turn" or "driven turn". |
-| rc directory | noun | The directory under `/config/rc/` whose lifecycle scripts a character's contexts run, `/config/rc/<rc_dir>/<verb>/`, named by `characters.rc_dir`. Several characters may share one. A context has no type; say "rc directory" or "performer", never "context type". See `docs/rc.md`. |
+| kernel | noun | The Kaijutsu kernel. Not the OS kernel, and not kaish's execution core — say "kaish kernel" when you mean that one. |
+| context | noun | The durable, kernel-sequenced, multi-writer record: block log, exclusions, edits, and metadata. Avoid "instance" or "cell". |
+| conversation | noun | The live append-only message sequence shipped to the LLM provider, hydrated from a context at a boundary event. |
+| document | noun | The storage primitive in `BlockStore` (`Conversation`, `Topic`, file buffer). A context is metadata on a `Conversation` document; keep the two words distinct. |
+| block | noun | One authored unit in a document. Avoid using it for an allocation, a disk block, or a UI rectangle. |
+| character | noun | The persistent someone a name resolves to, person or model — a principal with a sheet (`docs/character.md`). For a text unit say `char`, code point, or byte. |
+| person | noun | A human root character (`characters.root = true`). Prefer "person" over "human" or "player" when referring to the human accountable for the system; use `user` where provider message roles (`Role::User`) or safety-authorization schemas (`user_authorization`) name that wire concept. |
+| performer | noun | The character that plays a context (`contexts.performer`), fixed when the context is created (`docs/character.md`). Not "context character", "character instance", or "seat". |
+| senpai | noun | The context another context answers to (`contexts.senpai_ctx`), or the character playing it. A context's senpai may be played by a model (such as `senpai` or `banto`) or by a person (at a root console); prompts and tools such as `done` adapt to which one holds the edge. |
+| kohai | noun | A context answering to a `senpai` context, or the character performing bounded work under it. |
+| root console | noun | A person's own root context (`characters.root_ctx`): it has no senpai and runs no model turns. Not "the console". |
+| console | noun | The model context a person talks to (`characters.console_ctx`, labeled `console` at bootstrap), performed by a non-root character and answering to the person's root console. |
+| capability | noun | An ergonomic grant in a loadout that narrows focus and removes footguns, not a security boundary (`docs/instrument-design.md`). |
+| loadout | noun | The set of capabilities and tools bound to a context (`ContextToolBinding`). |
+| council context | noun | A context labeled `council-<character>` (or `council-system`) holding guidance for the council (`docs/approval-identity.md`). The set read along the reviewer chain is "the reviewer contexts". Not "voice" and not "seat". |
+| seat | noun | Only the council's word for the context whose action is being gated (`docs/approval-identity.md`). Elsewhere say "context" or "performer". |
+| gate | noun, verb | The check that evaluates a planned action against policy, guardian/council, or reviewer approval. The one place authority is enforced. |
+| ask | noun | The durable approval row a gate opens when a decision is needed, answered through `kj ledger`. Say "ask", not "approval request". |
+| reader's block | noun | The block an action on "the block I am looking at" targets: the last fitting block at or above the reader's line, or the newest fitting block on the live tail (`kaijutsu_present::reader::target`). |
+| continuation window | noun | The 30-minute policy window from the last provider inference request during which an idle context may automatically resume on async completions (`docs/approval-identity.md`). |
+| fork | noun, verb | Creating a child context copied from `forked_from`. The fork graph is a forest. |
+| drift | noun, verb | A directed message or distilled transfer pushed or pulled between contexts (`kj drift`). Deliberately cyclic; distinct from `fork`. |
+| shadow | noun | Name which kind when ambiguous: a *context shadow* follows a source context and holds renditions of its blocks (`docs/contexts.md`); a *command shadow* is a contextual builtin that hides a host binary of the same name (such as `ps`). |
+| rendition | noun | A block in a shadow derived from a source block (speech, media description, image). Not "derivative" and not "projection". |
+| speech | noun | Audio generated from text by a speech model or TTS engine. Not "voice", which names a musical voice (ABC `V:`, MIDI). |
+| hydrate | verb | To materialize a provider conversation from a context's durable block log at a boundary event. |
+| sequence | verb, noun | What the kernel does to every accepted mutation. There is one sequencer. |
+| fail loudly | verb phrase | Report errors explicitly and immediately rather than continuing on a wrong assumption, silently dropping invalid filters, or corrupting state. |
+| headless kernel | noun | A kernel started with `--headless` (`KernelMode::Headless`), enabling harness behavior such as nudging for `done` after a text-only reply. Not a turn property. |
+| autonomous turn | noun | A turn no person directly submitted (`TurnOrigin::Autonomous`): `kj drive`, `kj fork --prompt`, or a `tick` / `drift` wake. Not "headless turn". |
+| rc directory | noun | The directory `/config/rc/<rc_dir>/` whose `<verb>/SXX-*.kai` scripts run on a character's contexts (`characters.rc_dir`). A context has no type; say "rc directory" or "performer" rather than "context type" (`docs/rc.md`). |

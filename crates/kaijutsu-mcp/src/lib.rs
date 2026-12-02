@@ -1959,7 +1959,7 @@ impl KaijutsuMcp {
             }
         }
         content.push_str(&format!(
-            "\nApply the change with `kj block edit '{}' --old ... --new ...` via the `shell` tool.\n",
+            "\nApply the change with `kj block edit '{}' replace --start <N> --end <M> --content '<text>'` via the `shell` tool (1-indexed inclusive lines).\n",
             args.block_id
         ));
 

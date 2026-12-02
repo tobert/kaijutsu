@@ -749,11 +749,11 @@ impl HydrationState {
         self.flush_tool_results();
     }
 
-    /// Inject a synthetic `[archived blocks archived]` user-role seam between kept runs.
+    /// Inject a synthetic `[N blocks outside hydration window]` user-role seam between kept runs.
     pub(crate) fn push_seam(&mut self, archived: usize) {
         self.flush_all();
         self.messages
-            .push(Message::user(format!("[{archived} blocks archived]")));
+            .push(Message::user(format!("[{archived} blocks outside hydration window]")));
     }
 }
 

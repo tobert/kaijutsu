@@ -2,7 +2,7 @@
 
 A **board** is a shared collection of **topics** backed by kernel documents, not
 contexts. Boards never hydrate into an LLM conversation and never start an
-autonomous turn on their own. Players read and post through `kj board`, and
+autonomous turn on their own. People and models read and post through `kj board`, and
 `kaijutsu-index` embeds each topic as one semantic unit.
 
 ## Ontology
@@ -72,7 +72,7 @@ Kernel-wide knowledge bases and shared house boards belong to a dedicated
 character such as `librarian` (`librarian/kb`, `librarian/decisions`,
 `librarian/bugs`). Because `librarian` is an ordinary character
 (`docs/character.md`):
-- It carries its own `rc_dir`, `gate.toml` layer, `distill` and `gate` slots,
+- It carries its own `rc_dir`, `gate.toml` layer, `distill` slot, guardian,
   and senpai (typically a root character).
 - Any character can read `librarian`'s boards and propose entries to its
   curated boards.
@@ -111,14 +111,14 @@ Use the score context's board for directions that apply to everyone playing
 the track, including a replacement performer. A handoff for the band can use one topic.
 
 ```sh
-kj board post '@track/band' --title handoff 'Leave bar 8 open for the fill.'
+kj board post '@track/band' --title 'handoff' 'Leave bar 8 open for the fill.'
 kj board reply '@track/band/handoff' 'Keep the pickup on the next pass.'
 kj board read '@track/band/handoff'
 ```
 
 On its next score observation, Chomosuke uses a new handoff from that
 topic as a listening question. Musicians can opt into its observations through
-`KJ_VIBE_TOPIC`. See `docs/character.md`, “Chomosuke.”
+`KJ_VIBE_TOPIC`. See `docs/character.md`, "Chomosuke".
 
 ## Data model
 
@@ -278,7 +278,7 @@ Per-character and per-rc layers in `gate.toml` (`docs/approval-identity.md`,
 - Grant a trusted character (or a learned `--remember character` rule) direct
   publish to a `curated` board.
 - Hold a noisy character's posts on an `open` board without slowing other
-  players down.
+  performers down.
 
 ### Soft moderation (no deletion)
 Boards follow Kaijutsu's retention rule: posts and topics are never deleted.

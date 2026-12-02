@@ -42,7 +42,7 @@ for track in $(echo "$tracks" | jq -r 'sort_by(.track) | .[] | select(.playing) 
     info="$(kj block inspect -c "$context" "$block" --json)"
     tick="$(echo "$info" | jq -r '.tick')"
     author="$(echo "$info" | jq -r '.author')"
-    score="$(kj block read -c "$context" "$block" --no-line-numbers --range 0:40 | jq -Rsr --argjson n "$quota" '.[0:$n]')"
+    score="$(kj block read -c "$context" "$block" --no-line-numbers --range '1:40' | jq -Rsr --argjson n "$quota" '.[0:$n]')"
     if test -n "${KJ_POST_NOTES:-}"; then
       score="$(echo "$score" | jq -Rsr 'split("\n") | map(select(length > 0 and (test("^(%|[A-Za-z]:)") | not))) | join(" ") | split("|") | .[0:2] | join("|")')"
       score="Opening ABC excerpt: $score"

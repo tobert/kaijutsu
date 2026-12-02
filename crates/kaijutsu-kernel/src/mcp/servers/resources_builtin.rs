@@ -95,7 +95,7 @@ impl McpServerLike for BuiltinResourcesServer {
                 instance: self.instance_id.clone(),
                 name: "read".to_string(),
                 description: Some(
-                    "Read a resource and emit a BlockKind::Resource block into the \
+                    "Read a resource and append a resource block into the \
                      calling context."
                         .to_string(),
                 ),

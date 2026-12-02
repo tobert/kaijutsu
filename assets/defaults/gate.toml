@@ -37,15 +37,15 @@
 # ledger rule still outranks it. `kj ledger rules` states the posture when
 # it is on.
 #
-#   [rc.coder]
+#   [rc.kohai]
 #   uncovered = "allow"   # sandboxed benchmark kernels only
 #
 # A model that runs the `shell` tool from its shell asks twice: once
 # here for the `shell` statement, then in the tool's own gate for the
-# command it carries. Allowing the statement for a seat leaves the tool's
-# gate as the one ask. This default leaves it off so each seat opts in:
+# command it carries. Allowing the statement for a context leaves the tool's
+# gate as the one ask. This default leaves it off so each context opts in:
 #
-#   [rc.coder]
+#   [rc.kohai]
 #   allow = ["shell"]
 
 # Council: a System 1 model check that may allow a statement the tiers

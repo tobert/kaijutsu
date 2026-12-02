@@ -1,11 +1,11 @@
 set -e
 if test -z "${KJ_ENGINEER_TOPIC:-}" || test -z "${KJ_INPUT_BLOCK:-}"; then exit 0; fi
-header="$(kj block read "$KJ_INPUT_BLOCK" --range 0:1 --no-line-numbers | head -n 1)"
+header="$(kj block read "$KJ_INPUT_BLOCK" --range '1:1' --no-line-numbers | head -n 1)"
 if test "$header" != "Engineer work"; then exit 0; fi
-topic="$(kj block read "$KJ_INPUT_BLOCK" --range 1:2 --no-line-numbers | head -n 1)"
+topic="$(kj block read "$KJ_INPUT_BLOCK" --range '2:2' --no-line-numbers | head -n 1)"
 if test "$topic" != "$KJ_ENGINEER_TOPIC"; then exit 0; fi
-id="$(kj block read "$KJ_INPUT_BLOCK" --range 2:3 --no-line-numbers | head -n 1)"
-number="$(kj block read "$KJ_INPUT_BLOCK" --range 3:4 --no-line-numbers | head -n 1)"
+id="$(kj block read "$KJ_INPUT_BLOCK" --range '3:3' --no-line-numbers | head -n 1)"
+number="$(kj block read "$KJ_INPUT_BLOCK" --range '4:4' --no-line-numbers | head -n 1)"
 kj binding revoke "external.rehearsal_desk:chair_set"
 kj binding revoke "external.rehearsal_desk:chair_restore"
 # Only report desk receipts in this turn's block interval. The final model

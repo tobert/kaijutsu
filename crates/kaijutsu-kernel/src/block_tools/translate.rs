@@ -5,32 +5,23 @@
 
 use super::error::{EditError, Result};
 
-/// Convert a 0-indexed line number to a byte offset in the content.
+/// Convert a 1-indexed line number to a byte offset in `content`.
 ///
-/// # Arguments
-///
-/// * `content` - The text content
-/// * `line` - 0-indexed line number
-///
-/// # Returns
-///
-/// The byte offset at the start of the specified line.
-///
-/// # Example
-///
-/// ```ignore
-/// let content = "hello\nworld\n";
-/// assert_eq!(line_to_byte_offset(content, 0), Ok(0));
-/// assert_eq!(line_to_byte_offset(content, 1), Ok(6));
-/// assert_eq!(line_to_byte_offset(content, 2), Ok(12)); // After final newline
-/// ```
+/// Line `1` is the start of `content` (`0`). Line `line_count + 1` is
+/// `content.len()` (the append position after the last line). Line `0` is
+/// rejected with `InvalidParams`.
 pub fn line_to_byte_offset(content: &str, line: u32) -> Result<usize> {
     if line == 0 {
+        return Err(EditError::InvalidParams(
+            "line numbers are 1-indexed (got 0)".to_string(),
+        ));
+    }
+    if line == 1 {
         return Ok(0);
     }
 
     let mut offset = 0;
-    let mut current_line = 0;
+    let mut current_line = 1;
 
     for ch in content.chars() {
         if ch == '\n' {
@@ -44,48 +35,40 @@ pub fn line_to_byte_offset(content: &str, line: u32) -> Result<usize> {
         }
     }
 
-    // Allow inserting at end (one past the last line)
-    let line_count = content.lines().count() as u32;
-    // The maximum addressable line position is always line_count:
-    // - trailing newline or empty content: line_count lines exist
-    // - no trailing newline: we allow inserting at a virtual line after content
-    let max_line = line_count;
+    // Allow inserting at end (`line_count + 1`, one past the last line).
+    let total = line_count(content);
+    let max_insert_line = total + 1;
 
-    if line == max_line {
+    if line == max_insert_line {
         Ok(content.len())
-    } else if line > max_line {
-        Err(EditError::line_out_of_range(line, max_line))
     } else {
-        // This shouldn't happen, but handle it gracefully
-        Ok(content.len())
+        Err(EditError::line_out_of_range(line, total))
     }
 }
 
-/// Get the byte range for a line range (exclusive end).
-///
-/// # Arguments
-///
-/// * `content` - The text content
-/// * `start_line` - Start line (0-indexed, inclusive)
-/// * `end_line` - End line (0-indexed, exclusive)
-///
-/// # Returns
-///
-/// A tuple of (start_offset, end_offset) in bytes.
+/// Get the byte range for a 1-indexed inclusive line range (`start_line..=end_line`).
 pub fn line_range_to_byte_range(
     content: &str,
     start_line: u32,
     end_line: u32,
 ) -> Result<(usize, usize)> {
+    if start_line == 0 || end_line == 0 {
+        return Err(EditError::InvalidParams(
+            "line numbers are 1-indexed (got 0)".to_string(),
+        ));
+    }
     if end_line < start_line {
         return Err(EditError::InvalidParams(format!(
-            "end_line ({}) must be >= start_line ({})",
-            end_line, start_line
+            "end_line ({end_line}) must be >= start_line ({start_line})"
         )));
+    }
+    let total = line_count(content);
+    if end_line > total {
+        return Err(EditError::line_out_of_range(end_line, total));
     }
 
     let start = line_to_byte_offset(content, start_line)?;
-    let end = line_to_byte_offset(content, end_line)?;
+    let end = line_to_byte_offset(content, end_line + 1)?;
 
     Ok((start, end))
 }
@@ -126,45 +109,39 @@ pub fn line_range_to_char_range(
     ))
 }
 
-/// Validate that the expected text matches the actual content at the given line range.
-///
-/// This implements compare-and-set (CAS) semantics for safe editing.
-///
-/// # Arguments
-///
-/// * `content` - The full text content
-/// * `start_line` - Start line (0-indexed)
-/// * `end_line` - End line (exclusive)
-/// * `expected` - The expected text in this range
-///
-/// # Returns
-///
-/// `Ok(())` if the text matches, `Err(ContentMismatch)` otherwise.
+/// Validate that `expected` matches the text in 1-indexed inclusive range
+/// `start_line..=end_line`.
 pub fn validate_expected_text(
     content: &str,
     start_line: u32,
     end_line: u32,
     expected: &str,
 ) -> Result<()> {
-    // Get the actual text in the range
+    if start_line == 0 || end_line == 0 {
+        return Err(EditError::InvalidParams(
+            "line numbers are 1-indexed (got 0)".to_string(),
+        ));
+    }
+    if end_line < start_line {
+        return Err(EditError::InvalidParams(format!(
+            "end_line ({end_line}) must be >= start_line ({start_line})"
+        )));
+    }
     let lines: Vec<&str> = content.lines().collect();
-    let line_count = lines.len() as u32;
+    let total = lines.len() as u32;
 
-    // Validate line range
-    if start_line > line_count {
-        return Err(EditError::line_out_of_range(start_line, line_count));
+    if end_line > total {
+        return Err(EditError::line_out_of_range(end_line, total));
     }
 
-    // Extract the lines in range
     let actual: String = lines
         .iter()
-        .skip(start_line as usize)
-        .take((end_line.saturating_sub(start_line)) as usize)
-        .cloned()
+        .skip((start_line - 1) as usize)
+        .take((end_line - start_line + 1) as usize)
+        .copied()
         .collect::<Vec<_>>()
         .join("\n");
 
-    // Normalize expected text (remove trailing newline for comparison)
     let expected_normalized = expected.trim_end_matches('\n');
     let actual_normalized = actual.trim_end_matches('\n');
 
@@ -233,22 +210,26 @@ pub fn content_with_line_numbers(content: &str) -> String {
         .join("\n")
 }
 
-/// Extract a range of lines with 1-indexed line numbers.
-///
-/// # Arguments
-///
-/// * `content` - The text content
-/// * `start` - Start line (0-indexed)
-/// * `end` - End line (0-indexed, exclusive)
+/// Extract a 1-indexed inclusive range of lines (`start..=end`) with 1-indexed
+/// line numbers. Returns empty text when `start == 0`, `end < start`, or
+/// `start` exceeds the block's line count.
 pub fn extract_lines_with_numbers(content: &str, start: u32, end: u32) -> String {
+    if start == 0 || end < start {
+        return String::new();
+    }
     let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() || (start as usize) > lines.len() {
+        return String::new();
+    }
     let width = lines.len().to_string().len().max(4);
+    let end_clamped = (end as usize).min(lines.len());
+    let start_idx = (start - 1) as usize;
 
     lines
         .iter()
         .enumerate()
-        .skip(start as usize)
-        .take((end.saturating_sub(start)) as usize)
+        .skip(start_idx)
+        .take(end_clamped - start_idx)
         .map(|(i, line)| format!("{:>width$}→ {}", i + 1, line, width = width))
         .collect::<Vec<_>>()
         .join("\n")
@@ -259,32 +240,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_line_to_byte_offset_rejects_zero() {
+        let err = line_to_byte_offset("hello", 0).unwrap_err();
+        assert!(err.to_string().contains("1-indexed"), "got: {err}");
+    }
+
+    #[test]
     fn test_line_to_byte_offset_empty() {
-        assert_eq!(line_to_byte_offset("", 0), Ok(0));
+        assert_eq!(line_to_byte_offset("", 1), Ok(0));
+        assert!(line_to_byte_offset("", 2).is_err());
     }
 
     #[test]
     fn test_line_to_byte_offset_single_line() {
         let content = "hello";
-        assert_eq!(line_to_byte_offset(content, 0), Ok(0));
-        // Line 1 would be at the end
-        assert_eq!(line_to_byte_offset(content, 1), Ok(5));
+        assert_eq!(line_to_byte_offset(content, 1), Ok(0));
+        // Line 2 is one past the last line (append position)
+        assert_eq!(line_to_byte_offset(content, 2), Ok(5));
     }
 
     #[test]
     fn test_line_to_byte_offset_multiple_lines() {
         let content = "hello\nworld\n";
-        assert_eq!(line_to_byte_offset(content, 0), Ok(0)); // Start of "hello"
-        assert_eq!(line_to_byte_offset(content, 1), Ok(6)); // Start of "world"
-        assert_eq!(line_to_byte_offset(content, 2), Ok(12)); // After final newline
+        assert_eq!(line_to_byte_offset(content, 1), Ok(0)); // Start of "hello"
+        assert_eq!(line_to_byte_offset(content, 2), Ok(6)); // Start of "world"
+        assert_eq!(line_to_byte_offset(content, 3), Ok(12)); // After final newline
     }
 
     #[test]
     fn test_line_to_byte_offset_utf8() {
         let content = "héllo\nwörld\n";
-        assert_eq!(line_to_byte_offset(content, 0), Ok(0));
+        assert_eq!(line_to_byte_offset(content, 1), Ok(0));
         // "héllo\n" = h(1) + é(2) + l(1) + l(1) + o(1) + \n(1) = 7 bytes
-        assert_eq!(line_to_byte_offset(content, 1), Ok(7));
+        assert_eq!(line_to_byte_offset(content, 2), Ok(7));
     }
 
     #[test]
@@ -298,11 +286,15 @@ mod tests {
     fn test_line_range_to_byte_range() {
         let content = "line1\nline2\nline3\n";
 
-        // Range for line 1 only
-        let (start, end) = line_range_to_byte_range(content, 1, 2).unwrap();
+        // 1-indexed inclusive range for line 2 only
+        let (start, end) = line_range_to_byte_range(content, 2, 2).unwrap();
         assert_eq!(start, 6); // Start of line2
         assert_eq!(end, 12); // Start of line3
         assert_eq!(&content[start..end], "line2\n");
+
+        // 1-indexed inclusive range for lines 2..=3
+        let (start, end) = line_range_to_byte_range(content, 2, 3).unwrap();
+        assert_eq!(&content[start..end], "line2\nline3\n");
     }
 
     #[test]
@@ -310,8 +302,8 @@ mod tests {
         // "改善 → done\n" = 16 bytes but 10 chars; the two units MUST differ
         // here or the fixture proves nothing.
         let content = "改善 → done\nsecond";
-        let byte = line_to_byte_offset(content, 1).unwrap();
-        let ch = line_to_char_offset(content, 1).unwrap();
+        let byte = line_to_byte_offset(content, 2).unwrap();
+        let ch = line_to_char_offset(content, 2).unwrap();
         assert_eq!(byte, 16);
         assert_eq!(ch, 10);
         assert!(byte > ch, "fixture must exercise multibyte divergence");
@@ -322,7 +314,7 @@ mod tests {
     #[test]
     fn test_line_range_to_char_range_multibyte() {
         let content = "改善 → done\nDELETE ME\nkeep";
-        let (start, end) = line_range_to_char_range(content, 1, 2).unwrap();
+        let (start, end) = line_range_to_char_range(content, 2, 2).unwrap();
         assert_eq!((start, end), (10, 20)); // "DELETE ME\n" = 10 chars
         let sliced: String = content.chars().skip(start).take(end - start).collect();
         assert_eq!(sliced, "DELETE ME\n");
@@ -333,7 +325,7 @@ mod tests {
         // Pure-ASCII content: char and byte units coincide — the char twins
         // must not drift from the byte originals there.
         let content = "line1\nline2\nline3\n";
-        for line in 0..=3 {
+        for line in 1..=4 {
             assert_eq!(
                 line_to_char_offset(content, line).unwrap(),
                 line_to_byte_offset(content, line).unwrap(),
@@ -341,8 +333,8 @@ mod tests {
             );
         }
         assert_eq!(
-            line_range_to_char_range(content, 1, 2).unwrap(),
-            line_range_to_byte_range(content, 1, 2).unwrap(),
+            line_range_to_char_range(content, 2, 2).unwrap(),
+            line_range_to_byte_range(content, 2, 2).unwrap(),
         );
     }
 
@@ -350,14 +342,15 @@ mod tests {
     fn test_line_to_char_offset_out_of_range_still_errors() {
         // The char twin inherits the byte helper's bounds semantics.
         assert!(line_to_char_offset("one\ntwo\n", 10).is_err());
+        assert!(line_to_char_offset("one\ntwo\n", 0).is_err());
     }
 
     #[test]
     fn test_validate_expected_text_match() {
         let content = "line1\nline2\nline3\n";
 
-        // Check line 1 (0-indexed)
-        let result = validate_expected_text(content, 1, 2, "line2");
+        // Check line 2 (1-indexed inclusive)
+        let result = validate_expected_text(content, 2, 2, "line2");
         assert!(result.is_ok());
     }
 
@@ -365,7 +358,7 @@ mod tests {
     fn test_validate_expected_text_mismatch() {
         let content = "line1\nline2\nline3\n";
 
-        let result = validate_expected_text(content, 1, 2, "wrong");
+        let result = validate_expected_text(content, 2, 2, "wrong");
         assert!(result.is_err());
 
         if let Err(EditError::ContentMismatch {
@@ -383,8 +376,8 @@ mod tests {
     fn test_validate_expected_text_multiline() {
         let content = "one\ntwo\nthree\nfour\n";
 
-        // Check lines 1-3 (0-indexed)
-        let result = validate_expected_text(content, 1, 3, "two\nthree");
+        // Check lines 2..=3 (1-indexed inclusive)
+        let result = validate_expected_text(content, 2, 3, "two\nthree");
         assert!(result.is_ok());
     }
 
@@ -438,7 +431,7 @@ mod tests {
     #[test]
     fn test_extract_lines_with_numbers() {
         let content = "a\nb\nc\nd\ne\n";
-        let extracted = extract_lines_with_numbers(content, 1, 3);
+        let extracted = extract_lines_with_numbers(content, 2, 3);
         assert!(extracted.contains("2→ b"));
         assert!(extracted.contains("3→ c"));
         assert!(!extracted.contains("1→"));

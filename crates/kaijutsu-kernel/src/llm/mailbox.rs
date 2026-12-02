@@ -526,7 +526,7 @@ mod tests {
         // the pinned prefix and the sliding tail, so the cross-gap Model/Text
         // fragments can't merge into false continuity.
         assert!(
-            wire.contains("2 blocks archived"),
+            wire.contains("2 blocks outside hydration window"),
             "a seam must mark the archived gap; got: {wire}"
         );
     }

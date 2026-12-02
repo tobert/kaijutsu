@@ -27,7 +27,7 @@ struct NotesParams {
     limit: Option<u64>,
     /// Read one note by number. Use with offset to continue a long note.
     number: Option<u64>,
-    /// Character offset in the selected note. Each body is limited to 1000 characters. Defaults to 0.
+    /// Char offset in the selected note. Each body is limited to 1000 chars (`next_offset` is set when truncated). Defaults to 0.
     offset: Option<usize>,
 }
 
@@ -79,7 +79,7 @@ impl McpServerLike for BuiltinNotesServer {
             KernelTool {
                 instance: self.instance.clone(),
                 name: "notes".into(),
-                description: Some("Read your track notes or a board topic. Results are newest first, or oldest first with after. Page older notes with before; continue a long note with number and offset. At most four bodies of 1000 characters are returned.".into()),
+                description: Some("Read your track notes or a board topic. Results are newest first, or oldest first with after. Page older notes with before; continue a long note with number and offset. At most four bodies of 1000 chars are returned (`next_offset` is set when truncated).".into()),
                 input_schema: tool_input_schema::<NotesParams>(),
             },
             KernelTool {

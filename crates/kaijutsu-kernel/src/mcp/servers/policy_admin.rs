@@ -28,7 +28,7 @@ use super::super::context::CallContext;
 use super::super::error::{McpError, McpResult};
 use super::super::schema::tool_input_schema;
 use super::super::server_like::{McpServerLike, ServerNotification};
-use super::super::types::{InstanceId, KernelCallParams, KernelTool, KernelToolResult};
+use super::super::types::{InstanceId, KernelCallParams, KernelTool, KernelToolResult, ToolContent};
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -40,6 +40,7 @@ pub struct PolicyShowParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PolicySetParams {
+    /// MCP instance id (e.g. `builtin.file`, `gpal`).
     pub instance: String,
     /// New per-call timeout in milliseconds. Omit to keep current.
     #[serde(default)]
@@ -87,7 +88,7 @@ impl McpServerLike for BuiltinPolicyServer {
                 instance: self.instance_id.clone(),
                 name: "policy_show".to_string(),
                 description: Some(
-                    "Return the current InstancePolicy (call_timeout_ms, \
+                    "Return the current call policy (call_timeout_ms, \
                      max_result_bytes, max_concurrency) for a registered \
                      MCP instance."
                         .to_string(),
@@ -132,7 +133,7 @@ impl McpServerLike for BuiltinPolicyServer {
                 });
                 Ok(KernelToolResult {
                     is_error: false,
-                    content: vec![],
+                    content: vec![ToolContent::Json(payload.clone())],
                     structured: Some(payload),
                 })
             }
@@ -147,16 +148,17 @@ impl McpServerLike for BuiltinPolicyServer {
                     .policy_of(&id)
                     .await
                     .ok_or_else(|| McpError::InstanceNotFound(id.clone()))?;
+                let payload = serde_json::json!({
+                    "instance": id.as_str(),
+                    "call_timeout_ms": policy.call_timeout.as_millis() as u64,
+                    "max_result_bytes": policy.max_result_bytes,
+                    "max_concurrency": policy.max_concurrency,
+                    "updated": true,
+                });
                 Ok(KernelToolResult {
                     is_error: false,
-                    content: vec![],
-                    structured: Some(serde_json::json!({
-                        "instance": id.as_str(),
-                        "call_timeout_ms": policy.call_timeout.as_millis() as u64,
-                        "max_result_bytes": policy.max_result_bytes,
-                        "max_concurrency": policy.max_concurrency,
-                        "updated": true,
-                    })),
+                    content: vec![ToolContent::Json(payload.clone())],
+                    structured: Some(payload),
                 })
             }
             other => Err(McpError::ToolNotFound {

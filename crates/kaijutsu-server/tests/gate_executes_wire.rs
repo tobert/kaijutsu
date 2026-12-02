@@ -1030,7 +1030,7 @@ fn a_denied_turn_pair_tells_the_model_it_did_not_run() {
                 block.kind == BlockKind::Text
                     && block.content.contains("denied the action")
                     && block.content.contains(reason)
-                    && block.content.contains("It did NOT run.")
+                    && block.content.contains("It did not run.")
                     && block.content.contains(&output.to_key())
             })
         })
@@ -1059,7 +1059,7 @@ fn a_cancelled_turn_pair_tells_the_model_it_did_not_run() {
             s.worker_blocks().iter().any(|block| {
                 block.kind == BlockKind::Text
                     && block.content.contains("cancelled the action")
-                    && block.content.contains("It did NOT run.")
+                    && block.content.contains("It did not run.")
                     && block.content.contains(&output.to_key())
             })
         })

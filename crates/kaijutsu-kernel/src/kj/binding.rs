@@ -68,7 +68,7 @@ enum BindingCommand {
     #[command(alias = "grant")]
     Allow {
         /// Capability: <instance> | <instance>:<tool> | facade:<name> | * |
-        /// facade:* | admin | drive | fork | drift | transport |
+        /// facade:* | admin | drive | fork | drift | transport | senpai |
         /// operator | config-write | exec | editor | system | house
         cap: String,
         /// Target context: . (default) | .parent | <label> | <hex prefix>
