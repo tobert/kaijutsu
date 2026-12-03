@@ -590,7 +590,7 @@ fn chat_submit_example_script_renders_the_edge_excerpt() {
         let rendered = all
             .iter()
             .filter(|b| b.kind == BlockKind::Notification)
-            .find(|b| b.content.starts_with("The player wrote the message above"))
+            .find(|b| b.content.starts_with("The person wrote the message above"))
             .unwrap_or_else(|| {
                 panic!(
                     "no rendered edge; blocks: {:?}",
@@ -598,7 +598,7 @@ fn chat_submit_example_script_renders_the_edge_excerpt() {
                 )
             });
         let expected = format!(
-            "The player wrote the message above while looking at an earlier point in this context: model text \"The plan has three steps.\" (block {}, 12 characters shown). Blocks after it had not been read.",
+            "The person wrote the message above while looking at an earlier point in this context: model text \"The plan has three steps.\" (block {}, 12 chars shown). Blocks after it had not been read.",
             first.to_key()
         );
         assert_eq!(rendered.content, expected);
@@ -647,7 +647,7 @@ fn chat_submit_example_script_is_silent_at_the_tail() {
 
         let all = blocks_after_turn(&live_kernel, &kernel, context_id).await;
         assert!(
-            !all.iter().any(|b| b.content.starts_with("The player wrote the message above")),
+            !all.iter().any(|b| b.content.starts_with("The person wrote the message above")),
             "an edge at the tail renders nothing"
         );
         assert!(
@@ -1110,7 +1110,7 @@ fn a_draft_submitted_during_a_turn_reaches_its_next_request_with_its_edge() {
         }).collect();
         let note = texts.iter().position(|t| *t == "a note")
             .unwrap_or_else(|| panic!("the note reaches the next request: {:#?}", sent[1]));
-        assert!(texts[note + 1..].iter().any(|t| t.contains("The player wrote the message above")),
+        assert!(texts[note + 1..].iter().any(|t| t.contains("The person wrote the message above")),
             "its edge notification follows it: {texts:#?}");
         assert!(live_kernel.kernel.turns().active_count(context_id) == 0);
     });
