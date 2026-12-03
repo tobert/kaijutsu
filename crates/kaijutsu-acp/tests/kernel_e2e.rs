@@ -25,7 +25,7 @@ const ACP_BIN: &str = env!("CARGO_BIN_EXE_kaijutsu-acp");
 const ROOT: &str = "amy";
 
 /// The character that performs each ACP session.
-const PERFORMER: &str = "coder";
+const PERFORMER: &str = "kohai";
 
 /// How long any one response may take.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -183,12 +183,12 @@ async fn serve_kernel(
     let shared = kernel_rx.await.expect("the server hands back its kernel");
 
     {
-        // Bootstrap creates the shipped coder with the mock model; a session
+        // Bootstrap creates the shipped kohai with the mock model; a session
         // runs its character's one model, copied under `model`.
         let db = shared.kernel_db.lock();
-        let coder = db.get_character_by_name(PERFORMER).unwrap().expect("bootstrap creates the coder");
-        assert_eq!(coder.rc_dir.as_deref(), Some("coder"));
-        assert_eq!(db.get_character_model(coder.principal_id).unwrap().expect("the coder has a model").model, "mock-model");
+        let kohai = db.get_character_by_name(PERFORMER).unwrap().expect("bootstrap creates the kohai");
+        assert_eq!(kohai.rc_dir.as_deref(), Some("kohai"));
+        assert_eq!(db.get_character_model(kohai.principal_id).unwrap().expect("the kohai has a model").model, "mock-model");
     }
     let mock = MockClient::new("").with_scripted_stream(script);
     shared.kernel.llm().write().await.register("mock", Arc::new(Provider::Mock(mock)));

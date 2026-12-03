@@ -1533,7 +1533,7 @@ fn the_client_never_asks_where_the_cursor_is() {
     #[cfg(unix)]
     {
         let pid = session.pid().expect("pid available on unix");
-        session.send("\x1a"); // Ctrl+Z toggles; a second press within the window suspends
+        session.send("\x1a"); // Ctrl+Z opens the kernel kaish REPL; a second press inside it suspends
         std::thread::sleep(Duration::from_millis(50));
         session.send("\x1a");
         std::thread::sleep(Duration::from_millis(300));
@@ -1542,6 +1542,10 @@ fn the_client_never_asks_where_the_cursor_is() {
         }
         let alive = session.wait_until(Duration::from_secs(5), |screen| screen_contains(screen, '\u{276f}'));
         assert!(alive, "the client did not come back from the suspend: {}", session.dump("after SIGCONT"));
+        // The suspend came back to the REPL; Ctrl+D returns to the conversation, where `quit` works.
+        session.send("\x04");
+        let left_repl = session.wait_until(Duration::from_secs(5), |screen| !screen_contains_str(screen, "[0]+  Stopped"));
+        assert!(left_repl, "Ctrl+D did not leave the REPL after the suspend: {}", session.dump("after Ctrl+D"));
     }
 
     quit(&mut session);
@@ -2445,7 +2449,7 @@ fn the_kitty_keyboard_is_taken_with_the_screen_and_given_back() {
     );
 
     let pid = session.pid().expect("pid available on unix");
-    session.send("\x1a"); // Ctrl+Z toggles; a second press within the window suspends
+    session.send("\x1a"); // Ctrl+Z opens the kernel kaish REPL; a second press inside it suspends
     std::thread::sleep(Duration::from_millis(50));
     session.send("\x1a");
     std::thread::sleep(Duration::from_millis(300));
@@ -2455,6 +2459,10 @@ fn the_kitty_keyboard_is_taken_with_the_screen_and_given_back() {
     unsafe {
         libc::kill(pid as i32, libc::SIGCONT);
     }
+    // The suspend came back to the REPL; Ctrl+D returns to the conversation.
+    session.send("\x04");
+    let left_repl = session.wait_until(Duration::from_secs(5), |screen| !screen_contains_str(screen, "[0]+  Stopped"));
+    assert!(left_repl, "Ctrl+D did not leave the REPL after the suspend: {}", session.dump("after Ctrl+D"));
     session.send("ix");
     let responsive = session.wait_until(Duration::from_secs(5), |screen| {
         screen.rows(0, screen.size().1).any(|line| line.contains('❯') && line.contains('x'))
