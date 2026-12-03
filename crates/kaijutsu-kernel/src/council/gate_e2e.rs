@@ -766,6 +766,7 @@ async fn rig(via: Via, setup: Setup) -> Rig {
     let mut binding = ContextToolBinding::new();
     binding.grant(Capability::Facade("shell".into()));
     broker.set_binding(context_id, binding).await.unwrap();
+    crate::mcp::loaded::load_every_bound_tool(d.kernel(), context_id).await;
     let ctx = CallContext::new(actor, context_id, SessionId::new(), d.kernel_id()).with_actor(actor, Some(reviewer));
     Rig { via, d, broker, ctx, mock, gate_server: server }
 }
@@ -843,6 +844,7 @@ impl Rig {
         let mut binding = ContextToolBinding::new();
         binding.grant(Capability::Facade("shell".into()));
         self.broker.set_binding(context_id, binding).await.unwrap();
+        crate::mcp::loaded::load_every_bound_tool(self.d.kernel(), context_id).await;
         CallContext::new(actor, context_id, SessionId::new(), self.d.kernel_id()).with_actor(actor, reviewer)
     }
 
@@ -3527,6 +3529,7 @@ async fn rotating_a_judged_seat_archives_its_shadow_and_the_successor_gets_its_o
         let mut binding = ContextToolBinding::new();
         binding.grant(Capability::Facade("shell".into()));
         rig.broker.set_binding(successor, binding).await.unwrap();
+        crate::mcp::loaded::load_every_bound_tool(rig.d.kernel(), successor).await;
         let next = CallContext::new(rig.ctx.actor_id, successor, SessionId::new(), rig.d.kernel_id())
             .with_actor(rig.ctx.actor_id, rig.ctx.reviewer_id);
         rig.submit_in(&next, "echo after").await.unwrap();

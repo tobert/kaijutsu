@@ -2,3 +2,5 @@
 set -e
 kj binding allow "facade:shell"
 kj binding allow "editor"
+# Loaded tools: the definitions each request carries (docs/tools.md).
+kj tool load 'builtin.shell:shell'

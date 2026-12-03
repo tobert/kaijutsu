@@ -666,6 +666,9 @@ pub enum NotificationKind {
     Log,
     PromptsChanged,
     Coalesced,
+    /// Bound tools whose definitions the context's requests now carry
+    /// (`docs/tools.md`). `tools` names them on `instance`.
+    ToolLoaded,
 }
 
 impl NotificationKind {
@@ -677,6 +680,7 @@ impl NotificationKind {
             NotificationKind::Log => "log",
             NotificationKind::PromptsChanged => "prompts_changed",
             NotificationKind::Coalesced => "coalesced",
+            NotificationKind::ToolLoaded => "tool_loaded",
         }
     }
 }
@@ -738,6 +742,9 @@ impl NotificationPayload {
             }
             NotificationKind::ToolChanged => {
                 format!("[{}] {}", self.instance, format_tool_change("changed", &self.tools))
+            }
+            NotificationKind::ToolLoaded => {
+                format!("[{}] {}", self.instance, format_tool_change("loaded", &self.tools))
             }
             NotificationKind::Log => {
                 let level = self

@@ -164,7 +164,7 @@ impl Client {
                 if !std::mem::replace(&mut recorded, true) {
                     crate::llm::request_dump::record(
                         opts.trace.as_deref(), &client_self.name, &opts.model, &client_self.base_url,
-                        opts.system.as_deref(), &history, &request,
+                        opts.system.as_deref(), &history, &opts.tools, &request,
                     );
                 }
                 let client_ref = client_self.clone();

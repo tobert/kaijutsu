@@ -5,6 +5,7 @@ set -e
 kj binding allow "facade:shell"
 kj binding allow "builtin.file"
 kj binding allow "builtin.tasks"
+kj binding allow "builtin.tool_search"
 # Direct-kohai orchestration (`kj context create/rotate/archive`, `kj drive`,
 # `kj interrupt`, `kj ledger`, `kj character list/show`) without `house` or
 # `operator`.
@@ -14,3 +15,8 @@ kj binding allow "fork"
 kj binding allow "drift"
 kj binding allow "exec"
 kj binding allow "editor"
+# Loaded tools: the definitions each request carries (docs/tools.md). Every
+# other bound tool stays callable through `shell` and findable with `tool_search`.
+kj tool load 'builtin.shell:shell' 'builtin.tool_search:tool_search'
+# Structured file reads and edits. Drop this line to edit through the shell.
+kj tool load 'builtin.file:read' 'builtin.file:edit'

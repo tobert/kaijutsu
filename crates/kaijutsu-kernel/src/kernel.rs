@@ -700,6 +700,21 @@ impl Kernel {
         context_id: kaijutsu_types::ContextId,
         principal_id: PrincipalId,
     ) -> crate::mcp::McpResult<Vec<(String, serde_json::Value, Option<String>)>> {
+        Ok(self
+            .list_bound_tools(context_id, principal_id)
+            .await?
+            .into_iter()
+            .map(|(visible_name, kt)| (visible_name, kt.input_schema, kt.description))
+            .collect())
+    }
+
+    /// Every tool `context_id` is bound to, by visible name, with the
+    /// instance each came from (`docs/tools.md`: the bound view).
+    pub async fn list_bound_tools(
+        &self,
+        context_id: kaijutsu_types::ContextId,
+        principal_id: PrincipalId,
+    ) -> crate::mcp::McpResult<Vec<(String, crate::mcp::KernelTool)>> {
         use crate::mcp::CallContext;
 
         let broker = self.broker.clone();
@@ -718,10 +733,7 @@ impl Kernel {
             );
             e
         })?;
-        Ok(visible
-            .into_iter()
-            .map(|(visible_name, kt)| (visible_name, kt.input_schema, kt.description))
-            .collect())
+        Ok(visible)
     }
 
     /// Register builtin virtual MCP servers on the broker (idempotent).

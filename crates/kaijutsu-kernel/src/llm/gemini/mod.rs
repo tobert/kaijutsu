@@ -135,6 +135,7 @@ impl Client {
             &self.base_url,
             opts.system.as_deref(),
             &messages,
+            &opts.tools,
             &body,
         );
 

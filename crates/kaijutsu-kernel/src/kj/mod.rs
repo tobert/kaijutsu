@@ -77,6 +77,7 @@ pub mod shell_gate;
 pub mod system;
 pub mod stage;
 pub mod swap;
+pub mod tool;
 pub mod transport;
 pub mod vfs;
 pub mod wait;
@@ -422,6 +423,7 @@ impl KjDispatcher {
         warm_command::<db::DbArgs>();
         warm_command::<cp::CpArgs>();
         warm_command::<binding::BindingArgs>();
+        warm_command::<tool::ToolArgs>();
         warm_command::<policy::PolicyArgs>();
         warm_command::<diff::DiffArgs>();
         warm_command::<embedding::EmbeddingArgs>();
@@ -694,6 +696,9 @@ impl KjDispatcher {
         }
         if cmd == "binding" {
             return boxed(|| self.dispatch_binding(&argv[1..], caller)).await;
+        }
+        if cmd == "tool" {
+            return boxed(|| self.dispatch_tool(&argv[1..], caller)).await;
         }
         if cmd == "policy" {
             return boxed(|| self.dispatch_policy(&argv[1..], caller)).await;

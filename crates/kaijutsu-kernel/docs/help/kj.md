@@ -56,6 +56,7 @@ vi              kernel-owned vi editor sessions
 vfs             VFS snapshot listings and activity totals
 cas             content-addressed storage: put, get, list, remove
 cache           prompt-cache breakpoints on the current context
+tool            list bound tools; load them into a context's requests
 cp              copy a file between VFS paths
 doc             kernel documents of every kind
 swap            keep or discard a recovered file buffer

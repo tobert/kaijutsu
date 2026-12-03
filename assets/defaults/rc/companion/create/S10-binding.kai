@@ -10,3 +10,5 @@ kj binding allow "editor"
 # Deliberately NOT granted: fork, exec, transport, house, operator, system.
 # The check-in clock belongs to the person. This seat does not set its own
 # schedule.
+# Loaded tools: the definitions each request carries (docs/tools.md).
+kj tool load 'builtin.shell:shell'

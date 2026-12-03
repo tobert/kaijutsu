@@ -3901,6 +3901,9 @@ pub(crate) fn parse_block_snapshot(
             crate::kaijutsu_capnp::NotificationKind::Coalesced => {
                 kaijutsu_types::NotificationKind::Coalesced
             }
+            crate::kaijutsu_capnp::NotificationKind::ToolLoaded => {
+                kaijutsu_types::NotificationKind::ToolLoaded
+            }
         };
         let level = if np.get_has_level() {
             np.get_level().ok().map(|l| match l {
@@ -4774,6 +4777,9 @@ mod tests {
                 }
                 kaijutsu_types::NotificationKind::Coalesced => {
                     crate::kaijutsu_capnp::NotificationKind::Coalesced
+                }
+                kaijutsu_types::NotificationKind::ToolLoaded => {
+                    crate::kaijutsu_capnp::NotificationKind::ToolLoaded
                 }
             });
             if let Some(level) = payload.level {
