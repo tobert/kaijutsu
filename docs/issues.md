@@ -6,6 +6,25 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 
 ---
 
+## Tool loading: what S0, S1, and S1b leave open (2026-12-03)
+
+`docs/tools.md` owns the design; S2 onward are its slices.
+- **`kj context create` and `rotate` read back the binding, not the loads.**
+  `has_usable_loadout` (`kj/mod.rs`) checks only for a non-empty binding, so a
+  create whose `kj tool load` line failed reports success, and every turn then
+  refuses. The read-back should warn when the context is bound to tools and
+  has none loaded (kaibo review).
+- **Only kohai loads `done`.** senpai, banto, and person bind no
+  `builtin.turn`, so an autonomous turn there still ends on a text reply. If
+  turns there should close with `done`, bind and load it in their rc.
+- **`request_dump` log-capture tests retry.** The tracing interest cache races
+  under parallel tests; `capture_log` rebuilds the cache and retries up to 50
+  times. A serialized subscriber would make the tests deterministic.
+- **Deploy.** `rc reseed` leaves live rc files that differ from the seed
+  alone, and a context created from a live `S10-binding.kai` without its
+  `kj tool load` lines refuses every turn. Contexts made before this change
+  also refuse until rotated or archived.
+
 ## kaijutsu-mcp stdio bridge: what deleting service mode leaves open (2026-11-27)
 - `tests/mrtr_tasks.rs` `on_cancelled_cancels_matching_inflight_token` seeds
   the in-flight map by hand (`track_inflight_token`). Drive it through a real
@@ -392,10 +411,7 @@ Six `cyber_policy` refusals landed on one `gpt-6.2-sol` senpai context in a day 
 - **Characters for GPT models.** One character per GPT model we use (sol, astra, terra), each with its own rc directory built from what OpenAI ships for that model: the plan's model list carries each model's Codex `base_instructions` and defaults (saved in `~/src/research/gpt-base-instructions/`; Codex itself is at `~/src/research/codex`). Translate them into kaijutsu's prompt style rather than copy them, and keep only what the Responses API on the plan route accepts. Sol is drafting its own on branch `sol-characters`. The model metadata's request defaults are listed under "Request knobs" and "Tool delivery" below.
 - **Model discovery.** `GET /v1/models` with a plan token answers `{models: [{slug, visibility, supported_in_api}]}` (kaibo found this live); nothing in kaijutsu reads it, so model names come from config.
 - **Pasted callback in history.** `kj backend login <name> --callback '<address>'` puts the single-use authorization code in the shell block. The kernel exchanges it at once, so a recorded code cannot be replayed, but it still appears in the context's history.
-- **Tools on the Responses API.** kaijutsu sends a context's whole tool set as top-level `tools`, which OpenAI renders before the input, so any loadout change misses the cache from the first token. The Responses API offers two shapes that keep the prefix stable:
-  - **Namespaces:** a group of functions under one name and description. With `defer_loading`, the model sees only the namespace until it loads the schemas. OpenAI suggests fewer than 10 functions each, so one namespace per MCP server or tool family.
-  - **`additional_tools` input items:** tools that become callable at a point in the conversation. They are appended where they appear and must be replayed in place.
-  The ChatGPT plan route takes both but refuses `tool_search`, so deferred functions have no way to load. A loadout change could become an `additional_tools` item at the turn it happens instead of rewriting the prefix. Probe first that the plan route caches across an `additional_tools` item.
+- **Tools on the Responses API.** Now part of `docs/tools.md` (S5): loads become `additional_tools` items once a probe shows the plan route accepts them and caches across them. Namespaces (OpenAI suggests fewer than 10 functions each) need OpenAI's `tool_search`, which the plan route refuses.
 - **`redact` matches the bearer verbatim; a JSON-escaped or truncated echo survives.**
 - **The plan route's default output ceiling is unknown.**
 - **Request knobs.** Codex sends `text.verbosity` (catalog default `low`) and defaults the reasoning summary to `none`; we send `summary: auto` and no verbosity. Both belong on the character (`kj character model set`), with medium verbosity as our default. Neither `default_verbosity`, `default_reasoning_summary`, nor the freeform `apply_patch` tool shape is read from the model metadata yet.

@@ -7015,6 +7015,9 @@ pub(crate) fn set_block_snapshot(
             kaijutsu_types::NotificationKind::Coalesced => {
                 crate::kaijutsu_capnp::NotificationKind::Coalesced
             }
+            kaijutsu_types::NotificationKind::ToolLoaded => {
+                crate::kaijutsu_capnp::NotificationKind::ToolLoaded
+            }
         });
         if let Some(level) = payload.level {
             np.set_has_level(true);

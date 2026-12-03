@@ -15,6 +15,7 @@ pub mod external_registry;
 pub mod hook_persist;
 pub mod hook_table;
 pub mod hooks_builtin;
+pub mod loaded;
 pub mod policy;
 pub mod schema;
 pub mod server_like;

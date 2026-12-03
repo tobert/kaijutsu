@@ -4584,7 +4584,14 @@ esac
             let binding = d.kernel().broker().binding(&ctx).await.expect("the coder rc binds the context");
             assert_eq!(binding.allowed_facades, ["shell", "edit_input", "submit_input", "commit_capture"], "facades");
             let instances: Vec<&str> = binding.allowed_instances.iter().map(|i| i.as_str()).collect();
-            assert_eq!(instances, ["builtin.file", "builtin.tasks", "builtin.turn"], "instances");
+            assert_eq!(instances, ["builtin.file", "builtin.tasks", "builtin.tool_search", "builtin.turn"], "instances");
+            // The create script loads its starting set into the log.
+            let loaded = crate::mcp::loaded::loaded_set(&d.block_store().block_snapshots(ctx).unwrap());
+            let loaded: Vec<String> = loaded.iter().map(|(i, t)| format!("{}:{t}", i.as_str())).collect();
+            assert_eq!(loaded, [
+                "builtin.file:edit", "builtin.file:read", "builtin.shell:shell",
+                "builtin.tool_search:tool_search", "builtin.turn:done",
+            ], "loaded");
         });
     }
 

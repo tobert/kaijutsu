@@ -2,9 +2,12 @@ set -e
 if test -n "${KJ_ENGINEER_TOPIC:-}"; then
   kj binding allow "drive"
   kj binding allow "external.rehearsal_desk:rehearsal_status"
+  kj tool load "external.rehearsal_desk:rehearsal_status"
   if test -n "${KJ_OBSERVER_NOTES:-}"; then
     kj binding allow "builtin.notes:notes"
+    kj tool load "builtin.notes:notes"
   fi
 else
   kj binding allow "facade:shell_readonly"
+  kj tool load "builtin.shell_readonly:shell_readonly"
 fi

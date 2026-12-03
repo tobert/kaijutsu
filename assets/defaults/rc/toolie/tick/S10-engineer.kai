@@ -78,6 +78,7 @@ A claim may need inspection if no result follows." | jq -r '.block_id // empty')
       "Engineer change:"*)
         kj binding allow "external.rehearsal_desk:chair_set"
         kj binding allow "external.rehearsal_desk:chair_restore"
+        kj tool load "external.rehearsal_desk:chair_set" "external.rehearsal_desk:chair_restore"
         ;;
     esac
     kj drive --if-idle --prompt "Engineer work

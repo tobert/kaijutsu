@@ -475,21 +475,69 @@ fn handle_hydration_outcome(
     }
 }
 
+/// The request's tool list: the bound tools this context has loaded
+/// (`docs/tools.md`). A context with bound tools and none of them loaded
+/// refuses its turn; the `Err` is the refusal.
 async fn build_tool_definitions(
     kernel: &Arc<Kernel>,
     context_id: ContextId,
     principal_id: PrincipalId,
-) -> Result<Vec<ToolDefinition>, crate::mcp::McpError> {
-    Ok(kernel
-        .list_tool_defs_via_broker(context_id, principal_id)
-        .await?
-        .into_iter()
-        .map(|(name, schema, description)| ToolDefinition {
-            name,
-            description: description.unwrap_or_default(),
-            input_schema: schema,
+) -> Result<Vec<ToolDefinition>, String> {
+    // The broker applies bindings and ListTools hooks. A failure refuses the
+    // turn so a configuration error cannot silently remove its tools.
+    let bound = kernel.list_bound_tools(context_id, principal_id).await.map_err(|e| {
+        tracing::error!("Failed to build tool definitions for context {context_id}: {e}");
+        format!(
+            "Could not resolve this context's tool bindings: {e}. \
+             The turn was stopped instead of running the model with no tools."
+        )
+    })?;
+    let blocks = kernel.blocks().block_snapshots(context_id).map_err(|e| {
+        format!("Could not read which tools this context has loaded: {e}. The turn was stopped.")
+    })?;
+    let loaded = crate::mcp::loaded::loaded_set(&blocks);
+    let tools: Vec<ToolDefinition> = bound
+        .iter()
+        .filter(|(_, kt)| loaded.contains(&(kt.instance.clone(), kt.name.clone())))
+        .map(|(name, kt)| ToolDefinition {
+            name: name.clone(),
+            description: kt.description.clone().unwrap_or_default(),
+            input_schema: kt.input_schema.clone(),
         })
-        .collect())
+        .collect();
+    if tools.is_empty() && !loaded.is_empty() {
+        // Loaded and still granted, but no server answers for the instance.
+        let binding = kernel.broker().binding_checked(&context_id).await.map_err(|e| {
+            format!("Could not read this context's binding: {e}. The turn was stopped.")
+        })?;
+        let registered = kernel.broker().instances_snapshot().await;
+        let mut absent: Vec<&str> = loaded
+            .iter()
+            .filter(|(i, t)| binding.allows_tool(i, t) && !registered.contains_key(i))
+            .map(|(i, _)| i.as_str())
+            .collect();
+        absent.dedup();
+        if !absent.is_empty() {
+            return Err(format!(
+                "Every tool this context has loaded is on an instance that is not running ({}), \
+                 so the turn did not start rather than run with no tools. `kj mcp list` shows \
+                 the instances; the turn can run once one registers.",
+                absent.join(", ")
+            ));
+        }
+    }
+    if tools.is_empty() && !bound.is_empty() {
+        let ctx = context_id.short();
+        return Err(format!(
+            "This context is bound to {} tools and has none loaded, so the turn did not start. \
+             Its senpai or lineage root can list its tools with `kj tool list -c '{ctx}'` and load \
+             some with `kj tool load -c '{ctx}' '<name>'`. A context made before tool loading has \
+             no loads; rotating it (`kj context rotate '{ctx}'`) runs its rc again, or archive it \
+             (`kj context archive '{ctx}' --confirm`).",
+            bound.len()
+        ));
+    }
+    Ok(tools)
 }
 
 /// Rotation signoff surface (`done` from `builtin.turn`), offered even when
@@ -681,19 +729,7 @@ pub(super) async fn spawn_admitted_turn(
         }
     };
 
-    // The broker applies bindings and ListTools hooks. Refuse the turn on
-    // failure so a configuration error cannot silently remove its tools.
-    let tools = match build_tool_definitions(&kernel_arc, context_id, user_principal_id).await {
-        Ok(tools) => tools,
-        Err(e) => {
-            tracing::error!("Failed to build tool definitions for context {context_id}: {e}");
-            let detail = format!(
-                "Could not resolve this context's tool bindings: {e}. \
-                 The turn was stopped instead of running the model with no tools."
-            );
-            return Err(detail);
-        }
-    };
+    let tools = build_tool_definitions(&kernel_arc, context_id, user_principal_id).await?;
 
     // Assemble the system prompt from the sections this context's rc
     // lifecycle selected, plus per-call facts about its current state and
@@ -9584,6 +9620,7 @@ mod lifetime_tests {
             kernel.broker().register(Arc::new(CountingTool { id: instance.clone(), calls: calls.clone(),
                 documents: kernel.blocks().clone(), reject_settlement: refused == "settlement" }), InstancePolicy::default()).await.unwrap();
             kernel.broker().set_binding(context, ContextToolBinding::with_instances(vec![instance])).await.unwrap();
+            crate::mcp::loaded::load_every_bound_tool(&kernel, context).await;
             let session = kernel.turns().conversations().get_or_create(context);
             let held = session.lock().await;
             let mut terminal = kernel.turn_flows().subscribe("turn.*");
@@ -9626,6 +9663,7 @@ mod lifetime_tests {
         let instance = InstanceId::new("pending-test");
         kernel.broker().register(Arc::new(PendingTool { id: instance.clone() }), InstancePolicy::default()).await.unwrap();
         kernel.broker().set_binding(context, ContextToolBinding::with_instances(vec![instance])).await.unwrap();
+        crate::mcp::loaded::load_every_bound_tool(&kernel, context).await;
         let lease = kernel.turns().begin(context);
         let id = kernel.blocks().insert_tool_call_as(context, None, Some(&anchor), "pending", serde_json::json!({}),
             Some(TypesToolKind::Builtin), Some(call.actor_id), Some("pending-call".into()), None).unwrap();
@@ -9671,6 +9709,7 @@ mod lifetime_tests {
         let tool_call = Arc::new(std::sync::Mutex::new(None));
         kernel.broker().register(Arc::new(EnvelopeTool { id: instance.clone(), tool_call: tool_call.clone() }), InstancePolicy::default()).await.unwrap();
         kernel.broker().set_binding(context, ContextToolBinding::with_instances(vec![instance])).await.unwrap();
+        crate::mcp::loaded::load_every_bound_tool(&kernel, context).await;
         let lease = kernel.turns().begin(context);
         let id = kernel.blocks().insert_tool_call_as(context, None, Some(&after), "envelope", serde_json::json!({}),
             Some(TypesToolKind::Builtin), Some(call.actor_id), Some("envelope-call".into()), None).unwrap();
@@ -9792,6 +9831,7 @@ mod lifetime_tests {
         kernel.broker().register(Arc::new(PairedTools { id: instance.clone(), entered: Default::default(),
             documents: kernel.blocks().clone() }), InstancePolicy::default()).await.unwrap();
         kernel.broker().set_binding(context, ContextToolBinding::with_instances(vec![instance])).await.unwrap();
+        crate::mcp::loaded::load_every_bound_tool(&kernel, context).await;
         let mut failures = kernel.turn_flows().subscribe("turn.failed");
         start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(), call.principal_id, TurnOrigin::Interactive, None).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), failures.recv()).await.expect("fault must interrupt the pending sibling").unwrap();
@@ -9836,6 +9876,7 @@ mod lifetime_tests {
         let instance = InstanceId::new("panic-test");
         kernel.broker().register(Arc::new(PanickingTool { id: instance.clone(), cancel: cancel.clone() }), InstancePolicy::default()).await.unwrap();
         kernel.broker().set_binding(context, ContextToolBinding::with_instances(vec![instance])).await.unwrap();
+        crate::mcp::loaded::load_every_bound_tool(&kernel, context).await;
         let mut failures = kernel.turn_flows().subscribe("turn.failed");
         start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(),
             call.principal_id, TurnOrigin::Interactive, None).await.unwrap();
@@ -10008,6 +10049,7 @@ mod lifetime_tests {
         let instance = InstanceId::new("iteration-cap-probe");
         kernel.broker().register(Arc::new(PokeTool { id: instance.clone() }), InstancePolicy::default()).await.unwrap();
         kernel.broker().set_binding(context, ContextToolBinding::with_instances(vec![instance])).await.unwrap();
+        crate::mcp::loaded::load_every_bound_tool(&kernel, context).await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(),
             call.principal_id, TurnOrigin::Interactive, None).await.unwrap();
@@ -10033,6 +10075,87 @@ mod lifetime_tests {
     async fn submit_text(kernel: &Arc<Kernel>, context: ContextId, principal: PrincipalId, text: &str) -> BlockId {
         crate::runtime::prompt::submit(kernel, context, principal, SessionId::new(),
             crate::runtime::prompt::PromptSource::Text { content: text.into() }).await.unwrap()
+    }
+
+    /// Bind `context` to `builtin.file` and the `shell` facade, with the
+    /// builtin servers registered as production does.
+    async fn bind_file_and_shell(kernel: &Arc<Kernel>, context: ContextId) {
+        kernel.register_builtin_mcp_servers(kernel.blocks().clone(), kernel.file_cache().clone(), None, kernel.kernel_db().clone())
+            .await.unwrap();
+        let mut binding = crate::mcp::ContextToolBinding::new();
+        binding.grant(crate::mcp::Capability::Instance(crate::mcp::InstanceId::new("builtin.file")));
+        binding.grant(crate::mcp::Capability::Facade("shell".into()));
+        kernel.broker().set_binding(context, binding).await.unwrap();
+    }
+
+    fn load(kernel: &Kernel, context: ContextId, instance: &str, tools: &[&str]) {
+        let payload = crate::mcp::loaded::load_payload(
+            &crate::mcp::InstanceId::new(instance), tools.iter().map(|t| t.to_string()).collect());
+        kernel.blocks().insert_notification_block_as(context, None, &payload, "load", None).unwrap();
+    }
+
+    /// The request offers the bound tools the context loaded, and no others,
+    /// and the load itself is not a message.
+    #[tokio::test]
+    async fn a_request_carries_only_the_loaded_tools() {
+        let (mock, tools) = MockClient::new("ack").recording_tools();
+        let (mock, sent) = mock.recording_sent_messages();
+        let (kernel, context, _after, call) = fixture(Some(mock)).await;
+        bind_file_and_shell(&kernel, context).await;
+        load(&kernel, context, "builtin.file", &["read"]);
+        let mut completed = kernel.turn_flows().subscribe("turn.completed");
+        submit_text(&kernel, context, call.principal_id, "go").await;
+        tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
+
+        assert_eq!(tools.lock().as_slice(), &[vec!["read".to_string()]]);
+        let wire = serde_json::to_string(&sent.lock()[0]).unwrap();
+        assert!(!wire.contains("tool_loaded"), "a load is not hydrated: {wire}");
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    /// A context bound to tools with none loaded (one made before loading
+    /// existed) refuses its turn and says how to recover.
+    #[tokio::test]
+    async fn a_bound_context_with_nothing_loaded_refuses_its_turn() {
+        let (mock, tools) = MockClient::new("ack").recording_tools();
+        let (kernel, context, _after, call) = fixture(Some(mock)).await;
+        bind_file_and_shell(&kernel, context).await;
+        // A load of a tool the binding no longer grants counts for nothing.
+        load(&kernel, context, "builtin.notes", &["notes"]);
+        let mut failed = kernel.turn_flows().subscribe("turn.failed");
+        submit_text(&kernel, context, call.principal_id, "go").await;
+        tokio::time::timeout(Duration::from_secs(5), failed.recv()).await.unwrap().unwrap();
+
+        assert!(tools.lock().is_empty(), "no request was sent");
+        let error = kernel.blocks().block_snapshots(context).unwrap().into_iter()
+            .find(|b| b.kind == BlockKind::Error).expect("the refusal is recorded");
+        let detail = error.error.as_ref().and_then(|e| e.detail.clone()).unwrap_or_default();
+        assert!(detail.contains("bound to 9 tools and has none loaded"), "{detail}");
+        assert!(detail.contains("kj context rotate") && detail.contains("kj tool load -c"), "{detail}");
+        kernel.shutdown_runtime_worker().await.unwrap();
+    }
+
+    /// A context whose loaded tools are all on an instance that is not
+    /// running refuses its turn and names the instance, rather than running
+    /// with no tools.
+    #[tokio::test]
+    async fn loaded_tools_on_an_absent_instance_refuse_the_turn() {
+        let (mock, tools) = MockClient::new("ack").recording_tools();
+        let (kernel, context, _after, call) = fixture(Some(mock)).await;
+        let mut binding = crate::mcp::ContextToolBinding::new();
+        binding.grant(crate::mcp::Capability::Tool { instance: crate::mcp::InstanceId::new("external.desk"), tool: "status".into() });
+        kernel.broker().set_binding(context, binding).await.unwrap();
+        load(&kernel, context, "external.desk", &["status"]);
+        let mut failed = kernel.turn_flows().subscribe("turn.failed");
+        submit_text(&kernel, context, call.principal_id, "go").await;
+        tokio::time::timeout(Duration::from_secs(5), failed.recv()).await.unwrap().unwrap();
+
+        assert!(tools.lock().is_empty(), "no request was sent");
+        let error = kernel.blocks().block_snapshots(context).unwrap().into_iter()
+            .find(|b| b.kind == BlockKind::Error).expect("the refusal is recorded");
+        let detail = error.error.as_ref().and_then(|e| e.detail.clone()).unwrap_or_default();
+        assert!(detail.contains("external.desk") && detail.contains("not running"), "{detail}");
+        kernel.shutdown_runtime_worker().await.unwrap();
     }
 
     /// Pending watch changes land in one kernel notice just before the next prompt.
@@ -10618,6 +10741,7 @@ mod lifetime_tests {
         kernel.broker().register(Arc::new(Snap { id: instance.clone(), images: kernel.image_store() }),
             InstancePolicy::default()).await.unwrap();
         kernel.broker().set_binding(context, ContextToolBinding::with_instances(vec![instance])).await.unwrap();
+        crate::mcp::loaded::load_every_bound_tool(&kernel, context).await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         submit_text(&kernel, context, call.principal_id, "look").await;
 
@@ -10815,6 +10939,7 @@ mod lifetime_tests {
             crate::mcp::InstancePolicy::for_kernel(kernel)).await.unwrap();
         kernel.broker().set_binding(context, crate::mcp::ContextToolBinding::with_instances(vec![
             crate::mcp::InstanceId::new(crate::mcp::servers::BuiltinTurnServer::INSTANCE)])).await.unwrap();
+        crate::mcp::loaded::load_every_bound_tool(kernel, context).await;
     }
 
     /// What a fresh hydration of the whole log sends to a context offered

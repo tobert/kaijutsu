@@ -19,6 +19,8 @@ fn native_note_is_mirrored_to_vibe() {
         kj.join_context(observer, "observer").await.unwrap();
         let grant = kj.execute_kj_quiet(root, &["binding".into(), "allow".into(), "builtin.notes".into(), observer.to_hex()]).await.unwrap();
         assert_eq!(grant.exit_code, 0, "{}", grant.stderr);
+        let load = kj.execute_kj_quiet(root, &["tool".into(), "load".into(), "-c".into(), observer.to_hex(), "builtin.notes:add_note".into()]).await.unwrap();
+        assert_eq!(load.exit_code, 0, "{}", load.stderr);
         let set = kj.execute_kj_quiet(root, &["context".into(), "set".into(), observer.to_hex(), "--env".into(), "KJ_POST_NOTES=band".into()]).await.unwrap();
         assert_eq!(set.exit_code, 0, "{}", set.stderr);
         for args in [vec!["transport", "attach", "--track", "band"], vec!["transport", "ooda", "off", "--track", "band"], vec!["transport", "play", "--track", "band"]] {

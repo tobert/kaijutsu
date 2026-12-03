@@ -763,6 +763,7 @@ enum NotificationKind {
   promptsChanged @3;
   coalesced @4;
   toolChanged @5;
+  toolLoaded @6;
 }
 
 # Severity for Log notifications. Kept in sync with kaijutsu-types::LogLevel.

@@ -25,10 +25,12 @@ pub enum GovernedAct {
     Rotate,
     /// `kj context archive`.
     Archive,
+    /// `kj tool load -c <ctx>` (`docs/tools.md`).
+    LoadTools,
 }
 
 impl GovernedAct {
-    pub const ALL: [GovernedAct; 5] = [Self::Egress, Self::Move, Self::Escalate, Self::Rotate, Self::Archive];
+    pub const ALL: [GovernedAct; 6] = [Self::Egress, Self::Move, Self::Escalate, Self::Rotate, Self::Archive, Self::LoadTools];
 
     /// The act, as the refusal names it.
     pub fn as_str(self) -> &'static str {
@@ -38,6 +40,7 @@ impl GovernedAct {
             Self::Escalate => "escalate its asks",
             Self::Rotate => "rotate it",
             Self::Archive => "archive it",
+            Self::LoadTools => "load tools into it",
         }
     }
 }

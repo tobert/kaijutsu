@@ -6,3 +6,4 @@
 set -e
 kj binding reset
 kj binding allow "facade:shell_readonly"
+kj tool load 'builtin.shell_readonly:shell_readonly'

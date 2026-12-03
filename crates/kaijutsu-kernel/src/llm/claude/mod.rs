@@ -222,7 +222,7 @@ impl Client {
         }
         crate::llm::request_dump::record(
             opts.trace.as_deref(), self.dialect.provider_label(), &opts.model, &self.base_url,
-            opts.system.as_deref(), &messages, &body,
+            opts.system.as_deref(), &messages, &opts.tools, &body,
         );
         let response = request.send().await.map_err(http_error)?;
         observe(slot.as_ref(), &response, true);

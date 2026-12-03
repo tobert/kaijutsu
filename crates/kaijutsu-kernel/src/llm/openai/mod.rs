@@ -204,7 +204,7 @@ impl Client {
         }
         crate::llm::request_dump::record(
             opts.trace.as_deref(), &self.provider_name, &opts.model, &self.base_url,
-            opts.system.as_deref(), &messages, &body,
+            opts.system.as_deref(), &messages, &opts.tools, &body,
         );
         let response = request.send().await.map_err(http_error)?;
         crate::llm::endpoint::observe_open(slot.as_ref(), &response);
@@ -235,7 +235,7 @@ impl Client {
             .map_err(OpenError::Other)?;
         crate::llm::request_dump::record(
             opts.trace.as_deref(), &self.provider_name, &opts.model, &self.base_url,
-            opts.system.as_deref(), &messages, &body,
+            opts.system.as_deref(), &messages, &opts.tools, &body,
         );
         let session = crate::llm::session::key(&opts);
         let slot = match (websockets.filter(|pool| !pool.refused()), session.as_deref()) {

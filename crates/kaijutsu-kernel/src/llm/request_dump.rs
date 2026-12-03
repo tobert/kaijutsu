@@ -13,7 +13,7 @@ use kaijutsu_types::{ContextId, TurnId};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::llm::{ContentBlock, Message, MessageContent, Role};
+use crate::llm::{ContentBlock, Message, MessageContent, Role, ToolDefinition};
 
 /// Environment variable naming the dump directory.
 pub const DUMP_ENV: &str = "KJ_LLM_REQUEST_DUMP";
@@ -72,6 +72,11 @@ pub struct RequestSummary {
     pub messages: usize,
     /// Characters of system prompt, message text, tool input and tool output.
     pub total_chars: usize,
+    /// Tool definitions offered on the request.
+    pub tools: usize,
+    /// Bytes of those definitions, each serialized as name, description, and
+    /// input schema. Each provider frames them differently on the wire.
+    pub tool_bytes: usize,
     pub last_user: Option<LastUser>,
 }
 
@@ -107,7 +112,18 @@ pub fn hash8(text: &str) -> String {
     digest[..4].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub fn summarize(system: Option<&str>, messages: &[Message]) -> RequestSummary {
+fn tool_bytes(t: &ToolDefinition) -> usize {
+    #[derive(Serialize)]
+    struct Def<'a> {
+        name: &'a str,
+        description: &'a str,
+        input_schema: &'a serde_json::Value,
+    }
+    serde_json::to_vec(&Def { name: &t.name, description: &t.description, input_schema: &t.input_schema })
+        .map_or(0, |v| v.len())
+}
+
+pub fn summarize(system: Option<&str>, messages: &[Message], tools: &[ToolDefinition]) -> RequestSummary {
     let mut total = system.map_or(0, |s| s.chars().count());
     for m in messages {
         total += match &m.content {
@@ -122,7 +138,13 @@ pub fn summarize(system: Option<&str>, messages: &[Message]) -> RequestSummary {
         let text = user_text(m);
         (!text.is_empty()).then(|| LastUser { index, chars: text.chars().count(), hash: hash8(&text) })
     });
-    RequestSummary { messages: messages.len(), total_chars: total, last_user }
+    RequestSummary {
+        messages: messages.len(),
+        total_chars: total,
+        tools: tools.len(),
+        tool_bytes: tools.iter().map(tool_bytes).sum(),
+        last_user,
+    }
 }
 
 #[derive(Serialize)]
@@ -143,6 +165,8 @@ struct Header<'a> {
 struct SummaryJson {
     messages: usize,
     total_chars: usize,
+    tools: usize,
+    tool_bytes: usize,
     last_user_chars: Option<usize>,
     last_user_hash: Option<String>,
 }
@@ -285,9 +309,10 @@ pub fn record<B: Serialize>(
     endpoint_url: &str,
     system: Option<&str>,
     messages: &[Message],
+    tools: &[ToolDefinition],
     body: &B,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    record_inner(trace, None, provider, model, endpoint_url, system, messages, body)
+    record_inner(trace, None, provider, model, endpoint_url, system, messages, tools, body)
 }
 
 /// Log the request summary and, when the trace names a dump directory, write
@@ -304,7 +329,7 @@ pub fn record_decision<B: Serialize>(
     messages: &[Message],
     body: &B,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    record_inner(trace, Some(decision), provider, model, endpoint_url, system, messages, body)
+    record_inner(trace, Some(decision), provider, model, endpoint_url, system, messages, &[], body)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -316,9 +341,10 @@ fn record_inner<B: Serialize>(
     endpoint_url: &str,
     system: Option<&str>,
     messages: &[Message],
+    tools: &[ToolDefinition],
     body: &B,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let s = summarize(system, messages);
+    let s = summarize(system, messages, tools);
     let (last_chars, last_hash) = match &s.last_user {
         Some(l) => (Some(l.chars), Some(l.hash.clone())),
         None => (None, None),
@@ -335,6 +361,8 @@ fn record_inner<B: Serialize>(
         model,
         messages = s.messages,
         total_chars = s.total_chars,
+        tools = s.tools,
+        tool_bytes = s.tool_bytes,
         last_user_chars = last_chars,
         last_user_hash = last_hash.as_deref(),
         "llm request"
@@ -377,6 +405,8 @@ fn record_inner<B: Serialize>(
             summary: SummaryJson {
                 messages: s.messages,
                 total_chars: s.total_chars,
+                tools: s.tools,
+                tool_bytes: s.tool_bytes,
                 last_user_chars: last_chars,
                 last_user_hash: last_hash,
             },
@@ -439,7 +469,7 @@ mod tests {
         let msgs = vec![Message::user("let's do a thing")];
         // The key rides only in the endpoint userinfo and a header-ish URL
         // query: neither may reach the file.
-        record(Some(&t), "alibaba", "m", "https://user:sk-SECRET-123@dashscope.example/v1?key=sk-SECRET-123", None, &msgs, &body);
+        record(Some(&t), "alibaba", "m", "https://user:sk-SECRET-123@dashscope.example/v1?key=sk-SECRET-123", None, &msgs, &[], &body);
         let f = files(&tmp.path().join("nested/dumps"));
         assert_eq!(f.len(), 1);
         let text = std::fs::read_to_string(&f[0]).unwrap();
@@ -463,7 +493,7 @@ mod tests {
     fn the_dump_is_private() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
-        record(Some(&trace(Some(tmp.path().to_path_buf()))), "p", "m", "http://h/", None, &[], &json!({}));
+        record(Some(&trace(Some(tmp.path().to_path_buf()))), "p", "m", "http://h/", None, &[], &[], &json!({}));
         let mode = std::fs::metadata(&files(tmp.path())[0]).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
@@ -490,11 +520,11 @@ mod tests {
         let blocker = tmp.path().join("blocker");
         std::fs::write(&blocker, "x").unwrap();
         let t = trace(Some(blocker.join("sub")));
-        record(Some(&t), "p", "m", "http://h/", None, &[], &json!({}));
+        record(Some(&t), "p", "m", "http://h/", None, &[], &[], &json!({}));
         assert!(t.warned.load(Ordering::Relaxed), "the failure is reported");
         // A second step of the same turn does not warn again: the flag is shared.
         assert!(t.at_step(4).warned.load(Ordering::Relaxed));
-        record(Some(&t.at_step(4)), "p", "m", "http://h/", None, &[], &json!({}));
+        record(Some(&t.at_step(4)), "p", "m", "http://h/", None, &[], &[], &json!({}));
     }
 
     #[test]
@@ -509,7 +539,7 @@ mod tests {
                 is_error: false,
             }]),
         ];
-        let s = summarize(Some("sys"), &msgs);
+        let s = summarize(Some("sys"), &msgs, &[]);
         assert_eq!(s.messages, 4);
         assert_eq!(s.total_chars, 3 + 5 + 2 + 14 + 3);
         // The tool-result-only message has no text; the last user text is #2.
@@ -518,6 +548,43 @@ mod tests {
         assert_eq!(last.hash, hash8("let's do a 日本語"));
         // SHA-256("abc") starts ba7816bf: pins the hash function.
         assert_eq!(hash8("abc"), "ba7816bf");
+    }
+
+    fn tool(name: &str, description: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.into(),
+            description: description.into(),
+            input_schema: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+        }
+    }
+
+    #[test]
+    fn summary_counts_tools_and_their_definition_bytes() {
+        let tools = vec![tool("shell", "Run kaish."), tool("tool_search", "Find a bound tool. 日本")];
+        let s = summarize(None, &[], &tools);
+        assert_eq!(s.tools, 2);
+        let expected: usize = tools
+            .iter()
+            .map(|t| serde_json::to_vec(&json!({"name": t.name, "description": t.description, "input_schema": t.input_schema})).unwrap().len())
+            .sum();
+        assert_eq!(s.tool_bytes, expected);
+        // Bytes, not chars: the multibyte description counts every byte.
+        assert!(s.tool_bytes > tools.iter().map(|t| t.description.chars().count()).sum::<usize>());
+        assert_eq!(summarize(None, &[], &[]).tool_bytes, 0);
+    }
+
+    #[test]
+    fn the_info_line_and_dump_header_carry_the_tool_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tools = vec![tool("shell", "Run kaish.")];
+        let line = capture_log(|| {
+            record(Some(&trace(Some(tmp.path().to_path_buf()))), "p", "m", "http://h/", None, &[], &tools, &json!({}));
+        });
+        let bytes = summarize(None, &[], &tools).tool_bytes;
+        assert!(line.contains("tools=1") && line.contains(&format!("tool_bytes={bytes}")), "{line}");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&files(tmp.path())[0]).unwrap()).unwrap();
+        assert_eq!(v["header"]["summary"]["tools"], 1);
+        assert_eq!(v["header"]["summary"]["tool_bytes"], bytes);
     }
 
     #[derive(Clone, Default)]
@@ -538,15 +605,31 @@ mod tests {
         }
     }
 
+    /// Run `f` under a scoped subscriber and return what it logged. A parallel
+    /// test can cache `Interest::never` for the callsite, and rebuilding races
+    /// with its registration, so rebuild and retry until the event lands.
+    fn capture_log(f: impl Fn()) -> String {
+        for _ in 0..50 {
+            let buf = Buf::default();
+            let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_ansi(false).finish();
+            tracing::subscriber::with_default(sub, || {
+                tracing::callsite::rebuild_interest_cache();
+                f();
+            });
+            let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+            if log.contains("llm request") {
+                return log;
+            }
+        }
+        panic!("the request info line never reached the scoped subscriber");
+    }
+
     #[test]
     fn the_info_line_carries_counts_and_hash_but_no_text() {
-        let buf = Buf::default();
-        let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_ansi(false).finish();
         let msgs = vec![Message::user("let's do a thing")];
-        tracing::subscriber::with_default(sub, || {
-            record(Some(&trace(None)), "alibaba", "qwen", "http://h/", None, &msgs, &json!({}));
+        let line = capture_log(|| {
+            record(Some(&trace(None)), "alibaba", "qwen", "http://h/", None, &msgs, &[], &json!({}));
         });
-        let line = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert!(line.contains("llm request"), "{line}");
         assert!(line.contains("last_user_chars=16"), "{line}");
         assert!(line.contains(&format!("last_user_hash=\"{}\"", hash8("let's do a thing"))), "{line}");
@@ -579,7 +662,7 @@ mod tests {
             ]}
         ]});
         let before = body.to_string();
-        record(Some(&trace(Some(tmp.path().to_path_buf()))), "p", "m", "http://h/", None, &[], &body);
+        record(Some(&trace(Some(tmp.path().to_path_buf()))), "p", "m", "http://h/", None, &[], &[], &body);
         assert_eq!(body.to_string(), before, "the wire value is untouched");
         let text = std::fs::read_to_string(&files(tmp.path())[0]).unwrap();
         assert!(text.len() < 2_000, "payload leaked: {} bytes", text.len());
@@ -599,8 +682,8 @@ mod tests {
     fn a_retry_gets_its_own_file_and_line() {
         let tmp = tempfile::tempdir().unwrap();
         let t = trace(Some(tmp.path().to_path_buf()));
-        record(Some(&t.at_attempt(1)), "p", "m", "http://h/", None, &[], &json!({}));
-        record(Some(&t.at_attempt(2)), "p", "m", "http://h/", None, &[], &json!({}));
+        record(Some(&t.at_attempt(1)), "p", "m", "http://h/", None, &[], &[], &json!({}));
+        record(Some(&t.at_attempt(2)), "p", "m", "http://h/", None, &[], &[], &json!({}));
         let names: Vec<String> =
             files(tmp.path()).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
         assert_eq!(names.len(), 2, "{names:?}");
@@ -615,12 +698,9 @@ mod tests {
 
     #[test]
     fn the_info_line_names_the_attempt() {
-        let buf = Buf::default();
-        let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_ansi(false).finish();
-        tracing::subscriber::with_default(sub, || {
-            record(Some(&trace(None).at_attempt(2)), "p", "m", "http://h/", None, &[], &json!({}));
+        let line = capture_log(|| {
+            record(Some(&trace(None).at_attempt(2)), "p", "m", "http://h/", None, &[], &[], &json!({}));
         });
-        let line = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert!(line.contains("attempt=2") && line.contains("step=3"), "{line}");
     }
 
@@ -643,7 +723,7 @@ mod tests {
     #[tokio::test]
     async fn under_a_runtime_the_write_is_a_background_task() {
         let tmp = tempfile::tempdir().unwrap();
-        let h = record(Some(&trace(Some(tmp.path().to_path_buf()))), "p", "m", "http://h/", None, &[], &json!({"a": 1}));
+        let h = record(Some(&trace(Some(tmp.path().to_path_buf()))), "p", "m", "http://h/", None, &[], &[], &json!({"a": 1}));
         h.expect("a task was spawned").await.unwrap();
         assert_eq!(files(tmp.path()).len(), 1);
     }
@@ -663,7 +743,7 @@ mod tests {
             }]
         });
         let before = body.to_string();
-        record(Some(&trace(Some(tmp.path().to_path_buf()))), "gemini", "gemini-2.5", "http://h/", None, &[], &body);
+        record(Some(&trace(Some(tmp.path().to_path_buf()))), "gemini", "gemini-2.5", "http://h/", None, &[], &[], &body);
         assert_eq!(body.to_string(), before, "the wire value is untouched");
         let text = std::fs::read_to_string(&files(tmp.path())[0]).unwrap();
         assert!(text.len() < 2_000, "payload leaked: {} bytes", text.len());
@@ -709,10 +789,15 @@ mod tests {
         for seq in 1..=6u64 {
             assert!(names.iter().any(|n| n.contains(&format!("-s003-a1-d{seq:03}-council.json"))), "{names:?}");
         }
-        for (i, path) in written.iter().enumerate() {
-            let v: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-            assert_eq!(v["header"]["decision"], (i + 1) as u64);
-            assert_eq!(v["body"]["decision"], (i + 1) as u64);
-        }
+        // File names lead with a millisecond stamp, so name order is not seq order.
+        let mut seen: Vec<(u64, u64)> = written
+            .iter()
+            .map(|path| {
+                let v: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                (v["header"]["decision"].as_u64().unwrap(), v["body"]["decision"].as_u64().unwrap())
+            })
+            .collect();
+        seen.sort();
+        assert_eq!(seen, (1..=6u64).map(|d| (d, d)).collect::<Vec<_>>());
     }
 }

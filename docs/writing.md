@@ -173,6 +173,7 @@ collision appears in real prose, not in advance.
 | console | noun | The model context a person talks to (`characters.console_ctx`, labeled `console` at bootstrap), performed by a non-root character and answering to the person's root console. |
 | capability | noun | An ergonomic grant in a loadout that narrows focus and removes footguns, not a security boundary (`docs/instrument-design.md`). |
 | loadout | noun | The set of capabilities and tools bound to a context (`ContextToolBinding`). |
+| loaded | adjective | A bound tool whose definition the provider receives (`docs/tools.md`). Not the loadout, which is everything bound. |
 | council context | noun | A context labeled `council-<character>` (or `council-system`) holding guidance for the council (`docs/approval-identity.md`). The set read along the reviewer chain is "the reviewer contexts". Not "voice" and not "seat". |
 | seat | noun | Only the council's word for the context whose action is being gated (`docs/approval-identity.md`). Elsewhere say "context" or "performer". |
 | gate | noun, verb | The check that evaluates a planned action against policy, guardian/council, or reviewer approval. The one place authority is enforced. |

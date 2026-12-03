@@ -63,6 +63,10 @@ pub(crate) fn is_history_eligible(block: &BlockSnapshot) -> bool {
     if matches!(block.kind, BlockKind::File | BlockKind::Trace) {
         return false;
     }
+    // A load changes the request's tool list, not the conversation.
+    if crate::mcp::loaded::is_tool_load(block) {
+        return false;
+    }
     if block.role == BlockRole::System
         && block.kind != BlockKind::Drift
         && block.kind != BlockKind::Error

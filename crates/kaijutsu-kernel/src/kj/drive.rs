@@ -654,6 +654,7 @@ mod tests {
         ).await.unwrap();
         d.kernel().broker().set_binding(lane,
             crate::mcp::ContextToolBinding::with_instances(vec![crate::mcp::InstanceId::new("drive.probe")])).await.unwrap();
+        crate::mcp::loaded::load_every_bound_tool(d.kernel(), lane).await;
 
         let mut caller = caller_with_context(lane).with_actor(banto, Some(amy));
         caller.principal_id = amy;
@@ -959,6 +960,7 @@ mod tests {
             crate::mcp::InstancePolicy::for_kernel(d.kernel())).await.unwrap();
         d.kernel().broker().set_binding(ctx, crate::mcp::ContextToolBinding::with_instances(
             vec![crate::mcp::InstanceId::new(crate::mcp::servers::BuiltinTurnServer::INSTANCE)])).await.unwrap();
+        crate::mcp::loaded::load_every_bound_tool(d.kernel(), ctx).await;
 
         let result = d.dispatch(&[s("drive")], &caller_with_context(ctx)).await;
         assert!(result.is_ok(), "drive failed: {}", result.message());

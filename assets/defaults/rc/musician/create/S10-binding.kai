@@ -18,3 +18,5 @@ kj binding allow "builtin.notes"
 # (the hot one), facade:submit_input, and fork/drift/transport/operator/admin/house. A musician
 # drives itself and emits ABC text; it can read and add notes, but does not fork, merge
 # drift, run the transport, or do lifecycle.
+# Loaded tools: the definitions each request carries (docs/tools.md).
+kj tool load 'builtin.notes'

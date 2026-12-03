@@ -589,6 +589,15 @@ impl KjDispatcher {
             Ok(closed) => closed,
             Err(error) => return KjResult::Err(format!("kj fork: child {new_id} could not close interrupted work: {error}")),
         };
+        // Loads ride with the binding the fork copied (`docs/tools.md`).
+        if let Err(e) = self.carry_tool_loads(
+            source_id,
+            new_id,
+            |b| selection.exclude_block_ids.contains(&b.id.to_key()),
+            caller.principal_id,
+        ) {
+            return KjResult::Err(format!("kj fork: child {new_id} could not carry its loaded tools: {e}"));
+        }
 
         // 3d — hydration policy travel. The policy row travels iff the marked
         // block survived the selection. The marker remap is mechanical: fork
@@ -902,6 +911,9 @@ impl KjDispatcher {
             "left open in the parent when this context was forked; nothing is being retried here",
         ) {
             return KjResult::Err(format!("kj fork --compact: child {new_id} could not close interrupted work: {error}"));
+        }
+        if let Err(e) = self.carry_tool_loads(source_id, new_id, |_| false, caller.principal_id) {
+            return KjResult::Err(format!("kj fork --compact: child {new_id} could not carry its loaded tools: {e}"));
         }
 
         // Seed with distilled summary as a Drift block
@@ -1663,6 +1675,37 @@ mod tests {
 
     fn fork_kind_of(d: &crate::KjDispatcher, ctx: kaijutsu_types::ContextId) -> Option<ForkKind> {
         d.kernel_db().lock().get_context(ctx).unwrap().unwrap().fork_kind
+    }
+
+    /// Loads ride with the binding a fork copies (`docs/tools.md`): even a
+    /// spawn child, which copies no blocks, carries the parent's loaded set,
+    /// and an `--exclude` naming a load block drops that load.
+    #[tokio::test]
+    async fn a_fork_carries_the_loaded_set_unless_it_excludes_a_load() {
+        use crate::mcp::loaded::{load_payload, loaded_set};
+        let d = test_dispatcher().await;
+        seed_factory_presets(&d);
+        let principal = PrincipalId::new();
+        let (source, _) = source_with_five(&d, principal).await;
+        let load = |instance: &str, tool: &str| {
+            let payload = load_payload(&crate::mcp::InstanceId::new(instance), vec![tool.to_string()]);
+            d.block_store().insert_notification_block_as(source, None, &payload, "load", None).unwrap()
+        };
+        let shell = load("builtin.shell", "shell");
+        load("builtin.file", "read");
+        let loaded = |ctx| -> Vec<String> {
+            loaded_set(&d.block_store().block_snapshots(ctx).unwrap()).iter()
+                .map(|(i, t)| format!("{}:{t}", i.as_str())).collect()
+        };
+        let c = caller_with_context(source);
+
+        let r = d.dispatch(&[s("fork"), s("--name"), s("born"), s("--preset"), s("spawn")], &c).await;
+        assert!(r.is_ok(), "{}", r.message());
+        assert_eq!(loaded(child_id(&d, "born")), ["builtin.file:read", "builtin.shell:shell"]);
+
+        let r = d.dispatch(&[s("fork"), s("--name"), s("lean"), s("--exclude"), s(&shell.to_key())], &c).await;
+        assert!(r.is_ok(), "{}", r.message());
+        assert_eq!(loaded(child_id(&d, "lean")), ["builtin.file:read"]);
     }
 
     /// `--preset spawn` copies ~nothing: the player-birth shape. None of the

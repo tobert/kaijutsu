@@ -23,3 +23,6 @@ kj binding allow "exec"
 # (docs/vi.md; Amy, 2026-08-20 — experiment ahead of a capability-names
 # sweep, docs/issues.md).
 kj binding allow "editor"
+# Loaded tools: the definitions each request carries (docs/tools.md). Every
+# other bound tool stays callable through `shell` and findable with `tool_search`.
+kj tool load 'builtin.shell:shell' 'builtin.tool_search:tool_search'
