@@ -4317,7 +4317,7 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(lead, "lead"), (coder, "coder")] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id,
                     name: name.into(),
                     created_at: 0,
@@ -4397,7 +4397,7 @@ mod tests {
         let context = register_context(&d, Some("broken-review"), None, owner);
         {
             let db = d.kernel_db().lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: retired, name: "retired".into(), created_at: 0, retired_at: Some(1), handoff_ctx: None, root_ctx: None, root: false }).unwrap();
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: retired, name: "retired".into(), created_at: 0, retired_at: Some(1), handoff_ctx: None, root_ctx: None, root: false }).unwrap();
             db.assign_test_review(context, Some(owner), Some(retired)).unwrap();
         }
         let caller = crate::kj::KjCaller { principal_id: owner, actor_id: owner, reviewer_id: None, context_id: Some(context), session_id: kaijutsu_types::SessionId::new(), confirmed: false, rc_depth: 0, privileged: false, cancel: tokio_util::sync::CancellationToken::new() };
@@ -4430,7 +4430,7 @@ mod tests {
         let coder = PrincipalId::new();
         let lead = PrincipalId::new();
         for (principal_id, name) in [(coder, "coder"), (lead, "lead")] {
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
         }
@@ -4496,7 +4496,7 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(lead, "lead"), (coder, "coder")] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false }).unwrap();
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false }).unwrap();
             }
             db.assign_test_review(context, Some(coder), Some(lead)).unwrap();
         }
@@ -4638,7 +4638,7 @@ mod tests {
         let amy = test_reviewer_principal();
         let [banto, coder, sibling] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
         for (principal_id, name) in [(banto, "banto"), (coder, "coder"), (sibling, "sibling"), (PrincipalId::new(), "judge")] {
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
         }
@@ -4951,7 +4951,7 @@ mod tests {
     async fn context_set_has_no_as_flag() {
         let d = test_dispatcher().await;
         let coder = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: coder, name: "coder".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         let context = crate::kj::test_helpers::register_rooted_context(&d, Some("review-work"), coder);
@@ -4997,7 +4997,7 @@ mod tests {
         let banto = PrincipalId::new();
         let sovereign = PrincipalId::new();
         for (principal_id, name) in [(banto, "banto"), (sovereign, "sovereign")] {
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
         }
@@ -5025,7 +5025,7 @@ mod tests {
     async fn a_person_performs_a_context_of_any_type_under_their_root_console() {
         let d = test_dispatcher().await;
         let amy = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: amy, name: "owner".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         d.kernel_db().lock().update_character_root(amy, true).unwrap();
@@ -5166,7 +5166,7 @@ mod tests {
         let [amy, banto, coder, judge] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
         let db = d.kernel_db().lock();
         for (principal_id, name, root) in [(amy, "amy", true), (banto, "banto", false), (coder, "coder", false), (judge, "judge", false)] {
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "coder" }.into()), console_ctx: None, mcp_hub_ctx: None,
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "kohai" }.into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: s(name), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root,
             }).unwrap();
         }
@@ -5306,8 +5306,8 @@ mod tests {
         let sent: serde_json::Value = serde_json::from_str(slim.model_content.as_deref().unwrap()).unwrap();
         assert_eq!(sent["exit_code"], 0);
         let read = sent["dropped"]["read"].as_str().unwrap().to_string();
-        assert_eq!(read, format!("kj block read {}", result.to_key()));
-        let key = read.trim_start_matches("kj block read ");
+        assert_eq!(read, format!("kj block read '{}'", result.to_key()));
+        let key = read.trim_start_matches("kj block read ").trim_matches('\'');
         let original = f.d.dispatch(&[s("block"), s("read"), s(key)], &rotation_caller(successor, f.banto)).await;
         assert!(
             original.is_ok() && original.message().contains("LLLLLLLL"),
@@ -5655,7 +5655,7 @@ mod tests {
         let f = rotation_fixture_slotted(true, &["model", "distill"]).await;
         seed_story(&f, 4);
         let (_, systems) = recording_mock_with_systems(&f).await;
-        let own = "/config/rc/coder/rotation.md";
+        let own = "/config/rc/kohai/rotation.md";
         crate::vfs::VfsOps::write_all(f.d.kernel().vfs().as_ref(), std::path::Path::new(own), b"Keep the plot.").await.unwrap();
         let rotated = f.d.dispatch(
             &[s("context"), s("rotate"), s("--compact"), s("--keep"), s("1")],
@@ -5705,7 +5705,7 @@ mod tests {
         let f = rotation_fixture_slotted(true, &["model", "distill"]).await;
         seed_story(&f, 4);
         recording_mock(&f).await;
-        crate::vfs::VfsOps::write_all(f.d.kernel().vfs().as_ref(), std::path::Path::new("/config/rc/coder/rotation.md"), b"  \n").await.unwrap();
+        crate::vfs::VfsOps::write_all(f.d.kernel().vfs().as_ref(), std::path::Path::new("/config/rc/kohai/rotation.md"), b"  \n").await.unwrap();
         let rotated = f.d.dispatch(
             &[s("context"), s("rotate"), s("--compact"), s("--keep"), s("1")],
             &rotation_caller(f.seat, f.banto),
@@ -6757,7 +6757,7 @@ mod tests {
             retired_at: None,
             handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: caller.principal_id, name: s("amy"), created_at: 1,
             retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
@@ -6799,7 +6799,7 @@ mod tests {
         assert_eq!(data["performer_name"], "banto");
         let blocks = d.block_store().block_snapshots(context).unwrap();
         let instructions = crate::llm::extract_system_prompt_sections(&blocks).join("\n");
-        assert!(instructions.contains("we are banto, the operator"), "{instructions}");
+        assert!(instructions.contains("You are banto. Keep the Kaijutsu kernel healthy"), "{instructions}");
         assert!(!instructions.contains("obsolete-name"));
         assert!(!instructions.contains("remember-the-operator-task"));
         assert!(blocks.iter().any(|b| b.kind == kaijutsu_types::BlockKind::Notification
@@ -6856,8 +6856,10 @@ mod tests {
             assert!(create.is_ok(), "{}", create.message());
             let id = d.kernel_db().lock().resolve_context(&label).unwrap();
             let blocks = d.block_store().block_snapshots(id).unwrap();
-            let instructions = crate::llm::extract_system_prompt_sections(&blocks).join("\n");
-            assert!(instructions.contains(&format!("we are {name},")), "name={name}: {instructions}");
+            // The arrival notification carries the performer's name verbatim.
+            let card = format!("context: '{label}' ({name})");
+            assert!(blocks.iter().any(|b| b.kind == kaijutsu_types::BlockKind::Notification && b.content.contains(&card)),
+                "name={name}: no arrival card with {card:?}");
             let handoff = blocks.iter().find(|b| b.kind == kaijutsu_types::BlockKind::Notification
                 && b.content.contains("name-specific-history")).expect("performer's handoff");
             // The advice is shown in backticks; the test runs the command inside them.
@@ -6889,7 +6891,7 @@ mod tests {
         let d = test_dispatcher().await;
         let amy = test_reviewer_principal();
         let coder = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: coder, name: s("coder"), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         crate::kj::test_helpers::register_rooted_context(&d, Some("assign-parent"), amy);
@@ -6925,7 +6927,7 @@ mod tests {
         let amy = test_reviewer_principal();
         let coder = PrincipalId::new();
         let ghost = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: coder, name: s("coder"), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         let parent = crate::kj::test_helpers::register_rooted_context(&d, Some("assign-parent"), amy);
@@ -6937,7 +6939,7 @@ mod tests {
         assert!(!characterless.is_ok(), "{}", characterless.message());
         assert!(characterless.message().contains("character sheet"), "{}", characterless.message());
 
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: ghost, name: s("ghost"), created_at: 1, retired_at: Some(2), handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         let retired = d.dispatch(&[s("context"), s("create"), s("coder"), s("--name"), s("ghost-lane")], &caller.clone().with_actor(ghost, None)).await;
@@ -6955,7 +6957,7 @@ mod tests {
         let parent = register_context(&d, Some("as-refuses-parent"), None, principal);
         let caller = caller_with_context(parent);
         crate::kj::test_helpers::give_character(&d, &caller);
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: PrincipalId::new(), name: s("retired"), created_at: 1,
             retired_at: Some(2), handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
@@ -6978,7 +6980,7 @@ mod tests {
         let performer = PrincipalId::new();
         {
             let db = d.kernel_db().lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: performer,
                 name: s("retired-between-checks"),
                 created_at: 1,
@@ -7021,7 +7023,7 @@ mod tests {
         let performer = PrincipalId::new();
         {
             let db = d.kernel_db().lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: performer,
                 name: s("reviewer-changed-after-validation"),
                 created_at: 1,
@@ -7080,7 +7082,7 @@ mod tests {
     async fn only_a_root_console_has_no_senpai() {
         let d = test_dispatcher().await;
         let performer = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: performer, name: s("topless"), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         let root = register_root_context(&d);
@@ -7132,7 +7134,7 @@ mod tests {
         let d = test_dispatcher().await;
         let [owner, visitor, performer] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
         for (principal_id, name) in [(owner, "owner-x"), (visitor, "visitor-x"), (performer, "performer-x")] {
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: name.into(), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
         }
@@ -7158,7 +7160,7 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for name in ["typed", "untyped"] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id: PrincipalId::new(), name: s(name), created_at: 1, retired_at: None,
                     handoff_ctx: None, root_ctx: None, root: false,
                 }).unwrap();
@@ -7215,7 +7217,7 @@ mod tests {
         let holder = crate::kj::test_helpers::confirmed_holder_caller(&d, parent);
         let archived = d.dispatch(&[s("context"), s("archive"), s("typed")], &holder).await;
         assert!(archived.is_ok(), "archive failed: {}", archived.message());
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: PrincipalId::new(), name: s("typed"), created_at: 1, retired_at: None,
             handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
@@ -7910,7 +7912,7 @@ mod tests {
             (amy, "placement-amy", true), (rootbot, "placement-rootbot", false), (banto, "placement-banto", false),
             (coder, "placement-coder", false), (bob, "placement-bob", true), (other, "placement-other", false),
         ] {
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "coder" }.into()), console_ctx: None, mcp_hub_ctx: None,
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "kohai" }.into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: s(name), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root,
             }).unwrap();
         }
@@ -9541,7 +9543,7 @@ mod tests {
             let character = PrincipalId::new();
             {
                 let db = d.kernel_db().lock();
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id: character, name: format!("windowed-{label}"), created_at: 0,
                     retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
                 }).unwrap();
@@ -9991,7 +9993,7 @@ mod tests {
         d.set_self_arc();
         let solo = PrincipalId::new();
         let coder = PrincipalId::new();
-        for (principal_id, name, root) in [(solo, "solo", true), (coder, "coder", false)] {
+        for (principal_id, name, root) in [(solo, "solo", true), (coder, "kohai", false)] {
             d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { name }.into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root,
             }).unwrap();
@@ -10000,7 +10002,7 @@ mod tests {
         d.kernel_db().lock().assign_test_review(root, Some(solo), None).unwrap();
         install_rc_script_file(
             &d,
-            "/config/rc/coder/create/S50-egress.kai",
+            "/config/rc/kohai/create/S50-egress.kai",
             "set -e\nkj context set . --egress-allow '*'\n",
         )
         .await;
@@ -10011,7 +10013,7 @@ mod tests {
             cancel: tokio_util::sync::CancellationToken::new(),
         };
         let created = d
-            .dispatch(&[s("context"), s("create"), s("coder"), s("--name"), s("bench")], &solo_call)
+            .dispatch(&[s("context"), s("create"), s("kohai"), s("--name"), s("bench")], &solo_call)
             .await;
         assert!(created.is_ok(), "{}", created.message());
         let kid = d.kernel_db().lock().resolve_context("bench").expect("the coder context exists");
@@ -10201,7 +10203,7 @@ mod tests {
         let parent = register_context(&d, Some("senpai-seat"), None, principal);
         let create_caller = caller_with_context(parent);
         let banto = PrincipalId::new();
-        for (principal_id, name, dir) in [(create_caller.actor_id, "sensei", "coder"), (banto, "banto", "banto")] {
+        for (principal_id, name, dir) in [(create_caller.actor_id, "sensei", "kohai"), (banto, "banto", "banto")] {
             d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(dir.into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: s(name), created_at: 0,
                 retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
@@ -10216,14 +10218,15 @@ mod tests {
         let result = d.dispatch(&[s("context"), s("prompt"), ctx.to_hex()], &caller_with_context(ctx)).await;
         assert!(result.is_ok(), "prompt failed: {}", result.message());
         let flat = result.message().split_whitespace().collect::<Vec<_>>().join(" ");
+        // The stance sends reports up through `.senpai`; the turn-start
+        // `<situation>` it points to names the senpai (context_info tests).
         for said in [
-            "In this context we are banto, the operator of this Kaijutsu kernel. Our senpai is sensei, in senpai-seat.",
-            "Our own asks go to our senpai",
+            "You are banto.",
+            "`<situation>` records your context, performer, model, and senpai at turn start.",
             "kj drift push .senpai",
         ] {
             assert!(flat.contains(said), "banto stance is missing {said:?}: {flat}");
         }
-        assert!(!flat.contains("We are the reviewer for the contexts we create"), "{flat}");
     }
 
     #[tokio::test]
@@ -10261,7 +10264,7 @@ mod tests {
         let parent = register_context(&d, Some("parent"), None, principal);
         let create_caller = caller_with_context(parent);
 
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: create_caller.actor_id, name: s("amy"), created_at: 0,
             retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
@@ -10269,7 +10272,7 @@ mod tests {
 
         let create = d
             .dispatch(
-                &[s("context"), s("create"), s(&rc_performer(&d, "coder")), s("--name"), s("c1")],
+                &[s("context"), s("create"), s(&rc_performer(&d, "kohai")), s("--name"), s("c1")],
                 &create_caller,
             )
             .await;
@@ -10284,7 +10287,7 @@ mod tests {
         assert!(result.is_ok(), "prompt failed: {}", result.message());
         let msg = result.message();
 
-        let coder_stance = crate::seed_scripts::seed_body("/config/rc/coder/create/S00-stance.md")
+        let coder_stance = crate::seed_scripts::seed_body("/config/rc/kohai/create/S00-stance.md")
             .expect("coder stance seed")
             .trim();
         assert_eq!(
@@ -10356,7 +10359,7 @@ mod tests {
 
         let create = d
             .dispatch(
-                &[s("context"), s("create"), s(&rc_performer(&d, "coder")), s("--name"), s("before")],
+                &[s("context"), s("create"), s(&rc_performer(&d, "kohai")), s("--name"), s("before")],
                 &caller,
             )
             .await;
@@ -10370,7 +10373,7 @@ mod tests {
             .block_snapshots(before)
             .map(|blocks| crate::llm::extract_system_prompt_sections(&blocks))
             .expect("before snapshots");
-        let coder_stance = crate::seed_scripts::seed_body("/config/rc/coder/create/S00-stance.md")
+        let coder_stance = crate::seed_scripts::seed_body("/config/rc/kohai/create/S00-stance.md")
             .expect("coder stance seed")
             .trim();
         assert!(
@@ -10383,7 +10386,7 @@ mod tests {
         d.kernel()
             .vfs()
             .write_all(
-                std::path::Path::new("/config/rc/coder/create/S00-stance.md"),
+                std::path::Path::new("/config/rc/kohai/create/S00-stance.md"),
                 b"CHANGED-STANCE-FOR-LATER-CREATE",
             )
             .await
@@ -10401,7 +10404,7 @@ mod tests {
 
         let create = d
             .dispatch(
-                &[s("context"), s("create"), s(&rc_performer(&d, "coder")), s("--name"), s("after")],
+                &[s("context"), s("create"), s(&rc_performer(&d, "kohai")), s("--name"), s("after")],
                 &caller,
             )
             .await;
@@ -10433,7 +10436,7 @@ mod tests {
         let banto = PrincipalId::new();
         let coder = PrincipalId::new();
         for (principal_id, name) in [(banto, "banto"), (coder, "coder")] {
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: name.into(), created_at: 0, retired_at: None,
                 handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
@@ -10492,7 +10495,7 @@ mod tests {
         let amy = test_reviewer_principal();
         let root = register_root_context(&d);
         let coder = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: coder, name: "coder".into(), created_at: 0, retired_at: None,
             handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();

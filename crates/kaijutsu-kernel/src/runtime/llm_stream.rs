@@ -10237,7 +10237,7 @@ mod lifetime_tests {
             let expected = if ending == "cancel" {
                 "[The previous turn was interrupted before it finished. It gave no complete reply; do not resume it unless asked.]"
             } else {
-                "(The previous turn failed before it finished: LLM stream error: protocol: provider fell over. It gave no complete reply; do not resume it unless asked.)"
+                "[The previous turn failed before it finished: LLM stream error: protocol: provider fell over. It gave no complete reply; do not resume it unless asked.]"
             };
             assert_eq!(notice.as_text(), Some(expected));
             let mut before = &history[history.len() - 2];
@@ -10282,7 +10282,7 @@ mod lifetime_tests {
         let model_sees = serde_json::to_string(&history).unwrap();
         assert!(!model_sees.contains("cyber_policy") && !model_sees.contains("flagged"), "{model_sees}");
         assert_eq!(history.last().unwrap().as_text(),
-            Some("(The previous request got no reply because the provider declined it. Continue from the last result.)"));
+            Some("[The previous request got no reply because the provider declined it. Continue from the last result.]"));
 
         // The next message continues without ceremony.
         submit_text(&kernel, context, call.principal_id, "next").await;
@@ -10436,7 +10436,7 @@ mod lifetime_tests {
         assert_eq!(user_text(sent[1].last().unwrap()), Some("a note"), "{:#?}", sent[1]);
         let notice = &sent[1][sent[1].len() - 2];
         assert_eq!(notice.role, crate::llm::Role::System, "the failure notice precedes the note: {:#?}", sent[1]);
-        assert!(notice.as_text().unwrap().starts_with("(The previous turn failed before it finished: "), "{notice:?}");
+        assert!(notice.as_text().unwrap().starts_with("[The previous turn failed before it finished: "), "{notice:?}");
         kernel.shutdown_runtime_worker().await.unwrap();
     }
 

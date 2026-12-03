@@ -629,7 +629,7 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(amy, "drive-amy"), (banto, "drive-banto"), (coder, "drive-coder"), (judge, "drive-judge")] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id, name: s(name), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
                 }).unwrap();
             }
@@ -940,13 +940,13 @@ mod tests {
         d.kernel().broker().set_kj_dispatcher(&d).await;
         let principal = PrincipalId::new();
         let judge = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None,
             mcp_hub_ctx: None, principal_id: judge, name: s("drive-judge"), created_at: 1, retired_at: None, handoff_ctx: None,
             root_ctx: None, root: false }).unwrap();
         let ctx = register_context_with_model(&d, Some("worker"), None, principal, &["model"]);
         seed_with_block(&d, ctx, principal);
         d.kernel_db().lock().assign_test_review(ctx, Some(principal), Some(judge)).unwrap();
-        crate::kj::test_helpers::install_rc_script_file(&d, "/config/rc/coder/done/S10-note.kai",
+        crate::kj::test_helpers::install_rc_script_file(&d, "/config/rc/kohai/done/S10-note.kai",
             "kj block create --role system --kind text --content \"verb:$KJ_DONE_STATUS:$KJ_DONE_FEEDBACK\"").await;
         let stop = |reason: &str| StreamEvent::Done { stop_reason: Some(reason.into()), input_tokens: None, output_tokens: None, extra: None };
         let mock = MockClient::new("").with_scripted_stream(vec![vec![
@@ -985,7 +985,7 @@ mod tests {
         // No reviewer: the turn cannot start.
         let ctx = register_context_with_model(&d, Some("orphan"), None, principal, &["model"]);
         seed_with_block(&d, ctx, principal);
-        crate::kj::test_helpers::install_rc_script_file(&d, "/config/rc/coder/done/S10-note.kai",
+        crate::kj::test_helpers::install_rc_script_file(&d, "/config/rc/kohai/done/S10-note.kai",
             "kj block create --role system --kind text --content \"verb:$KJ_DONE_STATUS\"").await;
 
         let result = d.dispatch(&[s("drive")], &caller_with_context(ctx)).await;

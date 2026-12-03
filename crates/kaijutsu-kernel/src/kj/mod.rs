@@ -1539,7 +1539,6 @@ pub(crate) mod test_helpers {
                 "/config/rc/person/create/S10-binding.kai"
                     | "/config/rc/banto/create/S10-binding.kai"
                     | "/config/rc/senpai/create/S10-binding.kai"
-                    | "/config/rc/coder/create/S10-binding.kai"
                     | "/config/rc/kohai/create/S10-binding.kai"
                     | "/config/rc/lib/create/S10-binding.kai"
             ) {
@@ -1604,7 +1603,7 @@ pub(crate) mod test_helpers {
     }
 
     /// The live, non-root character `kj context create` assigns in tests; its
-    /// rc directory is `coder`.
+    /// rc directory is `kohai`.
     pub const TEST_PERFORMER: &str = "kohai-tester";
 
     /// Insert [`TEST_PERFORMER`] unless it exists.
@@ -1613,7 +1612,7 @@ pub(crate) mod test_helpers {
             return sheet.principal_id;
         }
         let principal_id = PrincipalId::new();
-        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".to_string()), console_ctx: None, mcp_hub_ctx: None,
+        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".to_string()), console_ctx: None, mcp_hub_ctx: None,
             principal_id, name: TEST_PERFORMER.to_string(), created_at: 0, retired_at: None,
             handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
@@ -1686,7 +1685,7 @@ pub(crate) mod test_helpers {
         {
             let db = dispatcher.kernel_db().lock();
             if db.get_character(created_by).unwrap().is_none() {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id: created_by, name: format!("model-{}", created_by.short()), created_at: 0,
                     retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
                 }).unwrap();
@@ -1771,7 +1770,7 @@ pub(crate) mod test_helpers {
     pub fn give_character(dispatcher: &KjDispatcher, caller: &KjCaller) {
         let db = dispatcher.kernel_db().lock();
         if db.get_character(caller.actor_id).unwrap().is_none() {
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: caller.actor_id, name: format!("caller-{}", caller.actor_id.short()), created_at: 0,
                 retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
@@ -1788,7 +1787,7 @@ pub(crate) mod test_helpers {
     pub fn confirmed_holder_caller(dispatcher: &KjDispatcher, context: ContextId) -> KjCaller {
         let caller = confirmed_caller(context);
         let db = dispatcher.kernel_db().lock();
-        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: caller.actor_id, name: format!("holder-{}", caller.actor_id.short()), created_at: 0,
             retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
@@ -2527,7 +2526,7 @@ mod house_verb_tests {
             let principal_id = PrincipalId::new();
             d.kernel_db()
                 .lock()
-                .insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "coder" }.into()), console_ctx: None, mcp_hub_ctx: None,
+                .insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "kohai" }.into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id,
                     name: name.to_string(),
                     created_at: 0,

@@ -8887,7 +8887,7 @@ mod tests {
         let err = broker.call_tool(call, &ctx, CancellationToken::new()).await
             .expect_err("bash -c is denied");
         let text = format!("{err}");
-        assert!(text.contains("script file") && text.contains("`./FILE`"), "the denial names the fix: {text}");
+        assert!(text.contains("script file") && text.contains("`./<file>`"), "the denial names the fix: {text}");
 
         // A command kaish cannot parse is a syntax error, not a policy
         // denial: say so, carry kaish's message, and name both fixes.

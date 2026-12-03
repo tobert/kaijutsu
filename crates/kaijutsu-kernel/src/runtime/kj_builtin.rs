@@ -1373,7 +1373,7 @@ mod tests {
         let alpha = register_context(&dispatcher, Some("alpha"), None, principal);
         let made = dispatcher
             .dispatch(
-                &["character", "create", "hajime", "--rc", "coder"].map(String::from),
+                &["character", "create", "hajime", "--rc", "kohai"].map(String::from),
                 &crate::kj::test_helpers::test_caller(),
             )
             .await;
@@ -1510,15 +1510,15 @@ mod tests {
         let kaish = embedded_with_kj(dispatcher.clone(), ctx).await;
 
         let res = kaish
-            .execute_with_options("kj rc list --dir coder", ExecuteOptions::default())
+            .execute_with_options("kj rc list --dir kohai", ExecuteOptions::default())
             .await
             .expect("kaish exec");
         assert!(res.ok(), "kj rc list exit != 0: {res:?}");
         let stdout = res.text_out();
 
         assert!(
-            stdout.contains("/config/rc/coder/"),
-            "filtered list should include coder paths: {stdout}"
+            stdout.contains("/config/rc/kohai/"),
+            "filtered list should include kohai paths: {stdout}"
         );
         // The filter must EXCLUDE other directories — the whole point of --dir.
         for other in [
@@ -1529,7 +1529,7 @@ mod tests {
         ] {
             assert!(
                 !stdout.contains(other),
-                "--dir coder must exclude {other}, got: {stdout}"
+                "--dir kohai must exclude {other}, got: {stdout}"
             );
         }
     }

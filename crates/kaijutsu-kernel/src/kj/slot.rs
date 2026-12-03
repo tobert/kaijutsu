@@ -743,7 +743,7 @@ mod tests {
             crate::test_backends::example_backends(&db);
         }
         d.reload_llm_registry().await.unwrap();
-        let r = d.dispatch(&argv(&["character", "create", "house", "--rc", "coder"]), &test_caller()).await;
+        let r = d.dispatch(&argv(&["character", "create", "house", "--rc", "kohai"]), &test_caller()).await;
         assert!(r.is_ok(), "{}", r.message());
         let r = d.dispatch(&argv(&["backend", "set", "nagaya", "--kind", "council", "--base-url", "http://nagaya:8091", "--key-optional"]), &test_caller()).await;
         assert!(r.is_ok(), "{}", r.message());
@@ -1133,7 +1133,7 @@ mod tests {
         let d = seeded().await;
         let c = test_caller();
         let made = d
-            .dispatch(&argv(&["character", "create", "worker", "--rc", "coder", "--model", "anthropic/claude-opus-5"]), &c)
+            .dispatch(&argv(&["character", "create", "worker", "--rc", "kohai", "--model", "anthropic/claude-opus-5"]), &c)
             .await;
         assert!(made.is_ok(), "{}", made.message());
         {
@@ -1143,12 +1143,12 @@ mod tests {
         }
 
         let bad = d
-            .dispatch(&argv(&["character", "create", "ghost", "--rc", "coder", "--model", "nope/m"]), &c)
+            .dispatch(&argv(&["character", "create", "ghost", "--rc", "kohai", "--model", "nope/m"]), &c)
             .await;
         assert!(matches!(&bad, KjResult::Err(m) if m.contains("backend 'nope' not found")), "{bad:?}");
         assert!(d.kernel_db().lock().get_character_by_name("ghost").unwrap().is_none(), "a bad backend leaves no character");
 
-        let half = d.dispatch(&argv(&["character", "create", "half", "--rc", "coder", "--model", "anthropic"]), &c).await;
+        let half = d.dispatch(&argv(&["character", "create", "half", "--rc", "kohai", "--model", "anthropic"]), &c).await;
         assert!(matches!(&half, KjResult::Err(m) if m.contains("<backend>/<model>")), "a value with no '/': {half:?}");
         assert!(d.kernel_db().lock().get_character_by_name("half").unwrap().is_none());
 
@@ -1171,7 +1171,7 @@ mod tests {
         assert!(set.is_ok(), "{}", set.message());
         let slot = d.dispatch(&argv(&["character", "slot", "set", "house", "image", "nagaya/zai-org/GLM-5.3"]), &c).await;
         assert!(slot.is_ok(), "{}", slot.message());
-        let made = d.dispatch(&argv(&["character", "create", "glm", "--rc", "coder", "--model", "anthropic/zai-org/GLM-5.3", "--max-tokens", "4096"]), &c).await;
+        let made = d.dispatch(&argv(&["character", "create", "glm", "--rc", "kohai", "--model", "anthropic/zai-org/GLM-5.3", "--max-tokens", "4096"]), &c).await;
         assert!(made.is_ok(), "{}", made.message());
         let db = d.kernel_db().lock();
         for name in ["house", "glm"] {
@@ -1193,7 +1193,7 @@ mod tests {
             for verb in [
                 vec!["character", "model", "set", "house", value],
                 vec!["character", "slot", "set", "house", "distill", value],
-                vec!["character", "create", "fresh", "--rc", "coder", "--model", value],
+                vec!["character", "create", "fresh", "--rc", "kohai", "--model", value],
             ] {
                 match d.dispatch(&argv(&verb), &c).await {
                     KjResult::Err(m) => {

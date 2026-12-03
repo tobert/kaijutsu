@@ -7,7 +7,7 @@ Get oriented with `kj whoami` (who and where you are) and
 `kj context list --senpai .` (who answers to you). Read help only for the
 verb you are about to use:
 
-- `kj <command> --help` lists a command's subcommands (`kj <command> help` is the same).
+- `kj <command> --help` lists a command's subcommands (or `kj <command> help`).
 - `kj <command> <subcommand> --help` lists its arguments and flags.
 
 A `<ctx>` argument takes `.` (this context, the default), `.parent`, `.senpai`
@@ -33,13 +33,13 @@ preset          fork presets: what a child copies
 
 ```
 drift           send text to another context, or distill one into another
-wait            wait for a turn, a shell operation, an ask, or a kaish job
+wait            wait for a turn, shell operation, ask, or kaish job
 watch           watch files; changes join the next prompt
 drive           start one autonomous turn on a context
 ping            wake another context for a turn soon
 interrupt       stop a turn without auto-resume
 handoff         leave and read handoff notes
-board           shared topic boards: list, read, post, reply, search
+board           shared topic boards
 roster          post your status; list who is around
 cc              list live Claude Code sessions; send one a message
 session         bind an agent session to its context
@@ -53,11 +53,11 @@ shadow          describe an image block; list shadows
 search          regex search across blocks
 diff            diff a kernel file against disk, a file, or history
 vi              kernel-owned vi editor sessions
-vfs             VFS snapshot listings and directory activity totals
+vfs             VFS snapshot listings and activity totals
 cas             content-addressed storage: put, get, list, remove
 cache           prompt-cache breakpoints on the current context
 cp              copy a file between VFS paths
-doc             kernel documents of every kind (the storage layer)
+doc             kernel documents of every kind
 swap            keep or discard a recovered file buffer
 ```
 
@@ -67,17 +67,17 @@ swap            keep or discard a recovered file buffer
 models          list providers, their models, and aliases
 synth           synthesize context keywords; inspect the semantic index
 kaish           print the kaish language primer
-character       the someone a name resolves to, its model, and its media slots
+character       who a name resolves to, its model, and media slots
 backend         LLM endpoints and the models on each
 alias           short names for a backend and model
 embedding       semantic index model
-price           what a model's tokens and a provider-billed tool call cost
+price           what a model's tokens and a provider-billed call cost
 ```
 
 ### Music and media
 
 ```
-transport       a track's beat clock: attach, play, stop, tempo
+transport       a track's beat clock and tempo
 play            play a sample now, or place it on a track
 midi            MIDI device profiles; send raw MIDI to a device
 audio           audio node devices, kept MIDI, and beat detection
@@ -91,10 +91,10 @@ binding         a context's loadout: the capabilities it holds
 rc              lifecycle scripts under /config/rc
 config          read or reset files under /config/kernel and /config/client
 system          kernel status and processes; quiesce and resume new turns
-council         build this context's council contexts before its first gate decision
-gate            inspect gate guardians, validate gate.toml, and replay judge evidence
+council         build this context's council contexts
+gate            inspect guardians, validate gate.toml, replay judge evidence
 mcp             external MCP servers: list, reload, restart
-hook            the broker's hook tables, edited directly
+hook            the broker's hook tables
 policy          per-call limits for a registered tool instance
 db              back up the kernel database; checkpoint its WAL
 ```

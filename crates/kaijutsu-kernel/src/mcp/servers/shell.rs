@@ -941,7 +941,7 @@ mod tests {
         let principal = PrincipalId::new();
         let reviewer = PrincipalId::new();
         let ctx_id = register_context(&d, Some("ledger-shw"), None, principal);
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: reviewer, name: "reviewer".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         d.kernel_db().lock().assign_test_review(ctx_id, Some(principal), Some(reviewer)).unwrap();
@@ -1263,9 +1263,9 @@ mod tests {
         d.reload_llm_registry().await.unwrap();
         let caller = test_caller();
         for argv in [
-            &["character", "create", "terse", "--rc", "coder"][..],
+            &["character", "create", "terse", "--rc", "kohai"][..],
             &["character", "model", "set", "terse", "deepseek/deepseek-flash", "--preview-kib", "4"],
-            &["character", "create", "roomy", "--rc", "coder"],
+            &["character", "create", "roomy", "--rc", "kohai"],
             &["character", "model", "set", "roomy", "deepseek/deepseek-flash"],
         ] {
             let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
@@ -2188,7 +2188,7 @@ mod tests {
                 let reviewer = PrincipalId::new();
                 let context = crate::kj::test_helpers::register_rooted_context(&d, Some("tool-review"), principal);
                 d.block_store().create_document(context, kaijutsu_types::DocKind::Conversation, None).unwrap();
-                d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+                d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id: reviewer, name: "tool-reviewer".into(), created_at: 0, retired_at: None,
                     handoff_ctx: None, root_ctx: None, root: false,
                 }).unwrap();
@@ -2474,7 +2474,7 @@ mod tests {
         let reviewer = PrincipalId::new();
         let context = register_context(&d, Some("async-pending"), None, principal);
         d.block_store().create_document(context, kaijutsu_types::DocKind::Conversation, None).unwrap();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: reviewer, name: "reviewer".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         d.kernel_db().lock().assign_test_review(context, Some(principal), Some(reviewer)).unwrap();

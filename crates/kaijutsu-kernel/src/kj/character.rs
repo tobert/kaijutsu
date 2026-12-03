@@ -1570,7 +1570,7 @@ mod tests {
     async fn create_mints_a_character() {
         let d = super::super::test_helpers::test_dispatcher().await;
         let caller = test_caller();
-        let result = d.dispatch(&[s("character"), s("create"), s("hajime"), s("--rc"), s("coder")], &caller).await;
+        let result = d.dispatch(&[s("character"), s("create"), s("hajime"), s("--rc"), s("kohai")], &caller).await;
         let KjResult::Ok { data: Some(serde_json::Value::Object(obj)), .. } = result else {
             panic!("expected Ok with an object, got {result:?}");
         };
@@ -1588,11 +1588,11 @@ mod tests {
     async fn create_is_idempotent_on_name() {
         let d = super::super::test_helpers::test_dispatcher().await;
         let caller = test_caller();
-        let first = d.dispatch(&[s("character"), s("create"), s("hajime"), s("--rc"), s("coder")], &caller).await;
+        let first = d.dispatch(&[s("character"), s("create"), s("hajime"), s("--rc"), s("kohai")], &caller).await;
         let KjResult::Ok { data: Some(serde_json::Value::Object(first_obj)), .. } = first else {
             panic!("expected Ok, got {first:?}");
         };
-        let second = d.dispatch(&[s("character"), s("create"), s("hajime"), s("--rc"), s("coder")], &caller).await;
+        let second = d.dispatch(&[s("character"), s("create"), s("hajime"), s("--rc"), s("kohai")], &caller).await;
         let KjResult::Ok { data: Some(serde_json::Value::Object(second_obj)), .. } = second else {
             panic!("expected Ok, got {second:?}");
         };
@@ -1612,7 +1612,7 @@ mod tests {
         let d = super::super::test_helpers::test_dispatcher().await;
         let caller = test_caller();
         for argv in [
-            vec!["character", "create", "worker", "--rc", "coder", "--type", "coder"],
+            vec!["character", "create", "worker", "--rc", "kohai", "--type", "coder"],
             vec!["character", "create", "boss", "--root", "--type", "coder"],
         ] {
             let result = d.dispatch(&argv.iter().map(|a| s(a)).collect::<Vec<_>>(), &caller).await;
@@ -1620,7 +1620,7 @@ mod tests {
             assert!(message.contains("--type"), "{argv:?}: {message}");
         }
         assert!(d.kernel_db().lock().get_character_by_name("worker").unwrap().is_none(), "a refused create leaves no character");
-        let made = d.dispatch(&[s("character"), s("create"), s("worker"), s("--rc"), s("coder")], &caller).await;
+        let made = d.dispatch(&[s("character"), s("create"), s("worker"), s("--rc"), s("kohai")], &caller).await;
         assert!(made.is_ok(), "{}", made.message());
         for flag in [vec!["--type", "default"], vec!["--no-type"]] {
             let mut argv = vec![s("character"), s("set"), s("worker")];
@@ -1639,7 +1639,7 @@ mod tests {
     async fn set_with_no_option_names_all_of_them() {
         let d = super::super::test_helpers::test_dispatcher().await;
         let caller = test_caller();
-        d.dispatch(&[s("character"), s("create"), s("worker"), s("--rc"), s("coder")], &caller).await;
+        d.dispatch(&[s("character"), s("create"), s("worker"), s("--rc"), s("kohai")], &caller).await;
         let result = d.dispatch(&[s("character"), s("set"), s("worker")], &caller).await;
         let KjResult::Err(message) = result else { panic!("expected a refusal, got {result:?}") };
         for option in ["--root", "--no-root", "--rc", "--console", "--no-console"] {
@@ -1653,7 +1653,7 @@ mod tests {
     async fn list_shows_live_characters_as_full_ids() {
         let d = super::super::test_helpers::test_dispatcher().await;
         let caller = test_caller();
-        d.dispatch(&[s("character"), s("create"), s("amy"), s("--rc"), s("coder")], &caller).await;
+        d.dispatch(&[s("character"), s("create"), s("amy"), s("--rc"), s("kohai")], &caller).await;
         let result = d.dispatch(&[s("character"), s("list")], &caller).await;
         let KjResult::Ok { data: Some(serde_json::Value::Array(rows)), .. } = result else {
             panic!("expected a JSON array, got {result:?}");
@@ -1685,7 +1685,7 @@ mod tests {
             .upsert_context_binding(ctx, &ContextToolBinding::new())
             .unwrap();
         let caller = caller_with_context(ctx);
-        let result = d.dispatch(&[s("character"), s("create"), s("intruder"), s("--rc"), s("coder")], &caller).await;
+        let result = d.dispatch(&[s("character"), s("create"), s("intruder"), s("--rc"), s("kohai")], &caller).await;
         assert!(matches!(result, KjResult::Err(_)), "expected denial, got {result:?}");
         assert!(d.kernel_db().lock().get_character_by_name("intruder").unwrap().is_none());
     }
@@ -1695,7 +1695,7 @@ mod tests {
     async fn retire_with_no_contexts_still_latches_then_completes() {
         let d = super::super::test_helpers::test_dispatcher().await;
         let caller = test_caller();
-        d.dispatch(&[s("character"), s("create"), s("hajime"), s("--rc"), s("coder")], &caller).await;
+        d.dispatch(&[s("character"), s("create"), s("hajime"), s("--rc"), s("kohai")], &caller).await;
         let latch = d.dispatch(&[s("character"), s("retire"), s("hajime")], &caller).await;
         assert!(latch.is_latch(), "expected a latch even with no live contexts, got {latch:?}");
 
@@ -1714,7 +1714,7 @@ mod tests {
     async fn retire_archives_live_contexts_and_leaves_blocks_untouched() {
         let d = super::super::test_helpers::test_dispatcher().await;
         let caller = test_caller();
-        d.dispatch(&[s("character"), s("create"), s("kaijutsu-lead"), s("--rc"), s("coder")], &caller).await;
+        d.dispatch(&[s("character"), s("create"), s("kaijutsu-lead"), s("--rc"), s("kohai")], &caller).await;
         let principal_id = {
             let db = d.kernel_db().lock();
             db.get_character_by_name("kaijutsu-lead").unwrap().unwrap().principal_id
@@ -1773,7 +1773,7 @@ mod tests {
         let caller = test_caller();
         let [lead, coder] = [PrincipalId::new(), PrincipalId::new()];
         for (principal_id, name) in [(lead, "lead"), (coder, "coder")] {
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
         }
@@ -1803,7 +1803,7 @@ mod tests {
     async fn show_lists_the_characters_live_contexts() {
         let d = super::super::test_helpers::test_dispatcher().await;
         let coder = PrincipalId::new();
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: coder, name: "coder".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         let live = register_context(&d, Some("lane-live"), None, coder);
@@ -1845,15 +1845,15 @@ mod tests {
         let d = super::super::test_helpers::test_dispatcher().await;
         let caller = test_caller();
         d.dispatch(&[s("character"), s("create"), s("sovereign"), s("--root")], &caller).await;
-        d.dispatch(&[s("character"), s("create"), s("coder")], &caller).await;
+        d.dispatch(&[s("character"), s("create"), s("kohai")], &caller).await;
 
         assert!(d.kernel_db().lock().get_character_by_name("sovereign").unwrap().unwrap().root);
-        assert!(!d.kernel_db().lock().get_character_by_name("coder").unwrap().unwrap().root);
+        assert!(!d.kernel_db().lock().get_character_by_name("kohai").unwrap().unwrap().root);
 
         let KjResult::Ok { message, .. } = d.dispatch(&[s("character"), s("show"), s("sovereign")], &caller).await
         else { panic!("show must succeed") };
         assert!(message.contains("Root:            yes"), "{message}");
-        let KjResult::Ok { message, .. } = d.dispatch(&[s("character"), s("show"), s("coder")], &caller).await
+        let KjResult::Ok { message, .. } = d.dispatch(&[s("character"), s("show"), s("kohai")], &caller).await
         else { panic!("show must succeed") };
         assert!(message.contains("Root:            no"), "{message}");
 
@@ -1863,7 +1863,7 @@ mod tests {
         };
         let row = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap_or_else(|| panic!("{name} present")).clone();
         assert_eq!(row("sovereign")["root"], serde_json::Value::Bool(true));
-        assert_eq!(row("coder")["root"], serde_json::Value::Bool(false));
+        assert_eq!(row("kohai")["root"], serde_json::Value::Bool(false));
     }
 
     /// `create --root` creates the character's root context: labeled with its name, played by it, with no parent, recorded on the
@@ -2010,24 +2010,24 @@ mod tests {
         let caller = test_caller();
         let rc_of = |name: &str| d.kernel_db().lock().get_character_by_name(name).unwrap().unwrap().rc_dir;
         for name in ["promoted", "pinned"] {
-            let made = d.dispatch(&[s("character"), s("create"), s(name), s("--rc"), s("coder")], &caller).await;
+            let made = d.dispatch(&[s("character"), s("create"), s(name), s("--rc"), s("kohai")], &caller).await;
             assert!(matches!(made, KjResult::Ok { .. }), "{made:?}");
-            assert_eq!(rc_of(name).as_deref(), Some("coder"));
+            assert_eq!(rc_of(name).as_deref(), Some("kohai"));
         }
         let set = d.dispatch(&[s("character"), s("set"), s("promoted"), s("--root")], &caller).await;
         assert!(matches!(set, KjResult::Ok { .. }), "{set:?}");
         assert_eq!(rc_of("promoted").as_deref(), Some("person"), "a promoted character runs the person directory");
 
-        let set = d.dispatch(&[s("character"), s("set"), s("pinned"), s("--root"), s("--rc"), s("coder")], &caller).await;
+        let set = d.dispatch(&[s("character"), s("set"), s("pinned"), s("--root"), s("--rc"), s("kohai")], &caller).await;
         assert!(matches!(set, KjResult::Ok { .. }), "{set:?}");
-        assert_eq!(rc_of("pinned").as_deref(), Some("coder"), "--rc in the same call wins");
+        assert_eq!(rc_of("pinned").as_deref(), Some("kohai"), "--rc in the same call wins");
     }
 
     /// An ordinary character gets no hub.
     #[tokio::test]
     async fn ordinary_create_makes_no_mcp_hub() {
         let d = rc_capable_dispatcher().await;
-        d.dispatch(&[s("character"), s("create"), s("worker"), s("--rc"), s("coder")], &test_caller()).await;
+        d.dispatch(&[s("character"), s("create"), s("worker"), s("--rc"), s("kohai")], &test_caller()).await;
         assert!(hub_of(&d, "worker").is_none());
     }
 
@@ -2124,8 +2124,8 @@ mod tests {
         let d = super::super::test_helpers::test_dispatcher().await;
         let caller = test_caller();
         let before = d.kernel_db().lock().list_all_contexts().unwrap().len();
-        d.dispatch(&[s("character"), s("create"), s("coder")], &caller).await;
-        let sheet = d.kernel_db().lock().get_character_by_name("coder").unwrap().unwrap();
+        d.dispatch(&[s("character"), s("create"), s("kohai")], &caller).await;
+        let sheet = d.kernel_db().lock().get_character_by_name("kohai").unwrap().unwrap();
         assert_eq!(sheet.root_ctx, None);
         assert_eq!(d.kernel_db().lock().list_all_contexts().unwrap().len(), before);
     }
@@ -2136,7 +2136,7 @@ mod tests {
     async fn set_root_makes_the_root_context_and_no_root_must_leave_person() {
         let d = rc_capable_dispatcher().await;
         let caller = test_caller();
-        d.dispatch(&[s("character"), s("create"), s("laptop"), s("--rc"), s("coder")], &caller).await;
+        d.dispatch(&[s("character"), s("create"), s("laptop"), s("--rc"), s("kohai")], &caller).await;
         let set = d.dispatch(&[s("character"), s("set"), s("laptop"), s("--root")], &caller).await;
         assert!(matches!(set, KjResult::Ok { .. }), "{set:?}");
         let sheet = d.kernel_db().lock().get_character_by_name("laptop").unwrap().unwrap();
@@ -2378,17 +2378,17 @@ mod tests {
     async fn set_root_and_no_root_round_trip() {
         let d = rc_capable_dispatcher().await;
         let caller = test_caller();
-        d.dispatch(&[s("character"), s("create"), s("worker"), s("--rc"), s("coder")], &caller).await;
+        d.dispatch(&[s("character"), s("create"), s("worker"), s("--rc"), s("kohai")], &caller).await;
 
         let set = d.dispatch(&[s("character"), s("set"), s("worker"), s("--root")], &caller).await;
         assert!(matches!(set, KjResult::Ok { .. }), "{set:?}");
         assert!(d.kernel_db().lock().get_character_by_name("worker").unwrap().unwrap().root);
 
-        let cleared = d.dispatch(&[s("character"), s("set"), s("worker"), s("--no-root"), s("--rc"), s("coder")], &person_caller()).await;
+        let cleared = d.dispatch(&[s("character"), s("set"), s("worker"), s("--no-root"), s("--rc"), s("kohai")], &person_caller()).await;
         assert!(matches!(cleared, KjResult::Ok { .. }), "{cleared:?}");
         let worker = d.kernel_db().lock().get_character_by_name("worker").unwrap().unwrap();
         assert!(!worker.root && worker.root_ctx.is_none() && worker.mcp_hub_ctx.is_none(), "{worker:?}");
-        assert_eq!(worker.rc_dir.as_deref(), Some("coder"));
+        assert_eq!(worker.rc_dir.as_deref(), Some("kohai"));
 
         let neither = d.dispatch(&[s("character"), s("set"), s("worker")], &caller).await;
         assert!(matches!(neither, KjResult::Err(_)), "expected Err, got {neither:?}");
@@ -2402,7 +2402,7 @@ mod tests {
     async fn retire_takes_its_contexts_with_it() {
         let d = super::super::test_helpers::test_dispatcher().await;
         let caller = test_caller();
-        d.dispatch(&[s("character"), s("create"), s("mentor"), s("--rc"), s("coder")], &caller).await;
+        d.dispatch(&[s("character"), s("create"), s("mentor"), s("--rc"), s("kohai")], &caller).await;
         let mentor_id = {
             let db = d.kernel_db().lock();
             db.get_character_by_name("mentor").unwrap().unwrap().principal_id
@@ -2430,9 +2430,9 @@ mod tests {
     async fn create_defaults_the_rc_dir_to_the_name_and_a_root_to_person() {
         let d = rc_capable_dispatcher().await;
         let caller = test_caller();
-        let made = d.dispatch(&[s("character"), s("create"), s("coder")], &caller).await;
+        let made = d.dispatch(&[s("character"), s("create"), s("kohai")], &caller).await;
         assert!(made.is_ok(), "{}", made.message());
-        assert_eq!(sheet(&d, "coder").rc_dir.as_deref(), Some("coder"));
+        assert_eq!(sheet(&d, "kohai").rc_dir.as_deref(), Some("kohai"));
         let refused = d.dispatch(&[s("character"), s("create"), s("hajime")], &caller).await;
         let KjResult::Err(message) = refused else { panic!("a default with no rc directory must refuse, got {refused:?}") };
         assert!(message.contains("no rc directory 'hajime'") && message.contains("--rc <dir>"), "{message}");
@@ -2448,11 +2448,11 @@ mod tests {
     async fn create_with_an_explicit_rc_dir() {
         let d = rc_capable_dispatcher().await;
         let caller = test_caller();
-        let made = d.dispatch(&[s("character"), s("create"), s("coder-opus"), s("--rc"), s("coder")], &caller).await;
+        let made = d.dispatch(&[s("character"), s("create"), s("coder-opus"), s("--rc"), s("kohai")], &caller).await;
         assert!(made.is_ok(), "{}", made.message());
-        assert_eq!(sheet(&d, "coder-opus").rc_dir.as_deref(), Some("coder"));
+        assert_eq!(sheet(&d, "coder-opus").rc_dir.as_deref(), Some("kohai"));
         let KjResult::Ok { data: Some(data), .. } = made else { panic!("expected data") };
-        assert_eq!(data["rc_dir"], "coder");
+        assert_eq!(data["rc_dir"], "kohai");
     }
 
     /// An explicit `--rc` refuses a directory that does not exist, one with no
@@ -2491,15 +2491,15 @@ mod tests {
     async fn set_changes_the_rc_dir_and_validates_it() {
         let d = rc_capable_dispatcher().await;
         let caller = test_caller();
-        d.dispatch(&[s("character"), s("create"), s("worker"), s("--rc"), s("coder")], &caller).await;
-        let set = d.dispatch(&[s("character"), s("set"), s("worker"), s("--rc"), s("coder")], &caller).await;
+        d.dispatch(&[s("character"), s("create"), s("worker"), s("--rc"), s("kohai")], &caller).await;
+        let set = d.dispatch(&[s("character"), s("set"), s("worker"), s("--rc"), s("kohai")], &caller).await;
         assert!(set.is_ok(), "{}", set.message());
-        assert_eq!(sheet(&d, "worker").rc_dir.as_deref(), Some("coder"));
+        assert_eq!(sheet(&d, "worker").rc_dir.as_deref(), Some("kohai"));
         for dir in ["nowhere", "lib"] {
             let refused = d.dispatch(&[s("character"), s("set"), s("worker"), s("--rc"), s(dir)], &caller).await;
             assert!(matches!(refused, KjResult::Err(_)), "--rc {dir}: {refused:?}");
         }
-        assert_eq!(sheet(&d, "worker").rc_dir.as_deref(), Some("coder"), "a refusal changes nothing");
+        assert_eq!(sheet(&d, "worker").rc_dir.as_deref(), Some("kohai"), "a refusal changes nothing");
     }
 
     /// `show` prints the directory (`-` for a row that has none), a root's
@@ -2509,7 +2509,7 @@ mod tests {
         let d = rc_capable_dispatcher().await;
         let caller = test_caller();
         d.dispatch(&[s("character"), s("create"), s("boss"), s("--root")], &caller).await;
-        d.dispatch(&[s("character"), s("create"), s("plain"), s("--rc"), s("coder")], &caller).await;
+        d.dispatch(&[s("character"), s("create"), s("plain"), s("--rc"), s("kohai")], &caller).await;
         let plain = sheet(&d, "plain").principal_id;
         d.kernel_db().lock().set_character_rc_dir(plain, None).unwrap();
 
@@ -2538,8 +2538,8 @@ mod tests {
     async fn show_and_list_flag_a_character_with_no_rc_dir() {
         let d = rc_capable_dispatcher().await;
         let caller = test_caller();
-        d.dispatch(&[s("character"), s("create"), s("ghost"), s("--rc"), s("coder")], &caller).await;
-        d.dispatch(&[s("character"), s("create"), s("fine"), s("--rc"), s("coder")], &caller).await;
+        d.dispatch(&[s("character"), s("create"), s("ghost"), s("--rc"), s("kohai")], &caller).await;
+        d.dispatch(&[s("character"), s("create"), s("fine"), s("--rc"), s("kohai")], &caller).await;
         let ghost = sheet(&d, "ghost").principal_id;
         {
             let db = d.kernel_db().lock();
@@ -2562,7 +2562,7 @@ mod tests {
         assert!(ghost_line.contains("(no rc dir)"), "{listed}");
         assert!(!fine_line.contains("(no rc dir)"), "{listed}");
 
-        let set = d.dispatch(&[s("character"), s("set"), s("ghost"), s("--rc"), s("coder")], &caller).await;
+        let set = d.dispatch(&[s("character"), s("set"), s("ghost"), s("--rc"), s("kohai")], &caller).await;
         assert!(set.is_ok(), "{}", set.message());
         let shown = d.dispatch(&[s("character"), s("show"), s("ghost")], &caller).await.message().to_string();
         assert!(!shown.contains("Migration note") && !shown.contains("unset"), "{shown}");
@@ -2574,7 +2574,7 @@ mod tests {
         let d = rc_capable_dispatcher().await;
         let caller = test_caller();
         assert!(d.dispatch(&[s("character"), s("create"), s("boss"), s("--root")], &caller).await.is_ok());
-        assert!(d.dispatch(&[s("character"), s("create"), s("banto"), s("--rc"), s("coder")], &caller).await.is_ok());
+        assert!(d.dispatch(&[s("character"), s("create"), s("banto"), s("--rc"), s("kohai")], &caller).await.is_ok());
         let root_ctx = sheet(&d, "boss").root_ctx.expect("the root has a console");
         let banto = sheet(&d, "banto");
         let con = register_context(&d, Some("con"), None, banto.principal_id);
@@ -2675,7 +2675,7 @@ mod tests {
         assert!(message.contains("is archived"), "{message}");
 
         // A retired performer.
-        let old = d.dispatch(&[s("character"), s("create"), s("old"), s("--rc"), s("coder")], &caller).await;
+        let old = d.dispatch(&[s("character"), s("create"), s("old"), s("--rc"), s("kohai")], &caller).await;
         assert!(old.is_ok());
         let old_id = sheet(&d, "old").principal_id;
         let by_old = register_context(&d, Some("by-old"), None, old_id);
@@ -2750,11 +2750,11 @@ mod tests {
     async fn list_json_rows_carry_the_rc_dir() {
         let d = rc_capable_dispatcher().await;
         let caller = test_caller();
-        d.dispatch(&[s("character"), s("create"), s("worker"), s("--rc"), s("coder")], &caller).await;
+        d.dispatch(&[s("character"), s("create"), s("worker"), s("--rc"), s("kohai")], &caller).await;
         let KjResult::Ok { data: Some(serde_json::Value::Array(rows)), .. } =
             d.dispatch(&[s("character"), s("list"), s("--json")], &caller).await else { panic!("rows") };
         let worker = rows.iter().find(|r| r["name"] == "worker").expect("worker row");
-        assert_eq!(worker["rc_dir"], "coder");
+        assert_eq!(worker["rc_dir"], "kohai");
         let KjResult::Ok { data: Some(serde_json::Value::Array(ids)), .. } =
             d.dispatch(&[s("character"), s("list")], &caller).await else { panic!("ids") };
         assert!(ids.iter().all(|v| v.is_string()), "{ids:?}");
@@ -2831,7 +2831,7 @@ mod tests {
     async fn set_root_refuses_while_the_character_performs_live_contexts() {
         let d = rc_capable_dispatcher().await;
         let caller = test_caller();
-        assert!(d.dispatch(&[s("character"), s("create"), s("worker"), s("--rc"), s("coder")], &caller).await.is_ok());
+        assert!(d.dispatch(&[s("character"), s("create"), s("worker"), s("--rc"), s("kohai")], &caller).await.is_ok());
         let worker = sheet(&d, "worker").principal_id;
         let lane = register_context(&d, Some("worker-lane"), None, worker);
         d.kernel_db().lock().update_performer(lane, Some(worker)).unwrap();
@@ -2880,7 +2880,7 @@ mod tests {
     }
 
     fn no_root(name: &str) -> Vec<String> {
-        vec![s("character"), s("set"), s(name), s("--no-root"), s("--rc"), s("coder")]
+        vec![s("character"), s("set"), s(name), s("--no-root"), s("--rc"), s("kohai")]
     }
 
     fn assert_unchanged(d: &super::super::KjDispatcher, contexts: [kaijutsu_types::ContextId; 3]) {
@@ -2905,7 +2905,7 @@ mod tests {
         let after = sheet(&d, "boss");
         assert!(!after.root, "the flag is cleared");
         assert_eq!([after.root_ctx, after.console_ctx, after.mcp_hub_ctx], [None, None, None]);
-        assert_eq!(after.rc_dir.as_deref(), Some("coder"));
+        assert_eq!(after.rc_dir.as_deref(), Some("kohai"));
         for ctx in contexts {
             assert!(d.kernel_db().lock().get_context(ctx).unwrap().unwrap().is_archived(), "{} is archived", ctx.short());
             assert_eq!(d.drift_router().read().get(ctx).map(|h| h.state), Some(kaijutsu_types::ContextState::Archived));
@@ -2994,11 +2994,11 @@ mod tests {
         assert!(message.contains("--root"), "names the root flag: {message}");
         assert!(d.kernel_db().lock().get_character_by_name("plain").unwrap().is_none());
 
-        assert!(d.dispatch(&[s("character"), s("create"), s("plain"), s("--rc"), s("coder")], &caller).await.is_ok());
+        assert!(d.dispatch(&[s("character"), s("create"), s("plain"), s("--rc"), s("kohai")], &caller).await.is_ok());
         let set = d.dispatch(&[s("character"), s("set"), s("plain"), s("--rc"), s("person")], &caller).await;
         let KjResult::Err(message) = set else { panic!("expected a refusal, got {set:?}") };
         assert!(message.contains("--root"), "names the root flag: {message}");
-        assert_eq!(sheet(&d, "plain").rc_dir.as_deref(), Some("coder"));
+        assert_eq!(sheet(&d, "plain").rc_dir.as_deref(), Some("kohai"));
 
         let (d, contexts) = demotion_fixture().await;
         let boss = sheet(&d, "boss").principal_id;
@@ -3019,14 +3019,14 @@ mod tests {
         d.set_self_arc();
         d.kernel().broker().set_db(d.kernel_db().clone()).await;
         let caller = test_caller();
-        assert!(d.dispatch(&[s("character"), s("create"), s("worker"), s("--rc"), s("coder")], &caller).await.is_ok());
+        assert!(d.dispatch(&[s("character"), s("create"), s("worker"), s("--rc"), s("kohai")], &caller).await.is_ok());
 
         let set = d.dispatch(&[s("character"), s("set"), s("worker"), s("--root")], &caller).await;
         let KjResult::Err(message) = set else { panic!("expected a refusal, got {set:?}") };
         assert!(message.contains("'person'") && message.contains("--rc <dir>"), "{message}");
         let worker = sheet(&d, "worker");
         assert!(!worker.root && worker.root_ctx.is_none(), "nothing was committed");
-        assert_eq!(worker.rc_dir.as_deref(), Some("coder"));
+        assert_eq!(worker.rc_dir.as_deref(), Some("kohai"));
     }
 
     /// Boot mints a fresh root console when the old one was archived and
@@ -3099,7 +3099,7 @@ mod tests {
         // pointer after the verb read it.
         super::super::test_helpers::install_rc_script_file(
             &d,
-            "/config/rc/coder/archive/S99-move-console.kai",
+            "/config/rc/kohai/archive/S99-move-console.kai",
             "kj character set boss --console con2",
         )
         .await;
