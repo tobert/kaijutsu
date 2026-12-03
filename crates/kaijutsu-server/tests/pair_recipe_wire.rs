@@ -28,7 +28,7 @@ fn the_pair_recipe_makes_a_senpai_and_a_kohai_that_answers_to_it() {
         let contexts = kernel.list_contexts().await.unwrap();
         let root = kaijutsu_client::choose_parent(None, &contexts).unwrap().context_id;
         kernel.join_context(root, "pair-test").await.unwrap();
-        for (name, dir) in [("lead", "banto"), ("hand", "coder")] {
+        for (name, dir) in [("lead", "banto"), ("hand", "kohai")] {
             let (_, out, status) =
                 shell_exec_wait_timeout(&kernel, &format!("kj character create {name} --rc {dir}"), root, 30_000).await;
             assert_eq!(status, Status::Done, "kj character create {name}: {out}");

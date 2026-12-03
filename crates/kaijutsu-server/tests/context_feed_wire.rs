@@ -161,7 +161,7 @@ fn appends_and_an_edit_reproduce_the_kernel_text() {
             &kernel,
             context_id,
             &[
-                "block", "edit", &key, "replace", "--start", "0", "--end", "1", "--content",
+                "block", "edit", &key, "replace", "--start", "1", "--end", "1", "--content",
                 "replaced entirely",
             ],
         )

@@ -148,7 +148,7 @@ async fn a_declared_tree_is_mounted_where_it_was_declared() {
         .expect("kernel boots with a declared tree");
 
     assert!(
-        elsewhere.path().join("coder").is_dir(),
+        elsewhere.path().join("kohai").is_dir(),
         "rc must have seeded into the DECLARED directory"
     );
     assert!(

@@ -73,7 +73,7 @@ fn a_person_s_archive_of_the_console_asks_and_runs_on_allow() {
         wait_for("the approved archive of the console", || !live(allowed)).await;
         assert!(live(denied), "a denied archive runs nothing");
 
-        let (code, out) = kj(&handle, root, &["character", "set", &name, "--no-root", "--rc", "coder"]).await;
+        let (code, out) = kj(&handle, root, &["character", "set", &name, "--no-root", "--rc", "kohai"]).await;
         assert_ne!(code, 0, "--no-root waits for its ask: {out}");
         let ask = pending().pop().expect("--no-root raised an ask");
         assert!(ask.description.contains("--no-root"), "{}", ask.description);
@@ -117,7 +117,7 @@ fn an_allowed_ask_runs_its_command_as_confirmed() {
         let (code, out) = kj(&handle, root, &["character", "create", "second-person", "--root"]).await;
         assert_eq!(code, 0, "{out}");
         assert!(pending().is_empty(), "the person's own setup runs without an ask");
-        let (code, out) = kj(&handle, root, &["character", "set", &name, "--no-root", "--rc", "coder"]).await;
+        let (code, out) = kj(&handle, root, &["character", "set", &name, "--no-root", "--rc", "kohai"]).await;
         assert_ne!(code, 0, "--no-root waits for its ask: {out}");
         let ask = pending().pop().expect("--no-root raised an ask");
         let (code, out) = kj(&handle, root, &["ledger", "allow", &ask.request_id]).await;
