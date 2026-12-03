@@ -78,7 +78,7 @@
 #   allow_at = 0.98                         # pooled p(allow); 0 < x <= 1
 #   mass_floor = -0.05                      # each read's verdict mass; log probability, <= 0
 #
-#   [rc.coder.council]
+#   [rc.kohai.council]
 #   enabled = true                          # off for every performer whose layers do not say so
 #   judge = "judge"                         # the character that performs each seat's judge shadow; its model is
 #                                           # the judge's council server. No judge key, no judge. The kernel

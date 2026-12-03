@@ -1215,7 +1215,7 @@ mod tests {
         let context = register_context(&d, Some("trace-context"), None, requester);
         {
             let db = d.kernel_db.lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: reviewer, name: "trace-reviewer".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
             db.assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
@@ -1443,7 +1443,7 @@ mod tests {
         let context = register_context(&d, Some("lead-coder-gate"), None, requester);
         {
             let db = d.kernel_db.lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: lead, name: "lead".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
             db.assign_test_review(context, Some(coder), Some(lead)).unwrap();
@@ -2869,7 +2869,7 @@ mod tests {
         let d = gate_dispatcher().await;
         let (amy, _con) = always_ask_fixture(&d);
         let allow = "[root]\nallow = [\"kj character set\"]\n";
-        let outcome = verdict_of(&d, &amy, "kj character set amy --no-root --rc coder", allow).await;
+        let outcome = verdict_of(&d, &amy, "kj character set amy --no-root --rc kohai", allow).await;
         assert_eq!(outcome.verdict, GateVerdict::Pending, "{}", outcome.reason);
         let id = pending_id(&d);
         let description = d.kernel_db.lock().get_approval(&id).unwrap().unwrap().description;
@@ -2897,7 +2897,7 @@ mod tests {
     async fn a_learned_allow_does_not_skip_either_act() {
         let d = gate_dispatcher().await;
         let (amy, _con) = always_ask_fixture(&d);
-        for source in ["kj context archive con --confirm", "kj character set amy --no-root --rc coder"] {
+        for source in ["kj context archive con --confirm", "kj character set amy --no-root --rc kohai"] {
             let spec = crate::kj::shell_gate::build_shell_gate_spec(source).unwrap();
             let digest = statement_digest(Origin::ShellGate, &spec.statements[0].rendered);
             seed_allow_rule(&d.kernel_db, &digest, &spec.authorized_label);
@@ -2919,7 +2919,7 @@ mod tests {
     async fn retiring_a_person_or_a_console_s_performer_always_asks() {
         let d = gate_dispatcher().await;
         let (amy, _con) = always_ask_fixture(&d);
-        d.kernel_db.lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()),
+        d.kernel_db.lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()),
             console_ctx: None, mcp_hub_ctx: None, principal_id: kaijutsu_types::PrincipalId::new(),
             name: "plain".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
@@ -2975,7 +2975,7 @@ mod tests {
         let allow = "[global]\nallow = [\"kj character set\", \"kj character retire\", \"kj context archive\", \
                      \"kj context demote\"]\n";
         for (source, refusal) in [
-            ("kj character set amy --no-root --rc coder", "only a live person"),
+            ("kj character set amy --no-root --rc kohai", "only a live person"),
             ("kj character retire amy", "only a live person"),
             ("kj context archive con", "only amy may"),
             ("kj context demote con", "only amy may"),

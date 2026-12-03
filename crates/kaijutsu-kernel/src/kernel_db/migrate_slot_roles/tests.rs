@@ -160,7 +160,8 @@ fn a_character_s_type_slot_becomes_its_model_and_the_rest_are_reported() {
 
     let model = r.db.get_character_model(banto).unwrap().expect("the type slot became the model");
     assert_eq!((model.backend_id, model.model.as_str(), model.max_tokens, model.temperature), (r.deepseek, "ds-pro", Some(8192), Some(0.4)));
-    assert_eq!(r.character_roles(banto), ["distill", "gate"]);
+    // `drop_retired_gate_slots` runs in the same additive pass and removes `gate`.
+    assert_eq!(r.character_roles(banto), ["distill"]);
     assert_eq!(r.db.get_character_model(modeled).unwrap().unwrap().model, "kept", "a model is never replaced");
     assert!(r.character_roles(modeled).is_empty());
     assert!(r.db.get_character_model(lead).unwrap().is_none(), "a slot that is not the character's type is no model");

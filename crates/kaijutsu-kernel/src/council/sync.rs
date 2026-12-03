@@ -1927,7 +1927,7 @@ mod tests {
         assert_eq!(builds.len(), 2);
         let body = &builds[1];
         let messages = body["context"]["messages"].as_array().unwrap();
-        assert!(messages[0]["content"].as_str().unwrap().contains("you know the house rules"), "{body}");
+        assert!(messages[0]["content"].as_str().unwrap().contains("AGENTS.md house rules"), "{body}");
         assert_eq!(
             messages[1]["content"].as_str().unwrap(),
             "The house rules in /work/repo/AGENTS.md:\n\nBack up data before changing it."

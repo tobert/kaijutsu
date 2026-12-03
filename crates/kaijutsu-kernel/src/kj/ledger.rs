@@ -2411,7 +2411,7 @@ mod tests {
         let context = register_context(&d, Some("decision-context"), None, requester);
         {
             let db = d.kernel_db.lock();
-            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: reviewer, name: "decision-reviewer".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
             db.assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
@@ -3383,7 +3383,7 @@ mod tests {
         let root = register_root_context(d);
         let character = |name: &str| {
             let id = PrincipalId::new();
-            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+            d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id: id, name: name.into(), created_at: 0, retired_at: None,
                 handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
@@ -3937,7 +3937,7 @@ mod tests {
         let d = test_dispatcher().await;
         let c = registered_caller(&d);
         let ctx = c.context_id.unwrap();
-        crate::kj::test_helpers::perform_with_rc_dir(&d, ctx, "coder");
+        crate::kj::test_helpers::perform_with_rc_dir(&d, ctx, "kohai");
         let performer = d.kernel_db.lock().get_context(ctx).unwrap().unwrap().performer.unwrap();
         let shell = KjCaller { actor_id: kaijutsu_types::PrincipalId::system(), principal_id: kaijutsu_types::PrincipalId::system(), ..c.clone() };
         assert_eq!(filter_subject(&d.kernel_db.lock(), &shell), performer);
@@ -3959,12 +3959,12 @@ mod tests {
         let d = test_dispatcher().await;
         let c = registered_caller(&d);
         let ctx = c.context_id.unwrap();
-        crate::kj::test_helpers::perform_with_rc_dir(&d, ctx, "coder");
+        crate::kj::test_helpers::perform_with_rc_dir(&d, ctx, "kohai");
         let performer = d.kernel_db.lock().get_context(ctx).unwrap().unwrap().performer.unwrap();
         let name = d.kernel_db.lock().get_character(performer).unwrap().unwrap().name;
         let path = kaijutsu_types::paths::config_path(crate::kj::gate_policy::GATE_CONFIG_FILE);
         let text = format!(
-            "[global]\nask = [\"git push\"]\n[rc.coder]\nallow = [\"rg\"]\n[character.{name}]\ndeny = [\"dd\"]\n\
+            "[global]\nask = [\"git push\"]\n[rc.kohai]\nallow = [\"rg\"]\n[character.{name}]\ndeny = [\"dd\"]\n\
              [root]\nallow = [\"kj price set\"]\n[rc.codr]\nallow = [\"wc\"]\n[character.nobody-here]\nallow = [\"wc\"]\n"
         );
         d.kernel().vfs().write_all(std::path::Path::new(&path), text.as_bytes()).await.expect("write gate.toml");
@@ -3974,13 +3974,13 @@ mod tests {
         let out = rules.message();
         assert!(
             out.contains(&format!(
-                "gate.toml layers for {name} (rc directory coder), earliest first: [global], [rc.coder], [character.{name}]\n"
+                "gate.toml layers for {name} (rc directory kohai), earliest first: [global], [rc.kohai], [character.{name}]\n"
             )),
             "{out}"
         );
         let row = |key: &str| out.lines().position(|l| l.trim_start().starts_with(key)).unwrap_or_else(|| panic!("{key}: {out}"));
         assert!(out.lines().nth(row("dd")).unwrap().ends_with(&format!("character config ({name})")), "{out}");
-        assert!(out.lines().nth(row("rg")).unwrap().ends_with("rc config (coder)"), "{out}");
+        assert!(out.lines().nth(row("rg")).unwrap().ends_with("rc config (kohai)"), "{out}");
         assert!(out.lines().nth(row("git push")).unwrap().ends_with("global config"), "{out}");
         assert!(row("dd") < row("rg") && row("rg") < row("git push"), "the latest section first: {out}");
         assert!(!out.contains("kj price set"), "[root] is for a root performer: {out}");
@@ -4456,7 +4456,7 @@ mod tests {
     fn console_caller(d: &KjDispatcher) -> KjCaller {
         let principal_id = kaijutsu_types::PrincipalId::new();
         // A person at a console is a live character, which `kj context create` needs.
-        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+        d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id, name: format!("console-{}", principal_id.short()), created_at: 0,
             retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
@@ -5167,7 +5167,7 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(banto, "banto"), (coder, "coder"), (sibling, "sibling"), (judge, "judge")] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false }).unwrap();
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false }).unwrap();
             }
             db.update_performer(seat, Some(banto)).unwrap();
             db.update_performer(lane, Some(coder)).unwrap();
@@ -5211,7 +5211,7 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name, root) in [(lead, "lead", false), (bob, "bob", true)] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "coder" }.into()), console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root }).unwrap();
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "kohai" }.into()), console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root }).unwrap();
             }
             db.assign_test_review(caller.context_id.unwrap(), None, Some(lead)).unwrap();
         }
@@ -5238,7 +5238,7 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             for (principal_id, name) in [(lead, "lead"), (judge, "judge")] {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
                 }).unwrap();
             }

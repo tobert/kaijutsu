@@ -47,7 +47,7 @@ fn seat_name(seat: &Context) -> String {
     if let Some(rest) = system.split("This conversation is the council context \"").nth(1) {
         return rest.split('"').next().unwrap().to_string();
     }
-    match system.contains("you know the house rules") {
+    match system.contains("AGENTS.md house rules") {
         true => "house-rules".into(),
         false => "shadow".into(),
     }
@@ -3500,7 +3500,7 @@ fn rotating_a_judged_seat_archives_its_shadow_and_the_successor_gets_its_own() {
 
 async fn rotating_a_judged_seat_archives_its_shadow_and_the_successor_gets_its_own_body() {
     use kaijutsu_types::Role::{Model, User};
-    for rc_dir in ["coder", "banto"] {
+    for rc_dir in ["kohai", "banto"] {
         let setup = Setup { global: "allow = [\"echo\"]", judge: Some(SlotSpec::chat_judge("judge-model")), chain: true, ..Setup::default() };
         let rig = rig(Via::Tool, setup.clone()).await;
         rig.d.kernel_db().lock().set_character_rc_dir(rig.ctx.actor_id, Some(rc_dir)).unwrap();
