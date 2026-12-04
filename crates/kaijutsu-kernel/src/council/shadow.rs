@@ -188,8 +188,10 @@ pub(crate) fn spawn_judge(
     state: serde_json::Value,
     read: JudgeRead,
 ) {
+    // Taken here, on the gate's span: the task has none.
+    let edge = crate::llm::session::edge_headers(Some(crate::llm::session::Origin::context(read.seat)));
     tokio::spawn(async move {
-        let row = judge_one(&kernel, council, &decision_id, &state, &read).await;
+        let row = judge_one(&kernel, council, &decision_id, &state, &read, edge).await;
         let recorded = approval_ledger::council_observation::insert_council_observation(
             kernel.kernel_db().lock().conn_for_ledger(),
             &row.observation,
@@ -224,6 +226,7 @@ async fn judge_one(
     decision_id: &[u8],
     state: &serde_json::Value,
     read: &JudgeRead,
+    edge: Vec<(&'static str, String)>,
 ) -> Judged {
     use approval_ledger::council::CouncilServer;
     use approval_ledger::council_observation::{CouncilObservationOutcome, NewCouncilObservation};
@@ -308,7 +311,7 @@ async fn judge_one(
     let shadow_index = (prepared.contexts.len() - 1) as u64;
     let request = super::gate::decision_request(&prepared, &council, state.clone());
     let asked = std::time::Instant::now();
-    let response = match super::gate::ask_within(kernel, &prepared, &request, &council, deadline, &waits, Some(crate::llm::session::Origin::context(read.seat))).await {
+    let response = match super::gate::ask_within(kernel, &prepared, &request, &council, deadline, &waits, edge).await {
         Ok(response) => response,
         Err(cause) => return miss(judged, cause),
     };

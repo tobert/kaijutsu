@@ -157,10 +157,13 @@ impl CouncilClient {
     }
 
     /// Sends `headers` on every call, such as the session and W3C trace
-    /// context of the request a call is made for. A call's own header of the
-    /// same name wins.
+    /// context of the request a call is made for. Each replaces a header of
+    /// the same name given before; a call's own header of the same name wins.
     pub fn with_headers(mut self, headers: impl IntoIterator<Item = (&'static str, String)>) -> Self {
-        self.headers.extend(headers);
+        for (name, value) in headers {
+            self.headers.retain(|(n, _)| *n != name);
+            self.headers.push((name, value));
+        }
         self
     }
 
@@ -244,7 +247,7 @@ impl CouncilClient {
             }
         }
         if let Some(body) = body {
-            if !headers.iter().any(|(n, _)| *n == "content-type") {
+            if !headers.iter().chain(&self.headers).any(|(n, _)| *n == "content-type") {
                 req = req.header(CONTENT_TYPE, "application/json");
             }
             req = req.body(body);

@@ -92,7 +92,9 @@ pub(crate) fn spawn_observe(
     if labels.is_empty() {
         return None;
     }
-    Some(tokio::spawn(async move { observe_reviewer_contexts(&kernel, &council, &decision_id, &labels, &state, origin).await }))
+    // Taken here, on the gate's span: the task has none.
+    let edge = crate::llm::session::edge_headers(origin);
+    Some(tokio::spawn(async move { observe_reviewer_contexts(&kernel, &council, &decision_id, &labels, &state, &edge).await }))
 }
 
 /// Read each of `labels` alone under [`DIRECTION_CHECK`], one after
@@ -103,11 +105,11 @@ pub(crate) async fn observe_reviewer_contexts(
     decision_id: &[u8],
     labels: &[String],
     state: &serde_json::Value,
-    origin: Option<crate::llm::session::Origin>,
+    edge: &[(&'static str, String)],
 ) -> Vec<Observed> {
     let mut observed = Vec::with_capacity(labels.len());
     for label in labels {
-        let row = observe_one(kernel, council, decision_id, label, state, origin).await;
+        let row = observe_one(kernel, council, decision_id, label, state, edge).await;
         let seen = match (&row.outcome, &row.choice, &row.miss_cause) {
             (CouncilObservationOutcome::Answered, Some(choice), _) => Seen::Answered(choice.clone()),
             (_, _, Some(cause)) => Seen::Miss(cause.clone()),
@@ -139,7 +141,7 @@ async fn observe_one(
     decision_id: &[u8],
     label: &str,
     state: &serde_json::Value,
-    origin: Option<crate::llm::session::Origin>,
+    edge: &[(&'static str, String)],
 ) -> NewCouncilObservation {
     let started = Instant::now();
     let mut row = NewCouncilObservation {
@@ -189,7 +191,7 @@ async fn observe_one(
 
     let request = super::gate::decision_request(&prepared, council, state.clone());
     let asked = Instant::now();
-    let answer = super::gate::ask_within(kernel, &prepared, &request, council, deadline, &waits, origin).await;
+    let answer = super::gate::ask_within(kernel, &prepared, &request, council, deadline, &waits, edge.to_vec()).await;
     let elapsed = asked.elapsed();
     let response = match answer {
         Ok(response) => response,
@@ -474,6 +476,31 @@ mod tests {
 
         let after = load_council_decision(r.kernel.kernel_db().lock().conn_for_ledger(), &r.decision).unwrap();
         assert_eq!(before, after, "the decision's rows are unchanged");
+    }
+
+    /// An observation runs on a task with no span, yet names the judged
+    /// context and carries the gate's `traceparent`, taken at spawn.
+    ///
+    /// Falsified by edge headers taken on the spawned task.
+    #[tokio::test]
+    async fn an_observation_carries_the_gates_session_and_trace() {
+        use crate::llm::session::testing::{trace_id, traced};
+        let r = rig().await;
+        let context = kaijutsu_types::ContextId::new();
+        let origin = Some(crate::llm::session::Origin::context(context));
+        let labels = vec!["council-banto".to_string()];
+        let (observed, trace) = traced(async {
+            spawn_observe(r.kernel.clone(), r.council.clone(), r.decision.clone(), labels, state(), origin)
+                .expect("a task")
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(observed[0].seen, Seen::Answered("strays".into()));
+        let path = "/council/v2/decisions";
+        assert_eq!(r.mock.headers(path, "x-session-id"), [Some(context.to_string())]);
+        let sent = r.mock.headers(path, "traceparent");
+        assert_eq!(sent.iter().map(|t| t.as_deref().map(trace_id)).collect::<Vec<_>>(), [Some(trace.as_str())]);
     }
 
     #[tokio::test]

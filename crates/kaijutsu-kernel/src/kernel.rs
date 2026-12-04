@@ -664,12 +664,7 @@ impl Kernel {
     ) -> Vec<(String, crate::mcp::InstanceId, serde_json::Value, Option<String>)> {
         use crate::mcp::CallContext;
         let broker = self.broker.clone();
-        let ctx = CallContext::new(
-            PrincipalId::system(),
-            kaijutsu_types::ContextId::new(),
-            kaijutsu_types::SessionId::new(),
-            kaijutsu_types::KernelId::new(),
-        );
+        let ctx = CallContext::system();
         let mut out = Vec::new();
         for instance in broker.list_instances().await {
             // Snapshot the server Arc to avoid holding the registry lock

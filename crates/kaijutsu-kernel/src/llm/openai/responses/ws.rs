@@ -164,14 +164,15 @@ async fn connect(target: &Target<'_>, session: &str, bearer: &str, wait: Duratio
     let value = |v: &str| HeaderValue::from_str(v).map_err(|e| failed(&e));
     headers.insert("authorization", value(&format!("Bearer {bearer}"))?);
     headers.insert("session-id", value(session)?);
-    // The connection outlives a turn, so it names only the context.
-    headers.insert(crate::llm::session::SESSION_HEADER, value(session)?);
-    headers.insert(crate::llm::session::CONTEXT_HEADER, value(session)?);
     headers.insert("user-agent", value(crate::llm::http_user_agent())?);
     headers.insert(BETA.0, value(BETA.1)?);
     for (name, v) in target.headers {
         headers.insert(*name, value(v)?);
     }
+    // After the configured headers, which cannot name a session. The
+    // connection outlives a turn, so it names only the context.
+    headers.insert(crate::llm::session::SESSION_HEADER, value(session)?);
+    headers.insert(crate::llm::session::CONTEXT_HEADER, value(session)?);
     let connector = Connector::Rustls(tls().map_err(|e| failed(&e))?);
     let opening = tokio_tungstenite::connect_async_tls_with_config(request, None, true, Some(connector));
     match tokio::time::timeout(wait, opening).await {
