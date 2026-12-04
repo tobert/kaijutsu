@@ -147,7 +147,7 @@ impl KjDispatcher {
     ) -> Result<(Vec<(String, KernelTool)>, BTreeSet<LoadedTool>), String> {
         let bound = self
             .kernel()
-            .list_bound_tools(target, caller.principal_id)
+            .list_bound_tools(target, caller.inv.principal_id)
             .await
             .map_err(|e| format!("could not read the binding of {}: {e}", target.short()))?;
         let blocks = self
@@ -203,7 +203,7 @@ impl KjDispatcher {
                 target.short()
             ));
         }
-        if caller.context_id == Some(target) && (caller.privileged || row.performer == Some(caller.actor_id)) {
+        if caller.inv.context_id == Some(target) && (caller.privileged || row.performer == Some(caller.inv.actor_id)) {
             return Ok(());
         }
         if caller.privileged {
@@ -293,7 +293,7 @@ impl KjDispatcher {
             wanted.into_iter().partition(|t| loaded.contains(t));
 
         let groups = group_by_instance(&new);
-        let mut lines = match self.write_loads(target, &groups, caller.principal_id) {
+        let mut lines = match self.write_loads(target, &groups, caller.inv.principal_id) {
             Ok(lines) => lines,
             Err(e) => return KjResult::Err(format!("kj tool load: {e}")),
         };
@@ -401,7 +401,7 @@ mod tests {
     /// A caller performing `ctx`, as its model's shell is.
     fn performer(d: &KjDispatcher, ctx: ContextId) -> KjCaller {
         let caller = caller_with_context(ctx);
-        d.kernel_db().lock().update_performer(ctx, Some(caller.actor_id)).unwrap();
+        d.kernel_db().lock().update_performer(ctx, Some(caller.inv.actor_id)).unwrap();
         caller
     }
 
@@ -428,7 +428,7 @@ mod tests {
             .filter(crate::mcp::loaded::is_tool_load).collect();
         assert_eq!(loads.len(), 2, "one block per instance: {loads:?}");
         assert_eq!(loads[0].content, "loaded builtin.file: read, edit");
-        assert_eq!(loads[0].id.principal_id, me.principal_id, "the requester authors the load");
+        assert_eq!(loads[0].id.principal_id, me.inv.principal_id, "the requester authors the load");
     }
 
     #[tokio::test]
@@ -499,7 +499,7 @@ mod tests {
         let kohai_caller = performer(&d, kohai);
         {
             let db = d.kernel_db().lock();
-            db.update_performer(senpai, Some(senpai_caller.actor_id)).unwrap();
+            db.update_performer(senpai, Some(senpai_caller.inv.actor_id)).unwrap();
             db.set_context_senpai(kohai, Some(senpai)).unwrap();
         }
 
@@ -508,7 +508,7 @@ mod tests {
         assert!(loaded(&d, kohai).contains(&(InstanceId::new("builtin.shell"), "shell".to_string())));
         let load = d.block_store().block_snapshots(kohai).unwrap().into_iter()
             .find(crate::mcp::loaded::is_tool_load).unwrap();
-        assert_eq!(load.id.principal_id, senpai_caller.principal_id);
+        assert_eq!(load.id.principal_id, senpai_caller.inv.principal_id);
 
         // The senpai holds builtin.file; the kohai does not.
         let before = block_count(&d, kohai);
@@ -548,7 +548,7 @@ mod tests {
         let ctx = bound_context(&d, "victim", &file_and_shell()).await;
         let performer_caller = performer(&d, ctx);
         let visitor = caller_with_context(ctx);
-        assert_ne!(visitor.actor_id, performer_caller.actor_id);
+        assert_ne!(visitor.inv.actor_id, performer_caller.inv.actor_id);
         let before = block_count(&d, ctx);
         let r = d.dispatch(&argv(&["tool", "load", "read"]), &visitor).await;
         assert!(!r.is_ok(), "{}", r.message());

@@ -1685,17 +1685,7 @@ async fn a_seat_s_create_lifecycle_builds_its_dependent_seats_before_the_first_d
     .await;
 
     let admission = rig.d.kernel().admit_context(rig.ctx.context_id).unwrap();
-    let caller = crate::KjCaller {
-        principal_id: PrincipalId::system(),
-        actor_id: PrincipalId::system(),
-        reviewer_id: None,
-        context_id: Some(rig.ctx.context_id),
-        session_id: SessionId::new(),
-        confirmed: false,
-        rc_depth: 0,
-        privileged: false,
-        cancel: CancellationToken::new(),
-    };
+    let caller = crate::KjCaller::new(crate::invocation::Invocation::new(PrincipalId::system(), Some(rig.ctx.context_id), SessionId::new()));
     crate::rc::run(&rig.d, crate::rc::RcInvocation::new("create", &admission, &caller.cancel), &caller).await.unwrap();
     let built = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -3466,15 +3456,9 @@ async fn a_council_that_names_no_judge_makes_no_shadow() {
 /// the latch confirmed.
 fn performer_caller(rig: &Rig, context: kaijutsu_types::ContextId) -> crate::kj::KjCaller {
     crate::kj::KjCaller {
-        principal_id: rig.ctx.actor_id,
-        actor_id: rig.ctx.actor_id,
-        reviewer_id: None,
-        context_id: Some(context),
-        session_id: SessionId::new(),
         confirmed: true,
-        rc_depth: 0,
         privileged: true,
-        cancel: CancellationToken::new(),
+        ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(rig.ctx.actor_id, Some(context), SessionId::new()))
     }
 }
 

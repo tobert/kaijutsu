@@ -348,13 +348,13 @@ impl KjDispatcher {
     /// writes only; it confers no board authority.
     pub(super) fn caller_is_root_or_house(&self, caller: &KjCaller, db: &KernelDb) -> Result<bool, String> {
         if db
-            .get_character(caller.actor_id)
+            .get_character(caller.inv.actor_id)
             .map_err(|e| e.to_string())?
             .is_some_and(|c| c.is_live_root())
         {
             return Ok(true);
         }
-        let Some(ctx) = caller.context_id else {
+        let Some(ctx) = caller.inv.context_id else {
             return Ok(false);
         };
         db.get_context_binding(ctx)
@@ -367,7 +367,7 @@ impl KjDispatcher {
         if self.caller_is_root_or_house(caller, db)? {
             return Ok(true);
         }
-        let Some(ctx) = caller.context_id else {
+        let Some(ctx) = caller.inv.context_id else {
             return Ok(false);
         };
         db.get_context_binding(ctx)
@@ -383,13 +383,13 @@ impl KjDispatcher {
         caller: &KjCaller,
         db: &KernelDb,
     ) -> Result<bool, String> {
-        if caller.actor_id == target_character {
+        if caller.inv.actor_id == target_character {
             return Ok(true);
         }
         if self.caller_is_root_house_or_operator(caller, db)? {
             return Ok(true);
         }
-        db.is_on_senpai_chain_of_character(caller.actor_id, caller.context_id, target_character)
+        db.is_on_senpai_chain_of_character(caller.inv.actor_id, caller.inv.context_id, target_character)
             .map_err(|e| e.to_string())
     }
 
@@ -404,11 +404,11 @@ impl KjDispatcher {
         }
         let owners = db.contexts_for_board(board.board_id).map_err(|e| e.to_string())?;
         for ctx in &owners {
-            if caller.context_id == Some(ctx.context_id) || ctx.performer == Some(caller.actor_id) {
+            if caller.inv.context_id == Some(ctx.context_id) || ctx.performer == Some(caller.inv.actor_id) {
                 return Ok(true);
             }
             if db
-                .is_on_senpai_chain_of_context(caller.actor_id, caller.context_id, ctx.context_id)
+                .is_on_senpai_chain_of_context(caller.inv.actor_id, caller.inv.context_id, ctx.context_id)
                 .map_err(|e| e.to_string())?
             {
                 return Ok(true);
@@ -432,7 +432,7 @@ impl KjDispatcher {
     ) -> Result<BoardActor, String> {
         let gate = match gate {
             Some((config, keys)) => {
-                let performer = crate::kj::gate_policy::performer_for_actor(db, caller.actor_id)?;
+                let performer = crate::kj::gate_policy::performer_for_actor(db, caller.inv.actor_id)?;
                 let mut candidates: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
                 candidates.push("kj board".to_string());
                 config.performer_override(performer.as_ref(), &candidates)
@@ -442,8 +442,8 @@ impl KjDispatcher {
         Ok(BoardActor {
             root_or_house: self.caller_is_root_or_house(caller, db)?,
             moderator: self.can_moderate_board(board, caller, db)?,
-            topic_creator: topic.is_some_and(|t| t.created_by == caller.actor_id),
-            post_author: post_author == Some(caller.actor_id),
+            topic_creator: topic.is_some_and(|t| t.created_by == caller.inv.actor_id),
+            post_author: post_author == Some(caller.inv.actor_id),
             gate,
         })
     }

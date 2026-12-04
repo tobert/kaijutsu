@@ -32,10 +32,7 @@ use kaijutsu_types::{ContextId, PrincipalId};
 async fn tick(server: &kaijutsu_server::SharedKernel, context: ContextId, performer: PrincipalId) {
     let admission = server.kernel.admit_context(context).unwrap();
     let cancel = tokio_util::sync::CancellationToken::new();
-    kaijutsu_kernel::rc::run(&server.kj_dispatcher, kaijutsu_kernel::rc::RcInvocation::new("tick", &admission, &cancel), &kaijutsu_kernel::KjCaller {
-        principal_id: performer, actor_id: performer, reviewer_id: None, context_id: Some(context),
-        session_id: kaijutsu_types::SessionId::new(), confirmed: false, rc_depth: 0, privileged: false, cancel,
-    }).await.unwrap();
+    kaijutsu_kernel::rc::run(&server.kj_dispatcher, kaijutsu_kernel::rc::RcInvocation::new("tick", &admission, &cancel), &kaijutsu_kernel::KjCaller { cancel, ..kaijutsu_kernel::KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(performer, Some(context), kaijutsu_types::SessionId::new())) }).await.unwrap();
 }
 
 #[test]
@@ -227,11 +224,7 @@ fn engineer_forwards_only_addressed_native_notes_once_across_rotation() {
         assert_eq!(posted.exit_code, 0, "{}", posted.stderr);
         let notes_topic = format!("{chomo}/music-notes/notes-test");
         let source_principal = server.kernel_db.lock().get_context(source).unwrap().unwrap().performer.unwrap();
-        let source_caller = kaijutsu_kernel::KjCaller {
-            principal_id: source_principal, actor_id: source_principal, reviewer_id: None, context_id: Some(source),
-            session_id: kaijutsu_types::SessionId::new(), confirmed: false, rc_depth: 0, privileged: false,
-            cancel: tokio_util::sync::CancellationToken::new(),
-        };
+        let source_caller = kaijutsu_kernel::KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(source_principal, Some(source), kaijutsu_types::SessionId::new()));
         let ordinary = server.kj_dispatcher.dispatch(&command(&["board", "add-note", "--track", "notes-test", "--at", "1", "@ToolieX is not an address."]), &source_caller).await;
         assert!(ordinary.is_ok(), "{}", ordinary.message());
         let env = format!("KJ_OBSERVER_NOTES={notes_topic}");

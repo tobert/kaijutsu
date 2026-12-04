@@ -1608,8 +1608,8 @@ mod tests {
         let spec = crate::kj::shell_gate::build_shell_gate_spec("echo console-probe").unwrap();
         let caller = |context: ContextId| {
             let mut caller = crate::kj::test_helpers::caller_with_context(context);
-            caller.principal_id = banto;
-            caller.actor_id = banto;
+            caller.inv.principal_id = banto;
+            caller.inv.actor_id = banto;
             caller
         };
         let consulted = crate::council::gate::consult(&r.kernel, &caller(console), &spec, &config).await;
@@ -1652,8 +1652,8 @@ mod tests {
         let spec = crate::kj::shell_gate::build_shell_gate_spec("echo root-probe").unwrap();
         let caller = |context: ContextId| {
             let mut caller = crate::kj::test_helpers::caller_with_context(context);
-            caller.principal_id = person;
-            caller.actor_id = person;
+            caller.inv.principal_id = person;
+            caller.inv.actor_id = person;
             caller
         };
 

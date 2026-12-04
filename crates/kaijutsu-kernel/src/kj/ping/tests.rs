@@ -33,17 +33,7 @@ fn seed_with_block(d: &crate::kj::KjDispatcher, ctx: ContextId, author: Principa
 }
 
 fn caller_as(principal_id: PrincipalId, context_id: Option<ContextId>) -> KjCaller {
-    KjCaller {
-        principal_id,
-        actor_id: principal_id,
-        reviewer_id: None,
-        context_id,
-        session_id: SessionId::new(),
-        confirmed: false,
-        rc_depth: 0,
-        privileged: false,
-        cancel: tokio_util::sync::CancellationToken::new(),
-    }
+    KjCaller::new(crate::invocation::Invocation::new(principal_id, context_id, SessionId::new()))
 }
 
 fn insert_char(

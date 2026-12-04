@@ -134,9 +134,9 @@
                 expected.insert(1, bass.to_string());
             }
             let mut caller = console_caller(&d);
-            caller.actor_id = PrincipalId::new();
+            caller.inv.actor_id = PrincipalId::new();
             d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: caller.actor_id, name: "amy".into(), created_at: 0,
+                principal_id: caller.inv.actor_id, name: "amy".into(), created_at: 0,
                 retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
             let created = d.dispatch(&argv(&["context", "create", rc_performer(&d, dir).as_str(), "--name", "prompt-test"]), &caller).await;
@@ -148,9 +148,9 @@
             let markdown: Vec<_> = instructions.iter()
                 .filter(|b| b.content_type == ContentType::Markdown).map(|b| b.content.clone()).collect();
             assert_eq!(markdown, expected, "{dir}: companion instructions changed or reordered");
-            assert!(instructions.iter().all(|b| b.id.principal_id == caller.actor_id && b.status == Status::Done),
+            assert!(instructions.iter().all(|b| b.id.principal_id == caller.inv.actor_id && b.status == Status::Done),
                 "{dir}: instruction attribution or status differs");
-            caller.context_id = Some(ctx);
+            caller.inv.context_id = Some(ctx);
             let prompt = d.dispatch(&argv(&["context", "prompt"]), &caller).await;
             assert!(prompt.is_ok(), "{dir}: {}", prompt.message());
             for instruction in &expected {
@@ -235,10 +235,10 @@
             let ctx = register_context(&d, Some("explicit"), None, creator);
             perform_with_rc_dir(&d, ctx, "explicit");
             let mut caller = caller_with_context(ctx);
-            caller.actor_id = PrincipalId::new();
-            assert_ne!(creator, caller.principal_id);
-            assert_ne!(creator, caller.actor_id);
-            assert_ne!(caller.principal_id, caller.actor_id);
+            caller.inv.actor_id = PrincipalId::new();
+            assert_ne!(creator, caller.inv.principal_id);
+            assert_ne!(creator, caller.inv.actor_id);
+            assert_ne!(caller.inv.principal_id, caller.inv.actor_id);
             let path = "/config/rc/explicit/create/S00-instructions.kai";
             // Exceeds both the agent preview and internal output limits. Stdin
             // is instruction data and must never be replaced with a preview.
@@ -262,7 +262,7 @@
             assert_eq!(instructions.len(), 1, "expected one instruction block; kinds: {:?}",
                 blocks.iter().map(|b| (&b.kind, b.content.chars().take(2000).collect::<String>())).collect::<Vec<_>>());
             let instruction = instructions[0];
-            assert_eq!(instruction.id.principal_id, caller.actor_id);
+            assert_eq!(instruction.id.principal_id, caller.inv.actor_id);
             assert_eq!(instruction.status, Status::Done);
             assert_eq!(instruction.content_type, ContentType::Markdown);
             assert_eq!(instruction.content.len(), body.len());
@@ -321,7 +321,7 @@
     async fn unknown_lifecycle_verb_is_an_error() {
         let d = test_dispatcher().await;
         let caller = console_caller(&d);
-        let context = register_context(&d, Some("unknown-verb"), None, caller.principal_id);
+        let context = register_context(&d, Some("unknown-verb"), None, caller.inv.principal_id);
         let admission = admit(&d, context);
         let result = crate::rc::run(
             &d,
@@ -353,15 +353,8 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
         let console = register_context(d, None, None, principal_id);
         d.kernel_db().lock().update_performer(console, Some(principal_id)).unwrap();
         KjCaller {
-            principal_id,
-            actor_id: principal_id,
-            reviewer_id: None,
-            context_id: Some(console),
-            session_id: kaijutsu_types::SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
             privileged: true,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            ..KjCaller::new(crate::invocation::Invocation::new(principal_id, Some(console), kaijutsu_types::SessionId::new()))
         }
     }
 
@@ -402,7 +395,7 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
                 let d = std::sync::Arc::new(test_dispatcher_rc().await);
                 d.set_self_arc();
                 let caller = console_caller(&d);
-                let source = caller.context_id.unwrap();
+                let source = caller.inv.context_id.unwrap();
                 let performer = rc_performer(&d, "chomosuke");
                 let source_arg = format!("KJ_SUMMARY_CONTEXT={}", source.to_hex());
                 let args = vec!["context".into(), "create".into(), performer.clone(), "--name".into(), "observer".into(), "--env".into(), source_arg];
@@ -432,7 +425,7 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
                 assert!(read.message().contains("Observations of context"));
                 d.block_store().create_document(source, crate::DocumentKind::Conversation, None).unwrap();
                 d.block_store().insert_block_as(source, None, None, Role::User, BlockKind::Text,
-                    "a message to observe", Status::Done, ContentType::Plain, Some(caller.actor_id)).unwrap();
+                    "a message to observe", Status::Done, ContentType::Plain, Some(caller.inv.actor_id)).unwrap();
                 install_rc_script_file(&d, "/config/rc/chomosuke/lib/observe.kai",
                     "kj block create --role system --kind notification --content \"seen:$basis:$observations\"").await;
                 let admission = admit(&d, context);
@@ -1106,7 +1099,7 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
 
         let visitor = console_caller(&d);
         assert_ne!(
-            owner.principal_id, visitor.principal_id,
+            owner.inv.principal_id, visitor.inv.principal_id,
             "fixture must use two distinct principals or the assertion is vacuous"
         );
 
@@ -1125,11 +1118,11 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
             .find(|b| b.kind == kaijutsu_types::BlockKind::Trace)
             .expect("the echoing script produced a trace block");
         assert_eq!(
-            trace.id.principal_id, owner.principal_id,
+            trace.id.principal_id, owner.inv.principal_id,
             "rc Trace block must belong to the context owner"
         );
         assert_ne!(
-            trace.id.principal_id, visitor.principal_id,
+            trace.id.principal_id, visitor.inv.principal_id,
             "rc Trace block must NOT be smeared with the triggering caller"
         );
     }
@@ -1168,9 +1161,9 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
                 .expect("insert live character");
         }
         // Amy performs the console the lead's work is created from.
-        d.kernel_db().lock().update_performer(caller.context_id.unwrap(), Some(caller.principal_id)).unwrap();
-        caller.actor_id = lead;
-        caller.reviewer_id = Some(caller.principal_id);
+        d.kernel_db().lock().update_performer(caller.inv.context_id.unwrap(), Some(caller.inv.principal_id)).unwrap();
+        caller.inv.actor_id = lead;
+        caller.inv.reviewer_id = Some(caller.inv.principal_id);
 
         let result = d
             .dispatch(
@@ -1187,7 +1180,7 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
             .get_context(child_id)
             .expect("read child")
             .expect("rc created child context");
-        assert_eq!(child.created_by, caller.principal_id, "Amy requested the work");
+        assert_eq!(child.created_by, caller.inv.principal_id, "Amy requested the work");
         assert_eq!(child.performer, Some(coder));
         let lead_work = lookup_context_id(&d, "lead-work");
         let senpai = d.kernel_db().lock().senpai_of(child_id).unwrap();
@@ -1225,7 +1218,7 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
         let new_id = lookup_context_id(&d, "ctx-owned-fail");
 
         let visitor = console_caller(&d);
-        assert_ne!(owner.principal_id, visitor.principal_id);
+        assert_ne!(owner.inv.principal_id, visitor.inv.principal_id);
 
         let admission = admit(&d, new_id);
         crate::rc::run(
@@ -1242,11 +1235,11 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
             .find(|b| b.kind == kaijutsu_types::BlockKind::Error)
             .expect("the failing script produced an error block");
         assert_eq!(
-            failure.id.principal_id, owner.principal_id,
+            failure.id.principal_id, owner.inv.principal_id,
             "rc failure block must belong to the context owner"
         );
         assert_ne!(
-            failure.id.principal_id, visitor.principal_id,
+            failure.id.principal_id, visitor.inv.principal_id,
             "rc failure block must NOT be smeared with the triggering caller"
         );
     }
@@ -1802,7 +1795,7 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
         d.set_self_arc();
         install_rc_script_file(&d, "/config/rc/test/create/S00-noop.kai", r#"kj block create --role system --kind text --content-type text/markdown --content 'would-run'"#).await;
         let mut caller = console_caller(&d);
-        caller.rc_depth = MAX_RC_DEPTH; // simulate already-deep invocation
+        caller.inv.rc_depth = MAX_RC_DEPTH; // simulate already-deep invocation
 
         // Construct a fresh context manually via the dispatch path.
         let result = d
@@ -2700,14 +2693,14 @@ esac
         let teller = PrincipalId::new();
         {
             let db = d.kernel_db().lock();
-            for (id, name, dir) in [(caller.principal_id, "amy", "default"), (teller, "kotone", "storyteller")] {
+            for (id, name, dir) in [(caller.inv.principal_id, "amy", "default"), (teller, "kotone", "storyteller")] {
                 if db.get_character(id).unwrap().is_some() { continue; }
                 db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(dir.into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id: id, name: name.into(), created_at: 0, retired_at: None,
                     handoff_ctx: None, root_ctx: None, root: false,
                 }).unwrap();
             }
-            db.assign_test_review(caller.context_id.unwrap(), Some(caller.principal_id), None).unwrap();
+            db.assign_test_review(caller.inv.context_id.unwrap(), Some(caller.inv.principal_id), None).unwrap();
             db.seed_test_slot_entries(teller, &[("model", "mock", "mock-model")]).unwrap();
         }
         let vfs = d.kernel().vfs();
@@ -2726,15 +2719,15 @@ esac
         assert!(sections.contains(stance.trim()), "the stance is installed: {sections}");
         assert!(sections.contains("tea house at the edge of the marsh"), "the card is instruction text: {sections}");
         assert!(!blocks.iter().any(|b| b.kind == BlockKind::Error), "{:?}", block_contents_in(&d, ctx));
-        d.kernel_db().lock().assign_test_review(ctx, Some(teller), Some(caller.principal_id)).unwrap();
+        d.kernel_db().lock().assign_test_review(ctx, Some(teller), Some(caller.inv.principal_id)).unwrap();
 
         // No provider is configured, so each turn fails after its submit
         // lifecycle has run; the lifecycle's blocks are what is under test.
         let mut failed = d.kernel().turn_flows().subscribe("turn.failed");
         for line in ["We open the door.", "We sit by the window."] {
-            d.block_store().edit_draft(ctx, caller.principal_id, 0, line, 0).unwrap();
+            d.block_store().edit_draft(ctx, caller.inv.principal_id, 0, line, 0).unwrap();
             crate::runtime::prompt::submit(
-                d.kernel(), ctx, caller.principal_id, kaijutsu_types::SessionId::new(),
+                d.kernel(), ctx, caller.inv.principal_id, kaijutsu_types::SessionId::new(),
                 crate::runtime::prompt::PromptSource::Draft { edge: None },
             ).await.expect("the submit commits");
             tokio::time::timeout(std::time::Duration::from_secs(5), failed.recv())
@@ -2776,14 +2769,14 @@ esac
         let kaiten = PrincipalId::new();
         {
             let db = d.kernel_db().lock();
-            for (id, name, dir) in [(caller.principal_id, "amy", "default"), (kaiten, "kaiten", "companion")] {
+            for (id, name, dir) in [(caller.inv.principal_id, "amy", "default"), (kaiten, "kaiten", "companion")] {
                 if db.get_character(id).unwrap().is_some() { continue; }
                 db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(dir.into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id: id, name: name.into(), created_at: 0, retired_at: None,
                     handoff_ctx: None, root_ctx: None, root: false,
                 }).unwrap();
             }
-            db.assign_test_review(caller.context_id.unwrap(), Some(caller.principal_id), None).unwrap();
+            db.assign_test_review(caller.inv.context_id.unwrap(), Some(caller.inv.principal_id), None).unwrap();
             db.seed_test_slot_entries(kaiten, &[("model", "mock", "mock-model")]).unwrap();
         }
         // The server seeds the factory fork presets at boot; the tick forks with `spawn`.
@@ -2791,7 +2784,7 @@ esac
         let r = d.dispatch(&argv(&["context", "create", "kaiten", "--name", "main"]), &caller).await;
         assert!(r.is_ok(), "create failed: {}", r.message());
         let main = lookup_context_id(&d, "main");
-        d.kernel_db().lock().assign_test_review(main, Some(kaiten), Some(caller.principal_id)).unwrap();
+        d.kernel_db().lock().assign_test_review(main, Some(kaiten), Some(caller.inv.principal_id)).unwrap();
         (d, main)
     }
 
@@ -3100,9 +3093,8 @@ esac
             )
             .unwrap();
         let caller = KjCaller {
-            principal_id: kaiten, actor_id: kaiten, reviewer_id: None, context_id: Some(main),
-            session_id: kaijutsu_types::SessionId::new(), confirmed: false, rc_depth: 0, privileged: true,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            privileged: true,
+            ..KjCaller::new(crate::invocation::Invocation::new(kaiten, Some(main), kaijutsu_types::SessionId::new()))
         };
         let r = d.dispatch(&argv(&["context", "rotate", "--migrate"]), &caller).await;
         assert!(r.is_ok(), "rotate failed: {}", r.message());
@@ -3428,8 +3420,8 @@ esac
         let (tools, sent, _hold) = install_rotate_mock(&d, script, usize::MAX).await;
         let performer = d.kernel_db().lock().get_context(rot).unwrap().unwrap().performer.unwrap();
         let mut caller = caller_with_context(rot);
-        caller.principal_id = console.principal_id;
-        caller.actor_id = performer;
+        caller.inv.principal_id = console.inv.principal_id;
+        caller.inv.actor_id = performer;
         caller.privileged = true;
 
         let r = d.dispatch(&argv(&["context", "rotate", "--handoff", "idle handoff"]), &caller).await;
@@ -3776,7 +3768,10 @@ esac
 
         // A check-in writes the note as the character that plays the seat.
         let kaiten = d.kernel_db().lock().get_context(main).unwrap().unwrap().performer.expect("main has a performer");
-        let writer = KjCaller { principal_id: kaiten, actor_id: kaiten, ..caller_with_context(main) };
+        let writer = {
+            let base = caller_with_context(main);
+            KjCaller { inv: crate::invocation::Invocation { principal_id: kaiten, actor_id: kaiten, ..base.inv.clone() }, ..base }
+        };
         let r = d.dispatch(&argv(&["handoff", "note", "The disk on moltar is at 97 percent."]), &writer).await;
         assert!(r.is_ok(), "note failed: {}", r.message());
 
@@ -3973,7 +3968,7 @@ esac
         install_rc_script_file(&d, "/config/rc/test/create/S00-noop.kai", r#"kj block create --role system --kind text --content-type text/markdown --content 'would-run'"#)
         .await;
         let mut caller = console_caller(&d);
-        caller.rc_depth = MAX_RC_DEPTH;
+        caller.inv.rc_depth = MAX_RC_DEPTH;
 
         let result = d
             .dispatch(
@@ -4923,10 +4918,12 @@ esac
     /// amy, the lineage root of every [`archivable`] context, confirmed.
     fn root_archiver(d: &KjDispatcher) -> KjCaller {
         let amy = crate::kj::test_helpers::test_reviewer_principal();
+        let root_ctx = crate::kj::test_helpers::register_root_context(d);
+        let base = console_caller(d);
         KjCaller {
-            principal_id: amy, actor_id: amy, confirmed: true,
-            context_id: Some(crate::kj::test_helpers::register_root_context(d)),
-            ..console_caller(d)
+            inv: crate::invocation::Invocation { principal_id: amy, actor_id: amy, context_id: Some(root_ctx), ..base.inv.clone() },
+            confirmed: true,
+            ..base
         }
     }
 
@@ -4989,7 +4986,10 @@ esac
         let own = archivable_by(&d, "own-child", Some(seat), "test", mine);
         let other = archivable_by(&d, "other-child", Some(seat), "test", theirs);
         let name = d.kernel_db().lock().get_character(mine).unwrap().unwrap().name;
-        let caller = KjCaller { context_id: Some(seat), ..root_archiver(&d) };
+        let caller = {
+            let base = root_archiver(&d);
+            KjCaller { inv: crate::invocation::Invocation { context_id: Some(seat), ..base.inv.clone() }, ..base }
+        };
         let r = d.dispatch(&argv(&["context", "archive", "--children", "--performer", &name]), &caller).await;
         assert!(r.is_ok(), "archive --children failed: {}", r.message());
         let db = d.kernel_db().lock();
@@ -5575,8 +5575,11 @@ esac
         crate::on_rc_thread(|| async {
             let mut f = banto_fixture().await;
             let name = rc_performer(&f.d, "banto");
-            let banto_caller = KjCaller { actor_id: f.banto(), principal_id: f.banto(), privileged: false, context_id: Some(f.main), ..console_caller(&f.d) };
-            let hand = KjCaller { actor_id: f.other, principal_id: f.other, privileged: false, ..banto_caller.clone() };
+            let banto_caller = {
+                let base = console_caller(&f.d);
+                KjCaller { inv: crate::invocation::Invocation { actor_id: f.banto(), principal_id: f.banto(), context_id: Some(f.main), ..base.inv.clone() }, privileged: false, ..base }
+            };
+            let hand = KjCaller { inv: crate::invocation::Invocation { actor_id: f.other, principal_id: f.other, ..banto_caller.inv.clone() }, privileged: false, ..banto_caller.clone() };
             for title in ["One", "Two", "Three"] {
                 let r = f.d.dispatch(&argv(&["board", "post", &format!("{name}/{name}"), "--title", title, "body"]), &hand).await;
                 assert!(r.is_ok(), "board post: {}", r.message());
@@ -5600,8 +5603,11 @@ esac
         crate::on_rc_thread(|| async {
             let mut f = banto_fixture().await;
             let name = rc_performer(&f.d, "banto");
-            let banto_caller = KjCaller { actor_id: f.banto(), principal_id: f.banto(), privileged: false, context_id: Some(f.main), ..console_caller(&f.d) };
-            let hand = KjCaller { actor_id: f.other, principal_id: f.other, privileged: false, ..banto_caller.clone() };
+            let banto_caller = {
+                let base = console_caller(&f.d);
+                KjCaller { inv: crate::invocation::Invocation { actor_id: f.banto(), principal_id: f.banto(), context_id: Some(f.main), ..base.inv.clone() }, privileged: false, ..base }
+            };
+            let hand = KjCaller { inv: crate::invocation::Invocation { actor_id: f.other, principal_id: f.other, ..banto_caller.inv.clone() }, privileged: false, ..banto_caller.clone() };
             let r = f.d.dispatch(&argv(&["board", "post", &format!("{name}/{name}"), "--title", "Look here", "body"]), &hand).await;
             assert!(r.is_ok(), "board post: {}", r.message());
 

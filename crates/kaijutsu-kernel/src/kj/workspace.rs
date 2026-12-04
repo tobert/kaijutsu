@@ -198,7 +198,7 @@ impl KjDispatcher {
                         label: label.to_string(),
             description: desc,
             created_at: kaijutsu_types::now_millis() as i64,
-            created_by: caller.principal_id,
+            created_by: caller.inv.principal_id,
             archived_at: None,
         };
         if let Err(e) = db.insert_workspace(&row) {

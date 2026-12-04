@@ -136,7 +136,11 @@ impl McpServerLike for BuiltinNotesServer {
         }
         let broker = self.broker.upgrade().ok_or_else(|| McpError::Protocol("notes: broker unavailable".into()))?;
         let dispatcher = broker.kj_dispatcher().await.ok_or_else(|| McpError::Protocol("notes: dispatcher unavailable".into()))?;
-        let caller = KjCaller { principal_id: ctx.principal_id, actor_id: ctx.actor_id, reviewer_id: ctx.reviewer_id, context_id: Some(ctx.context_id), session_id: ctx.session_id, confirmed: false, rc_depth: 0, privileged: false, cancel };
+        let caller = KjCaller {
+            cancel,
+            ..KjCaller::new(crate::invocation::Invocation::new(ctx.principal_id, Some(ctx.context_id), ctx.session_id)
+                .with_actor(ctx.actor_id, ctx.reviewer_id))
+        };
         match dispatcher.dispatch(&argv, &caller).await {
             KjResult::Ok { message, data, .. } if params.tool == "notes" => {
                 let Some(mut data) = data else { return Err(McpError::Protocol("notes: missing structured result".into())) };
@@ -195,7 +199,7 @@ mod tests {
         let data: serde_json::Value = serde_json::from_str(text).unwrap();
         assert!(data["posts"][0]["body"].as_str().unwrap().contains("hello"), "{data}");
         assert_eq!(data["posts"][0]["author_id"], performer.to_hex());
-        let caller = KjCaller { principal_id: requester, actor_id: performer, reviewer_id: None, context_id: Some(context), session_id: ctx.session_id, confirmed: false, rc_depth: 0, privileged: false, cancel: CancellationToken::new() };
+        let caller = KjCaller::new(crate::invocation::Invocation::new(requester, Some(context), ctx.session_id).with_actor(performer, None));
         let shared = dispatcher.dispatch(&["board".into(), "post".into(), "@track/band".into(), "--title".into(), "handoff".into(), "next player: leave space".into()], &caller).await;
         assert!(shared.is_ok(), "{}", shared.message());
         let newcomer = kaijutsu_types::PrincipalId::new();

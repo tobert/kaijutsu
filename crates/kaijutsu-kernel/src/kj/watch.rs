@@ -135,7 +135,7 @@ impl KjDispatcher {
             return KjResult::Err(format!("kj watch add: {target} is not a file"));
         }
         let host = host.to_string_lossy().into_owned();
-        let row = match self.kernel_db().lock().add_path_watch(context, &target, &host, caller.actor_id) {
+        let row = match self.kernel_db().lock().add_path_watch(context, &target, &host, caller.inv.actor_id) {
             Ok(row) => row,
             Err(e) => return KjResult::Err(format!("kj watch add: {e}")),
         };

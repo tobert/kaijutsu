@@ -147,12 +147,12 @@ impl KjDispatcher {
         // Preserve invocation identity for `fg` and later shell reads;
         // each later edit still carries its own input actor below.
         // a caller with no joined context degrades to a headless-style open.
-        let opener = caller.context_id.map(|context_id| crate::editor::EditorOpener {
-            principal: caller.principal_id,
-            performer: caller.actor_id,
-            reviewer: caller.reviewer_id,
+        let opener = caller.inv.context_id.map(|context_id| crate::editor::EditorOpener {
+            principal: caller.inv.principal_id,
+            performer: caller.inv.actor_id,
+            reviewer: caller.inv.reviewer_id,
             context_id,
-            session_id: caller.session_id,
+            session_id: caller.inv.session_id,
         });
         match parsed.command {
             EditorCommand::Open { paths } => match kernel
@@ -228,7 +228,7 @@ impl KjDispatcher {
                 // it through; the kernel refuses a write intent at the point
                 // its own state machine finds one, not before.
                 let can_write = self.require_cap(caller, write_cap(), "editor keys").is_ok();
-                match kernel.editor_keys_checked(id, &keys, caller.actor_id, can_write).await {
+                match kernel.editor_keys_checked(id, &keys, caller.inv.actor_id, can_write).await {
                     Ok(reply) => {
                         let st = reply.state;
                         // A dialect-level failure (bad `:cmd`, dirty-`:q` refusal,
@@ -258,7 +258,7 @@ impl KjDispatcher {
                 let id = EditorSessionId::from_u64(session);
                 // Synchronous, ungated — a paste carries no write intent, the
                 // same as a plain `keys` edit (see `write_cap`'s doc comment).
-                match kernel.editor_insert(id, &text, caller.actor_id) {
+                match kernel.editor_insert(id, &text, caller.inv.actor_id) {
                     Ok(st) => {
                         // A refusal (the `:` line is open) rides the status
                         // line, not the error path — same as `Keys`.
@@ -310,7 +310,7 @@ impl KjDispatcher {
             }
             EditorCommand::Quit { session } => {
                 let id = EditorSessionId::from_u64(session);
-                let quit = kernel.editor_close(id, caller.actor_id).await;
+                let quit = kernel.editor_close(id, caller.inv.actor_id).await;
                 match quit {
                     Ok(report) => {
                         let rolled = if report.rolled_back.is_empty() {
@@ -330,7 +330,7 @@ impl KjDispatcher {
                     Err(e) => KjResult::Err(format!("kj vi quit: {e}")),
                 }
             }
-            EditorCommand::Registers => match kernel.registers_get(caller.actor_id) {
+            EditorCommand::Registers => match kernel.registers_get(caller.inv.actor_id) {
                 Ok(cells) => {
                     let line = if cells.is_empty() {
                         "no vi registers".to_string()
@@ -754,7 +754,7 @@ mod tests {
         let d = test_dispatcher_rc().await;
         let opener = test_caller();
         let actor = PrincipalId::new();
-        let editor = opener.clone().with_actor(actor, opener.reviewer_id);
+        let editor = opener.clone().with_actor(actor, opener.inv.reviewer_id);
         let s = |v: &str| v.to_string();
 
         d.dispatch(&[s("rc"), s("add"), s(P), s("--content"), s("hello")], &opener)

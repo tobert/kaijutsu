@@ -26,18 +26,18 @@ impl KjDispatcher {
             return KjResult::Err(format!("kj whoami: {e}"));
         }
         let db = self.kernel_db().lock();
-        let actor = db.name_for(caller.actor_id);
-        let principal = db.name_for(caller.principal_id);
+        let actor = db.name_for(caller.inv.actor_id);
+        let principal = db.name_for(caller.inv.principal_id);
         let mut lines = Vec::new();
         let mut data = serde_json::json!({
-            "character": {"name": actor, "principal_id": caller.actor_id.to_hex()},
-            "requested_by": {"name": principal, "principal_id": caller.principal_id.to_hex()},
+            "character": {"name": actor, "principal_id": caller.inv.actor_id.to_hex()},
+            "requested_by": {"name": principal, "principal_id": caller.inv.principal_id.to_hex()},
             "context": null, "senpai": null, "lineage_root": null, "agent_session": null,
         });
 
-        let Some(context) = caller.context_id else {
+        let Some(context) = caller.inv.context_id else {
             lines.push(format!("{actor}, in no context"));
-            if caller.principal_id != caller.actor_id {
+            if caller.inv.principal_id != caller.inv.actor_id {
                 lines.push(format!("acting for {principal}"));
             }
             return KjResult::ok_with_data(lines.join("\n"), data);
@@ -52,10 +52,10 @@ impl KjDispatcher {
         lines.push(format!("{actor} in {}", db.context_name(context)));
         let performer = row.performer.map(|p| db.name_for(p));
         data["context"] = serde_json::json!({"context_id": context.to_hex(), "label": label, "performer": performer});
-        if caller.principal_id != caller.actor_id {
+        if caller.inv.principal_id != caller.inv.actor_id {
             lines.push(format!("acting for {principal}"));
         }
-        if let Some(performer) = row.performer.filter(|p| *p != caller.actor_id) {
+        if let Some(performer) = row.performer.filter(|p| *p != caller.inv.actor_id) {
             lines.push(format!("performed by {}", db.name_for(performer)));
         }
         if let Some(senpai) = row.senpai_ctx {
@@ -116,7 +116,7 @@ mod tests {
             db.assign_stand_in_character(console, amy).unwrap();
             db.set_character_root_ctx(amy, Some(console)).unwrap();
         }
-        let at_console = KjCaller { principal_id: amy, actor_id: amy, ..caller_with_context(console) };
+        let at_console = { let base = caller_with_context(console); KjCaller { inv: crate::invocation::Invocation { principal_id: amy, actor_id: amy, ..base.inv.clone() }, ..base } };
         let attached = d
             .dispatch(
                 &["session", "attach", "--agent", "claude-code", "--session", "sess-0001-abcd", "--character", "kohai-tester"]
@@ -127,7 +127,7 @@ mod tests {
         let attached = data(&attached);
         let ctx = kaijutsu_types::ContextId::parse(attached["context_id"].as_str().unwrap()).unwrap();
         let performer = d.kernel_db().lock().get_context(ctx).unwrap().unwrap().performer.unwrap();
-        let caller = KjCaller { principal_id: amy, actor_id: performer, ..caller_with_context(ctx) };
+        let caller = { let base = caller_with_context(ctx); KjCaller { inv: crate::invocation::Invocation { principal_id: amy, actor_id: performer, ..base.inv.clone() }, ..base } };
 
         let result = d.dispatch(&["whoami".to_string()], &caller).await;
         assert!(result.is_ok(), "{}", result.message());
@@ -145,7 +145,7 @@ mod tests {
         assert_eq!(who["context"]["performer"], "kohai-tester");
 
         // A person acting in the context directly (kjc) is not its performer.
-        let direct = d.dispatch(&["whoami".to_string()], &KjCaller { principal_id: amy, actor_id: amy, ..caller_with_context(ctx) }).await;
+        let direct = d.dispatch(&["whoami".to_string()], &{ let base = caller_with_context(ctx); KjCaller { inv: crate::invocation::Invocation { principal_id: amy, actor_id: amy, ..base.inv.clone() }, ..base } }).await;
         assert!(direct.message().contains("\nperformed by kohai-tester\n"), "{}", direct.message());
     }
 
@@ -153,7 +153,7 @@ mod tests {
     async fn whoami_with_no_context_says_so() {
         let d = test_dispatcher().await;
         let console = register_root_context(&d);
-        let caller = KjCaller { context_id: None, ..caller_with_context(console) };
+        let caller = { let base = caller_with_context(console); KjCaller { inv: crate::invocation::Invocation { context_id: None, ..base.inv.clone() }, ..base } };
         let result = d.dispatch(&["whoami".to_string()], &caller).await;
         assert!(result.is_ok(), "{}", result.message());
         assert!(result.message().contains("in no context"), "{}", result.message());

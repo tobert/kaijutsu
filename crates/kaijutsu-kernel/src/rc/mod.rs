@@ -327,7 +327,7 @@ pub(crate) fn lifecycle_dir(
 /// context state, and discovery or settlement failures return an error.
 #[tracing::instrument(
     skip(dispatcher, invocation, caller),
-    fields(verb = %invocation.verb, ctx = %invocation.admission.context().short(), rc_depth = caller.rc_depth),
+    fields(verb = %invocation.verb, ctx = %invocation.admission.context().short(), rc_depth = caller.inv.rc_depth),
 )]
 pub async fn run(
     dispatcher: &KjDispatcher,
@@ -475,7 +475,7 @@ async fn run_lifecycle(
         Err(e) => return Err(format!("rc lifecycle: could not prepare the context document: {e}")),
     }
 
-    if caller.rc_depth >= MAX_RC_DEPTH {
+    if caller.inv.rc_depth >= MAX_RC_DEPTH {
         insert_rc_failure_block(
             dispatcher,
             new_id,
@@ -484,7 +484,7 @@ async fn run_lifecycle(
             None,
             format!(
                 "rc depth limit exceeded ({} >= {}); refusing to run {}/* scripts",
-                caller.rc_depth,
+                caller.inv.rc_depth,
                 MAX_RC_DEPTH,
                 paths::rc_dir(rc_dir, verb)
             ),
@@ -656,7 +656,7 @@ async fn run_kai_script(
     let fork_kind = invocation.fork_kind;
     let drift_info = invocation.drift.as_ref();
     let verb = invocation.verb;
-    let child_depth = caller.rc_depth + 1;
+    let child_depth = caller.inv.rc_depth + 1;
     let extra_vars = &invocation.vars;
 
     if invocation.cancel.is_cancelled() {
@@ -677,8 +677,8 @@ async fn run_kai_script(
             dispatcher,
             "rc",
             ShellIdentity {
-                requester: principal, performer: caller.actor_id, reviewer: caller.reviewer_id,
-                context: new_id, session: caller.session_id,
+                requester: principal, performer: caller.inv.actor_id, reviewer: caller.inv.reviewer_id,
+                context: new_id, session: caller.inv.session_id,
             },
             ShellPolicy::Rc(RcAuthority { _private: () }), ShellCwd::Context,
             None,

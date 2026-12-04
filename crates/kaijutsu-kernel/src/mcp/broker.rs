@@ -1990,15 +1990,11 @@ impl Broker {
         };
 
         let caller = crate::kj::KjCaller {
-            principal_id: ctx.principal_id,
-            actor_id: ctx.actor_id,
-            reviewer_id: ctx.reviewer_id,
-            context_id: Some(ctx.context_id),
-            session_id: ctx.session_id,
-            confirmed: false,
-            rc_depth: 0,
-            privileged: false,
             cancel: cancel.child_token(),
+            ..crate::kj::KjCaller::new(
+                crate::invocation::Invocation::new(ctx.principal_id, Some(ctx.context_id), ctx.session_id)
+                    .with_actor(ctx.actor_id, ctx.reviewer_id),
+            )
         };
         let mut gate_spec = if matches!(phase, McpHookPhase::PostCall | McpHookPhase::OnError) {
             if review.is_none() {
@@ -10059,10 +10055,10 @@ mod tests {
     /// for `command` in `ctx`'s seat, then answer it with `--remember always`.
     async fn teach_rule(kj: &crate::kj::KjDispatcher, ctx: &CallContext, command: &str, allow: bool, family: bool) {
         let mut caller = crate::kj::test_helpers::test_caller();
-        caller.principal_id = ctx.principal_id;
-        caller.actor_id = ctx.actor_id;
-        caller.reviewer_id = ctx.reviewer_id;
-        caller.context_id = Some(ctx.context_id);
+        caller.inv.principal_id = ctx.principal_id;
+        caller.inv.actor_id = ctx.actor_id;
+        caller.inv.reviewer_id = ctx.reviewer_id;
+        caller.inv.context_id = Some(ctx.context_id);
         let spec = crate::kj::shell_gate::build_shell_gate_spec(command).unwrap();
         let asked = crate::kj::gate::run_gate(kj.kernel(), &caller, spec, kj.kernel().ledger_flows(),
             &crate::kj::gate_policy::no_config()).await;

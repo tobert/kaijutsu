@@ -28,15 +28,8 @@ pub fn submit(
         // The clock invokes lifecycle policy as the system performer; it does
         // not impersonate the character assigned to the target context.
         let caller = KjCaller {
-            principal_id: PrincipalId::system(),
-            actor_id: PrincipalId::system(),
-            reviewer_id: None,
-            context_id: Some(context),
-            session_id: SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
-            privileged: false,
             cancel: stop.child_token(),
+            ..KjCaller::new(crate::invocation::Invocation::new(PrincipalId::system(), Some(context), SessionId::new()))
         };
         let invocation = crate::rc::RcInvocation {
             vars,

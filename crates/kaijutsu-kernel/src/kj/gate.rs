@@ -137,7 +137,7 @@ pub(crate) fn statement_digest(origin: Origin, rendered: &str) -> String {
 
 fn caller_context_bytes(caller: &KjCaller) -> Vec<u8> {
     caller
-        .context_id
+        .inv.context_id
         .map(|c| c.as_bytes().to_vec())
         .unwrap_or_default()
 }
@@ -162,7 +162,7 @@ async fn build_ask(
     caller: &KjCaller,
     spec: &GateSpec,
 ) -> Result<NewAsk, String> {
-    let (cwd, env) = match caller.context_id {
+    let (cwd, env) = match caller.inv.context_id {
         Some(context) => {
             let inputs = crate::runtime::context_shell::ContextShellInputs::load(
                 kernel, context, spec.tool == "shell_readonly", ShellCwd::Context,
@@ -180,9 +180,9 @@ async fn build_ask(
 
     Ok(NewAsk {
         context_id: caller_context_bytes(caller),
-        actor_id: caller.actor_id.as_bytes().to_vec(),
+        actor_id: caller.inv.actor_id.as_bytes().to_vec(),
         reviewer_id: Vec::new(),
-        principal_id: caller.principal_id.as_bytes().to_vec(),
+        principal_id: caller.inv.principal_id.as_bytes().to_vec(),
         origin: spec.origin,
         instance: Some(spec.instance.clone()),
         tool: Some(spec.tool.clone()),
@@ -282,7 +282,7 @@ pub(crate) async fn run_gate(
     if spec.origin != Origin::ShellGate {
         return run_gate_recorded(kernel, caller, spec, ledger_flows, config, None, &|_, _| Ok(())).await;
     }
-    let shadow = crate::council::shadow::record_call(kernel, caller.context_id, &spec, config).await;
+    let shadow = crate::council::shadow::record_call(kernel, caller.inv.context_id, &spec, config).await;
     let (outcome, bump_flavor) = match crate::council::gate::consult(kernel, caller, &spec, config).await {
         Ok(mut council) => {
             if let (Some(council), Some(judge)) = (council.as_mut(), shadow.as_ref().and_then(|s| s.judge_read())) {
@@ -311,14 +311,14 @@ pub(crate) fn ask_holding_submission(
     spec: &GateSpec,
     caller: &KjCaller,
 ) -> KernelDbResult<Option<String>> {
-    let Some(context_id) = caller.context_id else { return Ok(None) };
+    let Some(context_id) = caller.inv.context_id else { return Ok(None) };
     let conn = db.conn_for_ledger();
     let context = context_id.as_bytes().to_vec();
-    let principal = caller.principal_id.as_bytes().to_vec();
+    let principal = caller.inv.principal_id.as_bytes().to_vec();
     let digests = submission_digests(spec);
     let digest_refs: Vec<&str> = digests.iter().map(String::as_str).collect();
     if let Some((request_id, _)) = approval_ledger::ask::find_redeemable(
-        conn, &digest_refs, &spec.authorized_label, Some(&context), Some(&principal), caller.actor_id.as_bytes(),
+        conn, &digest_refs, &spec.authorized_label, Some(&context), Some(&principal), caller.inv.actor_id.as_bytes(),
     )? {
         return Ok(Some(request_id));
     }
@@ -377,7 +377,7 @@ pub(crate) fn approved_run_unsettled(
     spec: &GateSpec,
     caller: &KjCaller,
 ) -> KernelDbResult<Option<String>> {
-    let (Some(context_id), Some(source)) = (caller.context_id, spec.exec_source.as_deref()) else {
+    let (Some(context_id), Some(source)) = (caller.inv.context_id, spec.exec_source.as_deref()) else {
         return Ok(None);
     };
     let digests = submission_digests(spec);
@@ -434,7 +434,7 @@ pub(crate) async fn run_gate_recorded(
     {
         let decided = {
             let db = kernel.kernel_db().lock();
-            super::gate_policy::performer_of(&db, caller.context_id).and_then(|performer| {
+            super::gate_policy::performer_of(&db, caller.inv.context_id).and_then(|performer| {
                 let layers = super::gate_policy::Layers { config: gate_config, performer: performer.as_ref() };
                 crate::council::gate::decided_without_council(&db, &spec, caller, layers)
             })
@@ -457,7 +457,7 @@ pub(crate) async fn run_gate_recorded(
     let recorded = std::sync::OnceLock::new();
     let mut outcome = run_gate_once(kernel, caller, spec, ledger_flows, config, judge.as_ref(), &recorded, record).await;
     let Some(mut judge) = judge else { return outcome };
-    if let Some(context_id) = caller.context_id {
+    if let Some(context_id) = caller.inv.context_id {
         kernel.hud().record_vibe(context_id, judge.vibe.as_deref());
         if let Some(call_id) = tool_call_block {
             let stamp = judge.hud_stamp(outcome.allowed(), None);
@@ -513,7 +513,7 @@ async fn refuse_bump(
     tool_call: Option<kaijutsu_types::BlockId>,
 ) -> Option<GateOutcome> {
     let bump = judge.submission_bump()?;
-    let context = caller.context_id?;
+    let context = caller.inv.context_id?;
     let limit = judge.bump_limit();
     // Count and record under one guard so concurrent bumps cannot both see
     // the same streak. The template read must not hold the database lock.
@@ -615,8 +615,8 @@ fn record_unlinked_judge_decision(
     name = "approval.gate",
     skip_all,
     fields(
-        principal.id = %caller.principal_id,
-        actor.id = %caller.actor_id,
+        principal.id = %caller.inv.principal_id,
+        actor.id = %caller.inv.actor_id,
         reviewer.id = tracing::field::Empty,
         context.id = tracing::field::Empty,
         ask.id = tracing::field::Empty,
@@ -635,7 +635,7 @@ async fn run_gate_once(
 ) -> GateOutcome {
     let db = kernel.kernel_db();
     let approval_span = tracing::Span::current();
-    if let Some(context) = caller.context_id {
+    if let Some(context) = caller.inv.context_id {
         approval_span.record("context.id", context.to_string());
     }
     // An archived context does not admit new gate work. This is the second of
@@ -645,7 +645,7 @@ async fn run_gate_once(
     //
     // `Unavailable`, not `Denied`: nobody decided anything here. The
     // distinction is the one this whole lane exists to keep.
-    if let Some(context_id) = caller.context_id {
+    if let Some(context_id) = caller.inv.context_id {
         let context = {
             let db = db.lock();
             db.get_context(context_id)
@@ -682,7 +682,7 @@ async fn run_gate_once(
             ));
         }
     };
-    let performer = match super::gate_policy::performer_of(&db.lock(), caller.context_id) {
+    let performer = match super::gate_policy::performer_of(&db.lock(), caller.inv.context_id) {
         Ok(performer) => performer,
         Err(reason) => return GateOutcome::unavailable_without_row(reason),
     };
@@ -692,7 +692,7 @@ async fn run_gate_once(
     };
 
     let context = caller_context_bytes(caller);
-    let principal = caller.principal_id.as_bytes().to_vec();
+    let principal = caller.inv.principal_id.as_bytes().to_vec();
     let digests: Vec<String> = spec
         .statements
         .iter()
@@ -751,7 +751,7 @@ async fn run_gate_once(
             let redeem = |db: &KernelDb| -> KernelDbResult<_> {
                 let found = approval_ledger::ask::find_redeemable(
                     db.conn_for_ledger(), &digest_refs, &spec.authorized_label,
-                    Some(context.as_slice()), Some(principal.as_slice()), caller.actor_id.as_bytes(),
+                    Some(context.as_slice()), Some(principal.as_slice()), caller.inv.actor_id.as_bytes(),
                 )?;
                 let Some((request_id, status)) = found else { return Ok(None); };
                 let row = db.get_approval(&request_id)?
@@ -762,7 +762,7 @@ async fn run_gate_once(
                 } else { None };
                 Ok(db.redeem_ask(&request_id)?.then_some((request_id, status, row, false, reason)))
             };
-            match caller.context_id {
+            match caller.inv.context_id {
                 Some(context_id) => {
                     match require_live_context_for_gate(&db, context_id) {
                         Ok(()) => redeem(&db),
@@ -840,7 +840,7 @@ async fn run_gate_once(
             let spend = || -> KernelDbResult<Option<String>> {
                 let found = approval_ledger::ask::find_redeemable(
                     db.conn_for_ledger(), &digest_refs, &spec.authorized_label,
-                    Some(context.as_slice()), Some(principal.as_slice()), caller.actor_id.as_bytes(),
+                    Some(context.as_slice()), Some(principal.as_slice()), caller.inv.actor_id.as_bytes(),
                 )?;
                 let Some((request_id, status)) = found else { return Ok(None); };
                 if !status.is_allowed() { return Ok(None); }
@@ -891,7 +891,7 @@ async fn run_gate_once(
     let mut decided_row = None;
     let request_id = {
         let db = db.lock();
-        let context = match caller.context_id {
+        let context = match caller.inv.context_id {
             Some(context) => context,
             None => return GateOutcome::unavailable_without_row("approval gate could not resolve reviewer: approval asks require a context".into()),
         };
@@ -903,7 +903,7 @@ async fn run_gate_once(
         // A self-confirmation names the actor as its own reviewer: the row
         // is raised, and only that actor may answer it
         // (`docs/approval-identity.md`).
-        let reviewer = match db.route_review(crate::kernel_db::ReviewQuery::ask(context, caller.actor_id)) {
+        let reviewer = match db.route_review(crate::kernel_db::ReviewQuery::ask(context, caller.inv.actor_id)) {
             Ok(resolved) => resolved.reviewer(),
             Err(error) => return GateOutcome::unavailable_without_row(format!("approval gate could not resolve reviewer: {error}")),
         };
@@ -1221,15 +1221,8 @@ mod tests {
             db.assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
         }
         let caller = KjCaller {
-            principal_id: requester,
-            actor_id: actor,
-            reviewer_id: Some(reviewer),
-            context_id: Some(context),
-            session_id: kaijutsu_types::SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
             privileged: true,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            ..KjCaller::new(crate::invocation::Invocation::new(requester, Some(context), kaijutsu_types::SessionId::new()).with_actor(actor, Some(reviewer)))
         };
         let pending = async {
             tracing::callsite::rebuild_interest_cache();
@@ -1240,7 +1233,7 @@ mod tests {
         answer(&d, &request_id, true);
 
         let mut changed = caller.clone();
-        changed.reviewer_id = Some(PrincipalId::new());
+        changed.inv.reviewer_id = Some(PrincipalId::new());
         let replay = async {
             tracing::callsite::rebuild_interest_cache();
             run_gate(d.kernel(), &changed, cc_spec("trace"), d.kernel.ledger_flows(), &crate::kj::gate_policy::no_config()).await
@@ -1260,7 +1253,7 @@ mod tests {
         }
         spans.0.lock().unwrap().clear();
         let mut unassigned = caller;
-        unassigned.reviewer_id = None;
+        unassigned.inv.reviewer_id = None;
         let unavailable = async {
             tracing::callsite::rebuild_interest_cache();
             run_gate(
@@ -1282,7 +1275,7 @@ mod tests {
     async fn an_escalated_gate_returns_pending_and_leaves_a_durable_row() {
         let d = gate_dispatcher().await;
         let mut caller = test_caller();
-        caller.context_id = Some(crate::kj::test_helpers::register_rooted_context(&d, Some("gate-caller"), caller.principal_id));
+        caller.inv.context_id = Some(crate::kj::test_helpers::register_rooted_context(&d, Some("gate-caller"), caller.inv.principal_id));
         let outcome = run_gate(
             d.kernel(),
             &caller,
@@ -1337,8 +1330,8 @@ mod tests {
             assert!(retry.reason.contains(&id));
             assert!(approval_ledger::ask::redeemed_at(d.kernel_db.lock().conn_for_ledger(), &id).unwrap().is_none());
             assert_eq!(d.kernel_db.lock().undelivered_answers().unwrap().len(), 1);
-            let context = caller.context_id.unwrap();
-            let command = kaijutsu_types::BlockId::new(context, caller.actor_id, 1);
+            let context = caller.inv.context_id.unwrap();
+            let command = kaijutsu_types::BlockId::new(context, caller.inv.actor_id, 1);
             let output = kaijutsu_types::BlockId::new(context, PrincipalId::system(), 1);
             d.kernel_db.lock().link_ask_blocks(&id, &command, &output, crate::PairOwner::Turn).unwrap();
             assert!(!d.kernel_db.lock().approval_pair_ready(&id).unwrap(), "a bare link does not release execution");
@@ -1449,10 +1442,10 @@ mod tests {
             db.assign_test_review(context, Some(coder), Some(lead)).unwrap();
         }
         let mut coder_call = test_caller();
-        coder_call.principal_id = requester;
-        coder_call.actor_id = coder;
-        coder_call.reviewer_id = Some(lead);
-        coder_call.context_id = Some(context);
+        coder_call.inv.principal_id = requester;
+        coder_call.inv.actor_id = coder;
+        coder_call.inv.reviewer_id = Some(lead);
+        coder_call.inv.context_id = Some(context);
 
         let first = run_gate(
             d.kernel(),
@@ -1469,7 +1462,10 @@ mod tests {
             .clone()
             .with_actor(coder, Some(lead));
         let coder_elsewhere = crate::kj::KjCaller {
-            context_id: Some(kaijutsu_types::ContextId::new()),
+            inv: crate::invocation::Invocation {
+                context_id: Some(kaijutsu_types::ContextId::new()),
+                ..coder_elsewhere.inv.clone()
+            },
             ..coder_elsewhere
         };
         let refused = d
@@ -1512,12 +1508,12 @@ mod tests {
         let d = gate_dispatcher().await;
         let mut direct = test_caller();
         let actor = crate::kj::test_helpers::test_reviewer_principal();
-        direct.actor_id = actor;
-        direct.principal_id = actor;
-        let context = register_context(&d, Some("root-direct-gate"), None, direct.principal_id);
+        direct.inv.actor_id = actor;
+        direct.inv.principal_id = actor;
+        let context = register_context(&d, Some("root-direct-gate"), None, direct.inv.principal_id);
         d.kernel_db.lock().update_performer(context, Some(actor)).unwrap();
-        direct.context_id = Some(context);
-        direct.reviewer_id = None;
+        direct.inv.context_id = Some(context);
+        direct.inv.reviewer_id = None;
 
         let outcome = run_gate(
             d.kernel(),
@@ -1575,14 +1571,14 @@ mod tests {
         let d = gate_dispatcher().await;
         let mut direct = test_caller();
         let actor = crate::kj::test_helpers::test_reviewer_principal();
-        direct.actor_id = actor;
-        direct.principal_id = actor;
+        direct.inv.actor_id = actor;
+        direct.inv.principal_id = actor;
         let judge = kaijutsu_types::PrincipalId::new();
         // amy's own console: her statement there is a self-confirmation, and
         // she is its lineage root, so she may hand the ask on with --to.
         let context = crate::kj::test_helpers::register_root_context(&d);
-        direct.context_id = Some(context);
-        direct.reviewer_id = None;
+        direct.inv.context_id = Some(context);
+        direct.inv.reviewer_id = None;
         {
             let db = d.kernel_db.lock();
             db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("judge".into()), console_ctx: None, mcp_hub_ctx: None,
@@ -1786,7 +1782,7 @@ mod tests {
         run_gate(d.kernel(), &caller, cc_spec("kaijutsu-chan"), d.kernel.ledger_flows(), &crate::kj::gate_policy::no_config()).await;
         let request_id = pending_id(&d);
 
-        let answerer = caller.reviewer_id.expect("fixture assigns a reviewer");
+        let answerer = caller.inv.reviewer_id.expect("fixture assigns a reviewer");
         {
             let db = db.lock();
             approval_ledger::claim::claim(db.conn_for_ledger(), &request_id, answerer.as_bytes()).unwrap();
@@ -2353,7 +2349,7 @@ mod tests {
     async fn a_caller_with_no_context_id_cannot_record_an_ask() {
         let d = gate_dispatcher().await;
         let mut caller = test_caller();
-        caller.context_id = None;
+        caller.inv.context_id = None;
 
         let outcome = run_gate(
             d.kernel(),
@@ -2470,7 +2466,7 @@ mod tests {
     async fn a_caller_with_no_context_id_records_no_env() {
         let d = gate_dispatcher().await;
         let mut caller = test_caller();
-        caller.context_id = None;
+        caller.inv.context_id = None;
 
         let spec = crate::kj::shell_gate::build_shell_gate_spec("echo ${FOO}").unwrap();
         let outcome = run_gate(d.kernel(), &caller, spec, d.kernel.ledger_flows(), &crate::kj::gate_policy::no_config()).await;
@@ -2729,7 +2725,7 @@ mod tests {
     fn mcp_connection(d: &crate::kj::KjDispatcher, context: kaijutsu_types::ContextId) -> KjCaller {
         let caller = crate::kj::test_helpers::caller_with_context(context);
         d.kernel_db.lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("mcp".into()), console_ctx: None,
-            mcp_hub_ctx: None, principal_id: caller.actor_id, name: "claude".into(), created_at: 0,
+            mcp_hub_ctx: None, principal_id: caller.inv.actor_id, name: "claude".into(), created_at: 0,
             retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         caller
@@ -2818,9 +2814,9 @@ mod tests {
         drop(db);
         crate::kj::test_helpers::register_rooted_context(d, Some("lane"), kaijutsu_types::PrincipalId::new());
         let mut caller = crate::kj::test_helpers::caller_with_context(console);
-        caller.principal_id = amy;
-        caller.actor_id = amy;
-        caller.reviewer_id = Some(amy);
+        caller.inv.principal_id = amy;
+        caller.inv.actor_id = amy;
+        caller.inv.reviewer_id = Some(amy);
         (caller, con)
     }
 
@@ -2969,8 +2965,8 @@ mod tests {
         let (_amy, con) = always_ask_fixture(&d);
         let banto = d.kernel_db.lock().get_character_by_name("banto").unwrap().unwrap().principal_id;
         let mut model = caller_with_context(con);
-        model.principal_id = banto;
-        model.actor_id = banto;
+        model.inv.principal_id = banto;
+        model.inv.actor_id = banto;
         demote_until_archiving(&d, con);
         let allow = "[global]\nallow = [\"kj character set\", \"kj character retire\", \"kj context archive\", \
                      \"kj context demote\"]\n";
@@ -3047,7 +3043,7 @@ mod tests {
         let config = crate::kj::gate_policy::GateConfig::parse(config).expect("test config parses");
         let spec = crate::kj::shell_gate::build_shell_gate_spec(source).unwrap();
         let db = d.kernel_db.lock();
-        let performer = crate::kj::gate_policy::performer_of(&db, caller.context_id).unwrap();
+        let performer = crate::kj::gate_policy::performer_of(&db, caller.inv.context_id).unwrap();
         let layers = crate::kj::gate_policy::Layers { config: &config, performer: performer.as_ref() };
         let policy = crate::kj::gate_policy::evaluate(&db, &spec, crate::kj::gate_policy::RuleCaller::of(caller), layers).unwrap();
         let planned = kaish_kernel::ast::plan::plan_program(source).unwrap();

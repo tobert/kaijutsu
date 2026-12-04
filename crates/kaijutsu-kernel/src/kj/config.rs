@@ -603,7 +603,7 @@ mod tests {
         );
         assert!(d.kernel().editor_state(id).is_ok(), "the session survives");
 
-        d.kernel().editor_close(id, c.actor_id).await.unwrap();
+        d.kernel().editor_close(id, c.inv.actor_id).await.unwrap();
         let again = d.dispatch(&[s("config"), s("reset"), s("theme.toml")], &c).await;
         assert!(matches!(again, KjResult::Ok { .. }), "after the session closes: {again:?}");
     }

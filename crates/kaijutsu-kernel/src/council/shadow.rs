@@ -443,15 +443,8 @@ async fn run_create_lifecycle(kernel: &crate::Kernel, shadow: ContextId) {
         }
     };
     let caller = crate::kj::KjCaller {
-        principal_id: PrincipalId::system(),
-        actor_id: PrincipalId::system(),
-        reviewer_id: None,
-        context_id: Some(shadow),
-        session_id: kaijutsu_types::SessionId::new(),
-        confirmed: false,
-        rc_depth: 0,
         privileged: true,
-        cancel: tokio_util::sync::CancellationToken::new(),
+        ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(PrincipalId::system(), Some(shadow), kaijutsu_types::SessionId::new()))
     };
     let invocation = crate::rc::RcInvocation::new(crate::rc::VERB_CREATE, &admission, &caller.cancel);
     if let Err(error) = crate::rc::run(&dispatcher, invocation, &caller).await {

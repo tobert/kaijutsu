@@ -46,7 +46,7 @@ fn house(d: &KjDispatcher) -> House {
 }
 
 fn caller(actor: PrincipalId, context: ContextId) -> KjCaller {
-    KjCaller { principal_id: actor, actor_id: actor, reviewer_id: None, context_id: Some(context), ..test_caller() }
+    { let base = test_caller(); KjCaller { inv: crate::invocation::Invocation { principal_id: actor, actor_id: actor, reviewer_id: None, context_id: Some(context), ..base.inv.clone() }, ..base } }
 }
 
 fn data(result: &KjResult) -> serde_json::Value {
@@ -253,7 +253,7 @@ async fn context_move_refuses_the_rule_a_cycle_a_holderless_senpai_and_pending_a
         "{}", holderless.message()
     );
 
-    let gate_caller = KjCaller { reviewer_id: Some(h.banto), ..caller(h.coder, h.lane) };
+    let gate_caller = { let base = caller(h.coder, h.lane); KjCaller { inv: crate::invocation::Invocation { reviewer_id: Some(h.banto), ..base.inv.clone() }, ..base } };
     let spec = crate::kj::gate::GateSpec { publishes_pair: false, tool_call: None, origin: approval_ledger::types::Origin::Hook, instance: "test".into(), tool: "test".into(), hook_id: None, description: "pending".into(), authorized_label: "pending".into(), statements: vec![crate::kj::gate::GatedStatement { rendered: "pending".into(), statement_kind: "test".into(), vars: vec![], source_index: None }], exec_source: None, exec_stdin: None, planned: vec![] };
     let outcome = crate::kj::gate::run_gate(d.kernel(), &gate_caller, spec, d.kernel().ledger_flows(), &crate::kj::gate_policy::no_config()).await;
     assert!(outcome.ask.is_some());
@@ -557,7 +557,7 @@ async fn context_move_refuses_while_a_fork_of_the_context_has_a_pending_ask() {
     let h = house(&d);
     let fork = register_context(&d, Some("lane-fork"), Some(h.lane), h.amy);
     d.kernel_db().lock().copy_context_character(h.lane, fork).unwrap().expect("the lane has a context character");
-    let gate_caller = KjCaller { reviewer_id: Some(h.banto), ..caller(h.coder, fork) };
+    let gate_caller = { let base = caller(h.coder, fork); KjCaller { inv: crate::invocation::Invocation { reviewer_id: Some(h.banto), ..base.inv.clone() }, ..base } };
     let spec = crate::kj::gate::GateSpec { publishes_pair: false, tool_call: None, origin: approval_ledger::types::Origin::Hook, instance: "test".into(), tool: "test".into(), hook_id: None, description: "pending".into(), authorized_label: "pending".into(), statements: vec![crate::kj::gate::GatedStatement { rendered: "pending".into(), statement_kind: "test".into(), vars: vec![], source_index: None }], exec_source: None, exec_stdin: None, planned: vec![] };
     let outcome = crate::kj::gate::run_gate(d.kernel(), &gate_caller, spec, d.kernel().ledger_flows(), &crate::kj::gate_policy::no_config()).await;
     assert!(outcome.ask.is_some());
@@ -713,7 +713,7 @@ async fn an_empty_senpai_value_refuses_on_set_and_create() {
 async fn context_set_senpai_refuses_while_an_ask_is_claimed() {
     let d = test_dispatcher().await;
     let h = house(&d);
-    let gate_caller = KjCaller { reviewer_id: Some(h.banto), ..caller(h.coder, h.lane) };
+    let gate_caller = { let base = caller(h.coder, h.lane); KjCaller { inv: crate::invocation::Invocation { reviewer_id: Some(h.banto), ..base.inv.clone() }, ..base } };
     let spec = crate::kj::gate::GateSpec { publishes_pair: false, tool_call: None, origin: approval_ledger::types::Origin::Hook, instance: "test".into(), tool: "test".into(), hook_id: None, description: "pending".into(), authorized_label: "pending".into(), statements: vec![crate::kj::gate::GatedStatement { rendered: "pending".into(), statement_kind: "test".into(), vars: vec![], source_index: None }], exec_source: None, exec_stdin: None, planned: vec![] };
     let outcome = crate::kj::gate::run_gate(d.kernel(), &gate_caller, spec, d.kernel().ledger_flows(), &crate::kj::gate_policy::no_config()).await;
     let ask = outcome.ask.expect("the gate raised an ask");

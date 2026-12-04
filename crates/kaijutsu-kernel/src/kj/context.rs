@@ -545,8 +545,8 @@ impl KjDispatcher {
     /// shell built in `context` for `caller`. The error names the path.
     async fn check_cwd(&self, caller: &KjCaller, context: ContextId, cwd: &str) -> Result<(), String> {
         let identity = crate::runtime::context_shell::ShellIdentity {
-            requester: caller.principal_id, performer: caller.actor_id, reviewer: caller.reviewer_id,
-            context, session: caller.session_id,
+            requester: caller.inv.principal_id, performer: caller.inv.actor_id, reviewer: caller.inv.reviewer_id,
+            context, session: caller.inv.session_id,
         };
         crate::runtime::shell_state::check_shell_cwd(self, identity, std::path::Path::new(cwd)).await
     }
@@ -793,7 +793,7 @@ impl KjDispatcher {
             match listed {
                 Ok(contexts) => {
                     let bound = context_bindings(&db, contexts.iter());
-                    let text = format_context_table(&contexts, caller.context_id, &bound);
+                    let text = format_context_table(&contexts, caller.inv.context_id, &bound);
                     let ids = context_handles(contexts.iter());
                     KjResult::ok_with_data(text, ids)
                 }
@@ -803,7 +803,7 @@ impl KjDispatcher {
             match db.context_dag() {
                 Ok(dag) => {
                     let bound = context_bindings(&db, dag.iter().map(|(row, _)| row));
-                    let text = format_context_tree(&dag, caller.context_id, &bound);
+                    let text = format_context_tree(&dag, caller.inv.context_id, &bound);
                     let ids = context_handles(dag.iter().map(|(row, _)| row));
                     KjResult::ok_with_data(text, ids)
                 }
@@ -813,7 +813,7 @@ impl KjDispatcher {
             match db.list_active_contexts() {
                 Ok(contexts) => {
                     let bound = context_bindings(&db, contexts.iter());
-                    let text = format_context_table(&contexts, caller.context_id, &bound);
+                    let text = format_context_table(&contexts, caller.inv.context_id, &bound);
                     let ids = context_handles(contexts.iter());
                     KjResult::ok_with_data(text, ids)
                 }
@@ -1078,7 +1078,7 @@ impl KjDispatcher {
     }
 
     async fn context_current(&self, caller: &KjCaller) -> KjResult {
-        let Some(ctx_id) = caller.context_id else {
+        let Some(ctx_id) = caller.inv.context_id else {
             return KjResult::ok("No active context joined. Use 'kj context switch' to join one.");
         };
 
@@ -1106,7 +1106,7 @@ impl KjDispatcher {
 
         match resolved {
             Ok(target_id) => {
-                if Some(target_id) == caller.context_id {
+                if Some(target_id) == caller.inv.context_id {
                     return KjResult::ok("already in that context".to_string());
                 }
                 // Get label for display
@@ -1141,7 +1141,7 @@ impl KjDispatcher {
 
         // A new context answers to its creator's context, so only a live
         // character may create one.
-        match self.kernel_db().lock().get_character(caller.actor_id) {
+        match self.kernel_db().lock().get_character(caller.inv.actor_id) {
             Ok(Some(sheet)) if sheet.retired_at.is_none() => {}
             Ok(Some(sheet)) => return KjResult::Err(format!(
                 "kj context create: {} is retired and cannot create a context", sheet.name
@@ -1218,7 +1218,7 @@ impl KjDispatcher {
                     Ok(id) => (id, true),
                     Err(e) => return KjResult::Err(format!("kj context create: --senpai: {e}")),
                 },
-                None => match caller.context_id {
+                None => match caller.inv.context_id {
                     Some(id) => (id, false),
                     None => return KjResult::Err(
                         "kj context create: the new context's senpai is the context it is created from, \
@@ -1233,13 +1233,13 @@ impl KjDispatcher {
             // context's own rc lifecycle may start one under itself, as it
             // may archive its own kohai. Every other context, and any
             // explicit --senpai, follows the placing rule.
-            let in_rc_lifecycle = caller.privileged && caller.rc_depth > 0;
+            let in_rc_lifecycle = caller.privileged && caller.inv.rc_depth > 0;
             let exempt = !via_flag && (in_rc_lifecycle || match db.is_root_console(context) {
                 Ok(root_console) => root_console,
                 Err(e) => return KjResult::Err(format!("kj context create: {e}")),
             });
             if !exempt {
-                match db.may_place_under(context, caller.actor_id) {
+                match db.may_place_under(context, caller.inv.actor_id) {
                     Ok(Ok(_)) => {}
                     Ok(Err(refusal)) => return KjResult::Err(format!("kj context create: {refusal}")),
                     Err(e) => return KjResult::Err(format!("kj context create: {e}")),
@@ -1291,7 +1291,7 @@ impl KjDispatcher {
         let mut cwd_refused = None;
         if cwd_optional
             && let Some(cwd) = cfg.cwd_spec.clone()
-            && let Some(check_in) = parent_id.or(caller.context_id)
+            && let Some(check_in) = parent_id.or(caller.inv.context_id)
             && let Err(e) = self.check_cwd(caller, check_in, &cwd).await
         {
             cwd_refused = Some(format!("--cwd {e}"));
@@ -1301,7 +1301,7 @@ impl KjDispatcher {
         // Without `--cwd`, the new context starts in the caller's cwd, as
         // `kj fork` does. A cwd that no longer resolves refuses the create.
         if cfg.cwd_spec.is_none()
-            && let Some(current) = caller.context_id
+            && let Some(current) = caller.inv.context_id
         {
             let inherited = match crate::runtime::shell_state::read_context_cwd(&self.kernel_db().lock(), current) {
                 Ok(cwd) => cwd,
@@ -1321,7 +1321,7 @@ impl KjDispatcher {
 
         // Validate the rest before any mutation so a typo'd --env or --cwd
         // can't leave an orphan context behind.
-        let Some(cwd_check_context) = parent_id.or(caller.context_id) else {
+        let Some(cwd_check_context) = parent_id.or(caller.inv.context_id) else {
             return KjResult::Err("kj context create: no parent context".into());
         };
         if let Err(e) = self.resolve_context_config(&cfg, caller, cwd_check_context).await {
@@ -1353,7 +1353,7 @@ impl KjDispatcher {
                 system_prompt: None,
                 context_state: ContextState::Live,
                 created_at: kaijutsu_types::now_millis() as i64,
-                created_by: caller.principal_id,
+                created_by: caller.inv.principal_id,
                 forked_from: parent_id,
                 fork_kind: None,
                 archived_at: None,
@@ -1387,7 +1387,7 @@ impl KjDispatcher {
         // Register in DriftRouter
         {
             let mut drift = self.drift_router().write();
-            if let Err(e) = drift.register(new_id, Some(&label), parent_id, caller.principal_id) {
+            if let Err(e) = drift.register(new_id, Some(&label), parent_id, caller.inv.principal_id) {
                 return KjResult::Err(format!("kj context create: {e}"));
             }
         }
@@ -1596,13 +1596,13 @@ impl KjDispatcher {
         let new_id = ContextId::new();
         {
             let db = self.kernel_db().lock();
-            let default_ws = match db.get_or_create_default_workspace(caller.principal_id) {
+            let default_ws = match db.get_or_create_default_workspace(caller.inv.principal_id) {
                 Ok(id) => id,
                 Err(e) => return KjResult::Err(format!("kj context scratch: {e}")),
             };
             // Scratch answers to the root console above the context that
             // asked for it, else the only live root's.
-            let senpai = match db.default_console_for(caller.context_id) {
+            let senpai = match db.default_console_for(caller.inv.context_id) {
                 Ok(console) => console,
                 Err(e) => return KjResult::Err(format!("kj context scratch: {e}")),
             };
@@ -1612,7 +1612,7 @@ impl KjDispatcher {
                 system_prompt: None,
                 context_state: ContextState::Live,
                 created_at: kaijutsu_types::now_millis() as i64,
-                created_by: caller.principal_id,
+                created_by: caller.inv.principal_id,
                 forked_from: None,
                 fork_kind: None,
                 archived_at: None,
@@ -1632,7 +1632,7 @@ impl KjDispatcher {
         }
         {
             let mut drift = self.drift_router().write();
-            if let Err(e) = drift.register(new_id, Some(SCRATCH_LABEL), None, caller.principal_id) {
+            if let Err(e) = drift.register(new_id, Some(SCRATCH_LABEL), None, caller.inv.principal_id) {
                 return KjResult::Err(format!("kj context scratch: {e}"));
             }
         }
@@ -1650,7 +1650,7 @@ impl KjDispatcher {
         caller: &KjCaller,
         act: crate::kernel_db::GovernedAct,
     ) -> Result<crate::kernel_db::Authority, String> {
-        match self.kernel_db().lock().context_authority(target, caller.actor_id, act) {
+        match self.kernel_db().lock().context_authority(target, caller.inv.actor_id, act) {
             Ok(rule) => rule,
             Err(e) => Err(format!("could not check authority to {}: {e}", act.as_str())),
         }
@@ -1669,7 +1669,7 @@ impl KjDispatcher {
     ) -> Result<(), String> {
         let db = self.kernel_db().lock();
         let checked = (|| -> crate::kernel_db::KernelDbResult<Result<(), String>> {
-            let Some(seat) = caller.context_id else {
+            let Some(seat) = caller.inv.context_id else {
                 return Ok(Err(format!("an rc lifecycle with no context may not {}", act.as_str())));
             };
             // A context's performer may rotate it, and its lifecycle acts as
@@ -1738,7 +1738,7 @@ impl KjDispatcher {
             if let Err(refusal) = self.require_authority(target_id, caller, crate::kernel_db::GovernedAct::Egress) {
                 return KjResult::Err(format!("kj context set: {refusal}"));
             }
-            cfg.egress = Some(EgressAssignment { allow, deny, caller_actor: caller.actor_id });
+            cfg.egress = Some(EgressAssignment { allow, deny, caller_actor: caller.inv.actor_id });
         }
 
         match self.apply_context_config(target_id, &cfg).await {
@@ -1897,7 +1897,7 @@ impl KjDispatcher {
         match db.fork_lineage(target_id) {
             Ok(lineage) => {
                 let bound = context_bindings(&db, lineage.iter().map(|(row, _)| row));
-                let text = format_fork_lineage(&lineage, caller.context_id, &bound);
+                let text = format_fork_lineage(&lineage, caller.inv.context_id, &bound);
                 let handles = context_handles(lineage.iter().map(|(row, _)| row));
                 KjResult::ok_with_data(text, handles)
             }
@@ -1943,7 +1943,7 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj context archive: {e}")),
         };
         if !person && let Err(denied) = self.require_cap(caller, crate::mcp::Capability::Operator, "context") {
-            match self.kernel_db().lock().may_archive_direct_kohai(target_id, caller.context_id, caller.actor_id) {
+            match self.kernel_db().lock().may_archive_direct_kohai(target_id, caller.inv.context_id, caller.inv.actor_id) {
                 Ok(true) => {}
                 Ok(false) => return denied,
                 Err(e) => return KjResult::Err(format!("kj context archive: could not check the senpai edge: {e}")),
@@ -1955,7 +1955,7 @@ impl KjDispatcher {
         // Only the person whose console it is archives the console, while
         // that person is a live root; after that, any live person may. The
         // archive write checks it again and clears the pointer.
-        match self.kernel_db().lock().console_archive_refusal(target_id, caller.actor_id) {
+        match self.kernel_db().lock().console_archive_refusal(target_id, caller.inv.actor_id) {
             Ok(None) => {}
             Ok(Some(why)) => return KjResult::Err(format!("kj context archive: refused — {why}")),
             Err(e) => return KjResult::Err(format!("kj context archive: {e}")),
@@ -1964,7 +1964,7 @@ impl KjDispatcher {
         // its context's kohai) is checked with the seat — the context whose
         // lifecycle runs — as the actor, not whoever started the lifecycle:
         // the seat may archive only its own kohai.
-        let in_rc_lifecycle = caller.privileged && caller.rc_depth > 0;
+        let in_rc_lifecycle = caller.privileged && caller.inv.rc_depth > 0;
         let authority = if in_rc_lifecycle {
             self.require_lifecycle_authority(target_id, caller, crate::kernel_db::GovernedAct::Archive)
         } else {
@@ -1996,7 +1996,7 @@ impl KjDispatcher {
 
         let (archived, shadows) = {
             let db = self.kernel_db().lock();
-            match db.archive_with_shadows_by(target_id, Some(caller.actor_id)) {
+            match db.archive_with_shadows_by(target_id, Some(caller.inv.actor_id)) {
                 Ok(v) => {
                     let shadows: Vec<String> = v.shadows.iter().map(|id| {
                         let kind = db.get_context(*id).ok().flatten().and_then(|row| db.shadow_kind(&row).ok().flatten());
@@ -2257,7 +2257,7 @@ impl KjDispatcher {
                     source,
                     self.bound_model_name(source),
                     kaijutsu_types::DriftKind::Distill,
-                    Some(performer.unwrap_or(caller.actor_id)),
+                    Some(performer.unwrap_or(caller.inv.actor_id)),
                 )
                 .map_err(|e| format!("failed to insert the summary: {e}"))?;
             store.move_block(successor, &id, None).map_err(|e| format!("failed to order the summary: {e}"))?;
@@ -2338,10 +2338,10 @@ impl KjDispatcher {
         let placement = match (&character, &handoff_owner) {
             (Some(character), _) => {
                 // Check senpai-kohai authority, plus allow the context's own performer.
-                if character.principal_id != caller.actor_id {
+                if character.principal_id != caller.inv.actor_id {
                     // A rotation from an rc lifecycle is checked with the seat
                     // whose lifecycle runs as the actor, as archive is.
-                    let in_rc_lifecycle = caller.privileged && caller.rc_depth > 0;
+                    let in_rc_lifecycle = caller.privileged && caller.inv.rc_depth > 0;
                     let authority = if in_rc_lifecycle {
                         self.require_lifecycle_authority(predecessor.context_id, caller, crate::kernel_db::GovernedAct::Rotate)
                     } else {
@@ -2355,8 +2355,8 @@ impl KjDispatcher {
             }
             (None, Some(owner)) => {
                 // A fresh handoff log: its character, or a live root character, may start one.
-                if owner.principal_id != caller.actor_id {
-                    let root = self.kernel_db().lock().get_character(caller.actor_id);
+                if owner.principal_id != caller.inv.actor_id {
+                    let root = self.kernel_db().lock().get_character(caller.inv.actor_id);
                     match root {
                         Ok(Some(sheet)) if sheet.root && sheet.retired_at.is_none() => {}
                         Ok(_) => return KjResult::Err(format!(
@@ -2453,7 +2453,7 @@ impl KjDispatcher {
             label: None,
             context_state: ContextState::Live,
             created_at: kaijutsu_types::now_millis() as i64,
-            created_by: caller.principal_id,
+            created_by: caller.inv.principal_id,
             fork_kind: None,
             archived_at: None,
             concluded_at: None,
@@ -2505,7 +2505,7 @@ impl KjDispatcher {
         let mut attempt = RotationAttempt::new(self, predecessor.context_id, successor_id);
         {
             let mut drift = self.drift_router().write();
-            if let Err(e) = drift.register(successor_id, None, parent, caller.principal_id) {
+            if let Err(e) = drift.register(successor_id, None, parent, caller.inv.principal_id) {
                 drop(drift);
                 let fate = attempt.abandon();
                 return KjResult::Err(format!("kj context rotate: {e}; {fate}{name} stays live"));
@@ -2561,7 +2561,7 @@ impl KjDispatcher {
             ));
         }
         if let Some(brief) = handoff
-            && let Err(e) = self.note_handoff(predecessor.context_id, successor_id, brief, &name, caller.actor_id)
+            && let Err(e) = self.note_handoff(predecessor.context_id, successor_id, brief, &name, caller.inv.actor_id)
         {
             let fate = attempt.abandon();
             return KjResult::Err(format!(
@@ -2826,7 +2826,7 @@ impl KjDispatcher {
         caller: &KjCaller,
         reservation: crate::runtime::turn_state::RotationReservation,
     ) -> crate::runtime::turn_state::SignoffAsk {
-        if caller.context_id != Some(predecessor.context_id) {
+        if caller.inv.context_id != Some(predecessor.context_id) {
             return crate::runtime::turn_state::SignoffAsk::Idle(reservation);
         }
         self.kernel().turns().begin_rotation_signoff(
@@ -2837,10 +2837,10 @@ impl KjDispatcher {
                 successor,
                 label: predecessor.label.clone(),
                 name: name.to_string(),
-                principal: caller.principal_id,
-                actor: caller.actor_id,
-                reviewer: caller.reviewer_id,
-                session: caller.session_id,
+                principal: caller.inv.principal_id,
+                actor: caller.inv.actor_id,
+                reviewer: caller.inv.reviewer_id,
+                session: caller.inv.session_id,
             },
         )
     }
@@ -2934,17 +2934,9 @@ impl KjDispatcher {
         let PendingRotation {
             predecessor, successor, label, name, principal, actor, reviewer, session,
         } = rotation;
-        let caller = KjCaller {
-            principal_id: principal,
-            actor_id: actor,
-            reviewer_id: reviewer,
-            context_id: Some(predecessor),
-            session_id: session,
-            confirmed: false,
-            rc_depth: 0,
-            privileged: false,
-            cancel: tokio_util::sync::CancellationToken::new(),
-        };
+        let caller = KjCaller::new(
+            crate::invocation::Invocation::new(principal, Some(predecessor), session).with_actor(actor, reviewer),
+        );
         let settled = self.settle_rotation_steps(&caller, predecessor, successor, label.as_deref(), &name).await;
         match settled {
             Ok(message) => {
@@ -3071,7 +3063,7 @@ impl KjDispatcher {
     /// Whether the caller's actor is a live root character: a person's
     /// hands, which carry root privilege into any context.
     fn caller_is_live_root(&self, caller: &KjCaller) -> Result<bool, String> {
-        let sheet = self.kernel_db().lock().get_character(caller.actor_id)
+        let sheet = self.kernel_db().lock().get_character(caller.inv.actor_id)
             .map_err(|e| format!("could not read the caller's character sheet: {e}"))?;
         Ok(sheet.is_some_and(|sheet| sheet.root && sheet.retired_at.is_none()))
     }
@@ -3084,7 +3076,7 @@ impl KjDispatcher {
     /// - Other seats need Operator and cannot act on root consoles, the console, or their own contexts.
     /// Note: `who_answers_for` below builds the refusal suffix naming the senpai holder / lineage root.
     fn who_answers_for(&self, caller: &KjCaller) -> String {
-        let Some(here) = caller.context_id else { return String::new() };
+        let Some(here) = caller.inv.context_id else { return String::new() };
         let db = self.kernel_db().lock();
         let holder = db.senpai_holder(here).ok().flatten().map(|(_, performer)| performer);
         let root = db.lineage_root(here).ok();
@@ -3108,7 +3100,7 @@ impl KjDispatcher {
                     Some(owner) => Some((owner, db.name_for(owner), db.is_live_person(owner)?)),
                     None => None,
                 };
-                let in_console = match caller.context_id {
+                let in_console = match caller.inv.context_id {
                     Some(context) => db.is_console(context)?,
                     None => false,
                 };
@@ -3136,7 +3128,7 @@ impl KjDispatcher {
             if let Some(what) = &what {
                 return refuse(format!("{what}, and only the console or a person may {verb} it"));
             }
-            if caller.context_id == Some(target_id) || row.performer == Some(caller.actor_id) {
+            if caller.inv.context_id == Some(target_id) || row.performer == Some(caller.inv.actor_id) {
                 return refuse(format!(
                     "{name} is this context or one its performer plays, and no performer may {verb} its own context. \
                      To have it done, ask the console, for example: kj drift push console \"please {verb} {name}\""
@@ -3160,7 +3152,7 @@ impl KjDispatcher {
         }
         if verb != "promote" {
             match &console_owner {
-                Some((owner, owner_name, true)) if caller.actor_id != *owner => {
+                Some((owner, owner_name, true)) if caller.inv.actor_id != *owner => {
                     return refuse(format!("{name} is {owner_name}'s console, and only {owner_name} may {verb} it"));
                 }
                 Some((_, owner_name, false)) if !human => {
@@ -3341,7 +3333,7 @@ impl KjDispatcher {
                     Err(e) => return KjResult::Err(format!("kj context demote: {e}")),
                 }
             }
-            match db.demote_context_with_shadows(target_id, archiving, Some(caller.actor_id)) {
+            match db.demote_context_with_shadows(target_id, archiving, Some(caller.inv.actor_id)) {
                 Ok(v) => v,
                 Err(e) => return KjResult::Err(format!("kj context demote: {e}")),
             }
@@ -3848,8 +3840,8 @@ fn set_senpai(
     }
     let senpai_row = db.get_context(senpai).map_err(|e| e.to_string())?
         .ok_or_else(|| format!("senpai {} has no row", senpai.short()))?;
-    db.context_authority(target, caller.actor_id, GovernedAct::Move).map_err(|e| e.to_string())??;
-    db.may_place_under(senpai, caller.actor_id).map_err(|e| e.to_string())??;
+    db.context_authority(target, caller.inv.actor_id, GovernedAct::Move).map_err(|e| e.to_string())??;
+    db.may_place_under(senpai, caller.inv.actor_id).map_err(|e| e.to_string())??;
     if senpai_row.is_archived() {
         return Err(format!(
             "{} is archived; a context answers to a live senpai, or `kj context promote` it first",
@@ -4335,17 +4327,7 @@ mod tests {
                 [amy.as_bytes().as_slice()],
             ).unwrap();
         }
-        let lead_caller = crate::kj::KjCaller {
-            principal_id: lead,
-            actor_id: lead,
-            reviewer_id: None,
-            context_id: Some(context),
-            session_id: kaijutsu_types::SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
-            privileged: false,
-            cancel: tokio_util::sync::CancellationToken::new(),
-        };
+        let lead_caller = crate::kj::KjCaller::new(crate::invocation::Invocation::new(lead, Some(context), kaijutsu_types::SessionId::new()));
         let assign = d.dispatch(&[s("context"), s("set"), s("."), s("--egress-allow"), s("crates.io")], &lead_caller).await;
         assert!(assign.is_ok(), "{}", assign.message());
         assert_eq!(d.kernel_db().lock().list_context_egress(context).unwrap(), vec!["crates.io".to_string()]);
@@ -4400,7 +4382,7 @@ mod tests {
             db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: retired, name: "retired".into(), created_at: 0, retired_at: Some(1), handoff_ctx: None, root_ctx: None, root: false }).unwrap();
             db.assign_test_review(context, Some(owner), Some(retired)).unwrap();
         }
-        let caller = crate::kj::KjCaller { principal_id: owner, actor_id: owner, reviewer_id: None, context_id: Some(context), session_id: kaijutsu_types::SessionId::new(), confirmed: false, rc_depth: 0, privileged: false, cancel: tokio_util::sync::CancellationToken::new() };
+        let caller = crate::kj::KjCaller::new(crate::invocation::Invocation::new(owner, Some(context), kaijutsu_types::SessionId::new()));
         let result = d.dispatch(&[s("context"), s("info"), s(".")], &caller).await;
         assert!(result.is_ok(), "{}", result.message());
         assert!(result.message().contains("Reviewer error:"));
@@ -4417,15 +4399,8 @@ mod tests {
         let d = test_dispatcher().await;
         let amy_id = test_reviewer_principal();
         let amy = crate::kj::KjCaller {
-            principal_id: amy_id,
-            actor_id: amy_id,
-            reviewer_id: None,
-            context_id: None,
-            session_id: kaijutsu_types::SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
             privileged: true,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(amy_id, None, kaijutsu_types::SessionId::new()))
         };
         let coder = PrincipalId::new();
         let lead = PrincipalId::new();
@@ -4435,7 +4410,7 @@ mod tests {
             }).unwrap();
         }
         let context = crate::kj::test_helpers::register_rooted_context(&d, Some("egress-authority"), coder);
-        let amy = crate::kj::KjCaller { context_id: Some(context), ..amy };
+        let amy = crate::kj::KjCaller { inv: crate::invocation::Invocation { context_id: Some(context), ..amy.inv.clone() }, ..amy };
         d.kernel_db().lock().assign_test_review(context, Some(coder), Some(lead)).unwrap();
 
         // The played-by character cannot widen its own egress list.
@@ -4472,9 +4447,8 @@ mod tests {
         let context = crate::kj::test_helpers::register_rooted_context(&d, Some("egress-directed"), amy_id);
         d.kernel_db().lock().assign_test_review(context, None, Some(director)).unwrap();
         let director_caller = crate::kj::KjCaller {
-            principal_id: director, actor_id: director, reviewer_id: None, context_id: Some(context),
-            session_id: kaijutsu_types::SessionId::new(), confirmed: false, rc_depth: 0, privileged: true,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            privileged: true,
+            ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(director, Some(context), kaijutsu_types::SessionId::new()))
         };
         let result = d.dispatch(&[s("context"), s("set"), s("."), s("--egress-allow"), s("crates.io")], &director_caller).await;
         assert!(result.is_ok(), "{}", result.message());
@@ -4651,9 +4625,8 @@ mod tests {
             db.update_performer(other, Some(sibling)).unwrap();
         }
         let caller = move |actor| crate::kj::KjCaller {
-            principal_id: actor, actor_id: actor, reviewer_id: None, context_id: Some(lane),
-            session_id: kaijutsu_types::SessionId::new(), confirmed: false, rc_depth: 0, privileged: true,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            privileged: true,
+            ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(actor, Some(lane), kaijutsu_types::SessionId::new()))
         };
         (lane, [amy, banto, coder, sibling], caller)
     }
@@ -4833,7 +4806,7 @@ mod tests {
         let d = test_dispatcher().await;
         let principal = PrincipalId::new();
         register_context(&d, Some("only-parent"), None, principal);
-        let caller = crate::kj::KjCaller { context_id: None, ..test_caller() };
+        let caller = { let base = test_caller(); crate::kj::KjCaller { inv: crate::invocation::Invocation { context_id: None, ..base.inv.clone() }, ..base } };
         crate::kj::test_helpers::give_character(&d, &caller);
         let result = d.dispatch(&[s("context"), s("create"), s("kohai-tester"), s("--name"), s("stray"), s("--parent"), s("only-parent")], &caller).await;
         assert!(!result.is_ok(), "{}", result.message());
@@ -4847,10 +4820,7 @@ mod tests {
     #[tokio::test]
     async fn context_create_refuses_with_no_context_and_no_parent() {
         let d = test_dispatcher().await;
-        let caller = crate::kj::KjCaller {
-            context_id: None,
-            ..test_caller()
-        };
+        let caller = { let base = test_caller(); crate::kj::KjCaller { inv: crate::invocation::Invocation { context_id: None, ..base.inv.clone() }, ..base } };
         crate::kj::test_helpers::give_character(&d, &caller);
 
         let result = d
@@ -4874,10 +4844,7 @@ mod tests {
     #[tokio::test]
     async fn context_create_refuses_with_empty_parent_and_no_current_context() {
         let d = test_dispatcher().await;
-        let caller = crate::kj::KjCaller {
-            context_id: None,
-            ..test_caller()
-        };
+        let caller = { let base = test_caller(); crate::kj::KjCaller { inv: crate::invocation::Invocation { context_id: None, ..base.inv.clone() }, ..base } };
 
         let result = d
             .dispatch(
@@ -4976,9 +4943,8 @@ mod tests {
         }).unwrap();
         let context = crate::kj::test_helpers::register_rooted_context(&d, Some("routed"), amy);
         let caller = |actor| crate::kj::KjCaller {
-            principal_id: actor, actor_id: actor, reviewer_id: None, context_id: Some(context),
-            session_id: kaijutsu_types::SessionId::new(), confirmed: false, rc_depth: 0, privileged: true,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            privileged: true,
+            ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(actor, Some(context), kaijutsu_types::SessionId::new()))
         };
         let allow = [s("context"), s("set"), s("."), s("--egress-allow"), s("crates.io")];
         let refused = d.dispatch(&allow, &caller(bob)).await;
@@ -5004,9 +4970,8 @@ mod tests {
         d.kernel_db().lock().update_character_root(sovereign, true).unwrap();
         let context = crate::kj::test_helpers::register_rooted_context(&d, Some("banto-directed-2"), banto);
         let banto_caller = crate::kj::KjCaller {
-            principal_id: banto, actor_id: banto, reviewer_id: None, context_id: Some(context),
-            session_id: kaijutsu_types::SessionId::new(), confirmed: false, rc_depth: 0, privileged: true,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            privileged: true,
+            ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(banto, Some(context), kaijutsu_types::SessionId::new()))
         };
         let refused = d.dispatch(&[s("context"), s("create"), s("sovereign"), s("--name"), s("sovereign-lane")], &banto_caller).await;
         assert!(refused.is_ok(), "a root can be assigned: {}", refused.message());
@@ -5032,9 +4997,8 @@ mod tests {
         let context = register_context(&d, Some("owner-root"), None, amy);
         d.kernel_db().lock().update_performer(context, Some(amy)).unwrap();
         let caller = crate::kj::KjCaller {
-            principal_id: amy, actor_id: amy, reviewer_id: None, context_id: Some(context),
-            session_id: kaijutsu_types::SessionId::new(), confirmed: false, rc_depth: 0, privileged: true,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            privileged: true,
+            ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(amy, Some(context), kaijutsu_types::SessionId::new()))
         };
         let created = d.dispatch(&[s("context"), s("create"), s("owner"), s("--name"), s("owner-lane")], &caller).await;
         assert!(created.is_ok(), "a person performs a context under their root console: {}", created.message());
@@ -5058,9 +5022,8 @@ mod tests {
         let context = register_context(&d, Some("owner-root"), None, amy);
         d.kernel_db().lock().update_performer(context, Some(amy)).unwrap();
         let caller = crate::kj::KjCaller {
-            principal_id: amy, actor_id: amy, reviewer_id: None, context_id: Some(context),
-            session_id: kaijutsu_types::SessionId::new(), confirmed: false, rc_depth: 0, privileged: true,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            privileged: true,
+            ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(amy, Some(context), kaijutsu_types::SessionId::new()))
         };
         let created = d.dispatch(
             &[s("context"), s("create"), s("owner"), s("--name"), s("owner-root-shell")],
@@ -5114,9 +5077,8 @@ mod tests {
         let amy_id = test_reviewer_principal();
         let context = crate::kj::test_helpers::register_rooted_context(&d, Some("egress-info"), amy_id);
         let caller = crate::kj::KjCaller {
-            principal_id: amy_id, actor_id: amy_id, reviewer_id: None, context_id: Some(context),
-            session_id: kaijutsu_types::SessionId::new(), confirmed: false, rc_depth: 0, privileged: true,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            privileged: true,
+            ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(amy_id, Some(context), kaijutsu_types::SessionId::new()))
         };
 
         let result = d.dispatch(&[s("context"), s("info")], &caller).await;
@@ -5189,9 +5151,8 @@ mod tests {
 
     fn rotation_caller(context: ContextId, actor: PrincipalId) -> crate::kj::KjCaller {
         crate::kj::KjCaller {
-            principal_id: actor, actor_id: actor, reviewer_id: None, context_id: Some(context),
-            session_id: kaijutsu_types::SessionId::new(), confirmed: false, rc_depth: 0, privileged: true,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            privileged: true,
+            ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(actor, Some(context), kaijutsu_types::SessionId::new()))
         }
     }
 
@@ -6106,8 +6067,9 @@ mod tests {
     async fn a_lifecycle_rotates_its_own_context_and_no_other_body() {
         let f = rotation_fixture().await;
         let system = PrincipalId::system();
-        let lifecycle_of = |seat: ContextId| crate::kj::KjCaller {
-            rc_depth: 1, ..rotation_caller(seat, system)
+        let lifecycle_of = |seat: ContextId| {
+            let base = rotation_caller(seat, system);
+            crate::kj::KjCaller { inv: crate::invocation::Invocation { rc_depth: 1, ..base.inv.clone() }, ..base }
         };
 
         // Another seat's lifecycle may not rotate banto.
@@ -6748,7 +6710,7 @@ mod tests {
         let d = std::sync::Arc::new(test_dispatcher_rc().await);
         d.set_self_arc();
         let mut caller = test_caller();
-        caller.context_id = None;
+        caller.inv.context_id = None;
         let actor = PrincipalId::new();
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("banto".into()), console_ctx: None, mcp_hub_ctx: None,
             principal_id: actor,
@@ -6758,13 +6720,13 @@ mod tests {
             handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: caller.principal_id, name: s("amy"), created_at: 1,
+            principal_id: caller.inv.principal_id, name: s("amy"), created_at: 1,
             retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
-        let parent = register_context(&d, Some("parent-operator"), None, caller.principal_id);
-        d.kernel_db().lock().update_performer(parent, Some(caller.principal_id)).unwrap();
+        let parent = register_context(&d, Some("parent-operator"), None, caller.inv.principal_id);
+        d.kernel_db().lock().update_performer(parent, Some(caller.inv.principal_id)).unwrap();
         d.kernel_db().lock().seed_test_root_console().unwrap();
-        caller.context_id = Some(parent);
+        caller.inv.context_id = Some(parent);
         let note = d.dispatch(
             &[s("handoff"), s("note"), s("--for"), s("banto"), s("remember-the-operator-task")],
             &caller,
@@ -6774,8 +6736,8 @@ mod tests {
             &d,
             "create-operator",
             crate::runtime::context_shell::ShellIdentity {
-                requester: caller.principal_id, performer: caller.principal_id, reviewer: None,
-                context: parent, session: caller.session_id,
+                requester: caller.inv.principal_id, performer: caller.inv.principal_id, reviewer: None,
+                context: parent, session: caller.inv.session_id,
             },
             crate::runtime::context_shell::ShellPolicy::Rc(crate::rc::RcAuthority::for_test()), crate::runtime::context_shell::ShellCwd::Context,
             None,
@@ -6790,7 +6752,7 @@ mod tests {
             let db = d.kernel_db().lock();
             let id = db.resolve_context("operator").unwrap();
             let row = db.get_context(id).unwrap().unwrap();
-            assert_eq!(row.created_by, caller.principal_id);
+            assert_eq!(row.created_by, caller.inv.principal_id);
             assert_eq!(row.performer, Some(actor));
             id
         };
@@ -6805,7 +6767,7 @@ mod tests {
         assert!(blocks.iter().any(|b| b.kind == kaijutsu_types::BlockKind::Notification
             && b.content.contains("remember-the-operator-task")), "handoff must be a notification");
         assert!(blocks.iter().filter(|b| b.role == kaijutsu_types::Role::System)
-            .all(|b| b.id.principal_id == caller.principal_id), "rc authorship stays with requester");
+            .all(|b| b.id.principal_id == caller.inv.principal_id), "rc authorship stays with requester");
 
         let mut confirmed = caller.clone();
         confirmed.confirmed = true;
@@ -6837,12 +6799,12 @@ mod tests {
         d.set_self_arc();
         let mut caller = test_caller();
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: caller.principal_id, name: s("amy"), created_at: 1,
+            principal_id: caller.inv.principal_id, name: s("amy"), created_at: 1,
             retired_at: None, handoff_ctx: None, root_ctx: None, root: true,
         }).unwrap();
-        let root = register_context(&d, Some("amy"), None, caller.principal_id);
-        d.kernel_db().lock().assign_test_review(root, Some(caller.principal_id), None).unwrap();
-        caller.context_id = Some(root);
+        let root = register_context(&d, Some("amy"), None, caller.inv.principal_id);
+        d.kernel_db().lock().assign_test_review(root, Some(caller.inv.principal_id), None).unwrap();
+        caller.inv.context_id = Some(root);
         for (index, name) in ["two words", "O'Brien", "null", "$literal", "1.0"].into_iter().enumerate() {
             let actor = PrincipalId::new();
             d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("banto".into()), console_ctx: None, mcp_hub_ctx: None,
@@ -6869,8 +6831,8 @@ mod tests {
                 &d,
                 "handoff-advice",
                 crate::runtime::context_shell::ShellIdentity {
-                    requester: caller.principal_id, performer: caller.principal_id, reviewer: None,
-                    context: id, session: caller.session_id,
+                    requester: caller.inv.principal_id, performer: caller.inv.principal_id, reviewer: None,
+                    context: id, session: caller.inv.session_id,
                 },
                 crate::runtime::context_shell::ShellPolicy::Rc(crate::rc::RcAuthority::for_test()), crate::runtime::context_shell::ShellCwd::Context,
                 None,
@@ -6934,7 +6896,7 @@ mod tests {
         // A senpai must be held by someone; amy performs the parent.
         d.kernel_db().lock().update_performer(parent, Some(amy)).unwrap();
         let mut caller = test_caller();
-        caller.context_id = Some(parent);
+        caller.inv.context_id = Some(parent);
         let characterless = d.dispatch(&[s("context"), s("create"), s("coder"), s("--name"), s("ghost-lane")], &caller).await;
         assert!(!characterless.is_ok(), "{}", characterless.message());
         assert!(characterless.message().contains("character sheet"), "{}", characterless.message());
@@ -7068,7 +7030,7 @@ mod tests {
         let d = test_dispatcher().await;
         let root = register_root_context(&d);
         let amy = d.kernel_db().lock().context_character(root).unwrap().unwrap().principal_id;
-        let caller = crate::kj::KjCaller { principal_id: amy, actor_id: amy, context_id: Some(root), confirmed: true, ..test_caller() };
+        let caller = { let base = test_caller(); crate::kj::KjCaller { confirmed: true, inv: crate::invocation::Invocation { principal_id: amy, actor_id: amy, context_id: Some(root), ..base.inv.clone() }, ..base } };
         let refused = d.dispatch(&[s("context"), s("archive"), root.to_hex()], &caller).await;
         assert!(!refused.is_ok(), "a root console was archived");
         assert!(refused.message().contains("root console") && refused.message().contains("kj context rotate"), "{}", refused.message());
@@ -7143,7 +7105,7 @@ mod tests {
         let seat = register_context(&d, Some("owner-seat"), Some(root), test_reviewer_principal());
         d.kernel_db().lock().update_performer(seat, Some(owner)).unwrap();
         d.kernel_db().lock().set_context_senpai(seat, Some(root)).unwrap();
-        let visiting = crate::kj::KjCaller { principal_id: visitor, actor_id: visitor, context_id: Some(seat), privileged: true, ..test_caller() };
+        let visiting = { let base = test_caller(); crate::kj::KjCaller { privileged: true, inv: crate::invocation::Invocation { principal_id: visitor, actor_id: visitor, context_id: Some(seat), ..base.inv.clone() }, ..base } };
         let refused = d.dispatch(&[s("context"), s("create"), s("performer-x"), s("--name"), s("visited")], &visiting).await;
         assert!(!refused.is_ok(), "a visitor placed a kohai under the owner's context");
         assert!(d.kernel_db().lock().find_context_by_label("visited").unwrap().is_none(), "nothing was written");
@@ -7939,11 +7901,7 @@ mod tests {
     }
 
     fn placement_caller(context: ContextId, actor: PrincipalId) -> crate::kj::KjCaller {
-        crate::kj::KjCaller {
-            principal_id: PrincipalId::new(), actor_id: actor, reviewer_id: None, context_id: Some(context),
-            session_id: kaijutsu_types::SessionId::new(), confirmed: false, rc_depth: 0, privileged: false,
-            cancel: tokio_util::sync::CancellationToken::new(),
-        }
+        crate::kj::KjCaller::new(crate::invocation::Invocation::new(PrincipalId::new(), Some(context), kaijutsu_types::SessionId::new()).with_actor(actor, None))
     }
 
     fn placement_row(f: &PlacementFixture, context: ContextId) -> crate::kernel_db::ContextRow {
@@ -8153,8 +8111,8 @@ mod tests {
         for (target, id, caller) in [
             ("judge-lane", shadow, senpai.clone()),
             ("provenance-only", fork, senpai.clone()),
-            ("lane", f.lane, crate::kj::KjCaller { actor_id: f.coder, ..senpai.clone() }),
-            ("lane", f.lane, crate::kj::KjCaller { context_id: Some(f.elsewhere), ..senpai.clone() }),
+            ("lane", f.lane, crate::kj::KjCaller { inv: crate::invocation::Invocation { actor_id: f.coder, ..senpai.inv.clone() }, ..senpai.clone() }),
+            ("lane", f.lane, crate::kj::KjCaller { inv: crate::invocation::Invocation { context_id: Some(f.elsewhere), ..senpai.inv.clone() }, ..senpai.clone() }),
         ] {
             let refused = f.d.dispatch(&archive(target), &caller).await;
             assert!(!refused.is_ok() && refused.message().contains("'operator'"), "{target}: {refused:?}");
@@ -8297,7 +8255,7 @@ mod tests {
         let hub = f.d.ensure_mcp_hub(f.amy).unwrap();
         // Only a live person retires a person.
         let mut retire = test_caller();
-        retire.actor_id = f.bob;
+        retire.inv.actor_id = f.bob;
         retire.confirmed = true;
         let retired = f.d.dispatch(&[s("character"), s("retire"), s("placement-amy")], &retire).await;
         assert!(retired.is_ok(), "{}", retired.message());
@@ -10007,11 +9965,7 @@ mod tests {
         )
         .await;
 
-        let solo_call = crate::kj::KjCaller {
-            principal_id: solo, actor_id: solo, reviewer_id: None, context_id: Some(root),
-            session_id: kaijutsu_types::SessionId::new(), confirmed: false, rc_depth: 0, privileged: false,
-            cancel: tokio_util::sync::CancellationToken::new(),
-        };
+        let solo_call = crate::kj::KjCaller::new(crate::invocation::Invocation::new(solo, Some(root), kaijutsu_types::SessionId::new()));
         let created = d
             .dispatch(&[s("context"), s("create"), s("kohai"), s("--name"), s("bench")], &solo_call)
             .await;
@@ -10203,13 +10157,13 @@ mod tests {
         let parent = register_context(&d, Some("senpai-seat"), None, principal);
         let create_caller = caller_with_context(parent);
         let banto = PrincipalId::new();
-        for (principal_id, name, dir) in [(create_caller.actor_id, "sensei", "kohai"), (banto, "banto", "banto")] {
+        for (principal_id, name, dir) in [(create_caller.inv.actor_id, "sensei", "kohai"), (banto, "banto", "banto")] {
             d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(dir.into()), console_ctx: None, mcp_hub_ctx: None,
                 principal_id, name: s(name), created_at: 0,
                 retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
         }
-        d.kernel_db().lock().update_performer(parent, Some(create_caller.actor_id)).unwrap();
+        d.kernel_db().lock().update_performer(parent, Some(create_caller.inv.actor_id)).unwrap();
         let create = d
             .dispatch(&[s("context"), s("create"), s("banto"), s("--name"), s("banto-seat")], &create_caller)
             .await;
@@ -10265,10 +10219,10 @@ mod tests {
         let create_caller = caller_with_context(parent);
 
         d.kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: create_caller.actor_id, name: s("amy"), created_at: 0,
+            principal_id: create_caller.inv.actor_id, name: s("amy"), created_at: 0,
             retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
-        d.kernel_db().lock().assign_stand_in_character(parent, create_caller.actor_id).unwrap();
+        d.kernel_db().lock().assign_stand_in_character(parent, create_caller.inv.actor_id).unwrap();
 
         let create = d
             .dispatch(

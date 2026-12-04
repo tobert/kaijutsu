@@ -1339,7 +1339,7 @@ impl KjDispatcher {
         // (docs/approval-identity.md, "Three identities").
         if let Err(e) =
             self.blocks
-                .append_text_as(ctx_id, &block_id, text, Some(caller.actor_id))
+                .append_text_as(ctx_id, &block_id, text, Some(caller.inv.actor_id))
         {
             return KjResult::Err(format!("kj block append: {e}"));
         }
@@ -1506,7 +1506,7 @@ impl KjDispatcher {
             pos,
             &insert_text,
             delete_len,
-            Some(caller.actor_id),
+            Some(caller.inv.actor_id),
         ) {
             return KjResult::Err(format!("kj block edit: {e}"));
         }
@@ -1767,7 +1767,7 @@ impl KjDispatcher {
             content_str,
             Status::Done,
             declared_content_type,
-            Some(caller.actor_id),
+            Some(caller.inv.actor_id),
             turn_scoped,
         ) {
             Ok(id) => id,
@@ -3469,7 +3469,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
 
         let result = d
             .dispatch(
@@ -3518,7 +3518,7 @@ mod tests {
         let performer = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), requester);
         let c = caller_with_context(ctx).with_actor(performer, None);
-        assert_ne!(c.principal_id, c.actor_id, "test needs a distinct requester/performer");
+        assert_ne!(c.inv.principal_id, c.inv.actor_id, "test needs a distinct requester/performer");
 
         let result = d
             .dispatch(
@@ -3605,7 +3605,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
 
         let result = d
             .dispatch(
@@ -3633,7 +3633,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
 
         let result = d
             .dispatch(
@@ -3699,7 +3699,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
 
         // First block as the parent.
         let parent_id = insert_text_block(&d, ctx, "root");
@@ -4264,7 +4264,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
         let bid = insert_text_block(&d, ctx, "first\nthird");
 
         let result = d
@@ -4300,7 +4300,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
         // 4 lines so we have something to drop.
         let bid = insert_text_block(&d, ctx, "a\nb\nc\nd");
 
@@ -4337,7 +4337,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
         let bid = insert_text_block(&d, ctx, "untouched");
 
         let result = d
@@ -4373,7 +4373,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
         let bid = insert_text_block(&d, ctx, "alpha\nbeta\ngamma");
 
         // Replace line 2..=2 (1-indexed inclusive) with "BETA"
@@ -4421,7 +4421,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
         // Line 0 is 10 chars but 16 bytes — a byte offset for line 1 (16)
         // happens to equal the whole content's CHAR length (16), so the buggy
         // path passes the bounds check and appends at the END instead of
@@ -4465,7 +4465,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
         // Line 0 is 6 chars but 18 bytes; whole content is 8 chars, 20 bytes.
         // The buggy byte offset for line 1 (19) exceeds the CHAR length (8) —
         // a spurious PositionOutOfBounds on a perfectly valid edit.
@@ -4507,7 +4507,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
         // Content is 24 chars; the buggy byte range for line 1 is 16..26 —
         // 26 > 24 trips PositionOutOfBounds on a valid delete.
         let bid = insert_text_block(&d, ctx, "改善 → done\nDELETE ME\nkeep");
@@ -4548,7 +4548,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
         // Line 0 is 11 chars / 15 bytes. The buggy byte range for line 1 is
         // 15..19; char length is 19, so bounds PASS and chars 15..19 — which
         // are "tail", NOT "old\n" — get deleted. Silent wrong-splice.
@@ -4596,7 +4596,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
         let bid = insert_text_block(&d, ctx, "改善 ✅\nstale\nkeep");
 
         let result = d
@@ -4635,7 +4635,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
         let bid = insert_text_block(&d, ctx, "old\nstale\nkeep");
 
         // --expected matches the current text in the range → swap proceeds.
@@ -4675,7 +4675,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
         let bid = insert_text_block(&d, ctx, "actual content");
 
         let result = d
@@ -4720,7 +4720,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
         // 3 lines → append position is line=4 (`line_count + 1`).
         let bid = insert_text_block(&d, ctx, "a\nb\nc");
 
@@ -4757,7 +4757,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
         let bid = insert_text_block(&d, ctx, "one\ntwo");
 
         // Block has 2 lines (max addressable insert line = 2). Line 99 is past that.
@@ -4787,7 +4787,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
         let bid = insert_text_block(&d, ctx, "hello");
 
         let result = d
@@ -4823,7 +4823,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
         let (bid, hash) = insert_cas_asset_block(&d, ctx, TEST_REAL_PNG, "image/png", None);
 
         let result = d
@@ -4856,7 +4856,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
         let bid = insert_text_block(&d, ctx, "abc");
 
         let result = d
@@ -4907,7 +4907,7 @@ mod tests {
         let ctx_b = register_context_with_doc(&d, Some("ctx-b"), principal);
         let bid = insert_text_block(&d, ctx_b, "hello");
         let mut c = caller_with_context(ctx_a);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
 
         let short = super::short_key(&bid);
         let result = d
@@ -5329,7 +5329,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
         // Stored at version 0 — a stale parser — so the report has a real
         // old→new transition to show.
         let (text, _) = kaijutsu_ansi::strip(ANSI_ORIGINAL);
@@ -5388,7 +5388,7 @@ mod tests {
         let principal = PrincipalId::new();
         let ctx = register_context_with_doc(&d, Some("c"), principal);
         let mut c = caller_with_context(ctx);
-        c.principal_id = principal;
+        c.inv.principal_id = principal;
         let bid = insert_projected_block(
             &d,
             ctx,

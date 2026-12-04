@@ -177,7 +177,7 @@ fn more(total: usize) -> String {
 
 fn identity(view: &InfoView<'_>) -> Result<Option<Section>, String> {
     let (row, db) = (view.row, view.db);
-    let is_current = view.caller.context_id == Some(row.context_id);
+    let is_current = view.caller.inv.context_id == Some(row.context_id);
     let label = row.label.as_deref().unwrap_or("(none)");
     let mut section = Section::new("Identity")
         .line(if is_current { format!("Context: {label} *") } else { format!("Context: {label}") })

@@ -17,17 +17,7 @@ fn s(x: &str) -> String {
 }
 
 fn caller_as(principal_id: PrincipalId, context_id: Option<ContextId>) -> KjCaller {
-    KjCaller {
-        principal_id,
-        actor_id: principal_id,
-        reviewer_id: None,
-        context_id,
-        session_id: SessionId::new(),
-        confirmed: false,
-        rc_depth: 0,
-        privileged: false,
-        cancel: tokio_util::sync::CancellationToken::new(),
-    }
+    KjCaller::new(crate::invocation::Invocation::new(principal_id, context_id, SessionId::new()))
 }
 
 fn worker_binding() -> ContextToolBinding {
@@ -1708,8 +1698,8 @@ async fn recent_others_in_a_tick_shell_follows_the_served_contexts_performer() {
     );
     let tick = |ctx| {
         let mut c = caller_as(alice_id, Some(ctx));
-        c.principal_id = kaijutsu_types::PrincipalId::system();
-        c.actor_id = kaijutsu_types::PrincipalId::system();
+        c.inv.principal_id = kaijutsu_types::PrincipalId::system();
+        c.inv.actor_id = kaijutsu_types::PrincipalId::system();
         c.privileged = true;
         c
     };

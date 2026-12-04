@@ -71,7 +71,7 @@ impl KjDispatcher {
             }
         };
 
-        if Some(target) == caller.context_id {
+        if Some(target) == caller.inv.context_id {
             return KjResult::Err("kj ping: cannot ping your own context".to_string());
         }
 
@@ -123,7 +123,7 @@ impl KjDispatcher {
 
         if let Err(e) = self
             .ping_rate_limiter()
-            .check_and_record((caller.actor_id, target), now_millis() as i64)
+            .check_and_record((caller.inv.actor_id, target), now_millis() as i64)
         {
             return KjResult::Err(format!(
                 "kj ping: rate limit exceeded: at most {} pings per {}s to the same target",
@@ -159,7 +159,7 @@ impl KjDispatcher {
             let live = crate::runtime::turn_state::LiveInput {
                 block,
                 wake: crate::runtime::turn_state::Wake::Ping {
-                    principal: caller.actor_id,
+                    principal: caller.inv.actor_id,
                 },
             };
             if self.kernel().turns().offer_input(target, live.clone()) {
@@ -170,7 +170,7 @@ impl KjDispatcher {
                 context_id: target,
                 after_block_id: block,
                 content: String::new(),
-                principal_id: caller.actor_id,
+                principal_id: caller.inv.actor_id,
                 continuation_epoch: None,
                 score: None,
             };
@@ -204,7 +204,7 @@ impl KjDispatcher {
             context_id: target,
             after_block_id: block,
             content: String::new(),
-            principal_id: caller.actor_id,
+            principal_id: caller.inv.actor_id,
             continuation_epoch: None,
             score: None,
         };
@@ -215,7 +215,7 @@ impl KjDispatcher {
                 let live = crate::runtime::turn_state::LiveInput {
                     block,
                     wake: crate::runtime::turn_state::Wake::Ping {
-                        principal: caller.actor_id,
+                        principal: caller.inv.actor_id,
                     },
                 };
                 return self.offer_to_running_turn(target, &target_name, live);
@@ -305,8 +305,8 @@ impl KjDispatcher {
 
         let (sender_desc, candidate_topics) = {
             let db = self.kernel_db().lock();
-            let sender_char = db.name_for(caller.actor_id);
-            let (sender_ctx_name, relation) = match caller.context_id {
+            let sender_char = db.name_for(caller.inv.actor_id);
+            let (sender_ctx_name, relation) = match caller.inv.context_id {
                 Some(src) => {
                     let src_name = db
                         .get_context(src)
@@ -395,7 +395,7 @@ impl KjDispatcher {
                 .iter()
                 .enumerate()
                 .rev()
-                .find(|(_, b)| b.id.principal_id == caller.actor_id && b.created_at as i64 >= cutoff)
+                .find(|(_, b)| b.id.principal_id == caller.inv.actor_id && b.created_at as i64 >= cutoff)
             {
                 hints.push(format!(
                     "- \"{title}\" #{} — `kj board read '{}'`",

@@ -118,17 +118,7 @@ mod tests {
     /// so this also guards that an unjoined, unprivileged session can attach.
     fn unjoined_caller() -> KjCaller {
         let principal_id = PrincipalId::new();
-        KjCaller {
-            principal_id,
-            actor_id: principal_id,
-            reviewer_id: None,
-            context_id: None,
-            session_id: SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
-            privileged: false,
-            cancel: tokio_util::sync::CancellationToken::new(),
-        }
+        KjCaller::new(crate::invocation::Invocation::new(principal_id, None, SessionId::new()))
     }
 
     async fn install_attach_script(d: &KjDispatcher, dir: &str, content: &str, ext: &str) {

@@ -612,7 +612,7 @@ impl KjDispatcher {
                     content.clone(),
                     source_model.clone(),
                     drift_kind,
-                    caller.actor_id,
+                    caller.inv.actor_id,
                 ) {
                     // Loud, not silent: the push failed, but the content is
                     // parked in the queue that already knows how to retry
@@ -647,7 +647,7 @@ impl KjDispatcher {
                     source_model.clone(),
                     drift_kind,
                     drift_kind.to_string(),
-                    caller.actor_id,
+                    caller.inv.actor_id,
                     caller,
                 )
                 .await
@@ -675,7 +675,7 @@ impl KjDispatcher {
                 content,
                 source_model,
                 drift_kind,
-                caller.actor_id,
+                caller.inv.actor_id,
             ) {
                 Ok(id) => id,
                 Err(e) => return KjResult::Err(format!("kj drift push: {e}")),
@@ -741,7 +741,7 @@ impl KjDispatcher {
         // for the summary and it lands in their context, so the performer
         // authors it — never the requester that opened the connection.
         match self
-            .deliver_drift(source_id, context_id, &summary, source_model, DriftKind::Pull, "pull".into(), caller.actor_id, caller)
+            .deliver_drift(source_id, context_id, &summary, source_model, DriftKind::Pull, "pull".into(), caller.inv.actor_id, caller)
             .await
         {
             // A held pull lands in the console, whose model would read a preview
@@ -833,7 +833,7 @@ impl KjDispatcher {
         // performer is the sender, and the block lands in a context they may
         // not own.
         match self
-            .deliver_drift(context_id, target_id, &summary, source_model, DriftKind::Merge, "merge".into(), caller.actor_id, caller)
+            .deliver_drift(context_id, target_id, &summary, source_model, DriftKind::Merge, "merge".into(), caller.inv.actor_id, caller)
             .await
         {
             Ok(DriftDeliveryOutcome::Complete(Some(ask))) => {
@@ -885,7 +885,7 @@ impl KjDispatcher {
         }
         let staged = {
             let mut router = self.drift_router().write();
-            router.drain(caller.context_id)
+            router.drain(caller.inv.context_id)
         };
 
         // Staged queue drains per-caller; dead letters are kernel-global. Only
@@ -1425,7 +1425,7 @@ mod tests {
     }
 
     fn seat(context: kaijutsu_types::ContextId, actor: PrincipalId) -> crate::kj::KjCaller {
-        crate::kj::KjCaller { actor_id: actor, ..caller_with_context(context) }
+        { let base = caller_with_context(context); crate::kj::KjCaller { inv: crate::invocation::Invocation { actor_id: actor, ..base.inv.clone() }, ..base } }
     }
 
     fn drift_in(d: &crate::kj::KjDispatcher, context: kaijutsu_types::ContextId) -> kaijutsu_types::BlockSnapshot {
@@ -1789,7 +1789,7 @@ mod tests {
 
         let sender = caller_with_context(src);
         assert_ne!(
-            sender.principal_id,
+            sender.inv.principal_id,
             d.block_store().principal_id(),
             "fixture must differ from the store's own principal or the assertion is vacuous"
         );
@@ -1805,7 +1805,7 @@ mod tests {
             .find(|b| b.kind == kaijutsu_types::BlockKind::Drift)
             .expect("drift block landed");
         assert_eq!(
-            drifted.id.principal_id, sender.principal_id,
+            drifted.id.principal_id, sender.inv.principal_id,
             "drift block must carry the sending principal"
         );
     }
@@ -1828,7 +1828,7 @@ mod tests {
         let performer = PrincipalId::new();
         let sender = caller_with_context(src).with_actor(performer, None);
         assert_ne!(
-            sender.principal_id, sender.actor_id,
+            sender.inv.principal_id, sender.inv.actor_id,
             "fixture needs a performer distinct from the requester"
         );
 
@@ -1852,7 +1852,7 @@ mod tests {
         );
         assert_ne!(
             drifted.author(),
-            sender.principal_id,
+            sender.inv.principal_id,
             "drift block must not be attributed to the requester"
         );
     }
@@ -1875,9 +1875,9 @@ mod tests {
         // Two principals sharing one context: one stages, the other flushes.
         let stager = caller_with_context(src);
         let mut flusher = caller_with_context(src);
-        flusher.context_id = stager.context_id;
+        flusher.inv.context_id = stager.inv.context_id;
         assert_ne!(
-            stager.principal_id, flusher.principal_id,
+            stager.inv.principal_id, flusher.inv.principal_id,
             "fixture must use two distinct principals or the assertion is vacuous"
         );
 
@@ -1904,11 +1904,11 @@ mod tests {
             .find(|b| b.kind == kaijutsu_types::BlockKind::Drift)
             .expect("flushed drift block landed");
         assert_eq!(
-            drifted.id.principal_id, stager.principal_id,
+            drifted.id.principal_id, stager.inv.principal_id,
             "flushed drift must carry the principal that STAGED it"
         );
         assert_ne!(
-            drifted.id.principal_id, flusher.principal_id,
+            drifted.id.principal_id, flusher.inv.principal_id,
             "flushed drift must not be relabelled with the flusher"
         );
     }
@@ -1929,7 +1929,7 @@ mod tests {
         let performer = PrincipalId::new();
         let stager = caller_with_context(src).with_actor(performer, None);
         assert_ne!(
-            stager.principal_id, stager.actor_id,
+            stager.inv.principal_id, stager.inv.actor_id,
             "fixture needs a performer distinct from the requester"
         );
 
@@ -1962,7 +1962,7 @@ mod tests {
         );
         assert_ne!(
             drifted.author(),
-            stager.principal_id,
+            stager.inv.principal_id,
             "flushed drift must not be attributed to the requester"
         );
     }
@@ -2069,7 +2069,7 @@ mod tests {
         let performer = PrincipalId::new();
         let c = caller_with_context(src).with_actor(performer, None);
         assert_ne!(
-            c.principal_id, c.actor_id,
+            c.inv.principal_id, c.inv.actor_id,
             "fixture needs a performer distinct from the requester"
         );
 
@@ -2103,7 +2103,7 @@ mod tests {
             performer,
             "delivery-failure staging must carry the performer"
         );
-        assert_ne!(drifted.author(), c.principal_id);
+        assert_ne!(drifted.author(), c.inv.principal_id);
     }
 
     /// `push` must accept the same address grammar as `pull`/`merge`/
@@ -3041,7 +3041,7 @@ mod tests {
         let performer = PrincipalId::new();
         let c = caller_with_context(dest).with_actor(performer, None);
         assert_ne!(
-            c.principal_id, c.actor_id,
+            c.inv.principal_id, c.inv.actor_id,
             "fixture needs a performer distinct from the requester"
         );
 
@@ -3060,7 +3060,7 @@ mod tests {
             performer,
             "pulled drift must carry the performer, not the requester"
         );
-        assert_ne!(drift_block.author(), c.principal_id);
+        assert_ne!(drift_block.author(), c.inv.principal_id);
     }
 
 
@@ -3675,7 +3675,7 @@ mod tests {
         let performer = PrincipalId::new();
         let c = caller_with_context(child).with_actor(performer, None);
         assert_ne!(
-            c.principal_id, c.actor_id,
+            c.inv.principal_id, c.inv.actor_id,
             "fixture needs a performer distinct from the requester"
         );
 
@@ -3692,7 +3692,7 @@ mod tests {
             performer,
             "merged drift must carry the performer, not the requester"
         );
-        assert_ne!(drift_block.author(), c.principal_id);
+        assert_ne!(drift_block.author(), c.inv.principal_id);
     }
 
 

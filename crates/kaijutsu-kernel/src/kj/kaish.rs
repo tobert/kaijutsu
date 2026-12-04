@@ -207,7 +207,7 @@ mod tests {
     async fn primer_requires_no_active_context() {
         let d = test_dispatcher().await;
         let mut c = test_caller();
-        c.context_id = None;
+        c.inv.context_id = None;
 
         let result = d
             .dispatch(&[String::from("kaish"), String::from("primer")], &c)

@@ -723,17 +723,7 @@ mod tests {
         #[tokio::test]
         async fn cc_works_without_a_joined_context() {
             let d = test_dispatcher().await;
-            let c = KjCaller {
-                principal_id: kaijutsu_types::PrincipalId::new(),
-                actor_id: kaijutsu_types::PrincipalId::new(),
-                reviewer_id: None,
-                context_id: None,
-                session_id: kaijutsu_types::SessionId::new(),
-                confirmed: false,
-                rc_depth: 0,
-                privileged: false,
-                cancel: tokio_util::sync::CancellationToken::new(),
-            };
+            let c = KjCaller::new(crate::invocation::Invocation::new(kaijutsu_types::PrincipalId::new(), None, kaijutsu_types::SessionId::new()).with_actor(kaijutsu_types::PrincipalId::new(), None));
             let result = d.dispatch(&[s("cc"), s("--help")], &c).await;
             assert!(
                 !result.message().contains("no active context joined"),

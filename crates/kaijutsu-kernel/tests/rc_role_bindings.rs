@@ -83,15 +83,8 @@ async fn harness() -> Harness {
 /// console is parentless, which `kj context create` never mints.
 async fn ensure_root(h: &Harness, name: &str) -> kaijutsu_types::ContextId {
     let caller = KjCaller {
-        principal_id: h.creator,
-        actor_id: h.creator,
-        reviewer_id: None,
-        context_id: None,
-        session_id: SessionId::new(),
-        confirmed: false,
-        rc_depth: 0,
         privileged: true,
-        cancel: tokio_util::sync::CancellationToken::new(),
+        ..KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(h.creator, None, SessionId::new()))
     };
     let argv: Vec<String> = ["character", "create", name, "--root"].iter().map(|s| s.to_string()).collect();
     let res = h.dispatcher.dispatch(&argv, &caller).await;
@@ -115,17 +108,7 @@ async fn create_typed(h: &Harness, label: &str, dir: &str) -> kaijutsu_types::Co
     // caller. Unprivileged: the rc create lifecycle assigns the loadout via its
     // own privileged kaish (EmbeddedKaish::for_context), not this caller.
     let amy = h.db.lock().get_character_by_name("amy").unwrap().expect("amy").principal_id;
-    let caller = KjCaller {
-        principal_id: amy,
-        actor_id: amy,
-        reviewer_id: None,
-        context_id: Some(root),
-        session_id: SessionId::new(),
-        confirmed: false,
-        rc_depth: 0,
-        privileged: false,
-        cancel: tokio_util::sync::CancellationToken::new(),
-    };
+    let caller = KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(amy, Some(root), SessionId::new()));
     // The context is an instance of a live, non-root character whose rc
     // directory is the one under test; a root cannot be assigned as a performer.
     let performer = format!("rc-{dir}");
@@ -448,15 +431,8 @@ async fn root_role_is_a_model_less_admin_console_body() {
 async fn character_create_root_binds_its_root_context() {
     let h = harness().await;
     let caller = KjCaller {
-        principal_id: h.creator,
-        actor_id: h.creator,
-        reviewer_id: None,
-        context_id: None,
-        session_id: SessionId::new(),
-        confirmed: false,
-        rc_depth: 0,
         privileged: true,
-        cancel: tokio_util::sync::CancellationToken::new(),
+        ..KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(h.creator, None, SessionId::new()))
     };
     let argv: Vec<String> = ["character", "create", "keeper", "--root"].iter().map(|s| s.to_string()).collect();
     let res = h.dispatcher.dispatch(&argv, &caller).await;

@@ -995,17 +995,7 @@ mod tests {
         let ctx = test_helpers::register_context(&d, Some("guard-install-e2e"), None, principal);
         test_helpers::perform_with_rc_dir(&d, ctx, "kohai");
 
-        let caller = crate::kj::KjCaller {
-            principal_id: principal,
-            actor_id: principal,
-            reviewer_id: None,
-            context_id: Some(ctx),
-            session_id: kaijutsu_types::SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
-            privileged: false,
-            cancel: tokio_util::sync::CancellationToken::new(),
-        };
+        let caller = KjCaller::new(crate::invocation::Invocation::new(principal, Some(ctx), kaijutsu_types::SessionId::new()));
         let admission = d.kernel().admit_context(ctx).expect("admit create lifecycle");
         crate::rc::run(
             &d,

@@ -131,7 +131,7 @@ impl KjDispatcher {
                     limit,
                     since.as_deref(),
                     all,
-                    caller.context_id.map(crate::llm::session::Origin::context),
+                    caller.inv.context_id.map(crate::llm::session::Origin::context),
                 )
                 .await
             }
@@ -839,15 +839,8 @@ mod tests {
         let amy = test_reviewer_principal();
         let root_ctx = register_context(&d, Some("amy"), None, amy);
         let caller = KjCaller {
-            principal_id: amy,
-            actor_id: amy,
-            reviewer_id: None,
-            context_id: Some(root_ctx),
-            session_id: kaijutsu_types::SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
             privileged: true,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            ..KjCaller::new(crate::invocation::Invocation::new(amy, Some(root_ctx), kaijutsu_types::SessionId::new()))
         };
 
         // Register a mock backend and two guardian characters.

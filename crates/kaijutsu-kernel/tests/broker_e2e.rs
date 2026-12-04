@@ -379,15 +379,9 @@ async fn kj_binding_allow_narrows_and_enforces_end_to_end() {
     // Widening (`allow`) requires a privileged (rc) or admin caller — simulate
     // the rc lifecycle that assigns loadouts.
     let caller = KjCaller {
-        principal_id: fx.exec_ctx.principal_id,
-        actor_id: fx.exec_ctx.actor_id,
-        reviewer_id: fx.exec_ctx.reviewer_id,
-        context_id: Some(fx.ctx_id),
-        session_id: SessionId::new(),
-        confirmed: false,
-        rc_depth: 0,
         privileged: true,
-        cancel: tokio_util::sync::CancellationToken::new(),
+        ..KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(fx.exec_ctx.principal_id, Some(fx.ctx_id), SessionId::new())
+            .with_actor(fx.exec_ctx.actor_id, fx.exec_ctx.reviewer_id))
     };
 
     let argv: Vec<String> = ["binding", "allow", "builtin.file:read"]

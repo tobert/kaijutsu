@@ -1221,7 +1221,7 @@ impl Kernel {
             .blocks()
             .create_document_with_block(
                 scratch_doc,
-                caller.actor_id,
+                caller.inv.actor_id,
                 kaijutsu_types::DocKind::File,
                 None,
                 kaijutsu_types::Role::User,

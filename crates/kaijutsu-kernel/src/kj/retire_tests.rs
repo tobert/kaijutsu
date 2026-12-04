@@ -74,7 +74,7 @@ async fn house() -> House {
 /// binds every test context with `config-write`, as an MCP session's rc
 /// binds it, so the capability check passes and the retire rules decide.
 fn caller(context: ContextId, actor: PrincipalId) -> KjCaller {
-    KjCaller { actor_id: actor, confirmed: true, ..caller_with_context(context) }
+    { let base = caller_with_context(context); KjCaller { confirmed: true, inv: crate::invocation::Invocation { actor_id: actor, ..base.inv.clone() }, ..base } }
 }
 
 fn retire(name: &str) -> Vec<String> {

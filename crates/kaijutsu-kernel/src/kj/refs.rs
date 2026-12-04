@@ -68,7 +68,7 @@ pub fn resolve_context_ref(
     caller: &KjCaller,
     db: &KernelDb,
 ) -> Result<ContextId, String> {
-    resolve_context_ref_from(ctx_ref, caller.context_id, db)
+    resolve_context_ref_from(ctx_ref, caller.inv.context_id, db)
 }
 
 /// Resolve a context reference against `current`, the context `.` names.
@@ -125,7 +125,7 @@ pub fn resolve_context_arg(
     caller: &KjCaller,
     db: &KernelDb,
 ) -> Result<ContextId, String> {
-    resolve_context_arg_from(arg, caller.context_id, db)
+    resolve_context_arg_from(arg, caller.inv.context_id, db)
 }
 
 /// [`resolve_context_arg`] against `current`, the context `.` names.
@@ -208,17 +208,7 @@ mod tests {
     fn resolve_current() {
         let db = KernelDb::temporary().unwrap();
         let ctx_id = ContextId::new();
-        let caller = KjCaller {
-            principal_id: kaijutsu_types::PrincipalId::new(),
-            actor_id: kaijutsu_types::PrincipalId::new(),
-            reviewer_id: None,
-            context_id: Some(ctx_id),
-            session_id: kaijutsu_types::SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
-            privileged: false,
-            cancel: tokio_util::sync::CancellationToken::new(),
-        };
+        let caller = KjCaller::new(crate::invocation::Invocation::new(kaijutsu_types::PrincipalId::new(), Some(ctx_id), kaijutsu_types::SessionId::new()));
 
         let result = resolve_context_ref(&ContextRef::Current, &caller, &db);
         assert_eq!(result.unwrap(), ctx_id);
@@ -254,17 +244,7 @@ mod tests {
         let ws_id = db.get_or_create_default_workspace(principal).unwrap();
         db.insert_context_with_document(&row, ws_id).unwrap();
 
-        let caller = KjCaller {
-            principal_id: principal,
-            actor_id: principal,
-            reviewer_id: None,
-            context_id: Some(ctx_id),
-            session_id: kaijutsu_types::SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
-            privileged: false,
-            cancel: tokio_util::sync::CancellationToken::new(),
-        };
+        let caller = KjCaller::new(crate::invocation::Invocation::new(principal, Some(ctx_id), kaijutsu_types::SessionId::new()));
 
         let result = resolve_context_ref(&ContextRef::Chain(vec![RefStep::Parent]), &caller, &db);
         assert!(result.is_err());
@@ -359,17 +339,7 @@ mod tests {
         )
         .unwrap();
 
-        let caller = KjCaller {
-            principal_id: principal,
-            actor_id: principal,
-            reviewer_id: None,
-            context_id: Some(child_id),
-            session_id: kaijutsu_types::SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
-            privileged: false,
-            cancel: tokio_util::sync::CancellationToken::new(),
-        };
+        let caller = KjCaller::new(crate::invocation::Invocation::new(principal, Some(child_id), kaijutsu_types::SessionId::new()));
 
         // .parent → parent_id
         let result = resolve_context_ref(&ContextRef::Chain(vec![RefStep::Parent]), &caller, &db);

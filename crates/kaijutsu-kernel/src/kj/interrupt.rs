@@ -73,7 +73,7 @@ impl KjDispatcher {
             }
         };
 
-        let outcome = match self.kernel().interrupt_context(target, parsed.immediate, caller.principal_id) {
+        let outcome = match self.kernel().interrupt_context(target, parsed.immediate, caller.inv.principal_id) {
             Ok(outcome) => outcome,
             Err(error) => return KjResult::Err(format!("kj interrupt: could not record the interrupt: {error}")),
         };

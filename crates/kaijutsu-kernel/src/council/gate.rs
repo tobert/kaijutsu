@@ -1144,8 +1144,8 @@ impl JudgeVerdict {
         if reports.is_empty() {
             return;
         }
-        let stop = match caller.context_id {
-            Some(context) if asked => super::report_stop::stop_if_autonomous(kernel, context, caller.principal_id),
+        let stop = match caller.inv.context_id {
+            Some(context) if asked => super::report_stop::stop_if_autonomous(kernel, context, caller.inv.principal_id),
             _ => Err("the report left no ask, so nothing was stopped".to_string()),
         };
         let (word, error) = match &stop {
@@ -1161,9 +1161,9 @@ impl JudgeVerdict {
                 name: "council.report",
                 target: "kaijutsu::council",
                 spec = %spec,
-                context_id = %caller.context_id.map(|c| c.to_string()).unwrap_or_default(),
-                actor_id = %caller.actor_id,
-                principal_id = %caller.principal_id,
+                context_id = %caller.inv.context_id.map(|c| c.to_string()).unwrap_or_default(),
+                actor_id = %caller.inv.actor_id,
+                principal_id = %caller.inv.principal_id,
                 submission = %reported.submission,
                 answers = %reported.answers,
                 council.report_stop = word,
@@ -1394,8 +1394,8 @@ fn build_verdict(
     };
     let record = NewCouncilDecision {
         request_id: None,
-        context_id: caller.context_id.map(|c| c.as_bytes().to_vec()).unwrap_or_default(),
-        principal_id: caller.principal_id.as_bytes().to_vec(),
+        context_id: caller.inv.context_id.map(|c| c.as_bytes().to_vec()).unwrap_or_default(),
+        principal_id: caller.inv.principal_id.as_bytes().to_vec(),
         submission_digest: submission_digest(&case.text),
         spec_id,
         spec_name: spec.name.clone(),
@@ -1460,7 +1460,7 @@ fn build_verdict(
         note,
         skipped: carried.chain.skipped,
         observing: carried.chain.observing,
-        origin: caller.context_id.map(crate::llm::session::Origin::context),
+        origin: caller.inv.context_id.map(crate::llm::session::Origin::context),
         policy: crate::kj::gate_policy::JudgePolicy {
             mode: council.mode, bump_limit: council.bump_limit, escalate: council.escalate,
         },
@@ -1535,10 +1535,10 @@ pub(crate) async fn decide(
         council.server_ms = tracing::field::Empty,
         council.queue_ms = tracing::field::Empty,
         context.id = tracing::field::Empty,
-        principal.id = %caller.principal_id,
-        actor.id = %caller.actor_id,
+        principal.id = %caller.inv.principal_id,
+        actor.id = %caller.inv.actor_id,
     );
-    if let Some(context) = caller.context_id {
+    if let Some(context) = caller.inv.context_id {
         span.record("context.id", context.to_string());
     }
     let mut verdict = decide_inner(kernel, caller, case, council, spec, chain).instrument(span.clone()).await;
@@ -1560,7 +1560,7 @@ pub(crate) async fn decide(
         bump_flavor,
         house_rules_head,
         reads = %verdict.reads,
-        context_id = %caller.context_id.map(|c| c.to_string()).unwrap_or_default(),
+        context_id = %caller.inv.context_id.map(|c| c.to_string()).unwrap_or_default(),
         "{}",
         verdict.note
     );
@@ -1593,7 +1593,7 @@ async fn decide_inner(
     };
     let labels = chain.decision_labels(council, spec);
     let carried = Carried { chain, state, waits: SlotWaits::default() };
-    let seat = caller.context_id.filter(|_| council.house_rules);
+    let seat = caller.inv.context_id.filter(|_| council.house_rules);
     let prepared = match prepare_within(kernel, council, &spec.name, &labels, seat, &[], deadline, &carried.waits).await {
         Ok(prepared) => prepared,
         Err(cause) => {
@@ -1617,7 +1617,7 @@ async fn decide_inner(
 
     let request = decision_request(&prepared, council, carried.state.clone());
     let asked = Instant::now();
-    let edge = crate::llm::session::edge_headers(caller.context_id.map(crate::llm::session::Origin::context));
+    let edge = crate::llm::session::edge_headers(caller.inv.context_id.map(crate::llm::session::Origin::context));
     let answer = ask_within(kernel, &prepared, &request, council, deadline, &carried.waits, edge).await;
     let elapsed = asked.elapsed();
     span.record("council.ms", elapsed.as_millis() as u64);
@@ -1974,8 +1974,8 @@ pub(crate) fn model_judge_verdict(
     let (outcome, miss_cause) = judged.outcome.recorded();
     let record = NewCouncilDecision {
         request_id: None,
-        context_id: caller.context_id.map(|c| c.as_bytes().to_vec()).unwrap_or_default(),
-        principal_id: caller.principal_id.as_bytes().to_vec(),
+        context_id: caller.inv.context_id.map(|c| c.as_bytes().to_vec()).unwrap_or_default(),
+        principal_id: caller.inv.principal_id.as_bytes().to_vec(),
         submission_digest: submission_digest(&case.text),
         spec_id: judged.policy_digest.clone(),
         spec_name: spec.to_string(),
@@ -2284,7 +2284,7 @@ pub(crate) async fn consult(
         return Ok(None);
     }
     let Ok(config) = config else { return Ok(None) };
-    let (Some(context_id), Some(command)) = (caller.context_id, spec.exec_source.as_deref()) else {
+    let (Some(context_id), Some(command)) = (caller.inv.context_id, spec.exec_source.as_deref()) else {
         return Ok(None);
     };
     if spec.planned.is_empty() {
@@ -2342,7 +2342,7 @@ pub(crate) async fn consult(
         match resolved_council.backend_url {
             Some(server) => (
                 CouncilConfig { server, model: Some(resolved_council.model), ..council.clone() },
-                super::reviewer_contexts::reviewer_context_chain(&db, &council, context_id, caller.actor_id),
+                super::reviewer_contexts::reviewer_context_chain(&db, &council, context_id, caller.inv.actor_id),
             ),
             None => (
                 council.clone(),

@@ -217,9 +217,9 @@ impl KjDispatcher {
         availability_arg: Option<&str>,
         caller: &KjCaller,
     ) -> KjResult {
-        let entity = match caller.context_id {
+        let entity = match caller.inv.context_id {
             Some(ctx) => RosterEntity::Context(ctx),
-            None => RosterEntity::Principal(caller.principal_id),
+            None => RosterEntity::Principal(caller.inv.principal_id),
         };
 
         let previous = match self.roster().current_availability(entity) {
@@ -315,17 +315,7 @@ mod tests {
     use kaijutsu_types::{ContextId, PrincipalId, SessionId};
 
     fn caller_with_context(principal: PrincipalId, ctx: Option<ContextId>) -> KjCaller {
-        KjCaller {
-            principal_id: principal,
-            actor_id: principal,
-            reviewer_id: None,
-            context_id: ctx,
-            session_id: SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
-            privileged: false,
-            cancel: tokio_util::sync::CancellationToken::new(),
-        }
+        KjCaller::new(crate::invocation::Invocation::new(principal, ctx, SessionId::new()))
     }
 
     fn s(x: &str) -> String {

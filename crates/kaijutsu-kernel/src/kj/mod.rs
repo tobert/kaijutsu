@@ -86,7 +86,7 @@ pub mod workspace;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-use kaijutsu_types::{ContentType, ContextId, KernelId, PrincipalId, SessionId};
+use kaijutsu_types::{ContentType, ContextId, KernelId, PrincipalId};
 
 use crate::block_store::SharedBlockStore;
 use crate::drift::{DEFAULT_DISTILL_INPUT_BYTES, SharedDriftRouter};
@@ -200,20 +200,13 @@ fn parse_positive_context_env(
     })
 }
 
-/// Per-invocation caller identity (constructed per call; `.` resolves to `context_id`).
+/// Per-invocation caller identity (constructed per call; `.` resolves to
+/// `inv.context_id`).
 #[derive(Debug, Clone)]
 pub struct KjCaller {
-    pub principal_id: PrincipalId,
-    /// Character performing the invocation, independent of its requester.
-    pub actor_id: PrincipalId,
-    /// Character delegated to review this actor's work.
-    pub reviewer_id: Option<PrincipalId>,
-    pub context_id: Option<ContextId>,
-    pub session_id: SessionId,
+    pub inv: crate::invocation::Invocation,
     /// Caller passed `--confirm` (destructive op confirmed).
     pub confirmed: bool,
-    /// Recursion depth from rc lifecycle dispatch (capped at MAX_RC_DEPTH in `rc/mod.rs`).
-    pub rc_depth: u8,
     /// Stamped at `KjBuiltin` construction by the rc runner; never read from shell env.
     /// Gates binding writes so only privileged / `binding_admin` callers widen a loadout.
     pub privileged: bool,
@@ -222,13 +215,16 @@ pub struct KjCaller {
 }
 
 impl KjCaller {
+    /// An unconfirmed, unprivileged caller with a fresh cancellation token.
+    pub fn new(inv: crate::invocation::Invocation) -> Self {
+        Self { inv, confirmed: false, privileged: false, cancel: CancellationToken::new() }
+    }
     pub fn with_actor(mut self, actor_id: PrincipalId, reviewer_id: Option<PrincipalId>) -> Self {
-        self.actor_id = actor_id;
-        self.reviewer_id = reviewer_id;
+        self.inv = self.inv.with_actor(actor_id, reviewer_id);
         self
     }
     pub(crate) fn require_context(&self) -> Result<ContextId, KjResult> {
-        self.context_id.ok_or_else(|| {
+        self.inv.context_id.ok_or_else(|| {
             KjResult::Err(
                 "no active context joined. Use 'kj context switch <label>' to join one."
                     .to_string(),
@@ -546,8 +542,8 @@ impl KjDispatcher {
         skip(self, argv, caller),
         fields(
             cmd = argv.first().map(|s| s.as_str()).unwrap_or(""),
-            ctx = caller.context_id.map(|c| c.short()).as_deref().unwrap_or("-"),
-            rc_depth = caller.rc_depth,
+            ctx = caller.inv.context_id.map(|c| c.short()).as_deref().unwrap_or("-"),
+            rc_depth = caller.inv.rc_depth,
         ),
     )]
     pub async fn dispatch(&self, argv: &[String], caller: &KjCaller) -> KjResult {
@@ -738,7 +734,7 @@ impl KjDispatcher {
         }
 
         // Everything else requires an active context
-        if caller.context_id.is_none() {
+        if caller.inv.context_id.is_none() {
             return KjResult::Err("no active context joined. Use 'kj context switch <label>' to join one.".to_string());
         }
 
@@ -787,12 +783,12 @@ impl KjDispatcher {
         if caller.privileged {
             return Ok(true);
         }
-        let Some(ctx) = caller.context_id else {
+        let Some(ctx) = caller.inv.context_id else {
             return Ok(true);
         };
         let db = self.kernel_db();
         let db = db.lock();
-        if db.get_character(caller.actor_id).map_err(|e| e.to_string())?.is_some_and(|c| c.is_live_root()) {
+        if db.get_character(caller.inv.actor_id).map_err(|e| e.to_string())?.is_some_and(|c| c.is_live_root()) {
             return Ok(true);
         }
         db.get_context_binding(ctx)
@@ -877,7 +873,7 @@ impl KjDispatcher {
             return Ok(());
         }
         let label = binding::cap_label(&cap);
-        let Some(ctx) = caller.context_id else {
+        let Some(ctx) = caller.inv.context_id else {
             return Err(KjResult::Err(format!(
                 "kj {verb}: denied — no active context to authorize against; \
                  this verb requires the '{label}' capability"
@@ -1589,15 +1585,8 @@ pub(crate) mod test_helpers {
     pub fn test_caller() -> KjCaller {
         let principal_id = PrincipalId::new();
         KjCaller {
-            principal_id,
-            actor_id: principal_id,
-            reviewer_id: Some(test_reviewer_principal()),
-            context_id: Some(ContextId::new()),
-            session_id: SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
             privileged: true,
-            cancel: CancellationToken::new(),
+            ..KjCaller::new(crate::invocation::Invocation::new(principal_id, Some(ContextId::new()), kaijutsu_types::SessionId::new()).with_actor(principal_id, Some(test_reviewer_principal())))
         }
     }
 
@@ -1730,17 +1719,7 @@ pub(crate) mod test_helpers {
     /// Create a caller with a specific context_id.
     pub fn caller_with_context(context_id: ContextId) -> KjCaller {
         let principal_id = PrincipalId::new();
-        KjCaller {
-            principal_id,
-            actor_id: principal_id,
-            reviewer_id: Some(test_reviewer_principal()),
-            context_id: Some(context_id),
-            session_id: SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
-            privileged: false,
-            cancel: CancellationToken::new(),
-        }
+        KjCaller::new(crate::invocation::Invocation::new(principal_id, Some(context_id), kaijutsu_types::SessionId::new()).with_actor(principal_id, Some(test_reviewer_principal())))
     }
 
     /// A normal gate caller whose context exists under `amy`'s root context,
@@ -1748,9 +1727,9 @@ pub(crate) mod test_helpers {
     pub fn registered_caller(dispatcher: &KjDispatcher) -> KjCaller {
         let mut caller = test_caller();
         let root = register_root_context(dispatcher);
-        let context = register_context(dispatcher, None, Some(root), caller.principal_id);
-        dispatcher.kernel_db().lock().assign_stand_in_character(context, caller.principal_id).unwrap();
-        caller.context_id = Some(context);
+        let context = register_context(dispatcher, None, Some(root), caller.inv.principal_id);
+        dispatcher.kernel_db().lock().assign_stand_in_character(context, caller.inv.principal_id).unwrap();
+        caller.inv.context_id = Some(context);
         caller
     }
 
@@ -1761,32 +1740,26 @@ pub(crate) mod test_helpers {
     pub fn confirmed_caller(context_id: ContextId) -> KjCaller {
         let principal_id = PrincipalId::new();
         KjCaller {
-            principal_id,
-            actor_id: principal_id,
-            reviewer_id: None,
-            context_id: Some(context_id),
-            session_id: SessionId::new(),
             confirmed: true,
-            rc_depth: 0,
             privileged: true,
-            cancel: CancellationToken::new(),
+            ..KjCaller::new(crate::invocation::Invocation::new(principal_id, Some(context_id), kaijutsu_types::SessionId::new()))
         }
     }
 
     /// Give `caller`'s actor a live character sheet if it has none so it may `kj context create`.
     pub fn give_character(dispatcher: &KjDispatcher, caller: &KjCaller) {
         let db = dispatcher.kernel_db().lock();
-        if db.get_character(caller.actor_id).unwrap().is_none() {
+        if db.get_character(caller.inv.actor_id).unwrap().is_none() {
             db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: caller.actor_id, name: format!("caller-{}", caller.actor_id.short()), created_at: 0,
+                principal_id: caller.inv.actor_id, name: format!("caller-{}", caller.inv.actor_id.short()), created_at: 0,
                 retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
             }).unwrap();
         }
-        if let Some(context) = caller.context_id
+        if let Some(context) = caller.inv.context_id
             && db.get_context(context).unwrap().is_some()
             && db.context_character(context).unwrap().is_none()
         {
-            db.assign_stand_in_character(context, caller.actor_id).unwrap();
+            db.assign_stand_in_character(context, caller.inv.actor_id).unwrap();
         }
     }
 
@@ -1795,10 +1768,10 @@ pub(crate) mod test_helpers {
         let caller = confirmed_caller(context);
         let db = dispatcher.kernel_db().lock();
         db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
-            principal_id: caller.actor_id, name: format!("holder-{}", caller.actor_id.short()), created_at: 0,
+            principal_id: caller.inv.actor_id, name: format!("holder-{}", caller.inv.actor_id.short()), created_at: 0,
             retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         }).unwrap();
-        db.update_performer(context, Some(caller.actor_id)).unwrap();
+        db.update_performer(context, Some(caller.inv.actor_id)).unwrap();
         // Contexts registered under `context` are its kohai, each run by a
         // stand-in character.
         let children: Vec<ContextId> = db.list_all_contexts().unwrap().into_iter()
@@ -1930,17 +1903,7 @@ mod unjoined_context_tests {
     /// shell dispatches `kj <cmd>` before the user has run `kj context switch`.
     fn unjoined_caller() -> KjCaller {
         let principal_id = PrincipalId::new();
-        KjCaller {
-            principal_id,
-            actor_id: principal_id,
-            reviewer_id: None,
-            context_id: None,
-            session_id: SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
-            privileged: false,
-            cancel: CancellationToken::new(),
-        }
+        KjCaller::new(crate::invocation::Invocation::new(principal_id, None, kaijutsu_types::SessionId::new()))
     }
 
     fn assert_unjoined_error(result: &KjResult, cmd: &str) {
@@ -2586,7 +2549,7 @@ mod house_verb_tests {
     async fn a_caller_with_no_joined_context_may_run_house_verbs() {
         let d = test_dispatcher().await;
         let mut caller = caller_with_context(ContextId::new());
-        caller.context_id = None;
+        caller.inv.context_id = None;
         let result = d.dispatch(&[s("ledger"), s("list")], &caller).await;
         assert!(!result.message().contains(REFUSAL), "{}", result.message());
     }

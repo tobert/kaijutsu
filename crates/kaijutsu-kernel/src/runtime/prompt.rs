@@ -102,10 +102,10 @@ pub async fn submit(
                 edge_shown: edge.and_then(|edge| edge.shown),
                 log_tail: documents.log_tail(context, &block), turn_live,
             };
-            let caller = KjCaller { principal_id: principal, actor_id: principal,
-                reviewer_id: None, context_id: Some(context), session_id: session,
-                confirmed: false, rc_depth: 0, privileged: false,
-                cancel: lease.interrupt().cancel.child_token() };
+            let caller = KjCaller {
+                cancel: lease.interrupt().cancel.child_token(),
+                ..KjCaller::new(crate::invocation::Invocation::new(principal, Some(context), session))
+            };
             (block, None, Some((info, caller)))
         }
     };

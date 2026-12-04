@@ -339,7 +339,7 @@ impl KjDispatcher {
             // between a tool result landing and the next model block is a
             // live LLM round trip during which nothing is `Running` even
             // though the turn is very much still going.
-            match self.pending_ask_for(target, caller.actor_id) {
+            match self.pending_ask_for(target, caller.inv.actor_id) {
                 Ok(Some(ask)) => return self.ask_report(target, &blocks, since_idx, &parsed, ask, started),
                 Ok(None) => {}
                 Err(e) => return KjResult::Err(format!("kj wait: {e}")),
@@ -1089,7 +1089,7 @@ mod tests {
         let ctx = register_context(&d, Some("lane"), None, principal);
         seed(&d, ctx, principal, &[(Role::User, BlockKind::Text, Status::Done, "do the cleanup")]);
         let c = caller_with_context(ctx);
-        let request_id = pending_ask(&d, ctx, PrincipalId::new(), c.actor_id);
+        let request_id = pending_ask(&d, ctx, PrincipalId::new(), c.inv.actor_id);
 
         let r = d.dispatch(&[s("wait"), s("--timeout"), s("5")], &c).await;
         let data = data_of(&r);

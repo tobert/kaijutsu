@@ -27,6 +27,7 @@ pub mod file_tools;
 pub mod flows;
 pub mod hud;
 pub mod hyoushigi;
+pub mod invocation;
 pub mod approval_identity;
 pub mod kernel;
 pub mod kernel_db;

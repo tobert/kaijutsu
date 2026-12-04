@@ -413,9 +413,8 @@ mod tests {
         };
         let lease = kernel.turns().begin(context);
         let caller = crate::kj::KjCaller {
-            principal_id: principal, actor_id: principal, reviewer_id: None, context_id: Some(context),
-            session_id: SessionId::new(), confirmed: false, rc_depth: 0, privileged: false,
             cancel: lease.interrupt().cancel.child_token(),
+            ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(principal, Some(context), SessionId::new()))
         };
         kernel.kernel_db().lock().conn_for_test_mut().authorizer(Some(|auth: AuthContext<'_>| match auth.action {
             AuthAction::Insert { table_name: "rc_runs" } => Authorization::Deny,
@@ -426,7 +425,7 @@ mod tests {
             admission, lease,
             request: TurnRequest { context_id: context, after_block_id: input, content: String::new(),
                 principal_id: principal, continuation_epoch: None, score: None },
-            origin: TurnOrigin::Interactive, tool_ctx: None, session: caller.session_id,
+            origin: TurnOrigin::Interactive, tool_ctx: None, session: caller.inv.session_id,
             submit: Some((crate::rc::SubmitInfo { input_block: input, edge_block: None,
                 edge_shown: None, log_tail: None, turn_live: false }, caller)),
             joins_live_turn: false,

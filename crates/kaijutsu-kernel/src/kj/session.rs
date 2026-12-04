@@ -224,7 +224,7 @@ impl KjDispatcher {
         if agent.is_empty() || session.is_empty() {
             return Err("--agent and --session must not be empty".into());
         }
-        let caller_ctx = caller.context_id.ok_or("the caller has no current context to place the session under")?;
+        let caller_ctx = caller.inv.context_id.ok_or("the caller has no current context to place the session under")?;
 
         let (existing, placement) = {
             let db = self.kernel_db().lock();
@@ -460,7 +460,7 @@ fn performer_name(db: &KernelDb, named: Option<&str>, caller: &KjCaller) -> Resu
         return Ok(sheet.name);
     }
     let sheet = db
-        .get_character(caller.actor_id)
+        .get_character(caller.inv.actor_id)
         .map_err(|e| e.to_string())?
         .ok_or("the caller has no character sheet; name the performer with --character")?;
     if sheet.root {
@@ -560,7 +560,8 @@ mod tests {
             db.assign_stand_in_character(console, amy).unwrap();
             db.set_character_root_ctx(amy, Some(console)).unwrap();
         }
-        let caller = KjCaller { principal_id: amy, actor_id: amy, ..caller_with_context(console) };
+        let base = caller_with_context(console);
+        let caller = KjCaller { inv: crate::invocation::Invocation { principal_id: amy, actor_id: amy, ..base.inv.clone() }, ..base };
         (console, caller)
     }
 
@@ -740,7 +741,8 @@ mod tests {
         let seat = attach_ok(&d, &amy, &["--character", "kohai-tester"]).await;
         let seat = id(&seat["context_id"]);
         let performer = d.kernel_db().lock().get_context(seat).unwrap().unwrap().performer.unwrap();
-        let caller = KjCaller { principal_id: performer, actor_id: performer, privileged: true, ..caller_with_context(seat) };
+        let base = caller_with_context(seat);
+        let caller = KjCaller { privileged: true, inv: crate::invocation::Invocation { principal_id: performer, actor_id: performer, ..base.inv.clone() }, ..base };
         let reply = d
             .dispatch(&argv(&["session", "attach", "--agent", "codex", "--session", "other-1", "--character", "kohai-tester"]), &caller)
             .await;
@@ -778,7 +780,8 @@ mod tests {
         let session = attach_ok(&d, &amy, AS).await;
         let session_ctx = id(&session["context_id"]);
         let performer = d.kernel_db().lock().get_context(session_ctx).unwrap().unwrap().performer.unwrap();
-        let own = KjCaller { principal_id: performer, actor_id: performer, privileged: true, ..caller_with_context(session_ctx) };
+        let base = caller_with_context(session_ctx);
+        let own = KjCaller { privileged: true, inv: crate::invocation::Invocation { principal_id: performer, actor_id: performer, ..base.inv.clone() }, ..base };
 
         let from_own = attach_ok(&d, &own, &["--subagent", "agent-aaaa-1111", "--type", "Explore"]).await;
         assert_eq!(from_own["created"], true);
@@ -825,7 +828,8 @@ mod tests {
         let seat = attach_ok(&d, &amy, AS).await;
         let seat = id(&seat["context_id"]);
         let performer = d.kernel_db().lock().get_context(seat).unwrap().unwrap().performer.unwrap();
-        let caller = KjCaller { principal_id: performer, actor_id: performer, privileged: true, ..caller_with_context(seat) };
+        let base = caller_with_context(seat);
+        let caller = KjCaller { privileged: true, inv: crate::invocation::Invocation { principal_id: performer, actor_id: performer, ..base.inv.clone() }, ..base };
         let reply = attach_ok_agent(&d, &caller, "codex").await;
         let child = id(&reply["context_id"]);
         assert_eq!(d.kernel_db().lock().get_context(child).unwrap().unwrap().performer, Some(performer));
@@ -889,7 +893,8 @@ mod tests {
         let hub = hub(&d);
         let session = id(&attach_ok(&d, &amy, AS).await["context_id"]);
         let performer = d.kernel_db().lock().get_context(session).unwrap().unwrap().performer.unwrap();
-        let own = KjCaller { principal_id: performer, actor_id: performer, privileged: true, ..caller_with_context(session) };
+        let base = caller_with_context(session);
+        let own = KjCaller { privileged: true, inv: crate::invocation::Invocation { principal_id: performer, actor_id: performer, ..base.inv.clone() }, ..base };
         let child = id(&attach_ok(&d, &own, &["--subagent", "agent-1"]).await["context_id"]);
         let stray = register_context(&d, Some("under-the-hub"), Some(hub), PrincipalId::new());
         let db = d.kernel_db().lock();
@@ -906,7 +911,8 @@ mod tests {
         let session = attach_ok(&d, &amy, AS).await;
         let session_ctx = id(&session["context_id"]);
         let performer = d.kernel_db().lock().get_context(session_ctx).unwrap().unwrap().performer.unwrap();
-        let own = KjCaller { principal_id: performer, actor_id: performer, privileged: true, ..caller_with_context(session_ctx) };
+        let base = caller_with_context(session_ctx);
+        let own = KjCaller { privileged: true, inv: crate::invocation::Invocation { principal_id: performer, actor_id: performer, ..base.inv.clone() }, ..base };
         let child = attach_ok(&d, &own, &["--subagent", "agent-1", "--type", "Plan"]).await;
         end(&d, &amy, "archive", id(&child["context_id"])).await;
 

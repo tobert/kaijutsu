@@ -329,7 +329,7 @@ impl KjDispatcher {
             effective_from,
             per_call,
             source: source.unwrap_or_default(),
-            set_by: Some(caller.actor_id),
+            set_by: Some(caller.inv.actor_id),
         };
         let db = self.kernel_db().lock();
         let id = match db.insert_tool_price(&price) {
@@ -363,7 +363,7 @@ impl KjDispatcher {
             cache_write_5m: rates.cache_write_5m,
             cache_write_1h: rates.cache_write_1h,
             source: source.unwrap_or_default(),
-            set_by: Some(caller.actor_id),
+            set_by: Some(caller.inv.actor_id),
         };
         let db = self.kernel_db().lock();
         let id = match db.insert_model_price(&price) {

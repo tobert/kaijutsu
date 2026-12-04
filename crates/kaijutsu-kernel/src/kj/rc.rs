@@ -674,10 +674,10 @@ impl Classify for RcCommand {
 
 impl super::KjDispatcher {
     fn rc_skip(&self, reason: Option<&str>, caller: &KjCaller) -> KjResult {
-        if caller.rc_depth == 0 {
+        if caller.inv.rc_depth == 0 {
             return KjResult::Err("kj rc skip: only valid inside an rc lifecycle script".to_string());
         }
-        let Some(ctx) = caller.context_id else {
+        let Some(ctx) = caller.inv.context_id else {
             return KjResult::Err("kj rc skip: caller has no context".to_string());
         };
         let reason = reason.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
@@ -1025,13 +1025,13 @@ mod tests {
         assert!(message.contains("kj vi quit"), "says how to release it: {message}");
         assert!(!d.rc_exists(held).await, "the host file is gone");
         assert!(d.kernel().editor_state(id).is_ok(), "the session survives");
-        d.kernel().editor_close(id, c.actor_id).await.unwrap();
+        d.kernel().editor_close(id, c.inv.actor_id).await.unwrap();
 
         // Held as a hidden file of an argument list: the session shows `other`.
         let (id, _) = d.kernel().editor_open_list(&[other.to_string(), hidden.to_string()], None).await.unwrap();
-        d.kernel().editor_keys(id, ":n<CR>", c.actor_id).await.unwrap();
-        d.kernel().editor_keys(id, ":N<CR>", c.actor_id).await.unwrap();
-        d.kernel().editor_keys(id, ":n<CR>", c.actor_id).await.unwrap();
+        d.kernel().editor_keys(id, ":n<CR>", c.inv.actor_id).await.unwrap();
+        d.kernel().editor_keys(id, ":N<CR>", c.inv.actor_id).await.unwrap();
+        d.kernel().editor_keys(id, ":n<CR>", c.inv.actor_id).await.unwrap();
         assert_eq!(d.kernel().editor_state(id).unwrap().path, hidden);
         let refused = d.dispatch(&[s("rc"), s("rm"), s(other)], &c).await;
         let KjResult::Err(message) = refused else { panic!("a hidden file also refuses: {refused:?}") };

@@ -952,7 +952,7 @@ impl KjDispatcher {
         let span = tracing::info_span!(
             "approval.cancel",
             ask.id = %request_id,
-            decision.actor.id = %caller.actor_id,
+            decision.actor.id = %caller.inv.actor_id,
             principal.id = tracing::field::Empty,
             actor.id = tracing::field::Empty,
             reviewer.id = tracing::field::Empty,
@@ -961,7 +961,7 @@ impl KjDispatcher {
         let _guard = span.enter();
         let result = {
             let db = self.kernel_db.lock();
-            approval_ledger::decide::cancel(db.conn_for_ledger(), request_id, caller.actor_id.as_bytes())
+            approval_ledger::decide::cancel(db.conn_for_ledger(), request_id, caller.inv.actor_id.as_bytes())
         };
         match result {
             Ok(row) => {
@@ -994,7 +994,7 @@ impl KjDispatcher {
             },
             None => None,
         };
-        match escalate_ask(self.kernel(), caller.actor_id, request_id, target) {
+        match escalate_ask(self.kernel(), caller.inv.actor_id, request_id, target) {
             Ok(answered) => {
                 let reviewer = answered.summary.reviewer.as_ref();
                 let reviewer_name = reviewer.map(|r| r.name.clone()).unwrap_or_default();
@@ -1033,7 +1033,7 @@ impl KjDispatcher {
         let allow = verdict == AskVerdict::Allow;
         let remember = remember.map(|scope| Remember { scope: scope.to_scope(), family });
         let verb = if allow { "allow" } else { "deny" };
-        match decide_ask_with_reason(self.kernel(), caller.actor_id, caller.context_id, request_id, verdict, remember, reason) {
+        match decide_ask_with_reason(self.kernel(), caller.inv.actor_id, caller.inv.context_id, request_id, verdict, remember, reason) {
             Ok(answered) => {
                 let decided = if allow { "allowed" } else { "denied" };
                 let mut message = format!("{decided} ask {request_id} ({})", answered.summary.description);
@@ -1072,7 +1072,7 @@ impl KjDispatcher {
         let gate_config = crate::kj::gate_policy::load_config(self.kernel.vfs(), self.kernel.kernel_db()).await;
         let (performer, digest_rules, family_rules, total, names) = {
             let db = self.kernel_db.lock();
-            let performer = match crate::kj::gate_policy::performer_of(&db, caller.context_id) {
+            let performer = match crate::kj::gate_policy::performer_of(&db, caller.inv.context_id) {
                 Ok(performer) => performer,
                 Err(e) => return KjResult::Err(format!("kj ledger rules: {e}")),
             };
@@ -1188,7 +1188,7 @@ impl KjDispatcher {
     fn ledger_forget(&self, caller: &KjCaller, rule_id: &str) -> KjResult {
         let result = {
             let db = self.kernel_db.lock();
-            match approval_ledger::rules::revoke(db.conn_for_ledger(), rule_id, caller.actor_id.as_bytes()) {
+            match approval_ledger::rules::revoke(db.conn_for_ledger(), rule_id, caller.inv.actor_id.as_bytes()) {
                 Ok(()) => KjResult::ok_with_data(
                     format!("forgot rule {rule_id} — its statement escalates to a human again"),
                     serde_json::json!({ "rule_id": rule_id }),
@@ -1578,7 +1578,7 @@ impl KjDispatcher {
         };
 
         if auto_allow {
-            let Some(context_id) = caller.context_id else {
+            let Some(context_id) = caller.inv.context_id else {
                 return KjResult::Err(
                     "kj ledger signal add --auto-allow: no active context to attribute this ask to"
                         .to_string(),
@@ -1594,9 +1594,9 @@ impl KjDispatcher {
             );
             let ask = NewAsk {
                 context_id: context_id.as_bytes().to_vec(),
-                actor_id: caller.actor_id.as_bytes().to_vec(),
-                reviewer_id: caller.reviewer_id.unwrap_or(caller.actor_id).as_bytes().to_vec(),
-                principal_id: caller.principal_id.as_bytes().to_vec(),
+                actor_id: caller.inv.actor_id.as_bytes().to_vec(),
+                reviewer_id: caller.inv.reviewer_id.unwrap_or(caller.inv.actor_id).as_bytes().to_vec(),
+                principal_id: caller.inv.principal_id.as_bytes().to_vec(),
                 origin: Origin::Hook,
                 instance: None,
                 tool: None,
@@ -2196,15 +2196,15 @@ impl Classify for SignalCommand {
 /// performer: it keeps the system principal's narrow view. `privileged` grants
 /// nothing here.
 pub(crate) fn filter_subject(db: &crate::kernel_db::KernelDb, caller: &KjCaller) -> kaijutsu_types::PrincipalId {
-    if caller.actor_id != kaijutsu_types::PrincipalId::system() {
-        return caller.actor_id;
+    if caller.inv.actor_id != kaijutsu_types::PrincipalId::system() {
+        return caller.inv.actor_id;
     }
     caller
-        .context_id
+        .inv.context_id
         .and_then(|ctx| db.get_context(ctx).ok().flatten())
         .filter(|row| row.archived_at.is_none())
         .and_then(|row| row.performer)
-        .unwrap_or(caller.actor_id)
+        .unwrap_or(caller.inv.actor_id)
 }
 
 #[cfg(test)]
@@ -2340,7 +2340,7 @@ mod tests {
         let ctx_id = crate::kj::test_helpers::register_rooted_context(&d, Some("arch-answer"), kaijutsu_types::PrincipalId::new(),
         );
         let mut c = test_caller();
-        c.context_id = Some(ctx_id);
+        c.inv.context_id = Some(ctx_id);
 
         let first = gate_once(&d, &c, spec()).await;
         let request_id = first.ask.expect("an escalated ask has a row").request_id;
@@ -2364,7 +2364,7 @@ mod tests {
     /// Peer answering seat (`docs/approval-identity.md`).
     fn answering_seat() -> crate::kj::KjCaller {
         let mut caller = test_caller();
-        caller.actor_id = crate::kj::test_helpers::test_reviewer_principal();
+        caller.inv.actor_id = crate::kj::test_helpers::test_reviewer_principal();
         caller
     }
 
@@ -2416,21 +2416,14 @@ mod tests {
             }).unwrap();
             db.assign_test_review(context, Some(actor), Some(reviewer)).unwrap();
         }
-        let caller = crate::kj::KjCaller {
-            principal_id: requester,
-            actor_id: actor,
-            reviewer_id: Some(reviewer),
-            context_id: Some(context),
-            session_id: kaijutsu_types::SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
+        let caller = KjCaller {
             privileged: true,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            ..KjCaller::new(crate::invocation::Invocation::new(requester, Some(context), kaijutsu_types::SessionId::new()).with_actor(actor, Some(reviewer)))
         };
         let pending = gate_once(&d, &caller, spec()).await;
         let request_id = pending.ask.expect("gate asks").request_id;
         let mut director = caller.clone();
-        director.actor_id = reviewer;
+        director.inv.actor_id = reviewer;
         let decision = d.dispatch(&[s("ledger"), s("allow"), s(&request_id)], &director).with_subscriber(dispatch).await;
         assert!(decision.is_ok(), "{decision:?}");
 
@@ -2555,7 +2548,7 @@ mod tests {
         };
         assert_eq!(
             data["context_id"].as_str(),
-            Some(c.context_id.expect("the test caller has a context").to_string().as_str()),
+            Some(c.inv.context_id.expect("the test caller has a context").to_string().as_str()),
             "show must name the context the ask belongs to: {data}"
         );
         assert_eq!(data["instance"].as_str(), Some("builtin.kj"), "{data}");
@@ -2593,8 +2586,8 @@ mod tests {
     async fn ledger_show_names_the_tool_call_that_raised_the_ask() {
         let d = test_dispatcher().await;
         let c = registered_caller(&d);
-        let context = c.context_id.expect("the test caller has a context");
-        let call = kaijutsu_types::BlockId::new(context, c.actor_id, 7);
+        let context = c.inv.context_id.expect("the test caller has a context");
+        let call = kaijutsu_types::BlockId::new(context, c.inv.actor_id, 7);
         let mut raised = spec();
         raised.tool_call = Some(call);
         let request = gate_once(&d, &c, raised).await.ask.expect("a pending ask").request_id;
@@ -2610,7 +2603,7 @@ mod tests {
 
         // A call from another context cannot name this ask; the gate records nothing.
         let mut foreign = spec();
-        foreign.tool_call = Some(kaijutsu_types::BlockId::new(kaijutsu_types::ContextId::new(), c.actor_id, 1));
+        foreign.tool_call = Some(kaijutsu_types::BlockId::new(kaijutsu_types::ContextId::new(), c.inv.actor_id, 1));
         let refused = gate_once(&d, &c, foreign).await;
         assert_eq!(refused.verdict, crate::kj::gate::GateVerdict::Unavailable, "{}", refused.reason);
         assert!(refused.ask.is_none());
@@ -2622,8 +2615,8 @@ mod tests {
     async fn a_listed_ask_names_the_tool_call_that_raised_it() {
         let d = test_dispatcher().await;
         let c = registered_caller(&d);
-        let context = c.context_id.expect("the test caller has a context");
-        let call = kaijutsu_types::BlockId::new(context, c.actor_id, 7);
+        let context = c.inv.context_id.expect("the test caller has a context");
+        let call = kaijutsu_types::BlockId::new(context, c.inv.actor_id, 7);
         let mut raised = spec();
         raised.tool_call = Some(call);
         let from_call = gate_once(&d, &c, raised).await.ask.expect("a pending ask").request_id;
@@ -2681,7 +2674,7 @@ mod tests {
         let d = test_dispatcher().await;
         let amy = crate::kj::test_helpers::test_reviewer_principal();
         let c = registered_caller(&d);
-        let ctx = c.context_id.unwrap();
+        let ctx = c.inv.context_id.unwrap();
         let ask = gate_once(&d, &c, spec()).await.ask.unwrap();
         {
             // The root context now answers to its own descendant.
@@ -2739,11 +2732,11 @@ mod tests {
         assert!(pending.is_ok(), "{pending:?}");
         let msg = pending.message().to_string();
         assert!(
-            msg.contains(&format!("principal:  {}", c.principal_id)),
+            msg.contains(&format!("principal:  {}", c.inv.principal_id)),
             "show must name the principal that raised the ask: {msg}"
         );
         assert!(
-            msg.contains(&format!("context:    {}", c.context_id.expect("the test caller has a context"))),
+            msg.contains(&format!("context:    {}", c.inv.context_id.expect("the test caller has a context"))),
             "show must name the context the ask belongs to: {msg}"
         );
         assert!(
@@ -2779,19 +2772,19 @@ mod tests {
         };
         assert_eq!(
             data["principal_id"].as_str(),
-            Some(c.principal_id.to_string().as_str()),
+            Some(c.inv.principal_id.to_string().as_str()),
             "{data}"
         );
         assert!(data["redeemed_at"].is_null(), "an unspent answer has no redemption stamp: {data}");
         assert_eq!(
             data["decided_by"].as_str(),
-            Some(answerer.actor_id.to_string().as_str()),
+            Some(answerer.inv.actor_id.to_string().as_str()),
             "{data}"
         );
         assert_eq!(data["decided_option"].as_str(), Some("allow_once"), "{data}");
         assert!(data["decided_at"].as_i64().is_some_and(|at| at > 0), "{data}");
         assert!(
-            unspent.message().contains(&format!("decided_by: {}", answerer.actor_id)),
+            unspent.message().contains(&format!("decided_by: {}", answerer.inv.actor_id)),
             "show must name who decided: {}",
             unspent.message()
         );
@@ -2831,7 +2824,7 @@ mod tests {
             })
             .unwrap();
         let mut c = test_caller();
-        c.context_id = Some(ctx_id);
+        c.inv.context_id = Some(ctx_id);
 
         let spec = crate::kj::shell_gate::build_shell_gate_spec("echo ${FOO} ${BAR}").unwrap();
         let first = gate_once(&d, &c, spec).await;
@@ -3406,13 +3399,19 @@ mod tests {
         context("amy-lane", root, None);
         let kei_seat = context("kei-seat", root, Some(kei));
         context("kei-lane", kei_seat, None);
-        let seat = |actor, context| crate::kj::KjCaller {
-            principal_id: amy,
-            actor_id: actor,
-            reviewer_id: None,
-            context_id: Some(context),
-            privileged: false,
-            ..test_caller()
+        let seat = |actor, context| {
+            let base = test_caller();
+            crate::kj::KjCaller {
+                inv: crate::invocation::Invocation {
+                    principal_id: amy,
+                    actor_id: actor,
+                    reviewer_id: None,
+                    context_id: Some(context),
+                    ..base.inv.clone()
+                },
+                privileged: false,
+                ..base
+            }
         };
         CharacterHouse { banto: seat(banto, banto_seat), kei: seat(kei, kei_seat), lane_a, root }
     }
@@ -3464,7 +3463,7 @@ mod tests {
         // `kj ledger rules` reads the caller's gate layers, so it needs a
         // caller whose context has a row.
         let mut reader = registered_caller(&d);
-        reader.actor_id = crate::kj::test_helpers::test_reviewer_principal();
+        reader.inv.actor_id = crate::kj::test_helpers::test_reviewer_principal();
         let rules = d.dispatch(&[s("ledger"), s("rules")], &reader).await;
         assert!(rules.message().contains("user family rule (character banto, rule "), "{}", rules.message());
         let rule_id = match &rules {
@@ -3519,8 +3518,8 @@ mod tests {
         use crate::kj::gate::GateVerdict::{Allowed, Pending};
         let d = test_dispatcher().await;
         let house = character_house(&d);
-        let lane = crate::kj::KjCaller { context_id: Some(house.lane_a), ..house.banto.clone() };
-        let root = crate::kj::KjCaller { context_id: Some(house.root), actor_id: house.banto.principal_id, ..house.banto.clone() };
+        let lane = crate::kj::KjCaller { inv: crate::invocation::Invocation { context_id: Some(house.lane_a), ..house.banto.inv.clone() }, ..house.banto.clone() };
+        let root = crate::kj::KjCaller { inv: crate::invocation::Invocation { context_id: Some(house.root), actor_id: house.banto.inv.principal_id, ..house.banto.inv.clone() }, ..house.banto.clone() };
         let cases: &[(&crate::kj::KjCaller, &str, crate::kj::gate::GateVerdict)] = &[
             (&lane, "kj drift push banto-seat 'done with the first part'", Allowed),
             (&house.banto, "kj drift push lane-a 'next, the tests'", Allowed),
@@ -3563,9 +3562,9 @@ mod tests {
         use crate::kj::gate::GateVerdict::{Allowed, Pending};
         let d = test_dispatcher().await;
         let house = character_house(&d);
-        let seat = house.banto.context_id.unwrap();
-        let banto = house.banto.actor_id;
-        let amy = house.banto.principal_id;
+        let seat = house.banto.inv.context_id.unwrap();
+        let banto = house.banto.inv.actor_id;
+        let amy = house.banto.inv.principal_id;
         let fork = |label: &str, parent: kaijutsu_types::ContextId, made_by: PrincipalId| {
             let id = crate::kj::test_helpers::register_context(&d, Some(label), Some(parent), made_by);
             d.kernel_db().lock().copy_context_character(parent, id).unwrap().expect("the parent has a context character");
@@ -3576,7 +3575,7 @@ mod tests {
         let grandchild = fork("own-grandchild", own, banto);
         // A fork of a kohai is two hops from the seat.
         fork("lane-fork", house.lane_a, banto);
-        let from = |context| crate::kj::KjCaller { context_id: Some(context), ..house.banto.clone() };
+        let from = |context| crate::kj::KjCaller { inv: crate::invocation::Invocation { context_id: Some(context), ..house.banto.inv.clone() }, ..house.banto.clone() };
         let cases: &[(kaijutsu_types::ContextId, &str, crate::kj::gate::GateVerdict)] = &[
             (seat, "kj drift push own-fork 'take this branch'", Allowed),
             (seat, "kj drift push person-fork 'take this branch'", Allowed),
@@ -3936,10 +3935,10 @@ mod tests {
     async fn filter_subject_follows_a_live_performer_and_not_an_archived_one() {
         let d = test_dispatcher().await;
         let c = registered_caller(&d);
-        let ctx = c.context_id.unwrap();
+        let ctx = c.inv.context_id.unwrap();
         crate::kj::test_helpers::perform_with_rc_dir(&d, ctx, "kohai");
         let performer = d.kernel_db.lock().get_context(ctx).unwrap().unwrap().performer.unwrap();
-        let shell = KjCaller { actor_id: kaijutsu_types::PrincipalId::system(), principal_id: kaijutsu_types::PrincipalId::system(), ..c.clone() };
+        let shell = KjCaller { inv: crate::invocation::Invocation { actor_id: kaijutsu_types::PrincipalId::system(), principal_id: kaijutsu_types::PrincipalId::system(), ..c.inv.clone() }, ..c.clone() };
         assert_eq!(filter_subject(&d.kernel_db.lock(), &shell), performer);
         d.kernel_db.lock().archive_context(ctx).unwrap();
         assert_eq!(filter_subject(&d.kernel_db.lock(), &shell), kaijutsu_types::PrincipalId::system());
@@ -3958,7 +3957,7 @@ mod tests {
         use crate::vfs::VfsOps;
         let d = test_dispatcher().await;
         let c = registered_caller(&d);
-        let ctx = c.context_id.unwrap();
+        let ctx = c.inv.context_id.unwrap();
         crate::kj::test_helpers::perform_with_rc_dir(&d, ctx, "kohai");
         let performer = d.kernel_db.lock().get_context(ctx).unwrap().unwrap().performer.unwrap();
         let name = d.kernel_db.lock().get_character(performer).unwrap().unwrap().name;
@@ -4077,11 +4076,11 @@ mod tests {
     async fn a_session_scoped_family_covers_its_own_context_only() {
         let d = test_dispatcher().await;
         let mut mine = test_caller();
-        let mine_context = crate::kj::test_helpers::register_rooted_context(&d, Some("session-family-mine"), mine.principal_id);
-        mine.context_id = Some(mine_context);
+        let mine_context = crate::kj::test_helpers::register_rooted_context(&d, Some("session-family-mine"), mine.inv.principal_id);
+        mine.inv.context_id = Some(mine_context);
         let mut theirs = test_caller();
-        let theirs_context = crate::kj::test_helpers::register_rooted_context(&d, Some("session-family-theirs"), theirs.principal_id);
-        theirs.context_id = Some(theirs_context);
+        let theirs_context = crate::kj::test_helpers::register_rooted_context(&d, Some("session-family-theirs"), theirs.inv.principal_id);
+        theirs.inv.context_id = Some(theirs_context);
         let first = gate_once(&d, &mine, planned_shell_spec("kj handoff note 'mine'")).await;
         let request_id = first.ask.expect("row").request_id;
         let result = d
@@ -4178,8 +4177,8 @@ mod tests {
     async fn remember_session_scope_round_trips_through_kj_ledger_rules() {
         let d = test_dispatcher().await;
         let mut c = test_caller();
-        let context = crate::kj::test_helpers::register_rooted_context(&d, Some("session-rule"), c.principal_id);
-        c.context_id = Some(context);
+        let context = crate::kj::test_helpers::register_rooted_context(&d, Some("session-rule"), c.inv.principal_id);
+        c.inv.context_id = Some(context);
         let label = "kaish-source";
         let rendered = "echo session-scoped";
 
@@ -4214,14 +4213,14 @@ mod tests {
     async fn a_changed_performer_cannot_remember_an_old_ask_for_the_session() {
         let d = test_dispatcher().await;
         let mut coder_a = test_caller();
-        let requester = coder_a.principal_id;
+        let requester = coder_a.inv.principal_id;
         let reviewer = crate::kj::test_helpers::test_reviewer_principal();
         let context = register_context(&d, Some("session-rule-performer"), None, requester);
         let actor_a = PrincipalId::new();
         let actor_b = PrincipalId::new();
-        coder_a.actor_id = actor_a;
-        coder_a.reviewer_id = Some(reviewer);
-        coder_a.context_id = Some(context);
+        coder_a.inv.actor_id = actor_a;
+        coder_a.inv.reviewer_id = Some(reviewer);
+        coder_a.inv.context_id = Some(context);
         // The context's character is `actor_b`; the ask is `actor_a`'s.
         d.kernel_db
             .lock()
@@ -4463,15 +4462,8 @@ mod tests {
         let console = register_context(d, None, None, principal_id);
         d.kernel_db().lock().update_performer(console, Some(principal_id)).unwrap();
         KjCaller {
-            principal_id,
-            actor_id: principal_id,
-            reviewer_id: None,
-            context_id: Some(console),
-            session_id: kaijutsu_types::SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
             privileged: true,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            ..KjCaller::new(crate::invocation::Invocation::new(principal_id, Some(console), kaijutsu_types::SessionId::new()))
         }
     }
 
@@ -4761,13 +4753,13 @@ mod tests {
     async fn ledger_list_default_limit_caps_the_pending_queue_and_says_so() {
         let d = test_dispatcher().await;
         let c = registered_caller(&d);
-        let ctx = c.context_id.expect("test caller has a context");
+        let ctx = c.inv.context_id.expect("test caller has a context");
         {
             let db = d.kernel_db.lock();
             seed_pending_asks(
                 db.conn_for_ledger(),
                 ctx,
-                c.principal_id,
+                c.inv.principal_id,
                 approval_ledger::types::Origin::ShellGate,
                 "ask",
                 25,
@@ -4790,13 +4782,13 @@ mod tests {
     async fn ledger_list_no_truncation_notice_when_nothing_is_cut() {
         let d = test_dispatcher().await;
         let c = registered_caller(&d);
-        let ctx = c.context_id.expect("test caller has a context");
+        let ctx = c.inv.context_id.expect("test caller has a context");
         {
             let db = d.kernel_db.lock();
             seed_pending_asks(
                 db.conn_for_ledger(),
                 ctx,
-                c.principal_id,
+                c.inv.principal_id,
                 approval_ledger::types::Origin::ShellGate,
                 "ask",
                 3,
@@ -4819,13 +4811,13 @@ mod tests {
     async fn ledger_list_limit_flag_narrows_the_pending_queue() {
         let d = test_dispatcher().await;
         let c = registered_caller(&d);
-        let ctx = c.context_id.expect("test caller has a context");
+        let ctx = c.inv.context_id.expect("test caller has a context");
         {
             let db = d.kernel_db.lock();
             seed_pending_asks(
                 db.conn_for_ledger(),
                 ctx,
-                c.principal_id,
+                c.inv.principal_id,
                 approval_ledger::types::Origin::ShellGate,
                 "ask",
                 5,
@@ -4844,7 +4836,7 @@ mod tests {
     async fn ledger_list_since_excludes_older_asks() {
         let d = test_dispatcher().await;
         let c = registered_caller(&d);
-        let ctx = c.context_id.expect("test caller has a context");
+        let ctx = c.inv.context_id.expect("test caller has a context");
         let now = kaijutsu_types::now_millis() as i64;
         let (old_ids, new_ids) = {
             let db = d.kernel_db.lock();
@@ -4852,7 +4844,7 @@ mod tests {
             let old = seed_pending_asks(
                 conn,
                 ctx,
-                c.principal_id,
+                c.inv.principal_id,
                 approval_ledger::types::Origin::ShellGate,
                 "old",
                 2,
@@ -4862,7 +4854,7 @@ mod tests {
             let new = seed_pending_asks(
                 conn,
                 ctx,
-                c.principal_id,
+                c.inv.principal_id,
                 approval_ledger::types::Origin::ShellGate,
                 "new",
                 1,
@@ -4903,13 +4895,13 @@ mod tests {
     async fn ledger_list_origin_filter_narrows_to_the_requested_origin() {
         let d = test_dispatcher().await;
         let c = registered_caller(&d);
-        let ctx = c.context_id.expect("test caller has a context");
+        let ctx = c.inv.context_id.expect("test caller has a context");
         let (hook_ids, shell_ids) = {
             let db = d.kernel_db.lock();
             let conn = db.conn_for_ledger();
-            let hook = seed_pending_asks(conn, ctx, c.principal_id, approval_ledger::types::Origin::Hook, "hook", 2, 1_000, 10);
+            let hook = seed_pending_asks(conn, ctx, c.inv.principal_id, approval_ledger::types::Origin::Hook, "hook", 2, 1_000, 10);
             let shell =
-                seed_pending_asks(conn, ctx, c.principal_id, approval_ledger::types::Origin::ShellGate, "shell", 1, 2_000, 10);
+                seed_pending_asks(conn, ctx, c.inv.principal_id, approval_ledger::types::Origin::ShellGate, "shell", 1, 2_000, 10);
             (hook, shell)
         };
 
@@ -4980,7 +4972,7 @@ mod tests {
         let request_id = wait_for_pending(&d).await;
         {
             let db = d.kernel_db.lock();
-            approval_ledger::claim::claim(db.conn_for_ledger(), &request_id, c.principal_id.as_bytes()).unwrap();
+            approval_ledger::claim::claim(db.conn_for_ledger(), &request_id, c.inv.principal_id.as_bytes()).unwrap();
         }
 
         let default_list = d.dispatch(&[s("ledger"), s("list")], &c).await;
@@ -5004,7 +4996,7 @@ mod tests {
     async fn ledger_rules_limit_and_since_cap_and_report_truncation() {
         let d = test_dispatcher().await;
         let c = registered_caller(&d);
-        let ctx = c.context_id.expect("test caller has a context");
+        let ctx = c.inv.context_id.expect("test caller has a context");
         let mut rule_ids = Vec::new();
         {
             let db = d.kernel_db.lock();
@@ -5012,9 +5004,9 @@ mod tests {
             for i in 0..3 {
                 let ask = approval_ledger::types::NewAsk {
                     context_id: ctx.as_bytes().to_vec(),
-                    actor_id: c.actor_id.as_bytes().to_vec(),
-                    reviewer_id: c.reviewer_id.unwrap_or(c.actor_id).as_bytes().to_vec(),
-                    principal_id: c.principal_id.as_bytes().to_vec(),
+                    actor_id: c.inv.actor_id.as_bytes().to_vec(),
+                    reviewer_id: c.inv.reviewer_id.unwrap_or(c.inv.actor_id).as_bytes().to_vec(),
+                    principal_id: c.inv.principal_id.as_bytes().to_vec(),
                     origin: approval_ledger::types::Origin::ShellGate,
                     instance: None,
                     tool: None,
@@ -5173,7 +5165,7 @@ mod tests {
             db.update_performer(lane, Some(coder)).unwrap();
         }
         let mut caller = crate::kj::test_helpers::test_caller();
-        caller.context_id = Some(lane);
+        caller.inv.context_id = Some(lane);
         let caller = caller.with_actor(coder, Some(banto));
         let ask = gate_once(&d, &caller, spec()).await.ask.unwrap();
         let reviewer_of = || d.kernel_db().lock().get_approval(&ask.request_id).unwrap().unwrap().reviewer_id;
@@ -5213,7 +5205,7 @@ mod tests {
             for (principal_id, name, root) in [(lead, "lead", false), (bob, "bob", true)] {
                 db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "kohai" }.into()), console_ctx: None, mcp_hub_ctx: None, principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root }).unwrap();
             }
-            db.assign_test_review(caller.context_id.unwrap(), None, Some(lead)).unwrap();
+            db.assign_test_review(caller.inv.context_id.unwrap(), None, Some(lead)).unwrap();
         }
         let ask = gate_once(&d, &caller, spec()).await.ask.unwrap();
         let reclaim = [s("ledger"), s("escalate"), ask.request_id.clone(), s("--to"), s("amy")];
@@ -5242,7 +5234,7 @@ mod tests {
                     principal_id, name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
                 }).unwrap();
             }
-            db.assign_test_review(caller.context_id.unwrap(), None, Some(lead)).unwrap();
+            db.assign_test_review(caller.inv.context_id.unwrap(), None, Some(lead)).unwrap();
         }
         let ask = gate_once(&d, &caller, spec()).await.ask.unwrap();
         d.kernel_db().lock().conn_for_ledger().execute(
@@ -5268,9 +5260,9 @@ mod tests {
         let banto = PrincipalId::new();
         let amy = crate::kj::test_helpers::test_reviewer_principal();
         let mut caller = crate::kj::test_helpers::test_caller();
-        let root = crate::kj::test_helpers::register_context(&d, Some("escalate-root"), None, caller.principal_id);
-        let lane = crate::kj::test_helpers::register_context(&d, Some("escalate-lane"), Some(root), caller.principal_id);
-        caller.context_id = Some(lane);
+        let root = crate::kj::test_helpers::register_context(&d, Some("escalate-root"), None, caller.inv.principal_id);
+        let lane = crate::kj::test_helpers::register_context(&d, Some("escalate-lane"), Some(root), caller.inv.principal_id);
+        caller.inv.context_id = Some(lane);
         {
             let db = d.kernel_db().lock();
             db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("banto".into()), console_ctx: None, mcp_hub_ctx: None,
@@ -5305,7 +5297,7 @@ mod tests {
         let caller = crate::kj::test_helpers::registered_caller(&d);
         {
             let db = d.kernel_db().lock();
-            db.assign_test_review(caller.context_id.unwrap(), None, Some(amy)).unwrap();
+            db.assign_test_review(caller.inv.context_id.unwrap(), None, Some(amy)).unwrap();
         }
         let ask = gate_once(&d, &caller, spec()).await.ask.unwrap();
         let reviewer = caller.with_actor(amy, Some(amy));
@@ -5350,17 +5342,7 @@ mod tests {
         #[tokio::test]
         async fn ledger_works_without_a_joined_context() {
             let d = test_dispatcher().await;
-            let c = KjCaller {
-                principal_id: kaijutsu_types::PrincipalId::new(),
-                actor_id: kaijutsu_types::PrincipalId::new(),
-                reviewer_id: None,
-                context_id: None,
-                session_id: kaijutsu_types::SessionId::new(),
-                confirmed: false,
-                rc_depth: 0,
-                privileged: false,
-                cancel: tokio_util::sync::CancellationToken::new(),
-            };
+            let c = KjCaller::new(crate::invocation::Invocation::new(kaijutsu_types::PrincipalId::new(), None, kaijutsu_types::SessionId::new()));
             let result = d.dispatch(&[s("ledger"), s("list")], &c).await;
             assert!(result.is_ok(), "{result:?}");
         }
@@ -5370,10 +5352,10 @@ mod tests {
     /// serving `ctx`.
     fn tick_shaped(ctx: ContextId) -> KjCaller {
         let mut caller = crate::kj::test_helpers::test_caller();
-        caller.principal_id = kaijutsu_types::PrincipalId::system();
-        caller.actor_id = kaijutsu_types::PrincipalId::system();
-        caller.reviewer_id = None;
-        caller.context_id = Some(ctx);
+        caller.inv.principal_id = kaijutsu_types::PrincipalId::system();
+        caller.inv.actor_id = kaijutsu_types::PrincipalId::system();
+        caller.inv.reviewer_id = None;
+        caller.inv.context_id = Some(ctx);
         caller.privileged = true;
         caller
     }
@@ -5384,7 +5366,7 @@ mod tests {
     async fn answerable_in_a_tick_shell_leaves_out_the_served_contexts_own_asks() {
         let d = test_dispatcher().await;
         let c = registered_caller(&d);
-        let ctx = c.context_id.unwrap();
+        let ctx = c.inv.context_id.unwrap();
         let first = gate_once(&d, &c, spec()).await;
         assert_eq!(first.verdict, crate::kj::gate::GateVerdict::Pending);
 

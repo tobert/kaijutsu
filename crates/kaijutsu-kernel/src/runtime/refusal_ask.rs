@@ -267,7 +267,8 @@ mod tests {
         let h = house().await;
         let turn = refuse(h.d.kernel(), h.lane, h.coder, 1_000);
         let id = h.d.kernel().open_refusal_ask(h.lane, turn).unwrap().unwrap();
-        let caller = crate::kj::KjCaller { actor_id: h.banto, ..crate::kj::test_helpers::caller_with_context(h.banto_seat) };
+        let base = crate::kj::test_helpers::caller_with_context(h.banto_seat);
+        let caller = crate::kj::KjCaller { inv: crate::invocation::Invocation { actor_id: h.banto, ..base.inv.clone() }, ..base };
         let s = |t: &str| t.to_string();
         let listed = h.d.dispatch(&[s("ledger"), s("list"), s("--origin"), s("refusal")], &caller).await;
         assert!(listed.is_ok(), "{}", listed.message());

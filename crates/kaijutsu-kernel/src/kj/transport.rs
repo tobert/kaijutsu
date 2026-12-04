@@ -727,7 +727,7 @@ impl KjDispatcher {
         if let Err(denied) = self.require_cap(caller, crate::mcp::Capability::Drive, "transport repeat") {
             return denied;
         }
-        let Some(ctx) = caller.context_id else {
+        let Some(ctx) = caller.inv.context_id else {
             return KjResult::Err(
                 "kj transport repeat: no active context; a repeat plays the calling context's own phrase".to_string(),
             );

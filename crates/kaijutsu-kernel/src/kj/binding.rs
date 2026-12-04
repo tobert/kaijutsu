@@ -357,7 +357,7 @@ impl KjDispatcher {
         if caller.privileged {
             return Ok(());
         }
-        let caller_ctx = caller.context_id;
+        let caller_ctx = caller.inv.context_id;
         let is_admin = match caller_ctx {
             Some(c) => self
                 .kernel()

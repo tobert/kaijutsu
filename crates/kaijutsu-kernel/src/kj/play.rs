@@ -324,7 +324,7 @@ impl KjDispatcher {
             &clip_json,
             at,
             track.clone(),
-            caller.principal_id,
+            caller.inv.principal_id,
         ) {
             Ok(t) => t,
             Err(e) => return KjResult::Err(format!("kj play --track: {e}")),

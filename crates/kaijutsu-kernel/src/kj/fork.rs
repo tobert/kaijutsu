@@ -435,7 +435,7 @@ impl KjDispatcher {
             return denied;
         }
 
-        if let Some(source) = caller.context_id {
+        if let Some(source) = caller.inv.context_id {
             match self.kernel_db().lock().is_root_console(source) {
                 Ok(false) => {}
                 Ok(true) => return KjResult::Err(
@@ -479,8 +479,8 @@ impl KjDispatcher {
     /// not run.
     async fn fork_cwd(&self, caller: &KjCaller, source: ContextId, pwd: Option<&str>) -> Result<Option<String>, String> {
         let identity = crate::runtime::context_shell::ShellIdentity {
-            requester: caller.principal_id, performer: caller.actor_id, reviewer: caller.reviewer_id,
-            context: source, session: caller.session_id,
+            requester: caller.inv.principal_id, performer: caller.inv.actor_id, reviewer: caller.inv.reviewer_id,
+            context: source, session: caller.inv.session_id,
         };
         if let Some(pwd) = pwd {
             crate::runtime::shell_state::check_shell_cwd(self, identity, std::path::Path::new(pwd))
@@ -594,7 +594,7 @@ impl KjDispatcher {
             source_id,
             new_id,
             |b| selection.exclude_block_ids.contains(&b.id.to_key()),
-            caller.principal_id,
+            caller.inv.principal_id,
         ) {
             return KjResult::Err(format!("kj fork: child {new_id} could not carry its loaded tools: {e}"));
         }
@@ -652,7 +652,7 @@ impl KjDispatcher {
                     ContextState::Live
                 },
                 created_at: kaijutsu_types::now_millis() as i64,
-                created_by: caller.principal_id,
+                created_by: caller.inv.principal_id,
                 forked_from: Some(source_id),
                 fork_kind: Some(fork_kind),
                 archived_at: None,
@@ -667,7 +667,7 @@ impl KjDispatcher {
                 performer: None, senpai_ctx: None, persona: None, board_id: None,
             };
             let default_ws =
-                match db.get_or_create_default_workspace(caller.principal_id) {
+                match db.get_or_create_default_workspace(caller.inv.principal_id) {
                     Ok(id) => id,
                     Err(e) => return KjResult::Err(format!("kj fork: {e}")),
                 };
@@ -738,7 +738,7 @@ impl KjDispatcher {
         {
             let mut drift = self.drift_router().write();
             if let Err(e) =
-                drift.register_fork(new_id, label.as_deref(), source_id, caller.principal_id)
+                drift.register_fork(new_id, label.as_deref(), source_id, caller.inv.principal_id)
             {
                 return KjResult::Err(format!("kj fork: parent context not in router: {e}"));
             }
@@ -752,7 +752,7 @@ impl KjDispatcher {
 
         // If --prompt given, inject a Drift block
         if let Some(note) = &prompt
-            && let Err(e) = self.inject_fork_note(new_id, source_id, note, caller.actor_id)
+            && let Err(e) = self.inject_fork_note(new_id, source_id, note, caller.inv.actor_id)
         {
             return KjResult::Err(format!("kj fork: failed to inject fork note: {e}"));
         }
@@ -795,7 +795,7 @@ impl KjDispatcher {
             source_label.as_deref(),
             staging,
             marker_note.as_deref(),
-            caller.actor_id,
+            caller.inv.actor_id,
         ) {
             tracing::warn!("kj fork: failed to inject fork marker: {e}");
         }
@@ -912,7 +912,7 @@ impl KjDispatcher {
         ) {
             return KjResult::Err(format!("kj fork --compact: child {new_id} could not close interrupted work: {error}"));
         }
-        if let Err(e) = self.carry_tool_loads(source_id, new_id, |_| false, caller.principal_id) {
+        if let Err(e) = self.carry_tool_loads(source_id, new_id, |_| false, caller.inv.principal_id) {
             return KjResult::Err(format!("kj fork --compact: child {new_id} could not carry its loaded tools: {e}"));
         }
 
@@ -933,7 +933,7 @@ impl KjDispatcher {
                 source_id,
                 source_model,
                 kaijutsu_types::DriftKind::Distill,
-                Some(caller.actor_id),
+                Some(caller.inv.actor_id),
             ) {
                 Ok(id) => id,
                 Err(e) => return KjResult::Err(format!("kj fork --compact: failed to insert summary: {e}")),
@@ -946,7 +946,7 @@ impl KjDispatcher {
 
         // If --prompt given, inject a fork note after the summary
         if let Some(note) = &prompt
-            && let Err(e) = self.inject_fork_note(new_id, source_id, note, caller.actor_id)
+            && let Err(e) = self.inject_fork_note(new_id, source_id, note, caller.inv.actor_id)
         {
             tracing::warn!("failed to inject fork note: {e}");
         }
@@ -963,7 +963,7 @@ impl KjDispatcher {
                 system_prompt: None,
                 context_state: if staging { ContextState::Staging } else { ContextState::Live },
                 created_at: kaijutsu_types::now_millis() as i64,
-                created_by: caller.principal_id,
+                created_by: caller.inv.principal_id,
                 forked_from: Some(source_id),
                 fork_kind: Some(ForkKind::Compact),
                 archived_at: None,
@@ -978,7 +978,7 @@ impl KjDispatcher {
                 performer: None, senpai_ctx: None, persona: None, board_id: None,
             };
             let default_ws =
-                match db.get_or_create_default_workspace(caller.principal_id) {
+                match db.get_or_create_default_workspace(caller.inv.principal_id) {
                     Ok(id) => id,
                     Err(e) => return KjResult::Err(format!("kj fork --compact: {e}")),
                 };
@@ -994,7 +994,7 @@ impl KjDispatcher {
         {
             let mut drift = self.drift_router().write();
             if let Err(e) =
-                drift.register_fork(new_id, label.as_deref(), source_id, caller.principal_id)
+                drift.register_fork(new_id, label.as_deref(), source_id, caller.inv.principal_id)
             {
                 return KjResult::Err(format!(
                     "kj fork --compact: parent context not in router: {e}"
@@ -1029,7 +1029,7 @@ impl KjDispatcher {
             source_label.as_deref(),
             staging,
             None,
-            caller.actor_id,
+            caller.inv.actor_id,
         ) {
             tracing::warn!("kj fork --compact: failed to inject fork marker: {e}");
         }
@@ -1135,7 +1135,7 @@ impl KjDispatcher {
         let admitted = self.kernel().request_turn(crate::runtime::turn_request::TurnRequest {
             score: None,
             context_id: new_id, after_block_id: after, content: note.into(),
-            principal_id: caller.principal_id, continuation_epoch: None,
+            principal_id: caller.inv.principal_id, continuation_epoch: None,
         });
         if let Err(error) = admitted {
             tracing::warn!(context_id = %new_id, "fork turn was not admitted: {error}");
@@ -1153,7 +1153,7 @@ impl KjDispatcher {
                 summary,
                 kaijutsu_types::Status::Error,
                 kaijutsu_types::ContentType::Plain,
-                Some(caller.principal_id),
+                Some(caller.inv.principal_id),
             ) {
                 tracing::warn!(
                     context_id = %new_id,
@@ -2466,8 +2466,8 @@ mod tests {
 
         let child = child_id(&d, "dir-fork-child");
         let row = d.kernel_db().lock().get_context(child).unwrap().unwrap();
-        assert_ne!(c.principal_id, performer);
-        assert_eq!(row.created_by, c.principal_id, "created_by names the requester, not the performer");
+        assert_ne!(c.inv.principal_id, performer);
+        assert_eq!(row.created_by, c.inv.principal_id, "created_by names the requester, not the performer");
     }
 
     /// A fork continues its source's performance: it copies the source's
@@ -2556,7 +2556,7 @@ mod tests {
         let performer = PrincipalId::new();
         let c = caller_with_context(source).with_actor(performer, None);
         assert_ne!(
-            c.principal_id, c.actor_id,
+            c.inv.principal_id, c.inv.actor_id,
             "fixture needs a performer distinct from the requester"
         );
 
@@ -2577,7 +2577,7 @@ mod tests {
         let child = child_id(&d, "perf-fork-child");
         let created_by = d.kernel_db().lock().get_context(child).unwrap().unwrap().created_by;
         assert_eq!(
-            created_by, c.principal_id,
+            created_by, c.inv.principal_id,
             "created_by names the requester who created the context"
         );
 
@@ -2949,7 +2949,7 @@ mod tests {
                 ..
             } => {
                 assert_ne!(context_id, source, "the turn targets the child, not parent");
-                assert_eq!(principal_id, c.principal_id);
+                assert_eq!(principal_id, c.inv.principal_id);
                 assert_eq!(content, "go explore");
             }
             other => panic!("expected Requested, got {other:?}"),
@@ -3081,7 +3081,7 @@ mod tests {
         let lane = register_context(&d, Some("amy-lane"), Some(root), amy);
         d.kernel_db().lock().assign_test_review(lane, Some(amy), None).unwrap();
         d.block_store().create_document(lane, crate::DocumentKind::Conversation, None).unwrap();
-        let c = crate::kj::KjCaller { actor_id: amy, ..caller_with_context(lane) };
+        let c = { let base = caller_with_context(lane); crate::kj::KjCaller { inv: crate::invocation::Invocation { actor_id: amy, ..base.inv.clone() }, ..base } };
         let before = d.kernel_db().lock().list_all_contexts().unwrap().len();
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
@@ -3417,7 +3417,7 @@ mod tests {
                 ..
             } => {
                 assert_ne!(context_id, source, "the turn targets the child, not parent");
-                assert_eq!(principal_id, c.principal_id);
+                assert_eq!(principal_id, c.inv.principal_id);
                 assert_eq!(content, "explore compact");
             }
             other => panic!("expected Requested, got {other:?}"),
@@ -3461,7 +3461,7 @@ mod tests {
         let performer = PrincipalId::new();
         let c = caller_with_context(source).with_actor(performer, None);
         assert_ne!(
-            c.principal_id, c.actor_id,
+            c.inv.principal_id, c.inv.actor_id,
             "fixture needs a performer distinct from the requester"
         );
 
@@ -3483,7 +3483,7 @@ mod tests {
         let child = child_id(&d, "perf-compact-child");
         let created_by = d.kernel_db().lock().get_context(child).unwrap().unwrap().created_by;
         assert_eq!(
-            created_by, c.principal_id,
+            created_by, c.inv.principal_id,
             "created_by names the requester who created the context"
         );
 
@@ -3704,7 +3704,7 @@ mod tests {
 
         let c = caller_with_context(source);
         assert_ne!(
-            c.principal_id,
+            c.inv.principal_id,
             d.block_store().principal_id(),
             "fixture caller must differ from the store's own principal or the \
              assertion below is vacuous"
@@ -3720,7 +3720,7 @@ mod tests {
             .find(|b| b.kind == kaijutsu_types::BlockKind::Drift)
             .expect("fork marker landed as a Drift block");
         assert_eq!(
-            marker.id.principal_id, c.principal_id,
+            marker.id.principal_id, c.inv.principal_id,
             "fork marker must be authored by the forking caller, not the kernel"
         );
     }
@@ -3738,7 +3738,7 @@ mod tests {
 
         let c = caller_with_context(source);
         assert_ne!(
-            c.principal_id,
+            c.inv.principal_id,
             d.block_store().principal_id(),
             "fixture caller must differ from the store's own principal or the \
              assertion below is vacuous"
@@ -3759,7 +3759,7 @@ mod tests {
             .find(|b| b.kind == kaijutsu_types::BlockKind::Drift && b.content.contains("do the thing"))
             .expect("fork note landed as a Drift block");
         assert_eq!(
-            note.id.principal_id, c.principal_id,
+            note.id.principal_id, c.inv.principal_id,
             "fork note must be authored by the forking caller, not the kernel"
         );
     }
@@ -3787,7 +3787,7 @@ mod tests {
 
         let c = caller_with_context(source);
         assert_ne!(
-            c.principal_id,
+            c.inv.principal_id,
             d.block_store().principal_id(),
             "fixture caller must differ from the store's own principal or the \
              assertion below is vacuous"
@@ -3805,7 +3805,7 @@ mod tests {
             .find(|b| b.kind == kaijutsu_types::BlockKind::Drift && b.content.contains("DISTILL-SEED"))
             .expect("distill seed landed as a Drift block");
         assert_eq!(
-            seed.id.principal_id, c.principal_id,
+            seed.id.principal_id, c.inv.principal_id,
             "compact-fork distill seed must be authored by the forking caller, not the kernel"
         );
     }

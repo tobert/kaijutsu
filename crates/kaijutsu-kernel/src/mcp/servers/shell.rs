@@ -288,15 +288,11 @@ impl McpServerLike for ShellServer {
             spec.publishes_pair = ctx.publishes_pair || parsed.run_in_background;
             spec.tool_call = ctx.tool_call;
             let caller = crate::kj::KjCaller {
-                principal_id: ctx.principal_id,
-                actor_id: ctx.actor_id,
-                reviewer_id: ctx.reviewer_id,
-                context_id: Some(ctx.context_id),
-                session_id: ctx.session_id,
-                confirmed: false,
-                rc_depth: 0,
-                privileged: false,
                 cancel: cancel.clone(),
+                ..crate::kj::KjCaller::new(
+                    crate::invocation::Invocation::new(ctx.principal_id, Some(ctx.context_id), ctx.session_id)
+                        .with_actor(ctx.actor_id, ctx.reviewer_id),
+                )
             };
             // The gate records a durable ask without waiting. The ask carries
             // the command, so the approval worker runs it once when it is

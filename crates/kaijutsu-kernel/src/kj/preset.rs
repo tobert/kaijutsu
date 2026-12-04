@@ -168,7 +168,7 @@ impl KjDispatcher {
                     label: label.to_string(),
                     description: desc,
                     created_at: kaijutsu_types::now_millis() as i64,
-                    created_by: caller.principal_id,
+                    created_by: caller.inv.principal_id,
                 };
                 match db.insert_preset(&row) {
                     Ok(()) => KjResult::ok(format!("created preset '{}'", label)),
@@ -182,7 +182,7 @@ impl KjDispatcher {
     /// `kj preset reseed` — restore the reserved factory presets.
     fn preset_reseed(&self, caller: &KjCaller) -> KjResult {
         let mut db = self.kernel_db().lock();
-        match crate::seed_presets::reseed_factory_presets(&mut db, caller.principal_id) {
+        match crate::seed_presets::reseed_factory_presets(&mut db, caller.inv.principal_id) {
             Ok(n) => KjResult::ok(format!(
                 "reseeded {n} factory presets (full, window, spawn)"
             )),

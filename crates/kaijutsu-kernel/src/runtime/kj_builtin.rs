@@ -509,17 +509,12 @@ impl Tool for KjBuiltin {
             Err(e) => return ExecResult::failure(1, format!("kj: {e}")),
         };
 
-        let caller = KjCaller {
-            principal_id: self.identity.requester,
-            actor_id: self.identity.performer,
-            reviewer_id: self.identity.reviewer,
-            context_id: self.current_context_id(),
-            session_id: self.identity.session,
-            confirmed,
-            rc_depth,
-            privileged: self.privileged,
-            cancel: ctx.cancel.child_token(),
-        };
+        let mut inv = crate::invocation::Invocation::new(
+            self.identity.requester, self.current_context_id(), self.identity.session,
+        )
+        .with_actor(self.identity.performer, self.identity.reviewer);
+        inv.rc_depth = rc_depth;
+        let caller = KjCaller { inv, confirmed, privileged: self.privileged, cancel: ctx.cancel.child_token() };
 
         // Synthesis uses this invocation's explicit index and block source;
         // its arguments and effects belong to the shared kj command tree.

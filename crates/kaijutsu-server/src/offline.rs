@@ -220,22 +220,16 @@ pub(crate) fn resolve_caller(
         )
     })?;
 
-    let mut caller = KjCaller {
-        principal_id: character.principal_id,
-        actor_id: character.principal_id,
-        reviewer_id: None,
-        context_id: Some(root_ctx),
-        session_id: SessionId::new(),
-        confirmed: false,
-        rc_depth: 0,
-        privileged: false,
-        cancel: tokio_util::sync::CancellationToken::new(),
-    };
+    let mut caller = KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(
+        character.principal_id,
+        Some(root_ctx),
+        SessionId::new(),
+    ));
 
     if let Some(context_ref) = context {
         let resolved = kaijutsu_kernel::kj::refs::resolve_context_arg(Some(context_ref), &caller, &db)
             .map_err(|e| format!("--context {context_ref}: {e}"))?;
-        caller.context_id = Some(resolved);
+        caller.inv.context_id = Some(resolved);
     }
 
     Ok(caller)

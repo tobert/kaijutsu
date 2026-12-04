@@ -1024,17 +1024,7 @@ mod tests {
     async fn dispatch_audio_beats_needs_no_active_context() {
         let d = crate::kj::test_helpers::test_dispatcher().await;
         let caller = kaijutsu_types::PrincipalId::new();
-        let unjoined = super::super::KjCaller {
-            principal_id: caller,
-            actor_id: caller,
-            reviewer_id: None,
-            context_id: None,
-            session_id: kaijutsu_types::SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
-            privileged: false,
-            cancel: tokio_util::sync::CancellationToken::new(),
-        };
+        let unjoined = super::super::KjCaller::new(crate::invocation::Invocation::new(caller, None, kaijutsu_types::SessionId::new()));
         let result = d
             .dispatch(
                 &[

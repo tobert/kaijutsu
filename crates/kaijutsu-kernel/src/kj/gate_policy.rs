@@ -1674,7 +1674,7 @@ pub(crate) struct RuleCaller {
 
 impl RuleCaller {
     pub(crate) fn of(caller: &super::KjCaller) -> Self {
-        Self { context_id: caller.context_id, principal_id: caller.principal_id, actor_id: caller.actor_id }
+        Self { context_id: caller.inv.context_id, principal_id: caller.inv.principal_id, actor_id: caller.inv.actor_id }
     }
 
     /// The ledger's match keys, with the character condition this call

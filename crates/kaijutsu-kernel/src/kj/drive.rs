@@ -100,16 +100,16 @@ impl KjDispatcher {
         // `senpai` also reaches direct kohai (contexts answering to this one);
         // `operator` reaches any context. A privileged caller (the rc
         // lifecycle) is the control plane and is not narrowed.
-        if !caller.privileged && Some(target) != caller.context_id
+        if !caller.privileged && Some(target) != caller.inv.context_id
             && self.require_cap(caller, crate::mcp::Capability::Operator, "drive").is_err()
         {
             let db = self.kernel_db().lock();
-            let own_senpai = caller.context_id.and_then(|own| db.senpai_of(own).ok().flatten());
+            let own_senpai = caller.inv.context_id.and_then(|own| db.senpai_of(own).ok().flatten());
             let target_senpai = db.senpai_of(target).ok().flatten();
             drop(db);
             let is_own_senpai = own_senpai == Some(target);
-            let is_direct_kohai = caller.context_id.is_some()
-                && target_senpai == caller.context_id
+            let is_direct_kohai = caller.inv.context_id.is_some()
+                && target_senpai == caller.inv.context_id
                 && self.require_cap(caller, crate::mcp::Capability::Senpai, "drive").is_ok();
             if !is_own_senpai && !is_direct_kohai {
                 return KjResult::Err(format!(
@@ -217,7 +217,7 @@ impl KjDispatcher {
                     prompt.to_string(),
                     kaijutsu_types::Status::Done,
                     ContentType::Plain,
-                    Some(caller.actor_id),
+                    Some(caller.inv.actor_id),
                 ) {
                     Ok(id) => id,
                     Err(e) => {
@@ -233,7 +233,7 @@ impl KjDispatcher {
         let request = crate::runtime::turn_request::TurnRequest {
             score,
             context_id: target, after_block_id: after, content: seed,
-            principal_id: caller.actor_id, continuation_epoch: None,
+            principal_id: caller.inv.actor_id, continuation_epoch: None,
         };
         let admitted = if parsed.if_idle {
             self.kernel().request_turn_if_idle_admitted(request, slot, admission)
@@ -338,7 +338,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(context_id, ctx, "the turn targets the current context");
-                assert_eq!(principal_id, c.principal_id);
+                assert_eq!(principal_id, c.inv.principal_id);
             }
             other => panic!("expected Requested, got {other:?}"),
         }
@@ -515,7 +515,7 @@ mod tests {
         assert_eq!(seed.role, kaijutsu_types::Role::User, "seed is the user turn");
         assert_eq!(seed.kind, kaijutsu_types::BlockKind::Text);
         assert_eq!(
-            seed.id.principal_id, c.principal_id,
+            seed.id.principal_id, c.inv.principal_id,
             "seed authored by the driving caller"
         );
 
@@ -573,7 +573,7 @@ mod tests {
         seed_with_block(&d, ctx, principal);
         let banto = PrincipalId::new();
         let c = caller_with_context(ctx).with_actor(banto, None);
-        assert_ne!(c.principal_id, c.actor_id, "fixture needs a performer distinct from the requester");
+        assert_ne!(c.inv.principal_id, c.inv.actor_id, "fixture needs a performer distinct from the requester");
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
         let result = d.dispatch(&[s("drive"), s("--prompt"), s("go")], &c).await;
@@ -657,7 +657,7 @@ mod tests {
         crate::mcp::loaded::load_every_bound_tool(d.kernel(), lane).await;
 
         let mut caller = caller_with_context(lane).with_actor(banto, Some(amy));
-        caller.principal_id = amy;
+        caller.inv.principal_id = amy;
         let result = d.dispatch(&[s("drive"), s("lane"), s("--prompt"), s("look")], &caller).await;
         assert!(result.is_ok(), "drive failed: {}", result.message());
 
@@ -1089,7 +1089,7 @@ mod tests {
         let before = d.block_store().block_snapshots(lane).unwrap().len();
         let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
-        let c = KjCaller { actor_id: amy, ..caller_with_context(root) };
+        let c = { let base = caller_with_context(root); KjCaller { inv: crate::invocation::Invocation { actor_id: amy, ..base.inv.clone() }, ..base } };
         for argv in [vec![s("drive"), s("amy-lane"), s("--prompt"), s("hello")], vec![s("drive"), s("amy-lane")]] {
             let result = d.dispatch(&argv, &c).await;
             assert!(!result.is_ok(), "a person's context is not driven: {}", result.message());

@@ -198,7 +198,7 @@ impl KjDispatcher {
             Ok(q) => q,
             Err(e) => return KjResult::Err(format!("kj system quiesce: {e}")),
         };
-        if let Err(e) = db.set_quiesced(caller.principal_id, reason) {
+        if let Err(e) = db.set_quiesced(caller.inv.principal_id, reason) {
             return KjResult::Err(format!("kj system quiesce: {e}"));
         }
         drop(db);

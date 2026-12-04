@@ -536,7 +536,7 @@ impl KjDispatcher {
                 }.map_err(|e| e.to_string())?;
                 row.ok_or_else(|| format!("no character '{value}'"))?
             }
-            None => db.get_character(caller.actor_id).map_err(|e| e.to_string())?
+            None => db.get_character(caller.inv.actor_id).map_err(|e| e.to_string())?
                 .ok_or_else(|| "caller has no character".to_string())?,
         };
         Ok((track, owner))
@@ -648,7 +648,7 @@ impl KjDispatcher {
         let mut handles = Vec::new();
 
         if character.is_none()
-            && let Some(ctx_id) = caller.context_id
+            && let Some(ctx_id) = caller.inv.context_id
             && let Ok(Some(ctx)) = db.get_context(ctx_id)
             && let Some(bid) = ctx.board_id
             && let Ok(Some(board)) = db.get_board(bid)
@@ -694,7 +694,7 @@ impl KjDispatcher {
                 }
                 Err(e) => return KjResult::Err(format!("kj board list: {e}")),
             },
-            None => match db.get_character(caller.actor_id) {
+            None => match db.get_character(caller.inv.actor_id) {
                 Ok(row) => row,
                 Err(e) => return KjResult::Err(format!("kj board list: {e}")),
             },
@@ -718,7 +718,7 @@ impl KjDispatcher {
         } else if lines.is_empty() {
             return KjResult::Err(format!(
                 "kj board list: principal {} has no character; pass `--all`, pass a character name, or run `kj character create '<name>'`",
-                caller.actor_id.short()
+                caller.inv.actor_id.short()
             ));
         }
 
@@ -1266,7 +1266,7 @@ impl KjDispatcher {
             slug: Some(slug.to_string()),
             description: desc.to_string(),
             write_policy: policy,
-            created_by: caller.actor_id,
+            created_by: caller.inv.actor_id,
             created_at: now_millis() as i64,
             archived_at: None,
         };
@@ -1433,7 +1433,7 @@ impl KjDispatcher {
         );
 
         let body = if summarize {
-            let Some(caller_ctx) = caller.context_id else {
+            let Some(caller_ctx) = caller.inv.context_id else {
                 return KjResult::Err(
                     "kj board promote --summarize: requires an active context with a configured `distill` slot"
                         .to_string(),
@@ -1540,7 +1540,7 @@ impl KjDispatcher {
                 }
             };
             let label = format_board_label(&db, board.board_id);
-            let is_root = match db.get_character(caller.actor_id) {
+            let is_root = match db.get_character(caller.inv.actor_id) {
                 Ok(c) => c.is_some_and(|c| c.is_live_root()),
                 Err(e) => return KjResult::Err(format!("kj board {verb}: {e}")),
             };
@@ -1555,7 +1555,7 @@ impl KjDispatcher {
         if should_rate_limit
             && let Err(e) = self
                 .board_rate_limiter()
-                .check_and_record((board.board_id, caller.actor_id), now)
+                .check_and_record((board.board_id, caller.inv.actor_id), now)
         {
             return KjResult::Err(format!("kj board {verb}: {}", board_rate_message(e)));
         }
@@ -1564,7 +1564,7 @@ impl KjDispatcher {
         let block_id = match decision {
             WriteDecision::PublishDirect => self.block_store().create_document_with_block(
                 doc_id,
-                caller.actor_id,
+                caller.inv.actor_id,
                 DocKind::Topic,
                 None,
                 Role::User,
@@ -1576,7 +1576,7 @@ impl KjDispatcher {
             WriteDecision::HoldForReview { .. } => {
                 self.block_store().create_document_with_held_block(
                     doc_id,
-                    caller.actor_id,
+                    caller.inv.actor_id,
                     DocKind::Topic,
                     None,
                     Role::User,
@@ -1600,7 +1600,7 @@ impl KjDispatcher {
             locked: false,
             tags,
             promoted_from,
-            created_by: caller.actor_id,
+            created_by: caller.inv.actor_id,
             created_at: now,
             last_post_at: now,
             post_count: match decision {
@@ -1754,7 +1754,7 @@ impl KjDispatcher {
                 Err(e) => return KjResult::Err(e),
             };
             let label = format_board_label(&db, board.board_id);
-            let is_root = match db.get_character(caller.actor_id) {
+            let is_root = match db.get_character(caller.inv.actor_id) {
                 Ok(c) => c.is_some_and(|c| c.is_live_root()),
                 Err(e) => return KjResult::Err(format!("kj board reply: {e}")),
             };
@@ -1792,7 +1792,7 @@ impl KjDispatcher {
         if should_rate_limit
             && let Err(e) = self
                 .board_rate_limiter()
-                .check_and_record((board.board_id, caller.actor_id), now)
+                .check_and_record((board.board_id, caller.inv.actor_id), now)
         {
             return KjResult::Err(format!("kj board reply: {}", board_rate_message(e)));
         }
@@ -1807,7 +1807,7 @@ impl KjDispatcher {
                 text.to_string(),
                 Status::Done,
                 ContentType::Markdown,
-                Some(caller.actor_id),
+                Some(caller.inv.actor_id),
             ),
             WriteDecision::HoldForReview { .. } => self.block_store().insert_held_block_as(
                 topic.document_id,
@@ -1817,7 +1817,7 @@ impl KjDispatcher {
                 BlockKind::Text,
                 text.to_string(),
                 ContentType::Markdown,
-                caller.actor_id,
+                caller.inv.actor_id,
             ),
         };
         let block_id = match block_id {
@@ -2051,17 +2051,17 @@ impl KjDispatcher {
         caller: &KjCaller,
     ) -> Result<(), String> {
         self.block_store()
-            .replace_text_if_unchanged_as(topic.document_id, &target.id, &target.content, text, Some(caller.actor_id))
+            .replace_text_if_unchanged_as(topic.document_id, &target.id, &target.content, text, Some(caller.inv.actor_id))
             .map_err(|e| e.to_string())
     }
 
     fn editor_opener_for(caller: &KjCaller) -> Option<crate::editor::EditorOpener> {
-        caller.context_id.map(|context_id| crate::editor::EditorOpener {
-            principal: caller.principal_id,
-            performer: caller.actor_id,
-            reviewer: caller.reviewer_id,
+        caller.inv.context_id.map(|context_id| crate::editor::EditorOpener {
+            principal: caller.inv.principal_id,
+            performer: caller.inv.actor_id,
+            reviewer: caller.inv.reviewer_id,
             context_id,
-            session_id: caller.session_id,
+            session_id: caller.inv.session_id,
         })
     }
 
@@ -2396,11 +2396,11 @@ impl KjDispatcher {
         verb: &str,
         db: &KernelDb,
     ) -> Result<CharacterRow, String> {
-        match db.get_character(caller.actor_id) {
+        match db.get_character(caller.inv.actor_id) {
             Ok(Some(row)) => Ok(row),
             Ok(None) => Err(format!(
                 "kj board {verb}: principal {} has no character; run `kj character create '<name>'` first",
-                caller.actor_id.short()
+                caller.inv.actor_id.short()
             )),
             Err(e) => Err(format!("kj board {verb}: {e}")),
         }
@@ -2423,7 +2423,7 @@ impl KjDispatcher {
     ) -> Result<ReadBoard, String> {
         match board_ref {
             "." => {
-                let ctx_id = caller.context_id.ok_or_else(|| {
+                let ctx_id = caller.inv.context_id.ok_or_else(|| {
                     "no active context joined; pass an explicit board ref like '<character>/<slug>'"
                         .to_string()
                 })?;
@@ -2441,7 +2441,7 @@ impl KjDispatcher {
                 }
             }
             ".senpai" => {
-                let ctx_id = caller.context_id.ok_or_else(|| {
+                let ctx_id = caller.inv.context_id.ok_or_else(|| {
                     "no active context joined; pass an explicit board ref".to_string()
                 })?;
                 let senpai_id = db
@@ -2483,15 +2483,15 @@ impl KjDispatcher {
     ) -> Result<BoardRow, String> {
         match board_ref {
             "." => {
-                let ctx_id = caller.context_id.ok_or_else(|| {
+                let ctx_id = caller.inv.context_id.ok_or_else(|| {
                     "no active context joined; pass an explicit board ref like '<character>/<slug>'"
                         .to_string()
                 })?;
-                db.ensure_context_board(ctx_id, caller.actor_id)
+                db.ensure_context_board(ctx_id, caller.inv.actor_id)
                     .map_err(|e| e.to_string())
             }
             ".senpai" => {
-                let ctx_id = caller.context_id.ok_or_else(|| {
+                let ctx_id = caller.inv.context_id.ok_or_else(|| {
                     "no active context joined; pass an explicit board ref".to_string()
                 })?;
                 let senpai_id = db
@@ -2514,7 +2514,7 @@ impl KjDispatcher {
                         senpai_id.short()
                     ));
                 }
-                db.ensure_context_board(senpai_id, caller.actor_id)
+                db.ensure_context_board(senpai_id, caller.inv.actor_id)
                     .map_err(|e| e.to_string())
             }
             other if other.starts_with("@track/") => {
@@ -2526,7 +2526,7 @@ impl KjDispatcher {
                 if ctx.is_archived() {
                     return Err(format!("track score context {} is archived and has no board", ctx.context_id.short()));
                 }
-                db.ensure_context_board(ctx.context_id, caller.actor_id).map_err(|e| e.to_string())
+                db.ensure_context_board(ctx.context_id, caller.inv.actor_id).map_err(|e| e.to_string())
             }
             other => self.resolve_named_board(other, caller, db),
         }
@@ -2540,12 +2540,12 @@ impl KjDispatcher {
     ) -> Result<BoardRow, String> {
         let (owner, slug) = if let Some(slug) = board_ref.strip_prefix("self/") {
             let ch = db
-                .get_character(caller.actor_id)
+                .get_character(caller.inv.actor_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| {
                     format!(
                         "principal {} has no character; pass '<character>/<slug>' explicitly",
-                        caller.actor_id.short()
+                        caller.inv.actor_id.short()
                     )
                 })?;
             (ch, slug)
@@ -2566,12 +2566,12 @@ impl KjDispatcher {
             (ch, slug)
         } else {
             let ch = db
-                .get_character(caller.actor_id)
+                .get_character(caller.inv.actor_id)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| {
                     format!(
                         "principal {} has no character; pass '<character>/<slug>' explicitly",
-                        caller.actor_id.short()
+                        caller.inv.actor_id.short()
                     )
                 })?;
             (ch, board_ref)
@@ -2707,7 +2707,7 @@ impl KjDispatcher {
         db: &KernelDb,
     ) -> Result<PrincipalId, String> {
         if let Some(owner_id) = board.owner_character {
-            if owner_id != caller.actor_id
+            if owner_id != caller.inv.actor_id
                 && db
                     .get_character(owner_id)
                     .map_err(|e| e.to_string())?
@@ -2721,10 +2721,10 @@ impl KjDispatcher {
             for ctx in contexts.iter().filter(|c| c.performer == Some(owner_id)) {
                 if let Ok(route) = db.route_review(crate::kernel_db::ReviewQuery::ask(
                     ctx.context_id,
-                    caller.actor_id,
+                    caller.inv.actor_id,
                 )) {
                     let reviewer = route.reviewer();
-                    if reviewer != caller.actor_id {
+                    if reviewer != caller.inv.actor_id {
                         return Ok(reviewer);
                     }
                 }
@@ -2736,7 +2736,7 @@ impl KjDispatcher {
                 .map_err(|e| e.to_string())?;
             for ctx in owners.iter().filter(|c| !c.is_archived()) {
                 if let Some(perf) = ctx.performer
-                    && perf != caller.actor_id
+                    && perf != caller.inv.actor_id
                     && db
                         .get_character(perf)
                         .map_err(|e| e.to_string())?
@@ -2746,22 +2746,22 @@ impl KjDispatcher {
                 }
                 if let Ok(route) = db.route_review(crate::kernel_db::ReviewQuery::ask(
                     ctx.context_id,
-                    caller.actor_id,
+                    caller.inv.actor_id,
                 )) {
                     let reviewer = route.reviewer();
-                    if reviewer != caller.actor_id {
+                    if reviewer != caller.inv.actor_id {
                         return Ok(reviewer);
                     }
                 }
             }
         }
 
-        if let Some(ctx_id) = caller.context_id
+        if let Some(ctx_id) = caller.inv.context_id
             && let Ok(route) =
-                db.route_review(crate::kernel_db::ReviewQuery::ask(ctx_id, caller.actor_id))
+                db.route_review(crate::kernel_db::ReviewQuery::ask(ctx_id, caller.inv.actor_id))
         {
             let reviewer = route.reviewer();
-            if reviewer != caller.actor_id {
+            if reviewer != caller.inv.actor_id {
                 return Ok(reviewer);
             }
         }
@@ -2770,7 +2770,7 @@ impl KjDispatcher {
             .list_characters(false)
             .map_err(|e| e.to_string())?
             .into_iter()
-            .find(|c| c.is_live_root() && c.principal_id != caller.actor_id)
+            .find(|c| c.is_live_root() && c.principal_id != caller.inv.actor_id)
         {
             return Ok(root.principal_id);
         }
@@ -2801,9 +2801,9 @@ impl KjDispatcher {
             let db = self.kernel_db().lock();
             let ask = NewAsk {
                 context_id: document_id.as_bytes().to_vec(),
-                actor_id: caller.actor_id.as_bytes().to_vec(),
+                actor_id: caller.inv.actor_id.as_bytes().to_vec(),
                 reviewer_id: reviewer.as_bytes().to_vec(),
-                principal_id: caller.principal_id.as_bytes().to_vec(),
+                principal_id: caller.inv.principal_id.as_bytes().to_vec(),
                 origin: Origin::Board,
                 instance: Some("builtin.kj".into()),
                 tool: Some(format!("board.{verb}")),

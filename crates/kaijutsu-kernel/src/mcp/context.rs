@@ -7,36 +7,7 @@ use std::path::PathBuf;
 
 use kaijutsu_types::{ContextId, KernelId, PrincipalId, SessionId};
 
-/// W3C trace context (§5.2, D-23). Thin wrapper around the traceparent +
-/// tracestate pair produced by `kaijutsu_telemetry::inject_trace_context()`.
-///
-/// `traceparent` is required when populated; `tracestate` may be empty.
-/// `empty()` yields a detached context (no remote parent), equivalent to a
-/// freshly-rooted span.
-#[derive(Clone, Debug, Default)]
-pub struct TraceContext {
-    pub traceparent: String,
-    pub tracestate: String,
-}
-
-impl TraceContext {
-    pub fn empty() -> Self {
-        Self::default()
-    }
-
-    /// Capture the W3C context from the currently-active tracing span.
-    pub fn from_current_span() -> Self {
-        let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
-        Self {
-            traceparent,
-            tracestate,
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.traceparent.is_empty()
-    }
-}
+pub use crate::invocation::TraceContext;
 
 /// Explicit per-call context. Passed by reference to every
 /// `McpServerLike::call_tool`.

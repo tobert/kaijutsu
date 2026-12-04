@@ -389,7 +389,7 @@ impl KjDispatcher {
             BackendCommand::Login { name, callback } => self.backend_login(&name, callback.as_deref()).await,
             BackendCommand::Logout { name } => self.backend_logout(&name).await,
             BackendCommand::Decide { name, model, state, question, options, timeout } => {
-                let origin = caller.context_id.map(crate::llm::session::Origin::context);
+                let origin = caller.inv.context_id.map(crate::llm::session::Origin::context);
                 self.backend_decide(&name, &model, state, question, &options, timeout, origin).await
             }
             BackendCommand::Remove { name } => self.backend_remove(&name).await,
@@ -822,7 +822,7 @@ impl KjDispatcher {
             idle_timeout_secs: idle_timeout.map(|t| t as i64),
             max_concurrent: max_concurrent.map(i64::from),
             created_at: kaijutsu_types::now_millis() as i64,
-            created_by: caller.principal_id,
+            created_by: caller.inv.principal_id,
         });
         match stored {
             Ok(row) => KjResult::ok(format!(

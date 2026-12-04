@@ -154,14 +154,15 @@ fn root_lifecycle_caller(
     character: PrincipalId,
     context: ContextId,
 ) -> KjCaller {
-    KjCaller {
-        actor_id: character,
-        reviewer_id: None,
-        context_id: Some(context),
+    let mut root = KjCaller {
         confirmed: false,
         privileged: false,
         ..caller.clone()
-    }
+    };
+    root.inv.actor_id = character;
+    root.inv.reviewer_id = None;
+    root.inv.context_id = Some(context);
+    root
 }
 
 impl KjDispatcher {
@@ -479,17 +480,7 @@ impl KjDispatcher {
             .filter(|row| row.root)
             .collect();
         let mut created = Vec::new();
-        let startup_caller = KjCaller {
-            principal_id: requester,
-            actor_id: requester,
-            reviewer_id: None,
-            context_id: None,
-            session_id: SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
-            privileged: false,
-            cancel: tokio_util::sync::CancellationToken::new(),
-        };
+        let startup_caller = KjCaller::new(crate::invocation::Invocation::new(requester, None, SessionId::new()));
         for row in live_roots {
             // A pointer to an archived or missing context is unset:
             // `ensure_root_context` mints a fresh root console for it.
@@ -734,7 +725,7 @@ impl KjDispatcher {
     /// the character's name, played by it, with no parent.
     /// `requester` becomes `created_by`.
     async fn ensure_root_context(&self, character: PrincipalId, caller: &KjCaller) -> Result<ContextId, String> {
-        let requester = caller.principal_id;
+        let requester = caller.inv.principal_id;
         let new_id = ContextId::new();
         let (name, rc_dir, admission) = {
             let db = self.kernel_db().lock();
@@ -1217,7 +1208,7 @@ impl KjDispatcher {
                 let Some(sheet) = db.get_character_by_name(name)? else {
                     return Ok(Err(format!("no character named '{name}'")));
                 };
-                if let Some(why) = db.demote_refusal(&sheet, caller.actor_id)? {
+                if let Some(why) = db.demote_refusal(&sheet, caller.inv.actor_id)? {
                     return Ok(Err(format!("refused — {why}")));
                 }
                 let mut live = Vec::new();
@@ -1249,7 +1240,7 @@ impl KjDispatcher {
             };
             // The transaction archives what the lifecycles ran for, or
             // refuses naming the pointer that moved.
-            let demotion = match db.demote_person(principal_id, pointers, rc_dir, caller.actor_id) {
+            let demotion = match db.demote_person(principal_id, pointers, rc_dir, caller.inv.actor_id) {
                 Ok(demotion) => demotion,
                 Err(e) => return KjResult::Err(format!("kj character set: {name} stays a root: {e}")),
             };
@@ -1280,7 +1271,7 @@ impl KjDispatcher {
             let db = self.kernel_db().lock();
             match db.get_character_by_name(name) {
                 Ok(Some(row)) if row.retired_at.is_none() => {
-                    match retire_refusal(&db, &row, caller.actor_id) {
+                    match retire_refusal(&db, &row, caller.inv.actor_id) {
                         Ok(Ok(live)) => live,
                         Ok(Err(why)) => return KjResult::Err(format!("kj character retire: refused — {why}")),
                         Err(e) => return KjResult::Err(format!("kj character retire: {e}")),
@@ -1319,7 +1310,7 @@ impl KjDispatcher {
         }
         // The lock is held from this check through the write, so nothing
         // changes between them.
-        match retire_refusal(&db, &row, caller.actor_id) {
+        match retire_refusal(&db, &row, caller.inv.actor_id) {
             Ok(Ok(_)) => {}
             Ok(Err(why)) => return KjResult::Err(format!("kj character retire: refused — {why}")),
             Err(e) => return KjResult::Err(format!("kj character retire: {e}")),
@@ -1515,34 +1506,34 @@ mod tests {
     fn person_caller() -> super::super::KjCaller {
         let amy = super::super::test_helpers::test_reviewer_principal();
         let mut caller = test_caller();
-        caller.principal_id = amy;
-        caller.actor_id = amy;
+        caller.inv.principal_id = amy;
+        caller.inv.actor_id = amy;
         caller
     }
 
     /// A caller acting as `principal`.
     fn caller_as(principal: PrincipalId) -> super::super::KjCaller {
         let mut caller = test_caller();
-        caller.principal_id = principal;
-        caller.actor_id = principal;
+        caller.inv.principal_id = principal;
+        caller.inv.actor_id = principal;
         caller
     }
 
     #[test]
     fn root_lifecycle_caller_preserves_session_depth_and_owner() {
         let mut caller = test_caller();
-        caller.rc_depth = 3;
-        let session = caller.session_id;
+        caller.inv.rc_depth = 3;
+        let session = caller.inv.session_id;
         let character = PrincipalId::new();
         let context = kaijutsu_types::ContextId::new();
 
         let derived = super::root_lifecycle_caller(&caller, character, context);
 
-        assert_eq!(derived.principal_id, caller.principal_id);
-        assert_eq!(derived.actor_id, character);
-        assert_eq!(derived.context_id, Some(context));
-        assert_eq!(derived.session_id, session);
-        assert_eq!(derived.rc_depth, 3);
+        assert_eq!(derived.inv.principal_id, caller.inv.principal_id);
+        assert_eq!(derived.inv.actor_id, character);
+        assert_eq!(derived.inv.context_id, Some(context));
+        assert_eq!(derived.inv.session_id, session);
+        assert_eq!(derived.inv.rc_depth, 3);
         caller.cancel.cancel();
         assert!(derived.cancel.is_cancelled(), "the root lifecycle keeps its invoking owner");
     }
@@ -1886,7 +1877,7 @@ mod tests {
         assert_eq!(row.label.as_deref(), Some("sovereign"));
         assert_eq!(row.performer, Some(sheet.principal_id));
         assert_eq!(row.forked_from, None);
-        assert_eq!(row.created_by, caller.principal_id, "the requester stays the creator");
+        assert_eq!(row.created_by, caller.inv.principal_id, "the requester stays the creator");
         assert!(row.archived_at.is_none());
         assert_eq!(d.kernel_db().lock().senpai_of(root_ctx).unwrap(), None, "a root console answers to nobody: it confirms itself");
         {

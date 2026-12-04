@@ -124,12 +124,12 @@ impl KjDispatcher {
     /// mint one, never to guess.
     fn resolve_caller_character(&self, caller: &KjCaller, verb: &str) -> Result<CharacterRow, String> {
         let db = self.kernel_db().lock();
-        match db.get_character(caller.actor_id) {
+        match db.get_character(caller.inv.actor_id) {
             Ok(Some(row)) => Ok(row),
             Ok(None) => Err(format!(
                 "kj handoff {verb}: principal {} has no character — \
                  `kj character create <name>` first",
-                caller.actor_id.short()
+                caller.inv.actor_id.short()
             )),
             Err(e) => Err(format!("kj handoff {verb}: {e}")),
         }
@@ -198,7 +198,7 @@ impl KjDispatcher {
             text.to_string(),
             Status::Done,
             ContentType::Plain,
-            Some(caller.actor_id),
+            Some(caller.inv.actor_id),
         ) {
             Ok(id) => id,
             Err(e) => return KjResult::Err(format!("kj handoff note: {e}")),
@@ -233,7 +233,7 @@ impl KjDispatcher {
         if text.is_empty() {
             return KjResult::Err("kj handoff signoff: note text must not be empty".to_string());
         }
-        let Some(context_id) = caller.context_id else {
+        let Some(context_id) = caller.inv.context_id else {
             return KjResult::Err(
                 "kj handoff signoff: an active context is required to close its continuation window"
                     .to_string(),
@@ -357,7 +357,7 @@ impl KjDispatcher {
         let label = format!("handoff/{}", target.name);
         // The log answers to the root console of the lineage root of the
         // context the note ran in, else of the only live root.
-        let senpai = db.default_console_for(caller.context_id).map_err(|e| {
+        let senpai = db.default_console_for(caller.inv.context_id).map_err(|e| {
             format!("could not place {}'s handoff log under a root console: {e}", target.name)
         })?;
         let row = ContextRow {
@@ -444,17 +444,7 @@ mod tests {
     /// resolve entirely from identity and a target name, never from
     /// `context_id`.
     fn caller_as(principal_id: PrincipalId) -> super::super::KjCaller {
-        super::super::KjCaller {
-            principal_id,
-            actor_id: principal_id,
-            reviewer_id: None,
-            context_id: None,
-            session_id: SessionId::new(),
-            confirmed: false,
-            rc_depth: 0,
-            privileged: false,
-            cancel: tokio_util::sync::CancellationToken::new(),
-        }
+        super::super::KjCaller::new(crate::invocation::Invocation::new(principal_id, None, SessionId::new()))
     }
 
     /// Create a character and return a caller whose principal IS that
@@ -482,7 +472,7 @@ mod tests {
         d.kernel_db().lock().seed_test_root_console().unwrap();
         let amy = create_and_play(&d, "amy").await;
         let banto = create_and_play(&d, "banto").await;
-        let turn = amy.clone().with_actor(banto.principal_id, Some(amy.principal_id));
+        let turn = amy.clone().with_actor(banto.inv.principal_id, Some(amy.inv.principal_id));
 
         let result = d.dispatch(&[s("handoff"), s("note"), s("rotating")], &turn).await;
         assert!(matches!(result, KjResult::Ok { .. }), "{result:?}");
@@ -490,15 +480,15 @@ mod tests {
         let (amy_log, banto_log) = {
             let db = d.kernel_db().lock();
             (
-                db.get_character(amy.principal_id).unwrap().unwrap().handoff_ctx,
-                db.get_character(banto.principal_id).unwrap().unwrap().handoff_ctx,
+                db.get_character(amy.inv.principal_id).unwrap().unwrap().handoff_ctx,
+                db.get_character(banto.inv.principal_id).unwrap().unwrap().handoff_ctx,
             )
         };
         assert!(amy_log.is_none(), "the requester's log must not be minted or written");
         let banto_log = banto_log.expect("the performer's log must be minted");
         let blocks = d.block_store().block_snapshots(banto_log).unwrap();
         let note = blocks.iter().find(|b| b.content.contains("rotating")).expect("the note is in banto's log");
-        assert_eq!(note.author(), banto.principal_id, "the note is authored by the performer");
+        assert_eq!(note.author(), banto.inv.principal_id, "the note is authored by the performer");
     }
 
     /// `note` then `tail` round-trips the text.
@@ -553,7 +543,7 @@ mod tests {
         let first_ctx = d
             .kernel_db()
             .lock()
-            .get_character(caller.principal_id)
+            .get_character(caller.inv.principal_id)
             .unwrap()
             .unwrap()
             .handoff_ctx;
@@ -563,7 +553,7 @@ mod tests {
         let second_ctx = d
             .kernel_db()
             .lock()
-            .get_character(caller.principal_id)
+            .get_character(caller.inv.principal_id)
             .unwrap()
             .unwrap()
             .handoff_ctx;
@@ -602,13 +592,13 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         assert_eq!(
             blocks[0].author(),
-            writer.principal_id,
+            writer.inv.principal_id,
             "the note in kaijutsu-lead's log must be authored by amy, the caller"
         );
 
         // Never authored as the target: writing to someone else's log must
         // not silently claim to speak as them.
-        assert_ne!(blocks[0].author(), reader.principal_id);
+        assert_ne!(blocks[0].author(), reader.inv.principal_id);
     }
 
     /// `tail --window N` returns at most N, the newest N when there are more.
@@ -644,7 +634,7 @@ mod tests {
         assert!(
             d.kernel_db()
                 .lock()
-                .retire_character(target.principal_id, kaijutsu_types::now_millis() as i64)
+                .retire_character(target.inv.principal_id, kaijutsu_types::now_millis() as i64)
                 .unwrap()
         );
 
@@ -667,7 +657,7 @@ mod tests {
         d.dispatch(&[s("handoff"), s("note"), s("before"), s("retiring")], &target).await;
         d.kernel_db()
             .lock()
-            .retire_character(target.principal_id, kaijutsu_types::now_millis() as i64)
+            .retire_character(target.inv.principal_id, kaijutsu_types::now_millis() as i64)
             .unwrap();
 
         let reader = create_and_play(&d, "amy").await;
@@ -707,8 +697,8 @@ mod tests {
         let d = test_dispatcher().await;
         d.kernel_db().lock().seed_test_root_console().unwrap();
         let mut caller = create_and_play(&d, "hajime").await;
-        let context = register_context(&d, Some("work"), None, caller.principal_id);
-        caller.context_id = Some(context);
+        let context = register_context(&d, Some("work"), None, caller.inv.principal_id);
+        caller.inv.context_id = Some(context);
         let epoch = d
             .kernel_db()
             .lock()

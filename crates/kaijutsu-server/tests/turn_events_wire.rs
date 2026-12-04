@@ -516,11 +516,7 @@ fn timed_drives_keep_admission_targets_through_the_client() {
         let cancel = tokio_util::sync::CancellationToken::new();
         kaijutsu_kernel::rc::run(&server.kj_dispatcher, kaijutsu_kernel::rc::RcInvocation {
             vars, ..kaijutsu_kernel::rc::RcInvocation::new("tick", &admission, &cancel)
-        }, &kaijutsu_kernel::KjCaller {
-            principal_id: performer, actor_id: performer, reviewer_id: None, context_id: Some(context),
-            session_id: kaijutsu_types::SessionId::new(), confirmed: false, rc_depth: 0, privileged: false,
-            cancel,
-        }).await.unwrap();
+        }, &kaijutsu_kernel::KjCaller { cancel, ..kaijutsu_kernel::KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(performer, Some(context), kaijutsu_types::SessionId::new())) }).await.unwrap();
         assert_eq!(timeline.lock().future_len(), 1, "shipped tick script admits a score turn");
         assert!(server.documents.block_snapshots(context).unwrap().iter().any(|block|
             block.content.starts_with(&format!("Commit at tick {}.", admitted_at.get() + 8))));
@@ -1135,11 +1131,7 @@ async fn run_shipped_tick(
     let cancel = tokio_util::sync::CancellationToken::new();
     kaijutsu_kernel::rc::run(&server.kj_dispatcher, kaijutsu_kernel::rc::RcInvocation {
         vars: vars.clone(), ..kaijutsu_kernel::rc::RcInvocation::new("tick", &admission, &cancel)
-    }, &kaijutsu_kernel::KjCaller {
-        principal_id: performer, actor_id: performer, reviewer_id: None, context_id: Some(context),
-        session_id: kaijutsu_types::SessionId::new(), confirmed: false, rc_depth: 0, privileged: false,
-        cancel,
-    }).await.unwrap();
+    }, &kaijutsu_kernel::KjCaller { cancel, ..kaijutsu_kernel::KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(performer, Some(context), kaijutsu_types::SessionId::new())) }).await.unwrap();
     vars
 }
 
