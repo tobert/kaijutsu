@@ -178,3 +178,73 @@ impl<C: StreamableHttpClient + Sync> StreamableHttpClient for OriginHeaders<C> {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rmcp::model::{CallToolRequestParams, ReadResourceRequestParams, Request, RequestId};
+
+    use super::*;
+
+    fn meta(context: &str) -> RequestMetaObject {
+        let mut obj = serde_json::Map::new();
+        obj.insert(CONTEXT_META.to_string(), serde_json::Value::String(context.to_string()));
+        RequestMetaObject::from(obj)
+    }
+
+    fn message(request: ClientRequest) -> ClientJsonRpcMessage {
+        JsonRpcMessage::request(request, RequestId::Number(1))
+    }
+
+    fn call(meta: Option<RequestMetaObject>) -> ClientJsonRpcMessage {
+        let mut params = CallToolRequestParams::new("echo");
+        params.meta = meta;
+        message(ClientRequest::CallToolRequest(Request::new(params)))
+    }
+
+    fn read(meta: Option<RequestMetaObject>) -> ClientJsonRpcMessage {
+        let mut params = ReadResourceRequestParams::new("file:///a");
+        params.meta = meta;
+        message(ClientRequest::ReadResourceRequest(Request::new(params)))
+    }
+
+    fn header(headers: &HashMap<HeaderName, HeaderValue>, name: &'static str) -> Option<String> {
+        headers.get(&HeaderName::from_static(name)).map(|v| v.to_str().unwrap().to_string())
+    }
+
+    /// A call and a resource read whose `_meta` names a context carry it as
+    /// the session and the context, in the hyphenated form the LLM requests
+    /// use, and no turn. Falsified by `origin_of` dropping either arm or
+    /// `with_origin` not inserting.
+    #[test]
+    fn a_call_or_read_for_a_context_names_it() {
+        let context = ContextId::new();
+        for msg in [call(Some(meta(&context.to_hex()))), read(Some(meta(&context.to_hex())))] {
+            let headers = with_origin(&msg, HashMap::new());
+            assert_eq!(header(&headers, "x-session-id"), Some(context.to_string()));
+            assert_eq!(header(&headers, "x-kaijutsu-context"), Some(context.to_string()));
+            assert_eq!(header(&headers, "x-kaijutsu-turn"), None);
+        }
+    }
+
+    /// A request naming no context, or one that does not parse, leaves the
+    /// configured headers as they were.
+    #[test]
+    fn a_request_for_no_context_keeps_the_configured_headers() {
+        let configured: HashMap<HeaderName, HeaderValue> =
+            [(HeaderName::from_static("x-team"), HeaderValue::from_static("infra"))].into();
+        for msg in [call(None), read(None), call(Some(meta("not-a-context")))] {
+            assert_eq!(with_origin(&msg, configured.clone()), configured);
+        }
+    }
+
+    /// The origin replaces a configured session header: one connection serves
+    /// every context, so a fixed one would misname all but one.
+    #[test]
+    fn the_origin_replaces_a_configured_session_header() {
+        let context = ContextId::new();
+        let configured: HashMap<HeaderName, HeaderValue> =
+            [(HeaderName::from_static("x-session-id"), HeaderValue::from_static("fixed"))].into();
+        let headers = with_origin(&call(Some(meta(&context.to_hex()))), configured);
+        assert_eq!(header(&headers, "x-session-id"), Some(context.to_string()));
+    }
+}
