@@ -1138,7 +1138,9 @@ impl KjDispatcher {
             decide: None,
         };
         let opts = crate::llm::apply_tunables(
-            crate::llm::BuildOpts::with_output_limit(&model, max_tokens).with_system(&system_prompt),
+            crate::llm::BuildOpts::with_output_limit(&model, max_tokens)
+                .with_system(&system_prompt)
+                .with_origin(crate::llm::session::Origin::turn(caller, turn_id)),
             &tunables,
         );
         let reply = provider.prompt_with_system(opts, &user_prompt).await;

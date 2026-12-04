@@ -200,7 +200,8 @@ pub(crate) async fn judge(
     {
         questions.insert(VIBE_QUESTION.to_string(), vibe_q);
     }
-    let response = match client.decide(&resolved.model, state, questions, deadline).await {
+    let origin = crate::llm::session::Origin::context(context);
+    let response = match client.decide(&resolved.model, state, questions, deadline, Some(origin)).await {
         Ok(response) => response,
         Err(e) => {
             let cause = format!("{} failed: {e}", judged.name());

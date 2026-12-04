@@ -19,6 +19,7 @@ pub mod block;
 pub mod external;
 pub mod file;
 pub mod hooks_builtin;
+mod http_origin;
 pub mod kernel_info;
 pub mod notes;
 pub mod policy_admin;

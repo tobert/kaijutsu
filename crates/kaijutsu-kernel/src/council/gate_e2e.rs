@@ -4445,7 +4445,8 @@ async fn a_decisions_allow_runs_the_submission_and_records_the_probabilities() {
 /// reports, as on the other wires.
 ///
 /// Falsified by a judge that sends `state` or map-shaped `questions` to an
-/// OpenAI endpoint, or one that sends a placeholder key to a keyless gateway.
+/// OpenAI endpoint, one that sends a placeholder key to a keyless gateway, or
+/// one that does not name the judged context as the gateway session.
 #[tokio::test]
 async fn a_decisions_openai_wire_judges_with_array_questions_and_no_key_when_keyless() {
     for (via, key) in [(Via::Tool, None), (Via::Tool, Some("sk-openai")), (Via::Rpc, None)] {
@@ -4471,6 +4472,9 @@ async fn a_decisions_openai_wire_judges_with_array_questions_and_no_key_when_key
         let bearer = key.map(|k| format!("Bearer {k}"));
         assert_eq!(seen[0].header("authorization"), bearer.as_deref(), "{via:?}");
         assert_eq!(seen[0].header("x-goog-api-key"), None);
+        let context = rig.ctx.context_id.to_string();
+        assert_eq!(seen[0].header("x-session-id"), Some(context.as_str()), "{via:?}");
+        assert_eq!(seen[0].header("x-kaijutsu-context"), Some(context.as_str()), "{via:?}");
         let body: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
         assert_eq!(body["model"], "gpt-6-luna");
         assert!(body.get("state").is_none(), "{body}");

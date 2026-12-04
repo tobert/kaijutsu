@@ -43,6 +43,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use super::super::context::CallContext;
+use super::http_origin::{CONTEXT_META, OriginHeaders};
 use super::super::error::{McpError, McpResult};
 use super::super::server_like::{McpServerLike, ServerNotification};
 use super::super::types::{
@@ -334,7 +335,7 @@ fn http_headers(
 /// [`http_headers`].
 fn http_transport(
     config: &McpServerConfig,
-) -> McpResult<rmcp::transport::StreamableHttpClientTransport<reqwest::Client>> {
+) -> McpResult<rmcp::transport::StreamableHttpClientTransport<OriginHeaders<reqwest::Client>>> {
     let url = config
         .url
         .as_deref()
@@ -343,7 +344,9 @@ fn http_transport(
     let transport_config =
         rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(url)
             .custom_headers(headers);
-    Ok(rmcp::transport::StreamableHttpClientTransport::from_config(transport_config))
+    let client = OriginHeaders::reqwest()
+        .map_err(|e| McpError::Protocol(format!("could not build an HTTP client: {e}")))?;
+    Ok(rmcp::transport::StreamableHttpClientTransport::with_client(client, transport_config))
 }
 
 /// Build the streamable-HTTP-over-Unix-socket transport for one server: its
@@ -353,7 +356,7 @@ fn http_transport(
 fn unix_socket_transport(
     config: &McpServerConfig,
 ) -> McpResult<
-    rmcp::transport::StreamableHttpClientTransport<rmcp::transport::UnixSocketHttpClient>,
+    rmcp::transport::StreamableHttpClientTransport<OriginHeaders<rmcp::transport::UnixSocketHttpClient>>,
 > {
     let socket = config
         .socket
@@ -373,12 +376,8 @@ fn unix_socket_transport(
     let transport_config =
         rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(url)
             .custom_headers(headers);
-    Ok(
-        rmcp::transport::StreamableHttpClientTransport::from_unix_socket_with_config(
-            socket,
-            transport_config,
-        ),
-    )
+    let client = OriginHeaders(rmcp::transport::UnixSocketHttpClient::new(socket, &transport_config.uri));
+    Ok(rmcp::transport::StreamableHttpClientTransport::with_client(client, transport_config))
 }
 
 /// Propagate PATH and other essential host env vars onto the child command —
@@ -772,10 +771,10 @@ impl ExternalMcpServer {
             format!("{META_NAMESPACE}.principal_id"),
             serde_json::Value::String(ctx.principal_id.to_hex()),
         );
-        obj.insert(
-            format!("{META_NAMESPACE}.context_id"),
-            serde_json::Value::String(ctx.context_id.to_hex()),
-        );
+        // A broker-internal call (`CallContext::system`) is made for no context.
+        if ctx.context_id != kaijutsu_types::ContextId::nil() {
+            obj.insert(CONTEXT_META.to_string(), serde_json::Value::String(ctx.context_id.to_hex()));
+        }
         if !ctx.trace.is_empty() {
             obj.insert(
                 format!("{META_NAMESPACE}.trace"),
@@ -1984,6 +1983,19 @@ mod tests {
         assert_eq!(trace["traceparent"], "00-abc-def-01");
     }
 
+    /// A broker-internal call is made for no context, so its `_meta` names
+    /// none, and the HTTP transport sends no session headers for it.
+    ///
+    /// Falsified by a system context that invents an id, which the gateway
+    /// would group as a phantom session.
+    #[test]
+    fn meta_names_no_context_for_a_system_call() {
+        let server = fake_server("test.ext");
+        let meta = server.build_meta(&CallContext::system());
+        assert!(!meta.0.contains_key(CONTEXT_META), "{:?}", meta.0);
+        assert!(meta.0.contains_key("io.kaijutsu.v1.principal_id"));
+    }
+
     #[test]
     fn meta_omits_empty_trace() {
         let server = fake_server("test.ext");
@@ -2437,12 +2449,10 @@ mod tests {
         assert!(unix_socket_transport(&bare_at).is_err());
     }
 
-    #[cfg(unix)]
     #[derive(Clone, Default)]
-    struct UnixEchoServer;
+    struct EchoServer;
 
-    #[cfg(unix)]
-    impl rmcp::ServerHandler for UnixEchoServer {
+    impl rmcp::ServerHandler for EchoServer {
         fn get_info(&self) -> rmcp::model::ServerConfig {
             let mut info = rmcp::model::ServerConfig::default();
             info.protocol_version = ProtocolVersion::V_2026_07_28;
@@ -2492,57 +2502,112 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn unix_socket_connect_lists_and_calls_tools() {
+    /// What the echo server saw: the `x-test-client` header, each request's
+    /// path, and each request's `x-session-id` in arrival order.
+    #[derive(Clone, Default)]
+    struct EchoSeen {
+        header: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
+        paths: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
+        sessions: std::sync::Arc<parking_lot::Mutex<Vec<Option<String>>>>,
+    }
+
+    /// Serve [`EchoServer`] over HTTP/1 on each stream `accept` yields.
+    fn serve_echo<S, F, Fut>(accept: F, seen: EchoSeen) -> tokio::task::JoinHandle<()>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        F: Fn() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Option<S>> + Send,
+    {
         use rmcp::transport::streamable_http_server::{
             StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
         };
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let sock_path = dir.path().join("mcp.sock");
-        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind unix socket");
-
-        let seen_header = std::sync::Arc::new(parking_lot::Mutex::new(None::<String>));
-        let seen_header_srv = seen_header.clone();
-        let seen_paths = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
-        let seen_paths_srv = seen_paths.clone();
-
         let mcp_service = std::sync::Arc::new(StreamableHttpService::new(
-            || Ok(UnixEchoServer),
+            || Ok(EchoServer),
             LocalSessionManager::default().into(),
             StreamableHttpServerConfig::default(),
         ));
-
-        let server_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+        tokio::spawn(async move {
+            while let Some(stream) = accept().await {
                 let svc = mcp_service.clone();
-                let header_slot = seen_header_srv.clone();
-                let path_slot = seen_paths_srv.clone();
+                let seen = seen.clone();
                 tokio::spawn(async move {
                     let io = hyper_util::rt::TokioIo::new(stream);
-                    let hyper_svc = hyper::service::service_fn(
-                        move |req: hyper::Request<hyper::body::Incoming>| {
-                            let svc = svc.clone();
-                            let header_slot = header_slot.clone();
-                            let path_slot = path_slot.clone();
-                            async move {
-                                path_slot.lock().push(req.uri().path().to_string());
-                                if let Some(v) = req.headers().get("x-test-client")
-                                    && let Ok(s) = v.to_str()
-                                {
-                                    *header_slot.lock() = Some(s.to_string());
-                                }
-                                Ok::<_, std::convert::Infallible>(svc.handle(req).await)
+                    let hyper_svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                        let svc = svc.clone();
+                        let seen = seen.clone();
+                        async move {
+                            seen.paths.lock().push(req.uri().path().to_string());
+                            let header = |name: &str| {
+                                req.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
+                            };
+                            if req.method() == hyper::Method::POST {
+                                seen.sessions.lock().push(header("x-session-id"));
                             }
-                        },
-                    );
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(io, hyper_svc)
-                        .await;
+                            if let Some(v) = header("x-test-client") {
+                                *seen.header.lock() = Some(v);
+                            }
+                            Ok::<_, std::convert::Infallible>(svc.handle(req).await)
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, hyper_svc).await;
                 });
             }
-        });
+        })
+    }
+
+    /// List and call through `external`, and check that only the call, which
+    /// is made for a context, names it as the session.
+    ///
+    /// Falsified by a transport that drops the origin headers, or one that
+    /// stamps a context on requests made for none.
+    async fn list_and_call_naming_the_session(external: &ExternalMcpServer, instance: &str, seen: &EchoSeen) {
+        let ctx = CallContext::test();
+        let tools = external.list_tools(&ctx).await.expect("list_tools");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "echo");
+        let before_call = seen.sessions.lock().len();
+        let result = external
+            .call_tool(
+                KernelCallParams {
+                    instance: InstanceId::new(instance),
+                    tool: "echo".to_string(),
+                    arguments: serde_json::json!({ "msg": "hello" }),
+                },
+                &ctx,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("call_tool");
+        assert!(!result.is_error);
+        assert_eq!(texts(&result), vec!["echo:hello"]);
+        assert_eq!(seen.header.lock().as_deref(), Some("kaijutsu-test"));
+        let sessions = seen.sessions.lock().clone();
+        let context = ctx.context_id.to_string();
+        assert!(
+            sessions[..before_call].iter().all(Option::is_none),
+            "initialize and tools/list are made for no context: {sessions:?}"
+        );
+        assert_eq!(
+            sessions[before_call..].iter().flatten().collect::<Vec<_>>(),
+            vec![&context],
+            "the call names its context as the session: {sessions:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_connect_lists_and_calls_tools() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("mcp.sock");
+        let listener = std::sync::Arc::new(tokio::net::UnixListener::bind(&sock_path).expect("bind unix socket"));
+        let seen = EchoSeen::default();
+        let server_task = serve_echo(
+            move || {
+                let listener = listener.clone();
+                async move { listener.accept().await.ok().map(|(stream, _)| stream) }
+            },
+            seen.clone(),
+        );
 
         let config = McpServerConfig {
             name: "unix-echo".into(),
@@ -2560,32 +2625,47 @@ mod tests {
         .await
         .expect("connect over UnixSocket");
 
-        let ctx = CallContext::test();
-        let tools = external.list_tools(&ctx).await.expect("list_tools");
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name, "echo");
-
-        let result = external
-            .call_tool(
-                KernelCallParams {
-                    instance: InstanceId::new("external.unix_echo"),
-                    tool: "echo".to_string(),
-                    arguments: serde_json::json!({ "msg": "hello-uds" }),
-                },
-                &ctx,
-                CancellationToken::new(),
-            )
-            .await
-            .expect("call_tool over UnixSocket");
-        assert!(!result.is_error);
-        assert_eq!(texts(&result), vec!["echo:hello-uds"]);
-        assert_eq!(seen_header.lock().as_deref(), Some("kaijutsu-test"));
-        let paths = seen_paths.lock().clone();
+        list_and_call_naming_the_session(&external, "external.unix_echo", &seen).await;
+        let paths = seen.paths.lock().clone();
         assert!(!paths.is_empty(), "the server saw no request");
         assert!(
             paths.iter().all(|p| p == "/mcp"),
             "every request goes to the default URI path /mcp, saw {paths:?}"
         );
+
+        external.shutdown().await.expect("shutdown");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn streamable_http_connect_lists_and_calls_tools() {
+        let listener = std::sync::Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind"));
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let seen = EchoSeen::default();
+        let server_task = serve_echo(
+            move || {
+                let listener = listener.clone();
+                async move { listener.accept().await.ok().map(|(stream, _)| stream) }
+            },
+            seen.clone(),
+        );
+
+        let config = McpServerConfig {
+            name: "http-echo".into(),
+            transport: McpTransport::StreamableHttp,
+            url: Some(url),
+            headers: HashMap::from([("x-test-client".to_string(), "kaijutsu-test".to_string())]),
+            ..Default::default()
+        };
+        let external = ExternalMcpServer::connect(
+            config,
+            InstanceId::new("external.http_echo"),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("connect over StreamableHttp");
+
+        list_and_call_naming_the_session(&external, "external.http_echo", &seen).await;
 
         external.shutdown().await.expect("shutdown");
         server_task.abort();

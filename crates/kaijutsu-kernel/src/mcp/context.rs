@@ -113,11 +113,11 @@ impl CallContext {
 
     /// System-principal context used for broker-internal calls (e.g., the
     /// pump's `list_tools()` on ToolsChanged diff). No cwd; filesystem tools
-    /// must reject.
+    /// must reject. Its context is [`ContextId::nil`]: it is made for none.
     pub fn system() -> Self {
         Self::new(
             PrincipalId::system(),
-            ContextId::new(),
+            ContextId::nil(),
             SessionId::new(),
             KernelId::new(),
         )
