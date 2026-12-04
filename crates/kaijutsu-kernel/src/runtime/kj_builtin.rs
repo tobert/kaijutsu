@@ -499,21 +499,15 @@ impl Tool for KjBuiltin {
             }
         }
 
-        // Recursion depth from the rc runner's `KJ_RC_DEPTH` overlay var (see
-        // rc/mod.rs "Recursion guard"). This read is what closes the
-        // loop: without it every rc-driven `kj` reset depth to 0 and an rc
-        // create-cycle recursed unbounded past MAX_RC_DEPTH. Absent is the
-        // normal non-rc case (depth 0); present-but-garbage fails loud.
-        let rc_depth = match rc_depth_from_scope(&ctx.scope) {
-            Ok(d) => d,
+        // The rc runner's depth arrives in the command's variables. Without
+        // this read every rc-driven `kj` reset depth to 0 and an rc
+        // create-cycle recursed unbounded past MAX_RC_DEPTH.
+        let inv = match crate::invocation::Invocation::from_shell(
+            &self.identity, self.current_context_id(), |name| ctx.scope.get(name).cloned(),
+        ) {
+            Ok(inv) => inv,
             Err(e) => return ExecResult::failure(1, format!("kj: {e}")),
         };
-
-        let mut inv = crate::invocation::Invocation::new(
-            self.identity.requester, self.current_context_id(), self.identity.session,
-        )
-        .with_actor(self.identity.performer, self.identity.reviewer);
-        inv.rc_depth = rc_depth;
         let caller = KjCaller { inv, confirmed, privileged: self.privileged, cancel: ctx.cancel.child_token() };
 
         // Synthesis uses this invocation's explicit index and block source;
@@ -643,18 +637,6 @@ fn confirm_hint(argv: &[String]) -> String {
     format!("kj {} --confirm", words.join(" "))
 }
 
-/// Read the rc recursion depth from the shell scope's `KJ_RC_DEPTH`.
-///
-/// The rc runner (`rc/mod.rs::run_kai_script`) seeds this overlay var
-/// with `child_depth` before every rc script; the builtin reads it back here
-/// so the depth survives the script's `kj` re-entry and the `MAX_RC_DEPTH`
-/// guard actually accumulates. Absent → 0 (the normal non-rc shell). A
-/// present-but-unparsable value fails LOUD rather than defaulting: the var is
-/// kernel-seeded, so garbage means the recursion-guard control channel was
-/// corrupted or clobbered, and reading it as 0 would silently disable the
-/// guard — the exact failure mode this function exists to close. (Depth is a
-/// footgun guard under shared trust, not security — see `KjCaller::privileged`
-/// for the field that must NOT come from a scope var.)
 /// Make `message` end with exactly one trailing newline, the way an
 /// ordinary command's own stdout does — mirroring kaish's own `echo` builtin
 /// (empty output stays empty; anything else gets exactly one `\n`).
@@ -668,19 +650,6 @@ fn with_trailing_newline(mut message: String) -> String {
         message.push('\n');
     }
     message
-}
-
-fn rc_depth_from_scope(scope: &kaish_kernel::interpreter::Scope) -> Result<u8, String> {
-    let Some(value) = scope.get("KJ_RC_DEPTH") else {
-        return Ok(0);
-    };
-    let raw = kaish_kernel::interpreter::value_to_string(value);
-    raw.trim().parse::<u8>().map_err(|_| {
-        format!(
-            "KJ_RC_DEPTH is set but not a valid depth (got {raw:?}); \
-             refusing to guess — the rc recursion guard depends on this value"
-        )
-    })
 }
 
 /// Promote stdin to --content for these commands unless explicitly supplied.
@@ -1049,39 +1018,6 @@ mod tests {
             .expect("find_context_by_label")
             .unwrap_or_else(|| panic!("context '{label}' should exist"))
             .context_id
-    }
-
-    /// The parse contract for the depth read: absent → 0 (normal shells),
-    /// a numeric string or Int propagates exactly, garbage errors loud.
-    #[test]
-    fn rc_depth_from_scope_parse_contract() {
-        use kaish_kernel::interpreter::Scope;
-
-        // Absent: the ordinary non-rc shell.
-        let scope = Scope::new();
-        assert_eq!(rc_depth_from_scope(&scope), Ok(0));
-
-        // Numeric string — what run_kai_script actually seeds.
-        let mut scope = Scope::new();
-        scope.set("KJ_RC_DEPTH", Value::String("3".to_string()));
-        assert_eq!(rc_depth_from_scope(&scope), Ok(3));
-
-        // A kaish-side integer assignment coerces the same way.
-        let mut scope = Scope::new();
-        scope.set("KJ_RC_DEPTH", Value::Int(2));
-        assert_eq!(rc_depth_from_scope(&scope), Ok(2));
-
-        // Garbage: loud, and the error names the var.
-        for bad in ["banana", "-1", "300", ""] {
-            let mut scope = Scope::new();
-            scope.set("KJ_RC_DEPTH", Value::String(bad.to_string()));
-            let err = rc_depth_from_scope(&scope)
-                .expect_err(&format!("{bad:?} must not parse as a depth"));
-            assert!(
-                err.contains("KJ_RC_DEPTH"),
-                "error must name the var: {err}"
-            );
-        }
     }
 
     /// The rc recursion guard's missing link: `KJ_RC_DEPTH` seeded into the

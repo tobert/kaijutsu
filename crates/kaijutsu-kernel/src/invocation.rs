@@ -3,7 +3,15 @@
 //! broker, `kj`, the shell crossing), so a new field is added once. No
 //! thread-locals (D-12).
 
+use std::collections::HashMap;
+
 use kaijutsu_types::{BlockId, ContextId, PrincipalId, SessionId};
+use kaish_kernel::ast::Value;
+
+use crate::runtime::context_shell::ShellIdentity;
+
+/// The shell variable carrying the rc recursion depth.
+pub const RC_DEPTH_VAR: &str = "KJ_RC_DEPTH";
 
 /// W3C trace context (§5.2, D-23). Thin wrapper around the traceparent +
 /// tracestate pair produced by `kaijutsu_telemetry::inject_trace_context()`.
@@ -82,5 +90,87 @@ impl Invocation {
     pub fn with_trace(mut self, trace: TraceContext) -> Self {
         self.trace = trace;
         self
+    }
+
+    /// What a kaish command carries of this invocation, as variables for
+    /// `ExecuteOptions.vars`. The shell holds its identity and joined
+    /// context itself; these are the per-command facts it does not.
+    /// [`Self::from_shell`] reads them back.
+    pub fn shell_vars(&self) -> HashMap<String, Value> {
+        HashMap::from([(RC_DEPTH_VAR.to_string(), Value::String(self.rc_depth.to_string()))])
+    }
+
+    /// The invocation a command runs under, on the far side of the shell:
+    /// the shell's identity, the context it has joined, and what
+    /// [`Self::shell_vars`] carried. A script can set any variable, so these
+    /// carry attribution, never permission (`KjCaller::privileged` never
+    /// comes from here). A variable that is set but does not parse is an
+    /// error, not a default: reading a clobbered depth as 0 would disable the
+    /// rc recursion guard.
+    pub fn from_shell(
+        identity: &ShellIdentity,
+        context_id: Option<ContextId>,
+        var: impl Fn(&str) -> Option<Value>,
+    ) -> Result<Self, String> {
+        let mut inv = Self::new(identity.requester, context_id, identity.session)
+            .with_actor(identity.performer, identity.reviewer);
+        if let Some(value) = var(RC_DEPTH_VAR) {
+            let raw = kaish_kernel::interpreter::value_to_string(&value);
+            inv.rc_depth = raw.trim().parse::<u8>().map_err(|_| {
+                format!(
+                    "{RC_DEPTH_VAR} is set but not a valid depth (got {raw:?}); \
+                     refusing to guess — the rc recursion guard depends on this value"
+                )
+            })?;
+        }
+        Ok(inv)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity() -> ShellIdentity {
+        ShellIdentity {
+            requester: PrincipalId::new(),
+            performer: PrincipalId::new(),
+            reviewer: Some(PrincipalId::new()),
+            context: ContextId::new(),
+            session: SessionId::new(),
+        }
+    }
+
+    #[test]
+    fn an_invocation_crosses_the_shell_whole() {
+        let identity = identity();
+        let context = ContextId::new();
+        let mut sent = Invocation::new(identity.requester, Some(context), identity.session)
+            .with_actor(identity.performer, identity.reviewer);
+        sent.rc_depth = 3;
+        let vars = sent.shell_vars();
+        let got = Invocation::from_shell(&identity, Some(context), |name| vars.get(name).cloned()).unwrap();
+        assert_eq!(
+            (got.principal_id, got.actor_id, got.reviewer_id, got.context_id, got.session_id, got.rc_depth),
+            (sent.principal_id, sent.actor_id, sent.reviewer_id, sent.context_id, sent.session_id, sent.rc_depth),
+        );
+    }
+
+    /// Absent → 0 (an ordinary shell), a string or an Int propagates
+    /// exactly, garbage errors loud and names the variable.
+    #[test]
+    fn rc_depth_parse_contract() {
+        let identity = identity();
+        let depth = |value: Option<Value>| {
+            Invocation::from_shell(&identity, None, |name| (name == RC_DEPTH_VAR).then(|| value.clone()).flatten())
+                .map(|inv| inv.rc_depth)
+        };
+        assert_eq!(depth(None), Ok(0));
+        assert_eq!(depth(Some(Value::String("3".into()))), Ok(3));
+        assert_eq!(depth(Some(Value::Int(2))), Ok(2));
+        for bad in ["banana", "-1", "300", ""] {
+            let err = depth(Some(Value::String(bad.into()))).expect_err(&format!("{bad:?} must not parse as a depth"));
+            assert!(err.contains(RC_DEPTH_VAR), "error must name the var: {err}");
+        }
     }
 }

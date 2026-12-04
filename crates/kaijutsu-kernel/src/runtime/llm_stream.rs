@@ -563,8 +563,10 @@ async fn signoff_surface(
         .into_iter()
         .find(|(instance, _)| *instance == InstanceId::new(crate::mcp::servers::BuiltinTurnServer::INSTANCE))
         .map(|(_, server)| server)?;
-    let ctx = CallContext::new(tool_ctx.inv.principal_id, context_id, tool_ctx.inv.session_id, tool_ctx.kernel_id)
-        .with_actor(tool_ctx.inv.actor_id, tool_ctx.inv.reviewer_id);
+    let ctx = CallContext::of(
+        crate::invocation::Invocation { context_id: Some(context_id), ..tool_ctx.inv.clone() },
+        tool_ctx.kernel_id,
+    );
     let done = server
         .list_tools(&ctx)
         .await

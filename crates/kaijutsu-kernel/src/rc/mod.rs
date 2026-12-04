@@ -706,10 +706,9 @@ async fn run_kai_script(
         "KJ_RC_DIR".into(),
         kaish_kernel::ast::Value::String(rc_dir.to_string()),
     );
-    vars.insert(
-        "KJ_RC_DEPTH".into(),
-        kaish_kernel::ast::Value::String(child_depth.to_string()),
-    );
+    let mut child = caller.inv.clone();
+    child.rc_depth = child_depth;
+    vars.extend(child.shell_vars());
     if let Some(pid) = parent_id {
         vars.insert(
             "KJ_PARENT_CONTEXT".into(),

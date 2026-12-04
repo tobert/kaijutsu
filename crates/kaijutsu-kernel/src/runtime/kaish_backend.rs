@@ -621,7 +621,9 @@ impl KernelBackend for KaijutsuBackend {
             .session_contexts
             .current(&self.identity.session)
             .ok_or_else(|| BackendError::Io("no active context joined".to_string()))?;
-        let tool_ctx = crate::mcp::CallContext::new(self.identity.requester, context_id, self.identity.session, self.kernel.id()).with_cwd(ctx.cwd().to_path_buf()).with_actor(self.identity.performer, self.identity.reviewer);
+        let inv = crate::invocation::Invocation::from_shell(&self.identity, Some(context_id), |name| ctx.var(name))
+            .map_err(BackendError::Io)?;
+        let tool_ctx = crate::mcp::CallContext::of(inv, self.kernel.id()).with_cwd(ctx.cwd().to_path_buf());
 
         // Carry kaish's invocation cancellation through the broker. Its
         // watchdog signals this token; replacing it would strand pending tools

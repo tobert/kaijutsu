@@ -260,8 +260,10 @@ pub(crate) async fn gather(
 /// The kaijutsu tools the context's commands can call; empty when the
 /// broker cannot list them.
 async fn visible_tools(kernel: &crate::Kernel, caller: &crate::kj::KjCaller, context: kaijutsu_types::ContextId) -> HashSet<String> {
-    let call = crate::mcp::CallContext::new(caller.inv.principal_id, context, caller.inv.session_id, kernel.id())
-        .with_actor(caller.inv.actor_id, caller.inv.reviewer_id);
+    let call = crate::mcp::CallContext::of(
+        crate::invocation::Invocation { context_id: Some(context), ..caller.inv.clone() },
+        kernel.id(),
+    );
     match kernel.broker().list_visible_tools(context, &call).await {
         Ok(tools) => tools.into_iter().map(|(name, _)| name).collect(),
         Err(e) => {
