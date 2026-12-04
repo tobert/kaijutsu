@@ -136,7 +136,7 @@ pub struct CouncilClient {
     http: reqwest::Client,
     base: String,
     pub(crate) timeout: Duration,
-    traceparent: Option<String>,
+    headers: Vec<(&'static str, String)>,
 }
 
 impl CouncilClient {
@@ -152,13 +152,15 @@ impl CouncilClient {
             http,
             base: base_url.into().trim_end_matches('/').to_string(),
             timeout,
-            traceparent: None,
+            headers: Vec::new(),
         })
     }
 
-    /// Sends this W3C `traceparent` header on every call.
-    pub fn with_traceparent(mut self, traceparent: impl Into<String>) -> Self {
-        self.traceparent = Some(traceparent.into());
+    /// Sends `headers` on every call, such as the session and W3C trace
+    /// context of the request a call is made for. A call's own header of the
+    /// same name wins.
+    pub fn with_headers(mut self, headers: impl IntoIterator<Item = (&'static str, String)>) -> Self {
+        self.headers.extend(headers);
         self
     }
 
@@ -236,10 +238,10 @@ impl CouncilClient {
         for (name, value) in headers {
             req = req.header(HeaderName::from_static(name), header_value(name, value)?);
         }
-        if let Some(tp) = &self.traceparent
-            && !headers.iter().any(|(n, _)| *n == "traceparent")
-        {
-            req = req.header(HeaderName::from_static("traceparent"), header_value("traceparent", tp)?);
+        for (name, value) in &self.headers {
+            if !headers.iter().any(|(n, _)| n == name) {
+                req = req.header(HeaderName::from_static(name), header_value(name, value)?);
+            }
         }
         if let Some(body) = body {
             if !headers.iter().any(|(n, _)| *n == "content-type") {

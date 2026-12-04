@@ -580,8 +580,8 @@ impl Client {
         system: Option<&str>,
         history: &[Message],
     ) -> Result<DecisionResponse, (StreamErrorKind, LlmError)> {
-        let (traceparent, _) = kaijutsu_telemetry::inject_trace_context();
-        let traceparent = (!traceparent.is_empty()).then_some(traceparent);
+        let origin = trace.map(|t| crate::llm::session::Origin::turn(t.context, t.turn));
+        let client = self.client.clone().with_headers(crate::llm::session::edge_headers(origin));
         let seq = dump_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let mut recorded = false;
         let (_, response) = self
@@ -591,9 +591,9 @@ impl Client {
                         trace, seq, &self.name, model, &self.base_url, system, history, request,
                     );
                 }
-                let traceparent = traceparent.as_deref();
+                let client = &client;
                 async move {
-                    let answered = self.client.decide_traced(request, left, traceparent).await;
+                    let answered = client.decide(request, left).await;
                     if answered.as_ref().is_err_and(|e| e.status() == Some(404)) {
                         missing.store(true, Ordering::Relaxed);
                     }

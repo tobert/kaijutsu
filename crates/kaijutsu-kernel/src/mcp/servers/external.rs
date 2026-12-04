@@ -43,7 +43,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use super::super::context::CallContext;
-use super::http_origin::{CONTEXT_META, OriginHeaders};
+use super::http_origin::{CONTEXT_META, OriginHeaders, TRACE_META};
 use super::super::error::{McpError, McpResult};
 use super::super::server_like::{McpServerLike, ServerNotification};
 use super::super::types::{
@@ -777,7 +777,7 @@ impl ExternalMcpServer {
         }
         if !ctx.trace.is_empty() {
             obj.insert(
-                format!("{META_NAMESPACE}.trace"),
+                TRACE_META.to_string(),
                 serde_json::json!({
                     "traceparent": ctx.trace.traceparent,
                     "tracestate": ctx.trace.tracestate,

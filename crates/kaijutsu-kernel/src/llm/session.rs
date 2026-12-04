@@ -7,7 +7,8 @@
 //! `x-session-id` header, which Aperture groups sessions by on every API
 //! format, plus `x-kaijutsu-context` and, inside a turn, `x-kaijutsu-turn`
 //! for log filtering. Only a turn's requests set the provider fields, which
-//! also key prompt caches and the Responses websocket pool.
+//! also key prompt caches and the Responses websocket pool. Every HTTP
+//! request also carries the current span's W3C `traceparent` ([`edge_headers`]).
 
 use kaijutsu_types::{ContextId, TurnId};
 
@@ -44,14 +45,6 @@ impl Origin {
         }
         headers
     }
-
-    /// Add [`Self::headers`] to `request`.
-    pub fn tag(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        for (name, value) in self.headers() {
-            request = request.header(name, value);
-        }
-        request
-    }
 }
 
 /// The provider-side session a request belongs to: its context id, inside a
@@ -69,11 +62,46 @@ pub fn origin(opts: &BuildOpts) -> Option<Origin> {
     }
 }
 
-/// Add the session, context, and turn headers when the request is made for
-/// a context ([`origin`]).
+/// The headers an HTTP request made for `origin` carries: its session,
+/// context, and turn when it has one, and the current span's W3C trace
+/// context either way.
+pub fn edge_headers(origin: Option<Origin>) -> Vec<(&'static str, String)> {
+    let mut headers = origin.map(|o| o.headers()).unwrap_or_default();
+    headers.extend(kaijutsu_telemetry::trace_headers());
+    headers
+}
+
+/// Add [`edge_headers`] for the context `opts` is for ([`origin`]).
 pub fn tag(request: reqwest::RequestBuilder, opts: &BuildOpts) -> reqwest::RequestBuilder {
-    match origin(opts) {
-        Some(origin) => origin.tag(request),
-        None => request,
+    tag_for(request, origin(opts))
+}
+
+/// Add [`edge_headers`] for `origin`.
+pub fn tag_for(mut request: reqwest::RequestBuilder, origin: Option<Origin>) -> reqwest::RequestBuilder {
+    for (name, value) in edge_headers(origin) {
+        request = request.header(name, value);
+    }
+    request
+}
+
+/// Running a call inside a span that carries a W3C trace context.
+#[cfg(test)]
+pub(crate) mod testing {
+    use tracing::Instrument;
+
+    /// Runs `call` inside a span with a W3C trace context, and returns its
+    /// output and the span's trace id.
+    pub(crate) async fn traced<F: std::future::Future>(call: F) -> (F::Output, String) {
+        let _tracer = kaijutsu_telemetry::test_tracer();
+        let span = tracing::info_span!("test.turn");
+        let traceparent = span.in_scope(|| kaijutsu_telemetry::inject_trace_context().0);
+        assert!(!traceparent.is_empty(), "the test span carries a trace context");
+        let out = call.instrument(span).await;
+        (out, trace_id(&traceparent).to_string())
+    }
+
+    /// The trace id a `traceparent` names.
+    pub(crate) fn trace_id(traceparent: &str) -> &str {
+        traceparent.split('-').nth(1).unwrap_or_default()
     }
 }

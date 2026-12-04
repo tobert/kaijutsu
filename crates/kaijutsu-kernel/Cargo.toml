@@ -216,6 +216,8 @@ tracing-subscriber = { workspace = true }
 kaijutsu-hyoushigi = { workspace = true, features = ["test-util"] }
 # The council client's scripted HTTP server, for the council provider's tests.
 kaijutsu-council = { workspace = true, features = ["test-util"] }
+# A tracer whose spans carry W3C contexts, for the trace-propagation tests.
+kaijutsu-telemetry = { workspace = true, features = ["test-util"] }
 gogi-fake = { workspace = true }
 # Self-dependency so this crate's OWN `test-util` feature (KernelDb::temporary())
 # is enabled when building its integration tests under `tests/` — that build

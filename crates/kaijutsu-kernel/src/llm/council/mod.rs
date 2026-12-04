@@ -544,6 +544,32 @@ mod tests {
         assert!(v["header"]["endpoint_host"].as_str().is_some_and(|h| h.contains("127.0.0.1")), "{}", v["header"]);
     }
 
+    /// A turn's generation names its session and context and carries the
+    /// turn span's W3C `traceparent`, though it is sent from a task of its
+    /// own; the identity read before it is made for no context.
+    ///
+    /// Falsified by a generation sent without `session::edge_headers`, or with
+    /// them taken on the spawned task, which has no span.
+    #[tokio::test]
+    async fn a_turns_generation_names_its_session_and_trace() {
+        use crate::llm::request_dump::RequestTrace;
+        use crate::llm::session::testing::{trace_id, traced};
+        use kaijutsu_types::{ContextId, TurnId};
+        let (base, seen) = serve(vec![serving(json!(["generate"])), generation("hi", json!([]), 2)]).await;
+        let (context, turn) = (ContextId::new(), TurnId::new());
+        let mut o = opts(64);
+        o.trace = Some(Arc::new(RequestTrace::new(context, turn, 1, None)));
+        let client = client(&base);
+        let (_, trace) = traced(async { drain(&mut client.stream(o, vec![Message::user("u1")]).await.unwrap()).await }).await;
+        let seen = seen.lock().unwrap();
+        let sent = seen.iter().find(|r| r.path == "/council/v2/generations").expect("a generation");
+        assert_eq!(sent.header("x-session-id"), Some(context.to_string().as_str()));
+        assert_eq!(sent.header("x-kaijutsu-context"), Some(context.to_string().as_str()));
+        assert_eq!(sent.header("x-kaijutsu-turn"), Some(turn.to_string().as_str()));
+        assert_eq!(sent.header("traceparent").map(trace_id), Some(trace.as_str()));
+        assert!(seen.iter().filter(|r| r.path != "/council/v2/generations").all(|r| r.header("x-session-id").is_none()));
+    }
+
     /// A served model without `generate` cannot take a turn: the turn is
     /// refused, naming the backend, the model, and what the server serves,
     /// and no generation is sent.

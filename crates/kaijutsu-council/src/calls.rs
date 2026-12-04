@@ -211,22 +211,10 @@ impl CouncilClient {
         self.json(Method::GET, &path, None, &[], self.timeout, 200, "held spec").await
     }
 
-    /// `POST /council/v2/decisions`, sending `traceparent` for this call
-    /// when given. `timeout` bounds the HTTP call.
-    pub async fn decide_traced(
-        &self,
-        request: &DecisionRequest,
-        timeout: Duration,
-        traceparent: Option<&str>,
-    ) -> Result<DecisionResponse, CouncilError> {
+    /// `POST /council/v2/decisions`. `timeout` bounds the HTTP call.
+    pub async fn decide(&self, request: &DecisionRequest, timeout: Duration) -> Result<DecisionResponse, CouncilError> {
         request.validate()?;
-        let mut headers = Vec::new();
-        if let Some(tp) = traceparent {
-            headers.push(("traceparent", tp.to_string()));
-        }
-        self
-            .json(Method::POST, "/council/v2/decisions", Some(to_body(request)?), &headers, timeout, 200, "decision")
-            .await
+        self.json(Method::POST, "/council/v2/decisions", Some(to_body(request)?), &[], timeout, 200, "decision").await
     }
 
     /// `POST /council/v2/reads`.
@@ -416,7 +404,7 @@ mod tests {
             contexts: vec![chat(), other],
             ..DecisionRequest::default()
         };
-        let response = c.decide_traced(&request, Duration::from_secs(5), Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")).await.unwrap();
+        let response = c.decide(&request, Duration::from_secs(5)).await.unwrap();
         gogi_proto::math::verify(&response, &request.expect()).unwrap();
         assert_eq!(response.reads.iter().map(|r| r.context.clone()).collect::<Vec<_>>(), [Some(0), Some(1)]);
         assert_eq!(response.identity.spec_id.as_ref(), Some(&held.spec_id));
@@ -588,7 +576,7 @@ mod tests {
         let empty = GenerationRequest { max_tokens: 0, ..greedy(chat()) };
         assert!(matches!(c.generate(&empty, Duration::from_secs(1)).await, Err(CouncilError::Request(_))));
         let number = DecisionRequest { model: TOY.into(), case: json!(3), spec_id: gate_spec().id(), ..DecisionRequest::default() };
-        assert!(matches!(c.decide_traced(&number, Duration::from_secs(1), None).await, Err(CouncilError::Request(_))));
+        assert!(matches!(c.decide(&number, Duration::from_secs(1)).await, Err(CouncilError::Request(_))));
         assert!(seen.lock().unwrap().is_empty());
     }
 
@@ -703,6 +691,20 @@ mod tests {
         assert!(matches!(err, CouncilError::Decode { what: "content type", .. }), "{err:?}");
         let err = c.generate_stream(&greedy(chat()), Duration::from_secs(5)).await.err().unwrap();
         assert!(matches!(err, CouncilError::Decode { what: "status", .. }), "{err:?}");
+    }
+
+    /// A client's headers go on every call; a call's own header of the same
+    /// name wins.
+    #[tokio::test]
+    async fn a_clients_headers_go_on_every_call() {
+        let (base, seen) = serve(vec![reply(500, "{}"), reply(500, "{}")]).await;
+        let c = client(&base).with_headers([("x-session-id", "s1".to_string()), ("content-type", "text/x-no".to_string())]);
+        let _ = c.identity().await;
+        let _ = c.put_object("image/png", vec![1], Duration::from_secs(5)).await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|r| r.header("x-session-id") == Some("s1")), "{seen:?}");
+        assert_eq!(seen[1].header("content-type"), Some("image/png"));
     }
 
     /// An error status names its request by the `request-id` header, else

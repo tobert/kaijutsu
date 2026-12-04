@@ -308,7 +308,7 @@ async fn judge_one(
     let shadow_index = (prepared.contexts.len() - 1) as u64;
     let request = super::gate::decision_request(&prepared, &council, state.clone());
     let asked = std::time::Instant::now();
-    let response = match super::gate::ask_within(kernel, &prepared, &request, &council, deadline, &waits).await {
+    let response = match super::gate::ask_within(kernel, &prepared, &request, &council, deadline, &waits, Some(crate::llm::session::Origin::context(read.seat))).await {
         Ok(response) => response,
         Err(cause) => return miss(judged, cause),
     };

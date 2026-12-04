@@ -1035,6 +1035,8 @@ pub(super) mod mock {
     pub(crate) struct Captured {
         pub(crate) method: String,
         pub(crate) path: String,
+        /// Each header, its name lowercased.
+        pub(crate) headers: Vec<(String, String)>,
         pub(crate) body: String,
     }
 
@@ -1091,6 +1093,17 @@ pub(super) mod mock {
         }
 
         /// The bodies of every request to `path`, in order.
+        /// The `name` header of each request to `path`.
+        pub(crate) fn headers(&self, path: &str, name: &str) -> Vec<Option<String>> {
+            self.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.path == path)
+                .map(|c| c.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()))
+                .collect()
+        }
+
         pub(crate) fn bodies(&self, path: &str) -> Vec<serde_json::Value> {
             self.seen
                 .lock()
@@ -1196,9 +1209,16 @@ pub(super) mod mock {
                 let mut first = head.lines().next().unwrap().split(' ');
                 let method = first.next().unwrap().to_string();
                 let path = first.next().unwrap().to_string();
+                let headers = head
+                    .lines()
+                    .skip(1)
+                    .filter_map(|l| l.split_once(':'))
+                    .map(|(n, v)| (n.trim().to_lowercase(), v.trim().to_string()))
+                    .collect();
                 let captured = Captured {
                     method,
                     path,
+                    headers,
                     body: String::from_utf8_lossy(&buf[head_end..]).to_string(),
                 };
                 let forced_reply = {
@@ -1343,6 +1363,32 @@ mod tests {
         });
     }
 
+    /// A decision names the context it judges as its session, and carries
+    /// the gate's W3C `traceparent`.
+    ///
+    /// Falsified by `ask_within` sending without `session::edge_headers`.
+    #[tokio::test]
+    async fn a_decision_names_its_context_and_trace() {
+        use crate::llm::session::testing::{trace_id, traced};
+        let r = rig_on(serve_pinning().await).await;
+        converse(&r);
+        decide_allow(&r);
+        let p = r.prepare().await.expect("prepared");
+        let request = super::super::gate::decision_request(&p, &r.council, serde_json::Value::from("git push origin main"));
+        let context = kaijutsu_types::ContextId::new();
+        let origin = Some(crate::llm::session::Origin::context(context));
+        let (answer, trace) = traced(super::super::gate::ask_within(
+            &r.kernel, &p, &request, &r.council, far(), &SlotWaits::default(), origin,
+        ))
+        .await;
+        answer.expect("answered");
+        let path = "/council/v2/decisions";
+        assert_eq!(r.mock.headers(path, "x-session-id"), [Some(context.to_string())]);
+        assert_eq!(r.mock.headers(path, "x-kaijutsu-context"), [Some(context.to_string())]);
+        let sent = r.mock.headers(path, "traceparent");
+        assert_eq!(sent.iter().map(|t| t.as_deref().map(trace_id)).collect::<Vec<_>>(), [Some(trace.as_str())]);
+    }
+
     /// A decision is council v2: the spec under `/council/v2/specs`, each
     /// context built as a queue
     /// seat for the spec with `POST /council/v2/contexts` (the projection's
@@ -1362,7 +1408,7 @@ mod tests {
         let p = r.prepare().await.expect("prepared");
         let council = &r.council;
         let request = super::super::gate::decision_request(&p, council, serde_json::Value::from("git push origin main"));
-        let answer = super::super::gate::ask_within(&r.kernel, &p, &request, council, far(), &SlotWaits::default()).await;
+        let answer = super::super::gate::ask_within(&r.kernel, &p, &request, council, far(), &SlotWaits::default(), None).await;
         let sent = r.mock.bodies("/council/v2/decisions");
         assert_eq!(sent.len(), 1);
         let messages = sent[0]["contexts"][0]["messages"].as_array().expect("the seat's messages in the decision");
@@ -2206,7 +2252,7 @@ mod tests {
 
         let request = super::super::gate::decision_request(&p, &r.council, serde_json::Value::from("git push origin main"));
         let asked = std::time::Instant::now();
-        let response = super::super::gate::ask_within(&r.kernel, &p, &request, &r.council, far(), &SlotWaits::default())
+        let response = super::super::gate::ask_within(&r.kernel, &p, &request, &r.council, far(), &SlotWaits::default(), None)
             .await
             .expect("answered");
         gogi_proto::math::verify(&response, &request.expect()).expect("the numbers recompute");
@@ -2279,7 +2325,7 @@ mod tests {
 
         let request = super::super::gate::decision_request(&p, &r.council, serde_json::Value::from("git push origin main"));
         assert_eq!(request.model, "b");
-        let response = super::super::gate::ask_within(&r.kernel, &p, &request, &r.council, far(), &SlotWaits::default())
+        let response = super::super::gate::ask_within(&r.kernel, &p, &request, &r.council, far(), &SlotWaits::default(), None)
             .await
             .expect("answered");
         gogi_proto::math::verify(&response, &request.expect()).expect("the numbers recompute");
@@ -2315,7 +2361,7 @@ mod tests {
         assert!(p.house_rules().is_some());
         assert!(p.contexts.iter().all(|c| !c.seat.thinking), "every seat on b sends thinking: false");
         let request = super::super::gate::decision_request(&p, &r.council, serde_json::Value::from("git push origin main"));
-        let response = super::super::gate::ask_within(&r.kernel, &p, &request, &r.council, far(), &SlotWaits::default())
+        let response = super::super::gate::ask_within(&r.kernel, &p, &request, &r.council, far(), &SlotWaits::default(), None)
             .await
             .expect("answered on b");
         gogi_proto::math::verify(&response, &request.expect()).expect("the numbers recompute");
@@ -2349,7 +2395,7 @@ mod tests {
             )
         });
         let request = super::super::gate::decision_request(&p, &r.council, serde_json::Value::from("git push origin main"));
-        let refused = super::super::gate::ask_within(&r.kernel, &p, &request, &r.council, far(), &SlotWaits::default()).await;
+        let refused = super::super::gate::ask_within(&r.kernel, &p, &request, &r.council, far(), &SlotWaits::default(), None).await;
         assert!(refused.is_err());
 
         decide_allow(&r);
@@ -2360,7 +2406,7 @@ mod tests {
         assert_eq!(builds.len(), 2, "the seat is built again");
         assert_eq!(builds[1]["context"]["thinking"], false);
         let request = super::super::gate::decision_request(&p, &r.council, serde_json::Value::from("git push origin main"));
-        super::super::gate::ask_within(&r.kernel, &p, &request, &r.council, far(), &SlotWaits::default()).await.expect("answered");
+        super::super::gate::ask_within(&r.kernel, &p, &request, &r.council, far(), &SlotWaits::default(), None).await.expect("answered");
         assert_eq!(r.mock.bodies("/council/v2/decisions")[1]["contexts"][0]["thinking"], false);
     }
 

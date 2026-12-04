@@ -135,6 +135,34 @@ pub fn inject_trace_context() -> (String, String) {
     otel::inject_trace_context_impl()
 }
 
+/// The current span's W3C trace context as HTTP headers: `traceparent`, and
+/// `tracestate` when it holds anything. Empty outside a span that carries an
+/// OpenTelemetry context.
+pub fn trace_headers() -> Vec<(&'static str, String)> {
+    let (traceparent, tracestate) = inject_trace_context();
+    let mut headers = Vec::new();
+    if !traceparent.is_empty() {
+        headers.push(("traceparent", traceparent));
+        if !tracestate.is_empty() {
+            headers.push(("tracestate", tracestate));
+        }
+    }
+    headers
+}
+
+/// A subscriber for this thread whose spans carry OpenTelemetry contexts, for
+/// tests that check trace propagation. It exports nothing.
+#[cfg(feature = "test-util")]
+pub fn test_tracer() -> tracing::subscriber::DefaultGuard {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+    let subscriber =
+        tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
+    tracing::subscriber::set_default(subscriber)
+}
+
 /// Extract W3C Trace Context and create a child span linked to the remote parent.
 pub fn extract_trace_context(traceparent: &str, tracestate: &str) -> tracing::Span {
     otel::extract_trace_context_impl(traceparent, tracestate)

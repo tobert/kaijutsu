@@ -622,6 +622,29 @@ data: {\"type\":\"message_stop\"}
         assert_eq!(seen[2].header("x-kaijutsu-turn"), None);
     }
 
+    /// A request made inside a traced span carries its W3C `traceparent`;
+    /// one made outside any carries none. The OpenAI and Gemini clients add
+    /// the same headers through the same `session::tag`.
+    ///
+    /// Falsified by `session::tag` dropping the trace headers.
+    #[tokio::test]
+    async fn a_request_carries_its_callers_trace() {
+        use crate::llm::session::testing::{trace_id, traced};
+        use kaijutsu_council::test_server::{serve, sse};
+        let (base, seen) = serve(vec![sse(SIMPLE_COMPLETION), sse(SIMPLE_COMPLETION)]).await;
+        let client = Client::new("k").unwrap().with_base_url(&base);
+        let (_, trace) = traced(async {
+            let mut stream = client.stream(BuildOpts::new("m", 4096), vec![Message::user("hi")]).await.unwrap();
+            while stream.next_event().await.is_some() {}
+        })
+        .await;
+        let mut stream = client.stream(BuildOpts::new("m", 4096), vec![Message::user("hi")]).await.unwrap();
+        while stream.next_event().await.is_some() {}
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].header("traceparent").map(trace_id), Some(trace.as_str()));
+        assert_eq!(seen[1].header("traceparent"), None);
+    }
+
     /// A 503 cools the endpoint for the first backoff step, and a later
     /// request waits it out.
     #[tokio::test]

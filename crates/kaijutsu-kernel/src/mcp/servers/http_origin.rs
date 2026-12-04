@@ -3,8 +3,11 @@
 //! One streamable-HTTP connection serves every context, so its configured
 //! headers cannot name one. [`OriginHeaders`] wraps the transport's HTTP
 //! client and adds the session and context headers ([`crate::llm::session`])
-//! to each POST whose `_meta` names a context ([`CONTEXT_META`]). Requests
-//! made for no context (initialize, tools/list) carry none.
+//! to each POST whose `_meta` names a context ([`CONTEXT_META`]), and the W3C
+//! trace context to each POST whose `_meta` carries one ([`TRACE_META`]).
+//! Requests made for no context (initialize, tools/list) carry neither. The
+//! trace comes from `_meta` rather than the current span because rmcp sends
+//! from a task of its own.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,6 +25,10 @@ use crate::llm::session::Origin;
 
 /// The `_meta` key a call names its context under.
 pub(crate) const CONTEXT_META: &str = "io.kaijutsu.v1.context_id";
+
+/// The `_meta` key a call carries its caller's W3C trace context under, as
+/// `{traceparent, tracestate}`.
+pub(crate) const TRACE_META: &str = "io.kaijutsu.v1.trace";
 
 /// The longest same-origin redirect chain followed.
 const MAX_REDIRECTS: usize = 10;
@@ -55,15 +62,31 @@ impl OriginHeaders<reqwest::Client> {
     }
 }
 
-/// The context `message` is a call for, from its `_meta`.
-fn origin_of(message: &ClientJsonRpcMessage) -> Option<Origin> {
+/// `message`'s `_meta`, when it is a request.
+fn meta_of(message: &ClientJsonRpcMessage) -> Option<&RequestMetaObject> {
     let JsonRpcMessage::Request(request) = message else { return None };
     let typed: Option<&RequestMetaObject> = match &request.request {
         ClientRequest::CallToolRequest(r) => r.params.meta.as_ref(),
         ClientRequest::ReadResourceRequest(r) => r.params.meta.as_ref(),
         _ => None,
     };
-    let meta = typed.unwrap_or_else(|| request.request.get_meta());
+    Some(typed.unwrap_or_else(|| request.request.get_meta()))
+}
+
+/// The W3C trace context headers `meta` carries.
+fn trace_of(meta: &RequestMetaObject) -> Vec<(&'static str, String)> {
+    let Some(trace) = meta.get(TRACE_META) else { return Vec::new() };
+    ["traceparent", "tracestate"]
+        .into_iter()
+        .filter_map(|name| match trace.get(name)?.as_str()? {
+            "" => None,
+            value => Some((name, value.to_string())),
+        })
+        .collect()
+}
+
+/// The context `meta` names.
+fn origin_of(meta: &RequestMetaObject) -> Option<Origin> {
     let id = meta.get(CONTEXT_META)?.as_str()?;
     match ContextId::parse(id) {
         Ok(context) => Some(Origin::context(context)),
@@ -74,20 +97,20 @@ fn origin_of(message: &ClientJsonRpcMessage) -> Option<Origin> {
     }
 }
 
-/// `headers` with `message`'s session headers added; they replace a
-/// configured header of the same name.
+/// `headers` with `message`'s session and trace headers added; they replace
+/// a configured header of the same name.
 fn with_origin(
     message: &ClientJsonRpcMessage,
     mut headers: HashMap<HeaderName, HeaderValue>,
 ) -> HashMap<HeaderName, HeaderValue> {
-    if let Some(origin) = origin_of(message) {
-        for (name, value) in origin.headers() {
-            match HeaderValue::try_from(value) {
-                Ok(value) => {
-                    headers.insert(HeaderName::from_static(name), value);
-                }
-                Err(e) => tracing::warn!(target: "kaijutsu::mcp", header = name, error = %e, "a session header value is not sendable; the call goes without it"),
+    let Some(meta) = meta_of(message) else { return headers };
+    let session = origin_of(meta).map(|o| o.headers()).unwrap_or_default();
+    for (name, value) in session.into_iter().chain(trace_of(meta)) {
+        match HeaderValue::try_from(value) {
+            Ok(value) => {
+                headers.insert(HeaderName::from_static(name), value);
             }
+            Err(e) => tracing::warn!(target: "kaijutsu::mcp", header = name, error = %e, "a session or trace header value is not sendable; the call goes without it"),
         }
     }
     headers
@@ -235,6 +258,19 @@ mod tests {
         for msg in [call(None), read(None), call(Some(meta("not-a-context")))] {
             assert_eq!(with_origin(&msg, configured.clone()), configured);
         }
+    }
+
+    /// A call carries the trace context its `_meta` holds as W3C headers;
+    /// an empty `tracestate` is left off. Falsified by `with_origin` dropping
+    /// [`trace_of`].
+    #[test]
+    fn a_call_carries_its_trace_context() {
+        let mut meta = meta(&ContextId::new().to_hex());
+        let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        meta.insert(TRACE_META.to_string(), serde_json::json!({"traceparent": traceparent, "tracestate": ""}));
+        let headers = with_origin(&call(Some(meta)), HashMap::new());
+        assert_eq!(header(&headers, "traceparent").as_deref(), Some(traceparent));
+        assert_eq!(header(&headers, "tracestate"), None);
     }
 
     /// The origin replaces a configured session header: one connection serves

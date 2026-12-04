@@ -869,3 +869,17 @@ which `CallContext` does not carry. Kaibo's review and ours both found the
 broker's resource-flush re-read under `CallContext::system()`, whose fresh
 random context id would have opened a phantom gateway session per flush; a
 system call's context is now `ContextId::nil()`, and its `_meta` names none.
+
+Then the council and the trace. Council backends had sent no session, and
+only council decisions carried a `traceparent`; model, decisions, and MCP
+requests carried none, so a gateway's spans could not join the kernel's
+traces. One function, `session::edge_headers`, now gives every HTTP request
+made for a context its session headers and the current span's W3C trace
+context. `CouncilClient::with_headers` carries them per call (a clone shares
+the connection pool), replacing the client-wide `with_traceparent` and the
+`decide_traced` parameter. Council generation takes them before spawning its
+call, since the spawned task has no span. MCP calls take theirs from the
+`_meta` trace that `build_meta` already writes inside the call's span, because
+rmcp sends from its own task. The kernel's tests check propagation with
+`kaijutsu_telemetry::test_tracer`, a thread-local OpenTelemetry subscriber that
+exports nothing.

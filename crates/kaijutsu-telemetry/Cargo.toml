@@ -7,6 +7,10 @@ description = "OpenTelemetry integration for kaijutsu — tracing layer, W3C con
 [lints]
 workspace = true
 
+[features]
+# `test_tracer`, for other crates' tests that check trace propagation.
+test-util = []
+
 [dependencies]
 tracing = { workspace = true }
 tracing-core = "0.1"
