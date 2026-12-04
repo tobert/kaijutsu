@@ -695,10 +695,7 @@ impl Client {
             (Some(key), Wire::OpenRouter | Wire::OpenAi) => post.bearer_auth(key),
             (Some(key), Wire::Gemini) => post.header("x-goog-api-key", key),
         };
-        let post = match origin {
-            Some(origin) => origin.tag(post),
-            None => post,
-        };
+        let post = crate::llm::session::tag_for(post, origin);
         let call = async {
             let mut resp = post.json(&req.body()).send().await.map_err(|e| DecideError::Transport(e.to_string()))?;
             crate::llm::endpoint::observe(slot.as_ref(), &resp);
@@ -1425,6 +1422,22 @@ mod tests {
         assert_eq!(seen[0].header("x-kaijutsu-turn"), None);
         assert_eq!(seen[1].header("x-session-id"), None);
         assert_eq!(seen[1].header("x-kaijutsu-context"), None);
+    }
+
+    /// A call made inside a traced span carries its W3C `traceparent`.
+    ///
+    /// Falsified by a decisions request built without the trace headers,
+    /// which leaves the gateway's span an orphan.
+    #[tokio::test]
+    async fn a_call_carries_its_callers_trace() {
+        use crate::llm::session::testing::{trace_id, traced};
+        let (base, seen) = serve(vec![reply(200, OPENAI_REPLY)]).await;
+        let client = Client::keyless("gw", &format!("{base}/v1/decisions"), Duration::from_secs(5)).unwrap();
+        let (answer, trace) =
+            traced(client.choose("gpt-6-luna", json!("s"), "verdict", &verdict(), Duration::from_secs(5), None)).await;
+        answer.unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].header("traceparent").map(trace_id), Some(trace.as_str()));
     }
 
     /// A keyless client sends no credential header on any wire.

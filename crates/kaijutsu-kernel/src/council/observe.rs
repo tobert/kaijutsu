@@ -87,11 +87,12 @@ pub(crate) fn spawn_observe(
     decision_id: Vec<u8>,
     labels: Vec<String>,
     state: serde_json::Value,
+    origin: Option<crate::llm::session::Origin>,
 ) -> Option<tokio::task::JoinHandle<Vec<Observed>>> {
     if labels.is_empty() {
         return None;
     }
-    Some(tokio::spawn(async move { observe_reviewer_contexts(&kernel, &council, &decision_id, &labels, &state).await }))
+    Some(tokio::spawn(async move { observe_reviewer_contexts(&kernel, &council, &decision_id, &labels, &state, origin).await }))
 }
 
 /// Read each of `labels` alone under [`DIRECTION_CHECK`], one after
@@ -102,10 +103,11 @@ pub(crate) async fn observe_reviewer_contexts(
     decision_id: &[u8],
     labels: &[String],
     state: &serde_json::Value,
+    origin: Option<crate::llm::session::Origin>,
 ) -> Vec<Observed> {
     let mut observed = Vec::with_capacity(labels.len());
     for label in labels {
-        let row = observe_one(kernel, council, decision_id, label, state).await;
+        let row = observe_one(kernel, council, decision_id, label, state, origin).await;
         let seen = match (&row.outcome, &row.choice, &row.miss_cause) {
             (CouncilObservationOutcome::Answered, Some(choice), _) => Seen::Answered(choice.clone()),
             (_, _, Some(cause)) => Seen::Miss(cause.clone()),
@@ -137,6 +139,7 @@ async fn observe_one(
     decision_id: &[u8],
     label: &str,
     state: &serde_json::Value,
+    origin: Option<crate::llm::session::Origin>,
 ) -> NewCouncilObservation {
     let started = Instant::now();
     let mut row = NewCouncilObservation {
@@ -186,7 +189,7 @@ async fn observe_one(
 
     let request = super::gate::decision_request(&prepared, council, state.clone());
     let asked = Instant::now();
-    let answer = super::gate::ask_within(kernel, &prepared, &request, council, deadline, &waits).await;
+    let answer = super::gate::ask_within(kernel, &prepared, &request, council, deadline, &waits, origin).await;
     let elapsed = asked.elapsed();
     let response = match answer {
         Ok(response) => response,
@@ -424,7 +427,7 @@ mod tests {
     impl Rig {
         async fn observe(&self, labels: &[&str]) -> Vec<Observed> {
             let labels: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
-            spawn_observe(self.kernel.clone(), self.council.clone(), self.decision.clone(), labels, state())
+            spawn_observe(self.kernel.clone(), self.council.clone(), self.decision.clone(), labels, state(), None)
                 .expect("a task")
                 .await
                 .unwrap()
@@ -521,6 +524,6 @@ mod tests {
     #[tokio::test]
     async fn nothing_to_observe_spawns_nothing() {
         let r = rig().await;
-        assert!(spawn_observe(r.kernel.clone(), r.council.clone(), r.decision.clone(), vec![], state()).is_none());
+        assert!(spawn_observe(r.kernel.clone(), r.council.clone(), r.decision.clone(), vec![], state(), None).is_none());
     }
 }

@@ -685,9 +685,9 @@ pub(crate) async fn ask_within(
     council: &CouncilConfig,
     deadline: tokio::time::Instant,
     waits: &SlotWaits,
+    origin: Option<crate::llm::session::Origin>,
 ) -> Result<DecisionResponse, String> {
-    let (traceparent, _) = kaijutsu_telemetry::inject_trace_context();
-    let traceparent = (!traceparent.is_empty()).then_some(traceparent);
+    let client = prepared.client.clone().with_headers(crate::llm::session::edge_headers(origin));
     // A council decision's line has no text counts. One line per decision;
     // the endpoint's 429 resend is the same request again.
     tracing::info!(
@@ -696,7 +696,7 @@ pub(crate) async fn ask_within(
     );
     let decide = || async {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        prepared.client.decide_traced(request, left, traceparent.as_deref()).await
+        client.decide(request, left).await
     };
     let answer = tokio::time::timeout_at(deadline, crate::llm::endpoint::council_call(&prepared.endpoint, deadline, waits, decide)).await;
     match answer {
@@ -729,6 +729,8 @@ pub(crate) struct JudgeVerdict {
     skipped: Vec<SkippedReviewerContext>,
     /// Reviewer context labels read after the decision, under the `direction-check` spec.
     observing: Vec<String>,
+    /// The context the decision was for, which the observations name too.
+    origin: Option<crate::llm::session::Origin>,
     policy: crate::kj::gate_policy::JudgePolicy,
     council: Option<CouncilConfig>,
     /// The case state the decision read; the observations read it too.
@@ -1184,6 +1186,7 @@ impl JudgeVerdict {
             decision_id,
             self.observing.clone(),
             self.state.clone(),
+            self.origin,
         );
     }
 
@@ -1455,6 +1458,7 @@ fn build_verdict(
         note,
         skipped: carried.chain.skipped,
         observing: carried.chain.observing,
+        origin: caller.context_id.map(crate::llm::session::Origin::context),
         policy: crate::kj::gate_policy::JudgePolicy {
             mode: council.mode, bump_limit: council.bump_limit, escalate: council.escalate,
         },
@@ -1611,7 +1615,8 @@ async fn decide_inner(
 
     let request = decision_request(&prepared, council, carried.state.clone());
     let asked = Instant::now();
-    let answer = ask_within(kernel, &prepared, &request, council, deadline, &carried.waits).await;
+    let origin = caller.context_id.map(crate::llm::session::Origin::context);
+    let answer = ask_within(kernel, &prepared, &request, council, deadline, &carried.waits, origin).await;
     let elapsed = asked.elapsed();
     span.record("council.ms", elapsed.as_millis() as u64);
     let response = match answer {
@@ -2049,6 +2054,7 @@ pub(crate) fn model_judge_verdict(
         note,
         skipped: Vec::new(),
         observing: Vec::new(),
+        origin: None,
         policy,
         council: None,
         state: case.state,
