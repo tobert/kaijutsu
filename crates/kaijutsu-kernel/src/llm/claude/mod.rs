@@ -583,20 +583,25 @@ data: {\"type\":\"message_stop\"}
 
     /// A turn's request names its context as `metadata.user_id` (the field
     /// Aperture groups sessions by) and carries the context and turn
-    /// headers; a one-shot request carries neither.
+    /// headers; a one-shot request carries neither; a one-shot made for a
+    /// context carries its session and context headers but no
+    /// `metadata.user_id`, which would share the turn's cache routing.
     ///
-    /// Falsified by a turn request without the context in either place, or a
-    /// one-shot request that invents one.
+    /// Falsified by a turn request without the context in either place, a
+    /// one-shot request that invents one, or an origin that sets the
+    /// provider field or drops the headers.
     #[tokio::test]
     async fn a_turn_request_names_its_context_as_the_session() {
         use crate::llm::request_dump::RequestTrace;
+        use crate::llm::session::Origin;
         use kaijutsu_council::test_server::{serve, sse};
         use kaijutsu_types::{ContextId, TurnId};
-        let (base, seen) = serve(vec![sse(SIMPLE_COMPLETION), sse(SIMPLE_COMPLETION)]).await;
+        let (base, seen) = serve(vec![sse(SIMPLE_COMPLETION), sse(SIMPLE_COMPLETION), sse(SIMPLE_COMPLETION)]).await;
         let client = Client::new("k").unwrap().with_base_url(&base);
         let (context, turn) = (ContextId::new(), TurnId::new());
         let opts = BuildOpts::new("m", 4096).with_trace(RequestTrace::new(context, turn, 1, None));
-        for opts in [opts, BuildOpts::new("m", 4096)] {
+        let one_shot = BuildOpts::new("m", 4096).with_origin(Origin::context(context));
+        for opts in [opts, BuildOpts::new("m", 4096), one_shot] {
             let mut stream = client.stream(opts, vec![Message::user("hi")]).await.unwrap();
             while stream.next_event().await.is_some() {}
         }
@@ -609,6 +614,12 @@ data: {\"type\":\"message_stop\"}
         let body: serde_json::Value = serde_json::from_str(&seen[1].body).unwrap();
         assert!(body.get("metadata").is_none(), "{body}");
         assert_eq!(seen[1].header("x-kaijutsu-context"), None);
+        assert_eq!(seen[1].header("x-session-id"), None);
+        let body: serde_json::Value = serde_json::from_str(&seen[2].body).unwrap();
+        assert!(body.get("metadata").is_none(), "{body}");
+        assert_eq!(seen[2].header("x-session-id"), Some(context.to_string().as_str()));
+        assert_eq!(seen[2].header("x-kaijutsu-context"), Some(context.to_string().as_str()));
+        assert_eq!(seen[2].header("x-kaijutsu-turn"), None);
     }
 
     /// A 503 cools the endpoint for the first backoff step, and a later

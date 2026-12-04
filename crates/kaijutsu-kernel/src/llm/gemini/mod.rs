@@ -319,20 +319,23 @@ mod tests {
     use kaijutsu_council::test_server::{serve, sse};
 
     /// A turn's request labels its context (`labels.kaijutsu_context`) and
-    /// carries the context and turn headers; a one-shot request has neither.
+    /// carries the context and turn headers; a one-shot request has neither;
+    /// a one-shot made for a context carries the headers but no label.
     ///
-    /// Falsified by a turn request missing either, or a one-shot request
-    /// sending an empty `labels` the API would have to accept.
+    /// Falsified by a turn request missing either, a one-shot request
+    /// sending an empty `labels` the API would have to accept, or an origin
+    /// that labels the request.
     #[tokio::test]
     async fn a_turn_request_labels_its_context() {
         use crate::llm::request_dump::RequestTrace;
         use kaijutsu_types::{ContextId, TurnId};
         let body = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
-        let (base, seen) = serve(vec![sse(body), sse(body)]).await;
+        let (base, seen) = serve(vec![sse(body), sse(body), sse(body)]).await;
         let client = Client::new("gemini", "k").unwrap().with_base_url(&base);
         let (context, turn) = (ContextId::new(), TurnId::new());
         let opts = BuildOpts::new("gemini-2.5-flash", 1024).with_trace(RequestTrace::new(context, turn, 1, None));
-        for opts in [opts, BuildOpts::new("gemini-2.5-flash", 1024)] {
+        let one_shot = BuildOpts::new("gemini-2.5-flash", 1024).with_origin(crate::llm::session::Origin::context(context));
+        for opts in [opts, BuildOpts::new("gemini-2.5-flash", 1024), one_shot] {
             let mut stream = client.stream(opts, vec![Message::user("hi")]).await.unwrap();
             while stream.next_event().await.is_some() {}
         }
@@ -345,6 +348,9 @@ mod tests {
         let wire: serde_json::Value = serde_json::from_str(&seen[1].body).unwrap();
         assert!(wire.get("labels").is_none(), "{wire}");
         assert_eq!(seen[1].header("x-kaijutsu-context"), None);
+        let wire: serde_json::Value = serde_json::from_str(&seen[2].body).unwrap();
+        assert!(wire.get("labels").is_none(), "{wire}");
+        assert_eq!(seen[2].header("x-session-id"), Some(context.to_string().as_str()));
     }
 
     #[tokio::test]

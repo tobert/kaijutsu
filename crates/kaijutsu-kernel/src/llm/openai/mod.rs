@@ -642,17 +642,20 @@ mod tests {
     }
 
     /// A turn's chat request carries the context and turn headers a gateway
-    /// can index; a one-shot request carries none.
+    /// can index; a one-shot request carries none; a one-shot made for a
+    /// context carries its session and context headers and no turn.
     #[tokio::test]
     async fn a_turn_chat_request_carries_the_context_headers() {
         use crate::llm::request_dump::RequestTrace;
+        use crate::llm::session::Origin;
         use kaijutsu_council::test_server::{serve, sse};
         use kaijutsu_types::{ContextId, TurnId};
-        let (base, seen) = serve(vec![sse(SIMPLE), sse(SIMPLE)]).await;
+        let (base, seen) = serve(vec![sse(SIMPLE), sse(SIMPLE), sse(SIMPLE)]).await;
         let client = Client::new("local").with_base_url(&base);
         let (context, turn) = (ContextId::new(), TurnId::new());
         let opts = BuildOpts::new("m", 4096).with_trace(RequestTrace::new(context, turn, 1, None));
-        for opts in [opts, BuildOpts::new("m", 4096)] {
+        let one_shot = BuildOpts::new("m", 4096).with_origin(Origin::context(context));
+        for opts in [opts, BuildOpts::new("m", 4096), one_shot] {
             let mut stream = client.stream(opts, vec![Message::user("hi")]).await.unwrap();
             while stream.next_event().await.is_some() {}
         }
@@ -661,6 +664,9 @@ mod tests {
         assert_eq!(seen[0].header("x-session-id"), Some(context.to_string().as_str()));
         assert_eq!(seen[0].header("x-kaijutsu-turn"), Some(turn.to_string().as_str()));
         assert_eq!(seen[1].header("x-kaijutsu-context"), None);
+        assert_eq!(seen[2].header("x-session-id"), Some(context.to_string().as_str()));
+        assert_eq!(seen[2].header("x-kaijutsu-context"), Some(context.to_string().as_str()));
+        assert_eq!(seen[2].header("x-kaijutsu-turn"), None);
     }
 
     const SIMPLE: &str = "\

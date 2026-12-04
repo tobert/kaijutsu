@@ -601,7 +601,9 @@ impl KjDispatcher {
             decide: None,
         };
         let opts = crate::llm::apply_tunables(
-            crate::llm::BuildOpts::with_output_limit(&model, max_tokens).with_system(instruction),
+            crate::llm::BuildOpts::with_output_limit(&model, max_tokens)
+                .with_system(instruction)
+                .with_origin(crate::llm::session::Origin::turn(shadow, turn_id)),
             &tunables,
         );
         let reply = match tokio::time::timeout(timeout, provider.prompt_messages(opts, messages)).await {

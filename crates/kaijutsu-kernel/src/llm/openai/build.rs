@@ -469,16 +469,18 @@ mod tests {
     /// dialects, whose servers may refuse unknown fields, are sent none.
     ///
     /// Falsified by a hosted turn request without the key, or a key on
-    /// another dialect or on a one-shot request.
+    /// another dialect or on a one-shot request, even one made for a context.
     #[test]
     fn only_a_hosted_turn_request_carries_a_prompt_cache_key() {
         use crate::llm::request_dump::RequestTrace;
         use kaijutsu_types::{ContextId, TurnId};
         let context = ContextId::new();
         let turn = opts().with_trace(RequestTrace::new(context, TurnId::new(), 1, None));
+        let one_shot = opts().with_origin(crate::llm::session::Origin::context(context));
         for (dialect, o, expected) in [
             (Dialect::HostedOpenAi, &turn, Some(context.to_string())),
             (Dialect::HostedOpenAi, &opts(), None),
+            (Dialect::HostedOpenAi, &one_shot, None),
             (Dialect::Generic, &turn, None),
             (Dialect::DeepSeek, &turn, None),
             (Dialect::Alibaba, &turn, None),

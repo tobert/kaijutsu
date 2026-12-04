@@ -850,3 +850,22 @@ groups by that header on all three formats, where a per-session `Referer` did
 nothing. Every turn request through those clients now sends it too (council
 backends speak to their own server and send none), so the feature request we
 drafted for Gemini and OpenAI chat grouping was not needed.
+
+On the work gateway, decisions calls to luna then showed up with no session.
+The headers rode only on a turn's trace, and the decisions client, the
+guardian judge, distillation, image descriptions, and external MCP calls over
+HTTP never had one. Each now names the context it serves through
+`session::Origin`: the decisions judge and the guardian name the judged
+context, `kj gate replay` and `kj backend decide` the caller's, and
+distillation and descriptions their context and the turn row they open. An
+origin adds only the headers. The provider fields stay turn-only, because they
+also key prompt caches and the Responses WebSocket pool, where a judge's
+one-shot would replace the turn's idle connection. One streamable-HTTP MCP
+connection serves every context, so its configured headers cannot name one;
+`mcp/servers/http_origin.rs` wraps rmcp's HTTP client and adds the headers to
+each POST whose `_meta` names a context (calls and resource reads), and copies
+rmcp's private same-origin redirect policy to do it. MCP calls send no turn,
+which `CallContext` does not carry. Kaibo's review and ours both found the
+broker's resource-flush re-read under `CallContext::system()`, whose fresh
+random context id would have opened a phantom gateway session per flush; a
+system call's context is now `ContextId::nil()`, and its `_meta` names none.

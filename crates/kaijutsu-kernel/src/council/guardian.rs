@@ -590,7 +590,9 @@ pub(crate) async fn judge(
         Err(e) => return judged.missed(started, e),
     };
     let opts = crate::llm::apply_tunables(
-        crate::llm::BuildOpts::with_output_limit(&resolved.model, max_tokens).with_system(system),
+        crate::llm::BuildOpts::with_output_limit(&resolved.model, max_tokens)
+            .with_system(system)
+            .with_origin(crate::llm::session::Origin::context(context)),
         &resolved.tunables,
     );
     let deadline = std::time::Duration::from_millis(config.deadline_ms);

@@ -131,6 +131,7 @@ impl KjDispatcher {
                     limit,
                     since.as_deref(),
                     all,
+                    caller.context_id.map(crate::llm::session::Origin::context),
                 )
                 .await
             }
@@ -442,6 +443,7 @@ impl KjDispatcher {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn gate_replay(
         &self,
         guardian_name: Option<&str>,
@@ -450,6 +452,7 @@ impl KjDispatcher {
         limit: u32,
         since: Option<&str>,
         include_unlabeled: bool,
+        origin: Option<crate::llm::session::Origin>,
     ) -> KjResult {
         use crate::vfs::VfsOps;
         if guardian_name.is_none() && model_spec.is_none() {
@@ -641,7 +644,7 @@ impl KjDispatcher {
                     q,
                 )]);
                 match client
-                    .decide(&resolved.model, serde_json::Value::String(prompt_text), questions, deadline)
+                    .decide(&resolved.model, serde_json::Value::String(prompt_text), questions, deadline, origin)
                     .await
                 {
                     Ok(resp) => {
@@ -679,7 +682,10 @@ impl KjDispatcher {
             } else {
                 let system = format!("{policy_text}\n\n{}", crate::council::guardian::ANSWER_FORMAT);
                 let opts = crate::llm::apply_tunables(
-                    crate::llm::BuildOpts::with_output_limit(&resolved.model, max_tokens).with_system(system),
+                    crate::llm::BuildOpts {
+                        origin,
+                        ..crate::llm::BuildOpts::with_output_limit(&resolved.model, max_tokens).with_system(system)
+                    },
                     &resolved.tunables,
                 );
                 match tokio::time::timeout(deadline, provider.prompt_with_system(opts, &prompt_text)).await {

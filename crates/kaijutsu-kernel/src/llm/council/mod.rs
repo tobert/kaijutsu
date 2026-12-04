@@ -451,6 +451,7 @@ mod tests {
             ride_vibe: true,
             live_council: None,
             trace: None,
+            origin: None,
         }
     }
 

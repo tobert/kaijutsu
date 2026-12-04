@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::llm::endpoint::Endpoint;
+use crate::llm::session::Origin;
 use crate::llm::{LlmError, LlmResult, http_user_agent};
 
 /// OpenRouter's Decisions endpoint.
@@ -670,13 +671,16 @@ impl Client {
 
     /// Asks `questions` about `state` of `model`, and returns the checked
     /// answers. The call, its wait for an endpoint slot included, ends after
-    /// `timeout` or the backend's request timeout, whichever is shorter.
+    /// `timeout` or the backend's request timeout, whichever is shorter. A
+    /// call made for a context names it in the session headers
+    /// ([`crate::llm::session`]).
     pub async fn decide(
         &self,
         model: &str,
         state: serde_json::Value,
         questions: BTreeMap<String, Choice>,
         timeout: Duration,
+        origin: Option<Origin>,
     ) -> Result<DecisionResponse, DecideError> {
         let req = DecisionRequest::new(self.wire, model, state, questions)?;
         let timeout = timeout.min(self.request_timeout);
@@ -690,6 +694,10 @@ impl Client {
             (None, _) => post,
             (Some(key), Wire::OpenRouter | Wire::OpenAi) => post.bearer_auth(key),
             (Some(key), Wire::Gemini) => post.header("x-goog-api-key", key),
+        };
+        let post = match origin {
+            Some(origin) => origin.tag(post),
+            None => post,
         };
         let call = async {
             let mut resp = post.json(&req.body()).send().await.map_err(|e| DecideError::Transport(e.to_string()))?;
@@ -719,8 +727,10 @@ impl Client {
         id: &str,
         question: &Choice,
         timeout: Duration,
+        origin: Option<Origin>,
     ) -> Result<ChoiceAnswer, DecideError> {
-        let mut response = self.decide(model, state, BTreeMap::from([(id.to_string(), question.clone())]), timeout).await?;
+        let mut response =
+            self.decide(model, state, BTreeMap::from([(id.to_string(), question.clone())]), timeout, origin).await?;
         response
             .answers
             .remove(id)
@@ -1013,7 +1023,7 @@ mod tests {
         let (base, seen) = serve(vec![reply(200, OPENROUTER_REPLY)]).await;
         let client = Client::new("jev", &format!("{base}/api/alpha/decisions"), "sk-or", Duration::from_secs(5)).unwrap();
         let answer = client
-            .choose("typesafe/jev-1.13", json!("cmd: rm -rf /"), "verdict", &verdict(), Duration::from_secs(5))
+            .choose("typesafe/jev-1.13", json!("cmd: rm -rf /"), "verdict", &verdict(), Duration::from_secs(5), None)
             .await
             .unwrap();
         assert_eq!(answer.choice, "risky");
@@ -1033,7 +1043,7 @@ mod tests {
         let (base, seen) = serve(vec![reply(200, GEMINI_REPLY)]).await;
         let client = Client::new("gem", &format!("{base}/v1beta/decisions"), "AIza", Duration::from_secs(5)).unwrap();
         let answer = client
-            .choose("gemini-decision-1", json!("cmd: ls"), "verdict", &verdict(), Duration::from_secs(5))
+            .choose("gemini-decision-1", json!("cmd: ls"), "verdict", &verdict(), Duration::from_secs(5), None)
             .await
             .unwrap();
         assert_eq!(answer.p("risky"), Some(0.89));
@@ -1053,12 +1063,12 @@ mod tests {
         let body = json!({"error": {"message": zod, "code": 400}}).to_string();
         let (base, seen) = serve(vec![reply(400, body)]).await;
         let client = Client::new("jev", &format!("{base}/api/alpha/decisions"), "k", Duration::from_secs(5)).unwrap();
-        let err = client.choose("m", json!("s"), "v", &verdict(), Duration::from_secs(5)).await.unwrap_err();
+        let err = client.choose("m", json!("s"), "v", &verdict(), Duration::from_secs(5), None).await.unwrap_err();
         assert_eq!(err, DecideError::Provider { status: 400, message: zod.into() });
         assert!(!err.retryable());
 
         let one_option = Choice::new("which", [("only", "x")]);
-        let err = client.choose("m", json!("s"), "v", &one_option, Duration::from_secs(5)).await.unwrap_err();
+        let err = client.choose("m", json!("s"), "v", &one_option, Duration::from_secs(5), None).await.unwrap_err();
         assert!(matches!(err, DecideError::InvalidQuestion { .. }), "{err}");
         assert_eq!(seen.lock().unwrap().len(), 1, "the invalid question sent nothing");
     }
@@ -1077,7 +1087,7 @@ mod tests {
         };
         let (base, _) = serve(vec![moved]).await;
         let client = Client::new("gem", &format!("{base}/v1beta/decisions"), "AIza", Duration::from_secs(5)).unwrap();
-        let err = client.choose("gemini-decision-1", json!("s"), "verdict", &verdict(), Duration::from_secs(5)).await.unwrap_err();
+        let err = client.choose("gemini-decision-1", json!("s"), "verdict", &verdict(), Duration::from_secs(5), None).await.unwrap_err();
         assert!(matches!(err, DecideError::Provider { status: 307, .. }), "{err}");
         assert!(followed.lock().unwrap().is_empty(), "the redirect was followed");
     }
@@ -1086,7 +1096,7 @@ mod tests {
     async fn a_reply_past_the_body_cap_is_unreadable() {
         let (base, _) = serve(vec![reply(200, "x".repeat(MAX_REPLY_BYTES + 1))]).await;
         let client = Client::new("jev", &format!("{base}/api/alpha/decisions"), "k", Duration::from_secs(5)).unwrap();
-        let err = client.choose("m", json!("s"), "verdict", &verdict(), Duration::from_secs(5)).await.unwrap_err();
+        let err = client.choose("m", json!("s"), "verdict", &verdict(), Duration::from_secs(5), None).await.unwrap_err();
         assert!(matches!(&err, DecideError::Unreadable(why) if why.contains("larger than")), "{err}");
     }
 
@@ -1096,7 +1106,7 @@ mod tests {
         let (base, _) = serve(vec![slow]).await;
         let client = Client::new("jev", &format!("{base}/api/alpha/decisions"), "k", Duration::from_secs(30)).unwrap();
         let started = std::time::Instant::now();
-        let err = client.choose("m", json!("s"), "verdict", &verdict(), Duration::from_millis(200)).await.unwrap_err();
+        let err = client.choose("m", json!("s"), "verdict", &verdict(), Duration::from_millis(200), None).await.unwrap_err();
         assert!(matches!(err, DecideError::Timeout(_)), "{err}");
         assert!(err.retryable());
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
@@ -1380,7 +1390,7 @@ mod tests {
         let (base, seen) = serve(vec![reply(200, OPENAI_REPLY)]).await;
         let client = Client::new("oa", &format!("{base}/v1/decisions"), "sk-oa", Duration::from_secs(5)).unwrap();
         let answer = client
-            .choose("gpt-6-luna", json!("cmd: ls"), "verdict", &verdict(), Duration::from_secs(5))
+            .choose("gpt-6-luna", json!("cmd: ls"), "verdict", &verdict(), Duration::from_secs(5), None)
             .await
             .unwrap();
         assert_eq!(answer.choice, "risky");
@@ -1396,6 +1406,27 @@ mod tests {
         assert!(body.get("state").is_none(), "{body}");
     }
 
+    /// A call made for a context names it as the session, with the context
+    /// header and no turn; a call made for none sends neither.
+    ///
+    /// Falsified by a decisions request that drops the origin, which leaves
+    /// the gateway's session column empty.
+    #[tokio::test]
+    async fn a_call_for_a_context_names_it_as_the_session() {
+        let (base, seen) = serve(vec![reply(200, OPENAI_REPLY), reply(200, OPENAI_REPLY)]).await;
+        let client = Client::keyless("gw", &format!("{base}/v1/decisions"), Duration::from_secs(5)).unwrap();
+        let context = kaijutsu_types::ContextId::new();
+        for origin in [Some(Origin::context(context)), None] {
+            client.choose("gpt-6-luna", json!("s"), "verdict", &verdict(), Duration::from_secs(5), origin).await.unwrap();
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].header("x-session-id"), Some(context.to_string().as_str()));
+        assert_eq!(seen[0].header("x-kaijutsu-context"), Some(context.to_string().as_str()));
+        assert_eq!(seen[0].header("x-kaijutsu-turn"), None);
+        assert_eq!(seen[1].header("x-session-id"), None);
+        assert_eq!(seen[1].header("x-kaijutsu-context"), None);
+    }
+
     /// A keyless client sends no credential header on any wire.
     ///
     /// Falsified by a placeholder bearer or an `x-goog-api-key` on a keyless call.
@@ -1408,7 +1439,7 @@ mod tests {
         ] {
             let (base, seen) = serve(vec![reply(200, reply_body)]).await;
             let client = Client::keyless("gw", &format!("{base}{path}"), Duration::from_secs(5)).unwrap();
-            let answer = client.choose(model, json!("s"), "verdict", &verdict(), Duration::from_secs(5)).await.unwrap();
+            let answer = client.choose(model, json!("s"), "verdict", &verdict(), Duration::from_secs(5), None).await.unwrap();
             assert_eq!(answer.choice, "risky", "{path}");
             let seen = seen.lock().unwrap();
             assert_eq!(seen[0].header("authorization"), None, "{path}");

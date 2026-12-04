@@ -361,6 +361,9 @@ pub struct BuildOpts {
     pub controls: Vec<gogi_proto::control::Control>,
     /// Request sensor trace (`None` outside a turn). `Arc` keeps `BuildOpts` small on stream futures.
     pub trace: Option<std::sync::Arc<crate::llm::request_dump::RequestTrace>>,
+    /// The context a request outside a turn is made for: gateway headers
+    /// only ([`crate::llm::session`]). A trace, when set, wins.
+    pub origin: Option<crate::llm::session::Origin>,
 }
 
 impl BuildOpts {
@@ -392,11 +395,17 @@ impl BuildOpts {
             cache_breakpoints: Vec::new(),
             controls: Vec::new(),
             trace: None,
+            origin: None,
         }
     }
 
     pub fn with_trace(mut self, trace: crate::llm::request_dump::RequestTrace) -> Self {
         self.trace = Some(std::sync::Arc::new(trace));
+        self
+    }
+
+    pub fn with_origin(mut self, origin: crate::llm::session::Origin) -> Self {
+        self.origin = Some(origin);
         self
     }
 

@@ -389,7 +389,8 @@ impl KjDispatcher {
             BackendCommand::Login { name, callback } => self.backend_login(&name, callback.as_deref()).await,
             BackendCommand::Logout { name } => self.backend_logout(&name).await,
             BackendCommand::Decide { name, model, state, question, options, timeout } => {
-                self.backend_decide(&name, &model, state, question, &options, timeout).await
+                let origin = caller.context_id.map(crate::llm::session::Origin::context);
+                self.backend_decide(&name, &model, state, question, &options, timeout, origin).await
             }
             BackendCommand::Remove { name } => self.backend_remove(&name).await,
             BackendCommand::Model(cmd) => self.backend_model(cmd),
@@ -544,6 +545,7 @@ impl KjDispatcher {
 
     /// One choice question to a decisions backend, answered with every
     /// option's probability, most likely first.
+    #[allow(clippy::too_many_arguments)]
     async fn backend_decide(
         &self,
         name: &str,
@@ -552,6 +554,7 @@ impl KjDispatcher {
         question: String,
         options: &[String],
         timeout: u64,
+        origin: Option<crate::llm::session::Origin>,
     ) -> KjResult {
         let mut parsed = Vec::new();
         for option in options {
@@ -582,7 +585,7 @@ impl KjDispatcher {
         let choice = crate::llm::decisions::Choice::new(question, parsed);
         let answer = client
             .decide(model, state.into(), std::collections::BTreeMap::from([("q".to_string(), choice)]),
-                std::time::Duration::from_secs(timeout))
+                std::time::Duration::from_secs(timeout), origin)
             .await;
         let response = match answer {
             Ok(response) => response,
