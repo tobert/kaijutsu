@@ -553,7 +553,7 @@ pub(crate) struct SignoffSurface {
 async fn signoff_surface(
     kernel: &Arc<Kernel>,
     context_id: ContextId,
-    tool_ctx: &crate::ExecContext,
+    tool_ctx: &crate::mcp::CallContext,
 ) -> Option<SignoffSurface> {
     use crate::mcp::{CallContext, InstanceId};
     let server = kernel
@@ -563,8 +563,8 @@ async fn signoff_surface(
         .into_iter()
         .find(|(instance, _)| *instance == InstanceId::new(crate::mcp::servers::BuiltinTurnServer::INSTANCE))
         .map(|(_, server)| server)?;
-    let ctx = CallContext::new(tool_ctx.principal_id, context_id, tool_ctx.session_id, tool_ctx.kernel_id)
-        .with_actor(tool_ctx.actor_id, tool_ctx.reviewer_id);
+    let ctx = CallContext::new(tool_ctx.inv.principal_id, context_id, tool_ctx.inv.session_id, tool_ctx.kernel_id)
+        .with_actor(tool_ctx.inv.actor_id, tool_ctx.inv.reviewer_id);
     let done = server
         .list_tools(&ctx)
         .await
@@ -587,7 +587,7 @@ pub(super) async fn spawn_admitted_turn(
     kernel: &Arc<Kernel>,
     context_id: ContextId,
     after_block_id: &kaijutsu_types::BlockId,
-    tool_ctx: crate::ExecContext,
+    tool_ctx: crate::mcp::CallContext,
     user_principal_id: PrincipalId,
     origin: TurnOrigin,
     continuation_epoch: Option<i64>,
@@ -2101,7 +2101,7 @@ async fn dispatch_and_map_tool_result(
     kernel: &Arc<Kernel>,
     tool_name: &str,
     params: &str,
-    tool_ctx: &crate::ExecContext,
+    tool_ctx: &crate::mcp::CallContext,
     cancel: tokio_util::sync::CancellationToken,
 ) -> ToolDispatch {
     let result = kernel
@@ -2114,7 +2114,7 @@ fn pending_shell_operation_receipt(
     kernel: &Arc<Kernel>,
     documents: &SharedBlockStore,
     context_id: ContextId,
-    tool_ctx: &crate::ExecContext,
+    tool_ctx: &crate::mcp::CallContext,
     source: &str,
     ask_id: &str,
 ) -> Result<String, String> {
@@ -2126,7 +2126,7 @@ fn pending_shell_operation_receipt(
         .ok_or_else(|| "pending shell call has no command".to_string())?;
     let receipt = documents.start_shell_operation(crate::shell_operations::ShellOperationStart {
             notify: false,
-        context: context_id, principal: tool_ctx.principal_id, actor: tool_ctx.actor_id,
+        context: context_id, principal: tool_ctx.inv.principal_id, actor: tool_ctx.inv.actor_id,
         source: command_source, tool: "shell", input: serde_json::json!({"command": command_source}),
         kind: kaijutsu_types::ToolKind::Shell, role: Role::Model, excluded: true, status: Status::Waiting,
         ask: Some((ask_id, crate::PairOwner::Turn)),
@@ -2144,7 +2144,7 @@ fn runs_in_background(params: &str) -> bool {
 
 fn make_pending_shell_receipt(
     kernel: &Arc<Kernel>, documents: &SharedBlockStore, context_id: ContextId,
-    tool_ctx: &crate::ExecContext, tool_name: &str, params: &str,
+    tool_ctx: &crate::mcp::CallContext, tool_name: &str, params: &str,
     ask_id: Option<&str>, content: &mut String, is_error: &mut bool, status: &mut Status,
 ) {
     if !matches!(tool_name, "shell" | "shell_readonly") || *status != Status::Waiting {
@@ -2236,18 +2236,18 @@ fn answer_unoffered_signoff_call(
 async fn answer_signoff_done(
     documents: &SharedBlockStore, context_id: ContextId,
     server: &Arc<dyn crate::mcp::McpServerLike>,
-    tool_name: &str, input: &serde_json::Value, tool_ctx: &crate::ExecContext,
+    tool_name: &str, input: &serde_json::Value, tool_ctx: &crate::mcp::CallContext,
     cancel: tokio_util::sync::CancellationToken,
     call: kaijutsu_types::BlockId, result: kaijutsu_types::BlockId,
 ) -> crate::block_store::BlockStoreResult<(ToolAnswer, kaijutsu_types::BlockId)> {
     use crate::mcp::{CallContext, InstanceId, KernelCallParams, ToolContent};
     debug_assert_eq!(tool_name, DONE_TOOL, "only `done` skips the binding for a signoff");
     let mut ctx = CallContext::new(
-        tool_ctx.principal_id, context_id, tool_ctx.session_id, tool_ctx.kernel_id,
+        tool_ctx.inv.principal_id, context_id, tool_ctx.inv.session_id, tool_ctx.kernel_id,
     )
-    .with_actor(tool_ctx.actor_id, tool_ctx.reviewer_id);
+    .with_actor(tool_ctx.inv.actor_id, tool_ctx.inv.reviewer_id);
     ctx.publishes_pair = true;
-    ctx.tool_call = Some(call);
+    ctx.inv.tool_call = Some(call);
     let params = KernelCallParams {
         instance: InstanceId::new(crate::mcp::servers::BuiltinTurnServer::INSTANCE),
         tool: DONE_TOOL.to_string(),
@@ -2287,7 +2287,7 @@ fn place_running_result(
 /// (`place_running_result`).
 async fn dispatch_recorded_tool_result(
     documents: &SharedBlockStore, context_id: ContextId, kernel: &Arc<Kernel>,
-    tool_name: &str, input: &serde_json::Value, tool_ctx: &crate::ExecContext,
+    tool_name: &str, input: &serde_json::Value, tool_ctx: &crate::mcp::CallContext,
     cancel: tokio_util::sync::CancellationToken, interrupt: &ContextInterruptState,
     call: kaijutsu_types::BlockId, result: kaijutsu_types::BlockId,
 ) -> crate::block_store::BlockStoreResult<(ToolAnswer, kaijutsu_types::BlockId)> {
@@ -2295,7 +2295,7 @@ async fn dispatch_recorded_tool_result(
 
     let mut tool_ctx = tool_ctx.clone();
     tool_ctx.publishes_pair = true;
-    tool_ctx.tool_call = Some(call);
+    tool_ctx.inv.tool_call = Some(call);
     let tool_ctx = &tool_ctx;
     let params = input.to_string();
     loop {
@@ -2769,7 +2769,7 @@ async fn process_llm_stream(
     // CallContext, but character names belong on the turn span only: no
     // per-tool character database reads.
     provenance: Option<TurnProvenance>,
-    tool_ctx: crate::ExecContext,
+    tool_ctx: crate::mcp::CallContext,
     interrupt: Arc<ContextInterruptState>,
     turn_lease: TurnLease,
     // Who asked for the turn (see `spawn_llm_for_prompt`). Rides onto every
@@ -3091,7 +3091,7 @@ async fn run_llm_stream(
     // CallContext, but character names belong on the turn span only: no
     // per-tool character database reads.
     provenance: Option<TurnProvenance>,
-    tool_ctx: crate::ExecContext,
+    tool_ctx: crate::mcp::CallContext,
     interrupt: Arc<ContextInterruptState>,
     // Who asked for the turn (see `spawn_llm_for_prompt`). Rides onto every
     // terminal `TurnFlow` this stream publishes; the publish itself is
@@ -3124,7 +3124,7 @@ async fn run_llm_stream(
     };
 
     // Provider-output blocks stamp `actor_principal`; kernel-authored blocks stamp `PrincipalId::system()`.
-    let actor_principal = tool_ctx.actor_id;
+    let actor_principal = tool_ctx.inv.actor_id;
 
     // Fail loudly on hydration-policy read error so a windowed context cannot silently hydrate full history.
     let hydration_policy = match kernel_db.lock().get_hydration_policy(context_id) {
@@ -4477,13 +4477,7 @@ mod publish_tests {
         let conversation_cache = Arc::new(ConversationCache::new(8));
         let interrupt = ContextInterruptState::new();
         arm_interrupt(&interrupt);
-        let tool_ctx = crate::ExecContext::new(
-            player,
-            ctx,
-            std::path::PathBuf::from("/"),
-            SessionId::new(),
-            kernel.id(),
-        );
+        let tool_ctx = crate::mcp::CallContext::new(player, ctx, SessionId::new(), kernel.id()).with_cwd(std::path::PathBuf::from("/"));
 
         let turn_lease = kernel.clone().turns().begin_with_interrupt(ctx, interrupt.clone());
         let turn = process_llm_stream(
@@ -6661,13 +6655,7 @@ mod publish_tests {
         let kernel_db = Arc::new(parking_lot::Mutex::new(KernelDb::temporary().unwrap()));
         let conversation_cache = Arc::new(ConversationCache::new(8));
         let interrupt = ContextInterruptState::new();
-        let tool_ctx = crate::ExecContext::new(
-            player,
-            ctx,
-            std::path::PathBuf::from("/"),
-            SessionId::new(),
-            kernel.id(),
-        );
+        let tool_ctx = crate::mcp::CallContext::new(player, ctx, SessionId::new(), kernel.id()).with_cwd(std::path::PathBuf::from("/"));
 
         let turn_lease = kernel.clone().turns().begin_with_interrupt(ctx, interrupt.clone());
         process_llm_stream(
@@ -7112,7 +7100,7 @@ mod tool_dispatch_timeout_tests {
         name: &str,
         sleep_for: Duration,
         call_timeout: Duration,
-    ) -> (Arc<Kernel>, crate::ExecContext) {
+    ) -> (Arc<Kernel>, crate::mcp::CallContext) {
         let kernel = Arc::new(Kernel::new_ephemeral(name).await);
         let ctx = ContextId::new();
         let server = Arc::new(SleepyServer::new("napper", sleep_for));
@@ -7135,13 +7123,7 @@ mod tool_dispatch_timeout_tests {
                 ContextToolBinding::with_instances(vec![InstanceId::new("napper")]),
             )
             .await.unwrap();
-        let tool_ctx = crate::ExecContext::new(
-            PrincipalId::new(),
-            ctx,
-            PathBuf::from("/"),
-            SessionId::new(),
-            kernel.id(),
-        );
+        let tool_ctx = crate::mcp::CallContext::new(PrincipalId::new(), ctx, SessionId::new(), kernel.id()).with_cwd(PathBuf::from("/"));
         (kernel, tool_ctx)
     }
 
@@ -7422,13 +7404,7 @@ mod usage_tests {
         }
         let conversation_cache = Arc::new(ConversationCache::new(8));
         let interrupt = ContextInterruptState::new();
-        let tool_ctx = crate::ExecContext::new(
-            player,
-            ctx,
-            std::path::PathBuf::from("/"),
-            SessionId::new(),
-            kernel.id(),
-        )
+        let tool_ctx = crate::mcp::CallContext::new(player, ctx, SessionId::new(), kernel.id()).with_cwd(std::path::PathBuf::from("/"))
         .with_actor(actor, Some(reviewer));
 
         let turn_lease = kernel.clone().turns().begin_with_interrupt(ctx, interrupt.clone());
@@ -8053,13 +8029,7 @@ mod error_child_anchor_tests {
         let kernel_db = kernel.kernel_db().clone();
         let conversation_cache = Arc::new(ConversationCache::new(8));
         let interrupt = ContextInterruptState::new();
-        let tool_ctx = crate::ExecContext::new(
-            player,
-            ctx,
-            std::path::PathBuf::from("/"),
-            SessionId::new(),
-            kernel.id(),
-        );
+        let tool_ctx = crate::mcp::CallContext::new(player, ctx, SessionId::new(), kernel.id()).with_cwd(std::path::PathBuf::from("/"));
 
         let turn_lease = kernel.clone().turns().begin_with_interrupt(ctx, interrupt.clone());
         process_llm_stream(
@@ -8253,13 +8223,7 @@ mod authorship_tests {
         let kernel_db = kernel.kernel_db().clone();
         let conversation_cache = Arc::new(ConversationCache::new(8));
         let interrupt = ContextInterruptState::new();
-        let tool_ctx = crate::ExecContext::new(
-            player,
-            ctx,
-            std::path::PathBuf::from("/"),
-            SessionId::new(),
-            kernel.id(),
-        ).with_actor(actor, Some(player));
+        let tool_ctx = crate::mcp::CallContext::new(player, ctx, SessionId::new(), kernel.id()).with_cwd(std::path::PathBuf::from("/")).with_actor(actor, Some(player));
 
         let turn_lease = kernel.clone().turns().begin_with_interrupt(ctx, interrupt.clone());
         process_llm_stream(
@@ -8390,13 +8354,7 @@ mod gate_resume_cache_eviction_tests {
     ) {
         let provider = Arc::new(provider);
         let interrupt = ContextInterruptState::new();
-        let tool_ctx = crate::ExecContext::new(
-            player,
-            ctx,
-            std::path::PathBuf::from("/"),
-            SessionId::new(),
-            kernel.id(),
-        );
+        let tool_ctx = crate::mcp::CallContext::new(player, ctx, SessionId::new(), kernel.id()).with_cwd(std::path::PathBuf::from("/"));
         let turn_lease = kernel.clone().turns().begin_with_interrupt(ctx, interrupt.clone());
         process_llm_stream(
             provider,
@@ -8608,7 +8566,7 @@ mod lifetime_tests {
         kernel: &Arc<Kernel>,
         context_admission: crate::runtime::admission::ContextAdmission,
         after_block_id: &kaijutsu_types::BlockId,
-        tool_ctx: crate::ExecContext,
+        tool_ctx: crate::mcp::CallContext,
         user_principal_id: PrincipalId,
         origin: TurnOrigin,
         continuation_epoch: Option<i64>,
@@ -8627,7 +8585,7 @@ mod lifetime_tests {
                 principal_id: user_principal_id,
                 continuation_epoch, score: None,
             },
-            origin, session: tool_ctx.session_id, tool_ctx: Some(tool_ctx), submit: None, joins_live_turn: false,
+            origin, session: tool_ctx.inv.session_id, tool_ctx: Some(tool_ctx), submit: None, joins_live_turn: false,
         }, None, slot)?.await.map_err(|_| "turn preparation stopped before replying".to_string())?
     }
 
@@ -8637,14 +8595,14 @@ mod lifetime_tests {
     use crate::DocumentKind;
     use std::time::Duration;
 
-    async fn fixture(mock: Option<MockClient>) -> (Arc<Kernel>, ContextId, BlockId, crate::ExecContext) {
+    async fn fixture(mock: Option<MockClient>) -> (Arc<Kernel>, ContextId, BlockId, crate::mcp::CallContext) {
         fixture_with_slots(mock, &[("model", "mock", "mock-model")]).await
     }
 
     async fn fixture_with_slots(
         mock: Option<MockClient>,
         slot_entries: &[(&str, &str, &str)],
-    ) -> (Arc<Kernel>, ContextId, BlockId, crate::ExecContext) {
+    ) -> (Arc<Kernel>, ContextId, BlockId, crate::mcp::CallContext) {
         let kernel = Arc::new(Kernel::new_ephemeral("turn-lifetime").await.with_timeouts(
             kaijutsu_types::TimeoutPolicy {
                 llm_idle_timeout: Duration::from_millis(100),
@@ -8699,7 +8657,7 @@ mod lifetime_tests {
         }
         let after = kernel.blocks().insert_block_as(context, None, None, Role::User,
             BlockKind::Text, "answer", Status::Done, ContentType::Plain, Some(reviewer)).unwrap();
-        let call = crate::ExecContext::new(reviewer, context, "/", SessionId::new(), kernel.id());
+        let call = crate::mcp::CallContext::new(reviewer, context, SessionId::new(), kernel.id()).with_cwd("/");
         (kernel, context, after, call)
     }
 
@@ -8750,7 +8708,7 @@ mod lifetime_tests {
         let mut ended = kernel.turn_flows().subscribe("turn.*");
         let lease = kernel.turns().begin(context);
         let turn_id = lease.id();
-        spawn_admitted_turn(&kernel, context, &after, call.clone(), call.principal_id,
+        spawn_admitted_turn(&kernel, context, &after, call.clone(), call.inv.principal_id,
             TurnOrigin::Interactive, None, lease, kernel.admit_context(context).unwrap()).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -8855,7 +8813,7 @@ mod lifetime_tests {
             turn_id: lease.id(), context_id: context, performer, role: "default".into(),
             provider: "mock".into(), model: "mock-model".into(), started_at: 1,
         }).unwrap();
-        let error = spawn_admitted_turn(&kernel, context, &after, call.clone(), call.principal_id,
+        let error = spawn_admitted_turn(&kernel, context, &after, call.clone(), call.inv.principal_id,
             TurnOrigin::Interactive, None, lease, kernel.admit_context(context).unwrap()).await.unwrap_err();
         assert!(error.contains("turn record"), "{error}");
         assert!(!kernel.turn_in_flight(context));
@@ -8872,7 +8830,7 @@ mod lifetime_tests {
         let mut failed = kernel.turn_flows().subscribe("turn.*");
         let lease = kernel.turns().begin(context);
         let turn_id = lease.id();
-        spawn_admitted_turn(&kernel, context, &after, call.clone(), call.principal_id,
+        spawn_admitted_turn(&kernel, context, &after, call.clone(), call.inv.principal_id,
             TurnOrigin::Interactive, None, lease, kernel.admit_context(context).unwrap()).await.unwrap();
         // The row is closed under the running turn, so its first count has nowhere to land.
         kernel.kernel_db().lock().finish_turn(turn_id, 1, "end_turn").unwrap();
@@ -8895,7 +8853,7 @@ mod lifetime_tests {
         let held = kernel.llm().write().await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         let mut startup = Box::pin(start_fixture_turn(&kernel, admission,
-            &after, call.clone(), call.principal_id, TurnOrigin::Interactive, None));
+            &after, call.clone(), call.inv.principal_id, TurnOrigin::Interactive, None));
         assert!(futures::poll!(&mut startup).is_pending());
         assert!(kernel.turn_in_flight(context), "accepted preparation owns its turn before provider selection");
         drop(startup);
@@ -8915,7 +8873,7 @@ mod lifetime_tests {
         let held = kernel.llm().write().await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         let mut startup = Box::pin(start_fixture_turn(&kernel, admission,
-            &after, call.clone(), call.principal_id, TurnOrigin::Interactive, None));
+            &after, call.clone(), call.inv.principal_id, TurnOrigin::Interactive, None));
         assert!(futures::poll!(&mut startup).is_pending());
         tokio::time::timeout(Duration::from_secs(3), kernel.shutdown_runtime_worker()).await.unwrap().unwrap();
         let error = tokio::time::timeout(Duration::from_secs(1), startup).await
@@ -8934,7 +8892,7 @@ mod lifetime_tests {
         let held = kernel.llm().write().await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         let mut startup = Box::pin(start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(),
-            &after, call.clone(), call.principal_id, TurnOrigin::Interactive, None));
+            &after, call.clone(), call.inv.principal_id, TurnOrigin::Interactive, None));
         assert!(futures::poll!(&mut startup).is_pending());
         assert!(kernel.turns().interrupt(context, true));
         assert!(tokio::time::timeout(Duration::from_secs(1), startup).await.unwrap().is_err());
@@ -8952,7 +8910,7 @@ mod lifetime_tests {
         let held = kernel.llm().write().await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         let startup = start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(),
-            &after, call.clone(), call.principal_id, TurnOrigin::Interactive, None);
+            &after, call.clone(), call.inv.principal_id, TurnOrigin::Interactive, None);
         tokio::pin!(startup);
         assert!(futures::poll!(&mut startup).is_pending(), "provider preparation is paused after admission");
         kernel.kernel_db().lock().archive_context(context).unwrap();
@@ -8975,7 +8933,7 @@ mod lifetime_tests {
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         for _ in 0..2 {
             start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(),
-                call.principal_id, TurnOrigin::Interactive, None).await.unwrap();
+                call.inv.principal_id, TurnOrigin::Interactive, None).await.unwrap();
         }
         assert_eq!(kernel.turns().active_count(context), 2);
         assert!(kernel.turns().interrupt(context, true));
@@ -9004,7 +8962,7 @@ mod lifetime_tests {
             let mut completed = kernel.turn_flows().subscribe("turn.completed");
             let TurnAdmission::Accepted { turn_id, work_id: Some(work) } = kernel.request_turn(TurnRequest {
                 context_id: context, after_block_id: after.clone(), content: String::new(),
-                principal_id: call.principal_id, continuation_epoch: None,
+                principal_id: call.inv.principal_id, continuation_epoch: None,
                 score: Some(crate::hyoushigi::model::ScoreIntent { track, start: Tick::new(10), fallback: Fallback::Skip }),
             }).unwrap() else { panic!("score admission must return its work ID") };
             assert_eq!(timeline.lock().status(work).unwrap().started_at, Some(Tick::ZERO));
@@ -9065,7 +9023,7 @@ mod lifetime_tests {
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         let TurnAdmission::Accepted { .. } = kernel.request_turn(TurnRequest {
             context_id: context, after_block_id: after, content: String::new(),
-            principal_id: call.principal_id, continuation_epoch: None,
+            principal_id: call.inv.principal_id, continuation_epoch: None,
             score: Some(crate::hyoushigi::model::ScoreIntent {
                 track, start: Tick::new(10), fallback: Fallback::Skip,
             }),
@@ -9097,7 +9055,7 @@ mod lifetime_tests {
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         let request = TurnRequest {
             context_id: context, after_block_id: after, content: String::new(),
-            principal_id: call.principal_id, continuation_epoch: None,
+            principal_id: call.inv.principal_id, continuation_epoch: None,
             score: Some(crate::hyoushigi::model::ScoreIntent { track, start: Tick::new(10), fallback: Fallback::Skip }),
         };
         let TurnAdmission::Accepted { turn_id, work_id: Some(work) } = kernel.request_turn(request.clone()).unwrap()
@@ -9130,7 +9088,7 @@ mod lifetime_tests {
         kernel.shutdown_runtime_worker().await.unwrap();
         assert!(kernel.request_turn(TurnRequest {
             context_id: context, after_block_id: after, content: String::new(),
-            principal_id: call.principal_id, continuation_epoch: None,
+            principal_id: call.inv.principal_id, continuation_epoch: None,
             score: Some(crate::hyoushigi::model::ScoreIntent { track, start: Tick::new(10), fallback: Fallback::Skip }),
         }).is_err());
         assert_eq!(timeline.lock().future_len(), 0);
@@ -9149,7 +9107,7 @@ mod lifetime_tests {
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         let TurnAdmission::Accepted { work_id: Some(work), .. } = kernel.request_turn(TurnRequest {
             context_id: context, after_block_id: after, content: String::new(),
-            principal_id: call.principal_id, continuation_epoch: None,
+            principal_id: call.inv.principal_id, continuation_epoch: None,
             score: Some(crate::hyoushigi::model::ScoreIntent { track, start: Tick::new(10), fallback: Fallback::Skip }),
         }).unwrap() else { panic!("expected score admission") };
         let event = tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
@@ -9181,7 +9139,7 @@ mod lifetime_tests {
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         let TurnAdmission::Accepted { work_id: Some(work), .. } = kernel.request_turn(TurnRequest {
             context_id: context, after_block_id: after, content: String::new(),
-            principal_id: call.principal_id, continuation_epoch: None,
+            principal_id: call.inv.principal_id, continuation_epoch: None,
             score: Some(crate::hyoushigi::model::ScoreIntent { track, start: Tick::new(10), fallback: Fallback::Skip }),
         }).unwrap() else { panic!("expected score admission") };
         timeline.lock().advance_to(Tick::new(10));
@@ -9213,7 +9171,7 @@ mod lifetime_tests {
             kernel.request_turn(TurnRequest {
                 score: None,
                 context_id: context, after_block_id: after.clone(), content: String::new(),
-                principal_id: call.principal_id, continuation_epoch: None,
+                principal_id: call.inv.principal_id, continuation_epoch: None,
             }).unwrap();
             let requested = serde_json::to_value(events.try_recv().unwrap().payload).unwrap();
             let id = requested["Requested"]["turn_id"].as_str()
@@ -9247,7 +9205,7 @@ mod lifetime_tests {
         let TurnAdmission::Accepted { turn_id: id, .. } = kernel.request_turn(TurnRequest {
             score: None,
             context_id: context, after_block_id: after, content: String::new(),
-            principal_id: call.principal_id, continuation_epoch: None,
+            principal_id: call.inv.principal_id, continuation_epoch: None,
         }).unwrap() else { panic!("explicit request must be admitted") };
         assert_eq!(events.try_recv().unwrap().payload.turn_id(), id);
         kernel.stop_runtime_worker();
@@ -9269,7 +9227,7 @@ mod lifetime_tests {
         let admission = kernel.request_turn(TurnRequest {
             score: None,
             context_id: context, after_block_id: after, content: String::new(),
-            principal_id: call.principal_id, continuation_epoch: None,
+            principal_id: call.inv.principal_id, continuation_epoch: None,
         }).unwrap();
         let TurnAdmission::Accepted { turn_id: admitted_id, .. } = admission else { panic!("turn was not admitted") };
         let first = events.recv().await.unwrap();
@@ -9292,7 +9250,7 @@ mod lifetime_tests {
     #[tokio::test]
     async fn a_submit_without_a_performer_is_refused_before_the_input_commits() {
         let (kernel, _performed, _after, call) = fixture(Some(MockClient::new(""))).await;
-        let player = call.principal_id;
+        let player = call.inv.principal_id;
         let context = bare_context(&kernel, player);
         kernel.blocks().edit_draft(context, player, 0, "keep me", 0).unwrap();
         let landed = kernel.blocks().non_draft_snapshots(context).unwrap().len();
@@ -9319,7 +9277,7 @@ mod lifetime_tests {
     async fn a_turn_that_fails_after_the_input_commits_still_returns_the_input() {
         let (kernel, context, _after, call) = fixture(None).await;
         let mut flows = kernel.turn_flows().subscribe("turn.*");
-        let block = crate::runtime::prompt::submit(&kernel, context, call.principal_id, SessionId::new(),
+        let block = crate::runtime::prompt::submit(&kernel, context, call.inv.principal_id, SessionId::new(),
             crate::runtime::prompt::PromptSource::Text { content: "landed".into() }).await
             .expect("the input landed, so the submit succeeded");
 
@@ -9348,11 +9306,11 @@ mod lifetime_tests {
     #[tokio::test]
     async fn a_context_without_a_performer_names_the_missing_performer() {
         let (kernel, _performed, _after, call) = fixture(Some(MockClient::new(""))).await;
-        let context = bare_context(&kernel, call.principal_id);
+        let context = bare_context(&kernel, call.inv.principal_id);
         let after = kernel.blocks().insert_block_as(context, None, None, Role::User,
-            BlockKind::Text, "answer", Status::Done, ContentType::Plain, Some(call.principal_id)).unwrap();
+            BlockKind::Text, "answer", Status::Done, ContentType::Plain, Some(call.inv.principal_id)).unwrap();
         let error = spawn_admitted_turn(&kernel, context, &after, call.clone(),
-            call.principal_id, TurnOrigin::Interactive, None, kernel.turns().begin(context),
+            call.inv.principal_id, TurnOrigin::Interactive, None, kernel.turns().begin(context),
             kernel.admit_context(context).unwrap()).await.unwrap_err();
         assert!(error.contains("No performer assigned"), "{error}");
         assert!(!error.contains("no reviewer"), "{error}");
@@ -9364,7 +9322,7 @@ mod lifetime_tests {
         let admission = kernel.request_turn(TurnRequest {
             score: None,
             context_id: context, after_block_id: after, content: String::new(),
-            principal_id: call.principal_id, continuation_epoch: None,
+            principal_id: call.inv.principal_id, continuation_epoch: None,
         }).unwrap();
         assert!(matches!(admission, TurnAdmission::Accepted { .. }));
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -9390,7 +9348,7 @@ mod lifetime_tests {
             let held = session.lock().await;
             let mut events = kernel.turn_flows().subscribe("turn.*");
             start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(),
-                call.principal_id, TurnOrigin::Interactive, None).await.unwrap();
+                call.inv.principal_id, TurnOrigin::Interactive, None).await.unwrap();
             {
                 let db = kernel.kernel_db().lock();
                 let now = kaijutsu_types::now_millis() as i64;
@@ -9423,7 +9381,7 @@ mod lifetime_tests {
         assert_eq!(kernel.request_turn(TurnRequest {
             score: None,
             context_id: context, after_block_id: after, content: String::new(),
-            principal_id: call.principal_id, continuation_epoch: Some(1),
+            principal_id: call.inv.principal_id, continuation_epoch: Some(1),
         }).unwrap(), TurnAdmission::AlreadyActive);
         assert_eq!(kernel.turns().active_count(context), 1);
         assert!(events.try_recv().is_none());
@@ -9462,9 +9420,9 @@ mod lifetime_tests {
             db.write_context_character(successor, performer, senpai, None).unwrap();
         }
         let after = kernel.blocks().insert_block_as(successor, None, None, Role::User,
-            BlockKind::Text, "answer", Status::Done, ContentType::Plain, Some(call.principal_id)).unwrap();
+            BlockKind::Text, "answer", Status::Done, ContentType::Plain, Some(call.inv.principal_id)).unwrap();
         let error = start_fixture_turn(&kernel, kernel.admit_context(successor).unwrap(), &after, call.clone(),
-            call.principal_id, TurnOrigin::Interactive, None).await.unwrap_err();
+            call.inv.principal_id, TurnOrigin::Interactive, None).await.unwrap_err();
         assert!(error.contains("performer"), "names the character: {error}");
         assert!(error.contains("has no model"), "says what is missing: {error}");
         assert!(error.contains("kj character model set") && error.contains("<backend>/<model>") && error.contains("kj context rotate"), "names the fix: {error}");
@@ -9475,7 +9433,7 @@ mod lifetime_tests {
     async fn rejected_startup_leaves_no_interrupt() {
         let (kernel, context, after, call) = fixture(None).await;
         let error = start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(),
-            call.principal_id, TurnOrigin::Interactive, None).await.unwrap_err();
+            call.inv.principal_id, TurnOrigin::Interactive, None).await.unwrap_err();
         assert!(error.contains("runs no model"), "{error}");
         assert!(kernel.turns().active_count(context) == 0, "no task owns this interrupt");
         assert!(!kernel.turn_in_flight(context));
@@ -9489,7 +9447,7 @@ mod lifetime_tests {
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         let local = tokio::task::LocalSet::new();
         local.run_until(start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(),
-            call.principal_id, TurnOrigin::Interactive, None)).await.unwrap();
+            call.inv.principal_id, TurnOrigin::Interactive, None)).await.unwrap();
         assert!(kernel.turn_in_flight(context));
         drop(local);
         drop(held);
@@ -9510,7 +9468,7 @@ mod lifetime_tests {
         let local = tokio::task::LocalSet::new();
         local.run_until(async {
             start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(),
-                call.principal_id, TurnOrigin::Interactive, None).await.unwrap();
+                call.inv.principal_id, TurnOrigin::Interactive, None).await.unwrap();
             tokio::time::timeout(Duration::from_secs(3), kernel.shutdown_runtime_worker()).await
                 .expect("shutdown must drain accepted turns").unwrap();
         }).await;
@@ -9547,7 +9505,7 @@ mod lifetime_tests {
             let mut failed = kernel.turn_flows().subscribe("turn.failed");
             let mut completed = kernel.turn_flows().subscribe("turn.completed");
             kernel.request_turn(TurnRequest {
-                context_id: context, after_block_id: after, content: String::new(), principal_id: call.principal_id,
+                context_id: context, after_block_id: after, content: String::new(), principal_id: call.inv.principal_id,
                 continuation_epoch: None, score: None,
             }).unwrap();
             if ending == "cancel" {
@@ -9624,7 +9582,7 @@ mod lifetime_tests {
             let session = kernel.turns().conversations().get_or_create(context);
             let held = session.lock().await;
             let mut terminal = kernel.turn_flows().subscribe("turn.*");
-            start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(), call.principal_id, TurnOrigin::Interactive, None).await.unwrap();
+            start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(), call.inv.principal_id, TurnOrigin::Interactive, None).await.unwrap();
             kernel.blocks().arm_accept_fault(match refused { "call" => 1, "result" => 2, _ => 0 });
             drop(held);
             let event = tokio::time::timeout(Duration::from_secs(3), terminal.recv()).await.unwrap().unwrap().payload;
@@ -9666,7 +9624,7 @@ mod lifetime_tests {
         crate::mcp::loaded::load_every_bound_tool(&kernel, context).await;
         let lease = kernel.turns().begin(context);
         let id = kernel.blocks().insert_tool_call_as(context, None, Some(&anchor), "pending", serde_json::json!({}),
-            Some(TypesToolKind::Builtin), Some(call.actor_id), Some("pending-call".into()), None).unwrap();
+            Some(TypesToolKind::Builtin), Some(call.inv.actor_id), Some("pending-call".into()), None).unwrap();
         lease.track_block(id);
         let placed = place_running_result(kernel.blocks(), context, id, id, "pending-call", &lease).unwrap();
         let result = dispatch_recorded_tool_result(kernel.blocks(), context, &kernel, "pending", &serde_json::json!({}),
@@ -9693,7 +9651,7 @@ mod lifetime_tests {
             }
             async fn call_tool(&self, _: KernelCallParams, call: &CallContext, _: tokio_util::sync::CancellationToken) -> McpResult<KernelToolResult> {
                 assert!(call.publishes_pair, "model dispatch must declare its publication owner to the broker");
-                *self.tool_call.lock().unwrap() = call.tool_call;
+                *self.tool_call.lock().unwrap() = call.inv.tool_call;
                 let mut envelope = ShellEnvelope::new(kaijutsu_types::shell_envelope::ShellStatus::Done);
                 envelope.stdout = "\x1b[31mred\x1b[0m".into();
                 envelope.exit_code = Some(0);
@@ -9712,7 +9670,7 @@ mod lifetime_tests {
         crate::mcp::loaded::load_every_bound_tool(&kernel, context).await;
         let lease = kernel.turns().begin(context);
         let id = kernel.blocks().insert_tool_call_as(context, None, Some(&after), "envelope", serde_json::json!({}),
-            Some(TypesToolKind::Builtin), Some(call.actor_id), Some("envelope-call".into()), None).unwrap();
+            Some(TypesToolKind::Builtin), Some(call.inv.actor_id), Some("envelope-call".into()), None).unwrap();
         lease.track_block(id);
         let placed = place_running_result(kernel.blocks(), context, id, id, "envelope-call", &lease).unwrap();
         let (result, anchor) = dispatch_recorded_tool_result(kernel.blocks(), context, &kernel, "envelope", &serde_json::json!({}),
@@ -9766,8 +9724,8 @@ mod lifetime_tests {
             // it up by id, so a fabricated string fails before the
             // wait/background branch under test is even reached.
             let ask_id = approval_ledger::ask::create_ask(kernel.kernel_db().lock().conn_for_ledger(), &NewAsk {
-                context_id: context.as_bytes().to_vec(), actor_id: call.actor_id.as_bytes().to_vec(),
-                reviewer_id: reviewer.as_bytes().to_vec(), principal_id: call.principal_id.as_bytes().to_vec(),
+                context_id: context.as_bytes().to_vec(), actor_id: call.inv.actor_id.as_bytes().to_vec(),
+                reviewer_id: reviewer.as_bytes().to_vec(), principal_id: call.inv.principal_id.as_bytes().to_vec(),
                 origin: Origin::ShellGate, instance: None, tool: None, hook_id: None,
                 description: format!("pending shell call ({label})"), statements: vec![], authorized_label: None,
                 rc_run_id: None, expires_at: None, options: vec![], signals: vec![], cwd: None,
@@ -9833,7 +9791,7 @@ mod lifetime_tests {
         kernel.broker().set_binding(context, ContextToolBinding::with_instances(vec![instance])).await.unwrap();
         crate::mcp::loaded::load_every_bound_tool(&kernel, context).await;
         let mut failures = kernel.turn_flows().subscribe("turn.failed");
-        start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(), call.principal_id, TurnOrigin::Interactive, None).await.unwrap();
+        start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(), call.inv.principal_id, TurnOrigin::Interactive, None).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), failures.recv()).await.expect("fault must interrupt the pending sibling").unwrap();
         let blocks = kernel.blocks().block_snapshots(context).unwrap();
         let sibling = blocks.iter().find(|block| block.kind == BlockKind::ToolResult
@@ -9879,7 +9837,7 @@ mod lifetime_tests {
         crate::mcp::loaded::load_every_bound_tool(&kernel, context).await;
         let mut failures = kernel.turn_flows().subscribe("turn.failed");
         start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(),
-            call.principal_id, TurnOrigin::Interactive, None).await.unwrap();
+            call.inv.principal_id, TurnOrigin::Interactive, None).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), failures.recv()).await.unwrap().unwrap();
         let blocks = kernel.blocks().block_snapshots(context).unwrap();
         let pair: Vec<_> = blocks.iter().filter(|b| b.tool_use_id.as_deref() == Some("call-panic")).collect();
@@ -9902,7 +9860,7 @@ mod lifetime_tests {
                 let TurnAdmission::Accepted { turn_id: id, .. } = kernel.request_turn(TurnRequest {
                     score: None,
                     context_id: context, after_block_id: after, content: String::new(),
-                    principal_id: call.principal_id, continuation_epoch: None,
+                    principal_id: call.inv.principal_id, continuation_epoch: None,
                 }).unwrap() else { panic!("explicit request must be admitted") };
                 assert_eq!(requested.try_recv().unwrap().payload.turn_id(), id);
                 id
@@ -9910,7 +9868,7 @@ mod lifetime_tests {
                 let lease = kernel.turns().begin(context);
                 let id = lease.id();
                 spawn_admitted_turn(&kernel, context, &after, call.clone(),
-                    call.principal_id, TurnOrigin::Interactive, None, lease, kernel.admit_context(context).unwrap()).await.unwrap();
+                    call.inv.principal_id, TurnOrigin::Interactive, None, lease, kernel.admit_context(context).unwrap()).await.unwrap();
                 id
             };
             let event = tokio::time::timeout(Duration::from_secs(3), failed.recv()).await
@@ -9929,7 +9887,7 @@ mod lifetime_tests {
         let (kernel, context, after, call) = fixture(Some(MockClient::new("unused"))).await;
         kernel.shutdown_runtime_worker().await.unwrap();
         let error = start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(),
-            call.principal_id, TurnOrigin::Interactive, None).await.unwrap_err();
+            call.inv.principal_id, TurnOrigin::Interactive, None).await.unwrap_err();
         assert!(error.contains("shut down"), "{error}");
         assert!(!kernel.turn_in_flight(context));
         assert!(kernel.turns().active_count(context) == 0);
@@ -9944,7 +9902,7 @@ mod lifetime_tests {
         let held = session.lock().await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(),
-            call.principal_id, TurnOrigin::Interactive, None).await.unwrap();
+            call.inv.principal_id, TurnOrigin::Interactive, None).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), kernel.shutdown_runtime_worker()).await
             .expect("queued turn must cancel without acquiring the held lock").unwrap();
         drop(held);
@@ -9963,7 +9921,7 @@ mod lifetime_tests {
         let (kernel, context, after, call) = fixture(Some(mock)).await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(),
-            call.principal_id, TurnOrigin::Interactive, None).await.unwrap();
+            call.inv.principal_id, TurnOrigin::Interactive, None).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 if kernel.blocks().block_snapshots(context).unwrap().iter()
@@ -9988,7 +9946,7 @@ mod lifetime_tests {
         let (kernel, context, after, call) = fixture(Some(mock)).await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(),
-            call.principal_id, TurnOrigin::Interactive, None).await.unwrap();
+            call.inv.principal_id, TurnOrigin::Interactive, None).await.unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let started: bool = kernel.kernel_db().lock().conn_for_ledger().query_row(
@@ -10052,7 +10010,7 @@ mod lifetime_tests {
         crate::mcp::loaded::load_every_bound_tool(&kernel, context).await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(),
-            call.principal_id, TurnOrigin::Interactive, None).await.unwrap();
+            call.inv.principal_id, TurnOrigin::Interactive, None).await.unwrap();
         let event = tokio::time::timeout(Duration::from_secs(20), completed.recv()).await
             .expect(&format!("a turn with no iteration cap must still finish after {ROUNDS} tool rounds"))
             .unwrap();
@@ -10104,7 +10062,7 @@ mod lifetime_tests {
         bind_file_and_shell(&kernel, context).await;
         load(&kernel, context, "builtin.file", &["read"]);
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
-        submit_text(&kernel, context, call.principal_id, "go").await;
+        submit_text(&kernel, context, call.inv.principal_id, "go").await;
         tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
 
         assert_eq!(tools.lock().as_slice(), &[vec!["read".to_string()]]);
@@ -10123,7 +10081,7 @@ mod lifetime_tests {
         // A load of a tool the binding no longer grants counts for nothing.
         load(&kernel, context, "builtin.notes", &["notes"]);
         let mut failed = kernel.turn_flows().subscribe("turn.failed");
-        submit_text(&kernel, context, call.principal_id, "go").await;
+        submit_text(&kernel, context, call.inv.principal_id, "go").await;
         tokio::time::timeout(Duration::from_secs(5), failed.recv()).await.unwrap().unwrap();
 
         assert!(tools.lock().is_empty(), "no request was sent");
@@ -10147,7 +10105,7 @@ mod lifetime_tests {
         kernel.broker().set_binding(context, binding).await.unwrap();
         load(&kernel, context, "external.desk", &["status"]);
         let mut failed = kernel.turn_flows().subscribe("turn.failed");
-        submit_text(&kernel, context, call.principal_id, "go").await;
+        submit_text(&kernel, context, call.inv.principal_id, "go").await;
         tokio::time::timeout(Duration::from_secs(5), failed.recv()).await.unwrap().unwrap();
 
         assert!(tools.lock().is_empty(), "no request was sent");
@@ -10166,12 +10124,12 @@ mod lifetime_tests {
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         {
             let db = kernel.kernel_db().lock();
-            db.add_path_watch(context, "/w/AGENTS.md", "/h/AGENTS.md", call.principal_id).unwrap();
+            db.add_path_watch(context, "/w/AGENTS.md", "/h/AGENTS.md", call.inv.principal_id).unwrap();
             db.record_path_event("/h/AGENTS.md", true, 1, true).unwrap();
             db.record_path_event("/h/AGENTS.md", true, 2, false).unwrap();
         }
         assert!(!kernel.turn_in_flight(context), "a waiting change starts no turn");
-        let go = submit_text(&kernel, context, call.principal_id, "go").await;
+        let go = submit_text(&kernel, context, call.inv.principal_id, "go").await;
         tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
 
         let blocks = kernel.blocks().non_draft_snapshots(context).unwrap();
@@ -10185,7 +10143,7 @@ mod lifetime_tests {
         assert!(wire.contains("/w/AGENTS.md: changed once"), "the model reads the notice: {wire}");
         assert!(kernel.kernel_db().lock().pending_watches(context).unwrap().is_empty(), "delivery resets the watch");
 
-        submit_text(&kernel, context, call.principal_id, "again").await;
+        submit_text(&kernel, context, call.inv.principal_id, "again").await;
         tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
         let notices = kernel.blocks().non_draft_snapshots(context).unwrap().iter()
             .filter(|b| b.content.starts_with("Watched files changed")).count();
@@ -10197,7 +10155,7 @@ mod lifetime_tests {
     #[tokio::test]
     async fn a_submitted_draft_follows_the_watch_notice() {
         let (kernel, context, _after, call) = fixture(Some(MockClient::new("ack"))).await;
-        let player = call.principal_id;
+        let player = call.inv.principal_id;
         kernel.blocks().edit_draft(context, player, 0, "typed", 0).unwrap();
         {
             let db = kernel.kernel_db().lock();
@@ -10259,9 +10217,9 @@ mod lifetime_tests {
         let (mock, hold) = mock.holding_call(0);
         let (kernel, context, _after, call) = fixture(Some(mock)).await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
-        submit_text(&kernel, context, call.principal_id, "go").await;
+        submit_text(&kernel, context, call.inv.principal_id, "go").await;
         tokio::time::timeout(Duration::from_secs(5), hold.entered.notified()).await.unwrap();
-        submit_text(&kernel, context, call.principal_id, "a note").await;
+        submit_text(&kernel, context, call.inv.principal_id, "a note").await;
         hold.release.notify_one();
 
         let event = tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
@@ -10295,9 +10253,9 @@ mod lifetime_tests {
         let (mock, hold) = mock.holding_call(0);
         let (kernel, context, _after, call) = fixture(Some(mock)).await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
-        submit_text(&kernel, context, call.principal_id, "go").await;
+        submit_text(&kernel, context, call.inv.principal_id, "go").await;
         tokio::time::timeout(Duration::from_secs(5), hold.entered.notified()).await.unwrap();
-        submit_text(&kernel, context, call.principal_id, "a note").await;
+        submit_text(&kernel, context, call.inv.principal_id, "a note").await;
         hold.release.notify_one();
 
         let event = tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
@@ -10338,7 +10296,7 @@ mod lifetime_tests {
             let (kernel, context, _after, call) = fixture(Some(mock)).await;
             let mut completed = kernel.turn_flows().subscribe("turn.completed");
             let mut failed = kernel.turn_flows().subscribe("turn.failed");
-            submit_text(&kernel, context, call.principal_id, "go").await;
+            submit_text(&kernel, context, call.inv.principal_id, "go").await;
             if ending == "cancel" {
                 tokio::time::timeout(Duration::from_secs(5), async {
                     // The submit replies before startup, so the interrupt
@@ -10392,7 +10350,7 @@ mod lifetime_tests {
         let (kernel, context, _after, call) = fixture(Some(mock)).await;
         let mut failed = kernel.turn_flows().subscribe("turn.failed");
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
-        submit_text(&kernel, context, call.principal_id, "go").await;
+        submit_text(&kernel, context, call.inv.principal_id, "go").await;
         tokio::time::timeout(Duration::from_secs(5), failed.recv()).await.unwrap().unwrap();
 
         let blocks = kernel.blocks().block_snapshots(context).unwrap();
@@ -10408,7 +10366,7 @@ mod lifetime_tests {
             Some("[The previous request got no reply because the provider declined it. Continue from the last result.]"));
 
         // The next message continues without ceremony.
-        submit_text(&kernel, context, call.principal_id, "next").await;
+        submit_text(&kernel, context, call.inv.principal_id, "next").await;
         tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
         let sent = sent.lock().clone();
         assert_eq!(user_text(sent[1].last().unwrap()), Some("next"), "{:#?}", sent[1]);
@@ -10427,18 +10385,18 @@ mod lifetime_tests {
         let (kernel, context, after, call) = fixture(Some(mock)).await;
         let mut failed = kernel.turn_flows().subscribe("turn.failed");
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
-        submit_text(&kernel, context, call.principal_id, "go").await;
+        submit_text(&kernel, context, call.inv.principal_id, "go").await;
         tokio::time::timeout(Duration::from_secs(5), failed.recv()).await.unwrap().unwrap();
         assert!(kernel.kernel_db().lock().last_turn_was_refused(context).unwrap(), "the refused turn is on record");
 
         let drive = || crate::runtime::turn_request::TurnRequest {
             context_id: context, after_block_id: after, content: String::new(),
-            principal_id: call.principal_id, continuation_epoch: None, score: None,
+            principal_id: call.inv.principal_id, continuation_epoch: None, score: None,
         };
         let error = kernel.request_turn(drive()).expect_err("a refused context is not driven");
         assert!(error.contains("declined") && error.contains("prompt"), "{error}");
 
-        submit_text(&kernel, context, call.principal_id, "next").await;
+        submit_text(&kernel, context, call.inv.principal_id, "next").await;
         tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
         assert!(!kernel.kernel_db().lock().last_turn_was_refused(context).unwrap(), "a person's prompt lifts the hold");
         kernel.shutdown_runtime_worker().await.unwrap();
@@ -10456,7 +10414,7 @@ mod lifetime_tests {
         let (kernel, context, _after, call) = fixture(Some(mock)).await;
         let mut failed = kernel.turn_flows().subscribe("turn.failed");
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
-        submit_text(&kernel, context, call.principal_id, "go").await;
+        submit_text(&kernel, context, call.inv.principal_id, "go").await;
         tokio::time::timeout(Duration::from_secs(5), failed.recv()).await.unwrap().unwrap();
 
         let pending = || {
@@ -10468,11 +10426,11 @@ mod lifetime_tests {
         let asks = pending();
         let [ask] = &asks[..] else { panic!("one refusal ask: {asks:?}") };
         assert_eq!(ask.context_id, context.as_bytes().to_vec());
-        assert_eq!(ask.reviewer_id.as_deref(), Some(call.principal_id.as_bytes().as_slice()), "the senpai's performer reviews it");
+        assert_eq!(ask.reviewer_id.as_deref(), Some(call.inv.principal_id.as_bytes().as_slice()), "the senpai's performer reviews it");
         assert!(ask.description.contains("declined"), "{}", ask.description);
         assert!(!ask.description.contains("cyber_policy") && !ask.description.contains("flagged"), "{}", ask.description);
 
-        submit_text(&kernel, context, call.principal_id, "next").await;
+        submit_text(&kernel, context, call.inv.principal_id, "next").await;
         tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
         assert!(pending().is_empty(), "a person's prompt withdraws the ask");
         kernel.shutdown_runtime_worker().await.unwrap();
@@ -10499,7 +10457,7 @@ mod lifetime_tests {
             Authorization::Allow
         })).unwrap();
         let mut failed = kernel.turn_flows().subscribe("turn.failed");
-        submit_text(&kernel, context, call.principal_id, "go").await;
+        submit_text(&kernel, context, call.inv.principal_id, "go").await;
         tokio::time::timeout(Duration::from_secs(5), failed.recv()).await.unwrap().unwrap();
         kernel.kernel_db().lock().conn_for_test_mut().authorizer(None::<fn(AuthContext<'_>) -> Authorization>).unwrap();
         assert_eq!(*order.lock(), ["turn_closed", "ask_opened"]);
@@ -10545,9 +10503,9 @@ mod lifetime_tests {
         let (kernel, context, _after, call) = fixture(Some(mock)).await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         let mut failed = kernel.turn_flows().subscribe("turn.failed");
-        submit_text(&kernel, context, call.principal_id, "go").await;
+        submit_text(&kernel, context, call.inv.principal_id, "go").await;
         tokio::time::timeout(Duration::from_secs(5), hold.entered.notified()).await.unwrap();
-        submit_text(&kernel, context, call.principal_id, "a note").await;
+        submit_text(&kernel, context, call.inv.principal_id, "a note").await;
         hold.release.notify_one();
 
         tokio::time::timeout(Duration::from_secs(5), failed.recv()).await.unwrap().unwrap();
@@ -10573,10 +10531,10 @@ mod lifetime_tests {
         let (mock, hold) = mock.holding_call(0);
         let (kernel, context, _after, call) = fixture(Some(mock)).await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
-        submit_text(&kernel, context, call.principal_id, "go").await;
+        submit_text(&kernel, context, call.inv.principal_id, "go").await;
         tokio::time::timeout(Duration::from_secs(5), hold.entered.notified()).await.unwrap();
         assert!(kernel.turns().interrupt(context, false));
-        submit_text(&kernel, context, call.principal_id, "a note").await;
+        submit_text(&kernel, context, call.inv.principal_id, "a note").await;
         hold.release.notify_one();
 
         let first = tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
@@ -10607,9 +10565,9 @@ mod lifetime_tests {
         let (kernel, context, _after, call) = fixture(Some(mock)).await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         let mut failed = kernel.turn_flows().subscribe("turn.failed");
-        submit_text(&kernel, context, call.principal_id, "go").await;
+        submit_text(&kernel, context, call.inv.principal_id, "go").await;
         tokio::time::timeout(Duration::from_secs(5), hold.entered.notified()).await.unwrap();
-        submit_text(&kernel, context, call.principal_id, "a note").await;
+        submit_text(&kernel, context, call.inv.principal_id, "a note").await;
         hold.release.notify_one();
 
         tokio::time::timeout(Duration::from_secs(5), failed.recv()).await.unwrap().unwrap();
@@ -10640,11 +10598,11 @@ mod lifetime_tests {
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         let TurnAdmission::Accepted { .. } = kernel.request_turn(TurnRequest {
             context_id: context, after_block_id: after, content: String::new(),
-            principal_id: call.principal_id, continuation_epoch: None,
+            principal_id: call.inv.principal_id, continuation_epoch: None,
             score: Some(crate::hyoushigi::model::ScoreIntent { track, start: Tick::new(10), fallback: Fallback::Skip }),
         }).unwrap() else { panic!("score admission must be accepted") };
         tokio::time::timeout(Duration::from_secs(5), hold.entered.notified()).await.unwrap();
-        submit_text(&kernel, context, call.principal_id, "a note").await;
+        submit_text(&kernel, context, call.inv.principal_id, "a note").await;
         hold.release.notify_one();
 
         for _ in 0..2 {
@@ -10685,7 +10643,7 @@ mod lifetime_tests {
         let (mock, hold) = mock.holding_call(0);
         let (kernel, context, _after, call) = fixture(Some(mock)).await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
-        submit_text(&kernel, context, call.principal_id, "go").await;
+        submit_text(&kernel, context, call.inv.principal_id, "go").await;
         tokio::time::timeout(Duration::from_secs(5), hold.entered.notified()).await.unwrap();
         drift_in(&kernel, context, "a sibling's finding");
         hold.release.notify_one();
@@ -10720,7 +10678,7 @@ mod lifetime_tests {
                     input_schema: serde_json::json!({"type": "object"}) }])
             }
             async fn call_tool(&self, _: KernelCallParams, ctx: &CallContext, _: tokio_util::sync::CancellationToken) -> McpResult<KernelToolResult> {
-                let hash = self.images.attach(ctx.context_id, ctx.actor_id, "image/png", PNG).expect("attach");
+                let hash = self.images.attach(ctx.inv.context_id.unwrap(), ctx.inv.actor_id, "image/png", PNG).expect("attach");
                 Ok(KernelToolResult::text(format!("attached {hash}")))
             }
             fn notifications(&self) -> tokio::sync::broadcast::Receiver<ServerNotification> {
@@ -10743,7 +10701,7 @@ mod lifetime_tests {
         kernel.broker().set_binding(context, ContextToolBinding::with_instances(vec![instance])).await.unwrap();
         crate::mcp::loaded::load_every_bound_tool(&kernel, context).await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
-        submit_text(&kernel, context, call.principal_id, "look").await;
+        submit_text(&kernel, context, call.inv.principal_id, "look").await;
 
         tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
         let hash = kaijutsu_cas::ContentHash::from_data(PNG).to_string();
@@ -10781,10 +10739,10 @@ mod lifetime_tests {
             .with_scripted_stream(vec![text_reply("no image slot")])
             .recording_sent_messages();
         let (kernel, context, after, call) = fixture(Some(mock)).await;
-        let hash = kernel.image_store().attach(context, call.principal_id, "image/png", PNG).unwrap();
+        let hash = kernel.image_store().attach(context, call.inv.principal_id, "image/png", PNG).unwrap();
         let _ = after;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
-        submit_text(&kernel, context, call.principal_id, "describe").await;
+        submit_text(&kernel, context, call.inv.principal_id, "describe").await;
         tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
 
         let sent = sent.lock().clone();
@@ -10810,7 +10768,7 @@ mod lifetime_tests {
             &[("model", "mock", "mock-model"), ("image", "vision", "vision-pro")],
         )
         .await;
-        let hash = kernel.image_store().attach(context, call.principal_id, "image/png", PNG).unwrap();
+        let hash = kernel.image_store().attach(context, call.inv.principal_id, "image/png", PNG).unwrap();
         {
             let db = kernel.kernel_db().lock();
             let actor = db.context_character(context).unwrap().unwrap().principal_id;
@@ -10856,7 +10814,7 @@ mod lifetime_tests {
             ).unwrap();
         }
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
-        submit_text(&kernel, context, call.principal_id, "look").await;
+        submit_text(&kernel, context, call.inv.principal_id, "look").await;
         tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
 
         let sent = sent.lock().clone();
@@ -10878,7 +10836,7 @@ mod lifetime_tests {
         let (mock, hold) = mock.holding_call(0);
         let (kernel, context, _after, call) = fixture(Some(mock)).await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
-        submit_text(&kernel, context, call.principal_id, "go").await;
+        submit_text(&kernel, context, call.inv.principal_id, "go").await;
         tokio::time::timeout(Duration::from_secs(5), hold.entered.notified()).await.unwrap();
         drift_in(&kernel, context, "a sibling's finding");
         hold.release.notify_one();
@@ -10899,7 +10857,7 @@ mod lifetime_tests {
         let (mock, hold) = mock.holding_call(0);
         let (kernel, context, _after, call) = fixture(Some(mock)).await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
-        submit_text(&kernel, context, call.principal_id, "go").await;
+        submit_text(&kernel, context, call.inv.principal_id, "go").await;
         tokio::time::timeout(Duration::from_secs(5), hold.entered.notified()).await.unwrap();
         complete_in(&kernel, context, "Shell operation op-1 completed", true);
         hold.release.notify_one();
@@ -10979,7 +10937,7 @@ mod lifetime_tests {
         let (kernel, context, _after, call) = fixture(Some(mock)).await;
         offer_system_messages(&kernel, context).await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
-        submit_text(&kernel, context, call.principal_id, "go").await;
+        submit_text(&kernel, context, call.inv.principal_id, "go").await;
         tokio::time::timeout(Duration::from_secs(5), hold.entered.notified()).await.unwrap();
         let notice = complete_in(&kernel, context, "Shell operation op-1 completed", false);
         drift_in(&kernel, context, "a sibling's finding");
@@ -11014,7 +10972,7 @@ mod lifetime_tests {
         let (kernel, context, _after, call) = fixture(Some(mock)).await;
         offer_system_messages(&kernel, context).await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
-        submit_text(&kernel, context, call.principal_id, "go").await;
+        submit_text(&kernel, context, call.inv.principal_id, "go").await;
         tokio::time::timeout(Duration::from_secs(5), hold.entered.notified()).await.unwrap();
         complete_in(&kernel, context, "Shell operation op-1 completed", true);
         hold.release.notify_one();
@@ -11048,10 +11006,10 @@ mod lifetime_tests {
         offer_system_messages(&kernel, context).await;
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
         start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(),
-            call.principal_id, TurnOrigin::Autonomous, None).await.unwrap();
+            call.inv.principal_id, TurnOrigin::Autonomous, None).await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), hold.entered.notified()).await.unwrap();
         complete_in(&kernel, context, "Shell operation op-1 completed", false);
-        submit_text(&kernel, context, call.principal_id, "a note").await;
+        submit_text(&kernel, context, call.inv.principal_id, "a note").await;
         hold.release.notify_one();
 
         tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
@@ -11087,17 +11045,17 @@ mod lifetime_tests {
         let mut completed = kernel.turn_flows().subscribe("turn.completed");
 
         // Player starts composing a draft before the first turn's blocks land.
-        kernel.blocks().edit_draft(context, call.principal_id, 0, "follow-up from draft", 0).unwrap();
+        kernel.blocks().edit_draft(context, call.inv.principal_id, 0, "follow-up from draft", 0).unwrap();
 
         // First turn runs and writes its user + assistant blocks while the draft is still unsent.
-        submit_text(&kernel, context, call.principal_id, "first prompt").await;
+        submit_text(&kernel, context, call.inv.principal_id, "first prompt").await;
         tokio::time::timeout(Duration::from_secs(5), completed.recv()).await.unwrap().unwrap();
 
         // Player presses Enter to submit the draft.
         crate::runtime::prompt::submit(
             &kernel,
             context,
-            call.principal_id,
+            call.inv.principal_id,
             SessionId::new(),
             crate::runtime::prompt::PromptSource::Draft { edge: None },
         )
@@ -11137,7 +11095,7 @@ mod lifetime_tests {
             "second user prompt",
             Status::Done,
             ContentType::Plain,
-            Some(call.principal_id),
+            Some(call.inv.principal_id),
         ).unwrap();
 
         // Start the turn anchored at `after` (preceding `later_user`).
@@ -11146,7 +11104,7 @@ mod lifetime_tests {
             kernel.admit_context(context).unwrap(),
             &after,
             call.clone(),
-            call.principal_id,
+            call.inv.principal_id,
             TurnOrigin::Interactive,
             None,
         )
@@ -11212,7 +11170,7 @@ mod lifetime_tests {
             kernel.admit_context(context).unwrap(),
             &after,
             call.clone(),
-            call.principal_id,
+            call.inv.principal_id,
             TurnOrigin::Interactive,
             None,
         )

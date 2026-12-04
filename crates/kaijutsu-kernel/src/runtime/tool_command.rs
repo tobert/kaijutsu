@@ -18,7 +18,7 @@ pub(crate) fn create_operation(
 ) -> Result<ShellOperationReceipt, String> {
     let receipt = kernel.blocks().start_shell_operation(crate::shell_operations::ShellOperationStart {
             notify: ask.is_none(),
-        context: call.context_id, principal: call.principal_id, actor: call.actor_id,
+        context: call.require_context().map_err(|e| e.to_string())?, principal: call.inv.principal_id, actor: call.inv.actor_id,
         source, tool: "shell", input: serde_json::json!({"command": source}),
         kind: kaijutsu_types::ToolKind::Shell, role: Role::Tool, excluded: true,
         status: if ask.is_some() { kaijutsu_types::Status::Waiting } else { kaijutsu_types::Status::Running },
@@ -51,7 +51,8 @@ pub(crate) struct ToolCommand {
 
 impl ToolCommand {
     pub(crate) async fn execute(self, cancel: CancellationToken) -> McpResult<KernelToolResult> {
-        debug_assert_eq!(self.admission.context(), self.call.context_id);
+        let context = self.call.require_context()?;
+        debug_assert_eq!(self.admission.context(), context);
         let policy = self.broker.policy_of(&self.params.instance).await.unwrap_or_default();
         let receipt = if self.background {
             Some(create_operation(&self.kernel, &self.call, &self.code, None).map_err(McpError::Protocol)?)

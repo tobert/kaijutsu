@@ -5,7 +5,8 @@ use std::sync::Arc;
 use futures::FutureExt;
 use tracing::Instrument;
 use kaijutsu_types::{BlockId, ContextId, PrincipalId, SessionId, TurnId};
-use crate::{ExecContext, Kernel};
+use crate::Kernel;
+use crate::mcp::CallContext;
 use crate::flows::{TurnFlow, TurnOrigin};
 use super::llm_stream::spawn_admitted_turn;
 use super::shell_state::context_cwd;
@@ -137,7 +138,7 @@ pub(crate) struct StartupRequest {
     pub lease: super::turn_state::TurnLease,
     pub request: TurnRequest,
     pub origin: TurnOrigin,
-    pub tool_ctx: Option<ExecContext>,
+    pub tool_ctx: Option<CallContext>,
     pub session: SessionId,
     pub submit: Option<(crate::rc::SubmitInfo, crate::KjCaller)>,
     /// Submitted input, which joins the context's running turn when that
@@ -197,10 +198,8 @@ pub(crate) fn queue_startup(
                 let tool_ctx = match tool_ctx {
                     Some(context) => context,
                     None => match context_cwd(&host, request.context_id)? {
-                        Some(cwd) => ExecContext::new(request.principal_id, request.context_id,
-                            cwd, session, host.id()),
-                        None => ExecContext::new_without_cwd(request.principal_id, request.context_id,
-                            session, host.id()),
+                        Some(cwd) => crate::mcp::CallContext::new(request.principal_id, request.context_id, session, host.id()).with_cwd(cwd),
+                        None => crate::mcp::CallContext::new(request.principal_id, request.context_id, session, host.id()),
                     },
                 };
                 tokio::select! {

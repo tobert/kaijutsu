@@ -70,6 +70,7 @@ impl McpServerLike for KernelInfoServer {
         ctx: &CallContext,
         _cancel: CancellationToken,
     ) -> McpResult<KernelToolResult> {
+        let context = ctx.require_context()?;
         if params.tool != "whoami" {
             return Err(McpError::ToolNotFound {
                 instance: self.instance_id.clone(),
@@ -82,16 +83,16 @@ impl McpServerLike for KernelInfoServer {
         let _: WhoamiParams = serde_json::from_value(params.arguments.clone()).map_err(McpError::InvalidParams)?;
 
         let router = self.drift_router.read();
-        let handle = router.get(ctx.context_id);
+        let handle = router.get(context);
 
         let row = self
             .kernel_db
             .lock()
-            .get_context(ctx.context_id)
+            .get_context(context)
             .map_err(|e| McpError::Protocol(format!("whoami: failed to read context row: {e}")))?;
 
         if handle.is_some() && row.is_none() {
-            let id = ctx.context_id.to_hex();
+            let id = context.to_hex();
             tracing::error!(
                 context_id = %id,
                 "whoami: drift handle exists with no context row — invariant violated"
@@ -117,7 +118,7 @@ impl McpServerLike for KernelInfoServer {
             (performer, senpai)
         };
         // The model of the context's `model` slot; absent when it has none.
-        let bound = crate::model_resolution::context_model(&self.kernel_db.lock(), ctx.context_id)
+        let bound = crate::model_resolution::context_model(&self.kernel_db.lock(), context)
             .map_err(|e| McpError::Protocol(format!("whoami: failed to read the model binding: {e}")))?;
         let (provider, model) = match &bound {
             crate::model_resolution::ContextModelLookup::Model(m) => (Some(m.backend.as_str()), Some(m.model.as_str())),
@@ -125,8 +126,8 @@ impl McpServerLike for KernelInfoServer {
         };
 
         let info = serde_json::json!({
-            "context_id": ctx.context_id.to_hex(),
-            "context_id_short": ctx.context_id.short(),
+            "context_id": context.to_hex(),
+            "context_id_short": context.short(),
             "label": handle.and_then(|h| h.label.as_deref()),
             "model": model,
             "provider": provider,
@@ -212,7 +213,7 @@ mod tests {
     async fn whoami_reaches_broker() {
         let ctx = CallContext::test();
         let drift = shared_drift_router();
-        let db = db_with_context(ctx.context_id, Some("coder"));
+        let db = db_with_context(ctx.inv.context_id.unwrap(), Some("coder"));
         let server = Arc::new(KernelInfoServer::new(drift, db));
         let broker = Arc::new(Broker::new());
         broker
@@ -236,7 +237,7 @@ mod tests {
         assert!(!result.is_error);
         match result.content.first().unwrap() {
             ToolContent::Text(s) => {
-                assert!(s.contains(&ctx.context_id.to_hex()));
+                assert!(s.contains(&ctx.inv.context_id.unwrap().to_hex()));
                 // The DB-backed performer flows through the broker path.
                 assert!(s.contains("\"performer\": \"coder\""), "{s}");
             }
@@ -250,10 +251,10 @@ mod tests {
         let drift = shared_drift_router();
         drift
             .write()
-            .register(ctx.context_id, Some("ctx"), None, PrincipalId::new())
+            .register(ctx.inv.context_id.unwrap(), Some("ctx"), None, PrincipalId::new())
             .unwrap();
 
-        let db = db_with_context(ctx.context_id, Some("coder"));
+        let db = db_with_context(ctx.inv.context_id.unwrap(), Some("coder"));
         let server = Arc::new(KernelInfoServer::new(drift, db));
         let broker = Arc::new(Broker::new());
         broker
@@ -293,10 +294,10 @@ mod tests {
         let drift = shared_drift_router();
         drift
             .write()
-            .register(ctx.context_id, None, None, PrincipalId::new())
+            .register(ctx.inv.context_id.unwrap(), None, None, PrincipalId::new())
             .unwrap();
 
-        let db = db_with_context(ctx.context_id, None);
+        let db = db_with_context(ctx.inv.context_id.unwrap(), None);
         let server = Arc::new(KernelInfoServer::new(drift, db));
         let broker = Arc::new(Broker::new());
         broker
@@ -335,7 +336,7 @@ mod tests {
         let drift = shared_drift_router();
         drift
             .write()
-            .register(ctx.context_id, Some("ghost"), None, PrincipalId::new())
+            .register(ctx.inv.context_id.unwrap(), Some("ghost"), None, PrincipalId::new())
             .unwrap();
 
         let db = Arc::new(Mutex::new(KernelDb::temporary().unwrap()));

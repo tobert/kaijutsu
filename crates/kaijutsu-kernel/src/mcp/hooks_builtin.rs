@@ -78,8 +78,8 @@ impl Hook for TracingAuditHook {
             target: "kaijutsu::hooks::audit",
             instance = %params.instance,
             tool = %params.tool,
-            context_id = %ctx.context_id,
-            principal_id = %ctx.principal_id,
+            context_id = ctx.inv.context_id.map(tracing::field::display),
+            principal_id = %ctx.inv.principal_id,
             "hook.audit",
         );
         Ok(())

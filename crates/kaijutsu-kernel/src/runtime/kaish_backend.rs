@@ -621,13 +621,7 @@ impl KernelBackend for KaijutsuBackend {
             .session_contexts
             .current(&self.identity.session)
             .ok_or_else(|| BackendError::Io("no active context joined".to_string()))?;
-        let tool_ctx = crate::ExecContext::new(
-            self.identity.requester,
-            context_id,
-            ctx.cwd().to_path_buf(),
-            self.identity.session,
-            self.kernel.id(),
-        ).with_actor(self.identity.performer, self.identity.reviewer);
+        let tool_ctx = crate::mcp::CallContext::new(self.identity.requester, context_id, self.identity.session, self.kernel.id()).with_cwd(ctx.cwd().to_path_buf()).with_actor(self.identity.performer, self.identity.reviewer);
 
         // Carry kaish's invocation cancellation through the broker. Its
         // watchdog signals this token; replacing it would strand pending tools
@@ -944,9 +938,9 @@ mod tests {
         assert!(backend.get_tool("write").await.unwrap().is_none());
         let listed = kept.list_contexts();
         assert!(!listed.is_empty(), "visible server must receive the shell discovery context");
-        assert!(listed.iter().all(|seen| seen.principal_id == requester
-            && seen.actor_id == performer && seen.reviewer_id == Some(reviewer)
-            && seen.context_id == context && seen.session_id == session));
+        assert!(listed.iter().all(|seen| seen.inv.principal_id == requester
+            && seen.inv.actor_id == performer && seen.inv.reviewer_id == Some(reviewer)
+            && seen.inv.context_id == Some(context) && seen.inv.session_id == session));
     }
 
     #[tokio::test]

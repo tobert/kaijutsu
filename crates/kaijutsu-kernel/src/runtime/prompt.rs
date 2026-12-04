@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use kaijutsu_types::{BlockId, BlockKind, ContentType, ContextId, InputEdge, PrincipalId, Role, SessionId, Status};
-use crate::{ExecContext, Kernel, KjCaller};
+use crate::{Kernel, KjCaller};
 use super::admission::ContextAdmission;
 use super::turn_request::{StartupRequest, TurnRequest, queue_startup, report_failure, watch_startup};
 
@@ -79,8 +79,8 @@ pub async fn submit(
     let (after_block_id, tool_ctx, submit) = match source {
         PromptSource::Text { content } => {
             let tool_ctx = match super::shell_state::context_cwd(kernel, context)? {
-                Some(cwd) => ExecContext::new(principal, context, cwd, session, kernel.id()),
-                None => ExecContext::new_without_cwd(principal, context, session, kernel.id()),
+                Some(cwd) => crate::mcp::CallContext::new(principal, context, session, kernel.id()).with_cwd(cwd),
+                None => crate::mcp::CallContext::new(principal, context, session, kernel.id()),
             };
             if documents.get(context).is_none() {
                 return Err(format!("context {context} not found — call join_context first").into());

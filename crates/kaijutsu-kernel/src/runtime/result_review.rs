@@ -40,7 +40,7 @@ impl crate::mcp::broker::ResultReview for CommandResultReview {
     fn record_ask(&self, conn: &rusqlite::Connection, request: &str) -> crate::kernel_db::KernelDbResult<()> {
         use crate::kernel_db::KernelDbError;
         let operation = match &self.receipt {
-            Some(receipt) if receipt.context_id == self.call.context_id => Some(receipt.operation_id.as_str()),
+            Some(receipt) if Some(receipt.context_id) == self.call.inv.context_id => Some(receipt.operation_id.as_str()),
             None => None,
             _ => return Err(KernelDbError::Validation("result review context does not match its admission receipt".into())),
         };
@@ -149,7 +149,7 @@ impl CommandResultReview {
                 if row.status == ApprovalStatus::Allowed {
                     if let Some((command, output)) = self.pair() {
                         for block in [output, command] {
-                            self.kernel.blocks().set_status(self.call.context_id, &block, Status::Running)
+                            self.kernel.blocks().set_status(self.call.require_context()?, &block, Status::Running)
                                 .map_err(|e| McpError::Protocol(e.to_string()))?;
                         }
                     }
@@ -227,17 +227,17 @@ mod tests {
                 let result = tokio::time::timeout(std::time::Duration::from_millis(250), &mut wait).await
                     .expect("the retained wait must observe its cancellation owner");
                 assert!(matches!(result, Err(McpError::Cancelled)), "{result:?}");
-                let saved = review.kernel.shell_operations().result_review_for_ask(&ask.request_id, review.call.context_id)
+                let saved = review.kernel.shell_operations().result_review_for_ask(&ask.request_id, review.call.inv.context_id.unwrap())
                     .unwrap().unwrap().settled.expect("cancellation must retain the captured execution");
                 let CommandExecution::Completed(raw) = saved.execution else { panic!("captured execution was lost") };
                 assert_eq!(raw.text_out(), "already ran");
                 assert_eq!(review.kernel.kernel_db().lock().get_approval(&ask.request_id).unwrap().unwrap().status,
                     approval_ledger::types::ApprovalStatus::Abandoned);
                 if let Some(operation) = operation {
-                    let state = review.kernel.shell_operations().get(&operation, review.call.context_id).unwrap().unwrap();
+                    let state = review.kernel.shell_operations().get(&operation, review.call.inv.context_id.unwrap()).unwrap().unwrap();
                     assert!(state.completed_at.is_some());
                 } else {
-                    assert!(review.kernel.blocks().block_snapshots(review.call.context_id).unwrap().is_empty());
+                    assert!(review.kernel.blocks().block_snapshots(review.call.inv.context_id.unwrap()).unwrap().is_empty());
                 }
             }
         }
@@ -266,12 +266,12 @@ mod tests {
             }
             drop(wait);
             let store = review.kernel.shell_operations();
-            assert!(store.result_review_for_ask(&ask.request_id, review.call.context_id).unwrap().unwrap().settled.is_none(),
+            assert!(store.result_review_for_ask(&ask.request_id, review.call.inv.context_id.unwrap()).unwrap().unwrap().settled.is_none(),
                 "terminal result must not commit while its unanswered ask remains actionable");
             assert_eq!(review.kernel.kernel_db().lock().get_approval(&ask.request_id).unwrap().unwrap().status,
                 if event_fault { approval_ledger::types::ApprovalStatus::Claimed } else { approval_ledger::types::ApprovalStatus::Pending });
             assert_eq!(store.pending_retention(10).unwrap().len(), 1, "ledger storage faults must keep the live retry owner");
-            if let Some(operation) = &operation { assert!(store.outcome(operation, review.call.context_id).unwrap().is_none()); }
+            if let Some(operation) = &operation { assert!(store.outcome(operation, review.call.inv.context_id.unwrap()).unwrap().is_none()); }
             assert!(review.kernel.shutdown_runtime_worker().await.unwrap_err().contains("injected abandonment fault"));
             review.kernel.kernel_db().lock().conn_for_ledger().execute_batch("DROP TRIGGER fail_review_abandon").unwrap();
             let mut changes = review.kernel.ledger_flows().subscribe("ledger.changed");
@@ -279,7 +279,7 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(1), changes.recv()).await.expect("retention retry must announce its ask closure").unwrap();
             assert_eq!(review.kernel.kernel_db().lock().get_approval(&ask.request_id).unwrap().unwrap().status,
                 approval_ledger::types::ApprovalStatus::Abandoned);
-            let saved = store.result_review_for_ask(&ask.request_id, review.call.context_id).unwrap().unwrap().settled.unwrap();
+            let saved = store.result_review_for_ask(&ask.request_id, review.call.inv.context_id.unwrap()).unwrap().unwrap().settled.unwrap();
             assert_eq!(saved.exec_result(), review.interrupted_outcome("repeat").exec_result());
             assert!(store.retention_failures().is_empty());
             review.settle(&saved).unwrap();
@@ -353,7 +353,7 @@ mod tests {
                 review.settle(&interrupted).unwrap();
                 super::super::command::retry_retained_outcomes(&review.kernel, 10).unwrap();
                 assert!(review.kernel.shell_operations().retention_failures().is_empty());
-                let saved = review.kernel.shell_operations().result_review_for_ask(&ask.request_id, review.call.context_id).unwrap().unwrap();
+                let saved = review.kernel.shell_operations().result_review_for_ask(&ask.request_id, review.call.inv.context_id.unwrap()).unwrap().unwrap();
                 assert_eq!(saved.operation_id, operation);
                 assert_eq!(serde_json::to_value(saved.settled.unwrap()).unwrap(), serde_json::to_value(interrupted).unwrap());
                 review.kernel.shutdown_runtime_worker().await.unwrap();
@@ -372,14 +372,14 @@ mod tests {
             std::task::Poll::Ready(())
         }).await;
         drop(wait);
-        let state = review.kernel.shell_operations().get(&operation, review.call.context_id).unwrap().unwrap();
+        let state = review.kernel.shell_operations().get(&operation, review.call.inv.context_id.unwrap()).unwrap().unwrap();
         assert_eq!(state.envelope.unwrap().status, kaijutsu_types::shell_envelope::ShellStatus::Error);
-        let outcome = review.kernel.shell_operations().outcome(&operation, review.call.context_id).unwrap().unwrap();
+        let outcome = review.kernel.shell_operations().outcome(&operation, review.call.inv.context_id.unwrap()).unwrap().unwrap();
         let CommandExecution::Completed(raw) = outcome.execution else { panic!("captured execution was lost") };
         assert_eq!(raw.text_out(), "already ran");
         assert_eq!(review.kernel.kernel_db().lock().get_approval(&ask.request_id).unwrap().unwrap().status,
             approval_ledger::types::ApprovalStatus::Abandoned);
-        assert_eq!(review.kernel.blocks().get_block_snapshot(review.call.context_id, &review.pair().unwrap().1).unwrap().unwrap().status, Status::Error);
+        assert_eq!(review.kernel.blocks().get_block_snapshot(review.call.inv.context_id.unwrap(), &review.pair().unwrap().1).unwrap().unwrap().status, Status::Error);
     }
 
     #[tokio::test]
@@ -387,12 +387,12 @@ mod tests {
         let (review, ask, operation) = fixture(true).await;
         let operation = operation.unwrap();
         let (command, output) = review.pair().unwrap();
-        let context = review.call.context_id;
+        let context = review.call.inv.context_id.unwrap();
         let original = {
             let db = review.kernel.kernel_db().lock();
             let original = approval_ledger::ask::create_ask(db.conn_for_ledger(), &approval_ledger::types::NewAsk {
-                context_id: context.as_bytes().to_vec(), actor_id: review.call.actor_id.as_bytes().to_vec(),
-                principal_id: review.call.principal_id.as_bytes().to_vec(), reviewer_id: PrincipalId::new().as_bytes().to_vec(),
+                context_id: context.as_bytes().to_vec(), actor_id: review.call.inv.actor_id.as_bytes().to_vec(),
+                principal_id: review.call.inv.principal_id.as_bytes().to_vec(), reviewer_id: PrincipalId::new().as_bytes().to_vec(),
                 origin: approval_ledger::types::Origin::ShellGate, instance: None, tool: None,
                 hook_id: None, description: "execute captured source".into(), statements: vec![],
                 authorized_label: None, rc_run_id: None, expires_at: None, options: vec![],
@@ -443,10 +443,10 @@ mod tests {
         different.elapsed_ms += 1;
         assert!(store.finish_result_review(&review.review_id, &different).unwrap_err().contains("different live retention owner"));
         assert!(review.kernel.shutdown_runtime_worker().await.unwrap_err().contains("injected review retention fault"));
-        assert!(store.result_review_for_ask(&ask.request_id, review.call.context_id).unwrap().unwrap().settled.is_none());
+        assert!(store.result_review_for_ask(&ask.request_id, review.call.inv.context_id.unwrap()).unwrap().unwrap().settled.is_none());
         review.kernel.kernel_db().lock().conn_for_ledger().execute_batch("DROP TRIGGER fail_review_retention").unwrap();
         review.kernel.shutdown_runtime_worker().await.unwrap();
-        let saved = store.result_review_for_ask(&ask.request_id, review.call.context_id).unwrap().unwrap().settled.unwrap();
+        let saved = store.result_review_for_ask(&ask.request_id, review.call.inv.context_id.unwrap()).unwrap().unwrap().settled.unwrap();
         assert_eq!(saved.exec_result(), review.captured.exec_result());
         assert_eq!(saved.elapsed_ms, review.captured.elapsed_ms);
         assert!(store.retention_failures().is_empty());
@@ -469,7 +469,7 @@ mod tests {
         assert!(store.checkpoint_result_review(&review.review_id, None, &review.call, &checkpoint).is_err());
         changed.hook = None;
         assert!(store.finish_result_review(&review.review_id, &changed).is_err());
-        let record = store.result_review_for_ask(&ask.request_id, review.call.context_id).unwrap().unwrap();
+        let record = store.result_review_for_ask(&ask.request_id, review.call.inv.context_id.unwrap()).unwrap().unwrap();
         let CommandExecution::Completed(raw) = record.settled.unwrap().execution else { panic!("lost execution") };
         assert_eq!(raw.text_out(), "already ran");
     }
@@ -484,9 +484,9 @@ mod tests {
         store.checkpoint_result_review(&review.review_id, operation.as_deref(), &review.call, &checkpoint).unwrap();
         assert!(store.finish_result_review(&review.review_id, &review.captured).is_err(),
             "tracked review completion must be atomic with operation outcome preparation");
-        assert!(store.result_review_for_ask(&ask.request_id, review.call.context_id).unwrap().unwrap().settled.is_none());
+        assert!(store.result_review_for_ask(&ask.request_id, review.call.inv.context_id.unwrap()).unwrap().unwrap().settled.is_none());
         review.settle(&review.captured).unwrap();
-        assert!(store.result_review_for_ask(&ask.request_id, review.call.context_id).unwrap().unwrap().settled.is_some());
+        assert!(store.result_review_for_ask(&ask.request_id, review.call.inv.context_id.unwrap()).unwrap().unwrap().settled.is_some());
     }
 
     #[tokio::test]
@@ -500,13 +500,13 @@ mod tests {
             std::task::Poll::Ready(())
         }).await;
         drop(wait);
-        let record = review.kernel.shell_operations().result_review_for_ask(&ask.request_id, review.call.context_id).unwrap().unwrap();
+        let record = review.kernel.shell_operations().result_review_for_ask(&ask.request_id, review.call.inv.context_id.unwrap()).unwrap().unwrap();
         assert!(record.operation_id.is_none());
         let final_result = record.settled.unwrap();
         assert_eq!(final_result.block_status(), Status::Error);
         let CommandExecution::Completed(raw) = final_result.execution else { panic!("lost raw execution") };
         assert_eq!(raw.text_out(), "already ran");
-        assert!(review.kernel.blocks().block_snapshots(review.call.context_id).unwrap().is_empty());
+        assert!(review.kernel.blocks().block_snapshots(review.call.inv.context_id.unwrap()).unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -532,7 +532,7 @@ mod tests {
             let blocks = crate::block_store::shared_block_store_with_db(db.clone(), workspace, principal);
             let dir = tempfile::tempdir().unwrap();
             let recovered = crate::Kernel::new("recovered-review", dir.path(), blocks, db).await;
-            let record = recovered.shell_operations().result_review_for_ask(&ask.request_id, review.call.context_id).unwrap().unwrap();
+            let record = recovered.shell_operations().result_review_for_ask(&ask.request_id, review.call.inv.context_id.unwrap()).unwrap().unwrap();
             assert_eq!(record.operation_id, operation);
             let outcome = record.settled.unwrap();
             let CommandExecution::Completed(raw) = &outcome.execution else { panic!("lost executed outcome") };
@@ -540,8 +540,8 @@ mod tests {
             assert!(outcome.settlement_error.as_deref().unwrap().contains("restarted during result review"));
             assert_eq!(outcome.block_status(), Status::Error);
             if let Some((_, output)) = review.pair() {
-                assert_eq!(recovered.blocks().get_block_snapshot(review.call.context_id, &output).unwrap().unwrap().status, Status::Error);
-                assert_eq!(recovered.shell_operations().get_by_ask(&ask.request_id, review.call.context_id).unwrap().unwrap().receipt.operation_id,
+                assert_eq!(recovered.blocks().get_block_snapshot(review.call.inv.context_id.unwrap(), &output).unwrap().unwrap().status, Status::Error);
+                assert_eq!(recovered.shell_operations().get_by_ask(&ask.request_id, review.call.inv.context_id.unwrap()).unwrap().unwrap().receipt.operation_id,
                     operation.unwrap());
             }
             assert_eq!(recovered.kernel_db().lock().get_approval(&ask.request_id).unwrap().unwrap().status,

@@ -35,7 +35,7 @@ use super::super::error::{McpError, McpResult};
 use super::super::schema::tool_input_schema;
 use super::super::server_like::{McpServerLike, ServerNotification};
 use super::super::types::{InstanceId, KernelCallParams, KernelTool, KernelToolResult};
-use super::adapter::{from_exec_result, to_exec_context};
+use super::adapter::from_exec_result;
 
 // ── Typed Params (schemars-derived) ────────────────────────────────────────
 
@@ -212,8 +212,8 @@ impl McpServerLike for BuiltinTasksServer {
         ctx: &CallContext,
         _cancel: CancellationToken,
     ) -> McpResult<KernelToolResult> {
-        let tool_ctx = to_exec_context(ctx);
-        let context_id = tool_ctx.context_id;
+        let tool_ctx = ctx.clone();
+        let context_id = tool_ctx.require_context()?;
 
         let exec = match params.tool.as_str() {
             "task_create" => {
@@ -253,7 +253,7 @@ impl McpServerLike for BuiltinTasksServer {
                         &p.content,
                         Status::Done,
                         ContentType::Plain,
-                        Some(tool_ctx.actor_id),
+                        Some(tool_ctx.inv.actor_id),
                     )
                     .map_err(|e| McpError::Protocol(e.to_string()))?;
 
@@ -438,7 +438,7 @@ impl BuiltinTasksServer {
         context_id: ContextId,
         block_id: &BlockId,
         new_content: &str,
-        tool_ctx: &crate::execution::ExecContext,
+        tool_ctx: &crate::mcp::CallContext,
     ) -> McpResult<()> {
         let old_char_count = {
             let entry = self
@@ -460,7 +460,7 @@ impl BuiltinTasksServer {
                 0,
                 new_content,
                 old_char_count,
-                Some(tool_ctx.actor_id),
+                Some(tool_ctx.inv.actor_id),
             )
             .map_err(|e| McpError::Protocol(e.to_string()))
     }
@@ -486,11 +486,11 @@ mod tests {
         let store = shared_block_store_with_db(db.clone(), ws_id, creator);
 
         let mut ctx = CallContext::test();
-        ctx.principal_id = creator;
+        ctx.inv.principal_id = creator;
         {
             let g = db.lock();
             g.insert_document(&DocumentRow {
-                document_id: ctx.context_id,
+                document_id: ctx.inv.context_id.unwrap(),
                 workspace_id: ws_id,
                 doc_kind: DocumentKind::File,
                 language: None,
@@ -501,7 +501,7 @@ mod tests {
             .unwrap();
         }
         store
-            .create_document(ctx.context_id, DocumentKind::File, None)
+            .create_document(ctx.inv.context_id.unwrap(), DocumentKind::File, None)
             .unwrap();
 
         let server = Arc::new(BuiltinTasksServer::new(store.clone()));
@@ -555,8 +555,8 @@ mod tests {
         let visible = {
             let mut binding = crate::mcp::ContextToolBinding::new();
             binding.allow(InstanceId::new(BuiltinTasksServer::INSTANCE));
-            broker.set_binding(ctx.context_id, binding).await.unwrap();
-            broker.list_visible_tools(ctx.context_id, &ctx).await.unwrap()
+            broker.set_binding(ctx.inv.context_id.unwrap(), binding).await.unwrap();
+            broker.list_visible_tools(ctx.inv.context_id.unwrap(), &ctx).await.unwrap()
         };
         let names: Vec<_> = visible.iter().map(|(n, _)| n.as_str()).collect();
         for expected in [
@@ -588,7 +588,7 @@ mod tests {
 
         let block_id = BlockId::from_key(json["block_id"].as_str().unwrap()).unwrap();
         let snap = store
-            .get_block_snapshot(ctx.context_id, &block_id)
+            .get_block_snapshot(ctx.inv.context_id.unwrap(), &block_id)
             .unwrap()
             .unwrap();
         assert_eq!(snap.kind, BlockKind::Task);
@@ -639,7 +639,7 @@ mod tests {
         let child_json = json_of(&child);
         let child_id = BlockId::from_key(child_json["block_id"].as_str().unwrap()).unwrap();
         let snap = store
-            .get_block_snapshot(ctx.context_id, &child_id)
+            .get_block_snapshot(ctx.inv.context_id.unwrap(), &child_id)
             .unwrap()
             .unwrap();
         assert_eq!(snap.parent_id, BlockId::from_key(&parent_id));
@@ -689,7 +689,7 @@ mod tests {
         assert!(!update.is_error, "update failed: {}", text_of(&update));
 
         let snap = store
-            .get_block_snapshot(ctx.context_id, &block_id)
+            .get_block_snapshot(ctx.inv.context_id.unwrap(), &block_id)
             .unwrap()
             .unwrap();
         assert_eq!(snap.content, "Buy oat milk");
@@ -724,7 +724,7 @@ mod tests {
         // A plain text block, not a task.
         let text_id = store
             .insert_block(
-                ctx.context_id,
+                ctx.inv.context_id.unwrap(),
                 None,
                 None,
                 Role::User,
@@ -769,7 +769,7 @@ mod tests {
         assert!(!result.is_error);
         let block_id = BlockId::from_key(&block_id_str).unwrap();
         let snap = store
-            .get_block_snapshot(ctx.context_id, &block_id)
+            .get_block_snapshot(ctx.inv.context_id.unwrap(), &block_id)
             .unwrap()
             .unwrap();
         assert_eq!(snap.task_status, TaskStatus::Done);
@@ -798,7 +798,7 @@ mod tests {
         assert!(!result.is_error);
         let block_id = BlockId::from_key(&block_id_str).unwrap();
         let snap = store
-            .get_block_snapshot(ctx.context_id, &block_id)
+            .get_block_snapshot(ctx.inv.context_id.unwrap(), &block_id)
             .unwrap()
             .unwrap();
         assert_eq!(snap.task_status, TaskStatus::Cancelled);
@@ -965,9 +965,9 @@ mod tests {
             Arc::new(crate::block_store::BlockStore::with_flows(principal, bus.clone()));
 
         let mut ctx = CallContext::test();
-        ctx.principal_id = principal;
+        ctx.inv.principal_id = principal;
         store
-            .create_document(ctx.context_id, DocumentKind::File, None)
+            .create_document(ctx.inv.context_id.unwrap(), DocumentKind::File, None)
             .unwrap();
 
         let server = Arc::new(BuiltinTasksServer::new(store.clone()));

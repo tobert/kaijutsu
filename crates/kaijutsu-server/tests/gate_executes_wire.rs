@@ -207,12 +207,7 @@ impl Seats {
     ) -> Result<kaijutsu_kernel::ExecResult, kaijutsu_kernel::mcp::McpError> {
         let row = self.kernel.kernel_db.lock().get_context(context).unwrap().unwrap();
         let actor = row.performer.expect("native tool fixture assigns a performer");
-        let exec = kaijutsu_kernel::ExecContext::new_without_cwd(
-            row.created_by,
-            context,
-            session,
-            self.kernel.kernel.id(),
-        )
+        let exec = kaijutsu_kernel::mcp::CallContext::new(row.created_by, context, session, self.kernel.kernel.id())
         .with_actor(actor, None);
         self.kernel
             .kernel

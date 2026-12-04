@@ -8,66 +8,55 @@ use std::path::PathBuf;
 use kaijutsu_types::{ContextId, KernelId, PrincipalId, SessionId};
 
 pub use crate::invocation::TraceContext;
+use crate::invocation::Invocation;
+use super::error::{McpError, McpResult};
 
 /// Explicit per-call context. Passed by reference to every
-/// `McpServerLike::call_tool`.
+/// `McpServerLike::call_tool`, and to the engines behind the builtin servers.
 #[derive(Clone, Debug)]
 pub struct CallContext {
-    /// This invocation publishes a transcript pair before approval delivery.
-    pub publishes_pair: bool,
-    /// The model's ToolCall block this invocation answers. An ask the
-    /// invocation raises records it.
-    pub tool_call: Option<kaijutsu_types::BlockId>,
-    /// Attribution only, never authorization (D-22).
-    pub principal_id: PrincipalId,
-    /// Character performing this invocation; separate from its requester.
-    pub actor_id: PrincipalId,
-    /// Character delegated to review this actor's work.
-    pub reviewer_id: Option<PrincipalId>,
-    pub context_id: ContextId,
-    pub session_id: SessionId,
+    pub inv: Invocation,
     pub kernel_id: KernelId,
     /// Working directory for file-touching tools. `None` means filesystem
     /// tools must reject (§4.1).
     pub cwd: Option<PathBuf>,
-    pub trace: TraceContext,
+    /// This invocation publishes a transcript pair before approval delivery.
+    pub publishes_pair: bool,
 }
 
 impl CallContext {
+    /// A call made for `context_id`, performed by its requester.
     pub fn new(
         principal_id: PrincipalId,
         context_id: ContextId,
         session_id: SessionId,
         kernel_id: KernelId,
     ) -> Self {
-        Self {
-            publishes_pair: false,
-            tool_call: None,
-            principal_id,
-            actor_id: principal_id,
-            reviewer_id: None,
-            context_id,
-            session_id,
-            kernel_id,
-            cwd: None,
-            trace: TraceContext::empty(),
-        }
+        Self::of(Invocation::new(principal_id, Some(context_id), session_id), kernel_id)
     }
 
-    pub fn with_cwd(mut self, cwd: PathBuf) -> Self {
-        self.cwd = Some(cwd);
+    pub fn of(inv: Invocation, kernel_id: KernelId) -> Self {
+        Self { inv, kernel_id, cwd: None, publishes_pair: false }
+    }
+
+    pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(cwd.into());
         self
     }
 
     pub fn with_actor(mut self, actor_id: PrincipalId, reviewer_id: Option<PrincipalId>) -> Self {
-        self.actor_id = actor_id;
-        self.reviewer_id = reviewer_id;
+        self.inv = self.inv.with_actor(actor_id, reviewer_id);
         self
     }
 
     pub fn with_trace(mut self, trace: TraceContext) -> Self {
-        self.trace = trace;
+        self.inv.trace = trace;
         self
+    }
+
+    /// The context this call is for; an error for a call made for none.
+    pub fn require_context(&self) -> McpResult<ContextId> {
+        self.inv.context_id.ok_or_else(|| McpError::Protocol("this call was made for no context".into()))
     }
 
     /// Minimal context for tests.
@@ -84,20 +73,15 @@ impl CallContext {
 
     /// System-principal context used for broker-internal calls (e.g., the
     /// pump's `list_tools()` on ToolsChanged diff). No cwd; filesystem tools
-    /// must reject. Its context is [`ContextId::nil`]: it is made for none.
+    /// must reject. It is made for no context.
     pub fn system() -> Self {
-        Self::new(
-            PrincipalId::system(),
-            ContextId::nil(),
-            SessionId::new(),
-            KernelId::new(),
-        )
+        Self::of(Invocation::new(PrincipalId::system(), None, SessionId::new()), KernelId::new())
     }
 
-    /// System-principal context for a specific `ContextId` (Phase 3 M3).
-    /// Used by `Broker::clear_binding` / `unregister` / resource-flush re-reads
-    /// where the teardown path needs to address a specific context but there
-    /// is no live user principal to attribute to.
+    /// System-principal context for a specific `ContextId`. Used by
+    /// `Broker::clear_binding` / `unregister` / resource-flush re-reads where
+    /// the teardown path needs to address a specific context but there is no
+    /// live user principal to attribute to.
     pub fn system_for_context(context_id: ContextId) -> Self {
         Self::new(
             PrincipalId::system(),
@@ -105,5 +89,23 @@ impl CallContext {
             SessionId::new(),
             KernelId::new(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_names_its_context_and_a_system_call_names_none() {
+        let context = ContextId::new();
+        let call = CallContext::new(PrincipalId::new(), context, SessionId::new(), KernelId::new());
+        assert_eq!(call.inv.context_id, Some(context));
+        assert_eq!(call.require_context().unwrap(), context);
+
+        let system = CallContext::system();
+        assert_eq!(system.inv.context_id, None);
+        let err = system.require_context().expect_err("a system call has no context to give");
+        assert!(err.to_string().contains("no context"), "{err}");
     }
 }

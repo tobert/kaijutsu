@@ -19,7 +19,8 @@ use kaijutsu_cas::FileStore;
 
 use crate::peers::{InvokeRequest, PeerConfig, PeerError, PeerInfo, PeerRegistry};
 use crate::drift::{SharedDriftRouter, shared_drift_router};
-use crate::execution::{ExecContext, ExecResult};
+use crate::execution::ExecResult;
+use crate::mcp::CallContext;
 use crate::flows::{
     SharedBlockFlowBus, SharedEditorFlowBus, SharedLedgerFlowBus, SharedTurnFlowBus,
     shared_block_flow_bus, shared_editor_flow_bus, shared_ledger_flow_bus, shared_turn_flow_bus,
@@ -540,27 +541,31 @@ impl Kernel {
         &self,
         tool_name: &str,
         params_json: &str,
-        tool_ctx: &ExecContext,
+        tool_ctx: &CallContext,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Result<ExecResult, crate::mcp::McpError> {
-        use crate::mcp::{CallContext, KernelCallParams, McpError, ToolContent, TraceContext};
+        use crate::mcp::{KernelCallParams, McpError, ToolContent, TraceContext};
 
         // Deny-by-default: only use the context's existing binding.
         let broker = self.broker.clone();
-        let seed_ctx = CallContext::new(
-            tool_ctx.principal_id,
-            tool_ctx.context_id,
-            tool_ctx.session_id,
+        let context = tool_ctx.require_context()?;
+        // Listing sees who asks and where; the call's trace and tool call
+        // stay with the call.
+        let seed_ctx = CallContext::of(
+            crate::invocation::Invocation {
+                tool_call: None,
+                trace: TraceContext::empty(),
+                ..tool_ctx.inv.clone()
+            },
             tool_ctx.kernel_id,
-        )
-        .with_actor(tool_ctx.actor_id, tool_ctx.reviewer_id);
+        );
 
         // Surface DB binding-fetch errors rather than collapsing to an empty binding.
         // Also warms the in-memory binding cache read by `list_visible_tools`.
-        broker.binding_checked(&tool_ctx.context_id).await?;
+        broker.binding_checked(&context).await?;
 
         let visible = broker
-            .list_visible_tools(tool_ctx.context_id, &seed_ctx)
+            .list_visible_tools(context, &seed_ctx)
             .await?;
         let visible_names: Vec<String> = visible.iter().map(|(name, _)| name.clone()).collect();
         let (instance, tool) = match visible
@@ -578,7 +583,7 @@ impl Kernel {
                 let (available, total) = crate::mcp::error::tool_name_list(visible_names);
                 return Err(if known {
                     McpError::LoadoutDenied {
-                        context: tool_ctx.context_id,
+                        context,
                         tool: tool_name.to_string(),
                         available,
                         total,
@@ -599,19 +604,7 @@ impl Kernel {
             serde_json::from_str(params_json).map_err(McpError::InvalidParams)?
         };
 
-        let mut call_ctx = CallContext::new(
-            tool_ctx.principal_id,
-            tool_ctx.context_id,
-            tool_ctx.session_id,
-            tool_ctx.kernel_id,
-        )
-        .with_actor(tool_ctx.actor_id, tool_ctx.reviewer_id)
-        .with_trace(TraceContext::from_current_span());
-        call_ctx.publishes_pair = tool_ctx.publishes_pair;
-        call_ctx.tool_call = tool_ctx.tool_call;
-        if let Some(cwd) = tool_ctx.cwd.clone() {
-            call_ctx = call_ctx.with_cwd(cwd);
-        }
+        let call_ctx = tool_ctx.clone().with_trace(TraceContext::from_current_span());
 
         let result = broker
             .call_tool(
@@ -2124,7 +2117,7 @@ impl Kernel {
 
     /// Best-effort signal to app renderers to open `session` (fans out to the
     /// submitter's windows, or falls back to `APP_PEER_NICK`).
-    // TODO: narrow to the submitter's app instance once threaded through ExecContext.
+    // TODO: narrow to the submitter's app instance once threaded through CallContext.
     pub async fn signal_open_editor(
         &self,
         session: crate::editor::EditorSessionId,

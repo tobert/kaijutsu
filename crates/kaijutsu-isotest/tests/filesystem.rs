@@ -57,13 +57,7 @@ impl FileKernel {
     }
 
     async fn call(&self, tool: &str, args: serde_json::Value) -> FileToolResult {
-        let call = kaijutsu_kernel::ExecContext::new(
-            self.principal,
-            self.context,
-            "/tmp",
-            kaijutsu_types::SessionId::new(),
-            self.shared.id,
-        );
+        let call = kaijutsu_kernel::mcp::CallContext::new(self.principal, self.context, kaijutsu_types::SessionId::new(), self.shared.id).with_cwd("/tmp");
         let result = self.shared.kernel.dispatch_tool_via_broker_with_cancel(
             tool,
             &serde_json::to_string(&args).expect("serialize file-tool arguments"),

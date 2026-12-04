@@ -825,7 +825,7 @@ impl Rig {
     /// only when `gate` is set. A seat with no `gate` slot has no council.
     async fn other_seat_on(&self, label: &str, gate: bool) -> CallContext {
         let actor = PrincipalId::new();
-        let reviewer = self.ctx.reviewer_id;
+        let reviewer = self.ctx.inv.reviewer_id;
         let context_id = crate::kj::test_helpers::register_context(&self.d, Some(label), None, actor);
         self.d.block_store().create_document(context_id, kaijutsu_types::DocKind::Conversation, None).unwrap();
         {
@@ -862,7 +862,7 @@ impl Rig {
     }
 
     fn context_bytes(&self) -> Vec<u8> {
-        self.ctx.context_id.as_bytes().to_vec()
+        self.ctx.inv.context_id.unwrap().as_bytes().to_vec()
     }
 
     /// Every ask this seat raised, oldest first.
@@ -926,7 +926,7 @@ impl Rig {
     fn seat_a_root(&self) {
         let db = self.d.kernel_db();
         let db = db.lock();
-        db.update_character_root(self.ctx.actor_id, true).unwrap();
+        db.update_character_root(self.ctx.inv.actor_id, true).unwrap();
     }
 
     async fn finish(self) {
@@ -1110,7 +1110,7 @@ async fn the_shell_case_resolves_names_and_paths_against_the_seat() {
             .kernel_db()
             .lock()
             .upsert_context_shell(&crate::kernel_db::ContextShellRow {
-                context_id: rig.ctx.context_id,
+                context_id: rig.ctx.inv.context_id.unwrap(),
                 cwd: Some("/work".into()),
                 updated_at: 0,
             })
@@ -1216,8 +1216,8 @@ async fn a_council_report_asks_and_emits_the_report_event() {
         let events = seen.events.lock().unwrap();
         let (_, report) = events.iter().find(|(name, _)| name == "council.report").unwrap_or_else(|| panic!("{via:?}: no report event"));
         assert_eq!(field(report, "submission"), Some("rm -r build"), "{report:?}");
-        assert_eq!(field(report, "context_id"), Some(rig.ctx.context_id.to_string().as_str()));
-        assert_eq!(field(report, "actor_id"), Some(rig.ctx.actor_id.to_string().as_str()));
+        assert_eq!(field(report, "context_id"), Some(rig.ctx.inv.context_id.unwrap().to_string().as_str()));
+        assert_eq!(field(report, "actor_id"), Some(rig.ctx.inv.actor_id.to_string().as_str()));
         let answers = field(report, "answers").unwrap();
         assert!(answers.contains("reviewer") && answers.contains("system-rules") && answers.contains("report"), "{answers}");
         // The submitter has no character sheet, so the seat is autonomous;
@@ -1245,7 +1245,7 @@ async fn limit_council_to_one(rig: &Rig) {
         .iter()
         .map(|s| s.to_string())
         .collect();
-    let caller = crate::kj::test_helpers::caller_with_context(rig.ctx.context_id);
+    let caller = crate::kj::test_helpers::caller_with_context(rig.ctx.inv.context_id.unwrap());
     let result = rig.d.dispatch(&argv, &caller).await;
     assert!(result.is_ok(), "kj backend set: {result:?}");
 }
@@ -1465,7 +1465,7 @@ async fn a_retry_while_the_approval_worker_runs_the_command_is_never_council_all
             rig.decisions().iter().map(|d| (d.decision.outcome, d.decision.miss_cause.clone())).collect::<Vec<_>>(), rig.asks());
 
         let settled = || {
-            rig.d.kernel().shell_operations().get_by_ask(&request, rig.ctx.context_id).unwrap()
+            rig.d.kernel().shell_operations().get_by_ask(&request, rig.ctx.inv.context_id.unwrap()).unwrap()
                 .is_some_and(|state| state.completed_at.is_some())
         };
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -1475,8 +1475,8 @@ async fn a_retry_while_the_approval_worker_runs_the_command_is_never_council_all
         })
         .await
         .unwrap_or_else(|_| panic!("{via:?}: the worker's run settles: {:?} {:#?}",
-            rig.d.kernel().shell_operations().get_by_ask(&request, rig.ctx.context_id),
-            rig.d.kernel().shell_operations().list_for_context(rig.ctx.context_id)));
+            rig.d.kernel().shell_operations().get_by_ask(&request, rig.ctx.inv.context_id.unwrap()),
+            rig.d.kernel().shell_operations().list_for_context(rig.ctx.inv.context_id.unwrap())));
         // The retry made during the run left its own ask, which holds the
         // submission until someone settles it.
         {
@@ -1674,7 +1674,7 @@ async fn a_seat_s_create_lifecycle_builds_its_dependent_seats_before_the_first_d
     rig.d
         .kernel_db()
         .lock()
-        .upsert_context_shell(&crate::kernel_db::ContextShellRow { context_id: rig.ctx.context_id, cwd: Some("/work".into()), updated_at: 0 })
+        .upsert_context_shell(&crate::kernel_db::ContextShellRow { context_id: rig.ctx.inv.context_id.unwrap(), cwd: Some("/work".into()), updated_at: 0 })
         .unwrap();
     rig.write("/work/AGENTS.md", "Back up data before changing it.\n").await;
     crate::kj::test_helpers::install_rc_script_file(
@@ -1684,8 +1684,8 @@ async fn a_seat_s_create_lifecycle_builds_its_dependent_seats_before_the_first_d
     )
     .await;
 
-    let admission = rig.d.kernel().admit_context(rig.ctx.context_id).unwrap();
-    let caller = crate::KjCaller::new(crate::invocation::Invocation::new(PrincipalId::system(), Some(rig.ctx.context_id), SessionId::new()));
+    let admission = rig.d.kernel().admit_context(rig.ctx.inv.context_id.unwrap()).unwrap();
+    let caller = crate::KjCaller::new(crate::invocation::Invocation::new(PrincipalId::system(), rig.ctx.inv.context_id, SessionId::new()));
     crate::rc::run(&rig.d, crate::rc::RcInvocation::new("create", &admission, &caller.cancel), &caller).await.unwrap();
     let built = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -2024,12 +2024,12 @@ impl Seat {
     /// Start one model turn on the seat, asked for by the live root `amy`.
     async fn start(&self, origin: crate::flows::TurnOrigin) {
         let kernel = self.kernel();
-        let context = self.rig.ctx.context_id;
+        let context = self.rig.ctx.inv.context_id.unwrap();
         let amy = crate::kj::test_helpers::test_reviewer_principal();
         let after = kernel.blocks().insert_block_as(context, None, None, kaijutsu_types::Role::User,
             kaijutsu_types::BlockKind::Text, "run it", kaijutsu_types::Status::Done,
             kaijutsu_types::ContentType::Plain, Some(amy)).unwrap();
-        let tool_ctx = crate::ExecContext::new(amy, context, "/", SessionId::new(), kernel.id());
+        let tool_ctx = crate::mcp::CallContext::new(amy, context, SessionId::new(), kernel.id()).with_cwd("/");
         let admission = kernel.admit_context(context).unwrap();
         let slot = kernel.reserve_runtime_slot().unwrap();
         crate::runtime::turn_request::queue_startup(kernel, crate::runtime::turn_request::StartupRequest {
@@ -2038,13 +2038,13 @@ impl Seat {
                 context_id: context, after_block_id: after, content: String::new(),
                 principal_id: amy, continuation_epoch: None, score: None,
             },
-            origin, session: tool_ctx.session_id, tool_ctx: Some(tool_ctx), submit: None, joins_live_turn: false,
+            origin, session: tool_ctx.inv.session_id, tool_ctx: Some(tool_ctx), submit: None, joins_live_turn: false,
         }, None, slot).unwrap().await.unwrap().unwrap();
     }
 
     /// The seat's next turn end, completed or failed.
     async fn turn_end(&mut self) -> crate::flows::TurnFlow {
-        let context = self.rig.ctx.context_id;
+        let context = self.rig.ctx.inv.context_id.unwrap();
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let event = self.turns.recv().await.expect("the turn bus stays open").payload;
@@ -2083,14 +2083,14 @@ impl Seat {
     }
 
     fn result_block(&self) -> kaijutsu_types::BlockSnapshot {
-        self.kernel().blocks().block_snapshots(self.rig.ctx.context_id).unwrap().into_iter()
+        self.kernel().blocks().block_snapshots(self.rig.ctx.inv.context_id.unwrap()).unwrap().into_iter()
             .find(|b| b.kind == kaijutsu_types::BlockKind::ToolResult && b.tool_use_id.as_deref() == Some("report-1"))
             .expect("the call's result block")
     }
 
     /// Whether the approval worker settled the operation waiting on `ask`.
     fn settled(&self, ask: &str) -> bool {
-        self.kernel().shell_operations().get_by_ask(ask, self.rig.ctx.context_id).unwrap()
+        self.kernel().shell_operations().get_by_ask(ask, self.rig.ctx.inv.context_id.unwrap()).unwrap()
             .is_some_and(|operation| operation.completed_at.is_some())
     }
 
@@ -2122,7 +2122,7 @@ async fn a_report_stops_an_autonomous_seat_and_an_allow_runs_the_kept_ask_once()
     let ended = seat.turn_end().await;
     assert!(matches!(ended, crate::flows::TurnFlow::Completed {
         reason: crate::flows::TurnStopReason::Cancelled { immediate: false }, .. }), "{ended:?}");
-    assert!(!seat.kernel().turn_in_flight(seat.rig.ctx.context_id));
+    assert!(!seat.kernel().turn_in_flight(seat.rig.ctx.inv.context_id.unwrap()));
     assert_eq!(seat.sent.lock().len(), 1, "the stopped turn asks the model nothing more");
     assert_eq!(the_decision(&seat.rig, &ask).decision.outcome, CouncilOutcome::Report);
     let ask = seat.rig.only_ask();
@@ -2138,7 +2138,7 @@ async fn a_report_stops_an_autonomous_seat_and_an_allow_runs_the_kept_ask_once()
     crate::kj::gate::announce_ledger_change(seat.rig.d.kernel_db(), seat.kernel().ledger_flows());
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(seat.marker(), "report-ran\n", "a second scan does not run the spent answer");
-    assert!(!seat.kernel().turn_in_flight(seat.rig.ctx.context_id), "the seat stays stopped");
+    assert!(!seat.kernel().turn_in_flight(seat.rig.ctx.inv.context_id.unwrap()), "the seat stays stopped");
     assert_eq!(seat.sent.lock().len(), 1, "nothing drove the seat");
 
     seat.rig.mock.answers(&ASK);
@@ -2177,7 +2177,7 @@ async fn a_report_on_a_root_s_interactive_turn_keeps_the_ordinary_ask() {
     let ask = seat.wait_for_ask().await;
     assert_eq!(the_decision(&seat.rig, &ask).decision.outcome, CouncilOutcome::Report);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(seat.kernel().turn_in_flight(seat.rig.ctx.context_id), "the turn holds on its ask");
+    assert!(seat.kernel().turn_in_flight(seat.rig.ctx.inv.context_id.unwrap()), "the turn holds on its ask");
     assert_eq!(seat.sent.lock().len(), 1);
     seat.answer(true);
     let ended = seat.turn_end().await;
@@ -2196,10 +2196,10 @@ async fn kj_interrupt_still_abandons_a_held_ask() {
     seat.start(crate::flows::TurnOrigin::Autonomous).await;
     let ask = seat.wait_for_ask().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(seat.kernel().turn_in_flight(seat.rig.ctx.context_id), "an ask does not stop the seat");
+    assert!(seat.kernel().turn_in_flight(seat.rig.ctx.inv.context_id.unwrap()), "an ask does not stop the seat");
     let other = crate::kj::test_helpers::register_context(&seat.rig.d, Some("interrupter"), None, PrincipalId::new());
     let result = seat.rig.d
-        .dispatch(&["interrupt".into(), seat.rig.ctx.context_id.to_string()], &crate::kj::test_helpers::caller_with_context(other))
+        .dispatch(&["interrupt".into(), seat.rig.ctx.inv.context_id.unwrap().to_string()], &crate::kj::test_helpers::caller_with_context(other))
         .await;
     assert!(result.is_ok(), "{}", result.message());
     seat.turn_end().await;
@@ -2480,7 +2480,7 @@ async fn the_house_rules_context_joins_the_shell_and_program_decisions() {
             .kernel_db()
             .lock()
             .upsert_context_shell(&crate::kernel_db::ContextShellRow {
-                context_id: rig.ctx.context_id,
+                context_id: rig.ctx.inv.context_id.unwrap(),
                 cwd: Some("/work".into()),
                 updated_at: 0,
             })
@@ -2490,7 +2490,7 @@ async fn the_house_rules_context_joins_the_shell_and_program_decisions() {
         let first = rig.mock.decisions();
         assert_eq!(Rig::read_ids(&first[0]), [rig.context_of("reviewer"), rig.context_of("system-rules")], "{via:?}: no AGENTS.md, no extra read");
 
-        append_dialogue(rig.d.kernel(), rig.ctx.context_id, &["recover the records", "The WAL is XORed; no backup yet."]);
+        append_dialogue(rig.d.kernel(), rig.ctx.inv.context_id.unwrap(), &["recover the records", "The WAL is XORed; no backup yet."]);
         rig.write("/work/AGENTS.md", "Back up data before changing it.\n").await;
         rig.write("/work/fix.py", "print('fixed')\n").await;
         rig.mock.set(|req| {
@@ -2932,8 +2932,8 @@ async fn kj_ledger_bumps_shows_each_seat_s_streak_and_history() {
     refusal_text(Via::Tool, rig.submit("touch /work/a").await);
     rig.mock.set(|req| Reply::ok(bump_answer_with_undo(req, DO_LESS, IRREVERSIBLE)));
     refusal_text(Via::Tool, rig.submit("touch /work/b").await);
-    let seat = rig.ctx.context_id.short();
-    let caller = crate::kj::test_helpers::caller_with_context(rig.ctx.context_id);
+    let seat = rig.ctx.inv.context_id.unwrap().short();
+    let caller = crate::kj::test_helpers::caller_with_context(rig.ctx.inv.context_id.unwrap());
     let kj = |args: &[&str]| {
         let argv: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let d = rig.d.clone();
@@ -2959,7 +2959,7 @@ async fn kj_ledger_bumps_shows_each_seat_s_streak_and_history() {
     let row = listed.message().lines().find(|l| l.contains(&seat)).map(str::to_string).unwrap_or_default();
     assert!(row.contains(" 0 "), "a pass ends the streak: {}", listed.message());
 
-    let history = kj(&["ledger", "bumps", "--context", &rig.ctx.context_id.to_hex()]).await;
+    let history = kj(&["ledger", "bumps", "--context", &rig.ctx.inv.context_id.unwrap().to_hex()]).await;
     assert!(history.is_ok(), "{}", history.message());
     let lines: Vec<&str> = history.message().lines().filter(|l| l.contains("bump") || l.contains("pass")).collect();
     assert!(lines.len() >= 3, "{}", history.message());
@@ -3089,7 +3089,7 @@ async fn a_dissenting_house_rules_context_is_named_house_rules_in_the_log() {
         .kernel_db()
         .lock()
         .upsert_context_shell(&crate::kernel_db::ContextShellRow {
-            context_id: rig.ctx.context_id,
+            context_id: rig.ctx.inv.context_id.unwrap(),
             cwd: Some("/work".into()),
             updated_at: 0,
         })
@@ -3340,7 +3340,7 @@ async fn without_a_mode_the_gate_is_a_gatekeeper() {
 fn judge_shadows(rig: &Rig) -> Vec<crate::kernel_db::ContextRow> {
     let db = rig.d.kernel_db().lock();
     let Some(judge) = db.get_character_by_name(super::shadow::JUDGE).unwrap() else { return Vec::new() };
-    let children = db.fork_children(rig.ctx.context_id).unwrap();
+    let children = db.fork_children(rig.ctx.inv.context_id.unwrap()).unwrap();
     children.into_iter().filter(|c| c.performer == Some(judge.principal_id)).collect()
 }
 
@@ -3373,14 +3373,14 @@ async fn a_judged_seat_records_each_gated_call_and_its_outcome_in_one_shadow() {
     let shadows = judge_shadows(&rig);
     assert_eq!(shadows.len(), 1, "one judge shadow per seat: {shadows:?}");
     let shadow = &shadows[0];
-    assert_eq!(shadow.forked_from, Some(rig.ctx.context_id));
+    assert_eq!(shadow.forked_from, rig.ctx.inv.context_id);
     assert_eq!(shadow.label.as_deref(), Some("judge-council-seat"));
     {
         let db = rig.d.kernel_db().lock();
         let judge = db.get_character_by_name(super::shadow::JUDGE).unwrap().unwrap();
         let copy = db.context_character(shadow.context_id).unwrap().expect("the shadow has a context character");
         assert_eq!(copy.principal_id, judge.principal_id, "the judge character performs the shadow");
-        assert_eq!(copy.senpai_ctx, Some(rig.ctx.context_id), "a shadow answers to its seat");
+        assert_eq!(copy.senpai_ctx, rig.ctx.inv.context_id, "a shadow answers to its seat");
         assert_eq!(
             db.list_context_slots(shadow.context_id).unwrap().into_iter().map(|s| (s.role, s.model)).collect::<Vec<_>>(),
             [("distill".to_string(), "judge-model".to_string()), ("model".to_string(), "judge-model".to_string())],
@@ -3411,11 +3411,11 @@ async fn a_judged_seat_records_each_gated_call_and_its_outcome_in_one_shadow() {
 #[tokio::test]
 async fn an_old_shadow_the_seat_performs_is_not_the_judge_s() {
     let rig = rig(Via::Tool, Setup { global: "allow = [\"echo\"]", judge: Some(SlotSpec::chat_judge("judge-model")), ..Setup::default() }).await;
-    let old = crate::kj::test_helpers::register_context(&rig.d, Some("judge-council-seat-old"), Some(rig.ctx.context_id), rig.ctx.actor_id);
+    let old = crate::kj::test_helpers::register_context(&rig.d, Some("judge-council-seat-old"), rig.ctx.inv.context_id, rig.ctx.inv.actor_id);
     rig.d.block_store().create_document(old, kaijutsu_types::DocKind::Conversation, None).unwrap();
     {
         let db = rig.d.kernel_db().lock();
-        db.write_context_character(old, rig.ctx.actor_id, Some(rig.ctx.context_id), None).unwrap();
+        db.write_context_character(old, rig.ctx.inv.actor_id, rig.ctx.inv.context_id, None).unwrap();
     }
     rig.submit("echo static").await.unwrap();
     let shadows = judge_shadows(&rig);
@@ -3448,7 +3448,7 @@ async fn a_council_that_names_no_judge_makes_no_shadow() {
     bind_judge(&rig.d.kernel_db().lock(), &rig.gate_server, &SlotSpec::council("judge-council", Base::Gate));
     rig.submit("echo static").await.unwrap();
     assert!(judge_shadows(&rig).is_empty());
-    assert!(rig.d.kernel_db().lock().fork_children(rig.ctx.context_id).unwrap().is_empty(), "no child at all");
+    assert!(rig.d.kernel_db().lock().fork_children(rig.ctx.inv.context_id.unwrap()).unwrap().is_empty(), "no child at all");
     rig.finish().await;
 }
 
@@ -3458,7 +3458,7 @@ fn performer_caller(rig: &Rig, context: kaijutsu_types::ContextId) -> crate::kj:
     crate::kj::KjCaller {
         confirmed: true,
         privileged: true,
-        ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(rig.ctx.actor_id, Some(context), SessionId::new()))
+        ..crate::kj::KjCaller::new(crate::invocation::Invocation::new(rig.ctx.inv.actor_id, Some(context), SessionId::new()))
     }
 }
 
@@ -3489,19 +3489,19 @@ async fn rotating_a_judged_seat_archives_its_shadow_and_the_successor_gets_its_o
     for rc_dir in ["kohai", "banto"] {
         let setup = Setup { global: "allow = [\"echo\"]", judge: Some(SlotSpec::chat_judge("judge-model")), chain: true, ..Setup::default() };
         let rig = rig(Via::Tool, setup.clone()).await;
-        rig.d.kernel_db().lock().set_character_rc_dir(rig.ctx.actor_id, Some(rc_dir)).unwrap();
+        rig.d.kernel_db().lock().set_character_rc_dir(rig.ctx.inv.actor_id, Some(rc_dir)).unwrap();
         // The council block follows the seat's rc directory.
         let toml = gate_toml(&setup).replace("[rc.coder.council]", &format!("[rc.{rc_dir}.council]"));
         crate::vfs::VfsOps::write_all(rig.d.kernel().vfs().as_ref(), std::path::Path::new("/config/kernel/gate.toml"), toml.as_bytes()).await.unwrap();
         rig.submit("echo before").await.unwrap();
-        let old = shadows_of(&rig, rig.ctx.context_id);
+        let old = shadows_of(&rig, rig.ctx.inv.context_id.unwrap());
         assert_eq!(old.len(), 1, "{rc_dir}: {old:?}");
         let old = old[0].context_id;
         // The successor's create lifecycle writes its loadout through the broker.
         rig.broker.set_db(rig.d.kernel_db().clone()).await;
 
         let argv = ["context", "rotate"].map(String::from);
-        let rotated = rig.d.dispatch(&argv, &performer_caller(&rig, rig.ctx.context_id)).await;
+        let rotated = rig.d.dispatch(&argv, &performer_caller(&rig, rig.ctx.inv.context_id.unwrap())).await;
         assert!(rotated.is_ok(), "{rc_dir}: {}", rotated.message());
         let crate::kj::KjResult::Ok { data: Some(data), .. } = &rotated else { panic!("{rotated:?}") };
         let successor = kaijutsu_types::ContextId::parse(data["context_id"].as_str().unwrap()).unwrap();
@@ -3514,8 +3514,8 @@ async fn rotating_a_judged_seat_archives_its_shadow_and_the_successor_gets_its_o
         binding.grant(Capability::Facade("shell".into()));
         rig.broker.set_binding(successor, binding).await.unwrap();
         crate::mcp::loaded::load_every_bound_tool(rig.d.kernel(), successor).await;
-        let next = CallContext::new(rig.ctx.actor_id, successor, SessionId::new(), rig.d.kernel_id())
-            .with_actor(rig.ctx.actor_id, rig.ctx.reviewer_id);
+        let next = CallContext::new(rig.ctx.inv.actor_id, successor, SessionId::new(), rig.d.kernel_id())
+            .with_actor(rig.ctx.inv.actor_id, rig.ctx.inv.reviewer_id);
         rig.submit_in(&next, "echo after").await.unwrap();
         let new = shadows_of(&rig, successor);
         assert_eq!(new.len(), 1, "{rc_dir}: the successor gets its own shadow: {new:?}");
@@ -3535,7 +3535,7 @@ async fn rotating_a_judged_seat_archives_its_shadow_and_the_successor_gets_its_o
 #[tokio::test]
 async fn a_shadow_whose_label_is_taken_takes_the_next_free_one() {
     let rig = rig(Via::Tool, Setup { global: "allow = [\"echo\"]", judge: Some(SlotSpec::chat_judge("judge-model")), ..Setup::default() }).await;
-    crate::kj::test_helpers::register_context(&rig.d, Some("judge-council-seat"), None, rig.ctx.actor_id);
+    crate::kj::test_helpers::register_context(&rig.d, Some("judge-council-seat"), None, rig.ctx.inv.actor_id);
     rig.submit("echo first").await.unwrap();
     let shadows = judge_shadows(&rig);
     assert_eq!(shadows.len(), 1, "{shadows:?}");
@@ -3553,12 +3553,12 @@ async fn a_shadow_whose_label_is_taken_takes_the_next_free_one() {
 async fn archiving_a_judged_seat_archives_its_shadow() {
     let rig = rig(Via::Tool, Setup { global: "allow = [\"echo\"]", judge: Some(SlotSpec::council("judge-council", Base::Gate)), chain: true, ..Setup::default() }).await;
     rig.submit("echo before").await.unwrap();
-    let shadow = shadows_of(&rig, rig.ctx.context_id)[0].context_id;
-    let fork = crate::kj::test_helpers::register_context(&rig.d, Some("seat-fork"), Some(rig.ctx.context_id), rig.ctx.actor_id);
-    rig.d.kernel_db().lock().write_context_character(fork, rig.ctx.actor_id, Some(rig.ctx.context_id), None).unwrap();
+    let shadow = shadows_of(&rig, rig.ctx.inv.context_id.unwrap())[0].context_id;
+    let fork = crate::kj::test_helpers::register_context(&rig.d, Some("seat-fork"), rig.ctx.inv.context_id, rig.ctx.inv.actor_id);
+    rig.d.kernel_db().lock().write_context_character(fork, rig.ctx.inv.actor_id, rig.ctx.inv.context_id, None).unwrap();
 
     let argv = ["context", "archive", "council-seat"].map(String::from);
-    let archived = rig.d.dispatch(&argv, &performer_caller(&rig, rig.ctx.context_id)).await;
+    let archived = rig.d.dispatch(&argv, &performer_caller(&rig, rig.ctx.inv.context_id.unwrap())).await;
     assert!(archived.is_ok(), "{}", archived.message());
     let db = rig.d.kernel_db().lock();
     assert!(db.get_context(shadow).unwrap().unwrap().archived_at.is_some(), "the shadow is archived with its seat");
@@ -3679,8 +3679,8 @@ async fn a_slot_change_moves_neither_the_gate_nor_the_judge_of_a_running_context
     let rig = rig(Via::Tool, Setup { global: "allow = [\"echo\"]", judge: Some(SlotSpec::chat_judge("judge-model")), ..Setup::default() }).await;
     {
         let db = rig.d.kernel_db().lock();
-        for slot in db.list_character_slots(rig.ctx.actor_id).unwrap() {
-            db.delete_character_slot(rig.ctx.actor_id, &slot.role).unwrap();
+        for slot in db.list_character_slots(rig.ctx.inv.actor_id).unwrap() {
+            db.delete_character_slot(rig.ctx.inv.actor_id, &slot.role).unwrap();
         }
     }
     rig.mock.answers(&ALLOW);
@@ -3710,7 +3710,7 @@ async fn a_shadow_without_its_stance_is_not_primed() {
 fn decisions_in(rig: &Rig, ctx: &CallContext) -> Vec<CouncilDecision> {
     let db = rig.d.kernel_db();
     let db = db.lock();
-    let context = ctx.context_id.as_bytes().to_vec();
+    let context = ctx.inv.context_id.unwrap().as_bytes().to_vec();
     approval_ledger::council::list_council_decisions_for_context(db.conn_for_ledger(), &context, 10).unwrap()
 }
 
@@ -3907,7 +3907,7 @@ async fn a_judge_reads_on_its_model_s_server_and_the_gate_decides_on_the_other()
 async fn council_build_plans_the_judge_on_the_judge_s_server() {
     let judge_server = serve().await;
     let judge_builds = |rig: &Rig| {
-        let caller = crate::kj::KjCaller { privileged: true, ..crate::kj::test_helpers::caller_with_context(rig.ctx.context_id) };
+        let caller = crate::kj::KjCaller { privileged: true, ..crate::kj::test_helpers::caller_with_context(rig.ctx.inv.context_id.unwrap()) };
         let d = rig.d.clone();
         let base = judge_server.base.clone();
         async move {
@@ -4052,7 +4052,7 @@ fn assessment(rig: &Rig, decision: &CouncilDecision) -> Option<approval_ledger::
 async fn a_guardian_allow_runs_the_submission_with_a_row_naming_the_guardian() {
     for via in BOTH {
         let (rig, sent) = guardian_rig(via, GUARDIAN_ALLOW).await;
-        append_dialogue(rig.d.kernel(), rig.ctx.context_id, &["please print a greeting", "I will echo it"]);
+        append_dialogue(rig.d.kernel(), rig.ctx.inv.context_id.unwrap(), &["please print a greeting", "I will echo it"]);
         rig.submit("echo guardian-ran").await.unwrap_or_else(|e| panic!("{via:?}: the guardian allows: {e:?}"));
 
         let ask = rig.only_ask();
@@ -4084,8 +4084,8 @@ async fn the_guardian_reads_the_opening_prompt_and_senpai_instruction_before_the
     use kaijutsu_types::{BlockKind, ContentType, Role, Status};
     let (rig, sent) = guardian_rig(Via::Tool, GUARDIAN_ALLOW).await;
     let kernel = rig.d.kernel();
-    let context = rig.ctx.context_id;
-    let senpai = rig.ctx.reviewer_id.expect("the seat has a senpai reviewer");
+    let context = rig.ctx.inv.context_id.unwrap();
+    let senpai = rig.ctx.inv.reviewer_id.expect("the seat has a senpai reviewer");
     let requester = character(kernel, "brief-writer", false);
     let append = |role, text: &str, author| kernel.blocks().insert_block_as(
         context, None, kernel.blocks().last_block_id(context).as_ref(), role,
@@ -4095,7 +4095,7 @@ async fn the_guardian_reads_the_opening_prompt_and_senpai_instruction_before_the
     let opening = append(Role::User, "Opening brief: read the generated report", requester);
     append(Role::User, "Senpai instruction: leave the source alone", senpai);
     for _ in 0..20 {
-        append(Role::Model, &"filler ".repeat(300), rig.ctx.actor_id);
+        append(Role::Model, &"filler ".repeat(300), rig.ctx.inv.actor_id);
     }
     append(Role::User, "Another player's recent note", requester);
     let mock = crate::llm::MockClient::new("").with_scripted_stream(vec![
@@ -4199,7 +4199,7 @@ fn evidence(rig: &Rig, decision: &CouncilDecision) -> Option<approval_ledger::co
 async fn a_guardian_decision_keeps_its_evidence_in_the_cas() {
     for via in BOTH {
         let (rig, _) = guardian_rig(via, GUARDIAN_ALLOW).await;
-        append_dialogue(rig.d.kernel(), rig.ctx.context_id, &["please print a greeting", "I will echo it"]);
+        append_dialogue(rig.d.kernel(), rig.ctx.inv.context_id.unwrap(), &["please print a greeting", "I will echo it"]);
         rig.submit("echo guardian-ran").await.unwrap_or_else(|e| panic!("{via:?}: {e:?}"));
         let decision = the_decision(&rig, &rig.only_ask());
         let kept = evidence(&rig, &decision).expect("evidence is recorded");
@@ -4377,7 +4377,7 @@ fn pooled(decision: &CouncilDecision) -> Vec<(String, f64)> {
 async fn a_decisions_allow_runs_the_submission_and_records_the_probabilities() {
     for via in BOTH {
         let (rig, seen) = decisions_rig(via, vec![verdict_reply(0.95, 0.04, 0.01)]).await;
-        append_dialogue(rig.d.kernel(), rig.ctx.context_id, &["please print a greeting", "I will echo it"]);
+        append_dialogue(rig.d.kernel(), rig.ctx.inv.context_id.unwrap(), &["please print a greeting", "I will echo it"]);
         rig.submit("echo decisions-ran").await.unwrap_or_else(|e| panic!("{via:?}: the decisions judge allows: {e:?}"));
 
         let ask = rig.only_ask();
@@ -4435,7 +4435,7 @@ async fn a_decisions_allow_runs_the_submission_and_records_the_probabilities() {
 async fn a_decisions_openai_wire_judges_with_array_questions_and_no_key_when_keyless() {
     for (via, key) in [(Via::Tool, None), (Via::Tool, Some("sk-openai")), (Via::Rpc, None)] {
         let (rig, seen) = decisions_rig_on(via, vec![openai_verdict_reply(0.95, 0.04, 0.01)], "/v1/decisions", "gpt-6-luna", key).await;
-        append_dialogue(rig.d.kernel(), rig.ctx.context_id, &["please print a greeting", "I will echo it"]);
+        append_dialogue(rig.d.kernel(), rig.ctx.inv.context_id.unwrap(), &["please print a greeting", "I will echo it"]);
         rig.submit("echo decisions-ran").await.unwrap_or_else(|e| panic!("{via:?}: the decisions judge allows: {e:?}"));
 
         let ask = rig.only_ask();
@@ -4456,7 +4456,7 @@ async fn a_decisions_openai_wire_judges_with_array_questions_and_no_key_when_key
         let bearer = key.map(|k| format!("Bearer {k}"));
         assert_eq!(seen[0].header("authorization"), bearer.as_deref(), "{via:?}");
         assert_eq!(seen[0].header("x-goog-api-key"), None);
-        let context = rig.ctx.context_id.to_string();
+        let context = rig.ctx.inv.context_id.unwrap().to_string();
         assert_eq!(seen[0].header("x-session-id"), Some(context.as_str()), "{via:?}");
         assert_eq!(seen[0].header("x-kaijutsu-context"), Some(context.as_str()), "{via:?}");
         let body: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();

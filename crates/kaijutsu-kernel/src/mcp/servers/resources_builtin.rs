@@ -311,7 +311,7 @@ mod tests {
         broker.set_binding(ctx_id, binding).await.unwrap();
 
         let mut call_ctx = CallContext::test();
-        call_ctx.context_id = ctx_id;
+        call_ctx.inv.context_id = Some(ctx_id);
 
         let result = broker
             .call_tool(

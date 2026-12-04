@@ -62,7 +62,7 @@ async fn context_with_stub() -> (Arc<Kernel>, ContextId, InstanceId) {
 
 async fn call(kernel: &Kernel, context: ContextId, instance: &InstanceId, tool: &str) -> KernelToolResult {
     let mut ctx = CallContext::test();
-    ctx.context_id = context;
+    ctx.inv.context_id = Some(context);
     let params = KernelCallParams {
         instance: instance.clone(),
         tool: tool.to_string(),

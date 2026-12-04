@@ -115,16 +115,24 @@ impl BuiltinBindingsServer {
         broker: &Arc<Broker>,
         ctx: &CallContext,
     ) -> McpResult<serde_json::Value> {
-        let bound: std::collections::HashSet<InstanceId> = broker
-            .binding(&ctx.context_id)
-            .await
-            .map(|b| b.allowed_instances.into_iter().collect())
-            .unwrap_or_default();
+        // A read made for no context has no binding: every instance is
+        // reported unbound.
+        let bound: std::collections::HashSet<InstanceId> = match ctx.inv.context_id {
+            Some(context) => broker
+                .binding(&context)
+                .await
+                .map(|b| b.allowed_instances.into_iter().collect())
+                .unwrap_or_default(),
+            None => Default::default(),
+        };
 
         let instance_ids = broker.list_instances().await;
         let instances_snapshot = broker.instances_snapshot().await;
 
-        let sys_ctx = CallContext::system_for_context(ctx.context_id);
+        let sys_ctx = match ctx.inv.context_id {
+            Some(context) => CallContext::system_for_context(context),
+            None => CallContext::system(),
+        };
         let mut instances_json: Vec<serde_json::Value> = Vec::new();
         for id in instance_ids {
             let server = match instances_snapshot.get(&id) {
@@ -200,6 +208,7 @@ impl McpServerLike for BuiltinBindingsServer {
         ctx: &CallContext,
         _cancel: CancellationToken,
     ) -> McpResult<KernelToolResult> {
+        let context = ctx.require_context()?;
         let broker = self.broker()?;
         match params.tool.as_str() {
             "bind" => {
@@ -209,7 +218,7 @@ impl McpServerLike for BuiltinBindingsServer {
                 // self-narrowing and stays open.) Mirrors `kj binding`'s guard
                 // for the non-broker setter; MCP tools are never rc-privileged.
                 let is_admin = broker
-                    .binding(&ctx.context_id)
+                    .binding(&context)
                     .await
                     .map(|b| b.is_admin())
                     .unwrap_or(false);
@@ -220,7 +229,7 @@ impl McpServerLike for BuiltinBindingsServer {
                     });
                 }
                 let instance = InstanceId::new(p.instance.clone());
-                broker.bind(ctx.context_id, instance).await?;
+                broker.bind(context, instance).await?;
                 let json = serde_json::json!({ "instance": p.instance });
                 Ok(KernelToolResult {
                     is_error: false,
@@ -236,7 +245,7 @@ impl McpServerLike for BuiltinBindingsServer {
                 // instance under it changes nothing. Say so instead of
                 // reporting a removal and sending tool_removed events that
                 // will never come.
-                let current = broker.binding(&ctx.context_id).await.unwrap_or_default();
+                let current = broker.binding(&context).await.unwrap_or_default();
                 if current.revoke_is_inert(&Capability::Instance(instance.clone())) {
                     return Ok(KernelToolResult {
                         is_error: true,
@@ -249,7 +258,7 @@ impl McpServerLike for BuiltinBindingsServer {
                         structured: None,
                     });
                 }
-                broker.unbind(ctx.context_id, &instance).await?;
+                broker.unbind(context, &instance).await?;
                 let json = serde_json::json!({ "instance": p.instance });
                 Ok(KernelToolResult {
                     is_error: false,
@@ -259,7 +268,7 @@ impl McpServerLike for BuiltinBindingsServer {
             }
             "show" => {
                 let _: ShowParams = serde_json::from_value(params.arguments.clone()).map_err(McpError::InvalidParams)?;
-                let binding = broker.binding(&ctx.context_id).await.unwrap_or_default();
+                let binding = broker.binding(&context).await.unwrap_or_default();
                 let allowed: Vec<&str> = binding
                     .allowed_instances
                     .iter()
@@ -429,7 +438,7 @@ mod tests {
 
     fn call_ctx_for(ctx_id: ContextId) -> CallContext {
         let mut c = CallContext::test();
-        c.context_id = ctx_id;
+        c.inv.context_id = Some(ctx_id);
         c
     }
 

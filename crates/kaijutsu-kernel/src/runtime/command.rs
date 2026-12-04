@@ -355,7 +355,7 @@ pub async fn run_into_blocks(
     options.cancel_token = Some(cancel);
     let prepared = async {
         kernel.shell_operations().attach_job(&receipt.operation_id, job, manager.clone())?;
-        if call_ctx.context_id != context {
+        if call_ctx.inv.context_id != Some(context) {
             return Err("command invocation context does not match its admission receipt".to_string());
         }
         if matches!(run.job_output, CommandJobOutput::LiveExecution) {
@@ -419,7 +419,8 @@ pub async fn run_without_blocks(
     let mut options = kaish_kernel::ExecuteOptions::default();
     if let Some(stdin) = run.stdin.take() { options = options.with_stdin(stdin); }
     if let Some(cancel) = run.cancel.clone() { options.cancel_token = Some(cancel); }
-    let attempt = capture_and_review(kaish, code, kernel, call_ctx.context_id, call_ctx,
+    let context = call_ctx.require_context().map_err(|e| e.to_string())?;
+    let attempt = capture_and_review(kaish, code, kernel, context, call_ctx,
         None, options, run, None).await;
     let settled = attempt.review.settle(&attempt.outcome);
     attempt.finish(settled)
@@ -455,7 +456,7 @@ async fn capture_and_review(
     let started = std::time::Instant::now();
     let cancel = options.cancel_token.clone().unwrap_or_default();
     let write_recorder = receipt.as_ref().map(|receipt| receipt.command_block_id)
-        .or(call.tool_call)
+        .or(call.inv.tool_call)
         .map(|command| {
             let spill_root = kernel.cas().config().base_path.with_file_name("workbench-spill");
             (command, WriteRecorder::start_in(kernel.blocks().clone(), command, spill_root))
@@ -694,7 +695,7 @@ mod fill_tests {
             super::super::embedded_kaish::OutputProfile::AGENT, |_, _, _| {}).unwrap();
         let mut call = crate::mcp::CallContext::new(PrincipalId::system(), context, kaijutsu_types::SessionId::new(), kernel.id());
         call.publishes_pair = true;
-        call.tool_call = Some(command);
+        call.inv.tool_call = Some(command);
 
         let outcome = run_without_blocks(&kaish, "echo model-edit | tee /workbench-test/example.txt; exit 7",
             &kernel, &call, CommandRunOptions::default()).await.unwrap();

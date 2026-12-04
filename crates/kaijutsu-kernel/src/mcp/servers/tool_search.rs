@@ -103,6 +103,7 @@ impl McpServerLike for BuiltinToolSearchServer {
         ctx: &CallContext,
         _cancel: CancellationToken,
     ) -> McpResult<KernelToolResult> {
+        let context = ctx.require_context()?;
         if params.tool != "tool_search" {
             return Err(McpError::ToolNotFound {
                 instance: self.instance_id.clone(),
@@ -120,7 +121,7 @@ impl McpServerLike for BuiltinToolSearchServer {
         // Honor binding + ListTools hooks via list_visible_tools — search
         // sees exactly what the model would see when calling tools.
         let broker = self.broker()?;
-        let visible = broker.list_visible_tools(ctx.context_id, ctx).await?;
+        let visible = broker.list_visible_tools(context, ctx).await?;
 
         // visible is Vec<(resolved_name, KernelTool)> — the resolved name is
         // what the model would call (potentially `instance.tool` if unique

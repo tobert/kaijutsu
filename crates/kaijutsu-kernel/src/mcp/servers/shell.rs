@@ -215,15 +215,16 @@ impl McpServerLike for ShellServer {
 
     async fn list_tools(&self, ctx: &CallContext) -> McpResult<Vec<KernelTool>> {
         // Listing never fails: the broker snapshots tools before the
-        // dispatcher is wired, and a call that cannot read the limit fails
-        // when it builds its shell.
-        let limit = match self.broker()?.kj_dispatcher().await {
-            Some(dispatcher) => PreviewLimit::for_context(&dispatcher.kernel_db().lock(), ctx.context_id)
+        // dispatcher is wired, a listing made for no context describes the
+        // default, and a call that cannot read the limit fails when it builds
+        // its shell.
+        let limit = match (self.broker()?.kj_dispatcher().await, ctx.inv.context_id) {
+            (Some(dispatcher), Some(context)) => PreviewLimit::for_context(&dispatcher.kernel_db().lock(), context)
                 .unwrap_or_else(|error| {
-                    tracing::warn!(context = %ctx.context_id, %error, "reading the preview limit failed; describing the default");
+                    tracing::warn!(%context, %error, "reading the preview limit failed; describing the default");
                     PreviewLimit::DEFAULT
                 }),
-            None => PreviewLimit::DEFAULT,
+            _ => PreviewLimit::DEFAULT,
         };
         Ok(vec![KernelTool {
             instance: self.instance_id.clone(),
@@ -239,6 +240,7 @@ impl McpServerLike for ShellServer {
         ctx: &CallContext,
         cancel: CancellationToken,
     ) -> McpResult<KernelToolResult> {
+        let context = ctx.require_context()?;
         if params.tool != self.tool {
             return Err(McpError::ToolNotFound {
                 instance: self.instance_id.clone(),
@@ -263,7 +265,7 @@ impl McpServerLike for ShellServer {
         // call drops the slot unspent: it runs nothing until an answer
         // executes it.
         let slot = dispatcher.kernel().reserve_runtime_slot().map_err(McpError::Protocol)?;
-        let admission = dispatcher.kernel().admit_context(ctx.context_id).map_err(McpError::Protocol)?;
+        let admission = dispatcher.kernel().admit_context(context).map_err(McpError::Protocol)?;
 
         // Writable submissions pass the source-program gate. Read-only shells
         // enforce their policy structurally and do not need execution approval.
@@ -286,12 +288,11 @@ impl McpServerLike for ShellServer {
                 }
             };
             spec.publishes_pair = ctx.publishes_pair || parsed.run_in_background;
-            spec.tool_call = ctx.tool_call;
+            spec.tool_call = ctx.inv.tool_call;
             let caller = crate::kj::KjCaller {
                 cancel: cancel.clone(),
                 ..crate::kj::KjCaller::new(
-                    crate::invocation::Invocation::new(ctx.principal_id, Some(ctx.context_id), ctx.session_id)
-                        .with_actor(ctx.actor_id, ctx.reviewer_id),
+                    ctx.inv.clone(),
                 )
             };
             // The gate records a durable ask without waiting. The ask carries
@@ -332,7 +333,7 @@ impl McpServerLike for ShellServer {
                 if kind == RefusalKind::Pending && parsed.run_in_background {
                     let receipt = dispatcher.kernel().shell_operations().get_by_ask(
                         &outcome.ask.as_ref().expect("pending gate outcome has an ask").request_id,
-                        ctx.context_id,
+                        context,
                     ).map_err(|error| McpError::Protocol(format!(
                         "load waiting shell operation: {error}"
                     )))?.expect("pending shell gate registered its operation");
@@ -357,8 +358,8 @@ impl McpServerLike for ShellServer {
             &dispatcher,
             if self.read_only { "model-shell-ro" } else { "model-shell" },
             ShellIdentity {
-                requester: ctx.principal_id, performer: ctx.actor_id, reviewer: ctx.reviewer_id,
-                context: ctx.context_id, session: ctx.session_id,
+                requester: ctx.inv.principal_id, performer: ctx.inv.actor_id, reviewer: ctx.inv.reviewer_id,
+                context: context, session: ctx.inv.session_id,
             },
             if self.read_only { ShellPolicy::ReadOnly } else { ShellPolicy::Agent }, cwd_source,
             semantic_index,

@@ -663,11 +663,11 @@ mod tests {
             let calls = calls.lock();
             assert_eq!(calls.len(), 1);
             let observed = &calls[0];
-            assert_eq!(observed.principal_id, identity.requester);
-            assert_eq!(observed.actor_id, identity.performer);
-            assert_eq!(observed.reviewer_id, identity.reviewer);
-            assert_eq!(observed.session_id, identity.session);
-            assert_eq!(observed.context_id, switched);
+            assert_eq!(observed.inv.principal_id, identity.requester);
+            assert_eq!(observed.inv.actor_id, identity.performer);
+            assert_eq!(observed.inv.reviewer_id, identity.reviewer);
+            assert_eq!(observed.inv.session_id, identity.session);
+            assert_eq!(observed.inv.context_id, Some(switched));
         }
     }
 
@@ -790,11 +790,11 @@ mod tests {
                 let calls = calls.lock();
                 assert_eq!(calls.len(), 1, "{front_door}: editor read must reach MCP");
                 let observed = &calls[0];
-                assert_eq!(observed.principal_id, identity.requester);
-                assert_eq!(observed.actor_id, identity.performer);
-                assert_eq!(observed.reviewer_id, identity.reviewer);
-                assert_eq!(observed.session_id, identity.session);
-                assert_eq!(observed.context_id, switched);
+                assert_eq!(observed.inv.principal_id, identity.requester);
+                assert_eq!(observed.inv.actor_id, identity.performer);
+                assert_eq!(observed.inv.reviewer_id, identity.reviewer);
+                assert_eq!(observed.inv.session_id, identity.session);
+                assert_eq!(observed.inv.context_id, Some(switched));
             }
             let initial_blocks = d.block_store().block_snapshots(initial).unwrap();
             assert!(initial_blocks.is_empty(), "{front_door}: unexpected initial-context blocks: {initial_blocks:?}");

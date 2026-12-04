@@ -19,7 +19,7 @@ use crate::block_tools::translate::{
 use kaijutsu_types::{BlockId, BlockKind, ContentType, Role, Status, KIND_NAMES, ROLE_NAMES, STATUS_NAMES};
 use kaijutsu_types::ContextId;
 use kaijutsu_cas::ContentStore;
-use crate::execution::{ExecContext, ExecResult};
+use crate::execution::ExecResult;
 use crate::vfs::{MountTable, VfsOps};
 
 use super::super::context::CallContext;
@@ -27,7 +27,7 @@ use super::super::error::{McpError, McpResult};
 use super::super::schema::tool_input_schema;
 use super::super::server_like::{McpServerLike, ServerNotification};
 use super::super::types::{InstanceId, KernelCallParams, KernelTool, KernelToolResult};
-use super::adapter::{from_exec_result, to_exec_context};
+use super::adapter::from_exec_result;
 
 // ── Typed Params (schemars-derived) ────────────────────────────────────────
 
@@ -266,12 +266,13 @@ impl BlockToolsServer {
 /// return its key. `view_image` shares this with the block tools.
 pub(super) fn append_to_context(
     documents: &SharedBlockStore,
-    ctx: &ExecContext,
+    ctx: &CallContext,
     role: Role,
     content: &str,
     content_type: ContentType,
 ) -> McpResult<String> {
-    append_to(documents, ctx.context_id, ctx.actor_id, role, content, content_type).map(|id| id.to_key())
+    let context = ctx.require_context()?;
+    append_to(documents, context, ctx.inv.actor_id, role, content, content_type).map(|id| id.to_key())
 }
 
 /// The image types a tool attaches for a model: the raster formats vision
@@ -418,7 +419,7 @@ impl McpServerLike for BlockToolsServer {
         ctx: &CallContext,
         _cancel: CancellationToken,
     ) -> McpResult<KernelToolResult> {
-        let tool_ctx = to_exec_context(ctx);
+        let tool_ctx = ctx.clone();
 
         let exec = match params.tool.as_str() {
             "block_create" => {
@@ -427,7 +428,7 @@ impl McpServerLike for BlockToolsServer {
                 let kind = self.parse_kind(&p.kind)?;
                 let content = p.content.unwrap_or_default();
                 let parent_id = p.parent_id.as_ref().map(|s| self.parse_block_id(s)).transpose()?;
-                let context_id = tool_ctx.context_id;
+                let context_id = tool_ctx.require_context()?;
 
                 if !self.documents.contains(context_id) {
                     return Err(McpError::Protocol(format!("no document for context {}", context_id.short())));
@@ -443,7 +444,7 @@ impl McpServerLike for BlockToolsServer {
                         &content,
                         Status::Done,
                         ContentType::Plain,
-                        Some(tool_ctx.actor_id),
+                        Some(tool_ctx.inv.actor_id),
                     )
                     .map_err(|e| McpError::Protocol(e.to_string()))?;
 
@@ -457,7 +458,7 @@ impl McpServerLike for BlockToolsServer {
             "block_append" => {
                 let p: BlockAppendParams = serde_json::from_value(params.arguments).map_err(McpError::InvalidParams)?;
                 let block_id = self.parse_block_id(&p.block_id)?;
-                let context_id = tool_ctx.context_id;
+                let context_id = tool_ctx.require_context()?;
 
                 if !self.documents.contains(context_id) {
                     return Err(McpError::Protocol(format!("no document for context {}", context_id.short())));
@@ -477,7 +478,7 @@ impl McpServerLike for BlockToolsServer {
                 };
 
                 self.documents
-                    .edit_text_as(context_id, &block_id, char_offset, &p.content, 0, Some(tool_ctx.actor_id))
+                    .edit_text_as(context_id, &block_id, char_offset, &p.content, 0, Some(tool_ctx.inv.actor_id))
                     .map_err(|e| McpError::Protocol(e.to_string()))?;
 
                 let version = self.documents.get(context_id).map(|c| c.version()).unwrap_or(0);
@@ -517,7 +518,7 @@ impl McpServerLike for BlockToolsServer {
                 // text written since the snapshot is never overwritten.
                 if working != original {
                     self.documents
-                        .replace_text_if_unchanged_as(context_id, &block_id, &original, &working, Some(tool_ctx.actor_id))
+                        .replace_text_if_unchanged_as(context_id, &block_id, &original, &working, Some(tool_ctx.inv.actor_id))
                         .map_err(|e| McpError::Protocol(e.to_string()))?;
                 }
 
@@ -539,7 +540,7 @@ impl McpServerLike for BlockToolsServer {
                         p.offset,
                         &insert,
                         p.delete_count,
-                        Some(tool_ctx.actor_id),
+                        Some(tool_ctx.inv.actor_id),
                     )
                     .map_err(|e| McpError::Protocol(e.to_string()))?;
 
@@ -797,7 +798,7 @@ impl McpServerLike for BlockToolsServer {
                 } else if p.all_documents {
                     self.documents.list_ids()
                 } else {
-                    vec![tool_ctx.context_id]
+                    vec![tool_ctx.require_context()?]
                 };
 
                 // A document that cannot be read is reported, never dropped
@@ -1058,7 +1059,7 @@ impl BlockToolsServer {
 
     fn append_block(
         &self,
-        ctx: &ExecContext,
+        ctx: &CallContext,
         role: Role,
         content: &str,
         content_type: ContentType,
@@ -1140,11 +1141,11 @@ mod tests {
         let store = shared_block_store_with_db(db.clone(), ws_id, creator);
 
         let mut ctx = CallContext::test();
-        ctx.principal_id = creator;
+        ctx.inv.principal_id = creator;
         {
             let g = db.lock();
             g.insert_document(&DocumentRow {
-                document_id: ctx.context_id,
+                document_id: ctx.inv.context_id.unwrap(),
                 workspace_id: ws_id,
                 doc_kind: DocumentKind::File,
                 language: None,
@@ -1155,7 +1156,7 @@ mod tests {
             .unwrap();
         }
         store
-            .create_document(ctx.context_id, DocumentKind::File, None)
+            .create_document(ctx.inv.context_id.unwrap(), DocumentKind::File, None)
             .unwrap();
 
         let tmp = tempfile::tempdir().unwrap();
@@ -1217,7 +1218,7 @@ mod tests {
     #[tokio::test]
     async fn generic_tools_cannot_reach_compose_drafts() {
         let (broker, ctx, _db, store) = setup().await;
-        let draft = store.edit_draft(ctx.context_id, ctx.principal_id, 0, "unfinished-secret", 0).unwrap();
+        let draft = store.edit_draft(ctx.inv.context_id.unwrap(), ctx.inv.principal_id, 0, "unfinished-secret", 0).unwrap();
         for (tool, args) in [
             ("block_read", serde_json::json!({"block_id": draft.to_key()})),
             ("block_status", serde_json::json!({"block_id": draft.to_key(), "status": "done"})),
@@ -1234,8 +1235,8 @@ mod tests {
             assert!(!text_of(&result).contains("unfinished-secret"), "{tool}: {result:?}");
             assert!(!text_of(&result).contains(&draft.to_key()), "{tool}: {result:?}");
         }
-        assert_eq!(store.draft_block(ctx.context_id, ctx.principal_id).unwrap().unwrap().content, "unfinished-secret");
-        store.submit_draft(ctx.context_id, ctx.principal_id, None).unwrap();
+        assert_eq!(store.draft_block(ctx.inv.context_id.unwrap(), ctx.inv.principal_id).unwrap().unwrap().content, "unfinished-secret");
+        store.submit_draft(ctx.inv.context_id.unwrap(), ctx.inv.principal_id, None).unwrap();
         let result = call_res(&broker, &ctx, "block_status", serde_json::json!({
             "block_id": draft.to_key(), "status": "draft"
         })).await;
@@ -1276,8 +1277,8 @@ mod tests {
         let visible = {
             let mut binding = crate::mcp::ContextToolBinding::new();
             binding.allow(InstanceId::new(BlockToolsServer::INSTANCE));
-            broker.set_binding(ctx.context_id, binding).await.unwrap();
-            broker.list_visible_tools(ctx.context_id, &ctx).await.unwrap()
+            broker.set_binding(ctx.inv.context_id.unwrap(), binding).await.unwrap();
+            broker.list_visible_tools(ctx.inv.context_id.unwrap(), &ctx).await.unwrap()
         };
         let names: Vec<_> = visible.iter().map(|(n, _)| n.as_str()).collect();
         for expected in [
@@ -1321,7 +1322,7 @@ mod tests {
         // Verify creation was persisted (journal_op writes to oplog)
         {
             let db_guard = db.lock();
-            let entries = db_guard.load_oplog_since(ctx.context_id, 0).unwrap();
+            let entries = db_guard.load_oplog_since(ctx.inv.context_id.unwrap(), 0).unwrap();
             assert!(
                 !entries.is_empty(),
                 "block_create should journal ops to the oplog"
@@ -1344,11 +1345,11 @@ mod tests {
         assert!(!append_res.is_error, "append failed: {}", text_of(&append_res));
 
         // In-memory store has the append
-        assert_eq!(store.get_content(ctx.context_id).unwrap(), "hello world");
+        assert_eq!(store.get_content(ctx.inv.context_id.unwrap()).unwrap(), "hello world");
 
         // append should journal each op, so the oplog should have more entries.
         let db_guard = db.lock();
-        let entries = db_guard.load_oplog_since(ctx.context_id, 0).unwrap();
+        let entries = db_guard.load_oplog_since(ctx.inv.context_id.unwrap(), 0).unwrap();
         assert!(
             entries.len() >= 2,
             "block_append should journal ops to the oplog, got {} entries",
@@ -1382,13 +1383,13 @@ mod tests {
     #[tokio::test]
     async fn img_block_from_path_refuses_bytes_that_are_not_the_named_image_type() {
         let (broker, ctx, _db, store) = setup().await;
-        let before = store.block_snapshots(ctx.context_id).unwrap().len();
+        let before = store.block_snapshots(ctx.inv.context_id.unwrap()).unwrap().len();
 
         for path in ["/images/fake.png", "/images/notes.txt"] {
             let result = call(&broker, &ctx, "img_block_from_path", serde_json::json!({ "path": path })).await;
             assert!(result.is_error, "{path} must be refused: {}", text_of(&result));
         }
-        assert_eq!(store.block_snapshots(ctx.context_id).unwrap().len(), before, "a refused import appends no block");
+        assert_eq!(store.block_snapshots(ctx.inv.context_id.unwrap()).unwrap().len(), before, "a refused import appends no block");
     }
 
     #[tokio::test]
@@ -1406,7 +1407,7 @@ mod tests {
         assert!(!result.is_error, "mounted image failed: {}", text_of(&result));
         let response: serde_json::Value = serde_json::from_str(&text_of(&result)).unwrap();
         let block = kaijutsu_types::BlockId::from_key(response["block_id"].as_str().unwrap()).unwrap();
-        let snapshot = store.get_block_snapshot(ctx.context_id, &block).unwrap().unwrap();
+        let snapshot = store.get_block_snapshot(ctx.inv.context_id.unwrap(), &block).unwrap().unwrap();
         assert_eq!(snapshot.role, Role::Asset);
         assert_eq!(snapshot.content_type, ContentType::Media);
         assert_eq!(
@@ -1423,7 +1424,7 @@ mod tests {
         // Create a block first
         let block_id = store
             .insert_block(
-                ctx.context_id,
+                ctx.inv.context_id.unwrap(),
                 None,
                 None,
                 Role::User,
@@ -1447,7 +1448,7 @@ mod tests {
         assert!(!res.is_error, "append failed: {}", text_of(&res));
 
         // Verify content
-        let content = store.get_content(ctx.context_id).unwrap();
+        let content = store.get_content(ctx.inv.context_id.unwrap()).unwrap();
         assert_eq!(content, "hello world");
     }
 
@@ -1457,7 +1458,7 @@ mod tests {
 
         let block_id = store
             .insert_block(
-                ctx.context_id,
+                ctx.inv.context_id.unwrap(),
                 None,
                 None,
                 Role::User,
@@ -1481,7 +1482,7 @@ mod tests {
         assert!(!res.is_error, "edit insert failed: {}", text_of(&res));
 
         // Verify content
-        let entry = store.get(ctx.context_id).unwrap();
+        let entry = store.get(ctx.inv.context_id.unwrap()).unwrap();
         let snapshot = entry.doc.get_block_snapshot(&block_id).unwrap();
         assert_eq!(snapshot.content, "line1\nline2\nline3\n");
     }
@@ -1492,7 +1493,7 @@ mod tests {
 
         let block_id = store
             .insert_block(
-                ctx.context_id,
+                ctx.inv.context_id.unwrap(),
                 None,
                 None,
                 Role::User,
@@ -1537,7 +1538,7 @@ mod tests {
 
         let block_id = store
             .insert_block(
-                ctx.context_id,
+                ctx.inv.context_id.unwrap(),
                 None,
                 None,
                 Role::User,
@@ -1590,7 +1591,7 @@ mod tests {
 
         let block_id = store
             .insert_block(
-                ctx.context_id,
+                ctx.inv.context_id.unwrap(),
                 None,
                 None,
                 Role::User,
@@ -1626,7 +1627,7 @@ mod tests {
     async fn block_search_with_no_matches_succeeds_with_an_empty_list() {
         let (broker, ctx, _db, store) = setup().await;
         let block_id = store
-            .insert_block(ctx.context_id, None, None, Role::User, BlockKind::Text, "apple\n", Status::Done, ContentType::Plain)
+            .insert_block(ctx.inv.context_id.unwrap(), None, None, Role::User, BlockKind::Text, "apple\n", Status::Done, ContentType::Plain)
             .unwrap();
 
         let res = call(&broker, &ctx, "block_search",
@@ -1645,7 +1646,7 @@ mod tests {
     async fn block_search_char_offsets_are_block_relative_not_line_relative() {
         let (broker, ctx, _db, store) = setup().await;
         let block_id = store
-            .insert_block(ctx.context_id, None, None, Role::User, BlockKind::Text, "one\ntwo\nthree\n", Status::Done, ContentType::Plain)
+            .insert_block(ctx.inv.context_id.unwrap(), None, None, Role::User, BlockKind::Text, "one\ntwo\nthree\n", Status::Done, ContentType::Plain)
             .unwrap();
 
         let res = call(&broker, &ctx, "block_search",
@@ -1711,7 +1712,7 @@ mod tests {
         let long = "The first sentence carries the point. ".repeat(6);
         let block_id = store
             .insert_block(
-                ctx.context_id,
+                ctx.inv.context_id.unwrap(),
                 None,
                 None,
                 Role::Model,
@@ -1722,7 +1723,7 @@ mod tests {
             )
             .unwrap();
         store
-            .set_summary(ctx.context_id, &block_id, "The first sentence carries the point.".into())
+            .set_summary(ctx.inv.context_id.unwrap(), &block_id, "The first sentence carries the point.".into())
             .unwrap();
 
         let res = call(
@@ -1752,7 +1753,7 @@ mod tests {
 
         store
             .insert_block(
-                ctx.context_id,
+                ctx.inv.context_id.unwrap(),
                 None,
                 None,
                 Role::User,
@@ -1787,7 +1788,7 @@ mod tests {
         let (broker, ctx, _db, store) = setup().await;
         store
             .insert_block(
-                ctx.context_id,
+                ctx.inv.context_id.unwrap(),
                 None,
                 None,
                 Role::Model,
@@ -1849,7 +1850,7 @@ mod tests {
             &broker,
             &ctx,
             "kernel_search",
-            serde_json::json!({"query": "findme", "document_id": ctx.context_id.to_hex()}),
+            serde_json::json!({"query": "findme", "document_id": ctx.inv.context_id.unwrap().to_hex()}),
         )
         .await;
         let response: serde_json::Value = serde_json::from_str(&text_of(&res)).unwrap();
@@ -1873,7 +1874,7 @@ mod tests {
         // A context with no document at all — the default branch searches
         // `tool_ctx.context_id`, and reading it fails.
         let mut empty = ctx.clone();
-        empty.context_id = ContextId::new();
+        empty.inv.context_id = Some(ContextId::new());
 
         let res = call(&broker, &empty, "kernel_search", serde_json::json!({"query": "findme"})).await;
         let response: serde_json::Value = serde_json::from_str(&text_of(&res)).unwrap();
@@ -1888,7 +1889,7 @@ mod tests {
         );
         assert_eq!(
             response["unreadable"][0],
-            empty.context_id.to_hex(),
+            empty.inv.context_id.unwrap().to_hex(),
             "the report names which document"
         );
     }
@@ -1929,7 +1930,7 @@ mod tests {
         let (broker, ctx, _db, store) = setup().await;
         store
             .insert_block(
-                ctx.context_id,
+                ctx.inv.context_id.unwrap(),
                 None,
                 None,
                 Role::Model,
@@ -1975,7 +1976,7 @@ mod tests {
 
         let block_id = store
             .insert_block(
-                ctx.context_id,
+                ctx.inv.context_id.unwrap(),
                 None,
                 None,
                 Role::Model,
@@ -1999,7 +2000,7 @@ mod tests {
         assert!(!res.is_error, "status update failed: {}", text_of(&res));
 
         // Verify status
-        let entry = store.get(ctx.context_id).unwrap();
+        let entry = store.get(ctx.inv.context_id.unwrap()).unwrap();
         let snapshot = entry.doc.get_block_snapshot(&block_id).unwrap();
         assert_eq!(snapshot.status, Status::Running);
     }
@@ -2016,7 +2017,7 @@ mod tests {
 
         store
             .insert_block(
-                ctx.context_id,
+                ctx.inv.context_id.unwrap(),
                 None,
                 None,
                 Role::User,
@@ -2028,7 +2029,7 @@ mod tests {
             .unwrap();
         store
             .insert_block(
-                ctx.context_id,
+                ctx.inv.context_id.unwrap(),
                 None,
                 None,
                 Role::Model,
@@ -2093,7 +2094,7 @@ mod tests {
             "kernel_search",
             serde_json::json!({
                 "query": "hello",
-                "document_id": ctx.context_id.to_hex(),
+                "document_id": ctx.inv.context_id.unwrap().to_hex(),
             }),
         )
         .await;
@@ -2143,7 +2144,7 @@ mod tests {
         let (broker, ctx, _db, store) = setup().await;
         let block_id = store
             .insert_block(
-                ctx.context_id,
+                ctx.inv.context_id.unwrap(),
                 None,
                 None,
                 Role::User,
@@ -2178,7 +2179,7 @@ mod tests {
 
         // Verify no operations were applied — content unchanged
         {
-            let entry = store.get(ctx.context_id).unwrap();
+            let entry = store.get(ctx.inv.context_id.unwrap()).unwrap();
             let snapshot = entry.doc.get_block_snapshot(&block_id).unwrap();
             assert_eq!(
                 snapshot.content, "aaa\nbbb\nccc\n",
@@ -2206,7 +2207,7 @@ mod tests {
             text_of(&res2)
         );
 
-        let entry = store.get(ctx.context_id).unwrap();
+        let entry = store.get(ctx.inv.context_id.unwrap()).unwrap();
         let snapshot = entry.doc.get_block_snapshot(&block_id).unwrap();
         assert!(
             snapshot.content.contains("AAA"),
@@ -2231,7 +2232,7 @@ mod tests {
         let (broker, ctx, _db, store) = setup().await;
         let block_id = store
             .insert_block(
-                ctx.context_id,
+                ctx.inv.context_id.unwrap(),
                 None,
                 None,
                 Role::User,
@@ -2242,7 +2243,7 @@ mod tests {
             )
             .unwrap();
 
-        let version_before = store.get(ctx.context_id).unwrap().version();
+        let version_before = store.get(ctx.inv.context_id.unwrap()).unwrap().version();
 
         // Op 0 deletes line 0, leaving one line ("bbb\n"). Op 1 then
         // addresses start_line=1/end_line=2 as if two lines still existed —
@@ -2268,7 +2269,7 @@ mod tests {
             "op 1's out-of-range line must fail the whole batch"
         );
 
-        let entry = store.get(ctx.context_id).unwrap();
+        let entry = store.get(ctx.inv.context_id.unwrap()).unwrap();
         let snapshot = entry.doc.get_block_snapshot(&block_id).unwrap();
         assert_eq!(
             snapshot.content, "aaa\nbbb\n",
@@ -2297,7 +2298,7 @@ mod tests {
         assert!(!res.is_error);
 
         // Verify the block exists with ContentType::Svg
-        let doc = store.get(ctx.context_id).unwrap();
+        let doc = store.get(ctx.inv.context_id.unwrap()).unwrap();
         let ordered = doc.doc.blocks_ordered();
         let last = ordered.last().unwrap();
         assert_eq!(last.content_type, ContentType::Svg);
@@ -2321,7 +2322,7 @@ mod tests {
         assert!(!res1.is_error, "expected success, got: {}", text_of(&res1));
 
         {
-            let doc = store.get(ctx.context_id).unwrap();
+            let doc = store.get(ctx.inv.context_id.unwrap()).unwrap();
             let ordered = doc.doc.blocks_ordered();
             let last = ordered.last().unwrap();
             assert_eq!(last.content_type, ContentType::Abc);
@@ -2362,7 +2363,7 @@ mod tests {
         assert!(!res1.is_error, "expected success, got: {}", text_of(&res1));
 
         {
-            let doc = store.get(ctx.context_id).unwrap();
+            let doc = store.get(ctx.inv.context_id.unwrap()).unwrap();
             let ordered = doc.doc.blocks_ordered();
             let last = ordered.last().unwrap();
             assert_eq!(last.content_type, ContentType::Diff);
@@ -2388,7 +2389,7 @@ mod tests {
         );
 
         // …and nothing was appended by the failed call.
-        let doc = store.get(ctx.context_id).unwrap();
+        let doc = store.get(ctx.inv.context_id.unwrap()).unwrap();
         let ordered = doc.doc.blocks_ordered();
         assert_eq!(
             ordered
@@ -2425,7 +2426,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cas = Arc::new(FileStore::at_path(tmp.path().join("cas")));
         let hash = cas.store(b"just plain text, not an image", "text/plain").unwrap();
-        let before = store.block_snapshots(ctx.context_id).unwrap().len();
+        let before = store.block_snapshots(ctx.inv.context_id.unwrap()).unwrap().len();
 
         let server = BlockToolsServer::new(store.clone(), cas, Arc::new(MountTable::new()));
         let result = server
@@ -2445,7 +2446,7 @@ mod tests {
         let msg = text_of(&result);
         assert!(msg.contains("text/plain"), "must name what it found: {msg}");
         assert_eq!(
-            store.block_snapshots(ctx.context_id).unwrap().len(),
+            store.block_snapshots(ctx.inv.context_id.unwrap()).unwrap().len(),
             before,
             "a refused import appends no block"
         );
@@ -2530,7 +2531,7 @@ mod tests {
         assert!(!result.is_error, "a real image object must be accepted: {}", text_of(&result));
         let response: serde_json::Value = serde_json::from_str(&text_of(&result)).unwrap();
         let block = kaijutsu_types::BlockId::from_key(response["block_id"].as_str().unwrap()).unwrap();
-        let snapshot = store.get_block_snapshot(ctx.context_id, &block).unwrap().unwrap();
+        let snapshot = store.get_block_snapshot(ctx.inv.context_id.unwrap(), &block).unwrap().unwrap();
         assert_eq!(snapshot.content_type, ContentType::Media);
         assert_eq!(snapshot.content, hash.to_string());
     }
@@ -2550,7 +2551,7 @@ mod tests {
     ) -> kaijutsu_types::BlockId {
         store
             .insert_block(
-                ctx.context_id,
+                ctx.inv.context_id.unwrap(),
                 None,
                 None,
                 Role::User,
@@ -2568,7 +2569,7 @@ mod tests {
         id: &kaijutsu_types::BlockId,
     ) -> String {
         store
-            .get(ctx.context_id)
+            .get(ctx.inv.context_id.unwrap())
             .unwrap()
             .doc
             .get_block_snapshot(id)

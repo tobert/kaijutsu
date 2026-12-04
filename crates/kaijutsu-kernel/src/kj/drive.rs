@@ -668,9 +668,9 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         let call = seen.lock()[0].clone();
-        assert_eq!(call.principal_id, banto, "the driving performer is the driven turn's requester");
-        assert_eq!(call.actor_id, coder, "the lane's performer performs its turn");
-        assert_eq!(call.reviewer_id, Some(judge), "the lane's own reviewer reviews it");
+        assert_eq!(call.inv.principal_id, banto, "the driving performer is the driven turn's requester");
+        assert_eq!(call.inv.actor_id, coder, "the lane's performer performs its turn");
+        assert_eq!(call.inv.reviewer_id, Some(judge), "the lane's own reviewer reviews it");
     }
 
     #[tokio::test]

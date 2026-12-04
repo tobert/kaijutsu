@@ -17,14 +17,14 @@ use crate::file_tools::{
     vfs_walker::VfsWalkerAdapter,
 };
 use crate::vfs::{MountTable, VfsOps};
-use crate::execution::{ExecContext, ExecResult};
+use crate::execution::ExecResult;
 
 use super::super::context::CallContext;
 use super::super::error::{McpError, McpResult};
 use super::super::schema::tool_input_schema;
 use super::super::server_like::{McpServerLike, ServerNotification};
 use super::super::types::{InstanceId, KernelCallParams, KernelTool, KernelToolResult};
-use super::adapter::{from_exec_result, to_exec_context};
+use super::adapter::from_exec_result;
 
 // ── Typed Params (schemars-derived) ────────────────────────────────────────
 
@@ -185,7 +185,7 @@ impl McpServerLike for FileToolsServer {
         ctx: &CallContext,
         _cancel: CancellationToken,
     ) -> McpResult<KernelToolResult> {
-        let tool_ctx = to_exec_context(ctx);
+        let tool_ctx = ctx.clone();
 
         // Every arm below resolves a path against `tool_ctx.cwd` — even the
         // ones with an optional `path` param fall back to it. A `None` cwd
@@ -255,7 +255,7 @@ impl McpServerLike for FileToolsServer {
                 {
                     denied
                 } else {
-                    self.write_file(path, p.content, tool_ctx.actor_id).await
+                    self.write_file(path, p.content, tool_ctx.inv.actor_id).await
                 }
             }
             "glob" => {
@@ -346,7 +346,8 @@ impl McpServerLike for FileToolsServer {
 impl FileToolsServer {
     /// Store the image in CAS and append it to the calling context's log as an
     /// Asset block; hydration places it after this call's result.
-    async fn view_image(&self, path: &str, tool_ctx: &ExecContext) -> McpResult<ExecResult> {
+    async fn view_image(&self, path: &str, tool_ctx: &CallContext) -> McpResult<ExecResult> {
+        let context = tool_ctx.require_context()?;
         let mime = crate::kj::cas::mime_from_extension(path);
         if !super::block::ATTACHABLE_IMAGE_TYPES.contains(&mime) {
             return Ok(ExecResult::failure(
@@ -368,7 +369,7 @@ impl FileToolsServer {
             Ok(d) => d,
             Err(e) => return Ok(ExecResult::failure(1, format!("{path}: {e}"))),
         };
-        if let Err(e) = self.images.attach(tool_ctx.context_id, tool_ctx.actor_id, mime, &data) {
+        if let Err(e) = self.images.attach(context, tool_ctx.inv.actor_id, mime, &data) {
             return Ok(ExecResult::failure(1, format!("{path}: {e}")));
         }
         Ok(ExecResult::success(format!(
@@ -449,7 +450,7 @@ impl FileToolsServer {
         }
     }
 
-    async fn apply_edit_plan(&self, p: EditParams, path: String, tool_ctx: &ExecContext) -> ExecResult {
+    async fn apply_edit_plan(&self, p: EditParams, path: String, tool_ctx: &CallContext) -> ExecResult {
         match (&p.anchor, &p.old_string) {
             (Some(_), Some(_)) => {
                 return ExecResult::failure(
@@ -548,7 +549,7 @@ impl FileToolsServer {
         // the text it was planned from, so a file another writer changed
         // since then is refused rather than edited at the wrong place.
         if let Err(e) = self.cache.block_store().replace_text_if_unchanged_as(
-            ctx_id, &block_id, &content, &plan.expected, Some(tool_ctx.actor_id),
+            ctx_id, &block_id, &content, &plan.expected, Some(tool_ctx.inv.actor_id),
         ) {
             return ExecResult::failure(1, format!("{}: {}", path, e));
         }
@@ -560,7 +561,7 @@ impl FileToolsServer {
             );
         }
         if let Err(e) = self.cache.flush_one(&path).await {
-            let rollback = self.roll_back_failed_flush(&path, before, &plan.expected, tool_ctx.actor_id);
+            let rollback = self.roll_back_failed_flush(&path, before, &plan.expected, tool_ctx.inv.actor_id);
             return ExecResult::failure(
                 1,
                 format!("failed to write the edit to {}: {}. {}", path, e, rollback),
@@ -918,7 +919,7 @@ fn extract_context(content: &str, pos: usize, match_len: usize) -> String {
 /// Refuse a filesystem tool call whose context has no working directory.
 ///
 /// `call_tool` checks this before any tool-specific logic, for every arm in
-/// the match below — the whole reason `ExecContext::cwd` (and
+/// the match below — the whole reason `CallContext::cwd` (and
 /// `CallContext::cwd` beneath it) is `Option<PathBuf>` rather than a bare
 /// path is to make a missing cwd unrepresentable as `/` and reject it
 /// structurally instead of relying on each tool author to remember a guard.
@@ -2214,7 +2215,7 @@ mod tests {
     ) -> (Arc<Broker>, CallContext, crate::block_store::SharedBlockStore) {
         let blocks = shared_block_store(PrincipalId::system());
         let ctx = default_ctx();
-        blocks.create_document(ctx.context_id, DocumentKind::File, None).unwrap();
+        blocks.create_document(ctx.inv.context_id.unwrap(), DocumentKind::File, None).unwrap();
         let vfs = Arc::new(MountTable::new());
         vfs.mount("/tmp", MemoryBackend::new()).await;
         vfs.write_all(std::path::Path::new(path), bytes).await.unwrap();
@@ -2238,7 +2239,7 @@ mod tests {
         let (broker, ctx, blocks) = broker_with_image("/tmp/pixel.png", TEST_PNG).await;
         let result = call_with_ctx(&broker, "view_image", serde_json::json!({ "path": "pixel.png" }), &ctx).await;
         assert!(!result.is_error, "{}", text_of(&result));
-        let snaps = blocks.block_snapshots(ctx.context_id).unwrap();
+        let snaps = blocks.block_snapshots(ctx.inv.context_id.unwrap()).unwrap();
         let image = snaps.iter().find(|b| b.role == Role::Asset).expect("an Asset block");
         assert_eq!(image.content_type, ContentType::Media);
         assert_eq!(image.content, kaijutsu_cas::ContentHash::from_data(TEST_PNG).to_string());
@@ -2249,7 +2250,7 @@ mod tests {
         let (broker, ctx, blocks) = broker_with_image("/tmp/fake.png", b"plain text pretending").await;
         let result = call_with_ctx(&broker, "view_image", serde_json::json!({ "path": "fake.png" }), &ctx).await;
         assert!(result.is_error, "{}", text_of(&result));
-        assert!(blocks.block_snapshots(ctx.context_id).unwrap().iter().all(|b| b.role != Role::Asset));
+        assert!(blocks.block_snapshots(ctx.inv.context_id.unwrap()).unwrap().iter().all(|b| b.role != Role::Asset));
     }
 
     #[tokio::test]
@@ -2268,7 +2269,7 @@ mod tests {
         let result = call_with_ctx(&broker, "view_image", serde_json::json!({ "path": "big.png" }), &ctx).await;
         assert!(result.is_error);
         assert!(text_of(&result).contains("limit"), "{}", text_of(&result));
-        assert!(blocks.block_snapshots(ctx.context_id).unwrap().iter().all(|b| b.role != Role::Asset));
+        assert!(blocks.block_snapshots(ctx.inv.context_id.unwrap()).unwrap().iter().all(|b| b.role != Role::Asset));
     }
 
     #[tokio::test]

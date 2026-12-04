@@ -7,7 +7,8 @@ use parking_lot::Mutex;
 use std::sync::Arc;
 
 use crate::kernel_db::{KernelDb, KernelDbError};
-use crate::execution::{ExecContext, ExecResult};
+use crate::execution::ExecResult;
+use crate::mcp::CallContext;
 
 /// Shared workspace permission checker for file tool engines.
 #[derive(Clone)]
@@ -29,9 +30,12 @@ impl WorkspaceGuard {
 
     /// Check if a read operation is allowed on this path for the caller's context.
     /// Returns Ok(()) if allowed, or an ExecResult::failure if denied.
-    pub fn check_read(&self, ctx: &ExecContext, path: &str) -> Result<(), ExecResult> {
+    pub fn check_read(&self, ctx: &CallContext, path: &str) -> Result<(), ExecResult> {
+        let Some(context) = ctx.inv.context_id else {
+            return Err(ExecResult::failure(1, "workspace: this call was made for no context"));
+        };
         let db = self.db.lock();
-        match db.check_workspace_path(ctx.context_id, path) {
+        match db.check_workspace_path(context, path) {
             Ok(None) => Ok(()),    // unbound context — no restriction
             Ok(Some(_)) => Ok(()), // in scope (ro or rw both allow reads)
             Err(KernelDbError::Validation(msg)) => {
@@ -44,9 +48,12 @@ impl WorkspaceGuard {
 
     /// Check if a write operation is allowed on this path for the caller's context.
     /// Returns Ok(()) if allowed, or an ExecResult::failure if denied.
-    pub fn check_write(&self, ctx: &ExecContext, path: &str) -> Result<(), ExecResult> {
+    pub fn check_write(&self, ctx: &CallContext, path: &str) -> Result<(), ExecResult> {
+        let Some(context) = ctx.inv.context_id else {
+            return Err(ExecResult::failure(1, "workspace: this call was made for no context"));
+        };
         let db = self.db.lock();
-        match db.check_workspace_path(ctx.context_id, path) {
+        match db.check_workspace_path(context, path) {
             Ok(None) => Ok(()),        // unbound context — no restriction
             Ok(Some(false)) => Ok(()), // in scope, read-write
             Ok(Some(true)) => Err(ExecResult::failure(
@@ -75,7 +82,7 @@ mod tests {
         let db = KernelDb::temporary().unwrap();
         db.conn_for_ledger().execute_batch("ALTER TABLE contexts RENAME TO contexts_gone").unwrap();
         let guard = WorkspaceGuard::new(Arc::new(Mutex::new(db)));
-        let ctx = ExecContext::new(PrincipalId::new(), ContextId::new(), "/", SessionId::new(), KernelId::new());
+        let ctx = crate::mcp::CallContext::new(PrincipalId::new(), ContextId::new(), SessionId::new(), KernelId::new()).with_cwd("/");
 
         let write = guard.check_write(&ctx, "/home/user/.bashrc").expect_err("a fault must refuse the write");
         assert!(write.stderr.contains("workspace check failed"), "{}", write.stderr);

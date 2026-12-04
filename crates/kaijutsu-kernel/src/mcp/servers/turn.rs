@@ -147,10 +147,12 @@ impl McpServerLike for BuiltinTurnServer {
     }
 
     async fn list_tools(&self, ctx: &CallContext) -> McpResult<Vec<KernelTool>> {
+        // A listing made for no context describes `done` for an unknown reader.
+        let reader = ctx.inv.context_id.map_or(Reader::Unknown, |context| self.reader(context));
         let mut tools = vec![KernelTool {
             instance: self.instance_id.clone(),
             name: crate::runtime::llm_stream::DONE_TOOL.to_string(),
-            description: Some(Self::done_description(self.reader(ctx.context_id))),
+            description: Some(Self::done_description(reader)),
             input_schema: tool_input_schema::<DoneParams>(),
         }];
         if crate::runtime::llm_stream::INSTRUCTION_FORM == crate::runtime::llm_stream::InstructionForm::SystemMessagesTool {
@@ -273,7 +275,7 @@ mod tests {
             let server = &server;
             async move {
                 let mut ctx = CallContext::test();
-                ctx.context_id = context;
+                ctx.inv.context_id = Some(context);
                 done_description(&server.list_tools(&ctx).await.unwrap())
             }
         };

@@ -117,6 +117,7 @@ impl McpServerLike for ShellOperationsServer {
     }
 
     async fn call_tool(&self, params: KernelCallParams, ctx: &CallContext, _cancel: CancellationToken) -> McpResult<KernelToolResult> {
+        let context = ctx.require_context()?;
         let broker = self.broker.upgrade().ok_or_else(|| McpError::Protocol("shell operation broker unavailable".into()))?;
         let dispatcher = broker.kj_dispatcher().await
             .ok_or_else(|| McpError::Protocol("shell operation dispatcher unavailable".into()))?;
@@ -124,7 +125,7 @@ impl McpServerLike for ShellOperationsServer {
         match params.tool.as_str() {
             Self::TOOL_LIST => {
                 let _: ListOperationsParams = serde_json::from_value(params.arguments).map_err(McpError::InvalidParams)?;
-                let entries = registry.list_for_context(ctx.context_id).map_err(McpError::Protocol)?;
+                let entries = registry.list_for_context(context).map_err(McpError::Protocol)?;
                 Ok(json_result(serde_json::json!(entries.into_iter().map(|entry| {
                     serde_json::json!({
                         "receipt": entry.receipt, "source": entry.source,
@@ -137,9 +138,9 @@ impl McpServerLike for ShellOperationsServer {
             }
             Self::TOOL_READ => {
                 let p: ReadOperationParams = serde_json::from_value(params.arguments).map_err(McpError::InvalidParams)?;
-                let entry = registry.get(&p.id, ctx.context_id).map_err(McpError::Protocol)?
+                let entry = registry.get(&p.id, context).map_err(McpError::Protocol)?
                     .ok_or_else(|| McpError::Protocol(no_such_operation_message(registry, &p.id)))?;
-                let block = dispatcher.block_store().get_block_snapshot(ctx.context_id, &entry.receipt.output_block_id)
+                let block = dispatcher.block_store().get_block_snapshot(context, &entry.receipt.output_block_id)
                     .map_err(|e| McpError::Protocol(e.to_string()))?
                     .ok_or_else(|| McpError::Protocol("shell operation output block is missing".into()))?;
                 let stdout = entry.envelope.as_ref().map_or(block.content.as_str(), |e| e.stdout.as_str());
@@ -159,10 +160,10 @@ impl McpServerLike for ShellOperationsServer {
             }
             Self::TOOL_KILL => {
                 let p: CancelOperationParams = serde_json::from_value(params.arguments).map_err(McpError::InvalidParams)?;
-                if !broker.binding(&ctx.context_id).await.is_some_and(|b| b.allows(&crate::mcp::Capability::Facade("shell".into()))) {
+                if !broker.binding(&context).await.is_some_and(|b| b.allows(&crate::mcp::Capability::Facade("shell".into()))) {
                     return Err(McpError::Protocol("cancel_shell_operation requires facade:shell".into()));
                 }
-                let cancelled = registry.cancel(&p.id, ctx.context_id).await.map_err(McpError::Protocol)?;
+                let cancelled = registry.cancel(&p.id, context).await.map_err(McpError::Protocol)?;
                 Ok(json_result(serde_json::json!({"operation_id": p.id, "cancellation_requested": cancelled})))
             }
             _ => Err(McpError::ToolNotFound { instance: self.instance_id.clone(), tool: params.tool }),

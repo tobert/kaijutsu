@@ -16,7 +16,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use kaijutsu_kernel::block_store::{DocumentKind, SharedBlockStore, shared_block_store_with_db};
-use kaijutsu_kernel::execution::ExecContext;
 use kaijutsu_kernel::kernel_db::{ContextRow, DocumentRow, KernelDb};
 use kaijutsu_kernel::llm::hydrate_from_blocks;
 use kaijutsu_kernel::mcp::{
@@ -35,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 struct Fixture {
     kernel: Arc<Kernel>,
     ctx_id: ContextId,
-    exec_ctx: ExecContext,
+    exec_ctx: CallContext,
     store: SharedBlockStore,
     _tmp: tempfile::TempDir,
 }
@@ -123,13 +122,7 @@ async fn setup() -> Fixture {
         )
         .await.unwrap();
 
-    let exec_ctx = ExecContext::new(
-        creator,
-        ctx_id,
-        "/",
-        SessionId::new(),
-        KernelId::new(),
-    );
+    let exec_ctx = kaijutsu_kernel::mcp::CallContext::new(creator, ctx_id, SessionId::new(), KernelId::new()).with_cwd("/");
 
     Fixture {
         kernel,
@@ -189,7 +182,7 @@ async fn list_visible_tools_surfaces_expected_names() {
     // shim — it seeds the binding with every registered instance.
     let defs = fx
         .kernel
-        .list_tool_defs_via_broker(fx.ctx_id, fx.exec_ctx.principal_id)
+        .list_tool_defs_via_broker(fx.ctx_id, fx.exec_ctx.inv.principal_id)
         .await
         .unwrap();
     let names: Vec<&str> = defs.iter().map(|(n, _, _)| n.as_str()).collect();
@@ -213,7 +206,7 @@ async fn tool_search_returns_scored_matches() {
     // is visible.
     let _ = fx
         .kernel
-        .list_tool_defs_via_broker(fx.ctx_id, fx.exec_ctx.principal_id)
+        .list_tool_defs_via_broker(fx.ctx_id, fx.exec_ctx.inv.principal_id)
         .await
         .unwrap();
 
@@ -264,7 +257,7 @@ async fn tool_granular_binding_hides_ungranted_sibling_tools() {
     fx.kernel.broker().set_binding(fx.ctx_id, binding).await.unwrap();
 
     let call_ctx = CallContext::new(
-        fx.exec_ctx.principal_id,
+        fx.exec_ctx.inv.principal_id,
         fx.ctx_id,
         SessionId::new(),
         KernelId::new(),
@@ -305,7 +298,7 @@ async fn call_tool_refuses_ungranted_tool_directly() {
     fx.kernel.broker().set_binding(fx.ctx_id, binding).await.unwrap();
 
     let call_ctx = CallContext::new(
-        fx.exec_ctx.principal_id,
+        fx.exec_ctx.inv.principal_id,
         fx.ctx_id,
         SessionId::new(),
         KernelId::new(),
@@ -380,8 +373,8 @@ async fn kj_binding_allow_narrows_and_enforces_end_to_end() {
     // the rc lifecycle that assigns loadouts.
     let caller = KjCaller {
         privileged: true,
-        ..KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(fx.exec_ctx.principal_id, Some(fx.ctx_id), SessionId::new())
-            .with_actor(fx.exec_ctx.actor_id, fx.exec_ctx.reviewer_id))
+        ..KjCaller::new(kaijutsu_kernel::invocation::Invocation::new(fx.exec_ctx.inv.principal_id, Some(fx.ctx_id), SessionId::new())
+            .with_actor(fx.exec_ctx.inv.actor_id, fx.exec_ctx.inv.reviewer_id))
     };
 
     let argv: Vec<String> = ["binding", "allow", "builtin.file:read"]
@@ -406,7 +399,7 @@ async fn kj_binding_allow_narrows_and_enforces_end_to_end() {
 
     // And it is enforced: write is refused, read passes the gate.
     let call_ctx = CallContext::new(
-        fx.exec_ctx.principal_id,
+        fx.exec_ctx.inv.principal_id,
         fx.ctx_id,
         SessionId::new(),
         KernelId::new(),
@@ -475,7 +468,7 @@ async fn no_first_touch_seeding_under_deny_by_default() {
     let unbound = ContextId::new();
     let defs = fx
         .kernel
-        .list_tool_defs_via_broker(unbound, fx.exec_ctx.principal_id)
+        .list_tool_defs_via_broker(unbound, fx.exec_ctx.inv.principal_id)
         .await
         .unwrap();
     assert!(defs.is_empty(), "unbound context must see no tools");
@@ -498,7 +491,7 @@ async fn empty_binding_denies_at_call_tool() {
     let fx = setup().await;
     let unbound = ContextId::new();
     let call_ctx = CallContext::new(
-        fx.exec_ctx.principal_id,
+        fx.exec_ctx.inv.principal_id,
         unbound,
         SessionId::new(),
         KernelId::new(),
@@ -529,7 +522,7 @@ async fn tool_search_no_match_returns_empty() {
     let fx = setup().await;
     let _ = fx
         .kernel
-        .list_tool_defs_via_broker(fx.ctx_id, fx.exec_ctx.principal_id)
+        .list_tool_defs_via_broker(fx.ctx_id, fx.exec_ctx.inv.principal_id)
         .await
         .unwrap();
 
@@ -571,7 +564,7 @@ async fn tool_search_tiebreak_is_alphabetical() {
     let fx = setup().await;
     let _ = fx
         .kernel
-        .list_tool_defs_via_broker(fx.ctx_id, fx.exec_ctx.principal_id)
+        .list_tool_defs_via_broker(fx.ctx_id, fx.exec_ctx.inv.principal_id)
         .await
         .unwrap();
 
@@ -638,7 +631,7 @@ async fn policy_show_and_set_round_trip() {
     // Seed binding so builtin.policy is visible.
     let _ = fx
         .kernel
-        .list_tool_defs_via_broker(fx.ctx_id, fx.exec_ctx.principal_id)
+        .list_tool_defs_via_broker(fx.ctx_id, fx.exec_ctx.inv.principal_id)
         .await
         .unwrap();
 
@@ -756,9 +749,9 @@ async fn tool_resolution_error_truncates_over_the_cap_and_says_how_many_were_omi
     }
     fx.kernel.broker().set_binding(fx.ctx_id, binding).await.unwrap();
     let seed_ctx = CallContext::new(
-        fx.exec_ctx.principal_id,
+        fx.exec_ctx.inv.principal_id,
         fx.ctx_id,
-        fx.exec_ctx.session_id,
+        fx.exec_ctx.inv.session_id,
         fx.exec_ctx.kernel_id,
     );
     let visible_count = fx
@@ -904,9 +897,9 @@ async fn is_error_result_maps_to_exec_failure() {
     }
     fx.kernel.broker().set_binding(fx.ctx_id, binding).await.unwrap();
     let seed_ctx = CallContext::new(
-        fx.exec_ctx.principal_id,
+        fx.exec_ctx.inv.principal_id,
         fx.ctx_id,
-        fx.exec_ctx.session_id,
+        fx.exec_ctx.inv.session_id,
         fx.exec_ctx.kernel_id,
     );
     fx.kernel
@@ -959,9 +952,9 @@ async fn a_failing_tool_with_no_text_still_reports_through_stderr() {
     }
     fx.kernel.broker().set_binding(fx.ctx_id, binding).await.unwrap();
     let seed_ctx = CallContext::new(
-        fx.exec_ctx.principal_id,
+        fx.exec_ctx.inv.principal_id,
         fx.ctx_id,
-        fx.exec_ctx.session_id,
+        fx.exec_ctx.inv.session_id,
         fx.exec_ctx.kernel_id,
     );
     fx.kernel
@@ -1122,7 +1115,7 @@ async fn late_registration_visible_next_turn() {
     // three builtins. `block_create` is one of the builtin surfaces.
     let defs_before = fx
         .kernel
-        .list_tool_defs_via_broker(fx.ctx_id, fx.exec_ctx.principal_id)
+        .list_tool_defs_via_broker(fx.ctx_id, fx.exec_ctx.inv.principal_id)
         .await
         .unwrap();
     let names_before: Vec<&str> = defs_before.iter().map(|(n, _, _)| n.as_str()).collect();
@@ -1152,7 +1145,7 @@ async fn late_registration_visible_next_turn() {
     // surfaces its tools. This is what the LLM sees on its next turn.
     let defs_after = fx
         .kernel
-        .list_tool_defs_via_broker(fx.ctx_id, fx.exec_ctx.principal_id)
+        .list_tool_defs_via_broker(fx.ctx_id, fx.exec_ctx.inv.principal_id)
         .await
         .unwrap();
     let names_after: Vec<&str> = defs_after.iter().map(|(n, _, _)| n.as_str()).collect();
@@ -1317,7 +1310,7 @@ async fn resource_updated_threads_child_block_and_llm_sees_it() {
         .expect("register should succeed");
 
     let mut call_ctx = CallContext::new(
-        fx.exec_ctx.principal_id,
+        fx.exec_ctx.inv.principal_id,
         fx.ctx_id,
         SessionId::new(),
         KernelId::new(),
@@ -1489,7 +1482,7 @@ async fn setup_with_db() -> (Fixture, Arc<parking_lot::Mutex<KernelDb>>) {
     // Wire the DB into the broker so bind/unbind/set_binding persist.
     kernel.broker().set_db(db.clone()).await;
 
-    let exec_ctx = ExecContext::new(creator, ctx_id, "/", SessionId::new(), KernelId::new());
+    let exec_ctx = kaijutsu_kernel::mcp::CallContext::new(creator, ctx_id, SessionId::new(), KernelId::new()).with_cwd("/");
     let fx = Fixture {
         kernel,
         ctx_id,
@@ -1596,7 +1589,7 @@ async fn list_tools_deny_hides_and_blocks_but_keeps_discovery_honest() {
     // (a) The per-context list must NOT include `write`.
     let call_ctx = {
         let mut c = CallContext::test();
-        c.context_id = ctx_id;
+        c.inv.context_id = Some(ctx_id);
         c
     };
     let visible: Vec<String> = fx
@@ -1678,7 +1671,7 @@ async fn kernel_tools_resource_end_to_end() {
 
     let call_ctx = {
         let mut c = CallContext::test();
-        c.context_id = ctx_id;
+        c.inv.context_id = Some(ctx_id);
         c
     };
     let server = fx
@@ -1753,14 +1746,14 @@ async fn kernel_tools_resource_end_to_end() {
 #[tokio::test]
 async fn hooks_persist_across_kernel_restart() {
     let (fx, db) = setup_with_db().await;
-    let sys = CallContext::system();
+    let sys = CallContext::system_for_context(ContextId::new());
     // The system context is a bare id; give it the rows its binding needs.
     {
         let g = db.lock();
         let creator = PrincipalId::system();
         let ws_id = g.get_or_create_default_workspace(creator).unwrap();
         g.insert_document(&DocumentRow {
-            document_id: sys.context_id,
+            document_id: sys.inv.context_id.unwrap(),
             workspace_id: ws_id,
             doc_kind: DocumentKind::File,
             language: None,
@@ -1769,7 +1762,7 @@ async fn hooks_persist_across_kernel_restart() {
             created_by: creator,
         })
         .unwrap();
-        insert_context_row(&g, sys.context_id, ws_id, creator);
+        insert_context_row(&g, sys.inv.context_id.unwrap(), ws_id, creator);
     }
     // Grant the admin context the broad loadout on kernel A so the capability
     // gate passes — this test is about hook persistence, and we want the *hook*
@@ -1777,7 +1770,7 @@ async fn hooks_persist_across_kernel_restart() {
     fx.kernel
         .broker()
         .set_binding(
-            sys.context_id,
+            sys.inv.context_id.unwrap(),
             ContextToolBinding {
                 all_instances: true,
                 all_facades: true,
@@ -1862,7 +1855,7 @@ async fn hooks_persist_across_kernel_restart() {
     kernel2
         .broker()
         .set_binding(
-            sys.context_id,
+            sys.inv.context_id.unwrap(),
             ContextToolBinding {
                 all_instances: true,
                 all_facades: true,

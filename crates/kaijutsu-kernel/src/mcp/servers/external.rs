@@ -769,18 +769,18 @@ impl ExternalMcpServer {
         let mut obj = serde_json::Map::new();
         obj.insert(
             format!("{META_NAMESPACE}.principal_id"),
-            serde_json::Value::String(ctx.principal_id.to_hex()),
+            serde_json::Value::String(ctx.inv.principal_id.to_hex()),
         );
         // A broker-internal call (`CallContext::system`) is made for no context.
-        if ctx.context_id != kaijutsu_types::ContextId::nil() {
-            obj.insert(CONTEXT_META.to_string(), serde_json::Value::String(ctx.context_id.to_hex()));
+        if let Some(context) = ctx.inv.context_id {
+            obj.insert(CONTEXT_META.to_string(), serde_json::Value::String(context.to_hex()));
         }
-        if !ctx.trace.is_empty() {
+        if !ctx.inv.trace.is_empty() {
             obj.insert(
                 TRACE_META.to_string(),
                 serde_json::json!({
-                    "traceparent": ctx.trace.traceparent,
-                    "tracestate": ctx.trace.tracestate,
+                    "traceparent": ctx.inv.trace.traceparent,
+                    "tracestate": ctx.inv.trace.tracestate,
                 }),
             );
         }
@@ -1283,6 +1283,7 @@ impl McpServerLike for ExternalMcpServer {
         ctx: &CallContext,
         cancel: CancellationToken,
     ) -> McpResult<KernelToolResult> {
+        let context = ctx.require_context()?;
         if self.down.load(Ordering::SeqCst) {
             let reason = self
                 .down_reason
@@ -1396,7 +1397,7 @@ impl McpServerLike for ExternalMcpServer {
         })?;
 
         Ok(translate_result(result, |mime, bytes| match &self.images {
-            Some(images) => images.attach(ctx.context_id, ctx.actor_id, mime, bytes),
+            Some(images) => images.attach(context, ctx.inv.actor_id, mime, bytes),
             None => Err("this server has no image store".to_string()),
         }))
     }
@@ -1915,19 +1916,22 @@ mod tests {
     fn requests_carry_a_self_describing_progress_token() {
         let server = fake_server("test.ext");
         let ctx = CallContext {
-            publishes_pair: false,
-            tool_call: None,
-            principal_id: PrincipalId::new(),
-            actor_id: PrincipalId::new(),
-            reviewer_id: None,
-            context_id: ContextId::new(),
-            session_id: SessionId::new(),
+            inv: crate::invocation::Invocation {
+                principal_id: PrincipalId::new(),
+                actor_id: PrincipalId::new(),
+                reviewer_id: None,
+                context_id: Some(ContextId::new()),
+                session_id: SessionId::new(),
+                tool_call: None,
+                trace: TraceContext {
+                    traceparent: String::new(),
+                    tracestate: String::new(),
+                },
+                rc_depth: 0,
+            },
             kernel_id: KernelId::new(),
             cwd: None,
-            trace: TraceContext {
-                traceparent: String::new(),
-                tracestate: String::new(),
-            },
+            publishes_pair: false,
         };
 
         let meta = server.build_meta(&ctx);
@@ -1956,28 +1960,31 @@ mod tests {
     fn meta_carries_kaijutsu_v1_fields() {
         let server = fake_server("test.ext");
         let ctx = CallContext {
-            publishes_pair: false,
-            tool_call: None,
-            principal_id: PrincipalId::new(),
-            actor_id: PrincipalId::new(),
-            reviewer_id: None,
-            context_id: ContextId::new(),
-            session_id: SessionId::new(),
+            inv: crate::invocation::Invocation {
+                principal_id: PrincipalId::new(),
+                actor_id: PrincipalId::new(),
+                reviewer_id: None,
+                context_id: Some(ContextId::new()),
+                session_id: SessionId::new(),
+                tool_call: None,
+                trace: TraceContext {
+                    traceparent: "00-abc-def-01".to_string(),
+                    tracestate: String::new(),
+                },
+                rc_depth: 0,
+            },
             kernel_id: KernelId::new(),
             cwd: None,
-            trace: TraceContext {
-                traceparent: "00-abc-def-01".to_string(),
-                tracestate: String::new(),
-            },
+            publishes_pair: false,
         };
         let meta = server.build_meta(&ctx);
         assert_eq!(
             meta.0.get("io.kaijutsu.v1.principal_id"),
-            Some(&serde_json::Value::String(ctx.principal_id.to_hex()))
+            Some(&serde_json::Value::String(ctx.inv.principal_id.to_hex()))
         );
         assert_eq!(
             meta.0.get("io.kaijutsu.v1.context_id"),
-            Some(&serde_json::Value::String(ctx.context_id.to_hex()))
+            Some(&serde_json::Value::String(ctx.inv.context_id.unwrap().to_hex()))
         );
         let trace = meta.0.get("io.kaijutsu.v1.trace").expect("trace present");
         assert_eq!(trace["traceparent"], "00-abc-def-01");
@@ -2582,7 +2589,7 @@ mod tests {
         assert_eq!(texts(&result), vec!["echo:hello"]);
         assert_eq!(seen.header.lock().as_deref(), Some("kaijutsu-test"));
         let sessions = seen.sessions.lock().clone();
-        let context = ctx.context_id.to_string();
+        let context = ctx.inv.context_id.unwrap().to_string();
         assert!(
             sessions[..before_call].iter().all(Option::is_none),
             "initialize and tools/list are made for no context: {sessions:?}"

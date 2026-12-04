@@ -1363,9 +1363,9 @@ impl Broker {
         fields(
             instance = %params.instance,
             tool = %params.tool,
-            context.id = %ctx.context_id,
-            principal.id = %ctx.principal_id,
-            actor.id = %ctx.actor_id,
+            context.id = ctx.inv.context_id.map(tracing::field::display),
+            principal.id = %ctx.inv.principal_id,
+            actor.id = %ctx.inv.actor_id,
             reviewer.id = tracing::field::Empty,
         )
     )]
@@ -1375,10 +1375,11 @@ impl Broker {
         ctx: &CallContext,
         cancel: CancellationToken,
     ) -> McpResult<KernelToolResult> {
+        let context = ctx.require_context()?;
         if cancel.is_cancelled() {
             return Err(McpError::Cancelled);
         }
-        if let Some(reviewer) = ctx.reviewer_id {
+        if let Some(reviewer) = ctx.inv.reviewer_id {
             tracing::Span::current().record("reviewer.id", tracing::field::display(reviewer));
         }
         let server = {
@@ -1390,8 +1391,8 @@ impl Broker {
         };
 
         // Warm cache + surface DB faults before enforcing the context's binding.
-        self.binding_checked(&ctx.context_id).await?;
-        let allowed = match self.binding(&ctx.context_id).await {
+        self.binding_checked(&context).await?;
+        let allowed = match self.binding(&context).await {
             Some(binding) => binding.allows_tool(&params.instance, &params.tool),
             None => !self
                 .enforce_unbound_deny
@@ -1493,12 +1494,12 @@ impl Broker {
             "server.call_tool",
             instance = %params.instance,
             tool = %params.tool,
-            context.id = %ctx.context_id,
-            principal.id = %ctx.principal_id,
-            actor.id = %ctx.actor_id,
+            context.id = ctx.inv.context_id.map(tracing::field::display),
+            principal.id = %ctx.inv.principal_id,
+            actor.id = %ctx.inv.actor_id,
             reviewer.id = tracing::field::Empty,
         );
-        if let Some(reviewer) = ctx.reviewer_id {
+        if let Some(reviewer) = ctx.inv.reviewer_id {
             span.record("reviewer.id", tracing::field::display(reviewer));
         }
         let execution_owns_hooks = server.result_hook_owner() == super::server_like::ResultHookOwner::Execution;
@@ -1947,7 +1948,7 @@ impl Broker {
     async fn performer_for(&self, ctx: &CallContext) -> Result<Option<crate::kj::gate_policy::GatePerformer>, String> {
         let Some(dispatcher) = self.kj_dispatcher().await else { return Ok(None) };
         let db = dispatcher.kernel_db().lock();
-        crate::kj::gate_policy::performer_of(&db, Some(ctx.context_id))
+        crate::kj::gate_policy::performer_of(&db, ctx.inv.context_id)
     }
 
     /// Record a durable ask; PostCall/OnError requires a `ResultReview` owner to retain and resume.
@@ -1978,7 +1979,7 @@ impl Broker {
                 hook_id = %hook_id,
                 instance = %params.instance,
                 tool = %params.tool,
-                context_id = %ctx.context_id,
+                context_id = ctx.inv.context_id.map(tracing::field::display),
                 "permission ask fired with no KjDispatcher wired (Broker::set_kj_dispatcher never \
                  called, or a bare Broker::new() in a test); refusing (fail-closed, gate unavailable)",
             );
@@ -1992,8 +1993,7 @@ impl Broker {
         let caller = crate::kj::KjCaller {
             cancel: cancel.child_token(),
             ..crate::kj::KjCaller::new(
-                crate::invocation::Invocation::new(ctx.principal_id, Some(ctx.context_id), ctx.session_id)
-                    .with_actor(ctx.actor_id, ctx.reviewer_id),
+                ctx.inv.clone(),
             )
         };
         let mut gate_spec = if matches!(phase, McpHookPhase::PostCall | McpHookPhase::OnError) {
@@ -2013,7 +2013,7 @@ impl Broker {
             crate::kj::hook_gate::build_hook_gate_spec(&hook_id.0, description, params)
         };
         gate_spec.publishes_pair = ctx.publishes_pair && phase == McpHookPhase::PreCall;
-        gate_spec.tool_call = ctx.tool_call;
+        gate_spec.tool_call = ctx.inv.tool_call;
         let gate_config = crate::kj::gate_policy::load_config(dispatcher.kernel().vfs(), dispatcher.kernel().kernel_db()).await;
         if cancel.is_cancelled() {
             return Err(McpError::Cancelled);
@@ -2066,7 +2066,7 @@ impl Broker {
                     hook_id = %hook_id,
                     instance = %params.instance,
                     tool = %params.tool,
-                    context_id = %ctx.context_id,
+                    context_id = ctx.inv.context_id.map(tracing::field::display),
                     ask = %outcome.ask_description(),
                     "permission ask allowed",
                 );
@@ -2078,7 +2078,7 @@ impl Broker {
                     hook_id = %hook_id,
                     instance = %params.instance,
                     tool = %params.tool,
-                    context_id = %ctx.context_id,
+                    context_id = ctx.inv.context_id.map(tracing::field::display),
                     ask = %outcome.ask_description(),
                     "permission ask denied",
                 );
@@ -2097,7 +2097,7 @@ impl Broker {
                     hook_id = %hook_id,
                     instance = %params.instance,
                     tool = %params.tool,
-                    context_id = %ctx.context_id,
+                    context_id = ctx.inv.context_id.map(tracing::field::display),
                     ask = %outcome.ask_description(),
                     reason = %outcome.reason,
                     "permission ask gate unavailable; refusing (fail-closed)",
@@ -2113,7 +2113,7 @@ impl Broker {
                     hook_id = %hook_id,
                     instance = %params.instance,
                     tool = %params.tool,
-                    context_id = %ctx.context_id,
+                    context_id = ctx.inv.context_id.map(tracing::field::display),
                     ask = %outcome.ask_description(),
                     "permission ask recorded; waiting for its reviewer (nothing ran)",
                 );
@@ -2139,6 +2139,7 @@ impl Broker {
         cancel: &CancellationToken,
         preloaded_gate_config: Option<&crate::kj::gate_policy::GateConfig>,
     ) -> McpResult<KaishHookOutcome> {
+        let context = ctx.require_context()?;
         use std::collections::HashMap;
 
         if cancel.is_cancelled() {
@@ -2164,8 +2165,8 @@ impl Broker {
             &dispatcher,
             "hook",
             ShellIdentity {
-                requester: ctx.principal_id, performer: ctx.actor_id, reviewer: ctx.reviewer_id,
-                context: ctx.context_id, session: ctx.session_id,
+                requester: ctx.inv.principal_id, performer: ctx.inv.actor_id, reviewer: ctx.inv.reviewer_id,
+                context: context, session: ctx.inv.session_id,
             },
             ShellPolicy::Internal, ShellCwd::Context,
             None,
@@ -2218,11 +2219,11 @@ impl Broker {
         );
         vars.insert(
             "KJ_PRINCIPAL".into(),
-            kaish_kernel::ast::Value::String(ctx.principal_id.to_hex()),
+            kaish_kernel::ast::Value::String(ctx.inv.principal_id.to_hex()),
         );
         vars.insert(
             "KJ_CONTEXT".into(),
-            kaish_kernel::ast::Value::String(ctx.context_id.to_hex()),
+            kaish_kernel::ast::Value::String(context.to_hex()),
         );
         vars.insert(
             "KJ_TOOL_ARGS".into(),
@@ -2271,7 +2272,7 @@ impl Broker {
                         };
                         let performer = {
                             let db = dispatcher.kernel_db().lock();
-                            crate::kj::gate_policy::performer_of(&db, Some(ctx.context_id)).unwrap_or_else(|e| {
+                            crate::kj::gate_policy::performer_of(&db, ctx.inv.context_id).unwrap_or_else(|e| {
                                 tracing::error!(target: "kaijutsu::hooks", error = %e, "KJ_TOOL_PLAN tiers read [global] alone");
                                 None
                             })
@@ -2330,7 +2331,7 @@ impl Broker {
                             }
                         }
                         let env_entries = match crate::kj::env_snapshot::free_variable_values(
-                            dispatcher.kernel(), ctx.context_id, params.tool == "shell", &statements,
+                            dispatcher.kernel(), context, params.tool == "shell", &statements,
                         ).await {
                             Ok(entries) => entries,
                             Err(error) => return Ok(KaishHookOutcome::Escalate(format!(
@@ -2388,7 +2389,7 @@ impl Broker {
                     target: "kaijutsu::hooks",
                     instance = %params.instance,
                     tool = %params.tool,
-                    context_id = %ctx.context_id,
+                    context_id = ctx.inv.context_id.map(tracing::field::display),
                     error = %e,
                     "kaish hook body faulted; escalating to an ask rather than denying — \
                      a runtime fault is not a verdict",
@@ -2555,8 +2556,9 @@ impl Broker {
         performer: Option<&crate::kj::gate_policy::GatePerformer>,
     ) -> Result<bool, String> {
         let Some(dispatcher) = self.kj_dispatcher().await else { return Ok(false) };
+        let context = ctx.require_context().map_err(|e| e.to_string())?;
         let db = dispatcher.kernel_db().lock();
-        crate::council::gate::judged(&db, config, ctx.context_id, performer)
+        crate::council::gate::judged(&db, config, context, performer)
     }
 
     /// Whether `ctx`'s actor is a live root character (uncovered statements run without an ask).
@@ -2565,7 +2567,7 @@ impl Broker {
             return Ok(false);
         };
         let db = dispatcher.kernel_db().lock();
-        match db.get_character(ctx.actor_id) {
+        match db.get_character(ctx.inv.actor_id) {
             Ok(sheet) => Ok(sheet.is_some_and(|s| s.root && s.retired_at.is_none())),
             Err(e) => Err(format!("gate policy could not read the actor's character sheet: {e} (fail-closed)")),
         }
@@ -2585,9 +2587,9 @@ impl Broker {
         let spec = crate::kj::shell_gate::build_shell_gate_spec_with_stdin(command, None)
             .map_err(|e| e.to_string())?;
         let caller = crate::kj::gate_policy::RuleCaller {
-            context_id: Some(ctx.context_id),
-            principal_id: ctx.principal_id,
-            actor_id: ctx.actor_id,
+            context_id: ctx.inv.context_id,
+            principal_id: ctx.inv.principal_id,
+            actor_id: ctx.inv.actor_id,
         };
         let db = dispatcher.kernel_db().lock();
         crate::kj::gate_policy::evaluate(&db, &spec, caller, layers)
@@ -2737,6 +2739,7 @@ impl Broker {
         uri: &str,
         ctx: &CallContext,
     ) -> McpResult<KernelReadResource> {
+        let context = ctx.require_context()?;
         let server = self.resolve_instance(instance).await?;
         let result = server.read_resource(uri, ctx).await?;
 
@@ -2750,7 +2753,7 @@ impl Broker {
             );
             let summary = payload.summary_line();
             match docs.insert_resource_block_as(
-                ctx.context_id,
+                context,
                 None,
                 &payload,
                 summary,
@@ -2758,13 +2761,13 @@ impl Broker {
             ) {
                 Ok(block_id) => {
                     self.resource_parents.lock().await.insert(
-                        (ctx.context_id, instance.clone(), uri.to_string()),
+                        (context, instance.clone(), uri.to_string()),
                         block_id,
                     );
                 }
                 Err(e) => {
                     tracing::warn!(
-                        context_id = %ctx.context_id,
+                        context_id = ctx.inv.context_id.map(tracing::field::display),
                         instance = %instance,
                         uri = %uri,
                         error = ?e,
@@ -2783,11 +2786,12 @@ impl Broker {
         uri: &str,
         ctx: &CallContext,
     ) -> McpResult<()> {
+        let context = ctx.require_context()?;
         let server = self.resolve_instance(instance).await?;
 
         let has_parent = {
             self.resource_parents.lock().await.contains_key(&(
-                ctx.context_id,
+                context,
                 instance.clone(),
                 uri.to_string(),
             ))
@@ -2800,7 +2804,7 @@ impl Broker {
         self.subscriptions
             .lock()
             .await
-            .entry(ctx.context_id)
+            .entry(context)
             .or_default()
             .insert((instance.clone(), uri.to_string()));
         Ok(())
@@ -2813,21 +2817,22 @@ impl Broker {
         uri: &str,
         ctx: &CallContext,
     ) -> McpResult<()> {
+        let context = ctx.require_context()?;
         let server = self.resolve_instance(instance).await?;
         let result = server.unsubscribe(uri, ctx).await;
         // The context no longer wants updates whether or not the server
         // could be told: a down server must not keep the row and the parent
         // block alive.
-        if let Some(set) = self.subscriptions.lock().await.get_mut(&ctx.context_id) {
+        if let Some(set) = self.subscriptions.lock().await.get_mut(&context) {
             set.remove(&(instance.clone(), uri.to_string()));
         }
         self.resource_parents
             .lock()
             .await
-            .remove(&(ctx.context_id, instance.clone(), uri.to_string()));
+            .remove(&(context, instance.clone(), uri.to_string()));
         if let Err(e) = &result {
             tracing::warn!(
-                context_id = %ctx.context_id,
+                context_id = ctx.inv.context_id.map(tracing::field::display),
                 instance = %instance,
                 uri = %uri,
                 error = ?e,
@@ -2865,7 +2870,7 @@ impl Broker {
                 return;
             }
             tracing::error!(
-                context_id = %ctx.context_id,
+                context_id = ctx.inv.context_id.map(tracing::field::display),
                 instance = %instance,
                 matching_hooks,
                 "notification hooks have no kernel runtime owner; suppressing emission",
@@ -2875,7 +2880,7 @@ impl Broker {
         let kernel = dispatcher.kernel().clone();
         let broker = self.clone();
         let depth = current_hook_depth();
-        let context_id = ctx.context_id;
+        let context_id = ctx.inv.context_id;
         let log_instance = instance.clone();
         let (settled, complete) = tokio::sync::oneshot::channel();
         let accepted = kernel.spawn_runtime_task(move |stop| async move {
@@ -2886,7 +2891,7 @@ impl Broker {
         });
         if let Err(reason) = accepted {
             tracing::warn!(
-                context_id = %context_id,
+                context_id = context_id.map(tracing::field::display),
                 instance = %log_instance,
                 %reason,
                 "notification emission was not accepted by the kernel runtime",
@@ -2928,7 +2933,7 @@ impl Broker {
             Err(McpError::Cancelled) => return,
             Err(error) => {
                 tracing::warn!(
-                    context_id = %ctx.context_id,
+                    context_id = ctx.inv.context_id.map(tracing::field::display),
                     instance = %instance,
                     ?error,
                     "on_notification evaluation failed; emitting anyway",
@@ -2944,10 +2949,14 @@ impl Broker {
         docs: &SharedBlockStore,
         block: NotificationBlock,
     ) {
+        let Some(context) = ctx.inv.context_id else {
+            tracing::error!(%instance, "a notification block was made for no context; dropped");
+            return;
+        };
         let result = match block {
             NotificationBlock::Notification { parent, payload, summary } => docs
                 .insert_notification_block_as(
-                    ctx.context_id,
+                    context,
                     parent.as_ref(),
                     &payload,
                     summary,
@@ -2955,7 +2964,7 @@ impl Broker {
                 ),
             NotificationBlock::Resource { parent, payload, summary } => docs
                 .insert_resource_block_as(
-                    ctx.context_id,
+                    context,
                     Some(&parent),
                     &payload,
                     summary,
@@ -2964,7 +2973,7 @@ impl Broker {
         };
         if let Err(error) = result {
             tracing::warn!(
-                context_id = %ctx.context_id,
+                context_id = ctx.inv.context_id.map(tracing::field::display),
                 instance = %instance,
                 ?error,
                 "failed to emit notification block",
@@ -3425,12 +3434,12 @@ fn hook_matches(
         return false;
     }
     if let Some(c) = &entry.match_context
-        && *c != ctx.context_id
+        && Some(*c) != ctx.inv.context_id
     {
         return false;
     }
     if let Some(p) = &entry.match_principal
-        && *p != ctx.actor_id
+        && *p != ctx.inv.actor_id
     {
         return false;
     }
@@ -6003,7 +6012,7 @@ mod tests {
         let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
         broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
         let mut call_ctx = CallContext::test();
-        call_ctx.context_id = ctx;
+        call_ctx.inv.context_id = Some(ctx);
         let id = InstanceId::new("res");
         broker.subscribe(&id, "file:///a", &call_ctx).await.unwrap();
         assert!(!broker.resource_parents.lock().await.is_empty());
@@ -6035,7 +6044,7 @@ mod tests {
         let server = Arc::new(mock);
         broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
         let mut call_ctx = CallContext::test();
-        call_ctx.context_id = ctx;
+        call_ctx.inv.context_id = Some(ctx);
         let id = InstanceId::new("res");
         for n in 0..4 {
             broker.subscribe(&id, &format!("file:///{n}"), &call_ctx).await.unwrap();
@@ -6149,7 +6158,7 @@ mod tests {
             .unwrap();
 
         let mut call_ctx = CallContext::test();
-        call_ctx.context_id = ctx;
+        call_ctx.inv.context_id = Some(ctx);
         let result = broker
             .read_resource(&InstanceId::new("res"), "file:///a", &call_ctx)
             .await
@@ -6180,7 +6189,7 @@ mod tests {
             .unwrap();
 
         let mut call_ctx = CallContext::test();
-        call_ctx.context_id = ctx;
+        call_ctx.inv.context_id = Some(ctx);
         broker
             .read_resource(&InstanceId::new("res"), "file:///a", &call_ctx)
             .await
@@ -6228,7 +6237,7 @@ mod tests {
             .unwrap();
 
         let mut call_ctx = CallContext::test();
-        call_ctx.context_id = ctx;
+        call_ctx.inv.context_id = Some(ctx);
         broker
             .read_resource(&InstanceId::new("res"), "file:///a", &call_ctx)
             .await
@@ -6273,7 +6282,7 @@ mod tests {
             .unwrap();
 
         let mut call_ctx = CallContext::test();
-        call_ctx.context_id = ctx;
+        call_ctx.inv.context_id = Some(ctx);
         broker
             .read_resource(&InstanceId::new("res"), "file:///a", &call_ctx)
             .await
@@ -6372,7 +6381,7 @@ mod tests {
             .unwrap();
 
         let mut call_ctx = CallContext::test();
-        call_ctx.context_id = ctx;
+        call_ctx.inv.context_id = Some(ctx);
         for uri in ["file:///a", "file:///b", "file:///c"] {
             broker
                 .subscribe(&InstanceId::new("res"), uri, &call_ctx)
@@ -6409,7 +6418,7 @@ mod tests {
             .unwrap();
 
         let mut call_ctx = CallContext::test();
-        call_ctx.context_id = ctx;
+        call_ctx.inv.context_id = Some(ctx);
         for uri in ["file:///a", "file:///b"] {
             broker
                 .subscribe(&InstanceId::new("res"), uri, &call_ctx)
@@ -6449,7 +6458,7 @@ mod tests {
 
         for target in [ctx, sibling] {
             let mut call_ctx = CallContext::test();
-            call_ctx.context_id = target;
+            call_ctx.inv.context_id = Some(target);
             broker
                 .subscribe(&InstanceId::new("res"), "file:///a", &call_ctx)
                 .await
@@ -6489,7 +6498,7 @@ mod tests {
             .unwrap();
 
         let mut call_ctx = CallContext::test();
-        call_ctx.context_id = ctx;
+        call_ctx.inv.context_id = Some(ctx);
         broker
             .subscribe(&InstanceId::new("res"), "file:///x", &call_ctx)
             .await
@@ -6524,7 +6533,7 @@ mod tests {
             .unwrap();
 
         let mut call_ctx = CallContext::test();
-        call_ctx.context_id = ctx;
+        call_ctx.inv.context_id = Some(ctx);
         broker
             .read_resource(&InstanceId::new("res"), "file:///a", &call_ctx)
             .await
@@ -6595,7 +6604,7 @@ mod tests {
         broker.unregister(&InstanceId::new("res")).await.unwrap();
 
         let mut call_ctx = CallContext::test();
-        call_ctx.context_id = ctx;
+        call_ctx.inv.context_id = Some(ctx);
         let err = broker
             .subscribe(&InstanceId::new("res"), "file:///a", &call_ctx)
             .await
@@ -6631,7 +6640,7 @@ mod tests {
             .unwrap();
 
         let mut call_ctx = CallContext::test();
-        call_ctx.context_id = ctx;
+        call_ctx.inv.context_id = Some(ctx);
         // Skip read_resource — call subscribe directly.
         broker
             .subscribe(&InstanceId::new("res"), "file:///a", &call_ctx)
@@ -6702,7 +6711,7 @@ mod tests {
 
         for ctx in [ctx_a, ctx_b] {
             let mut call_ctx = CallContext::test();
-            call_ctx.context_id = ctx;
+            call_ctx.inv.context_id = Some(ctx);
             broker
                 .subscribe(&InstanceId::new("res"), "file:///a", &call_ctx)
                 .await
@@ -7122,7 +7131,7 @@ mod tests {
         });
 
         let mut matching = CallContext::test();
-        matching.context_id = target_ctx;
+        matching.inv.context_id = Some(target_ctx);
         let err = broker
             .call_tool(params("svc", "t"), &matching, CancellationToken::new())
             .await
@@ -7168,8 +7177,8 @@ mod tests {
         // A director requests the call; the hooked character performs it.
         // The hook must match on the performer.
         let mut on_behalf_of_performer = CallContext::test();
-        on_behalf_of_performer.principal_id = kaijutsu_types::PrincipalId::new();
-        on_behalf_of_performer.actor_id = performer;
+        on_behalf_of_performer.inv.principal_id = kaijutsu_types::PrincipalId::new();
+        on_behalf_of_performer.inv.actor_id = performer;
         let err = broker
             .call_tool(
                 params("svc", "t"),
@@ -7188,8 +7197,8 @@ mod tests {
         // The hooked principal is the requester but NOT the performer of
         // this call — the hook must not match on the requester alone.
         let mut requested_by_hooked_principal = CallContext::test();
-        requested_by_hooked_principal.principal_id = performer;
-        requested_by_hooked_principal.actor_id = kaijutsu_types::PrincipalId::new();
+        requested_by_hooked_principal.inv.principal_id = performer;
+        requested_by_hooked_principal.inv.actor_id = kaijutsu_types::PrincipalId::new();
         let ok = broker
             .call_tool(
                 params("svc", "t"),
@@ -8305,7 +8314,7 @@ mod tests {
         let kernel = kj.kernel().clone();
         let ctx = approval_call_context(&kj, "hook-owner-cancel");
         kernel.blocks().create_document(
-            ctx.context_id, crate::DocumentKind::Conversation, None,
+            ctx.inv.context_id.unwrap(), crate::DocumentKind::Conversation, None,
         ).unwrap();
 
         let server_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -8352,7 +8361,7 @@ mod tests {
         };
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if kernel.blocks().block_snapshots(ctx.context_id).unwrap_or_default().iter()
+                if kernel.blocks().block_snapshots(ctx.inv.context_id.unwrap()).unwrap_or_default().iter()
                     .any(|block| block.content == "hook-entered")
                 {
                     break;
@@ -8366,7 +8375,7 @@ mod tests {
             .expect("hook task must not panic")
             .expect_err("owner cancellation must stop the call");
         assert!(matches!(error, McpError::Cancelled), "expected Cancelled, got {error:?}");
-        let blocks = kernel.blocks().block_snapshots(ctx.context_id).unwrap();
+        let blocks = kernel.blocks().block_snapshots(ctx.inv.context_id.unwrap()).unwrap();
         assert!(!blocks.iter().any(|block| block.content == "later-hook-ran"));
         assert_eq!(server_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
@@ -8597,7 +8606,7 @@ mod tests {
         );
         kj.kernel_db()
             .lock()
-            .set_context_env(ctx.context_id, "FOO", "bar")
+            .set_context_env(ctx.inv.context_id.unwrap(), "FOO", "bar")
             .unwrap();
 
         broker.hooks().write().await.pre_call.entries.push(HookEntry {
@@ -9107,7 +9116,7 @@ mod tests {
             .unwrap();
 
         let mut call_ctx = CallContext::test();
-        call_ctx.context_id = ctx;
+        call_ctx.inv.context_id = Some(ctx);
         broker
             .subscribe(&InstanceId::new("res"), "file:///a", &call_ctx)
             .await
@@ -9435,7 +9444,7 @@ mod tests {
 
         let call_ctx = {
             let mut c = CallContext::test();
-            c.context_id = ctx;
+            c.inv.context_id = Some(ctx);
             c
         };
         let visible: Vec<String> = broker
@@ -9490,7 +9499,7 @@ mod tests {
         // Prime the binding's name_map by listing visible tools first.
         let call_ctx = {
             let mut c = CallContext::test();
-            c.context_id = ctx;
+            c.inv.context_id = Some(ctx);
             c
         };
         let _ = broker.list_visible_tools(ctx, &call_ctx).await.unwrap();
@@ -9547,7 +9556,7 @@ mod tests {
 
         let call_ctx = {
             let mut c = CallContext::test();
-            c.context_id = ctx;
+            c.inv.context_id = Some(ctx);
             c
         };
         let visible: Vec<String> = broker
@@ -10055,15 +10064,15 @@ mod tests {
     /// for `command` in `ctx`'s seat, then answer it with `--remember always`.
     async fn teach_rule(kj: &crate::kj::KjDispatcher, ctx: &CallContext, command: &str, allow: bool, family: bool) {
         let mut caller = crate::kj::test_helpers::test_caller();
-        caller.inv.principal_id = ctx.principal_id;
-        caller.inv.actor_id = ctx.actor_id;
-        caller.inv.reviewer_id = ctx.reviewer_id;
-        caller.inv.context_id = Some(ctx.context_id);
+        caller.inv.principal_id = ctx.inv.principal_id;
+        caller.inv.actor_id = ctx.inv.actor_id;
+        caller.inv.reviewer_id = ctx.inv.reviewer_id;
+        caller.inv.context_id = ctx.inv.context_id;
         let spec = crate::kj::shell_gate::build_shell_gate_spec(command).unwrap();
         let asked = crate::kj::gate::run_gate(kj.kernel(), &caller, spec, kj.kernel().ledger_flows(),
             &crate::kj::gate_policy::no_config()).await;
         let id = asked.ask.expect("an uncovered command asks").request_id;
-        let reviewer = crate::kj::test_helpers::test_caller().with_actor(ctx.reviewer_id.unwrap(), None);
+        let reviewer = crate::kj::test_helpers::test_caller().with_actor(ctx.inv.reviewer_id.unwrap(), None);
         let mut argv = vec!["ledger".to_string(), (if allow { "allow" } else { "deny" }).into(), id,
             "--remember".into(), "always".into()];
         if family { argv.push("--family".into()); }
@@ -10169,7 +10178,7 @@ mod tests {
             other => panic!("a root character's uncovered statement runs, got {other:?}"),
         }
 
-        db.lock().retire_character(ctx.actor_id, 1).unwrap();
+        db.lock().retire_character(ctx.inv.actor_id, 1).unwrap();
         asks(broker.shell_pre_call_hooks("touch third.txt", &ctx, &CancellationToken::new()).await, "retired root");
     }
 
@@ -10177,10 +10186,10 @@ mod tests {
     fn seat_a_root(kj: &crate::kj::KjDispatcher, ctx: &CallContext) {
         let db = kj.kernel_db();
         let db = db.lock();
-        match db.get_character(ctx.actor_id).unwrap() {
-            Some(_) => db.update_character_root(ctx.actor_id, true).unwrap(),
+        match db.get_character(ctx.inv.actor_id).unwrap() {
+            Some(_) => db.update_character_root(ctx.inv.actor_id, true).unwrap(),
             None => db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("person".into()), console_ctx: None, mcp_hub_ctx: None,
-                principal_id: ctx.actor_id, name: format!("root-{}", ctx.actor_id), created_at: 0,
+                principal_id: ctx.inv.actor_id, name: format!("root-{}", ctx.inv.actor_id), created_at: 0,
                 retired_at: None, handoff_ctx: None, root_ctx: None, root: true,
             }).unwrap(),
         }
@@ -11078,7 +11087,7 @@ mod tests {
             .push(ask_entry("ask-row", Some("carries the row")));
 
         let ctx = approval_call_context(&d, "ask-row");
-        let target_ctx = ctx.context_id;
+        let target_ctx = ctx.inv.context_id.unwrap();
 
         let pending = broker
             .call_tool(params("svc", "t"), &ctx, CancellationToken::new())

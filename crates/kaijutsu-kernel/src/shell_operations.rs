@@ -338,6 +338,7 @@ impl ShellOperationRegistry {
         outcome: &CommandOutcome,
     ) -> KernelDbResult<()> {
         if conn.is_autocommit() { return Err(KernelDbError::Validation("result review checkpoint requires the ask transaction".into())); }
+        let context = call.require_context().map_err(|e| KernelDbError::Validation(e.to_string()))?;
         let envelope = outcome.envelope();
         if envelope.status != ShellStatus::Waiting { return Err(KernelDbError::Validation("result review checkpoint is not waiting".into())); }
         let ask = envelope.ask_id.ok_or_else(|| KernelDbError::Validation("result review checkpoint has no ask".into()))?;
@@ -345,7 +346,7 @@ impl ShellOperationRegistry {
         let valid: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM approvals WHERE request_id=?1 AND context_id=?2
              AND principal_id=?3 AND actor_id=?4 AND origin='hook_result' AND exec_source IS NULL)",
-            rusqlite::params![ask, call.context_id.as_bytes(), call.principal_id.as_bytes(), call.actor_id.as_bytes()],
+            rusqlite::params![ask, context.as_bytes(), call.inv.principal_id.as_bytes(), call.inv.actor_id.as_bytes()],
             |row| row.get(0),
         )?;
         if !valid { return Err(KernelDbError::Validation("ask is not a result review for this invocation".into())); }
@@ -367,7 +368,7 @@ impl ShellOperationRegistry {
                 "UPDATE shell_operations SET ask_id=?2 WHERE operation_id=?1 AND completed_at IS NULL
                  AND context_id=?3 AND principal_id=?4 AND actor_id=?5
                  AND operation_id NOT IN (SELECT operation_id FROM shell_operation_outcomes)",
-                rusqlite::params![id, ask, call.context_id.as_bytes(), call.principal_id.as_bytes(), call.actor_id.as_bytes()],
+                rusqlite::params![id, ask, context.as_bytes(), call.inv.principal_id.as_bytes(), call.inv.actor_id.as_bytes()],
             )?;
             require_changed(changed, id).map_err(KernelDbError::Validation)?;
         }
@@ -377,7 +378,7 @@ impl ShellOperationRegistry {
              WHERE shell_result_reviews.final_json IS NULL AND shell_result_reviews.operation_id IS excluded.operation_id
              AND shell_result_reviews.context_id=excluded.context_id AND shell_result_reviews.principal_id=excluded.principal_id
              AND shell_result_reviews.actor_id=excluded.actor_id",
-            rusqlite::params![review_id, operation_id, call.context_id.as_bytes(), call.principal_id.as_bytes(), call.actor_id.as_bytes(), json],
+            rusqlite::params![review_id, operation_id, context.as_bytes(), call.inv.principal_id.as_bytes(), call.inv.actor_id.as_bytes(), json],
         )?;
         require_changed(changed, review_id).map_err(KernelDbError::Validation)?;
         conn.execute("INSERT OR IGNORE INTO shell_result_review_asks(request_id,review_id) VALUES(?1,?2)",
