@@ -677,7 +677,9 @@ pub(crate) async fn prepare_within(
 /// endpoint first, and a 429 is sent again after its cooldown
 /// (`llm::endpoint::council_call`); slot waits are added to `waits`. A 404
 /// forgets the spec, and a 400 naming `thinking` the identity
-/// ([`forget_after`]). Every failure is a miss cause.
+/// ([`forget_after`]). Every failure is a miss cause. `edge` is what
+/// [`crate::llm::session::edge_headers`] gave where the decision was made,
+/// which for a spawned read is not the task it runs on.
 pub(crate) async fn ask_within(
     kernel: &crate::Kernel,
     prepared: &Prepared,
@@ -685,9 +687,9 @@ pub(crate) async fn ask_within(
     council: &CouncilConfig,
     deadline: tokio::time::Instant,
     waits: &SlotWaits,
-    origin: Option<crate::llm::session::Origin>,
+    edge: Vec<(&'static str, String)>,
 ) -> Result<DecisionResponse, String> {
-    let client = prepared.client.clone().with_headers(crate::llm::session::edge_headers(origin));
+    let client = prepared.client.clone().with_headers(edge);
     // A council decision's line has no text counts. One line per decision;
     // the endpoint's 429 resend is the same request again.
     tracing::info!(
@@ -1615,8 +1617,8 @@ async fn decide_inner(
 
     let request = decision_request(&prepared, council, carried.state.clone());
     let asked = Instant::now();
-    let origin = caller.context_id.map(crate::llm::session::Origin::context);
-    let answer = ask_within(kernel, &prepared, &request, council, deadline, &carried.waits, origin).await;
+    let edge = crate::llm::session::edge_headers(caller.context_id.map(crate::llm::session::Origin::context));
+    let answer = ask_within(kernel, &prepared, &request, council, deadline, &carried.waits, edge).await;
     let elapsed = asked.elapsed();
     span.record("council.ms", elapsed.as_millis() as u64);
     let response = match answer {

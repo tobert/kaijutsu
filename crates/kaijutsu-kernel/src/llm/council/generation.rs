@@ -157,7 +157,7 @@ impl Client {
         let started = std::time::Instant::now();
         let mut recorded = false;
         let mut client_self = self.clone();
-        // Taken here, on the turn's span: the call runs on a task of its own.
+        // Taken once, for the call and its resends.
         let edge = crate::llm::session::edge_headers(crate::llm::session::origin(&opts));
         client_self.client = client_self.client.clone().with_headers(edge);
         let ride_spec_clone = ride_spec;

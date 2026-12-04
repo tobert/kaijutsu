@@ -693,18 +693,23 @@ mod tests {
         assert!(matches!(err, CouncilError::Decode { what: "status", .. }), "{err:?}");
     }
 
-    /// A client's headers go on every call; a call's own header of the same
-    /// name wins.
+    /// A client's headers go on every call, a later one replacing an earlier
+    /// of the same name; a call's own header of the same name wins.
     #[tokio::test]
     async fn a_clients_headers_go_on_every_call() {
-        let (base, seen) = serve(vec![reply(500, "{}"), reply(500, "{}")]).await;
-        let c = client(&base).with_headers([("x-session-id", "s1".to_string()), ("content-type", "text/x-no".to_string())]);
+        let (base, seen) = serve(vec![reply(500, "{}"), reply(500, "{}"), reply(500, "{}")]).await;
+        let c = client(&base)
+            .with_headers([("x-session-id", "s0".to_string()), ("content-type", "text/x-mine".to_string())])
+            .with_headers([("x-session-id", "s1".to_string())]);
         let _ = c.identity().await;
         let _ = c.put_object("image/png", vec![1], Duration::from_secs(5)).await;
+        let _ = c.post_spec(&gate_spec()).await;
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 2);
+        assert_eq!(seen.len(), 3);
         assert!(seen.iter().all(|r| r.header("x-session-id") == Some("s1")), "{seen:?}");
         assert_eq!(seen[1].header("content-type"), Some("image/png"));
+        let types: Vec<_> = seen[2].headers.iter().filter(|(n, _)| n == "content-type").map(|(_, v)| v.as_str()).collect();
+        assert_eq!(types, ["text/x-mine"], "a body with the client's content-type takes no JSON default");
     }
 
     /// An error status names its request by the `request-id` header, else

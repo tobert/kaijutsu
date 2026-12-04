@@ -545,11 +545,10 @@ mod tests {
     }
 
     /// A turn's generation names its session and context and carries the
-    /// turn span's W3C `traceparent`, though it is sent from a task of its
-    /// own; the identity read before it is made for no context.
+    /// turn span's W3C `traceparent`; the identity read before it is made for
+    /// no context.
     ///
-    /// Falsified by a generation sent without `session::edge_headers`, or with
-    /// them taken on the spawned task, which has no span.
+    /// Falsified by a generation sent without `session::edge_headers`.
     #[tokio::test]
     async fn a_turns_generation_names_its_session_and_trace() {
         use crate::llm::request_dump::RequestTrace;
