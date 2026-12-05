@@ -1463,6 +1463,20 @@ impl KjDispatcher {
                  lifecycle bound it: {e}"
             )),
         }
+        // Bound is not loaded: with tools bound and none loaded, every turn refuses.
+        match self.bound_with_nothing_loaded(new_id, caller.principal_id).await {
+            Ok(Some(n)) => msg.push_str(&format!(
+                " — WARNING: bound to {n} tools with none loaded, so every turn will \
+                 refuse. Its rc create lifecycle needs a `kj tool load` line that worked; \
+                 load some with `kj tool load -c '{id}' '<name>'`, and fix the rc's \
+                 `kj tool load` lines before rotating (rotate refuses this state).",
+                id = new_id.short()
+            )),
+            Ok(None) => {}
+            Err(e) => msg.push_str(&format!(
+                " — WARNING: could not read back which tools it has loaded: {e}"
+            )),
+        }
         KjResult::ok_with_data(msg, serde_json::json!({
             "context_id": new_id.to_hex(),
             "no_model": no_model,
@@ -1528,10 +1542,22 @@ impl KjDispatcher {
         }
 
         match self.rebind_loadout(target_id, row.forked_from, &admission, caller).await {
-            Ok(true) => KjResult::ok(format!(
-                "rebound context {} — the rc create lifecycle assigned it a loadout",
-                target_id.short()
-            )),
+            Ok(true) => match self.bound_with_nothing_loaded(target_id, caller.principal_id).await {
+                Ok(None) => KjResult::ok(format!(
+                    "rebound context {} — the rc create lifecycle assigned it a loadout",
+                    target_id.short()
+                )),
+                Ok(Some(n)) => KjResult::Err(format!(
+                    "kj context rebind: context {id} is bound to {n} tools with none loaded, so every \
+                     turn would still refuse. Fix the `kj tool load` lines in its rc create lifecycle, \
+                     or load some with `kj tool load -c '{id}' '<name>'`.",
+                    id = target_id.short()
+                )),
+                Err(e) => KjResult::Err(format!(
+                    "kj context rebind: the loadout is bound, but reading which tools are loaded failed, \
+                     so the repair is unconfirmed: {e}"
+                )),
+            },
             Ok(false) => KjResult::Err(format!(
                 "kj context rebind: the rc create lifecycle ran but context {} still has \
                  no loadout — its binding step is still failing. Read the context's \
@@ -2583,6 +2609,23 @@ impl KjDispatcher {
                     let fate = attempt.abandon();
                     return KjResult::Err(format!(
                         "kj context rotate: could not read the successor's loadout; {fate}{name} stays live: {e}"
+                    ));
+                }
+            }
+            match self.bound_with_nothing_loaded(successor_id, caller.principal_id).await {
+                Ok(None) => {}
+                Ok(Some(n)) => {
+                    let fate = attempt.abandon();
+                    return KjResult::Err(format!(
+                        "kj context rotate: the successor {successor_id} is bound to {n} tools with none loaded, \
+                         so every turn would refuse; {fate}{name} stays live. Its create lifecycle needs a \
+                         `kj tool load` line that worked; its Error blocks say why"
+                    ));
+                }
+                Err(e) => {
+                    let fate = attempt.abandon();
+                    return KjResult::Err(format!(
+                        "kj context rotate: could not list the successor's bound tools or read its loads; {fate}{name} stays live: {e}"
                     ));
                 }
             }
@@ -5911,6 +5954,65 @@ mod tests {
         assert!(seat.archived_at.is_none() && seat.promoted_at.is_some());
         assert_eq!(db.resolve_context("banto").unwrap(), f.seat);
         assert!(db.get_context(successor).unwrap().unwrap().is_archived(), "the successor is archived");
+    }
+
+    /// A binding step that grants tools but loads none (a live
+    /// `S10-binding.kai` that predates `kj tool load`, or a failed load line).
+    const BIND_WITHOUT_LOADS: &str = "kj binding allow \"builtin.tool_search\"\n";
+
+    /// A rotation fixture whose kernel runs the builtin servers, so bound tools resolve.
+    async fn rotation_fixture_with_builtins() -> RotationFixture {
+        let f = rotation_fixture().await;
+        f.d.kernel()
+            .register_builtin_mcp_servers(f.d.block_store().clone(), f.d.kernel().file_cache().clone(), None, f.d.kernel_db().clone())
+            .await
+            .expect("register builtin mcp servers");
+        f
+    }
+
+    /// A successor bound to tools with none loaded would refuse every turn, so
+    /// rotation does not take over: the predecessor stays live.
+    async fn rotate_refuses_a_successor_bound_with_nothing_loaded_body() {
+        let f = rotation_fixture_with_builtins().await;
+        install_rc_script_file(&f.d, "/config/rc/kohai/create/S10-binding.kai", BIND_WITHOUT_LOADS).await;
+        let refused = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+        assert!(!refused.is_ok(), "{}", refused.message());
+        assert!(refused.message().contains("none loaded") && refused.message().contains("stays live"), "{}", refused.message());
+        let seat = f.d.kernel_db().lock().get_context(f.seat).unwrap().unwrap();
+        assert!(seat.archived_at.is_none(), "the predecessor stays live");
+    }
+
+    #[test]
+    fn rotate_refuses_a_successor_bound_with_nothing_loaded() {
+        crate::on_rc_thread(rotate_refuses_a_successor_bound_with_nothing_loaded_body);
+    }
+
+    /// Create keeps the context but says it is bound to tools with none
+    /// loaded, and how to load them.
+    async fn create_warns_when_the_binding_loaded_nothing_body() {
+        let f = rotation_fixture_with_builtins().await;
+        install_rc_script_file(&f.d, "/config/rc/kohai/create/S10-binding.kai", BIND_WITHOUT_LOADS).await;
+        let result = f.d.dispatch(&[s("context"), s("create"), s("banto"), s("--name"), s("fresh")], &rotation_caller(f.seat, f.banto)).await;
+        assert!(result.is_ok(), "create still succeeds: {}", result.message());
+        let msg = result.message();
+        assert!(msg.contains("WARNING") && msg.contains("none loaded") && msg.contains("kj tool load"), "{msg}");
+    }
+
+    #[test]
+    fn create_warns_when_the_binding_loaded_nothing() {
+        crate::on_rc_thread(create_warns_when_the_binding_loaded_nothing_body);
+    }
+
+    /// The shipped create lifecycle loads its tools, so neither verb complains.
+    async fn create_with_the_shipped_loads_does_not_warn_body() {
+        let f = rotation_fixture_with_builtins().await;
+        let result = f.d.dispatch(&[s("context"), s("create"), s("banto"), s("--name"), s("fresh")], &rotation_caller(f.seat, f.banto)).await;
+        assert!(result.is_ok() && !result.message().contains("WARNING"), "{}", result.message());
+    }
+
+    #[test]
+    fn create_with_the_shipped_loads_does_not_warn() {
+        crate::on_rc_thread(create_with_the_shipped_loads_does_not_warn_body);
     }
 
     #[tokio::test]
@@ -10798,6 +10900,27 @@ mod rebind_tests {
             Ok(true),
             "the rc create lifecycle should have bound it"
         );
+    }
+
+    /// A rebind whose lifecycle binds tools but loads none has repaired
+    /// nothing: every turn would still refuse.
+    #[tokio::test]
+    async fn rebind_does_not_report_success_for_a_binding_with_nothing_loaded() {
+        let d = std::sync::Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        d.kernel().broker().set_db(d.kernel_db().clone()).await;
+        d.kernel()
+            .register_builtin_mcp_servers(d.block_store().clone(), d.kernel().file_cache().clone(), None, d.kernel_db().clone())
+            .await
+            .expect("register builtin mcp servers");
+        install_rc_script_file(&d, "/config/rc/test/create/S10-binding.kai", "kj binding allow \"builtin.tool_search\"\n").await;
+        let ctx = register_context(&d, Some("broken"), None, PrincipalId::new());
+        crate::kj::test_helpers::perform_with_rc_dir(&d, ctx, "test");
+        d.kernel_db().lock().delete_context_binding(ctx).expect("delete the binding row");
+
+        let result = d.dispatch(&[s("context"), s("rebind")], &caller_with_context(ctx)).await;
+        assert!(!result.is_ok(), "rebind must not report success: {}", result.message());
+        assert!(result.message().contains("none loaded") && result.message().contains("kj tool load"), "{}", result.message());
     }
 
     /// Guarding on the outcome is what keeps this a repair instead of a general

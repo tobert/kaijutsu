@@ -917,6 +917,25 @@ impl KjDispatcher {
             .map_err(|e| e.to_string())
     }
 
+    /// How many tools `ctx` is bound to when none of them is loaded: the
+    /// "bound, none loaded" refusal of a turn (`docs/tools.md`), not the
+    /// "loaded but instance not running" one. `None` when it has no bound
+    /// tools or has loaded one. `has_usable_loadout` reads only the binding.
+    pub(crate) async fn bound_with_nothing_loaded(
+        &self,
+        ctx: ContextId,
+        principal: PrincipalId,
+    ) -> Result<Option<usize>, String> {
+        let bound = self.kernel().list_bound_tools(ctx, principal).await.map_err(|e| e.to_string())?;
+        if bound.is_empty() {
+            return Ok(None);
+        }
+        let blocks = self.block_store().block_snapshots(ctx).map_err(|e| e.to_string())?;
+        let loaded = crate::mcp::loaded::loaded_set(&blocks);
+        let any = bound.iter().any(|(_, kt)| loaded.contains(&(kt.instance.clone(), kt.name.clone())));
+        Ok((!any).then_some(bound.len()))
+    }
+
     /// The context's `model` slot, for provenance. `None` when the context
     /// has no `model` slot or it cannot be read.
     pub(crate) fn bound_model_name(&self, context_id: ContextId) -> Option<String> {
