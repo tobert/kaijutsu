@@ -4203,6 +4203,12 @@ fn cas_text(rig: &Rig, hash: &str) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
+fn cas_mime(rig: &Rig, hash: &str) -> String {
+    use kaijutsu_cas::ContentStore;
+    let hash = kaijutsu_cas::ContentHash::from_str_checked(hash).expect("a CAS hash");
+    rig.d.kernel().cas().inspect(&hash).unwrap().expect("the evidence is in the CAS").mime_type
+}
+
 fn evidence(rig: &Rig, decision: &CouncilDecision) -> Option<approval_ledger::council::CouncilEvidence> {
     let db = rig.d.kernel_db();
     let db = db.lock();
@@ -4540,13 +4546,18 @@ async fn a_decisions_decision_keeps_its_evidence_in_the_cas() {
 /// keeps the body as the provider sent it.
 #[tokio::test]
 async fn a_decisions_reply_that_does_not_parse_keeps_its_raw_body() {
-    for body in ["Sorry, I cannot judge this.", r#"{"model": "jev-x", "answers": {}, "usage": {}}"#] {
+    for (body, served) in [
+        ("Sorry, I cannot judge this.", None),
+        (r#"{"model": "jev-x", "answers": {}, "usage": {}}"#, Some("jev-x")),
+    ] {
         let (rig, _) = decisions_rig(Via::Tool, vec![kaijutsu_council::test_server::reply(200, body.to_string())]).await;
         assert_pending(Via::Tool, rig.submit("touch notes.txt").await);
         let decision = the_decision(&rig, &rig.only_ask());
         assert_eq!(decision.decision.outcome, CouncilOutcome::Miss, "{body}");
         let kept = evidence(&rig, &decision).expect("a miss keeps its evidence");
         assert_eq!(cas_text(&rig, &kept.reply_hash.expect("the raw reply is kept")), body);
+        assert_eq!(kept.served_model.as_deref(), served, "{body}");
+        assert!(cas_mime(&rig, &kept.system_hash).contains("json"), "the system text is labeled JSON");
         rig.finish().await;
     }
 }

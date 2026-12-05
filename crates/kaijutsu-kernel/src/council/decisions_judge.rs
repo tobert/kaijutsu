@@ -193,7 +193,7 @@ pub(crate) async fn judge(
     )
     .to_string();
     judged.policy_digest = super::gate::text_digest(&instructions);
-    if let Err(cause) = judged.keep_evidence(kernel, &instructions, &evidence.prompt) {
+    if let Err(cause) = judged.keep_evidence(kernel, &instructions, "application/json", &evidence.prompt) {
         return judged.missed(started, cause);
     }
     let provider = kernel.llm().read().await.get(&resolved.backend);
@@ -210,6 +210,18 @@ pub(crate) async fn judge(
     {
         return judged.missed(started, cause);
     }
+    // A reply that names its model keeps it even when the answers do not match.
+    let served = match &decided.result {
+        Ok(response) => Some(response.model.clone()),
+        Err(_) => decided
+            .raw
+            .as_deref()
+            .and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_string)),
+    };
+    if let Some(model) = &served {
+        judged.keep_served_model(model);
+    }
     let response = match decided.result {
         Ok(response) => response,
         Err(e) => {
@@ -217,7 +229,6 @@ pub(crate) async fn judge(
             return judged.missed(started, cause);
         }
     };
-    judged.keep_served_model(&response.model);
     let usage = &response.usage;
     if let Err(e) = crate::runtime::llm_stream::record_turn_spend(
         kernel.kernel_db(), None, client.provider_name(), &resolved.model,
