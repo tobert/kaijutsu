@@ -66,6 +66,12 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   in-task requests).
 - A legacy `resources/subscribe` subscription is not tracked, so it is not
   re-established after a reconnect; only `subscriptions/listen` streams are.
+- `unregister` sweeps twice (`teardown_subscriptions_for_instance`, then a
+  second sweep for a racing `subscribe`), each under its own
+  `SUBSCRIPTION_TEARDOWN_TIMEOUT`, so a hanging server can cost two windows.
+- `clear_binding` drops subscriptions and parent rows before its fallible
+  durable delete; a failed delete leaves the cached binding live with its
+  subscriptions gone (kaibo review).
 - `shutdown`'s bounded `service.cancel()` has no test; a test server that
   never finishes its close would pin it.
 - `subscribe` racing `shutdown` (the `closed` flag) has no deterministic

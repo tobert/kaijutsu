@@ -51,7 +51,7 @@ fn clean_visible_tool_name(raw: &str) -> String {
 /// Default notification channel capacity.
 const NOTIF_CAPACITY: usize = 256;
 
-/// Bound on the `unsubscribe` calls made when an instance is unregistered.
+/// Bound on one teardown's `unsubscribe` calls (unregister, unbind, binding reset).
 const SUBSCRIPTION_TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Unsubscribe every `(context, instance, server, uri)` together, best-effort, under one
@@ -900,18 +900,11 @@ impl Broker {
 
         let server = self.instances.read().await.get(instance).cloned();
         if let Some(server) = server {
-            let sys = CallContext::system_for_context(context_id);
-            for uri in uris {
-                if let Err(e) = server.unsubscribe(&uri, &sys).await {
-                    tracing::debug!(
-                        context_id = %context_id,
-                        instance = %instance,
-                        uri = %uri,
-                        error = ?e,
-                        "unsubscribe while narrowing a binding failed (best-effort)",
-                    );
-                }
-            }
+            let items = uris
+                .into_iter()
+                .map(|uri| (context_id, instance.clone(), server.clone(), uri))
+                .collect();
+            unsubscribe_bounded(items, "binding narrowing").await;
         }
     }
 
@@ -5880,6 +5873,8 @@ mod tests {
         unsubscribe_fails: std::sync::atomic::AtomicBool,
         /// `unsubscribe` never answers while set.
         unsubscribe_hangs: std::sync::atomic::AtomicBool,
+        /// Every `unsubscribe` call, counted before it hangs or fails.
+        unsubscribe_attempts: std::sync::atomic::AtomicUsize,
         notif_tx: broadcast::Sender<ServerNotification>,
     }
 
@@ -5896,6 +5891,7 @@ mod tests {
                 read_count: std::sync::atomic::AtomicUsize::new(0),
                 unsubscribe_fails: std::sync::atomic::AtomicBool::new(false),
                 unsubscribe_hangs: std::sync::atomic::AtomicBool::new(false),
+                unsubscribe_attempts: std::sync::atomic::AtomicUsize::new(0),
                 notif_tx,
             }
         }
@@ -5986,6 +5982,7 @@ mod tests {
         }
         async fn unsubscribe(&self, uri: &str, _ctx: &CallContext) -> McpResult<()> {
             use std::sync::atomic::Ordering::SeqCst;
+            self.unsubscribe_attempts.fetch_add(1, SeqCst);
             if self.unsubscribe_hangs.load(SeqCst) {
                 std::future::pending::<()>().await;
             }
@@ -6075,6 +6072,33 @@ mod tests {
             .await
             .expect("clear_binding must bound the wait on unsubscribes")
             .unwrap();
+        assert_eq!(server.unsubscribe_attempts.load(std::sync::atomic::Ordering::SeqCst), 4, "every uri is unsubscribed");
+    }
+
+    /// Narrowing a binding away from a server that never answers `unsubscribe` waits once.
+    #[tokio::test(start_paused = true)]
+    async fn unbind_bounds_the_wait_on_unresponsive_unsubscribes() {
+        let (broker, _store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "res").await;
+        let mut mock = ResourceMock::new("res");
+        for n in 0..4 {
+            mock = mock.with_text_resource(&format!("file:///{n}"), "x");
+        }
+        let server = Arc::new(mock);
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let mut call_ctx = CallContext::test();
+        call_ctx.context_id = ctx;
+        let id = InstanceId::new("res");
+        for n in 0..4 {
+            broker.subscribe(&id, &format!("file:///{n}"), &call_ctx).await.unwrap();
+        }
+
+        server.unsubscribe_hangs.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(SUBSCRIPTION_TEARDOWN_TIMEOUT + Duration::from_secs(1), broker.unbind(ctx, &id))
+            .await
+            .expect("unbind must bound the wait on unsubscribes")
+            .unwrap();
+        assert_eq!(server.unsubscribe_attempts.load(std::sync::atomic::Ordering::SeqCst), 4, "every uri is unsubscribed");
     }
 
     /// An external server whose tool list the test can change.
