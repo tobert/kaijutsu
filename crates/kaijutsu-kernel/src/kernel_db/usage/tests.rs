@@ -373,6 +373,27 @@ fn the_refused_turn_scan_uses_the_partial_index() {
     );
 }
 
+/// An existing kernel.db without the partial index gains it on open.
+#[test]
+fn an_existing_db_gains_the_refused_turn_index_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kernel.db");
+    {
+        let db = KernelDb::open(&path).unwrap();
+        db.conn.execute_batch("DROP INDEX IF EXISTS idx_turns_refused;").unwrap();
+    }
+    let db = KernelDb::open(&path).unwrap();
+    let has_idx: bool = db
+        .conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_turns_refused')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(has_idx, "idx_turns_refused must be created when an existing db opens");
+}
+
 /// A call's hosted tool counts land on its turn, so `tool_prices` can price
 /// them; a call that ran none adds no row.
 ///
