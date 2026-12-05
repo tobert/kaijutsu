@@ -9,6 +9,13 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 ## Tool loading: what S0, S1, and S1b leave open (2026-12-03)
 
 `docs/tools.md` owns the design; S2 onward are its slices.
+- **The loaded read-back evaluates with the caller's principal.**
+  `bound_with_nothing_loaded` and `kj tool list` list bound tools as the
+  caller, while turns list them as the requester, so a `ListTools` hook with
+  `match_principal` could make them disagree.
+- **Loads on a not-yet-running instance pass create and rotate.** They refuse
+  at turn time (naming the instance), by design for externals that start
+  later.
 - **Only kohai loads `done`.** senpai, banto, and person bind no
   `builtin.turn`, so an autonomous turn there still ends on a text reply. If
   turns there should close with `done`, bind and load it in their rc.
