@@ -130,8 +130,6 @@ A rotation asked for inside a context's own running turn now defers its archive 
   `track_row_from` falls back to 0; both hard-code `BEATS_PER_BAR` instead of
   `TrackInfo.beats_per_phrase`. Use one helper, show `--`, and leave the tempo
   keys inert.
-- `ensure_svg` does not cache a failed rasterization, so a bad SVG re-parses
-  every frame.
 - A hydrate failure for the stage's score context is only logged.
 - Lane L6 items not taken today: F6.9, F6.10, F6.13, F6.15, and blank-line
   drift in `run/terminal.rs` and `signals.rs`.
