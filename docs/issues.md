@@ -25,10 +25,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   spent banto's scripted mock turns at a racy moment, so the scenario writes
   a no-op over it. The senpai wake is not covered there; a scripted banto
   turn for the wake would restore it.
-- **Stale `coder` names.** Tests that pass still say `coder` in places:
-  `council/gate_e2e.rs` fixtures and `[rc.coder.*]` gate text,
-  `kaijutsu-server/tests/{cli_init,cli_keyring,approval_identity_wire}.rs`,
-  and strings in `kj/rc.rs`, `kj/shadow.rs`, `kj/drift.rs`.
 - **Deploy.** `rc reseed` leaves live rc files that differ from the seed
   alone, and a context created from a live `S10-binding.kai` without its
   `kj tool load` lines refuses every turn. Contexts made before this change
