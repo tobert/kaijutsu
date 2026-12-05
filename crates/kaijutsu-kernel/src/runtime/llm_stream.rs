@@ -27,6 +27,14 @@ use kaijutsu_types::{ContextId, PrincipalId};
 use crate::runtime::interrupt::ContextInterruptState;
 use super::turn_state::{ConversationCache, TurnLease};
 
+mod instructions;
+mod lifetime;
+mod write_point;
+
+use instructions::{instruct, rotation_signoff_notice};
+use lifetime::{finish_turn_record, record_turn_end, settle_refusal, settle_rotation};
+use write_point::{advance_past_non_history_blocks, advance_write_point};
+
 #[derive(Debug, thiserror::Error)]
 enum StreamFailure {
     #[error("Could not persist model output: {0}")]
@@ -954,95 +962,6 @@ pub(crate) use crate::llm::hydrate::{InstructionForm, SYSTEM_MESSAGES_TOOL, syst
 /// Kernel instruction form for contexts offered `done`.
 pub(crate) const INSTRUCTION_FORM: InstructionForm = InstructionForm::SystemMessagesTool;
 
-/// Advance `anchor` over the blocks that follow it, stopping before the first
-/// block for which `stops` is true. A stopped-at block, and everything after
-/// it, stays after the write point so `live_tail` still delivers it.
-fn advance_write_point(
-    blocks: &[kaijutsu_types::BlockSnapshot],
-    anchor: &mut kaijutsu_types::BlockId,
-    stops: impl Fn(&kaijutsu_types::BlockSnapshot) -> bool,
-) {
-    let Some(pos) = blocks.iter().position(|b| b.id == *anchor) else {
-        return;
-    };
-    if let Some(last) = blocks[pos + 1..].iter().take_while(|b| !stops(b)).last() {
-        *anchor = last.id;
-    }
-}
-
-/// Advance `anchor` past any non-history-eligible blocks (such as async RC
-/// `Trace` blocks) that landed after it mid-turn, stopping before the first
-/// unsent draft, held drift, or history-eligible block (like live user input)
-/// so `live_tail` still delivers it.
-fn advance_past_non_history_blocks(
-    documents: &SharedBlockStore,
-    context_id: ContextId,
-    anchor: &mut kaijutsu_types::BlockId,
-) {
-    let mut last = None;
-    let _ = documents.with_blocks_after(context_id, anchor, |b| {
-        if b.status == Status::Draft
-            || b.is_held_drift()
-            || crate::llm::hydrate::is_history_eligible(b)
-        {
-            return false;
-        }
-        last = Some(b.id);
-        true
-    });
-    if let Some(id) = last {
-        *anchor = id;
-    }
-}
-
-/// Record a kernel instruction and deliver it with any input pending after
-/// the turn's write point. The block follows that input in the log, so
-/// hydration renders them together, in the context's form, as this turn
-/// sends them.
-#[allow(clippy::too_many_arguments)]
-async fn instruct(
-    kernel: &Kernel,
-    documents: &SharedBlockStore,
-    kernel_db: &Arc<parking_lot::Mutex<KernelDb>>,
-    media_slots: &crate::model_resolution::TurnMediaSlots,
-    context_id: ContextId,
-    turn_id: kaijutsu_types::TurnId,
-    mailbox: &crate::ConversationMailbox,
-    media_cache: &crate::llm::media_cache::MediaBase64Cache,
-    messages: &mut Vec<LlmMessage>,
-    write_point: &mut kaijutsu_types::BlockId,
-    carried: &mut Vec<kaijutsu_types::BlockId>,
-    text: &str,
-) -> Result<(), StreamFailure> {
-    let blocks = documents.block_snapshots(context_id)
-        .map_err(|error| StreamFailure::LiveInput(error.to_string()))?;
-    let pending = mailbox.live_tail(&blocks, write_point).map_err(StreamFailure::LiveInput)?;
-    let after = pending.delivered.last().copied().unwrap_or(*write_point);
-    documents.insert_block_as(context_id, None, Some(&after), Role::System, BlockKind::Notification, text,
-        Status::Done, ContentType::Plain, Some(PrincipalId::system()))?;
-    deliver_live_input(kernel, documents, kernel_db, media_slots, context_id, turn_id, mailbox, media_cache, messages, write_point,
-        carried, Delivery::Instruction).await?;
-    Ok(())
-}
-
-/// What the rotation signoff call tells the model: this turn's last inference,
-/// and what it may do in it.
-fn rotation_signoff_notice(successor: Option<ContextId>, offers_done: bool) -> String {
-    let successor = successor
-        .map(|successor| format!("`{}`", successor.to_hex()))
-        .unwrap_or_else(|| "its successor".to_string());
-    let offer = if offers_done {
-        "The only tool is `done`: call it with your signoff, or reply in words."
-    } else {
-        "No tool is offered: reply in words."
-    };
-    format!(
-        "`kj context rotate` is under way here: {successor} takes over when this turn ends, and this \
-         context is then archived with its archive lifecycle. This is your last call. {offer} The \
-         turn ends after it either way."
-    )
-}
-
 /// The file a call writes, when it is a file tool that names one: `edit` or
 /// `write` with a `path`, made absolute against the call's cwd. Calls in one
 /// batch that write the same file run in call order.
@@ -1668,93 +1587,6 @@ mod hydration_tests {
             "sent draft must reach live_tail; delivered: {:?}",
             tail.delivered
         );
-    }
-
-    /// Traces and other non-history blocks after the anchor are all skipped,
-    /// up to the first history-eligible block.
-    #[test]
-    fn advance_past_non_history_blocks_advances_over_trace_run() {
-        let documents = shared_block_store(PrincipalId::new());
-        let context_id = ContextId::new();
-        documents
-            .create_document(context_id, DocumentKind::Conversation, None)
-            .expect("create document");
-        let p = PrincipalId::new();
-        let model_block = documents
-            .insert_block_as(context_id, None, None, Role::Model, BlockKind::Text, "hi",
-                Status::Done, ContentType::Plain, Some(p))
-            .expect("model block");
-        let t1 = documents
-            .insert_block_as(context_id, None, Some(&model_block), Role::System, BlockKind::Trace, "t1",
-                Status::Done, ContentType::Plain, Some(PrincipalId::system()))
-            .expect("t1");
-        let t2 = documents
-            .insert_block_as(context_id, None, Some(&t1), Role::System, BlockKind::Trace, "t2",
-                Status::Done, ContentType::Plain, Some(PrincipalId::system()))
-            .expect("t2");
-        documents
-            .insert_block_as(context_id, None, Some(&t2), Role::User, BlockKind::Text, "live",
-                Status::Done, ContentType::Plain, Some(p))
-            .expect("live input");
-        let mut anchor = model_block;
-        advance_past_non_history_blocks(&documents, context_id, &mut anchor);
-        assert_eq!(anchor, t2);
-    }
-
-    /// Mid-turn RC `Trace` blocks that append after the turn's current block
-    /// must be skipped past before inserting the next streamed block, without
-    /// skipping past unseen live user input or anchoring onto an unsent draft.
-    #[test]
-    fn advance_past_non_history_blocks_skips_mid_turn_traces_without_skipping_live_input() {
-        let documents = shared_block_store(PrincipalId::new());
-        let context_id = ContextId::new();
-        documents
-            .create_document(context_id, DocumentKind::Conversation, None)
-            .expect("create document");
-        let p = PrincipalId::new();
-        let model_block = documents
-            .insert_block_as(
-                context_id, None, None, Role::Model, BlockKind::Thinking, "hmm",
-                Status::Done, ContentType::Plain, Some(p),
-            )
-            .expect("insert model block");
-        let draft = documents
-            .insert_block_as(
-                context_id, None, Some(&model_block), Role::User, BlockKind::Text, "wip",
-                Status::Draft, ContentType::Plain, Some(p),
-            )
-            .expect("insert draft");
-
-        // Only a draft after anchor -> anchor stays on model_block.
-        let mut anchor = model_block;
-        advance_past_non_history_blocks(&documents, context_id, &mut anchor);
-        assert_eq!(anchor, model_block, "never anchor onto an unsent draft");
-
-        // RC trace appends after the draft, followed by live user input -> the
-        // anchor stays before the draft, so the draft is delivered once sent.
-        let rc_trace = documents
-            .insert_block_as(
-                context_id, None, Some(&draft), Role::System, BlockKind::Trace, " * S10 [ ok ]",
-                Status::Done, ContentType::Plain, Some(PrincipalId::system()),
-            )
-            .expect("insert rc trace");
-        let _live_input = documents
-            .insert_block_as(
-                context_id, None, Some(&rc_trace), Role::User, BlockKind::Text, "wait",
-                Status::Done, ContentType::Plain, Some(p),
-            )
-            .expect("insert live input");
-
-        advance_past_non_history_blocks(&documents, context_id, &mut anchor);
-        assert_eq!(
-            anchor, model_block,
-            "a trace after an unsent draft must not carry the anchor past the draft"
-        );
-
-        // Without the draft in the way, traces advance and live input stops.
-        let mut anchor = rc_trace;
-        advance_past_non_history_blocks(&documents, context_id, &mut anchor);
-        assert_eq!(anchor, rc_trace, "stop before live user input");
     }
 }
 
@@ -2980,126 +2812,6 @@ async fn process_llm_stream(
             }
             std::panic::resume_unwind(panic);
         }
-    }
-}
-
-/// Settle the rotation this turn deferred to its end: run the predecessor's
-/// `archive` lifecycle, then commit — archive it and hand its label, ring
-/// seat, and handoff pointer to the successor.
-///
-/// The turn's outcome is already published, so there is no caller left to
-/// return to: the dispatcher writes the outcome as a kernel notice in the
-/// predecessor's log (which archive keeps), and a failure leaves the
-/// predecessor live with the successor unlabeled for inspection, as a
-/// rotation that stops before its commit does. The turn still holds the
-/// context's conversation lock, so no new turn starts on the predecessor
-/// while this runs. It runs after `fire_done`, which admits the `done` verb
-/// while the predecessor is still live.
-async fn settle_rotation(kernel: &Arc<Kernel>, rotation: crate::runtime::turn_state::PendingRotation) {
-    let (predecessor, successor) = (rotation.predecessor, rotation.successor);
-    let Some(dispatcher) = kernel.broker().kj_dispatcher().await else {
-        tracing::error!(
-            %predecessor, %successor,
-            "no kj dispatcher is wired; the deferred rotation cannot settle, so the predecessor stays live and the successor is unlabeled"
-        );
-        return;
-    };
-    match dispatcher.settle_rotation(rotation).await {
-        Ok(message) => tracing::info!(%predecessor, %successor, "the deferred rotation settled: {message}"),
-        Err(error) => tracing::error!(
-            %predecessor, %successor,
-            "the deferred rotation did not settle: {error}"
-        ),
-    }
-}
-
-/// Close the turn's `turns` row with how `event` ended it. Returns the
-/// message of a failed write, for the caller to turn into the turn's failure.
-fn finish_turn_record(kernel_db: &parking_lot::Mutex<KernelDb>, event: &TurnFlow, refused: bool) -> Option<String> {
-    let (turn_id, stop_reason) = match event {
-        TurnFlow::Completed { turn_id, reason, .. } => (*turn_id, reason.as_str()),
-        TurnFlow::Failed { turn_id, .. } if refused => (*turn_id, "refused"),
-        TurnFlow::Failed { turn_id, .. } => (*turn_id, "failed"),
-        _ => unreachable!("only terminal events close a turn"),
-    };
-    kernel_db.lock()
-        .finish_turn(turn_id, kaijutsu_types::now_millis() as i64, stop_reason)
-        .err()
-        .map(|error| format!("Could not write the turn record: {error}"))
-}
-
-/// A refusal repeats for the same request, so the turn that met one stops.
-/// Its error block stays in the log for people and leaves the model's
-/// history, and the context's continuation closes to automatic resume. A
-/// drive or wake is held separately, by [`Kernel::refusal_hold`], which reads
-/// the turn's `refused` stop reason until a person's prompt starts a newer
-/// turn. A write fault is logged; the turn already ended.
-fn settle_refusal(
-    documents: &SharedBlockStore,
-    kernel_db: &parking_lot::Mutex<KernelDb>,
-    context_id: ContextId,
-    error_block: &kaijutsu_types::BlockId,
-) {
-    if let Err(error) = documents.set_ephemeral(context_id, error_block, true) {
-        tracing::error!(%context_id, %error, "could not keep the refusal's error block out of the model's history");
-    }
-    if let Err(error) = kernel_db.lock().record_continuation_interrupt(
-        context_id, PrincipalId::system(), kaijutsu_types::now_millis() as i64)
-    {
-        tracing::error!(%context_id, %error, "could not close the continuation after a refusal");
-    }
-}
-
-/// The notice a turn that ended without a complete reply leaves for the
-/// next one, or `None` for a turn that finished. It is short, says no reply
-/// was given, and asks the model not to pick the turn up unprompted. After a
-/// refusal ([`settle_refusal`]) it says only that the provider declined the
-/// request and that the next message carries on from the last result.
-fn turn_end_notice(event: &TurnFlow, refused: bool) -> Option<String> {
-    const TAIL: &str = "It gave no complete reply; do not resume it unless asked.";
-    if refused && matches!(event, TurnFlow::Failed { .. }) {
-        return Some("[The previous request got no reply because the provider declined it. Continue from the last result.]".into());
-    }
-    match event {
-        TurnFlow::Completed { reason: TurnStopReason::Cancelled { .. }, .. } =>
-            Some(format!("[The previous turn was interrupted before it finished. {TAIL}]")),
-        TurnFlow::Failed { error, .. } => {
-            let line = error.lines().next().unwrap_or_default().trim().trim_end_matches('.');
-            let reason: String = line.chars().take(200).collect();
-            let cut = if reason.len() < line.len() { "..." } else { "" };
-            Some(format!("[The previous turn failed before it finished: {reason}{cut}. {TAIL}]"))
-        }
-        _ => None,
-    }
-}
-
-/// Record, as a kernel instruction, that the turn ended without a complete
-/// reply. It lands after the turn's own blocks and before the first user
-/// block after `start` that the model never read, so the next turn reads the
-/// prompt, any partial reply, this notice, then the new input. A write fault
-/// is logged: the turn already ended, and its error block still says why.
-fn record_turn_end(
-    documents: &SharedBlockStore,
-    context_id: ContextId,
-    start: &kaijutsu_types::BlockId,
-    mailbox: &crate::llm::ConversationMailbox,
-    event: &TurnFlow,
-    refused: bool,
-) {
-    let Some(notice) = turn_end_notice(event, refused) else { return };
-    let anchor = documents.block_snapshots(context_id).map(|blocks| {
-        let from = blocks.iter().position(|b| b.id == *start).map_or(0, |i| i + 1);
-        let cut = blocks[from..].iter().position(|b| b.role == Role::User && !mailbox.has_seen(&b.id))
-            .map_or(blocks.len(), |i| from + i);
-        blocks[..cut].last().map(|b| b.id)
-    });
-    let written = match anchor {
-        Ok(after) => documents.insert_block_as(context_id, None, after.as_ref(), Role::System,
-            BlockKind::Notification, &notice, Status::Done, ContentType::Plain, Some(PrincipalId::system())),
-        Err(error) => Err(error),
-    };
-    if let Err(error) = written {
-        tracing::error!(%context_id, %error, "could not record that the turn ended without a reply");
     }
 }
 
