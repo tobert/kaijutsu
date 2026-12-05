@@ -605,23 +605,13 @@ mod tests {
         }
     }
 
-    /// Run `f` under a scoped subscriber and return what it logged. A parallel
-    /// test can cache `Interest::never` for the callsite, and rebuilding races
-    /// with its registration, so rebuild and retry until the event lands.
+    /// Run `f` under a scoped subscriber and return what it logged.
     fn capture_log(f: impl Fn()) -> String {
-        for _ in 0..50 {
-            let buf = Buf::default();
-            let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_ansi(false).finish();
-            tracing::subscriber::with_default(sub, || {
-                tracing::callsite::rebuild_interest_cache();
-                f();
-            });
-            let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-            if log.contains("llm request") {
-                return log;
-            }
-        }
-        panic!("the request info line never reached the scoped subscriber");
+        crate::test_logs::pin_interest();
+        let buf = Buf::default();
+        let sub = tracing_subscriber::fmt().with_writer(buf.clone()).with_ansi(false).finish();
+        tracing::subscriber::with_default(sub, f);
+        String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
     }
 
     #[test]

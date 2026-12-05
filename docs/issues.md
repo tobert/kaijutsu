@@ -19,9 +19,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - **Only kohai loads `done`.** senpai, banto, and person bind no
   `builtin.turn`, so an autonomous turn there still ends on a text reply. If
   turns there should close with `done`, bind and load it in their rc.
-- **`request_dump` log-capture tests retry.** The tracing interest cache races
-  under parallel tests; `capture_log` rebuilds the cache and retries up to 50
-  times. A serialized subscriber would make the tests deterministic.
 - **`session_scenario` silences the kohai `done` lifecycle.** The shipped
   `kohai/done/S10-notify.kai` wakes the senpai when a lane's turn ends, which
   spent banto's scripted mock turns at a racy moment, so the scenario writes
