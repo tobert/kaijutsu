@@ -270,12 +270,11 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj cas rm: invalid hash: {}", e)),
         };
 
-        let named = {
-            let db = self.kernel().kernel_db();
-            let db = db.lock();
-            approval_ledger::council::council_evidence_naming(db.conn_for_ledger(), &hash.to_string())
-        };
-        match named {
+        // The KernelDb lock stays held through the remove, so no judgment can
+        // record this object as evidence between the check and the delete.
+        let db = self.kernel().kernel_db();
+        let db = db.lock();
+        match approval_ledger::council::council_evidence_naming(db.conn_for_ledger(), &hash.to_string()) {
             Ok(None) => {}
             Ok(Some(decision)) => {
                 let id: String = decision.iter().map(|b| format!("{b:02x}")).collect();
@@ -584,7 +583,12 @@ mod tests {
         let caller = test_caller();
         let dir = tempfile::tempdir().expect("tmpdir");
         let mut hashes = Vec::new();
-        for (name, text) in [("kept.txt", "judged transcript"), ("free.txt", "unreferenced")] {
+        for (name, text) in [
+            ("prompt.txt", "judged transcript"),
+            ("free.txt", "unreferenced"),
+            ("system.txt", "the policy"),
+            ("reply.txt", "the reply"),
+        ] {
             let src = dir.path().join(name);
             std::fs::write(&src, text).unwrap();
             let put = dispatcher.dispatch_cas(&["put".to_string(), src.to_string_lossy().into_owned()], &caller);
@@ -597,17 +601,19 @@ mod tests {
             let conn = db.conn_for_ledger();
             conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
             conn.execute(
-                "INSERT INTO council_evidence (decision_id, system_hash, prompt_hash) VALUES (X'0102', 'sys', ?1)",
-                [&hashes[0]],
+                "INSERT INTO council_evidence (decision_id, system_hash, prompt_hash, reply_hash) VALUES (X'0102', ?1, ?2, ?3)",
+                [&hashes[2], &hashes[0], &hashes[3]],
             )
             .unwrap();
             conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
         }
-        let refused = dispatcher.dispatch_cas(&["rm".to_string(), hashes[0].clone()], &caller);
-        assert!(!refused.is_ok(), "{refused:?}");
-        assert!(refused.message().contains("council_evidence") && refused.message().contains("0102"), "{refused:?}");
-        let got = dispatcher.dispatch_cas(&["get".to_string(), hashes[0].clone()], &caller);
-        assert!(got.is_ok(), "the referenced object is still there: {got:?}");
+        for kept in [0, 2, 3] {
+            let refused = dispatcher.dispatch_cas(&["rm".to_string(), hashes[kept].clone()], &caller);
+            assert!(!refused.is_ok(), "{refused:?}");
+            assert!(refused.message().contains("council_evidence") && refused.message().contains("0102"), "{refused:?}");
+            let got = dispatcher.dispatch_cas(&["get".to_string(), hashes[kept].clone()], &caller);
+            assert!(got.is_ok(), "the referenced object is still there: {got:?}");
+        }
         let removed = dispatcher.dispatch_cas(&["rm".to_string(), hashes[1].clone()], &caller);
         assert!(removed.is_ok(), "{removed:?}");
     }

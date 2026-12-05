@@ -275,14 +275,14 @@ impl Judged {
 
     /// Keep what the judge is about to read in the CAS, before it is asked.
     /// `Err` is a miss cause: a judgment is never made without its evidence.
-    pub(crate) fn keep_evidence(&mut self, kernel: &crate::Kernel, system: &str, prompt: &str) -> Result<(), String> {
+    pub(crate) fn keep_evidence(&mut self, kernel: &crate::Kernel, system: &str, system_mime: &str, prompt: &str) -> Result<(), String> {
         use kaijutsu_cas::ContentStore;
         let store = |bytes: &str, mime: &str| {
             kernel.cas().store(bytes.as_bytes(), mime).map(|h| h.to_string())
                 .map_err(|e| format!("the {} evidence could not be kept in the CAS: {e}", self.kind.noun()))
         };
         self.evidence = Some(JudgeEvidence {
-            system_hash: store(system, "text/markdown")?,
+            system_hash: store(system, system_mime)?,
             prompt_hash: store(prompt, "text/plain")?,
             reply_hash: None,
             served_model: None,
@@ -589,7 +589,7 @@ pub(crate) async fn judge(
     let system = format!("{}\n\n{ANSWER_FORMAT}", evidence.policy);
     judged.policy_digest = super::gate::text_digest(&system);
     let text = evidence.prompt;
-    if let Err(cause) = judged.keep_evidence(kernel, &system, &text) {
+    if let Err(cause) = judged.keep_evidence(kernel, &system, "text/markdown", &text) {
         return judged.missed(started, cause);
     }
     let Some(provider) = kernel.llm().read().await.get(&resolved.backend) else {

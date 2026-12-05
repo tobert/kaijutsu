@@ -775,7 +775,9 @@ pub struct CouncilEvidence {
     pub system_hash: String,
     pub prompt_hash: String,
     pub reply_hash: Option<String>,
-    /// The model the provider reports having served, when a reply named one.
+    /// The model the provider reports having served. A Decisions reply that
+    /// names none (Gemini's) falls back to the model asked for; `None` when
+    /// no reply named a model.
     pub served_model: Option<String>,
 }
 
@@ -816,7 +818,8 @@ pub fn council_evidence_naming(conn: &Connection, hash: &str) -> Result<Option<V
     Ok(conn
         .query_row(
             "SELECT decision_id FROM council_evidence
-              WHERE system_hash = ?1 OR prompt_hash = ?1 OR reply_hash = ?1 LIMIT 1",
+              WHERE system_hash = ?1 OR prompt_hash = ?1 OR reply_hash = ?1
+              ORDER BY decision_id LIMIT 1",
             [hash],
             |row| row.get(0),
         )
