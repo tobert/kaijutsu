@@ -507,6 +507,9 @@ impl KjDispatcher {
             let Some(topic) = db.get_topic(hit.context_id).ok().flatten() else {
                 continue;
             };
+            if !self.topic_has_visible_posts(topic.document_id) {
+                continue;
+            }
             let board_label = format_board_label(&db, topic.board_id);
             lines.push(format!(
                 "{:.2}  {}  {}/{}  {}",
