@@ -372,6 +372,10 @@ impl KittyStore {
             return Some(hit);
         }
         let Some(raster) = rasterize_svg(svg, max_cols, max_rows, self.cell_px) else {
+            // Edited sources and resizes make new keys; keep the set bounded.
+            if self.failed.len() >= DEFAULT_MAX_IMAGES {
+                self.failed.clear();
+            }
             self.failed.insert(key);
             return None;
         };

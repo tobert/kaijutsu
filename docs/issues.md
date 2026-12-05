@@ -36,6 +36,16 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   left no `rc_dir_renamed` migration as `director`→`banto` did; reseed could
   refuse or name the characters before moving a directory they run.
 
+- **Characters left on rc dir `coder`: migrate or not? (needs Amy).**
+  `RC_DIR_RENAMES` (`kernel_db/migrate_rc_dir.rs`) still maps
+  `default`→`coder`, a directory that no longer ships, and nothing moves a
+  character off `coder`. A `coder`→`kohai` migration at database open was
+  tried and dropped: `contrib/agent-dev/bootstrap.sh` creates
+  `$project-coder --rc coder` on purpose with its own overlay and
+  `[rc.coder]` gate layer, which a rename would silently break, and it would
+  run before the reseed guard could see the character. A host's `[rc.coder]`
+  gate sections apply to nobody once contexts run `kohai` (only a warning).
+
 ## kaijutsu-mcp stdio bridge: what deleting service mode leaves open (2026-11-27)
 - `tests/mrtr_tasks.rs` `on_cancelled_cancels_matching_inflight_token` seeds
   the in-flight map by hand (`track_inflight_token`). Drive it through a real
