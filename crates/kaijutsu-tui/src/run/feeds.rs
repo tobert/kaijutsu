@@ -45,6 +45,12 @@ pub(super) struct Feeds {
     /// it; a switch to a context already being hydrated waits for that one
     /// rather than starting a second.
     pub(super) hydrating: std::collections::HashSet<ContextId>,
+    /// Contexts whose running rehydrate round needs another: the mirror
+    /// asked for a snapshot again (a buffer overflow dropped deliveries, or
+    /// a second resubscribe) while a round was already in flight, and that
+    /// round's snapshot may predate what was lost. [`rerun_if_stale`] starts
+    /// the next round when the running one lands.
+    pub(super) stale: std::collections::HashSet<ContextId>,
 }
 
 impl Feeds {
@@ -54,6 +60,7 @@ impl Feeds {
             tasks: std::collections::HashMap::new(),
             hydrated_tx,
             hydrating: std::collections::HashSet::new(),
+            stale: std::collections::HashSet::new(),
             actor,
         }
     }
@@ -84,6 +91,7 @@ impl Feeds {
     /// in-memory map, no wire round trip, so this stays safe to call from
     /// inside `event_loop` without awaiting anything.
     fn stop(&mut self, context_id: ContextId) {
+        self.stale.remove(&context_id);
         if let Some(task) = self.tasks.remove(&context_id) {
             task.abort();
         }
@@ -308,8 +316,27 @@ pub(super) fn apply_feed(
     if apply_delivery(app, feeds, context_id, event) == Rehydrate::Needed {
         if let Some(view) = app.views.get_mut(&context_id) {
             view.mirror.begin_rehydrate();
+            // A round already in flight read its snapshot before this
+            // request; `start_rehydrate` would drop the request, so remember
+            // it for when that round lands.
+            if feeds.hydrating.contains(&context_id) {
+                feeds.stale.insert(context_id);
+            }
             start_rehydrate(bridge, context_id, feeds);
         }
+    }
+}
+
+/// Run the rehydrate a landed round left owing ([`Feeds::stale`]): the
+/// mirror asked again mid-round, so the snapshot just applied may predate
+/// deliveries it dropped. A released context has nothing to refresh.
+pub(super) fn rerun_if_stale(bridge: &KernelBridge, app: &mut App, context_id: ContextId, feeds: &mut Feeds) {
+    if !feeds.stale.remove(&context_id) {
+        return;
+    }
+    if let Some(view) = app.views.get_mut(&context_id) {
+        view.mirror.begin_rehydrate();
+        start_rehydrate(bridge, context_id, feeds);
     }
 }
 
@@ -732,6 +759,67 @@ pub(super) mod tests {
         let ids: Vec<_> =
             app.views.get(&id).expect("the view survives a successful rehydrate").mirror.blocks().iter().map(|b| b.id).collect();
         assert!(ids.contains(&x.id), "the version-8 delivery must not be lost: {ids:?}");
+    }
+
+    /// A `BufferOverflow` mid-round drops the mirror's buffer, and the
+    /// running round's snapshot was read before those deliveries: landing it
+    /// alone would leave the transcript short. The round must be re-run.
+    #[test]
+    fn an_overflow_during_a_rehydrate_reruns_it_when_the_round_lands() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().expect("build a runtime");
+        let _entered = runtime.enter();
+
+        let id = ContextId::new();
+        let a = text_block(id, 1, "a");
+        let mut app = App::new("amy");
+        let mut mirror = ContextMirror::new(id);
+        mirror.apply_snapshot(vec![a.clone()], 5).unwrap();
+        app.views.insert(id, ContextView::new(mirror));
+        let (mut feeds, _hydrated) = feeds_for_test();
+        let bridge = KernelBridge::never_answers_for_test();
+
+        apply_feed(&bridge, &mut app, id, FeedEvent::Resubscribed, &mut feeds);
+        assert!(feeds.hydrating.contains(&id));
+
+        let change = |version| {
+            FeedEvent::Changed(ContextDelivery {
+                context_id: id,
+                events: vec![VersionedChange {
+                    version,
+                    change: ContextChange::TextAppended { block_id: a.id, suffix: "x".into() },
+                }],
+                version,
+            })
+        };
+        for version in 6..=(5 + kaijutsu_client::MAX_BUFFERED_DELIVERIES as u64 + 1) {
+            apply_feed(&bridge, &mut app, id, change(version), &mut feeds);
+        }
+        assert!(feeds.stale.contains(&id), "the overflow must mark the running round stale");
+
+        // The round lands and is answered; the loop clears `hydrating` first.
+        feeds.hydrating.remove(&id);
+        assert!(land_rehydrate(&mut app, &mut feeds, id, vec![a.clone()], 7));
+        rerun_if_stale(&bridge, &mut app, id, &mut feeds);
+
+        assert!(feeds.hydrating.contains(&id), "a second round must be in flight");
+        assert!(!feeds.stale.contains(&id));
+        assert!(!app.views[&id].mirror.is_hydrated(), "the mirror buffers again until the second snapshot");
+    }
+
+    /// A round with no overflow behind it leaves nothing owing.
+    #[test]
+    fn a_clean_round_is_not_rerun() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().expect("build a runtime");
+        let _entered = runtime.enter();
+        let id = ContextId::new();
+        let mut app = App::new("amy");
+        let mut mirror = ContextMirror::new(id);
+        mirror.apply_snapshot(vec![], 5).unwrap();
+        app.views.insert(id, ContextView::new(mirror));
+        let (mut feeds, _hydrated) = feeds_for_test();
+        let bridge = KernelBridge::never_answers_for_test();
+        rerun_if_stale(&bridge, &mut app, id, &mut feeds);
+        assert!(!feeds.hydrating.contains(&id));
     }
 
     /// Another hole the same buffering window opens: `apply_delivery`'s
