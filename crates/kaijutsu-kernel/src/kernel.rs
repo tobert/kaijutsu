@@ -862,6 +862,13 @@ impl Kernel {
             .register_silently(shell_readonly_server, InstancePolicy::for_shell(self))
             .await?;
 
+        let shell_check_server = Arc::new(
+            crate::mcp::servers::ShellCheckServer::new(Arc::downgrade(&self.broker)),
+        );
+        self.broker
+            .register_silently(shell_check_server, InstancePolicy::for_kernel(self))
+            .await?;
+
         let background_server = Arc::new(
             crate::mcp::servers::ShellOperationsServer::new(Arc::downgrade(&self.broker)),
         );

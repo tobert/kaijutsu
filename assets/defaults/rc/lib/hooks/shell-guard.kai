@@ -28,10 +28,10 @@ if test -z "${KJ_TOOL_PLAN:-}"; then
   first_line=$(echo $plan_error | head -n 1 | cut -c 1-300)
   case "$plan_error" in
     *parse*)
-      echo "blocked: kaish cannot parse this command: ${first_line}. Fix the syntax (`help syntax` lists the language), or write a short script file and run it with `bash '<file>'`." >&2
+      echo "blocked: kaish cannot parse this command: ${first_line}. Fix the syntax (`help syntax` lists the language) and check it with `shell_check` before running it." >&2
       ;;
     *)
-      echo "blocked: kaish could not check this command (${first_line:-no reason given}), and the shell-escape guard denies what it cannot check. Fix the command, or write a short script file and run it with `bash '<file>'`." >&2
+      echo "blocked: kaish could not check this command (${first_line:-no reason given}), and the shell-escape guard denies what it cannot check. Fix the command and check it with `shell_check`." >&2
       ;;
   esac
   exit 1
