@@ -31,7 +31,8 @@ use super::{KjCaller, KjDispatcher, KjResult};
     no_binary_name = true
 )]
 pub(crate) struct InterruptArgs {
-    /// Context to interrupt (label or id). Required: there is no default to
+    /// Context to interrupt (label or id); a seat without `operator` reaches
+    /// itself, its senpai, and its direct kohai. Required: there is no default to
     /// the caller's own current context, so a bare `kj interrupt` cannot
     /// stop the caller's own turn by accident.
     target: String,
@@ -60,7 +61,7 @@ impl KjDispatcher {
             }
         };
 
-        // Whoever can drive a context can stop it too — same gate as `kj drive`.
+        // Whoever can drive a context can stop it too — same gate and target scope as `kj drive`.
         if let Err(denied) = self.require_cap(caller, crate::mcp::Capability::Drive, "interrupt") {
             return denied;
         }
@@ -72,6 +73,9 @@ impl KjDispatcher {
                 Err(e) => return KjResult::Err(format!("kj interrupt: {e}")),
             }
         };
+        if let Err(denied) = self.require_drive_scope(caller, target, "interrupt") {
+            return denied;
+        }
 
         let outcome = match self.kernel().interrupt_context(target, parsed.immediate, caller.principal_id) {
             Ok(outcome) => outcome,
@@ -283,6 +287,47 @@ mod tests {
         d.kernel_db().lock().upsert_context_binding(ctx, &binding).unwrap();
         let result = d.dispatch(&[s("interrupt"), s("target")], &c).await;
         assert!(result.is_ok(), "interrupt with the `drive` cap should pass: {}", result.message());
+    }
+
+    /// A seat holding `drive` without `operator` interrupts itself, its
+    /// senpai, and (with `senpai`) its direct kohai, as `kj drive` reaches.
+    #[tokio::test]
+    async fn interrupt_is_scoped_like_drive() {
+        use crate::mcp::Capability;
+        let d = test_dispatcher().await;
+        let principal = PrincipalId::new();
+        let root = register_context(&d, Some("up"), None, principal);
+        let lead = register_context(&d, Some("lead"), None, principal);
+        let kohai = register_context(&d, Some("worker"), None, principal);
+        let other = register_context(&d, Some("other"), None, principal);
+        d.kernel_db().lock().set_context_senpai(lead, Some(root)).unwrap();
+        d.kernel_db().lock().set_context_senpai(kohai, Some(lead)).unwrap();
+        let _leases = [root, lead, kohai, other].map(|c| d.kernel().turns().begin(c));
+        let mut binding = crate::mcp::ContextToolBinding::new();
+        binding.grant(Capability::Drive);
+        binding.grant(Capability::Senpai);
+        d.kernel_db().lock().upsert_context_binding(lead, &binding).unwrap();
+        let c = caller_with_context(lead);
+
+        let result = d.dispatch(&[s("interrupt"), s("other")], &c).await;
+        assert!(!result.is_ok(), "an unrelated context is out of scope");
+        assert!(result.message().contains("direct kohai"), "{}", result.message());
+        for reachable in ["lead", "up", "worker"] {
+            let result = d.dispatch(&[s("interrupt"), s(reachable)], &c).await;
+            assert!(result.is_ok(), "{reachable}: {}", result.message());
+        }
+
+        binding = crate::mcp::ContextToolBinding::new();
+        binding.grant(Capability::Drive);
+        d.kernel_db().lock().upsert_context_binding(lead, &binding).unwrap();
+        let result = d.dispatch(&[s("interrupt"), s("worker")], &c).await;
+        assert!(!result.is_ok(), "without `senpai` a kohai is out of scope");
+
+        binding.grant(Capability::Operator);
+        binding.grant(Capability::House);
+        d.kernel_db().lock().upsert_context_binding(lead, &binding).unwrap();
+        let result = d.dispatch(&[s("interrupt"), s("other")], &c).await;
+        assert!(result.is_ok(), "`operator` reaches any context: {}", result.message());
     }
 
     #[tokio::test]
