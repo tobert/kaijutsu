@@ -95,8 +95,6 @@ From reviews of the board slices (`docs/board.md`):
 - `board_search_semantic` does not filter hits through
   `topic_has_visible_posts`; the index drops an emptied topic, so this is a
   second guard.
-- Split `kj/board.rs` (about 3k lines) into read, write, moderation, and
-  settle modules beside `board/policy.rs`.
 - **Slice 4 (`kj handoff` migration).** Intentionally deferred until `kj board` has live mileage: route `<char>/handoff` through boards, update `S16-handoff.kai`, move continuation close to `kj context signoff`, migrate `handoff_ctx` rows, and delete `kj/handoff.rs`.
 - **Plain `kj context archive <senpai>` archives the context board** when no other live context holds `board_id`, even if live kohai still address it via `.senpai` (rotation is safe because the successor receives `board_id` first).
 - **`kj board read --include-hidden` and `kj ledger list` previews** show pending held posts to non-moderators (`kj/board.rs`); gate `--include-hidden` or split `--include-held` for moderators/authors if stricter visibility is wanted.
