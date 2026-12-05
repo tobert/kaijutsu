@@ -146,6 +146,12 @@ impl KernelHudStore {
         self.by_context.entry(context_id).or_default().last_vibe = Some(vibe.to_string());
     }
 
+    /// Drop everything held for `context_id`, once it is archived. An
+    /// in-flight guard that drops later finds no entry and does nothing.
+    pub fn forget(&self, context_id: ContextId) {
+        self.by_context.remove(&context_id);
+    }
+
     /// Read the current ephemeral telemetry for `context_id`.
     pub fn snapshot(&self, context_id: ContextId) -> LiveHudSnapshot {
         let Some(entry) = self.by_context.get(&context_id) else {
@@ -305,15 +311,17 @@ pub async fn build_context_huds(
             map
         };
 
+        let refused = db
+            .contexts_with_refused_latest_turn()
+            .map_err(|e| format!("hud: refusal holds unreadable: {e}"))?;
+
         for &id in listed {
             let mut hud = ContextHud::default();
             if let Some(crate::ContextModelLookup::Model(m)) = bound_by_ctx.get(&id) {
                 hud.is_council_backend = council_backends.contains(&m.backend);
                 hud.decide_program = m.tunables.decide.as_deref().and_then(short_decide_program);
             }
-            hud.held_refusal = db
-                .last_turn_was_refused(id)
-                .map_err(|e| format!("hud: refusal hold of context {} unreadable: {e}", id.short()))?;
+            hud.held_refusal = refused.contains(&id);
             hud.control_count = control_counts.get(&id).copied().unwrap_or(0);
 
             if let Some(cfg) = &gate_config {
@@ -362,6 +370,18 @@ mod tests {
         assert_eq!(store.snapshot(ctx).judging_tool.as_deref(), Some("shell"));
         drop(g2);
         assert_eq!(store.snapshot(ctx).judging_tool, None);
+    }
+
+    #[test]
+    fn forget_drops_a_contexts_telemetry_and_a_late_guard_is_harmless() {
+        let store = KernelHudStore::new();
+        let ctx = ContextId::new();
+        let guard = store.begin_judging(ctx, "shell");
+        store.record_vibe(ctx, Some("🌊"));
+        store.forget(ctx);
+        assert_eq!(store.snapshot(ctx), LiveHudSnapshot::default());
+        drop(guard);
+        assert!(store.by_context.is_empty());
     }
 
     #[test]

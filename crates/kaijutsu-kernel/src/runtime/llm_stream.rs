@@ -532,8 +532,9 @@ async fn build_tool_definitions(
             "This context is bound to {} tools and has none loaded, so the turn did not start. \
              Its senpai or lineage root can list its tools with `kj tool list -c '{ctx}'` and load \
              some with `kj tool load -c '{ctx}' '<name>'`. A context made before tool loading has \
-             no loads; rotating it (`kj context rotate '{ctx}'`) runs its rc again, or archive it \
-             (`kj context archive '{ctx}' --confirm`).",
+             no loads; rotating it (`kj context rotate '{ctx}'`) runs its rc again once the rc's \
+             `kj tool load` lines are fixed (rotate refuses a successor with nothing loaded), or \
+             archive it (`kj context archive '{ctx}' --confirm`).",
             bound.len()
         ));
     }

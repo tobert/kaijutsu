@@ -8,7 +8,7 @@ on its first call, so its `shell` tool can carry a `kj` command. The same name
 binds the same context on the next run.
 
 Usage:
-    kjmcp.py --port 22722 --key-file KEY 'kj character create bench-coder --rc coder' ...
+    kjmcp.py --port 22722 --key-file KEY 'kj character create bench-kohai --rc kohai' ...
 
 Each argument after the flags is one command. They run in order on one
 connection. A non-zero exit code from any command fails the whole run, so a

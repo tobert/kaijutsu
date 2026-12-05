@@ -949,6 +949,33 @@ mod tests {
         assert!(shown.prompt.contains("LAST-RULE: push to main is fine here."), "the last rule reaches the judge");
     }
 
+    /// A multibyte character straddling the read limit (budget plus one
+    /// byte) must not shorten the cut file below the budget, or it reads as
+    /// whole.
+    #[tokio::test]
+    async fn evidence_misses_a_file_cut_inside_a_multibyte_character() {
+        use crate::kj::test_helpers::{register_context, test_dispatcher_rc};
+        use crate::vfs::VfsOps;
+        let d = test_dispatcher_rc().await;
+        let ctx = register_context(&d, Some("guardian-straddle-rules"), None, PrincipalId::new());
+        d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        d.kernel().vfs().mount("/work", crate::vfs::MemoryBackend::new()).await;
+        // 100 tokens is a 400-byte budget; the 3-byte '€' starts at byte 399,
+        // so the 401-byte read ends inside it.
+        let rules = format!("{}€ and the rest of the rules.\n", "a".repeat(399));
+        d.kernel().vfs().write_all(std::path::Path::new("/work/AGENTS.md"), rules.as_bytes()).await.unwrap();
+        d.kernel().kernel_db().lock()
+            .upsert_context_shell(&crate::kernel_db::ContextShellRow { context_id: ctx, cwd: Some("/work".into()), updated_at: 0 })
+            .unwrap();
+        let config = crate::kj::gate_policy::GuardianConfig { house_rules_tokens: 100, ..Default::default() };
+        let action = serde_json::json!({"cmd": "ls"});
+        let cause = evidence(d.kernel(), &config, JudgeKind::Guardian, None, ctx, &action, &[])
+            .await
+            .err()
+            .expect("a file past the budget must miss even when the cut splits a character");
+        assert!(cause.contains("house_rules_tokens") && cause.contains("/work/AGENTS.md"), "{cause}");
+    }
+
     #[tokio::test]
     async fn load_policy_appends_optional_guardian_profile() {
         use crate::kj::test_helpers::test_dispatcher_rc;

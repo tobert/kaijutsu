@@ -298,12 +298,11 @@ pub(crate) async fn house_rules(kernel: &crate::Kernel, seat: ContextId, house_r
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(text) => Ok(Some(HouseRules { path: shown, text })),
                 Err(e) => {
-                    // A cut can split a character; keep the valid prefix.
-                    let valid = e.utf8_error().valid_up_to();
-                    if valid + 4 > limit as usize {
-                        let mut bytes = e.into_bytes();
-                        bytes.truncate(valid);
-                        Ok(Some(HouseRules { path: shown, text: String::from_utf8(bytes).unwrap_or_default() }))
+                    // The read stopped inside a character: keep the bytes read,
+                    // with the partial character as U+FFFD. Dropping it instead
+                    // could leave the text under the budget and read as whole.
+                    if e.utf8_error().error_len().is_none() && e.as_bytes().len() == limit as usize {
+                        Ok(Some(HouseRules { path: shown, text: String::from_utf8_lossy(e.as_bytes()).into_owned() }))
                     } else {
                         tracing::warn!(path = %shown, "house rules are not UTF-8");
                         Err(format!("house rules {shown} are not valid UTF-8"))
