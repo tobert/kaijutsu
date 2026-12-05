@@ -164,9 +164,6 @@ A rotation asked for inside a context's own running turn now defers its archive 
 - **A draft that survives a shell submit is hidden from its submitter.**
 
 ## Overdue splits and duplicate dependencies (2026-11-27)
-- `kj/context.rs` is about 11k lines; the rotation machinery
-  (`context_rotate`, `RotationAttempt`, `settle_rotation_steps`,
-  `abandon_rotation`, detach/attach helpers) belongs in `kj/rotate.rs`.
 - `runtime/llm_stream.rs` is about 11k lines; split the write-point,
   instruction, and lifetime pieces from the stream loop.
 - The kernel carries OpenTelemetry 0.31 (`kaish-opentelemetry`, for kaish
