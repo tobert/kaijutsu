@@ -308,6 +308,8 @@ pub struct KittyStore {
     pub cell_px: CellPixels,
     next_id: u32,
     cache: HashMap<u64, CachedImage>,
+    /// Keys whose SVG failed to rasterize; a retry would fail the same way.
+    failed: HashSet<u64>,
     lru: VecDeque<u64>,
     /// Keys asked for since the last [`Self::take_pending_wire`]: the frame
     /// being built draws them, so eviction leaves them alone.
@@ -330,6 +332,7 @@ impl KittyStore {
             cell_px: CellPixels::default(),
             next_id: 1,
             cache: HashMap::new(),
+            failed: HashSet::new(),
             lru: VecDeque::new(),
             in_use: HashSet::new(),
             pending_wire: Vec::new(),
@@ -355,7 +358,7 @@ impl KittyStore {
         max_cols: u16,
         max_rows: u16,
     ) -> Option<CachedImage> {
-        if !self.enabled {
+        if !self.enabled || self.failed.contains(&key) {
             return None;
         }
         self.in_use.insert(key);
@@ -368,7 +371,10 @@ impl KittyStore {
             self.lru.push_back(key);
             return Some(hit);
         }
-        let raster = rasterize_svg(svg, max_cols, max_rows, self.cell_px)?;
+        let Some(raster) = rasterize_svg(svg, max_cols, max_rows, self.cell_px) else {
+            self.failed.insert(key);
+            return None;
+        };
         let id = self.alloc_id();
         self.pending_wire
             .push(encode_upload_rgba(id, raster.px_w, raster.px_h, &raster.rgba));
@@ -409,6 +415,7 @@ impl KittyStore {
     pub fn clear(&mut self) {
         let had_anything = !self.cache.is_empty() || !self.pending_wire.is_empty();
         self.cache.clear();
+        self.failed.clear();
         self.lru.clear();
         self.in_use.clear();
         self.pending_wire.clear();
@@ -497,6 +504,23 @@ mod tests {
         let _ = store.ensure_svg(3, svg, 20, 10).unwrap();
         let wire = store.take_pending_wire();
         assert!(wire.iter().any(|w| w == "\x1b_Ga=d,d=I,i=1,q=2;\x1b\\"));
+    }
+
+    /// A failed rasterization is remembered per key, so a frame does not
+    /// re-parse the same bad SVG; `clear` (a resize or resume) forgets it.
+    #[test]
+    fn a_failed_rasterization_is_cached_until_clear() {
+        let bad = "<svg this is not svg";
+        let mut store = KittyStore::enabled(CellPixels { width: 10, height: 20 });
+
+        assert!(store.ensure_svg(7, bad, 20, 10).is_none());
+        assert!(store.failed.contains(&7), "the failure is recorded for the key");
+        assert!(store.take_pending_wire().is_empty());
+        assert!(store.ensure_svg(7, bad, 20, 10).is_none());
+        assert!(store.take_pending_wire().is_empty());
+
+        store.clear();
+        assert!(store.failed.is_empty(), "clear forgets failures so a new cell size can retry");
     }
 
     /// An image a frame already asked for is on screen when the frame is
