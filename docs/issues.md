@@ -38,6 +38,9 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   create kohai` refused until `kj character set kohai --rc kohai`. The rename
   left no `rc_dir_renamed` migration as `director`→`banto` did; reseed could
   refuse or name the characters before moving a directory they run.
+  alone, and a context created from a live `S10-binding.kai` without its
+  `kj tool load` lines refuses every turn. Contexts made before this change
+  also refuse until rotated or archived.
 
 - **Characters left on rc dir `coder`: migrate or not? (needs Amy).**
   `RC_DIR_RENAMES` (`kernel_db/migrate_rc_dir.rs`) still maps

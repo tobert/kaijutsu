@@ -402,6 +402,40 @@ fn reseed_rc_files_with(
     Ok(report)
 }
 
+/// Refuse a forced reseed that would move aside a retired directory some
+/// character still names as its rc dir: the character's next `kj context
+/// create` would refuse. `characters` is `(name, rc_dir)`. A directory with a
+/// `.keep` file stays put and is not a problem. The error names each
+/// directory and character, and how to repoint them.
+pub fn check_retired_dirs_unused(
+    root: &std::path::Path,
+    characters: &[(String, Option<String>)],
+) -> Result<(), String> {
+    let mut lines = Vec::new();
+    for dir in RETIRED_RC_DIRS {
+        if std::fs::symlink_metadata(root.join(dir)).is_err() || is_kept(root, dir) {
+            continue;
+        }
+        let users: Vec<&str> = characters
+            .iter()
+            .filter(|(_, rc)| rc.as_deref() == Some(*dir))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if !users.is_empty() {
+            lines.push(format!("  {dir}/ is the rc directory of: {}", users.join(", ")));
+        }
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to move retired rc directories that characters still run:\n{}\n\
+         Repoint each character with `kj character set <name> --rc <dir>`, or create \
+         <dir>.keep beside the directory to leave it where it is, then reseed again.",
+        lines.join("\n")
+    ))
+}
+
 /// Move retired directory `dir` aside to a name nothing holds. A name taken
 /// between choosing it and moving makes the mover fail with `AlreadyExists`;
 /// the next name is tried.
@@ -1337,6 +1371,28 @@ mod tests {
         std::fs::create_dir_all(root.join("director/create")).unwrap();
         std::os::unix::fs::symlink("../../lib/create/S20-cache.kai", root.join("director/create/S20-cache.kai")).unwrap();
         std::fs::write(root.join("director/create/S60-mine.kai"), "kj context set . --env MINE=1\n").unwrap();
+    }
+
+    #[test]
+    fn retired_dir_a_character_runs_blocks_the_forced_reseed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("coder")).unwrap();
+        let chars = vec![
+            ("kohai".to_string(), Some("coder".to_string())),
+            ("amy".to_string(), Some("person".to_string())),
+            ("bare".to_string(), None),
+        ];
+        let err = check_retired_dirs_unused(root, &chars).unwrap_err();
+        assert!(err.contains("coder/") && err.contains("kohai") && !err.contains("amy"), "{err}");
+        assert!(err.contains("kj character set <name> --rc <dir>"), "{err}");
+        // Nobody runs it, or it is kept, or it is absent: no complaint.
+        check_retired_dirs_unused(root, &chars[1..]).unwrap();
+        std::fs::write(root.join("coder.keep"), "").unwrap();
+        check_retired_dirs_unused(root, &chars).unwrap();
+        std::fs::remove_dir(root.join("coder")).unwrap();
+        std::fs::remove_file(root.join("coder.keep")).unwrap();
+        check_retired_dirs_unused(root, &chars).unwrap();
     }
 
     /// The one directory beside `root` that moved aside from `dir`.
