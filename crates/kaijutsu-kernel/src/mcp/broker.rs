@@ -54,6 +54,34 @@ const NOTIF_CAPACITY: usize = 256;
 /// Bound on the `unsubscribe` calls made when an instance is unregistered.
 const SUBSCRIPTION_TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Unsubscribe every `(context, instance, server, uri)` together, best-effort, under one
+/// [`SUBSCRIPTION_TEARDOWN_TIMEOUT`]: N unresponsive servers must not cost N waits.
+async fn unsubscribe_bounded(
+    items: Vec<(ContextId, InstanceId, Arc<dyn McpServerLike>, String)>,
+    during: &str,
+) {
+    let all = futures::future::join_all(items.into_iter().map(
+        |(ctx_id, instance, server, uri)| async move {
+            let sys = CallContext::system_for_context(ctx_id);
+            if let Err(e) = server.unsubscribe(&uri, &sys).await {
+                tracing::debug!(
+                    context_id = %ctx_id,
+                    instance = %instance,
+                    uri = %uri,
+                    error = ?e,
+                    "unsubscribe during {during} failed (best-effort)",
+                );
+            }
+        },
+    ));
+    if tokio::time::timeout(SUBSCRIPTION_TEARDOWN_TIMEOUT, all).await.is_err() {
+        tracing::warn!(
+            "unsubscribing during {during} did not finish within \
+             {SUBSCRIPTION_TEARDOWN_TIMEOUT:?}; abandoning the rest",
+        );
+    }
+}
+
 /// Max `HookAction::Invoke` depth per Tokio task. A drop guard restores the
 /// count on unwind. Further recursion returns `McpError::HookRecursionLimit`.
 pub(crate) const MAX_HOOK_DEPTH: u32 = 4;
@@ -641,32 +669,11 @@ impl Broker {
             .await
             .retain(|(_, i, _), _| i != instance);
         if let Some(server) = server {
-            // Together, under one bound: N unresponsive subscriptions must not
-            // cost N waits.
-            let unsubscribe_all = futures::future::join_all(to_teardown.into_iter().map(
-                |(ctx_id, uri)| async move {
-                    let sys = CallContext::system_for_context(ctx_id);
-                    if let Err(e) = server.unsubscribe(&uri, &sys).await {
-                        tracing::debug!(
-                            context_id = %ctx_id,
-                            instance = %instance,
-                            uri = %uri,
-                            error = ?e,
-                            "unsubscribe during unregister failed (best-effort)",
-                        );
-                    }
-                },
-            ));
-            if tokio::time::timeout(SUBSCRIPTION_TEARDOWN_TIMEOUT, unsubscribe_all)
-                .await
-                .is_err()
-            {
-                tracing::warn!(
-                    instance = %instance,
-                    "unsubscribing during unregister did not finish within \
-                     {SUBSCRIPTION_TEARDOWN_TIMEOUT:?}; abandoning the rest",
-                );
-            }
+            let items = to_teardown
+                .into_iter()
+                .map(|(ctx_id, uri)| (ctx_id, instance.clone(), server.clone(), uri))
+                .collect();
+            unsubscribe_bounded(items, "unregister").await;
         }
     }
 
@@ -1129,21 +1136,14 @@ impl Broker {
             })
         };
         if let Some(set) = pending {
-            let system_ctx = CallContext::system_for_context(*context_id);
+            let mut items = Vec::with_capacity(set.len());
             for (instance, uri) in set {
                 let server = self.instances.read().await.get(&instance).cloned();
-                if let Some(server) = server
-                    && let Err(e) = server.unsubscribe(&uri, &system_ctx).await
-                {
-                    tracing::debug!(
-                        context_id = %context_id,
-                        instance = %instance,
-                        uri = %uri,
-                        error = ?e,
-                        "unsubscribe during clear_binding failed (best-effort)",
-                    );
+                if let Some(server) = server {
+                    items.push((*context_id, instance, server, uri));
                 }
             }
+            unsubscribe_bounded(items, "clear_binding").await;
         }
         // Drop any parent-block entries for this context.
         self.resource_parents
@@ -6049,6 +6049,31 @@ mod tests {
         tokio::time::timeout(SUBSCRIPTION_TEARDOWN_TIMEOUT + Duration::from_secs(1), broker.unregister(&id))
             .await
             .expect("unregister must bound the wait on unsubscribes")
+            .unwrap();
+    }
+
+    /// Unbinding a context whose servers never answer `unsubscribe` waits once.
+    #[tokio::test(start_paused = true)]
+    async fn clear_binding_bounds_the_wait_on_unresponsive_unsubscribes() {
+        let (broker, _store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "res").await;
+        let mut mock = ResourceMock::new("res");
+        for n in 0..4 {
+            mock = mock.with_text_resource(&format!("file:///{n}"), "x");
+        }
+        let server = Arc::new(mock);
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let mut call_ctx = CallContext::test();
+        call_ctx.context_id = ctx;
+        let id = InstanceId::new("res");
+        for n in 0..4 {
+            broker.subscribe(&id, &format!("file:///{n}"), &call_ctx).await.unwrap();
+        }
+
+        server.unsubscribe_hangs.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(SUBSCRIPTION_TEARDOWN_TIMEOUT + Duration::from_secs(1), broker.clear_binding(&ctx))
+            .await
+            .expect("clear_binding must bound the wait on unsubscribes")
             .unwrap();
     }
 
