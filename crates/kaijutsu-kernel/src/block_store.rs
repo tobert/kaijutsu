@@ -3401,6 +3401,12 @@ impl BlockStore {
 
     /// Hydrate one document from the DB. Returns `false` if already loaded or missing;
     /// errors on corrupt snapshots or oplog entries (leaving DB rows untouched).
+    /// Drop a loaded document from memory so a test can exercise the lazy load.
+    #[cfg(test)]
+    pub(crate) fn evict_for_test(&self, context_id: ContextId) {
+        self.documents.remove(&context_id);
+    }
+
     pub fn load_one_from_db(&self, context_id: ContextId) -> BlockStoreResult<bool> {
         use dashmap::mapref::entry::Entry;
 
