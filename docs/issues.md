@@ -442,7 +442,10 @@ Six `cyber_policy` refusals landed on one `gpt-6.2-sol` senpai context in a day 
 - **A refusal logs the request's shape (`llm.refusal`) and the server's metadata is logged (`llm.server_metadata`).** Shape and sizes only, never text. Read them with `journalctl --user -u kaijutsu | grep -E 'llm.refusal|llm.server_metadata'` after the next refusal. Compare the refused request with the turns before it.
 - **Server signals still not acted on.** Codex reads `openai_verification_recommendation` (`trusted_access_for_cyber`) and `openai_chatgpt_moderation_metadata` from `response.metadata`, the `OpenAI-Model` reroute header, and the safety-buffering headers. We log the metadata only.
 - **A refusal should raise an ask.** A refused turn now stops: its error block leaves the model's history, the notice tells the model to carry on from the last result, and the continuation closes to automatic resume until a new drive or prompt. That stop should also be a decision a person sees: a ledger ask (`Origin::Refusal`, like `Origin::Drift` an ask that never executes source) whose approval opens a new epoch and resumes the context, and whose denial leaves it stopped. Its text names the provider's decision and says that sending again may be refused again, and that `kj context rotate` continues from a handoff. Needs the origin in `approval-ledger`, the reviewer routing for the refused context, `kj ledger` rendering, and the approval worker's resume.
-- **The senpai's tool surface** includes `admin`, `config-write`, `house`, `system`, `builtin.bindings`, and the ledger verbs, which Codex's agent never has. Moving context operations to a banto supervisor would shrink it. A seat that holds `drive` without `operator` reaches only itself and its senpai (`kj drive`), so a senpai without `operator` could not drive its own kohai until that rule also covers the contexts that answer to it.
+- **The senpai's tool surface** includes `admin`, `config-write`, `house`, `system`, `builtin.bindings`, and the ledger verbs, which Codex's agent never has. Moving context operations to a banto supervisor would shrink it. A seat that holds `drive` with `senpai` but without `operator` reaches itself, its senpai, and its direct kohai (`kj drive`, `kj interrupt`).
+
+- **A senpai's `kj context rotate` of a direct kohai that is not a `kohai` character** re-runs that character's create lifecycle: another path around the create rule (`senpai_allowed` admits rotate).
+- **The RPC `interruptContext` is unscoped.** It serves a person's client, which is probably intended.
 
 ## Stale banto prompt tests (2026-11-30)
 
@@ -750,7 +753,7 @@ wire suites on 2 MiB and keep a sensor that fails when a nest outgrows it
 
 ## The `done` verb and the senpai wake: what is left (2026-11-22)
 
-The `done` rc verb, `kj drive --if-idle`, and the rule that a seat holding `drive` without `operator` reaches only itself and its senpai are in (`rc/mod.rs`, `kj/drive.rs`, `docs/rc.md`, "The `done` verb"). Tested on the mock provider; not yet run on the live kernel. Open:
+The `done` rc verb, `kj drive --if-idle`, and the rule that a seat holding `drive` without `operator` reaches only itself, its senpai, and (with `senpai`) its direct kohai are in (`rc/mod.rs`, `kj/drive.rs`, `docs/rc.md`, "The `done` verb"). Tested on the mock provider; not yet run on the live kernel. Open:
 
 - **Deploy.** A host made before this has no `kohai/done/S10-notify.kai`, and its `kohai/create/S10-binding.kai` lacks `drive`; `kaijutsu-server rc reseed` leaves a differing binding alone, so a live kohai needs `--force` or a hand edit, then a new context (a loadout is copied at create).
 - **A drive into a busy senpai can still leave a seed.** `kj drive --if-idle --prompt …` checks for a running turn before it writes the prompt, but a turn that starts between that check and admission leaves the prompt block in the log with no turn of its own. The atomic admission prevents a second turn.
