@@ -25,7 +25,7 @@ async fn connect(addr: std::net::SocketAddr, key: PrivateKey, name: &str) -> Rpc
 }
 
 fn add_character(kernel: &SharedKernel, id: PrincipalId, name: &str) {
-    kernel.kernel_db.lock().insert_character(&CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+    kernel.kernel_db.lock().insert_character(&CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
         principal_id: id, name: name.to_string(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
     }).expect("insert character");
 }
@@ -74,7 +74,7 @@ fn amy_default_and_escalation_route_approval_over_the_wire() {
         let judge_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let auth = AuthDb::open(&auth_path).unwrap();
         auth.add_key(amy, amy_key.public_key(), Some("amy")).unwrap();
-        auth.add_key(coder, coder_key.public_key(), Some("coder")).unwrap();
+        auth.add_key(coder, coder_key.public_key(), Some("kohai")).unwrap();
         auth.add_key(lead, lead_key.public_key(), Some("lead")).unwrap();
         auth.add_key(judge, judge_key.public_key(), Some("judge")).unwrap();
         drop(auth);
@@ -84,7 +84,7 @@ fn amy_default_and_escalation_route_approval_over_the_wire() {
             SshServer::new(config).run_on_listener_with_kernel_sink(listener, tx).await.unwrap();
         });
         let kernel = rx.await.unwrap();
-        add_character(&kernel, coder, "coder");
+        add_character(&kernel, coder, "kohai");
         add_character(&kernel, lead, "lead");
         add_character(&kernel, judge, "judge");
         let lead_client = connect(addr, lead_key, "lead").await;
@@ -93,7 +93,7 @@ fn amy_default_and_escalation_route_approval_over_the_wire() {
         let row = kernel.kernel_db.lock().get_context(work).unwrap().unwrap();
         assert_eq!(row.created_by, lead);
         assert!(kernel.kernel_db.lock().senpai_of(work).unwrap().is_some(), "the creating context is the new context's senpai");
-        let coder_client = connect(addr, coder_key, "coder").await;
+        let coder_client = connect(addr, coder_key, "kohai").await;
         let (coder_kj, _) = coder_client.bind_kernel().await.unwrap();
         kernel.kernel_db.lock().assign_test_review_recasting(work, Some(coder), None).unwrap();
         kernel.kernel.broker().hooks().write().await.pre_call.entries.push(HookEntry {
