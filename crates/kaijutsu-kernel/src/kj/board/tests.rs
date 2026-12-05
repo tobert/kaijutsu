@@ -775,6 +775,13 @@ async fn semantic_search_skips_topics_without_visible_posts() {
     let after = d.dispatch(&query, &amy).await;
     assert!(after.is_ok(), "{}", after.message());
     assert!(!after.message().contains("audio-graph"), "hidden-only topic leaked:\n{}", after.message());
+
+    // A topic document not yet in memory loads lazily, which takes the db
+    // lock: the search must not hold it then.
+    d.block_store().evict_for_test(audio_id);
+    let unloaded = d.dispatch(&query, &amy).await;
+    assert!(unloaded.is_ok(), "{}", unloaded.message());
+    assert!(!unloaded.message().contains("audio-graph"), "{}", unloaded.message());
 }
 
 #[test]

@@ -85,8 +85,10 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   Advertise it again when a responder routes the request to a person or the
   ledger (`handle_elicitation` in `mcp/servers/external.rs` stays for
   in-task requests).
-- A legacy `resources/subscribe` subscription is not tracked, so it is not
-  re-established after a reconnect; only `subscriptions/listen` streams are.
+- External MCP servers never reconnect: a `Down` server stays down
+  (`mcp/servers/external.rs`, `mark_down`). Once a reconnect exists, it must
+  re-issue legacy `resources/subscribe` subscriptions too; today only
+  `subscriptions/listen` streams re-open, and only on the same live peer.
 - `unregister` sweeps twice (`teardown_subscriptions_for_instance`, then a
   second sweep for a racing `subscribe`), each under its own
   `SUBSCRIPTION_TEARDOWN_TIMEOUT`, so a hanging server can cost two windows.
