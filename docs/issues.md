@@ -40,6 +40,16 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   left no `rc_dir_renamed` migration as `director`→`banto` did; reseed could
   refuse or name the characters before moving a directory they run.
 
+- **A live root in a worker seat cannot `kj context create`.** The dispatch
+  gate's live-root arm covers Archive and Rotate, not Create
+  (`kj/context.rs` `dispatch_context`), so the exemption in `context_create`
+  is reachable only from a senpai seat or `kj session attach`. Drive scope
+  has no live-root arm either.
+- **`kj session attach`'s committed-context fallback can bind a foreign
+  context** when a create is refused before its insert and another writer
+  took the label in between (`kj/session.rs`); the attach lock does not
+  serialize `kj context create` (kaibo review).
+
 ## kaijutsu-mcp stdio bridge: what deleting service mode leaves open (2026-11-27)
 - `tests/mrtr_tasks.rs` `on_cancelled_cancels_matching_inflight_token` seeds
   the in-flight map by hand (`track_inflight_token`). Drive it through a real
