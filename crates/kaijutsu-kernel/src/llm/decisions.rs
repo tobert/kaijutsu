@@ -441,6 +441,14 @@ impl From<RawUsage> for DecisionUsage {
     }
 }
 
+/// What a decisions call produced: the checked answers or the failure, and
+/// the reply body when one arrived.
+#[derive(Debug)]
+pub struct Decided {
+    pub raw: Option<String>,
+    pub result: Result<DecisionResponse, DecideError>,
+}
+
 /// The provider's reply, checked against the request that produced it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecisionResponse {
@@ -682,6 +690,33 @@ impl Client {
         timeout: Duration,
         origin: Option<Origin>,
     ) -> Result<DecisionResponse, DecideError> {
+        self.decide_kept(model, state, questions, timeout, origin).await.result
+    }
+
+    /// [`Self::decide`], also returning the reply body as the provider sent
+    /// it whenever one arrived, whether or not it parsed.
+    pub async fn decide_kept(
+        &self,
+        model: &str,
+        state: serde_json::Value,
+        questions: BTreeMap<String, Choice>,
+        timeout: Duration,
+        origin: Option<Origin>,
+    ) -> Decided {
+        let mut raw = None;
+        let result = self.decide_into(model, state, questions, timeout, origin, &mut raw).await;
+        Decided { raw, result }
+    }
+
+    async fn decide_into(
+        &self,
+        model: &str,
+        state: serde_json::Value,
+        questions: BTreeMap<String, Choice>,
+        timeout: Duration,
+        origin: Option<Origin>,
+        raw: &mut Option<String>,
+    ) -> Result<DecisionResponse, DecideError> {
         let req = DecisionRequest::new(self.wire, model, state, questions)?;
         let timeout = timeout.min(self.request_timeout);
         let timed_out = || DecideError::Timeout(format!("backend '{}' gave no answer within {timeout:?}", self.name));
@@ -701,15 +736,26 @@ impl Client {
             crate::llm::endpoint::observe(slot.as_ref(), &resp);
             let status = resp.status();
             let mut body = Vec::new();
+            let mut truncated = false;
             while let Some(chunk) = resp.chunk().await.map_err(|e| DecideError::Transport(e.to_string()))? {
                 if body.len() + chunk.len() > MAX_REPLY_BYTES {
-                    return Err(DecideError::Unreadable(format!("the reply is larger than {MAX_REPLY_BYTES} bytes")));
+                    body.extend_from_slice(&chunk[..MAX_REPLY_BYTES - body.len()]);
+                    truncated = true;
+                    break;
                 }
                 body.extend_from_slice(&chunk);
             }
-            Ok::<_, DecideError>((status, String::from_utf8_lossy(&body).into_owned()))
+            let mut text = String::from_utf8_lossy(&body).into_owned();
+            if truncated {
+                text.push_str(&format!("\n[truncated: the reply is larger than {MAX_REPLY_BYTES} bytes]"));
+            }
+            Ok::<_, DecideError>((status, text, truncated))
         };
-        let (status, body) = tokio::time::timeout_at(deadline, call).await.map_err(|_| timed_out())??;
+        let (status, body, truncated) = tokio::time::timeout_at(deadline, call).await.map_err(|_| timed_out())??;
+        *raw = Some(body.clone());
+        if truncated {
+            return Err(DecideError::Unreadable(format!("the reply is larger than {MAX_REPLY_BYTES} bytes")));
+        }
         if !status.is_success() {
             return Err(DecideError::Provider { status: status.as_u16(), message: provider_message(&body) });
         }
@@ -1095,6 +1141,17 @@ mod tests {
         let client = Client::new("jev", &format!("{base}/api/alpha/decisions"), "k", Duration::from_secs(5)).unwrap();
         let err = client.choose("m", json!("s"), "verdict", &verdict(), Duration::from_secs(5), None).await.unwrap_err();
         assert!(matches!(&err, DecideError::Unreadable(why) if why.contains("larger than")), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_reply_past_the_body_cap_keeps_its_head_and_a_marker() {
+        let (base, _) = serve(vec![reply(200, "x".repeat(MAX_REPLY_BYTES + 5))]).await;
+        let client = Client::new("jev", &format!("{base}/api/alpha/decisions"), "k", Duration::from_secs(5)).unwrap();
+        let decided = client.decide_kept("m", json!("s"), one("verdict", verdict()), Duration::from_secs(5), None).await;
+        assert!(matches!(&decided.result, Err(DecideError::Unreadable(_))));
+        let raw = decided.raw.expect("the head of the reply is kept");
+        assert!(raw.starts_with("xxxx") && raw.contains("[truncated"), "{}", &raw[raw.len().saturating_sub(80)..]);
+        assert_eq!(raw.matches('x').count(), MAX_REPLY_BYTES);
     }
 
     #[tokio::test]

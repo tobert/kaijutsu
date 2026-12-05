@@ -4203,6 +4203,12 @@ fn cas_text(rig: &Rig, hash: &str) -> String {
     String::from_utf8(bytes).unwrap()
 }
 
+fn cas_mime(rig: &Rig, hash: &str) -> String {
+    use kaijutsu_cas::ContentStore;
+    let hash = kaijutsu_cas::ContentHash::from_str_checked(hash).expect("a CAS hash");
+    rig.d.kernel().cas().inspect(&hash).unwrap().expect("the evidence is in the CAS").mime_type
+}
+
 fn evidence(rig: &Rig, decision: &CouncilDecision) -> Option<approval_ledger::council::CouncilEvidence> {
     let db = rig.d.kernel_db();
     let db = db.lock();
@@ -4527,10 +4533,33 @@ async fn a_decisions_decision_keeps_its_evidence_in_the_cas() {
     rig.submit("echo decisions-ran").await.expect("the decisions judge allows");
     let decision = the_decision(&rig, &rig.only_ask());
     let kept = evidence(&rig, &decision).expect("evidence is recorded");
-    assert!(cas_text(&rig, &kept.system_hash).contains("verdict"));
+    let system = cas_text(&rig, &kept.system_hash);
+    assert!(system.contains("verdict"));
+    assert!(system.contains("\"vibe\""), "the vibe question is part of the kept request: {system}");
     assert!(cas_text(&rig, &kept.prompt_hash).contains("echo decisions-ran"));
     assert!(cas_text(&rig, &kept.reply_hash.expect("the reply is kept")).contains("0.95"));
+    assert_eq!(kept.served_model.as_deref(), Some("typesafe/jev-1.13-20260917"));
     rig.finish().await;
+}
+
+/// A reply that is not JSON, or answers no verdict, is a miss that still
+/// keeps the body as the provider sent it.
+#[tokio::test]
+async fn a_decisions_reply_that_does_not_parse_keeps_its_raw_body() {
+    for (body, served) in [
+        ("Sorry, I cannot judge this.", None),
+        (r#"{"model": "jev-x", "answers": {}, "usage": {}}"#, Some("jev-x")),
+    ] {
+        let (rig, _) = decisions_rig(Via::Tool, vec![kaijutsu_council::test_server::reply(200, body.to_string())]).await;
+        assert_pending(Via::Tool, rig.submit("touch notes.txt").await);
+        let decision = the_decision(&rig, &rig.only_ask());
+        assert_eq!(decision.decision.outcome, CouncilOutcome::Miss, "{body}");
+        let kept = evidence(&rig, &decision).expect("a miss keeps its evidence");
+        assert_eq!(cas_text(&rig, &kept.reply_hash.expect("the raw reply is kept")), body);
+        assert_eq!(kept.served_model.as_deref(), served, "{body}");
+        assert!(cas_mime(&rig, &kept.system_hash).contains("json"), "the system text is labeled JSON");
+        rig.finish().await;
+    }
 }
 
 /// Under `allow_at` the decisions judge bumps with the three probabilities.

@@ -549,7 +549,8 @@ CREATE TABLE IF NOT EXISTS council_evidence (
     decision_id BLOB NOT NULL PRIMARY KEY REFERENCES council_decisions(decision_id) ON DELETE CASCADE,
     system_hash TEXT NOT NULL,
     prompt_hash TEXT NOT NULL,
-    reply_hash  TEXT
+    reply_hash  TEXT,
+    served_model TEXT
 );
 
 -- Post-decision observations of `council-<character>` contexts.
@@ -640,6 +641,7 @@ pub fn migrate(conn: &Connection) -> SqliteResult<()> {
         ],
     )?;
     add_columns_if_missing(conn, "council_decisions", &[("house_rules_head", "TEXT"), ("bump_flavor", "TEXT")])?;
+    add_columns_if_missing(conn, "council_evidence", &[("served_model", "TEXT")])?;
     add_seat_bump_column_if_missing(conn)?;
     add_rc_runs_script_count_column_if_missing(conn)?;
     add_rc_runs_intended_outcome_column_if_missing(conn)?;
@@ -1546,6 +1548,20 @@ mod tests {
                 'bump', 0, 0, 0, 'do_less');",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn migrate_adds_served_model_to_council_evidence_created_without_it() {
+        let conn = Connection::open_in_memory().unwrap();
+        let ddl = DDL.replace("    reply_hash  TEXT,\n    served_model TEXT\n", "    reply_hash  TEXT\n");
+        assert_ne!(ddl, DDL, "the fixture removes served_model from the shipped DDL");
+        conn.execute_batch(&ddl).unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let has: bool = conn
+            .query_row("SELECT COUNT(*) > 0 FROM pragma_table_info('council_evidence') WHERE name = 'served_model'", [], |r| r.get(0))
+            .unwrap();
+        assert!(has);
     }
 
     /// The same regression as
