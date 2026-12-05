@@ -155,11 +155,6 @@ A rotation asked for inside a context's own running turn now defers its archive 
 - A hydrate failure for the stage's score context is only logged.
 - Lane L6 items not taken today: F6.9, F6.10, F6.13, F6.15, and blank-line
   drift in `run/terminal.rs` and `signals.rs`.
-- **`ctrl_z_opens_kernel_kaish_repl_and_fg_returns_to_conversation` drops
-  keystrokes under load.** In a full `cargo test --workspace` run the REPL
-  received `ho "repl-$ANSWER"` for `echo …` (`tests/terminal_fit.rs:1702`);
-  alone it passes 3/3. The harness types before the REPL reads its input;
-  wait for the prompt before typing.
 - **The picker failure is unexplained.** After Enter on the picker row, `switch_seat` never reached the kernel.
 - **A draft that survives a shell submit is hidden from its submitter.**
 

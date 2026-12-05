@@ -1690,8 +1690,10 @@ fn ctrl_z_opens_kernel_kaish_repl_and_fg_returns_to_conversation() {
 
     // Type immediately (Insert mode) and execute a shell variable assignment + echo.
     session.send("ANSWER=42\r");
+    // The finished entry puts the command and its `✓` badge on one row. The
+    // prompt ignores keys while a command runs, so the next line waits for it.
     let set_ok = session.wait_until(Duration::from_secs(5), |screen| {
-        screen_contains_str(screen, "ANSWER=42") && screen_contains_str(screen, "✓")
+        screen.rows(0, screen.size().1).any(|l| l.contains("❯ ANSWER=42") && l.contains('✓'))
     });
     assert!(set_ok, "ASSIGN did not complete: {}", session.dump("after ANSWER=42"));
 
