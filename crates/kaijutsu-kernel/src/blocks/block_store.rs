@@ -180,6 +180,23 @@ impl BlockDocument {
             .collect()
     }
 
+    /// Visit blocks after `anchor` in document order, materializing each
+    /// snapshot only as it is visited; `f` returns `false` to stop. Visits
+    /// nothing if `anchor` is not a live block.
+    pub fn for_each_after(&self, anchor: &BlockId, mut f: impl FnMut(&BlockSnapshot) -> bool) {
+        let ids = self.block_ids_ordered();
+        let Some(pos) = ids.iter().position(|id| id == anchor) else {
+            return;
+        };
+        for id in &ids[pos + 1..] {
+            if let Some(snapshot) = self.get_block_snapshot(id) {
+                if !f(&snapshot) {
+                    return;
+                }
+            }
+        }
+    }
+
     /// Get full text content (concatenation of all blocks).
     pub fn full_text(&self) -> String {
         self.blocks_ordered()

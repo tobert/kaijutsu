@@ -979,12 +979,19 @@ fn advance_past_non_history_blocks(
     context_id: ContextId,
     anchor: &mut kaijutsu_types::BlockId,
 ) {
-    if let Ok(blocks) = documents.block_snapshots(context_id) {
-        advance_write_point(&blocks, anchor, |b| {
-            b.status == Status::Draft
-                || b.is_held_drift()
-                || crate::llm::hydrate::is_history_eligible(b)
-        });
+    let mut last = None;
+    let _ = documents.with_blocks_after(context_id, anchor, |b| {
+        if b.status == Status::Draft
+            || b.is_held_drift()
+            || crate::llm::hydrate::is_history_eligible(b)
+        {
+            return false;
+        }
+        last = Some(b.id);
+        true
+    });
+    if let Some(id) = last {
+        *anchor = id;
     }
 }
 
@@ -1661,6 +1668,37 @@ mod hydration_tests {
             "sent draft must reach live_tail; delivered: {:?}",
             tail.delivered
         );
+    }
+
+    /// Traces and other non-history blocks after the anchor are all skipped,
+    /// up to the first history-eligible block.
+    #[test]
+    fn advance_past_non_history_blocks_advances_over_trace_run() {
+        let documents = shared_block_store(PrincipalId::new());
+        let context_id = ContextId::new();
+        documents
+            .create_document(context_id, DocumentKind::Conversation, None)
+            .expect("create document");
+        let p = PrincipalId::new();
+        let model_block = documents
+            .insert_block_as(context_id, None, None, Role::Model, BlockKind::Text, "hi",
+                Status::Done, ContentType::Plain, Some(p))
+            .expect("model block");
+        let t1 = documents
+            .insert_block_as(context_id, None, Some(&model_block), Role::System, BlockKind::Trace, "t1",
+                Status::Done, ContentType::Plain, Some(PrincipalId::system()))
+            .expect("t1");
+        let t2 = documents
+            .insert_block_as(context_id, None, Some(&t1), Role::System, BlockKind::Trace, "t2",
+                Status::Done, ContentType::Plain, Some(PrincipalId::system()))
+            .expect("t2");
+        documents
+            .insert_block_as(context_id, None, Some(&t2), Role::User, BlockKind::Text, "live",
+                Status::Done, ContentType::Plain, Some(p))
+            .expect("live input");
+        let mut anchor = model_block;
+        advance_past_non_history_blocks(&documents, context_id, &mut anchor);
+        assert_eq!(anchor, t2);
     }
 
     /// Mid-turn RC `Trace` blocks that append after the turn's current block
