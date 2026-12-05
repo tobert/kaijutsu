@@ -2,7 +2,7 @@
 # the first character, answering to the context this runs in, then a context
 # performed by the second, answering to the first. Prints both. A recipe runs
 # on demand; no lifecycle runs it:
-#   PATH="/config/rc/lib/recipes:$PATH" pair banto coder
+#   PATH="/config/rc/lib/recipes:$PATH" pair banto kohai
 set -e
 senpai="$1"
 kohai="$2"

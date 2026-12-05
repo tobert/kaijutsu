@@ -753,7 +753,7 @@ mod tests {
         let performer = PrincipalId::new();
         let db = d.kernel_db().lock();
         db.insert_character(&crate::kernel_db::CharacterRow {
-            rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: performer,
+            rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: performer,
             name: name.into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         })
         .unwrap();
@@ -984,7 +984,7 @@ mod tests {
             })
             .unwrap();
             db.insert_character(&crate::kernel_db::CharacterRow {
-                rc_dir: Some("coder".into()),
+                rc_dir: Some("kohai".into()),
                 console_ctx: None,
                 mcp_hub_ctx: None,
                 principal_id: performer,
@@ -1013,7 +1013,7 @@ mod tests {
         {
             let db = d.kernel_db().lock();
             db.insert_character(&crate::kernel_db::CharacterRow {
-                rc_dir: Some("coder".into()),
+                rc_dir: Some("kohai".into()),
                 console_ctx: None,
                 mcp_hub_ctx: None,
                 principal_id: no_max_performer,

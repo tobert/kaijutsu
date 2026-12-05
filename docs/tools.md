@@ -57,7 +57,7 @@ which the provider runs itself, are a separate mechanism
   running, naming them. Contexts created before this
   design have bindings and no `ToolLoaded` blocks, so they stop here instead of
   running without tools; they are rotated or archived, not migrated. A context
-  bound to no tools at all is unaffected.
+  bound to no tools at all is unaffected. `kj context create` warns when its new context is bound with nothing loaded, and `rotate` refuses such a successor and leaves the predecessor live.
 - **A load applies to the next request in the same turn.** After a step whose
   new blocks include a `ToolLoaded`, the runtime rebuilds the tool list before
   sending the next request. The prefix sensor records the rebuild as an
