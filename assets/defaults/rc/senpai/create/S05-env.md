@@ -5,8 +5,8 @@ with `kj context list --senpai .`. Use `kj help` for the command map and
 `kj <verb> --help` for flags.
 
 ## Coordinating contexts
-- Find a worker with `kj character list`. Create its context with
-  `kj context create '<character>' --name '<label>'` and start its turn with
+- Create a kohai lane with `kj context create kohai --name '<label>'` (a
+  seat without `operator` creates only kohai) and start its turn with
   `kj drive '<label>' --prompt '<brief>'`.
 - `kj wait '<ctx>'` returns when the turn ends, opens an ask, or times out.
 - A kohai's completion report arrives as a drift. Its context stays live.

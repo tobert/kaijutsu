@@ -14,8 +14,9 @@ kj binding allow "builtin.tool_search"
 kj binding allow "builtin.turn"
 # kj verb authorities a kohai works with: fork a context, push and merge
 # drift, drive its senpai, run host commands, and save through the editor.
-# `drive` without `operator` reaches only this context and its senpai, so a
-# kohai can wake the context it answers to and no other.
+# `drive` without `operator` reaches only this context and its senpai (and
+# `kj interrupt` likewise), so a kohai can wake the context it answers to and
+# no other.
 kj binding allow "fork"
 kj binding allow "drift"
 kj binding allow "drive"

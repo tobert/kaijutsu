@@ -42,6 +42,15 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   `kj tool load` lines refuses every turn. Contexts made before this change
   also refuse until rotated or archived.
 
+- **A live root in a worker seat cannot `kj context create`.** The dispatch
+  gate's live-root arm covers Archive and Rotate, not Create
+  (`kj/context.rs` `dispatch_context`), so the exemption in `context_create`
+  is reachable only from a senpai seat or `kj session attach`. Drive scope
+  has no live-root arm either.
+- **`kj session attach`'s committed-context fallback can bind a foreign
+  context** when a create is refused before its insert and another writer
+  took the label in between (`kj/session.rs`); the attach lock does not
+  serialize `kj context create` (kaibo review).
 - **Characters left on rc dir `coder`: migrate or not? (needs Amy).**
   `RC_DIR_RENAMES` (`kernel_db/migrate_rc_dir.rs`) still maps
   `default`→`coder`, a directory that no longer ships, and nothing moves a
@@ -463,7 +472,10 @@ Six `cyber_policy` refusals landed on one `gpt-6.2-sol` senpai context in a day 
 - **A refusal logs the request's shape (`llm.refusal`) and the server's metadata is logged (`llm.server_metadata`).** Shape and sizes only, never text. Read them with `journalctl --user -u kaijutsu | grep -E 'llm.refusal|llm.server_metadata'` after the next refusal. Compare the refused request with the turns before it.
 - **Server signals still not acted on.** Codex reads `openai_verification_recommendation` (`trusted_access_for_cyber`) and `openai_chatgpt_moderation_metadata` from `response.metadata`, the `OpenAI-Model` reroute header, and the safety-buffering headers. We log the metadata only.
 - **A refusal should raise an ask.** A refused turn now stops: its error block leaves the model's history, the notice tells the model to carry on from the last result, and the continuation closes to automatic resume until a new drive or prompt. That stop should also be a decision a person sees: a ledger ask (`Origin::Refusal`, like `Origin::Drift` an ask that never executes source) whose approval opens a new epoch and resumes the context, and whose denial leaves it stopped. Its text names the provider's decision and says that sending again may be refused again, and that `kj context rotate` continues from a handoff. Needs the origin in `approval-ledger`, the reviewer routing for the refused context, `kj ledger` rendering, and the approval worker's resume.
-- **The senpai's tool surface** includes `admin`, `config-write`, `house`, `system`, `builtin.bindings`, and the ledger verbs, which Codex's agent never has. Moving context operations to a banto supervisor would shrink it. A seat that holds `drive` without `operator` reaches only itself and its senpai (`kj drive`), so a senpai without `operator` could not drive its own kohai until that rule also covers the contexts that answer to it.
+- **The senpai's tool surface** includes `admin`, `config-write`, `house`, `system`, `builtin.bindings`, and the ledger verbs, which Codex's agent never has. Moving context operations to a banto supervisor would shrink it. A seat that holds `drive` with `senpai` but without `operator` reaches itself, its senpai, and its direct kohai (`kj drive`, `kj interrupt`).
+
+- **A senpai's `kj context rotate` of a direct kohai that is not a `kohai` character** re-runs that character's create lifecycle: another path around the create rule (`senpai_allowed` admits rotate).
+- **The RPC `interruptContext` is unscoped.** It serves a person's client, which is probably intended.
 
 ## Stale banto prompt tests (2026-11-30)
 
@@ -771,7 +783,7 @@ wire suites on 2 MiB and keep a sensor that fails when a nest outgrows it
 
 ## The `done` verb and the senpai wake: what is left (2026-11-22)
 
-The `done` rc verb, `kj drive --if-idle`, and the rule that a seat holding `drive` without `operator` reaches only itself and its senpai are in (`rc/mod.rs`, `kj/drive.rs`, `docs/rc.md`, "The `done` verb"). Tested on the mock provider; not yet run on the live kernel. Open:
+The `done` rc verb, `kj drive --if-idle`, and the rule that a seat holding `drive` without `operator` reaches only itself, its senpai, and (with `senpai`) its direct kohai are in (`rc/mod.rs`, `kj/drive.rs`, `docs/rc.md`, "The `done` verb"). Tested on the mock provider; not yet run on the live kernel. Open:
 
 - **Deploy.** A host made before this has no `kohai/done/S10-notify.kai`, and its `kohai/create/S10-binding.kai` lacks `drive`; `kaijutsu-server rc reseed` leaves a differing binding alone, so a live kohai needs `--force` or a hand edit, then a new context (a loadout is copied at create).
 - **A drive into a busy senpai can still leave a seed.** `kj drive --if-idle --prompt …` checks for a running turn before it writes the prompt, but a turn that starts between that check and admission leaves the prompt block in the log with no turn of its own. The atomic admission prevents a second turn.
@@ -783,11 +795,8 @@ The `done` rc verb, `kj drive --if-idle`, and the rule that a seat holding `driv
 
 Findings from an Opus review of `8b346f61..HEAD` (Claude's own findings, the refusal stop and `declined` through `done`, are fixed; these belong to the other two authors or are small) and a second Opus review of `d80a29ad..HEAD` (the ask's races and the default-on `phase` are being fixed on their branches; these are the rest).
 
-- **A senpai can create a banto.** `senpai_allowed` in `kj/context.rs` covers any `kj context create`, whatever the character, and a created banto runs its create rc with house, operator, admin, and config-write. Limit the senpai's create to the characters it supervises.
-- **`kj interrupt` has no target scope.** It checks only `drive`, and it moved from the house verbs to the senpai's, so a senpai can interrupt any context. Scope it like `kj drive`.
 - **`rotate --handoff` beside `kj handoff note`.** S16 still injects the character's notes when a `--handoff` brief is given, so the successor reads both. Prefer one mechanism, and say in `S17-predecessor.kai` what `ROTATED_HANDOFF` does.
 - **The narrowed senpai loses verbs a signoff may plan on:** `kj transport`, `kj context set`, `kj context hydrate --clear`, `kj context conclude|promote`, `kj system`. It applies to a new or rotated senpai only.
-- **`kj drive` help, its denial text, and `docs/contexts.md`** still say a seat without `operator` drives "itself and its senpai", and omit its direct kohai.
 - **Banto's tick writes a trace block per tick** (about 1,440 a day in a console's log) and a model-visible error block on every failed tick.
 - **A bare `senpai drift banto`** resolves a label; where a banto is the console, the drift is held for a person and the wake script runs before the release. Use `.senpai` or the real label.
 - **File cache: a window remains where a reload can overwrite an edit.** A reload now checks, under the cache lock and before replacing the text, that the entry is still clean with the same marks, and a `getattr` error other than not-found no longer evicts. Editors still edit the block first and call `mark_dirty` afterward, so a reload that snapshots and replaces between those two steps sees a clean entry and clobbers the edit. Closing it means making the edit and `mark_dirty` one step, or comparing block text. The cold-load path can still race a concurrent insert, and the cache lock is now held across the block store's synchronous calls (no deadlock found; the store's internal locks were not audited).
