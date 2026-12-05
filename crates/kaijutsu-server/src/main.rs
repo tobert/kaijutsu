@@ -398,7 +398,12 @@ fn cmd_rc_reseed(
             let characters = match KernelDb::character_rc_dirs(&db_path) {
                 Ok(rows) => rows,
                 Err(e) => {
-                    eprintln!("cannot check which rc directories characters run: reading {} failed: {e}", db_path.display());
+                    eprintln!(
+                        "cannot check which rc directories characters run: {}: {e}\n\
+                         (after an unclean shutdown the server must open the database once to recover it; \
+                         a read-only connection cannot. Start the server, then reseed.)",
+                        db_path.display()
+                    );
                     return ExitCode::FAILURE;
                 }
             };

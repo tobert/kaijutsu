@@ -575,17 +575,24 @@ impl KernelDb {
         })
     }
 
-    /// Every character's `(name, rc_dir)` from the database at `path`, read
-    /// without migrating it, so a file an older binary last opened still
-    /// answers: a missing `characters` table or `rc_dir` column means no
-    /// character names a directory. Waits up to five seconds on a writer.
+    /// Every live character's `(name, rc_dir)` from the database at `path`,
+    /// read without migrating it. No `characters` table means no characters.
+    /// A `characters` table with no `rc_dir` column predates rc directories
+    /// and is an error: the next server start backfills them, so the answer
+    /// is not yet knowable. Waits up to five seconds on a writer.
     pub fn character_rc_dirs<P: AsRef<Path>>(path: P) -> KernelDbResult<Vec<(String, Option<String>)>> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        if !Self::has_table(&conn, "characters")? || !Self::has_column(&conn, "characters", "rc_dir")? {
+        if !Self::has_table(&conn, "characters")? {
             return Ok(Vec::new());
         }
-        let mut stmt = conn.prepare("SELECT name, rc_dir FROM characters ORDER BY name")?;
+        if !Self::has_column(&conn, "characters", "rc_dir")? {
+            return Err(KernelDbError::Corrupt(
+                "the database predates rc directories: start the server once so it migrates, then reseed".into(),
+            ));
+        }
+        let live = if Self::has_column(&conn, "characters", "retired_at")? { " WHERE retired_at IS NULL" } else { "" };
+        let mut stmt = conn.prepare(&format!("SELECT name, rc_dir FROM characters{live} ORDER BY name"))?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
