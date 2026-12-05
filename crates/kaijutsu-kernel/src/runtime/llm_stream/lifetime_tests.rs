@@ -1525,7 +1525,7 @@ async fn a_bound_context_with_nothing_loaded_refuses_its_turn() {
     let error = kernel.blocks().block_snapshots(context).unwrap().into_iter()
         .find(|b| b.kind == BlockKind::Error).expect("the refusal is recorded");
     let detail = error.error.as_ref().and_then(|e| e.detail.clone()).unwrap_or_default();
-    assert!(detail.contains("bound to 9 tools and has none loaded"), "{detail}");
+    assert!(detail.contains("bound to 10 tools and has none loaded"), "{detail}");
     assert!(detail.contains("kj context rotate") && detail.contains("kj tool load -c"), "{detail}");
     kernel.shutdown_runtime_worker().await.unwrap();
 }
