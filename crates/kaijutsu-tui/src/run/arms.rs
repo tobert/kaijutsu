@@ -26,7 +26,7 @@ use super::act::{Acted, act, handle_boards_key, handle_picker_key, handle_stage_
 use super::overlay_io::{OverlayLanded, land_overlay};
 use super::asks_io::{AskLanded, AskReadFor, raise_card, spawn_ask_read, spawn_ask_work};
 use super::draw::{observe_beat_sync, present, rearm_beat_wake};
-use super::feeds::{Feeds, HydrateOutcome, abandon_rehydrate, adopt, land_rehydrate, mark_activity, mark_turn_liveness, release_cold, start_hydrate};
+use super::feeds::{Feeds, HydrateOutcome, abandon_rehydrate, adopt, land_rehydrate, rerun_if_stale, mark_activity, mark_turn_liveness, release_cold, start_hydrate};
 use super::probe::ProbePanic;
 use super::seat::hydrating_notice;
 use super::signals::suspend;
@@ -376,7 +376,7 @@ pub(super) fn on_refresh_joined(
 }
 
 /// A hot context's hydrate round answered.
-pub(super) fn on_hydrated(app: &mut App, feeds: &mut Feeds, frame: &mut Frame, context_id: ContextId, hydrated: HydrateOutcome) {
+pub(super) fn on_hydrated(bridge: &KernelBridge, app: &mut App, feeds: &mut Feeds, frame: &mut Frame, context_id: ContextId, hydrated: HydrateOutcome) {
     feeds.hydrating.remove(&context_id);
     match hydrated {
         // The hot set can move while a hydrate is in flight, and
@@ -421,6 +421,7 @@ pub(super) fn on_hydrated(app: &mut App, feeds: &mut Feeds, frame: &mut Frame, c
             if land_rehydrate(app, feeds, context_id, blocks, version) {
                 frame.dirty = true;
             }
+            rerun_if_stale(bridge, app, context_id, feeds);
         }
         // The round trip itself failed — never reached a
         // snapshot at all, so there is nothing to apply. See
