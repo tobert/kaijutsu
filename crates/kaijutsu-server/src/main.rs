@@ -160,7 +160,8 @@ enum RcCommand {
     Reseed {
         /// Also overwrite files that differ from their embedded default,
         /// remove retired default files, and move retired directories aside
-        /// to <dir>.retired-<UTC timestamp>.
+        /// to <dir>.retired-<UTC timestamp>. Refuses, naming the characters,
+        /// while one still names a retired directory as its rc dir.
         #[arg(long, short = 'f')]
         force: bool,
         /// Seed this directory instead of the /config/rc tree the path
@@ -384,6 +385,24 @@ fn cmd_rc_reseed(
             }
         },
     };
+    // A forced reseed moves retired directories aside; refuse while a character
+    // still names one. No kernel.db means no characters.
+    if force {
+        let db_path = default_kernel_db_path();
+        if db_path.exists() {
+            let characters = match KernelDb::open_read_only(&db_path).and_then(|db| db.list_characters(true)) {
+                Ok(rows) => rows.into_iter().map(|c| (c.name, c.rc_dir)).collect::<Vec<_>>(),
+                Err(e) => {
+                    eprintln!("cannot check which rc directories characters run: {} unreadable: {e}", db_path.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(msg) = kaijutsu_kernel::seed_scripts::check_retired_dirs_unused(&root, &characters) {
+                eprintln!("{msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     match kaijutsu_kernel::seed_scripts::reseed_rc_files(&root, force) {
         Ok(r) => {
             println!(
