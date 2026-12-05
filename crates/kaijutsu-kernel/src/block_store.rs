@@ -3081,6 +3081,23 @@ impl BlockStore {
         Ok(entry.doc.blocks_ordered())
     }
 
+    /// Visit blocks after `anchor` in document order under the document's read
+    /// guard, building each snapshot only as `f` visits it; `f` returns `false`
+    /// to stop. `f` runs with a shard lock held, so it must not call back into
+    /// this store or take other locks (`KernelDb`).
+    pub fn with_blocks_after(
+        &self,
+        context_id: ContextId,
+        anchor: &BlockId,
+        f: impl FnMut(&BlockSnapshot) -> bool,
+    ) -> BlockStoreResult<()> {
+        let entry = self
+            .get(context_id)
+            .ok_or(BlockStoreError::DocumentNotFound(context_id))?;
+        entry.doc.for_each_after(anchor, f);
+        Ok(())
+    }
+
     /// Answer a block query and return the context version read under the same guard
     /// so change-feed subscribers can discard deliveries at or below `version`.
     pub fn query_versioned(
@@ -4286,6 +4303,35 @@ mod tests {
 
     fn test_agent() -> PrincipalId {
         PrincipalId::new()
+    }
+
+    #[test]
+    fn with_blocks_after_visits_tail_in_order_and_stops() {
+        let store = BlockStore::new(test_agent());
+        let ctx = ContextId::new();
+        store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        let mut ids = Vec::new();
+        for text in ["a", "b", "c", "d"] {
+            let after = ids.last().copied();
+            ids.push(
+                store
+                    .insert_block(ctx, None, after.as_ref(), Role::User, BlockKind::Text, text,
+                        Status::Done, ContentType::Plain)
+                    .unwrap(),
+            );
+        }
+        let mut seen = Vec::new();
+        store.with_blocks_after(ctx, &ids[0], |b| { seen.push(b.content.clone()); true }).unwrap();
+        assert_eq!(seen, ["b", "c", "d"]);
+
+        let mut seen = Vec::new();
+        store.with_blocks_after(ctx, &ids[0], |b| { seen.push(b.content.clone()); b.content != "c" }).unwrap();
+        assert_eq!(seen, ["b", "c"], "false stops the visit");
+
+        let mut calls = 0;
+        store.with_blocks_after(ctx, &BlockId::new(ctx, PrincipalId::new(), 999), |_| { calls += 1; true }).unwrap();
+        assert_eq!(calls, 0, "unknown anchor visits nothing");
+        assert!(store.with_blocks_after(ContextId::new(), &ids[0], |_| true).is_err());
     }
 
     // Incremental live_status cache tests
