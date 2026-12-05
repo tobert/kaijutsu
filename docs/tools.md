@@ -44,8 +44,9 @@ which the provider runs itself, are a separate mechanism
   shell quoting. banto, senpai, kohai, and person load file `read` and `edit`
   on one line of their `create/S10-binding.kai`; deleting that line moves
   their edits to the shell.
-- **`shell_check` rides with the shell facades.** `facade:shell` and
-  `facade:shell_readonly` bind it (`builtin.shell_check`), and a bare `*`
+- **`shell_check` rides with the writable shell facade.** `facade:shell`
+  binds it (`builtin.shell_check`); `facade:shell_readonly` does not, so a
+  read-only seat such as the toolie stays one tool. A bare `*`
   covers it as it covers the shells. It validates kaish source (`command`, or
   a UTF-8 `file` up to 256 KiB), reports parse and builtin-catalog errors and
   the warnings an agent is shown, and echoes the plan and parse-error context
