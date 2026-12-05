@@ -318,7 +318,7 @@ fn model_summary(m: &BackendModelRow) -> String {
 pub(crate) const NO_BACKEND_HINT: &str = "No LLM backend is configured: add one with \
      `kj backend set`, then give a character a model on it with `kj character model set`. For example, \
      `kj backend set deepseek --kind deepseek --api-key-env DEEPSEEK_API_KEY`, then \
-     `kj character model set coder deepseek/deepseek-flash --max-tokens 65536`.";
+     `kj character model set kohai deepseek/deepseek-flash --max-tokens 65536`.";
 
 impl KjDispatcher {
     pub(crate) async fn dispatch_backend(&self, argv: &[String], caller: &KjCaller) -> KjResult {

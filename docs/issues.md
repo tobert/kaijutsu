@@ -27,10 +27,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   spent banto's scripted mock turns at a racy moment, so the scenario writes
   a no-op over it. The senpai wake is not covered there; a scripted banto
   turn for the wake would restore it.
-- **Stale `coder` names.** Tests that pass still say `coder` in places:
-  `council/gate_e2e.rs` fixtures and `[rc.coder.*]` gate text,
-  `kaijutsu-server/tests/{cli_init,cli_keyring,approval_identity_wire}.rs`,
-  and strings in `kj/rc.rs`, `kj/shadow.rs`, `kj/drift.rs`.
 - **Deploy.** `rc reseed` leaves live rc files that differ from the seed
   alone. A context created from a live `S10-binding.kai` without its
   `kj tool load` lines now warns at create and refuses rotation, but
@@ -42,6 +38,16 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   create kohai` refused until `kj character set kohai --rc kohai`. The rename
   left no `rc_dir_renamed` migration as `director`→`banto` did; reseed could
   refuse or name the characters before moving a directory they run.
+
+- **Characters left on rc dir `coder`: migrate or not? (needs Amy).**
+  `RC_DIR_RENAMES` (`kernel_db/migrate_rc_dir.rs`) still maps
+  `default`→`coder`, a directory that no longer ships, and nothing moves a
+  character off `coder`. A `coder`→`kohai` migration at database open was
+  tried and dropped: `contrib/agent-dev/bootstrap.sh` creates
+  `$project-coder --rc coder` on purpose with its own overlay and
+  `[rc.coder]` gate layer, which a rename would silently break, and it would
+  run before the reseed guard could see the character. A host's `[rc.coder]`
+  gate sections apply to nobody once contexts run `kohai` (only a warning).
 
 ## kaijutsu-mcp stdio bridge: what deleting service mode leaves open (2026-11-27)
 - `tests/mrtr_tasks.rs` `on_cancelled_cancels_matching_inflight_token` seeds
@@ -139,8 +145,6 @@ A rotation asked for inside a context's own running turn now defers its archive 
   `track_row_from` falls back to 0; both hard-code `BEATS_PER_BAR` instead of
   `TrackInfo.beats_per_phrase`. Use one helper, show `--`, and leave the tempo
   keys inert.
-- `ensure_svg` does not cache a failed rasterization, so a bad SVG re-parses
-  every frame.
 - A hydrate failure for the stage's score context is only logged.
 - Lane L6 items not taken today: F6.9, F6.10, F6.13, F6.15, and blank-line
   drift in `run/terminal.rs` and `signals.rs`.
@@ -785,8 +789,6 @@ Findings from an Opus review of `8b346f61..HEAD` (Claude's own findings, the ref
 - **A bare `senpai drift banto`** resolves a label; where a banto is the console, the drift is held for a person and the wake script runs before the release. Use `.senpai` or the real label.
 - **File cache: a window remains where a reload can overwrite an edit.** A reload now checks, under the cache lock and before replacing the text, that the entry is still clean with the same marks, and a `getattr` error other than not-found no longer evicts. Editors still edit the block first and call `mark_dirty` afterward, so a reload that snapshots and replaces between those two steps sees a clean entry and clobbers the edit. Closing it means making the edit and `mark_dirty` one step, or comparing block text. The cold-load path can still race a concurrent insert, and the cache lock is now held across the block store's synchronous calls (no deadlock found; the store's internal locks were not audited).
 - **One corrupt `context_id` row disables the whole index** (`kaijutsu-index/metadata.rs`): loud as intended, but the only repair is deleting `index_meta.db`.
-- **The guardian's whole-file check** reads one byte past the budget, so a multibyte character that straddles it can leave a cut file reading as whole; the repository's own `AGENTS.md` is far below it.
-- **`beat.rs`** keeps a comment and a test doc stating the crash-loop invariant that the change made opt-in, plus a dead `let _ = tail;`.
 - **A refusal whose ask cannot open leaves a held context with nothing to answer.** No performer, a failed reviewer route (retired senpai, no reviewer above, a cycle), or a failed error-block write is only logged. A prompt or `kj context rotate` still moves the context; nothing tells the senpai.
 - **A plain `kj drive` can queue behind a person's prompt.** If an allow settles while that prompt's turn is admitted but has not reached `begin_turn`, the latest turn still reads `refused`, the release succeeds, and the non-idle drive queues a second turn.
 - **Derived `phase` differs from the model's own.** A text-only reply with no reasoning hydrates as plain text and is never tagged, so the same position is `final_answer` or nothing depending on whether reasoning preceded it; an autonomous text-only reply followed by a kernel nudge and more tool calls is tagged `commentary`; `partial_answer` is never produced. Whether the server tokenizes `phase` into its cached prefix is unknown. A continuation over the WebSocket is unaffected (it compares role and content).
@@ -796,7 +798,6 @@ Findings from an Opus review of `8b346f61..HEAD` (Claude's own findings, the ref
 ## Orientation, quoting, and `kj context info`: what is left (2026-11-22)
 
 - **Quote the ids the kernel prints.** About two dozen command hints built in Rust strings (for example the next step a verb prints after an ask) still show an unquoted id; the rule is in `docs/writing.md`, "Commands in examples", and the rc text now follows it. A test could scan hint strings the way one now could scan the rc text.
-- **Two rc scripts keep unquoted ids because Rust tests pin their text:** `lib/create/S35-orient.kai` and `kohai/done/S10-notify.kai`. Quote them and update those tests together.
 - **`kj help` is at its size limit.** `crates/kaijutsu-kernel/docs/help/kj.md` is 4,095 of 4,096 bytes, so its `<command>` placeholders are unquoted. Raising the budget, or moving the verb groups out, would let them be.
 - **`kj ledger list` has no reviewer filter,** so the arrival card says "Asks pending on this kernel", not "waiting on you". `kj ledger bumps --context` still resolves only live contexts.
 - **A context id made only of digits breaks `editor_recovery::a_corrupt_record_refuses_reopen_*`** once in a while; it is the same class of problem as an unquoted id read as a number.

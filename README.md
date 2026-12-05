@@ -110,7 +110,7 @@ client's shell:
 # DeepSeek, with the key in an environment variable or a file
 kj backend set deepseek --kind deepseek --api-key-env DEEPSEEK_API_KEY --api-key-file ~/.deepseek-key
 kj backend model set deepseek deepseek-flash --context-window 1000000 --max-tokens 65536 --effort high
-kj character create <character> --rc coder --model deepseek/deepseek-flash
+kj character create <character> --rc kohai --model deepseek/deepseek-flash
 kj context create <character> --name <label>
 
 # Anthropic
