@@ -2324,8 +2324,13 @@ impl KjDispatcher {
         };
 
         match outcome {
-            PromoteOutcome::Promoted => KjResult::ok(format!("promoted {}", target_id.short())),
+            // Live either way: clear a HUD mark a lagging archive may have left.
+            PromoteOutcome::Promoted => {
+                self.kernel().hud().restore(target_id);
+                KjResult::ok(format!("promoted {}", target_id.short()))
+            }
             PromoteOutcome::AlreadyPromoted => {
+                self.kernel().hud().restore(target_id);
                 KjResult::ok(format!("{} already promoted", target_id.short()))
             }
             PromoteOutcome::Resurrected { concluded } => {
@@ -2342,6 +2347,7 @@ impl KjDispatcher {
                     let mut drift = self.drift_router().write();
                     let _ = drift.set_state(target_id, state);
                 }
+                self.kernel().hud().restore(target_id);
                 KjResult::ok(format!(
                     "resurrected {} from the archive — promoted",
                     target_id.short()
@@ -4933,6 +4939,27 @@ pub(crate) mod tests {
 
         assert_eq!(d.kernel().hud().snapshot(target).vibe, None, "the archived context's entry is gone");
         assert_eq!(d.kernel().hud().snapshot(parent).vibe.as_deref(), Some("🌊"), "others are untouched");
+    }
+
+    #[tokio::test]
+    async fn a_late_hud_write_after_archive_is_dropped_and_promote_restores_recording() {
+        let d = test_dispatcher().await;
+        let principal = PrincipalId::new();
+        let parent = register_context(&d, Some("parent"), None, principal);
+        let target = register_context(&d, Some("target"), Some(parent), principal);
+        let c = crate::kj::test_helpers::confirmed_holder_caller(&d, parent);
+        let result = d.dispatch(&[s("context"), s("archive"), s("target")], &c).await;
+        assert!(result.is_ok(), "archive failed: {}", result.message());
+
+        // A turn admitted before the archive finishes after it.
+        d.kernel().hud().record_vibe(target, Some("🌊"));
+        assert_eq!(d.kernel().hud().snapshot(target).vibe, None);
+
+        let result = d.dispatch(&[s("context"), s("promote"), target.to_string()], &c).await;
+        assert!(result.is_ok(), "promote failed: {}", result.message());
+        assert_eq!(d.kernel().hud().snapshot(target).vibe, None, "promote inherits nothing");
+        d.kernel().hud().record_vibe(target, Some("🔥"));
+        assert_eq!(d.kernel().hud().snapshot(target).vibe.as_deref(), Some("🔥"));
     }
 
     #[tokio::test]

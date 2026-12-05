@@ -353,6 +353,47 @@ fn a_context_is_refused_only_while_its_latest_turn_was() {
     assert!(!db.last_turn_was_refused(ctx.context_id).unwrap(), "an ordinary failure is not a refusal");
 }
 
+/// The refused-turn scan reads the partial index, not the whole `turns` table.
+#[test]
+fn the_refused_turn_scan_uses_the_partial_index() {
+    let db = KernelDb::temporary().unwrap();
+    let ctx = make_context_row(Some("refused-plan"));
+    let _ = ctx;
+    let plan: Vec<String> = db
+        .conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {REFUSED_LATEST_SQL}"))
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        plan.iter().any(|l| l.contains("idx_turns_refused")),
+        "plan does not use idx_turns_refused: {plan:?}"
+    );
+}
+
+/// An existing kernel.db without the partial index gains it on open.
+#[test]
+fn an_existing_db_gains_the_refused_turn_index_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kernel.db");
+    {
+        let db = KernelDb::open(&path).unwrap();
+        db.conn.execute_batch("DROP INDEX IF EXISTS idx_turns_refused;").unwrap();
+    }
+    let db = KernelDb::open(&path).unwrap();
+    let has_idx: bool = db
+        .conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_turns_refused')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(has_idx, "idx_turns_refused must be created when an existing db opens");
+}
+
 /// A call's hosted tool counts land on its turn, so `tool_prices` can price
 /// them; a call that ran none adds no row.
 ///
