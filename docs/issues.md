@@ -778,7 +778,6 @@ Findings from an Opus review of `8b346f61..HEAD` (Claude's own findings, the ref
 ## Orientation, quoting, and `kj context info`: what is left (2026-11-22)
 
 - **Quote the ids the kernel prints.** About two dozen command hints built in Rust strings (for example the next step a verb prints after an ask) still show an unquoted id; the rule is in `docs/writing.md`, "Commands in examples", and the rc text now follows it. A test could scan hint strings the way one now could scan the rc text.
-- **Two rc scripts keep unquoted ids because Rust tests pin their text:** `lib/create/S35-orient.kai` and `kohai/done/S10-notify.kai`. Quote them and update those tests together.
 - **`kj help` is at its size limit.** `crates/kaijutsu-kernel/docs/help/kj.md` is 4,095 of 4,096 bytes, so its `<command>` placeholders are unquoted. Raising the budget, or moving the verb groups out, would let them be.
 - **`kj ledger list` has no reviewer filter,** so the arrival card says "Asks pending on this kernel", not "waiting on you". `kj ledger bumps --context` still resolves only live contexts.
 - **A context id made only of digits breaks `editor_recovery::a_corrupt_record_refuses_reopen_*`** once in a while; it is the same class of problem as an unquoted id read as a number.
