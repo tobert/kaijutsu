@@ -4822,8 +4822,8 @@ esac
                     let text = &notes[0].content;
                     assert!(text.starts_with(NO_CWD_MARKER), "{text}");
                     assert!(
-                        text.contains("`cd DIR`")
-                            && text.contains("From an operator context, `kj context set orient --cwd DIR`"),
+                        text.contains("`cd '<dir>'`")
+                            && text.contains("From an operator context, `kj context set 'orient' --cwd '<dir>'`"),
                         "{text}"
                     );
                     assert_eq!(notes[0].role, kaijutsu_types::Role::System, "{text}");
@@ -4848,8 +4848,8 @@ esac
                     assert!(text.starts_with(ROOT_CWD_MARKER), "{text}");
                     assert!(
                         text.contains("almost always a mistake")
-                            && text.contains("`cd DIR`")
-                            && text.contains("From an operator context, `kj context set orient --cwd DIR`"),
+                            && text.contains("`cd '<dir>'`")
+                            && text.contains("From an operator context, `kj context set 'orient' --cwd '<dir>'`"),
                         "{text}"
                     );
                     assert_eq!(notes[0].role, kaijutsu_types::Role::System, "{text}");
