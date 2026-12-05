@@ -9,11 +9,13 @@
 //!   `Down` server stays down (`kj mcp reload` leaves a registered server
 //!   untouched), and subscribing to the resource again replaces a given-up
 //!   stream
+//! - resource subscriptions only over `subscriptions/listen`: a server that
+//!   negotiates a version before 2026-07-28 still serves tools and reads, but
+//!   `subscribe` refuses it
 //! - `tools/list_changed` marks the cached tool list stale; the next
 //!   `list_tools` fetches it again from the server
 //! - minimal `ClientHandler` that surfaces rmcp notifications as
-//!   `ServerNotification` on the broker-visible broadcast channel (nothing
-//!   subscribes yet — D-32)
+//!   `ServerNotification` on the broadcast channel the broker pumps
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -28,8 +30,8 @@ use rmcp::model::{
     ClientConfig, ContentBlock, CreateTaskResult, DEFAULT_MRTR_MAX_ROUNDS, ElicitRequestParams,
     ElicitResult, ElicitationAction, GetTaskParams, InputRequest, InputRequests, InputResponses,
     ProgressNotificationParam, ProtocolVersion, ReadResourceRequestParams, RequestMetaObject,
-    ResourceContents, SubscribeRequestParams, SubscriptionFilter, TaskPayload,
-    UnsubscribeRequestParams, UpdateTaskParams,
+    ResourceContents, SubscriptionFilter, TaskPayload,
+    UpdateTaskParams,
 };
 // Logging and roots are deprecated by SEP-2577 (rmcp 1.8.0+) — kept for now,
 // see the `enable_roots` comment on `BrokerClientHandler::with_responder`.
@@ -103,9 +105,8 @@ pub type ElicitationResponder = Arc<
 >;
 
 /// Minimal `ClientHandler` that translates rmcp notifications onto a
-/// broadcast channel of `ServerNotification`. Phase 1 subscribers: none
-/// (D-32). Unlike the legacy `KaijutsuClientHandler`, this one carries no
-/// FlowBus references.
+/// broadcast channel of `ServerNotification`, which the broker pumps. It
+/// carries no FlowBus references.
 #[derive(Clone)]
 struct BrokerClientHandler {
     info: ClientConfig,
@@ -280,15 +281,16 @@ impl ClientHandler for BrokerClientHandler {
         }
     }
 
+    /// Resource updates arrive on `subscriptions/listen` streams; one on the
+    /// main session answers no subscription of ours, so it is logged, not
+    /// forwarded.
     fn on_resource_updated(
         &self,
         params: rmcp::model::ResourceUpdatedNotificationParam,
         _context: NotificationContext<RoleClient>,
     ) -> impl std::future::Future<Output = ()> + Send + '_ {
-        let tx = self.tx.clone();
-        async move {
-            let _ = tx.send(ServerNotification::ResourceUpdated { uri: params.uri });
-        }
+        tracing::debug!(uri = %params.uri, "dropping resources/updated sent outside a subscriptions/listen stream");
+        std::future::ready(())
     }
 
     fn on_prompt_list_changed(
@@ -526,13 +528,6 @@ struct SubscriptionHandle {
     /// Why the stream is gone while the task re-establishes it or after it
     /// gave up; `None` while the stream is live.
     lost: Arc<PlRwLock<Option<String>>>,
-}
-
-/// Returns true when the connected peer negotiated a protocol version that
-/// uses `subscriptions/listen` instead of legacy `resources/subscribe`.
-fn uses_subscriptions_listen(peer: &Peer<RoleClient>) -> bool {
-    peer.peer_info()
-        .is_some_and(|info| info.protocol_version >= ProtocolVersion::V_2026_07_28)
 }
 
 /// Forward a notification delivered on a `subscriptions/listen` stream onto
@@ -1511,175 +1506,145 @@ impl McpServerLike for ExternalMcpServer {
             }
         };
 
-        if uses_subscriptions_listen(&peer) {
-            {
-                let guard = self.subscriptions.read();
-                if let Some(existing) = guard.get(uri)
-                    && !existing.task.is_finished()
-                {
-                    return Ok(());
-                }
-            }
-
-            let filter = SubscriptionFilter::builder()
-                .resource_subscription(uri)
-                .build();
-            let mut sub = open_listen(&peer, filter.clone()).await.map_err(|e| {
-                map_rmcp_service_error(e, &self.instance_id, |reason| {
-                    self.mark_down(reason);
-                })
-            })?;
-
-            let cancel = CancellationToken::new();
-            let task_cancel = cancel.clone();
-            let tx = self.notif_tx.clone();
-            let uri_for_log = uri.to_string();
-            let lost: Arc<PlRwLock<Option<String>>> = Arc::default();
-            let task_lost = lost.clone();
-            let task_tools_dirty = self.tools_dirty.clone();
-            let task = tokio::spawn(async move {
-                // Streams lost without having stayed up for
-                // `LISTEN_STABLE_AFTER`. Past `LISTEN_REESTABLISH_ATTEMPTS`
-                // the task gives up and the server stays degraded until the
-                // resource is subscribed again.
-                let mut failures = 0u32;
-                let mut up_since = tokio::time::Instant::now();
-                loop {
-                    let ended = loop {
-                        tokio::select! {
-                            biased;
-                            _ = task_cancel.cancelled() => {
-                                let _ = sub.cancel().await;
-                                return;
-                            }
-                            item = sub.next() => match item {
-                                Ok(Some(notif)) => {
-                                    forward_subscription_notification(&tx, &task_tools_dirty, notif);
-                                }
-                                Ok(None) => break "the server ended the stream".to_string(),
-                                Err(err) => break format!("stream error: {err}"),
-                            }
-                        }
-                    };
-                    if up_since.elapsed() >= LISTEN_STABLE_AFTER {
-                        failures = 0;
-                    }
-                    let lost_reason = format!("subscriptions/listen stream lost: {ended}");
-                    *task_lost.write() = Some(lost_reason.clone());
-                    sub = loop {
-                        failures += 1;
-                        if failures > LISTEN_REESTABLISH_ATTEMPTS {
-                            tracing::warn!(
-                                uri = %uri_for_log,
-                                "{lost_reason}; gave up after {LISTEN_REESTABLISH_ATTEMPTS} attempts"
-                            );
-                            *task_lost.write() = Some(format!(
-                                "{lost_reason}; not re-established after {LISTEN_REESTABLISH_ATTEMPTS} attempts; subscribe to the resource again to retry"
-                            ));
-                            return;
-                        }
-                        let backoff = LISTEN_BACKOFF_BASE * (1 << (failures - 1).min(3));
-                        tracing::warn!(
-                            uri = %uri_for_log,
-                            "{lost_reason}; re-establishing in {backoff:?} (attempt {failures} of {LISTEN_REESTABLISH_ATTEMPTS})"
-                        );
-                        tokio::select! {
-                            biased;
-                            _ = task_cancel.cancelled() => return,
-                            _ = tokio::time::sleep(backoff) => {}
-                        }
-                        let opened = tokio::select! {
-                            biased;
-                            _ = task_cancel.cancelled() => return,
-                            opened = open_listen(&peer, filter.clone()) => opened,
-                        };
-                        match opened {
-                            Ok(new_sub) => break new_sub,
-                            Err(err) => tracing::warn!(
-                                uri = %uri_for_log,
-                                "subscriptions/listen re-establish failed: {err}"
-                            ),
-                        }
-                    };
-                    if task_cancel.is_cancelled() {
-                        let _ = sub.cancel().await;
-                        return;
-                    }
-                    up_since = tokio::time::Instant::now();
-                    *task_lost.write() = None;
-                    tracing::info!(uri = %uri_for_log, "subscriptions/listen stream re-established");
-                    // Updates sent while the stream was gone are lost; tell
-                    // the context to read the resource again.
-                    let _ = tx.send(ServerNotification::ResourceUpdated {
-                        uri: uri_for_log.clone(),
-                    });
-                }
-            });
-
-            // `shutdown` sets `closed` before it drains; checking under the
-            // same lock the drain takes means a stream is either drained or
-            // never installed.
-            let displaced = {
-                let mut guard = self.subscriptions.write();
-                if self.closed.load(Ordering::SeqCst) {
-                    None
-                } else {
-                    Some(guard.insert(uri.to_string(), SubscriptionHandle { cancel: cancel.clone(), task, lost }))
-                }
-            };
-            match displaced {
-                Some(Some(old)) => stop_subscription(uri, old).await,
-                Some(None) => {}
-                None => {
-                    cancel.cancel();
-                    return Err(self.instance_down_error());
-                }
-            }
-            return Ok(());
+        let version = peer.peer_info().map(|info| info.protocol_version.clone());
+        if version.as_ref().is_none_or(|v| *v < ProtocolVersion::V_2026_07_28) {
+            let negotiated = version.map_or_else(|| "no version".to_string(), |v| v.to_string());
+            return Err(McpError::Protocol(format!(
+                "instance {} negotiated MCP {negotiated}; resource subscriptions need 2026-07-28 (subscriptions/listen)",
+                self.instance_id
+            )));
         }
 
-        // Legacy protocol versions (< 2026-07-28) use resources/subscribe.
-        #[allow(deprecated)]
         {
-            let params = SubscribeRequestParams::new(uri);
-            peer.subscribe(params).await.map_err(|e| {
-                map_rmcp_service_error(e, &self.instance_id, |reason| {
-                    self.mark_down(reason);
-                })
-            })?;
+            let guard = self.subscriptions.read();
+            if let Some(existing) = guard.get(uri)
+                && !existing.task.is_finished()
+            {
+                return Ok(());
+            }
+        }
+
+        let filter = SubscriptionFilter::builder()
+            .resource_subscription(uri)
+            .build();
+        let mut sub = open_listen(&peer, filter.clone()).await.map_err(|e| {
+            map_rmcp_service_error(e, &self.instance_id, |reason| {
+                self.mark_down(reason);
+            })
+        })?;
+
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let tx = self.notif_tx.clone();
+        let uri_for_log = uri.to_string();
+        let lost: Arc<PlRwLock<Option<String>>> = Arc::default();
+        let task_lost = lost.clone();
+        let task_tools_dirty = self.tools_dirty.clone();
+        let task = tokio::spawn(async move {
+            // Streams lost without having stayed up for
+            // `LISTEN_STABLE_AFTER`. Past `LISTEN_REESTABLISH_ATTEMPTS`
+            // the task gives up and the server stays degraded until the
+            // resource is subscribed again.
+            let mut failures = 0u32;
+            let mut up_since = tokio::time::Instant::now();
+            loop {
+                let ended = loop {
+                    tokio::select! {
+                        biased;
+                        _ = task_cancel.cancelled() => {
+                            let _ = sub.cancel().await;
+                            return;
+                        }
+                        item = sub.next() => match item {
+                            Ok(Some(notif)) => {
+                                forward_subscription_notification(&tx, &task_tools_dirty, notif);
+                            }
+                            Ok(None) => break "the server ended the stream".to_string(),
+                            Err(err) => break format!("stream error: {err}"),
+                        }
+                    }
+                };
+                if up_since.elapsed() >= LISTEN_STABLE_AFTER {
+                    failures = 0;
+                }
+                let lost_reason = format!("subscriptions/listen stream lost: {ended}");
+                *task_lost.write() = Some(lost_reason.clone());
+                sub = loop {
+                    failures += 1;
+                    if failures > LISTEN_REESTABLISH_ATTEMPTS {
+                        tracing::warn!(
+                            uri = %uri_for_log,
+                            "{lost_reason}; gave up after {LISTEN_REESTABLISH_ATTEMPTS} attempts"
+                        );
+                        *task_lost.write() = Some(format!(
+                            "{lost_reason}; not re-established after {LISTEN_REESTABLISH_ATTEMPTS} attempts; subscribe to the resource again to retry"
+                        ));
+                        return;
+                    }
+                    let backoff = LISTEN_BACKOFF_BASE * (1 << (failures - 1).min(3));
+                    tracing::warn!(
+                        uri = %uri_for_log,
+                        "{lost_reason}; re-establishing in {backoff:?} (attempt {failures} of {LISTEN_REESTABLISH_ATTEMPTS})"
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = task_cancel.cancelled() => return,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    let opened = tokio::select! {
+                        biased;
+                        _ = task_cancel.cancelled() => return,
+                        opened = open_listen(&peer, filter.clone()) => opened,
+                    };
+                    match opened {
+                        Ok(new_sub) => break new_sub,
+                        Err(err) => tracing::warn!(
+                            uri = %uri_for_log,
+                            "subscriptions/listen re-establish failed: {err}"
+                        ),
+                    }
+                };
+                if task_cancel.is_cancelled() {
+                    let _ = sub.cancel().await;
+                    return;
+                }
+                up_since = tokio::time::Instant::now();
+                *task_lost.write() = None;
+                tracing::info!(uri = %uri_for_log, "subscriptions/listen stream re-established");
+                // Updates sent while the stream was gone are lost; tell
+                // the context to read the resource again.
+                let _ = tx.send(ServerNotification::ResourceUpdated {
+                    uri: uri_for_log.clone(),
+                });
+            }
+        });
+
+        // `shutdown` sets `closed` before it drains; checking under the
+        // same lock the drain takes means a stream is either drained or
+        // never installed.
+        let displaced = {
+            let mut guard = self.subscriptions.write();
+            if self.closed.load(Ordering::SeqCst) {
+                None
+            } else {
+                Some(guard.insert(uri.to_string(), SubscriptionHandle { cancel: cancel.clone(), task, lost }))
+            }
+        };
+        match displaced {
+            Some(Some(old)) => stop_subscription(uri, old).await,
+            Some(None) => {}
+            None => {
+                cancel.cancel();
+                return Err(self.instance_down_error());
+            }
         }
         Ok(())
     }
 
     async fn unsubscribe(&self, uri: &str, _ctx: &CallContext) -> McpResult<()> {
-        if self.down.load(Ordering::Relaxed) {
-            return Err(self.instance_down_error());
-        }
-        let peer = {
-            let guard = self.service.read();
-            match guard.as_ref() {
-                Some(s) => s.peer().clone(),
-                None => return Err(self.instance_down_error()),
-            }
-        };
-
-        if uses_subscriptions_listen(&peer) {
-            let removed = self.subscriptions.write().remove(uri);
-            if let Some(handle) = removed {
-                stop_subscription(uri, handle).await;
-            }
-            return Ok(());
-        }
-
-        // Legacy protocol versions (< 2026-07-28) use resources/unsubscribe.
-        #[allow(deprecated)]
-        {
-            let params = UnsubscribeRequestParams::new(uri);
-            peer.unsubscribe(params).await.map_err(|e| {
-                map_rmcp_service_error(e, &self.instance_id, |reason| {
-                    self.mark_down(reason);
-                })
-            })?;
+        let removed = self.subscriptions.write().remove(uri);
+        if let Some(handle) = removed {
+            stop_subscription(uri, handle).await;
         }
         Ok(())
     }
@@ -1734,6 +1699,7 @@ mod tests {
     use super::*;
     use super::super::super::context::TraceContext;
     use kaijutsu_types::{ContextId, KernelId, PrincipalId, SessionId};
+    use rmcp::model::{SubscribeRequestParams, UnsubscribeRequestParams};
 
     /// Build a fake ExternalMcpServer without spawning a real subprocess to
     /// test `_meta` construction. We construct the fields manually because
@@ -2374,7 +2340,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subscribe_uses_legacy_resources_subscribe_before_2026_07_28() {
+    async fn subscribe_refuses_servers_before_2026_07_28() {
         let subscribed = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
         let unsubscribed = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
         let server_handler = LegacySubscriptionServer {
@@ -2412,17 +2378,22 @@ mod tests {
         };
 
         let ctx = CallContext::test();
-        external
+        let err = external
             .subscribe("file:///legacy", &ctx)
             .await
-            .expect("legacy subscribe must succeed");
+            .expect_err("subscribe must refuse a server without subscriptions/listen");
+        assert!(
+            err.to_string().contains("2026-07-28"),
+            "refusal must name the needed protocol version: {err}"
+        );
+        assert!(!external.down.load(Ordering::Relaxed), "a refusal is not an outage");
         external
             .unsubscribe("file:///legacy", &ctx)
             .await
-            .expect("legacy unsubscribe must succeed");
+            .expect("unsubscribe of nothing is a no-op");
 
-        assert_eq!(subscribed.lock().as_slice(), &["file:///legacy"]);
-        assert_eq!(unsubscribed.lock().as_slice(), &["file:///legacy"]);
+        assert!(subscribed.lock().is_empty(), "no resources/subscribe may be sent");
+        assert!(unsubscribed.lock().is_empty(), "no resources/unsubscribe may be sent");
 
         external.shutdown().await.expect("shutdown");
         server_task.abort();

@@ -83,9 +83,14 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   ledger (`handle_elicitation` in `mcp/servers/external.rs` stays for
   in-task requests).
 - External MCP servers never reconnect: a `Down` server stays down
-  (`mcp/servers/external.rs`, `mark_down`). Once a reconnect exists, it must
-  re-issue legacy `resources/subscribe` subscriptions too; today only
-  `subscriptions/listen` streams re-open, and only on the same live peer.
+  (`mcp/servers/external.rs`, `mark_down`). A `subscriptions/listen` stream
+  re-opens only on the same live peer; a reconnect must re-open them all.
+- `Broker::subscribe` reads the resource (emitting its root block) before
+  `server.subscribe`, so a refused subscribe, such as on a server before
+  2026-07-28, leaves the block and parent row behind (kaibo review).
+- Listen streams are keyed by URI alone, and `Broker::unsubscribe` lacks
+  `teardown_subscriptions_for_context`'s `unwatched_only` guard, so one
+  context's unsubscribe may stop another's stream (kaibo review, unverified).
 - `unregister` sweeps twice (`teardown_subscriptions_for_instance`, then a
   second sweep for a racing `subscribe`), each under its own
   `SUBSCRIPTION_TEARDOWN_TIMEOUT`, so a hanging server can cost two windows.
