@@ -19,9 +19,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - **Only kohai loads `done`.** senpai, banto, and person bind no
   `builtin.turn`, so an autonomous turn there still ends on a text reply. If
   turns there should close with `done`, bind and load it in their rc.
-- **`request_dump` log-capture tests retry.** The tracing interest cache races
-  under parallel tests; `capture_log` rebuilds the cache and retries up to 50
-  times. A serialized subscriber would make the tests deterministic.
 - **`session_scenario` silences the kohai `done` lifecycle.** The shipped
   `kohai/done/S10-notify.kai` wakes the senpai when a lane's turn ends, which
   spent banto's scripted mock turns at a racy moment, so the scenario writes
@@ -153,11 +150,6 @@ A rotation asked for inside a context's own running turn now defers its archive 
 - A hydrate failure for the stage's score context is only logged.
 - Lane L6 items not taken today: F6.9, F6.10, F6.13, F6.15, and blank-line
   drift in `run/terminal.rs` and `signals.rs`.
-- **`ctrl_z_opens_kernel_kaish_repl_and_fg_returns_to_conversation` drops
-  keystrokes under load.** In a full `cargo test --workspace` run the REPL
-  received `ho "repl-$ANSWER"` for `echo …` (`tests/terminal_fit.rs:1702`);
-  alone it passes 3/3. The harness types before the REPL reads its input;
-  wait for the prompt before typing.
 - **The picker failure is unexplained.** After Enter on the picker row, `switch_seat` never reached the kernel.
 - **A draft that survives a shell submit is hidden from its submitter.**
 
@@ -793,6 +785,5 @@ Findings from an Opus review of `8b346f61..HEAD` (Claude's own findings, the ref
 - **Quote the ids the kernel prints.** About two dozen command hints built in Rust strings (for example the next step a verb prints after an ask) still show an unquoted id; the rule is in `docs/writing.md`, "Commands in examples", and the rc text now follows it. A test could scan hint strings the way one now could scan the rc text.
 - **`kj help` is at its size limit.** `crates/kaijutsu-kernel/docs/help/kj.md` is 4,095 of 4,096 bytes, so its `<command>` placeholders are unquoted. Raising the budget, or moving the verb groups out, would let them be.
 - **`kj ledger list` has no reviewer filter,** so the arrival card says "Asks pending on this kernel", not "waiting on you". `kj ledger bumps --context` still resolves only live contexts.
-- **A context id made only of digits breaks `editor_recovery::a_corrupt_record_refuses_reopen_*`** once in a while; it is the same class of problem as an unquoted id read as a number.
 - **`kj context info` has no drift-queue count:** the router's `staged_len` is not per context. Its gate-judge line is tested only for the no-judge case.
 - **The rc layout** (88 link files, an `S` prefix nothing reads) and the console and banto roles are written up for a decision: layering the shared scripts with per-directory overrides, a phase letter in place of `S`, a sleepy `console` rc, and a banto context created by bootstrap and left unattached.
