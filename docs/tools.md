@@ -44,6 +44,18 @@ which the provider runs itself, are a separate mechanism
   shell quoting. banto, senpai, kohai, and person load file `read` and `edit`
   on one line of their `create/S10-binding.kai`; deleting that line moves
   their edits to the shell.
+- **`shell_check` rides with the shell facades.** `facade:shell` and
+  `facade:shell_readonly` bind it (`builtin.shell_check`), and a bare `*`
+  covers it as it covers the shells. It validates kaish source (`command`, or
+  a UTF-8 `file` up to 256 KiB), reports parse and builtin-catalog errors and
+  the warnings an agent is shown, and echoes the plan and parse-error context
+  from the source, so it reads the file's text. `file` must stay under the
+  context's working directory (no absolute path, no `..` out of it; the check
+  is lexical, so a symlink inside the cwd is followed by its mount) and
+  passes the workspace guard `read` uses. It runs nothing, asks nothing, and
+  authorizes no later run; context tools and gate policy are not checked. No
+  rc directory loads it: it costs a schema, and `tool_search` finds it and
+  the shell guard's refusals name it.
 - **Who may load into a context follows the senpai rule.** The context's
   performer and its rc lifecycle may load into it (joining a context with
   `kj context switch` does not count); so may its senpai's performer
