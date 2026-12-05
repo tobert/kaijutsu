@@ -1,0 +1,1639 @@
+use crate::kj::context::tests::{archive_lifecycle_ran, install_archive_script, s};
+use crate::kj::test_helpers::*;
+use crate::kj::KjResult;
+use kaijutsu_types::{ContextId, ContextState, PrincipalId};
+
+/// amy (a root) plays her root context; banto plays a `default` seat
+/// created from it, configured in every way rotation carries.
+struct RotationFixture {
+    d: std::sync::Arc<crate::kj::KjDispatcher>,
+    amy: PrincipalId,
+    banto: PrincipalId,
+    coder: PrincipalId,
+    root: ContextId,
+    seat: ContextId,
+}
+
+async fn rotation_fixture() -> RotationFixture {
+    rotation_fixture_persisting_bindings(true).await
+}
+
+/// `persist_bindings: false` leaves the broker's bindings in memory, so
+/// every successor reads back with no loadout.
+async fn rotation_fixture_persisting_bindings(persist_bindings: bool) -> RotationFixture {
+    rotation_fixture_slotted(persist_bindings, &["model"]).await
+}
+
+/// The rotation fixture whose character `banto` has slots for `roles`.
+async fn rotation_fixture_slotted(persist_bindings: bool, roles: &[&str]) -> RotationFixture {
+    let d = std::sync::Arc::new(test_dispatcher_rc().await);
+    d.set_self_arc();
+    if persist_bindings {
+        d.kernel().broker().set_db(d.kernel_db().clone()).await;
+    }
+    d.kernel().mount("/tmp/seat", crate::vfs::backends::MemoryBackend::new()).await;
+    let [amy, banto, coder, judge] = [PrincipalId::new(), PrincipalId::new(), PrincipalId::new(), PrincipalId::new()];
+    let db = d.kernel_db().lock();
+    for (principal_id, name, root) in [(amy, "amy", true), (banto, "banto", false), (coder, "coder", false), (judge, "judge", false)] {
+        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(if root { "person" } else { "kohai" }.into()), console_ctx: None, mcp_hub_ctx: None,
+            principal_id, name: s(name), created_at: 1, retired_at: None, handoff_ctx: None, root_ctx: None, root,
+        }).unwrap();
+    }
+    drop(db);
+    let root = register_context(&d, Some("amy"), None, amy);
+    let seat = register_context(&d, Some("banto"), Some(root), amy);
+    let db = d.kernel_db().lock();
+    db.update_performer(root, Some(amy)).unwrap();
+    db.seed_test_slots(banto, "mock", "mock-banto", roles).unwrap();
+    db.update_performer(seat, Some(banto)).unwrap();
+    db.update_settings(seat, Some("seat prompt")).unwrap();
+    db.set_context_env(seat, "SEAT_VAR", "kept").unwrap();
+    db.set_context_env(seat, "ROTATED_FROM", "an-older-seat").unwrap();
+    db.add_context_egress(seat, "api.example.com").unwrap();
+    db.upsert_context_shell(&crate::kernel_db::ContextShellRow { context_id: seat, cwd: Some(s("/tmp/seat")), updated_at: 1 }).unwrap();
+    db.promote_context(seat).unwrap();
+    drop(db);
+    RotationFixture { d, amy, banto, coder, root, seat }
+}
+
+fn rotation_caller(context: ContextId, actor: PrincipalId) -> crate::kj::KjCaller {
+    crate::kj::KjCaller {
+        principal_id: actor, actor_id: actor, reviewer_id: None, context_id: Some(context),
+        session_id: kaijutsu_types::SessionId::new(), confirmed: false, rc_depth: 0, privileged: true,
+        cancel: tokio_util::sync::CancellationToken::new(),
+    }
+}
+
+/// `kj context rotate` replaces a seat with a successor of the same
+/// character with slots copied fresh, carrying its whole configuration,
+/// takes its label and ring seat, names the predecessor in
+/// `ROTATED_FROM`, and archives it.
+async fn rotate_carries_the_seat_to_its_successor_body() {
+    let f = rotation_fixture().await;
+    let before = f.d.kernel_db().lock().get_context(f.seat).unwrap().unwrap();
+    // The character's slots move to another model after the seat was bound:
+    // the running seat keeps its slots, the successor copies the new ones.
+    f.d.kernel_db().lock().seed_test_slots(f.banto, "mock", "mock-banto-next", &["model"]).unwrap();
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let KjResult::Ok { data: Some(data), .. } = &rotated else { panic!("rotate returns ids: {rotated:?}") };
+    let successor = ContextId::parse(data["context_id"].as_str().unwrap()).unwrap();
+    assert_eq!(data["rotated_from"], f.seat.to_hex());
+
+    let db = f.d.kernel_db().lock();
+    let old = db.get_context(f.seat).unwrap().unwrap();
+    assert!(old.archived_at.is_some(), "the predecessor is archived");
+    assert_eq!(old.promoted_at, None);
+    let new = db.get_context(successor).unwrap().unwrap();
+    assert_eq!(new.label.as_deref(), Some("banto"), "the label follows the live holder");
+    assert_eq!(db.resolve_context("banto").unwrap(), successor);
+    assert!(new.archived_at.is_none());
+    assert!(new.promoted_at.is_some(), "the successor takes the ring seat");
+    assert_eq!(new.forked_from, Some(f.root), "created from the predecessor's own parent");
+    assert_eq!(new.performer, before.performer);
+    assert_eq!(db.senpai_of(successor).unwrap(), db.senpai_of(before.context_id).unwrap());
+    assert_eq!(new.system_prompt.as_deref(), Some("seat prompt"));
+    assert_eq!(new.workspace_id, before.workspace_id);
+    let env: std::collections::HashMap<_, _> = db.get_context_env(successor).unwrap().into_iter().map(|e| (e.key, e.value)).collect();
+    assert_eq!(env.get("SEAT_VAR").map(String::as_str), Some("kept"));
+    assert_eq!(env.get("ROTATED_FROM"), Some(&f.seat.to_hex()), "names the predecessor it replaced, by id");
+    assert_eq!(db.get_context_shell(successor).unwrap().and_then(|shell| shell.cwd).as_deref(), Some("/tmp/seat"));
+    let model_of = |ctx| match crate::model_resolution::context_model(&db, ctx).unwrap() {
+        crate::model_resolution::ContextModelLookup::Model(m) => m.model,
+        other => panic!("expected a model, got {other:?}"),
+    };
+    assert_eq!(model_of(f.seat), "mock-banto", "the predecessor keeps the slots it was made with");
+    assert_eq!(model_of(successor), "mock-banto-next", "the successor's slots are copied fresh from the character");
+    assert_eq!(
+        db.context_character(successor).unwrap().unwrap().principal_id,
+        db.context_character(f.seat).unwrap().unwrap().principal_id,
+        "the successor is the same character"
+    );
+    assert_eq!(db.list_context_egress(successor).unwrap(), [s("api.example.com")], "egress hosts carry over");
+    assert_eq!(db.get_character(f.amy).unwrap().unwrap().root_ctx, Some(f.root), "other consoles stay");
+    drop(db);
+    assert!(f.d.has_usable_loadout(successor).unwrap(), "the create lifecycle ran on the successor");
+    let drift = f.d.drift_router().read();
+    assert_eq!(drift.get(successor).and_then(|h| h.label.clone()).as_deref(), Some("banto"));
+    assert_eq!(drift.get(f.seat).map(|h| h.state), Some(ContextState::Archived));
+}
+
+/// `kj context rotate --migrate --drop ...` carries the conversation into
+/// the successor without its old instructions or its bulk. The stubs name
+/// the archived predecessor's blocks, which stay readable, and a note
+/// says what moved.
+async fn rotate_migrate_carries_the_conversation_without_the_bulk_body() {
+    use kaijutsu_types::{BlockId, BlockKind, BlockSnapshot, ContentType, Role, Status, ToolKind};
+    let f = rotation_fixture().await;
+    let store = f.d.block_store();
+    store.create_document(f.seat, crate::DocumentKind::Conversation, None).unwrap();
+    let system = PrincipalId::system();
+    let put = |snap: BlockSnapshot| {
+        let principal = snap.id.principal_id;
+        let after = store.last_block_id(f.seat);
+        store.insert_from_snapshot_as(f.seat, snap, after.as_ref(), Some(principal)).unwrap()
+    };
+    put(BlockSnapshot::text(BlockId::new(f.seat, system, 0), None, Role::System, "OLD STANCE"));
+    let ask = put(BlockSnapshot::text(BlockId::new(f.seat, f.amy, 0), None, Role::User, "read the log"));
+    let call = put(BlockSnapshot::tool_call(
+        BlockId::new(f.seat, f.banto, 0), None, ToolKind::Shell, "shell",
+        serde_json::json!({"code": "cat log"}), Role::Model, Some(s("toolu_1")),
+    ));
+    let stdout = "L".repeat(8000);
+    let mut result = BlockSnapshot::tool_result(
+        BlockId::new(f.seat, system, 1), call, ToolKind::Shell, &stdout, false, Some(0), Some(s("toolu_1")),
+    );
+    result.model_content = Some(serde_json::json!({"stdout": stdout, "exit_code": 0}).to_string());
+    let result = put(result);
+    let mut image = BlockSnapshot::text(BlockId::new(f.seat, f.banto, 1), None, Role::Asset, "cafebeef");
+    image.content_type = ContentType::Media;
+    put(image);
+    let answer = put(BlockSnapshot::text(BlockId::new(f.seat, f.banto, 2), None, Role::Model, "the log is all Ls"));
+
+    let rotated = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--migrate"), s("--drop"), s("images,tool_results")],
+        &rotation_caller(f.seat, f.banto),
+    ).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let KjResult::Ok { data: Some(data), .. } = &rotated else { panic!("rotate returns ids: {rotated:?}") };
+    let successor = ContextId::parse(data["context_id"].as_str().unwrap()).unwrap();
+    assert!(f.d.kernel_db().lock().get_context(f.seat).unwrap().unwrap().archived_at.is_some());
+
+    let blocks = store.block_snapshots(successor).unwrap();
+    let carried = |id: BlockId| blocks.iter().find(|b| b.id == BlockId::new(successor, id.principal_id, id.seq)).cloned();
+    assert_eq!(carried(ask).map(|b| b.content).as_deref(), Some("read the log"));
+    assert_eq!(carried(answer).map(|b| b.content).as_deref(), Some("the log is all Ls"));
+    assert!(carried(call).is_some(), "the call is carried");
+    assert!(!blocks.iter().any(|b| b.content == "OLD STANCE"), "the old instructions stay behind");
+    assert!(!blocks.iter().any(|b| b.content_type == ContentType::Media), "the image is dropped");
+    assert!(
+        blocks.iter().any(|b| b.role == Role::System && b.kind == BlockKind::Text && b.status == Status::Done),
+        "the create lifecycle wrote fresh instructions"
+    );
+
+    let slim = carried(result).expect("the result is carried as a stub");
+    let sent: serde_json::Value = serde_json::from_str(slim.model_content.as_deref().unwrap()).unwrap();
+    assert_eq!(sent["exit_code"], 0);
+    let read = sent["dropped"]["read"].as_str().unwrap().to_string();
+    assert_eq!(read, format!("kj block read '{}'", result.to_key()));
+    let key = read.trim_start_matches("kj block read ").trim_matches('\'');
+    let original = f.d.dispatch(&[s("block"), s("read"), s(key)], &rotation_caller(successor, f.banto)).await;
+    assert!(
+        original.is_ok() && original.message().contains("LLLLLLLL"),
+        "the archived predecessor's block reads back: {}",
+        original.message()
+    );
+
+    let note = blocks
+        .iter()
+        .find(|b| b.kind == BlockKind::Notification && b.content.contains("migrated"))
+        .expect("a note says the conversation was migrated");
+    assert!(note.content.contains("1 tool result bodies") && note.content.contains("1 images"), "{}", note.content);
+    let env: std::collections::HashMap<_, _> =
+        f.d.kernel_db().lock().get_context_env(successor).unwrap().into_iter().map(|e| (e.key, e.value)).collect();
+    assert_eq!(env.get("ROTATED_MIGRATED").map(String::as_str), Some("1"), "rc can tell the history came along");
+}
+
+/// Seed the rotation fixture's seat with an earlier turn's thinking, a
+/// big shell-less tool result and an image, then a new question.
+fn seed_bulk(f: &RotationFixture) -> kaijutsu_types::BlockId {
+    use kaijutsu_types::{BlockId, BlockKind, BlockSnapshot, ContentType, Role, ToolKind};
+    let store = f.d.block_store();
+    store.create_document(f.seat, crate::DocumentKind::Conversation, None).unwrap();
+    let put = |snap: BlockSnapshot| {
+        let principal = snap.id.principal_id;
+        let after = store.last_block_id(f.seat);
+        store.insert_from_snapshot_as(f.seat, snap, after.as_ref(), Some(principal)).unwrap()
+    };
+    put(BlockSnapshot::text(BlockId::new(f.seat, f.amy, 0), None, Role::User, "look"));
+    let mut thinking = BlockSnapshot::text(BlockId::new(f.seat, f.banto, 0), None, Role::Model, "THOUGHT");
+    thinking.kind = BlockKind::Thinking;
+    thinking.signature = Some(s("sig"));
+    put(thinking);
+    let call = put(BlockSnapshot::tool_call(
+        BlockId::new(f.seat, f.banto, 1), None, ToolKind::Mcp, "screenshot",
+        serde_json::json!({}), Role::Model, Some(s("toolu_1")),
+    ));
+    let result = put(BlockSnapshot::tool_result(
+        BlockId::new(f.seat, PrincipalId::system(), 0), call, ToolKind::Mcp, &"P".repeat(4000),
+        false, Some(0), Some(s("toolu_1")),
+    ));
+    let mut image = BlockSnapshot::text(BlockId::new(f.seat, f.banto, 2), None, Role::Asset, "cafebeef");
+    image.content_type = ContentType::Media;
+    put(image);
+    put(BlockSnapshot::text(BlockId::new(f.seat, f.amy, 1), None, Role::User, "next"));
+    result
+}
+
+/// What the successor kept of `seed_bulk`: (thinking, image, result text).
+fn kept_bulk(f: &RotationFixture, result: kaijutsu_types::BlockId) -> (bool, bool, String) {
+    use kaijutsu_types::{BlockId, BlockKind, ContentType};
+    let successor = f.d.kernel_db().lock().resolve_context("banto").unwrap();
+    let blocks = f.d.block_store().block_snapshots(successor).unwrap();
+    let carried = BlockId::new(successor, result.principal_id, result.seq);
+    (
+        blocks.iter().any(|b| b.kind == BlockKind::Thinking),
+        blocks.iter().any(|b| b.content_type == ContentType::Media),
+        blocks.iter().find(|b| b.id == carried).expect("the result is carried").content.clone(),
+    )
+}
+
+/// `--migrate` alone drops images, tool result bulk and earlier thinking.
+async fn rotate_migrate_drops_the_bulk_by_default_body() {
+    let f = rotation_fixture().await;
+    let result = seed_bulk(&f);
+    let rotated = f.d.dispatch(&[s("context"), s("rotate"), s("--migrate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let (thinking, image, text) = kept_bulk(&f, result);
+    assert!(!thinking && !image, "thinking {thinking}, image {image}");
+    assert!(text.starts_with("[dropped: 4000 bytes;"), "{text}");
+}
+
+/// `--drop none` carries everything.
+async fn rotate_migrate_drop_none_keeps_everything_body() {
+    let f = rotation_fixture().await;
+    let result = seed_bulk(&f);
+    let rotated = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--migrate"), s("--drop"), s("none")],
+        &rotation_caller(f.seat, f.banto),
+    ).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let (thinking, image, text) = kept_bulk(&f, result);
+    assert!(thinking && image, "thinking {thinking}, image {image}");
+    assert_eq!(text, "P".repeat(4000));
+}
+
+#[test]
+fn rotate_migrate_drops_the_bulk_by_default() {
+    crate::on_rc_thread(rotate_migrate_drops_the_bulk_by_default_body);
+}
+
+#[test]
+fn rotate_migrate_drop_none_keeps_everything() {
+    crate::on_rc_thread(rotate_migrate_drop_none_keeps_everything_body);
+}
+
+/// A plain rotation after a migrating one carries no history, so its
+/// successor does not inherit `ROTATED_MIGRATED` with the env.
+async fn a_plain_rotation_after_a_migration_is_not_marked_migrated_body() {
+    let f = rotation_fixture().await;
+    f.d.block_store().create_document(f.seat, crate::DocumentKind::Conversation, None).unwrap();
+    let env_of = |ctx| -> std::collections::HashMap<String, String> {
+        f.d.kernel_db().lock().get_context_env(ctx).unwrap().into_iter().map(|e| (e.key, e.value)).collect()
+    };
+    let migrated = f.d.dispatch(&[s("context"), s("rotate"), s("--migrate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(migrated.is_ok(), "{}", migrated.message());
+    let first = f.d.kernel_db().lock().resolve_context("banto").unwrap();
+    assert_eq!(env_of(first).get("ROTATED_MIGRATED").map(String::as_str), Some("1"));
+
+    let plain = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(first, f.banto)).await;
+    assert!(plain.is_ok(), "{}", plain.message());
+    let second = f.d.kernel_db().lock().resolve_context("banto").unwrap();
+    assert_ne!(second, first);
+    assert_eq!(env_of(second).get("ROTATED_MIGRATED"), None, "a plain rotation is not a migration");
+}
+
+#[test]
+fn a_plain_rotation_after_a_migration_is_not_marked_migrated() {
+    crate::on_rc_thread(a_plain_rotation_after_a_migration_is_not_marked_migrated_body);
+}
+
+/// `--handoff <text>` writes the brief into the successor as a system
+/// notification, sets `ROTATED_HANDOFF=1`, and does not leak that env mark
+/// to a subsequent plain rotation.
+async fn rotate_handoff_writes_brief_sets_env_and_does_not_leak_body() {
+    let f = rotation_fixture().await;
+    let env_of = |ctx| -> std::collections::HashMap<String, String> {
+        f.d.kernel_db().lock().get_context_env(ctx).unwrap().into_iter().map(|e| (e.key, e.value)).collect()
+    };
+    let brief = "Objective: watch kernel.\nNext: check nagaya embeddings.";
+    let res = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--handoff"), s(brief)],
+        &rotation_caller(f.seat, f.banto),
+    ).await;
+    assert!(res.is_ok(), "{}", res.message());
+    let first = f.d.kernel_db().lock().resolve_context("banto").unwrap();
+    assert_eq!(env_of(first).get("ROTATED_HANDOFF").map(String::as_str), Some("1"));
+
+    let blocks = f.d.block_store().get(first).expect("successor doc").doc.blocks_ordered();
+    let handoff_block = blocks.iter().find(|b| {
+        b.role == kaijutsu_types::Role::System
+            && b.kind == kaijutsu_types::BlockKind::Notification
+            && b.content.contains(brief)
+    });
+    assert!(handoff_block.is_some(), "successor should contain the handoff notification: {blocks:?}");
+
+    let plain = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(first, f.banto)).await;
+    assert!(plain.is_ok(), "{}", plain.message());
+    let second = f.d.kernel_db().lock().resolve_context("banto").unwrap();
+    assert_ne!(second, first);
+    assert_eq!(env_of(second).get("ROTATED_HANDOFF"), None, "a plain rotation must not inherit ROTATED_HANDOFF");
+}
+
+#[test]
+fn rotate_handoff_writes_brief_sets_env_and_does_not_leak() {
+    crate::on_rc_thread(rotate_handoff_writes_brief_sets_env_and_does_not_leak_body);
+}
+
+/// Without `--migrate`, `--drop` has nothing to act on and is refused.
+async fn rotate_drop_needs_migrate_body() {
+    let f = rotation_fixture().await;
+    let rotated = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--drop"), s("images")],
+        &rotation_caller(f.seat, f.banto),
+    ).await;
+    assert!(!rotated.is_ok() && rotated.message().contains("--migrate"), "{}", rotated.message());
+}
+
+#[test]
+fn rotate_migrate_carries_the_conversation_without_the_bulk() {
+    crate::on_rc_thread(rotate_migrate_carries_the_conversation_without_the_bulk_body);
+}
+
+#[test]
+fn rotate_drop_needs_migrate() {
+    crate::on_rc_thread(rotate_drop_needs_migrate_body);
+}
+
+/// Seed the seat with `turns` turns: a user line `U<i>`, thinking, a
+/// `read` tool call naming `f<i>.rs` and its result, then a model line
+/// `M<i>`, after one system instruction.
+fn seed_story(f: &RotationFixture, turns: usize) {
+    use kaijutsu_types::{BlockId, BlockSnapshot, BlockKind, Role, ToolKind};
+    let store = f.d.block_store();
+    store.create_document(f.seat, crate::DocumentKind::Conversation, None).unwrap();
+    let put = |snap: BlockSnapshot| {
+        let principal = snap.id.principal_id;
+        let after = store.last_block_id(f.seat);
+        store.insert_from_snapshot_as(f.seat, snap, after.as_ref(), Some(principal)).unwrap()
+    };
+    put(BlockSnapshot::text(BlockId::new(f.seat, PrincipalId::system(), 0), None, Role::System, "OLD STANCE"));
+    for i in 0..turns as u64 {
+        put(BlockSnapshot::text(BlockId::new(f.seat, f.amy, i), None, Role::User, format!("U{i}")));
+        let mut thinking = BlockSnapshot::text(BlockId::new(f.seat, f.banto, i * 10), None, Role::Model, format!("THOUGHT{i}"));
+        thinking.kind = BlockKind::Thinking;
+        thinking.signature = Some(s("sig"));
+        put(thinking);
+        let call = put(BlockSnapshot::tool_call(
+            BlockId::new(f.seat, f.banto, i * 10 + 1), None, ToolKind::Builtin, "read",
+            serde_json::json!({"path": format!("f{i}.rs")}), Role::Model, Some(format!("toolu_{i}")),
+        ));
+        put(BlockSnapshot::tool_result(
+            BlockId::new(f.seat, PrincipalId::system(), i + 1), call, ToolKind::Builtin,
+            &format!("BODY{i}"), false, Some(0), Some(format!("toolu_{i}")),
+        ));
+        put(BlockSnapshot::text(BlockId::new(f.seat, f.banto, i * 10 + 2), None, Role::Model, format!("M{i}")));
+    }
+}
+
+/// Register a recording mock provider; the handle reads each prompt sent.
+async fn recording_mock(f: &RotationFixture) -> std::sync::Arc<parking_lot::Mutex<Vec<Vec<crate::llm::Message>>>> {
+    recording_mock_with_systems(f).await.0
+}
+
+/// A recording mock provider; the handles read each prompt and each
+/// system instruction sent.
+async fn recording_mock_with_systems(
+    f: &RotationFixture,
+) -> (
+    std::sync::Arc<parking_lot::Mutex<Vec<Vec<crate::llm::Message>>>>,
+    std::sync::Arc<parking_lot::Mutex<Vec<Option<String>>>>,
+) {
+    use crate::llm::{MockClient, Provider};
+    let (mock, sent) = MockClient::new("THE SUMMARY").recording_sent_messages();
+    let (mock, systems) = mock.recording_sent_systems();
+    f.d.kernel().llm().write().await.register("mock", std::sync::Arc::new(Provider::Mock(mock)));
+    (sent, systems)
+}
+
+fn successor_of(rotated: &KjResult) -> ContextId {
+    let KjResult::Ok { data: Some(data), .. } = rotated else { panic!("rotate returns ids: {rotated:?}") };
+    ContextId::parse(data["context_id"].as_str().unwrap()).unwrap()
+}
+
+/// `--compact --keep 2` summarizes everything before the last two turns,
+/// and carries those turns as user and model text: the summary first, the
+/// text in order, no tool or thinking blocks, then a note that counts
+/// what was left out and names the files its tool calls named.
+async fn rotate_compact_carries_a_summary_and_the_recent_text_body() {
+    use kaijutsu_types::{BlockKind, DriftKind, Role};
+    let f = rotation_fixture_slotted(true, &["model", "distill"]).await;
+    seed_story(&f, 5);
+    let sent = recording_mock(&f).await;
+
+    let rotated = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--compact"), s("--keep"), s("2")],
+        &rotation_caller(f.seat, f.banto),
+    ).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let successor = successor_of(&rotated);
+    assert!(f.d.kernel_db().lock().get_context(f.seat).unwrap().unwrap().archived_at.is_some());
+
+    let blocks = f.d.block_store().block_snapshots(successor).unwrap();
+    let first = blocks.first().unwrap();
+    assert_eq!((first.kind, first.drift_kind), (BlockKind::Drift, Some(DriftKind::Distill)), "the summary comes first");
+    assert_eq!(first.content, "THE SUMMARY");
+    let text: Vec<&str> = blocks.iter()
+        .filter(|b| b.kind == BlockKind::Text && matches!(b.role, Role::User | Role::Model))
+        .map(|b| b.content.as_str()).collect();
+    assert_eq!(text, ["U3", "M3", "U4", "M4"], "the last two turns, text only, in order");
+    assert!(!blocks.iter().any(|b| matches!(b.kind, BlockKind::ToolCall | BlockKind::ToolResult | BlockKind::Thinking)));
+    assert!(!blocks.iter().any(|b| b.content == "OLD STANCE"));
+    let note = blocks.iter().find(|b| b.kind == BlockKind::Notification && b.content.starts_with("Rotated from")).expect("a carry note");
+    for want in [
+        "with a summary of the earlier conversation and its last 2 turns (text only)",
+        "Instruction: /config/kernel/continuation.md",
+        "2 tool calls, 2 tool results, 2 thinking blocks",
+        "f3.rs, f4.rs",
+    ] {
+        assert!(note.content.contains(want), "{want} in {}", note.content);
+    }
+    let carry_at = blocks.iter().position(|b| b.id == note.id).unwrap();
+    let last_text = blocks.iter().rposition(|b| b.content == "M4").unwrap();
+    assert!(carry_at > last_text, "the note follows the carried turns");
+    let env: std::collections::HashMap<_, _> =
+        f.d.kernel_db().lock().get_context_env(successor).unwrap().into_iter().map(|e| (e.key, e.value)).collect();
+    assert_eq!(env.get("ROTATED_MIGRATED").map(String::as_str), Some("1"));
+
+    let sent = sent.lock();
+    assert_eq!(sent.len(), 1, "one summary call");
+    let prompt = serde_json::to_string(&sent[0]).unwrap();
+    assert!(prompt.contains("U2") && prompt.contains("M2") && prompt.contains("BODY0"), "the earlier turns are summarized: {prompt}");
+    assert!(!prompt.contains("U3") && !prompt.contains("M4") && !prompt.contains("BODY4"), "the carried turns are not: {prompt}");
+    assert!(!prompt.contains("OLD STANCE"));
+}
+
+#[test]
+fn rotate_compact_carries_a_summary_and_the_recent_text() {
+    crate::on_rc_thread(rotate_compact_carries_a_summary_and_the_recent_text_body);
+}
+
+/// A context with no more turns than `--keep` makes no model call and
+/// has no summary; its turns come over as text.
+async fn rotate_compact_of_a_short_context_calls_no_model_body() {
+    use kaijutsu_types::{BlockKind, DriftKind};
+    let f = rotation_fixture_slotted(true, &["model", "distill"]).await;
+    seed_story(&f, 2);
+    let sent = recording_mock(&f).await;
+    let rotated = f.d.dispatch(&[s("context"), s("rotate"), s("--compact")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let blocks = f.d.block_store().block_snapshots(successor_of(&rotated)).unwrap();
+    assert!(sent.lock().is_empty(), "no summary call");
+    assert!(!blocks.iter().any(|b| b.drift_kind == Some(DriftKind::Distill)), "no summary block");
+    let text: Vec<&str> = blocks.iter().filter(|b| b.kind == BlockKind::Text && b.role != kaijutsu_types::Role::System)
+        .map(|b| b.content.as_str()).collect();
+    assert_eq!(text, ["U0", "M0", "U1", "M1"]);
+    let note = blocks.iter().find(|b| b.content.starts_with("Rotated from")).unwrap();
+    assert!(note.content.contains("with its last 2 turns (text only)") && !note.content.contains("Instruction"), "{}", note.content);
+}
+
+#[test]
+fn rotate_compact_of_a_short_context_calls_no_model() {
+    crate::on_rc_thread(rotate_compact_of_a_short_context_calls_no_model_body);
+}
+
+/// `--keep` needs `--compact`, `--keep 0` carries nothing, and
+/// `--compact` is not `--migrate`; each refuses before anything is made.
+async fn rotate_compact_flag_misuse_is_refused_body() {
+    let f = rotation_fixture_slotted(true, &["model", "distill"]).await;
+    seed_story(&f, 3);
+    let before = f.d.kernel_db().lock().list_all_contexts().unwrap().len();
+    for args in [
+        vec!["--keep", "2"],
+        vec!["--compact", "--keep", "0"],
+        vec!["--compact", "--migrate"],
+        vec!["--compact", "--drop", "images"],
+    ] {
+        let mut argv = vec![s("context"), s("rotate")];
+        argv.extend(args.iter().map(|a| s(a)));
+        let rotated = f.d.dispatch(&argv, &rotation_caller(f.seat, f.banto)).await;
+        assert!(!rotated.is_ok(), "{args:?} should refuse");
+    }
+    assert_eq!(f.d.kernel_db().lock().list_all_contexts().unwrap().len(), before, "nothing was created");
+    assert!(f.d.kernel_db().lock().get_context(f.seat).unwrap().unwrap().archived_at.is_none());
+}
+
+#[test]
+fn rotate_compact_flag_misuse_is_refused() {
+    crate::on_rc_thread(rotate_compact_flag_misuse_is_refused_body);
+}
+
+/// A rotation.md in the character's rc directory is the summary's
+/// instruction and the note names it; without one, continuation.md is.
+async fn rotate_compact_reads_the_rc_directorys_rotation_instruction_body() {
+    let f = rotation_fixture_slotted(true, &["model", "distill"]).await;
+    seed_story(&f, 4);
+    let (_, systems) = recording_mock_with_systems(&f).await;
+    let own = "/config/rc/kohai/rotation.md";
+    crate::vfs::VfsOps::write_all(f.d.kernel().vfs().as_ref(), std::path::Path::new(own), b"Keep the plot.").await.unwrap();
+    let rotated = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--compact"), s("--keep"), s("1")],
+        &rotation_caller(f.seat, f.banto),
+    ).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let blocks = f.d.block_store().block_snapshots(successor_of(&rotated)).unwrap();
+    let note = blocks.iter().find(|b| b.content.starts_with("Rotated from")).unwrap();
+    assert!(note.content.contains(&format!("Instruction: {own}.")), "{}", note.content);
+    assert!(!note.content.contains("continuation.md"), "{}", note.content);
+    assert_eq!(*systems.lock(), [Some(s("Keep the plot."))], "the summary runs under the rc directory's instruction");
+}
+
+#[test]
+fn rotate_compact_reads_the_rc_directorys_rotation_instruction() {
+    crate::on_rc_thread(rotate_compact_reads_the_rc_directorys_rotation_instruction_body);
+}
+
+/// A summary that cannot be written refuses the rotation: the predecessor
+/// stays live, and no context or document is left behind.
+async fn rotate_compact_refuses_when_the_summary_fails_body() {
+    // The fixture's character has no `distill` slot.
+    let f = rotation_fixture().await;
+    seed_story(&f, 4);
+    let before = f.d.kernel_db().lock().list_all_contexts().unwrap().len();
+    let docs = f.d.block_store().list_ids().len();
+    let rotated = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--compact"), s("--keep"), s("1")],
+        &rotation_caller(f.seat, f.banto),
+    ).await;
+    assert!(!rotated.is_ok(), "{}", rotated.message());
+    assert!(rotated.message().contains("stays live"), "{}", rotated.message());
+    assert_eq!(f.d.kernel_db().lock().list_all_contexts().unwrap().len(), before);
+    assert_eq!(f.d.block_store().list_ids().len(), docs, "no successor document");
+    let seat = f.d.kernel_db().lock().get_context(f.seat).unwrap().unwrap();
+    assert!(seat.archived_at.is_none() && seat.label.as_deref() == Some("banto"));
+}
+
+#[test]
+fn rotate_compact_refuses_when_the_summary_fails() {
+    crate::on_rc_thread(rotate_compact_refuses_when_the_summary_fails_body);
+}
+
+/// An unusable rotation.md is an error, not a fall back to
+/// continuation.md.
+async fn rotate_compact_refuses_an_empty_rotation_instruction_body() {
+    let f = rotation_fixture_slotted(true, &["model", "distill"]).await;
+    seed_story(&f, 4);
+    recording_mock(&f).await;
+    crate::vfs::VfsOps::write_all(f.d.kernel().vfs().as_ref(), std::path::Path::new("/config/rc/kohai/rotation.md"), b"  \n").await.unwrap();
+    let rotated = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--compact"), s("--keep"), s("1")],
+        &rotation_caller(f.seat, f.banto),
+    ).await;
+    assert!(!rotated.is_ok() && rotated.message().contains("rotation.md is empty"), "{}", rotated.message());
+}
+
+#[test]
+fn rotate_compact_refuses_an_empty_rotation_instruction() {
+    crate::on_rc_thread(rotate_compact_refuses_an_empty_rotation_instruction_body);
+}
+
+/// A second compact rotation carries the first one's summary forward: the
+/// summary block is no turn, so it is summarized again, not dropped, even
+/// when `--keep` covers every turn after it.
+async fn a_second_compact_rotation_keeps_the_first_summary_body() {
+    use kaijutsu_types::{BlockKind, DriftKind, Role};
+    let f = rotation_fixture_slotted(true, &["model", "distill"]).await;
+    seed_story(&f, 5);
+    let sent = recording_mock(&f).await;
+    let first = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--compact"), s("--keep"), s("2")],
+        &rotation_caller(f.seat, f.banto),
+    ).await;
+    assert!(first.is_ok(), "{}", first.message());
+    let middle = successor_of(&first);
+    let second = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--compact"), s("--keep"), s("4")],
+        &rotation_caller(middle, f.banto),
+    ).await;
+    assert!(second.is_ok(), "{}", second.message());
+    let blocks = f.d.block_store().block_snapshots(successor_of(&second)).unwrap();
+    let head = blocks.first().unwrap();
+    assert_eq!((head.kind, head.drift_kind), (BlockKind::Drift, Some(DriftKind::Distill)), "a summary still comes first");
+    let text: Vec<&str> = blocks.iter()
+        .filter(|b| b.kind == BlockKind::Text && matches!(b.role, Role::User | Role::Model))
+        .map(|b| b.content.as_str()).collect();
+    assert_eq!(text, ["U3", "M3", "U4", "M4"]);
+    let note = blocks.iter().find(|b| b.content.starts_with("Rotated from")).unwrap();
+    assert!(note.content.contains("its last 2 turns"), "the summary is not counted as a turn: {}", note.content);
+    let sent = sent.lock();
+    assert_eq!(sent.len(), 2, "the second rotation summarizes the first summary");
+    assert!(serde_json::to_string(&sent[1]).unwrap().contains("THE SUMMARY"));
+}
+
+#[test]
+fn a_second_compact_rotation_keeps_the_first_summary() {
+    crate::on_rc_thread(a_second_compact_rotation_keeps_the_first_summary_body);
+}
+
+/// A file block in the carried turns stays behind, and the note counts it
+/// and names its path.
+async fn rotate_compact_names_a_file_block_it_leaves_behind_body() {
+    use kaijutsu_types::{BlockId, BlockKind, BlockSnapshot, Role};
+    let f = rotation_fixture_slotted(true, &["model", "distill"]).await;
+    seed_story(&f, 3);
+    let store = f.d.block_store();
+    let mut file = BlockSnapshot::text(BlockId::new(f.seat, f.banto, 900), None, Role::Model, "FILE BODY");
+    file.kind = BlockKind::File;
+    file.file_path = Some(s("notes/lane.md"));
+    let after = store.last_block_id(f.seat);
+    store.insert_from_snapshot_as(f.seat, file, after.as_ref(), Some(f.banto)).unwrap();
+    recording_mock(&f).await;
+    let rotated = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--compact"), s("--keep"), s("1")],
+        &rotation_caller(f.seat, f.banto),
+    ).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let blocks = f.d.block_store().block_snapshots(successor_of(&rotated)).unwrap();
+    assert!(!blocks.iter().any(|b| b.content == "FILE BODY"), "the file's content stays behind");
+    let note = blocks.iter().find(|b| b.content.starts_with("Rotated from")).unwrap();
+    assert!(note.content.contains("1 file"), "{}", note.content);
+    assert!(note.content.contains("notes/lane.md"), "{}", note.content);
+}
+
+#[test]
+fn rotate_compact_names_a_file_block_it_leaves_behind() {
+    crate::on_rc_thread(rotate_compact_names_a_file_block_it_leaves_behind_body);
+}
+
+/// The summary is the performer's, as a compact fork's is, even when the
+/// lineage root rotates the context.
+async fn a_compact_rotation_summary_carries_the_performer_body() {
+    use kaijutsu_types::DriftKind;
+    let f = rotation_fixture_slotted(true, &["model", "distill"]).await;
+    seed_story(&f, 4);
+    recording_mock(&f).await;
+    let rotated = f.d.dispatch(
+        &[s("context"), s("rotate"), s("banto"), s("--compact"), s("--keep"), s("1")],
+        &rotation_caller(f.root, f.amy),
+    ).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let blocks = f.d.block_store().block_snapshots(successor_of(&rotated)).unwrap();
+    let summary = blocks.iter().find(|b| b.drift_kind == Some(DriftKind::Distill)).unwrap();
+    assert_eq!(summary.author(), f.banto, "the summary carries the performer, not the requester");
+}
+
+#[test]
+fn a_compact_rotation_summary_carries_the_performer() {
+    crate::on_rc_thread(a_compact_rotation_summary_carries_the_performer_body);
+}
+
+/// A summary that could read only the newest of the earlier turns says
+/// so in the note.
+async fn rotate_compact_says_when_the_summary_read_only_part_body() {
+    let f = rotation_fixture_slotted(true, &["model", "distill"]).await;
+    seed_story(&f, 6);
+    f.d.kernel_db().lock().set_context_env(f.seat, "KJ_DISTILL_INPUT_BYTES", "1800").unwrap();
+    let sent = recording_mock(&f).await;
+    let rotated = f.d.dispatch(
+        &[s("context"), s("rotate"), s("--compact"), s("--keep"), s("1")],
+        &rotation_caller(f.seat, f.banto),
+    ).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let prompt = serde_json::to_string(&sent.lock()[0]).unwrap();
+    assert!(!prompt.contains("\"U0\"") && !prompt.contains("U0\\n"), "the bound left the oldest turn out: {prompt}");
+    let blocks = f.d.block_store().block_snapshots(successor_of(&rotated)).unwrap();
+    let note = blocks.iter().find(|b| b.content.starts_with("Rotated from")).unwrap();
+    assert!(note.content.contains("oldest") && note.content.contains("KJ_DISTILL_INPUT_BYTES"), "{}", note.content);
+}
+
+#[test]
+fn rotate_compact_says_when_the_summary_read_only_part() {
+    crate::on_rc_thread(rotate_compact_says_when_the_summary_read_only_part_body);
+}
+
+/// Only the performer rotating itself or the lineage root may rotate;
+/// a refusal creates nothing. An archived context cannot be rotated.
+async fn rotate_authority_and_liveness_body() {
+    let f = rotation_fixture().await;
+    let count = || f.d.kernel_db().lock().list_documents().unwrap().len();
+    let before = count();
+    let refused = f.d.dispatch(&[s("context"), s("rotate"), s("banto")], &rotation_caller(f.root, f.coder)).await;
+    assert!(!refused.is_ok(), "coder neither plays the seat nor roots it");
+    assert!(refused.message().contains("lineage root"), "{}", refused.message());
+    assert_eq!(count(), before, "a refusal creates nothing");
+    assert!(f.d.kernel_db().lock().get_context(f.seat).unwrap().unwrap().archived_at.is_none());
+
+    let by_root = f.d.dispatch(&[s("context"), s("rotate"), s("banto")], &rotation_caller(f.root, f.amy)).await;
+    assert!(by_root.is_ok(), "the lineage root may rotate: {}", by_root.message());
+
+    // The rotation archived the old seat, so rotating it again refuses.
+    let archived = f.d.dispatch(&[s("context"), s("rotate"), f.seat.to_hex()], &rotation_caller(f.root, f.amy)).await;
+    assert!(!archived.is_ok() && archived.message().contains("archived"), "{}", archived.message());
+}
+
+/// Rotation archives the predecessor through its `archive` lifecycle.
+async fn rotate_runs_the_predecessor_s_archive_lifecycle_body() {
+    let f = rotation_fixture().await;
+    install_archive_script(&f.d, f.seat, "true").await;
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    assert!(archive_lifecycle_ran(&f.d, f.seat), "the predecessor's archive lifecycle ran");
+    assert!(f.d.kernel_db().lock().get_context(f.seat).unwrap().unwrap().archived_at.is_some());
+}
+
+/// A root context rotates too: a parentless successor, and the root
+/// character's console is the successor.
+async fn rotate_a_root_context_body() {
+    let f = rotation_fixture().await;
+    let rotated = f.d.dispatch(&[s("context"), s("rotate"), s("amy")], &rotation_caller(f.root, f.amy)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let db = f.d.kernel_db().lock();
+    let successor = db.get_character(f.amy).unwrap().unwrap().root_ctx.unwrap();
+    assert_ne!(successor, f.root);
+    let row = db.get_context(successor).unwrap().unwrap();
+    assert_eq!((row.forked_from, row.label.as_deref(), row.performer), (None, Some("amy"), Some(f.amy)));
+    assert!(db.get_context(f.root).unwrap().unwrap().is_archived(), "the old root context is archived");
+    assert_eq!(db.senpai_of(f.root).unwrap(), Some(successor), "the archived root answers to its successor");
+}
+
+/// A successor with no loadout does not take over: the predecessor keeps
+/// its label and seat and stays live, the successor is archived, and the
+/// error names the successor.
+async fn rotate_without_a_successor_loadout_leaves_the_predecessor_live_body() {
+    let f = rotation_fixture_persisting_bindings(false).await;
+    let refused = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(!refused.is_ok() && refused.message().contains("no loadout"), "{}", refused.message());
+    let successor = the_one_successor(&f);
+    assert!(refused.message().contains(&format!("archived the successor {successor}")), "{}", refused.message());
+    let db = f.d.kernel_db().lock();
+    let seat = db.get_context(f.seat).unwrap().unwrap();
+    assert!(seat.archived_at.is_none() && seat.promoted_at.is_some());
+    assert_eq!(db.resolve_context("banto").unwrap(), f.seat);
+    assert!(db.get_context(successor).unwrap().unwrap().is_archived(), "the successor is archived");
+}
+
+/// A binding step that grants tools but loads none (a live
+/// `S10-binding.kai` that predates `kj tool load`, or a failed load line).
+const BIND_WITHOUT_LOADS: &str = "kj binding allow \"builtin.tool_search\"\n";
+
+/// A rotation fixture whose kernel runs the builtin servers, so bound tools resolve.
+async fn rotation_fixture_with_builtins() -> RotationFixture {
+    let f = rotation_fixture().await;
+    f.d.kernel()
+        .register_builtin_mcp_servers(f.d.block_store().clone(), f.d.kernel().file_cache().clone(), None, f.d.kernel_db().clone())
+        .await
+        .expect("register builtin mcp servers");
+    f
+}
+
+/// A successor bound to tools with none loaded would refuse every turn, so
+/// rotation does not take over: the predecessor stays live.
+async fn rotate_refuses_a_successor_bound_with_nothing_loaded_body() {
+    let f = rotation_fixture_with_builtins().await;
+    install_rc_script_file(&f.d, "/config/rc/kohai/create/S10-binding.kai", BIND_WITHOUT_LOADS).await;
+    let refused = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(!refused.is_ok(), "{}", refused.message());
+    assert!(refused.message().contains("none loaded") && refused.message().contains("stays live"), "{}", refused.message());
+    let seat = f.d.kernel_db().lock().get_context(f.seat).unwrap().unwrap();
+    assert!(seat.archived_at.is_none(), "the predecessor stays live");
+}
+
+#[test]
+fn rotate_refuses_a_successor_bound_with_nothing_loaded() {
+    crate::on_rc_thread(rotate_refuses_a_successor_bound_with_nothing_loaded_body);
+}
+
+/// Create keeps the context but says it is bound to tools with none
+/// loaded, and how to load them.
+async fn create_warns_when_the_binding_loaded_nothing_body() {
+    let f = rotation_fixture_with_builtins().await;
+    install_rc_script_file(&f.d, "/config/rc/kohai/create/S10-binding.kai", BIND_WITHOUT_LOADS).await;
+    let result = f.d.dispatch(&[s("context"), s("create"), s("banto"), s("--name"), s("fresh")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(result.is_ok(), "create still succeeds: {}", result.message());
+    let msg = result.message();
+    assert!(msg.contains("WARNING") && msg.contains("none loaded") && msg.contains("kj tool load"), "{msg}");
+}
+
+#[test]
+fn create_warns_when_the_binding_loaded_nothing() {
+    crate::on_rc_thread(create_warns_when_the_binding_loaded_nothing_body);
+}
+
+/// The shipped create lifecycle loads its tools, so neither verb complains.
+async fn create_with_the_shipped_loads_does_not_warn_body() {
+    let f = rotation_fixture_with_builtins().await;
+    let result = f.d.dispatch(&[s("context"), s("create"), s("banto"), s("--name"), s("fresh")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(result.is_ok() && !result.message().contains("WARNING"), "{}", result.message());
+}
+
+#[test]
+fn create_with_the_shipped_loads_does_not_warn() {
+    crate::on_rc_thread(create_with_the_shipped_loads_does_not_warn_body);
+}
+
+#[tokio::test]
+async fn cancelled_rotation_archives_successor_without_replacing_predecessor() {
+    let f = rotation_fixture().await;
+    let caller = rotation_caller(f.seat, f.banto);
+    caller.cancel.cancel();
+
+    let result = f.d.dispatch(&[s("context"), s("rotate")], &caller).await;
+
+    assert!(!result.is_ok(), "cancelled rotation must report partial completion");
+    assert!(result.message().contains("owner cancelled"), "{}", result.message());
+    assert!(result.message().contains("stays live"), "{}", result.message());
+    let db = f.d.kernel_db().lock();
+    let predecessor = db.get_context(f.seat).unwrap().unwrap();
+    assert!(predecessor.archived_at.is_none(), "the predecessor remains live");
+    assert_eq!(db.resolve_context("banto").unwrap(), f.seat, "the predecessor keeps its label");
+    drop(db);
+    let successor = the_one_successor(&f);
+    assert!(
+        f.d.kernel_db().lock().get_context(successor).unwrap().unwrap().is_archived(),
+        "the successor row stays for diagnosis, archived"
+    );
+}
+
+#[tokio::test]
+async fn rc_admission_fault_rotation_leaves_predecessor_live() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let f = rotation_fixture().await;
+    let caller = rotation_caller(f.seat, f.banto);
+    f.d.kernel_db().lock().conn_for_test_mut().authorizer(Some(|auth: AuthContext<'_>| match auth.action {
+        AuthAction::Insert { table_name: "rc_runs" } => Authorization::Deny,
+        _ => Authorization::Allow,
+    })).unwrap();
+    let result = f.d.dispatch(&[s("context"), s("rotate")], &caller).await;
+    f.d.kernel_db().lock().conn_for_test_mut().authorizer(None::<fn(AuthContext<'_>) -> Authorization>).unwrap();
+
+    assert!(!result.is_ok(), "rc admission fault must report a partial rotation");
+    assert!(result.message().contains("stays live"), "{}", result.message());
+    let db = f.d.kernel_db().lock();
+    assert!(db.get_context(f.seat).unwrap().unwrap().archived_at.is_none());
+    assert_eq!(db.resolve_context("banto").unwrap(), f.seat);
+}
+
+/// A root console's rotation that fails before the commit archives its
+/// successor: that row has no senpai and no `root_ctx` naming it, so a
+/// live one could never be promoted or moved. The console stays.
+#[tokio::test]
+async fn rc_admission_fault_in_a_root_rotation_archives_the_successor() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let f = rotation_fixture().await;
+    let caller = rotation_caller(f.root, f.amy);
+    f.d.kernel_db().lock().conn_for_test_mut().authorizer(Some(|auth: AuthContext<'_>| match auth.action {
+        AuthAction::Insert { table_name: "rc_runs" } => Authorization::Deny,
+        _ => Authorization::Allow,
+    })).unwrap();
+    let result = f.d.dispatch(&[s("context"), s("rotate"), s("amy")], &caller).await;
+    f.d.kernel_db().lock().conn_for_test_mut().authorizer(None::<fn(AuthContext<'_>) -> Authorization>).unwrap();
+
+    assert!(!result.is_ok(), "{}", result.message());
+    assert!(result.message().contains("archived the successor") && result.message().contains("stays live"), "{}", result.message());
+    let db = f.d.kernel_db().lock();
+    assert!(db.get_context(f.root).unwrap().unwrap().archived_at.is_none(), "the console stays live");
+    assert_eq!(db.root_console(f.amy).unwrap(), Some(f.root));
+    let strays: Vec<_> = db
+        .list_all_contexts()
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.performer == Some(f.amy) && row.context_id != f.root)
+        .collect();
+    assert_eq!(strays.len(), 1, "the successor row exists for diagnosis");
+    assert!(strays[0].archived_at.is_some(), "and it is archived, not live with no senpai");
+}
+
+/// A character's handoff log has no performer. Rotating it points
+/// `characters.handoff_ctx` at the successor and checks no loadout; its
+/// character or a live root may do it, nobody else; any other context
+/// with no performer refuses. A note to an archived log refuses.
+async fn rotating_a_handoff_log_repoints_the_pointer_body() {
+    let f = rotation_fixture().await;
+    let noted = f.d.dispatch(&[s("handoff"), s("note"), s("first note")], &rotation_caller(f.root, f.banto)).await;
+    assert!(noted.is_ok(), "{}", noted.message());
+    let log = f.d.kernel_db().lock().get_character(f.banto).unwrap().unwrap().handoff_ctx.expect("the note minted the log");
+    assert_eq!(f.d.kernel_db().lock().context_character(log).unwrap(), None, "a handoff log has no performer");
+
+    let stranger = f.d.dispatch(&[s("context"), s("rotate"), log.to_hex()], &rotation_caller(f.root, f.coder)).await;
+    assert!(!stranger.is_ok() && stranger.message().contains("handoff log"), "{}", stranger.message());
+    let bare = register_context(&f.d, Some("bare-no-context-character"), None, f.amy);
+    let refused = f.d.dispatch(&[s("context"), s("rotate"), bare.to_hex()], &rotation_caller(f.root, f.banto)).await;
+    assert!(!refused.is_ok(), "{}", refused.message());
+    assert!(refused.message().contains("has no performer") && refused.message().contains("handoff log"), "{}", refused.message());
+    assert!(f.d.kernel_db().lock().get_context(bare).unwrap().unwrap().archived_at.is_none());
+
+    let rotated = f.d.dispatch(&[s("context"), s("rotate"), log.to_hex()], &rotation_caller(f.root, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let KjResult::Ok { data: Some(data), .. } = &rotated else { panic!("rotate returns ids: {rotated:?}") };
+    let successor = ContextId::parse(data["context_id"].as_str().unwrap()).unwrap();
+    {
+        let db = f.d.kernel_db().lock();
+        assert_eq!(db.get_character(f.banto).unwrap().unwrap().handoff_ctx, Some(successor), "the pointer moves to the successor");
+        assert!(db.get_context(log).unwrap().unwrap().archived_at.is_some());
+        assert_eq!(db.context_character(successor).unwrap(), None, "the successor has no performer either");
+    }
+
+    // A note to a log that is archived refuses.
+    f.d.kernel_db().lock().archive_context(successor).unwrap();
+    let late = f.d.dispatch(&[s("handoff"), s("note"), s("too late")], &rotation_caller(f.root, f.banto)).await;
+    assert!(!late.is_ok() && late.message().contains("archived"), "{}", late.message());
+}
+
+#[test]
+fn rotating_a_handoff_log_repoints_the_pointer() {
+    crate::on_rc_thread(rotating_a_handoff_log_repoints_the_pointer_body);
+}
+
+#[test]
+fn rotate_without_a_successor_loadout_leaves_the_predecessor_live() {
+    crate::on_rc_thread(rotate_without_a_successor_loadout_leaves_the_predecessor_live_body);
+}
+
+/// The rotation's output ends with both full ids on one line, and the
+/// successor's `info` names the predecessor by the same full id, saying
+/// the rc scripts were not compared when the seat has no run record.
+async fn rotate_prints_the_full_ids_and_info_names_the_predecessor_body() {
+    let f = rotation_fixture().await;
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let successor = successor_of(&rotated);
+    let msg = rotated.message();
+    assert_eq!(msg.matches(&f.seat.to_hex()).count(), 1, "predecessor full id once: {msg}");
+    assert_eq!(msg.matches(&successor.to_hex()).count(), 1, "successor full id once: {msg}");
+    assert!(msg.contains("is now archived"), "{msg}");
+    assert!(msg.contains(&format!("Successor: {}", successor.to_hex())), "{msg}");
+    let info = f.d.dispatch(&[s("context"), s("info"), successor.to_hex()], &rotation_caller(successor, f.banto)).await;
+    assert!(info.is_ok(), "{}", info.message());
+    assert!(info.message().contains(&format!("(full {})", f.seat.to_hex())), "{}", info.message());
+    assert!(info.message().contains("Rc changes since the predecessor: not compared (no run record)"), "{}", info.message());
+}
+
+#[test]
+fn rotate_prints_the_full_ids_and_info_names_the_predecessor() {
+    crate::on_rc_thread(rotate_prints_the_full_ids_and_info_names_the_predecessor_body);
+}
+
+#[test]
+fn rotate_carries_the_seat_to_its_successor() {
+    crate::on_rc_thread(rotate_carries_the_seat_to_its_successor_body);
+}
+
+/// Rotation reads the character's `model` and `distill` slots fresh; the
+/// predecessor keeps what it was created with.
+async fn rotate_picks_up_a_changed_character_model_body() {
+    let f = rotation_fixture().await;
+    {
+        let db = f.d.kernel_db().lock();
+        db.seed_test_slot_entries(f.banto, &[]).unwrap();
+        let mock = db.get_backend_by_name("mock").unwrap().unwrap();
+        db.set_character_model(&crate::kernel_db::CharacterModelRow {
+            principal_id: f.banto, backend_id: mock.backend_id, model: s("mock-banto-model"), max_tokens: Some(512),
+            temperature: None, top_p: None, effort: None, thinking_budget: None, thinking_style: None, decide: None, preview_kib: None, verbosity: None, reasoning_summary: None, replay_phase: None,
+        }).unwrap();
+    }
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let KjResult::Ok { data: Some(data), .. } = &rotated else { panic!("{rotated:?}") };
+    let successor = ContextId::parse(data["context_id"].as_str().unwrap()).unwrap();
+    let db = f.d.kernel_db().lock();
+    assert_eq!(db.context_slot(f.seat, "model").unwrap().unwrap().model, "mock-banto", "the seat keeps its slots");
+    assert_eq!(db.context_slot(successor, "model").unwrap().unwrap().model, "mock-banto-model");
+    assert_eq!(db.context_slot(successor, "distill").unwrap().unwrap().model, "mock-banto-model");
+}
+
+#[test]
+fn rotate_picks_up_a_changed_character_model() {
+    crate::on_rc_thread(rotate_picks_up_a_changed_character_model_body);
+}
+
+#[test]
+fn rotate_authority_and_liveness() {
+    crate::on_rc_thread(rotate_authority_and_liveness_body);
+}
+
+/// An rc lifecycle rotates the context whose lifecycle it is, and no
+/// other: a context's performer may rotate it, and a lifecycle has no
+/// more power than its context. The beat's `rotate` rc runs as the
+/// system principal, so this is the only way a clock rotates a seat.
+#[test]
+fn a_lifecycle_rotates_its_own_context_and_no_other() {
+    crate::on_rc_thread(a_lifecycle_rotates_its_own_context_and_no_other_body);
+}
+
+async fn a_lifecycle_rotates_its_own_context_and_no_other_body() {
+    let f = rotation_fixture().await;
+    let system = PrincipalId::system();
+    let lifecycle_of = |seat: ContextId| crate::kj::KjCaller {
+        rc_depth: 1, ..rotation_caller(seat, system)
+    };
+
+    // Another seat's lifecycle may not rotate banto.
+    let stranger = register_context(&f.d, Some("stranger"), None, f.amy);
+    let refused = f.d.dispatch(&[s("context"), s("rotate"), s("banto")], &lifecycle_of(stranger)).await;
+    assert!(!refused.is_ok(), "a lifecycle may not rotate another context");
+    assert!(f.d.kernel_db().lock().get_context(f.seat).unwrap().unwrap().archived_at.is_none());
+
+    // Its own lifecycle may.
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &lifecycle_of(f.seat)).await;
+    assert!(rotated.is_ok(), "a lifecycle rotates its own context: {}", rotated.message());
+    assert!(f.d.kernel_db().lock().get_context(f.seat).unwrap().unwrap().archived_at.is_some());
+}
+
+/// Rotation hands the predecessor's beat attachments to the successor:
+/// the successor inherits the persisted attachment row and receives a live
+/// `BeatCommand::Attach` on the scheduler after the predecessor detaches,
+/// and the archived predecessor's persisted attachment row is removed.
+#[test]
+fn rotation_copies_the_beat_attachment_to_the_successor() {
+    crate::on_rc_thread(rotation_copies_the_beat_attachment_to_the_successor_body);
+}
+
+async fn rotation_copies_the_beat_attachment_to_the_successor_body() {
+    use crate::hyoushigi::{BeatCommand, BeatRequest, Cadence};
+    use crate::kernel_db::{PersistedAttachment, PersistedTrack};
+
+    let f = rotation_fixture().await;
+    let (tx, mut ingress) = tokio::sync::mpsc::unbounded_channel::<BeatRequest>();
+    assert!(f.d.kernel().set_beat_ingress(tx), "test owns the ingress");
+    let (cmd_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<BeatCommand>();
+    tokio::spawn(async move {
+        while let Some(req) = ingress.recv().await {
+            match req {
+                BeatRequest::Command { command, reply } => {
+                    let _ = cmd_tx.send(command);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(None));
+                    }
+                }
+                BeatRequest::Snapshot { reply } => {
+                    let _ = reply.send(Vec::new());
+                }
+                BeatRequest::CommitCapture { reply, .. } => {
+                    let _ = reply.send(Err("beat stub: no tracks".into()));
+                }
+                BeatRequest::ClockEstimate { .. } => {}
+            }
+        }
+    });
+
+    {
+        let db = f.d.kernel_db().lock();
+        db.upsert_track(&PersistedTrack {
+            track_id: s("kaiten"), period_ms: 1000, beats_per_phrase: 32,
+            playhead_tick: None, playing: false, score_context_id: None, clock_kind: s("system"),
+        }).unwrap();
+        db.upsert_attachment(&PersistedAttachment {
+            track_id: s("kaiten"), context_id: f.seat, wakeup_every: 3600,
+            rotate_every_phrases: Some(2700), ooda_armed: true,
+        }).unwrap();
+    }
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let KjResult::Ok { data: Some(data), .. } = &rotated else { panic!("rotate returns ids: {rotated:?}") };
+    let successor = ContextId::parse(data["context_id"].as_str().unwrap()).unwrap();
+
+    {
+        let db = f.d.kernel_db().lock();
+        let copied = db.list_attachments_for_context(successor).unwrap();
+        assert_eq!(copied.len(), 1, "the successor joins the predecessor's track: {copied:?}");
+        assert_eq!(copied[0].track_id, "kaiten");
+        assert_eq!(copied[0].wakeup_every, 3600);
+        assert_eq!(copied[0].rotate_every_phrases, Some(2700));
+        assert!(copied[0].ooda_armed);
+        assert_eq!(
+            db.list_attachments_for_context(f.seat).unwrap().len(),
+            0,
+            "the archived predecessor drops its persisted attachment row"
+        );
+    }
+
+    // Let the stub task forward all queued BeatCommands.
+    tokio::task::yield_now().await;
+    let mut cmds = Vec::new();
+    while let Ok(cmd) = rx.try_recv() {
+        cmds.push(cmd);
+    }
+    let detach_idx = cmds.iter().position(|c| matches!(
+        c,
+        BeatCommand::Detach { track, context_id }
+            if track.as_str() == "kaiten" && *context_id == f.seat
+    ));
+    let attach_idx = cmds.iter().position(|c| matches!(
+        c,
+        BeatCommand::Attach { track, context_id, .. }
+            if track.as_str() == "kaiten" && *context_id == successor
+    ));
+    assert!(
+        detach_idx.is_some() && attach_idx.is_some() && detach_idx.unwrap() < attach_idx.unwrap(),
+        "expected Detach(kaiten, predecessor) before Attach(kaiten, successor), got: {cmds:?}"
+    );
+    let BeatCommand::Attach { attachment, policy, .. } = &cmds[attach_idx.unwrap()] else {
+        unreachable!()
+    };
+    assert_eq!(attachment.wakeup, Cadence::new(3600));
+    assert_eq!(attachment.rotate, Some(Cadence::new(2700)));
+    assert!(attachment.ooda_armed);
+    assert_eq!(policy.period, std::time::Duration::from_millis(1000));
+    assert_eq!(policy.beats_per_phrase, 32);
+}
+
+/// Own the kernel's beat ingress with a stub that forwards each command.
+/// With `answer` false it keeps every reply open and answers none, as a
+/// stuck scheduler would.
+fn wire_beat_stub(f: &RotationFixture, answer: bool) -> tokio::sync::mpsc::UnboundedReceiver<crate::hyoushigi::BeatCommand> {
+    use crate::hyoushigi::{BeatCommand, BeatRequest};
+    let (tx, mut ingress) = tokio::sync::mpsc::unbounded_channel::<BeatRequest>();
+    assert!(f.d.kernel().set_beat_ingress(tx), "test owns the ingress");
+    let (cmd_tx, rx) = tokio::sync::mpsc::unbounded_channel::<BeatCommand>();
+    tokio::spawn(async move {
+        let mut unanswered = Vec::new();
+        while let Some(req) = ingress.recv().await {
+            if let BeatRequest::Command { command, reply } = req {
+                let _ = cmd_tx.send(command);
+                match reply {
+                    Some(reply) if answer => { let _ = reply.send(Ok(None)); }
+                    Some(reply) => unanswered.push(reply),
+                    None => {}
+                }
+            }
+        }
+    });
+    rx
+}
+
+/// Put the fixture's seat on track `kaiten`.
+fn seat_on_kaiten(f: &RotationFixture) {
+    use crate::kernel_db::{PersistedAttachment, PersistedTrack};
+    let db = f.d.kernel_db().lock();
+    db.upsert_track(&PersistedTrack {
+        track_id: s("kaiten"), period_ms: 1000, beats_per_phrase: 32,
+        playhead_tick: None, playing: false, score_context_id: None, clock_kind: s("system"),
+    }).unwrap();
+    db.upsert_attachment(&PersistedAttachment {
+        track_id: s("kaiten"), context_id: f.seat, wakeup_every: 3600,
+        rotate_every_phrases: None, ooda_armed: true,
+    }).unwrap();
+}
+
+/// Refuse every insert into `table` until [`allow_every_write`].
+fn deny_inserts_into(f: &RotationFixture, table: &'static str) {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    f.d.kernel_db().lock().conn_for_test_mut().authorizer(Some(move |auth: AuthContext<'_>| match auth.action {
+        AuthAction::Insert { table_name } if table_name == table => Authorization::Deny,
+        _ => Authorization::Allow,
+    })).unwrap();
+}
+
+fn allow_every_write(f: &RotationFixture) {
+    use rusqlite::hooks::{AuthContext, Authorization};
+    f.d.kernel_db().lock().conn_for_test_mut().authorizer(None::<fn(AuthContext<'_>) -> Authorization>).unwrap();
+}
+
+/// The beat commands the stub forwarded so far.
+async fn forwarded(rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::hyoushigi::BeatCommand>) -> Vec<crate::hyoushigi::BeatCommand> {
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    let mut cmds = Vec::new();
+    while let Ok(cmd) = rx.try_recv() {
+        cmds.push(cmd);
+    }
+    cmds
+}
+
+/// The live contexts banto performs other than the seat.
+fn live_strays(f: &RotationFixture) -> Vec<ContextId> {
+    f.d.kernel_db().lock().list_all_contexts().unwrap().into_iter()
+        .filter(|row| row.performer == Some(f.banto) && row.context_id != f.seat && !row.is_archived())
+        .map(|row| row.context_id)
+        .collect()
+}
+
+/// The successor of the fixture's seat a rotation inserted, live or not.
+fn the_one_successor(f: &RotationFixture) -> ContextId {
+    let rows: Vec<ContextId> = f.d.kernel_db().lock().list_all_contexts().unwrap().into_iter()
+        .filter(|row| row.performer == Some(f.banto) && row.context_id != f.seat)
+        .map(|row| row.context_id)
+        .collect();
+    assert_eq!(rows.len(), 1, "one successor row: {rows:?}");
+    rows[0]
+}
+
+/// A rotation whose successor's create lifecycle fails after the
+/// predecessor left its track puts the predecessor back on it, after
+/// the detach, and archives the successor.
+///
+/// Falsified by an abandon that does not attach the predecessor again.
+#[test]
+fn a_rotation_that_fails_after_the_detach_attaches_the_predecessor_again() {
+    crate::on_rc_thread(a_rotation_that_fails_after_the_detach_attaches_the_predecessor_again_body);
+}
+
+async fn a_rotation_that_fails_after_the_detach_attaches_the_predecessor_again_body() {
+    use crate::hyoushigi::BeatCommand;
+    let f = rotation_fixture().await;
+    let mut rx = wire_beat_stub(&f, true);
+    seat_on_kaiten(&f);
+    deny_inserts_into(&f, "rc_runs");
+    let result = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    allow_every_write(&f);
+    assert!(!result.is_ok(), "{}", result.message());
+    assert!(result.message().contains("archived the successor") && result.message().contains("stays live"), "{}", result.message());
+
+    let cmds = forwarded(&mut rx).await;
+    let seat_cmds: Vec<&BeatCommand> = cmds.iter().filter(|c| matches!(c,
+        BeatCommand::Detach { context_id, .. } | BeatCommand::Attach { context_id, .. } if *context_id == f.seat
+    )).collect();
+    assert!(
+        matches!(seat_cmds[..], [BeatCommand::Detach { .. }, BeatCommand::Attach { track, .. }] if track.as_str() == "kaiten"),
+        "the predecessor leaves kaiten, then joins it again: {cmds:?}"
+    );
+    let db = f.d.kernel_db().lock();
+    assert!(db.get_context(f.seat).unwrap().unwrap().archived_at.is_none(), "the predecessor stays live");
+    assert_eq!(db.list_attachments_for_context(f.seat).unwrap().len(), 1, "the predecessor keeps its attachment row");
+}
+
+/// A detach the scheduler never answers stops the rotation within the
+/// detach timeout, and the abandon attaches the predecessor again.
+#[test]
+fn an_unanswered_detach_stops_the_rotation_and_attaches_the_predecessor_again() {
+    crate::on_rc_thread(an_unanswered_detach_stops_the_rotation_and_attaches_the_predecessor_again_body);
+}
+
+async fn an_unanswered_detach_stops_the_rotation_and_attaches_the_predecessor_again_body() {
+    use crate::hyoushigi::BeatCommand;
+    let f = rotation_fixture().await;
+    let mut rx = wire_beat_stub(&f, false);
+    seat_on_kaiten(&f);
+    let started = std::time::Instant::now();
+    let result = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(started.elapsed() < super::ROTATION_DETACH_TIMEOUT * 4, "the rotation waited {:?}", started.elapsed());
+    assert!(!result.is_ok() && result.message().contains("did not answer the detach"), "{}", result.message());
+    assert!(result.message().contains("ran no lifecycle"), "{}", result.message());
+    let cmds = forwarded(&mut rx).await;
+    assert!(
+        matches!(cmds.last(), Some(BeatCommand::Attach { context_id, .. }) if *context_id == f.seat),
+        "the predecessor is attached again: {cmds:?}"
+    );
+    assert!(live_strays(&f).is_empty(), "no live successor is left");
+}
+
+/// The emitted help for `kj context rotate` says what the commit does to
+/// kohai: live ones follow the successor.
+#[test]
+fn rotate_help_says_live_kohai_follow_the_successor() {
+    crate::on_rc_thread(rotate_help_says_live_kohai_follow_the_successor_body);
+}
+
+async fn rotate_help_says_live_kohai_follow_the_successor_body() {
+    let f = rotation_fixture().await;
+    let help = f.d.dispatch(&[s("context"), s("rotate"), s("--help")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(help.is_ok(), "{}", help.message());
+    let text = help.message().split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(text.contains("live kohai then answer to the successor"), "{text}");
+    assert!(!text.contains("moves no context"), "{text}");
+}
+
+/// The beat scheduler detaches a context at its rotate horizon, then runs
+/// the `rotate` lifecycle. When the verb ends and the context is still
+/// live with no rotation to settle, it goes back on its tracks; a
+/// context the rotation archived does not.
+///
+/// Falsified by an `attach_after_rotate_verb` that attaches nothing.
+#[test]
+fn a_rotate_verb_that_ends_without_rotating_attaches_the_context_again() {
+    crate::on_rc_thread(a_rotate_verb_that_ends_without_rotating_attaches_the_context_again_body);
+}
+
+async fn a_rotate_verb_that_ends_without_rotating_attaches_the_context_again_body() {
+    use crate::hyoushigi::BeatCommand;
+    let f = rotation_fixture().await;
+    let mut rx = wire_beat_stub(&f, true);
+    seat_on_kaiten(&f);
+    // The rotation fails before it creates anything, so it never detaches
+    // the predecessor itself: only the scheduler did.
+    deny_inserts_into(&f, "context_rotations");
+    let failed = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    allow_every_write(&f);
+    assert!(!failed.is_ok(), "{}", failed.message());
+    forwarded(&mut rx).await;
+
+    f.d.attach_after_rotate_verb(f.seat);
+    let cmds = forwarded(&mut rx).await;
+    assert!(
+        matches!(&cmds[..], [BeatCommand::Attach { track, context_id, .. }] if track.as_str() == "kaiten" && *context_id == f.seat),
+        "the live context is attached to the track the scheduler took it from: {cmds:?}"
+    );
+
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    forwarded(&mut rx).await;
+    f.d.attach_after_rotate_verb(f.seat);
+    let cmds = forwarded(&mut rx).await;
+    assert!(cmds.is_empty(), "an archived predecessor stays off its tracks: {cmds:?}");
+}
+
+/// A scheduler that refuses one of the predecessor's detaches leaves it on
+/// that track. The abandon attaches it again only to the tracks it left.
+///
+/// Falsified by an abandon that attaches every track its rows name.
+#[test]
+fn an_abandoned_rotation_attaches_the_predecessor_only_to_the_tracks_it_left() {
+    crate::on_rc_thread(an_abandoned_rotation_attaches_the_predecessor_only_to_the_tracks_it_left_body);
+}
+
+async fn an_abandoned_rotation_attaches_the_predecessor_only_to_the_tracks_it_left_body() {
+    use crate::hyoushigi::{BeatCommand, BeatRequest};
+    use crate::kernel_db::{PersistedAttachment, PersistedTrack};
+    let f = rotation_fixture().await;
+    let (tx, mut ingress) = tokio::sync::mpsc::unbounded_channel::<BeatRequest>();
+    assert!(f.d.kernel().set_beat_ingress(tx), "test owns the ingress");
+    let (cmd_tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<BeatCommand>();
+    tokio::spawn(async move {
+        while let Some(req) = ingress.recv().await {
+            if let BeatRequest::Command { command, reply } = req {
+                let refused = matches!(&command, BeatCommand::Detach { track, .. } if track.as_str() == "bbb");
+                let _ = cmd_tx.send(command);
+                if let Some(reply) = reply {
+                    let _ = reply.send(if refused { Err("busy".into()) } else { Ok(None) });
+                }
+            }
+        }
+    });
+    {
+        let db = f.d.kernel_db().lock();
+        for track in ["aaa", "bbb"] {
+            db.upsert_track(&PersistedTrack {
+                track_id: s(track), period_ms: 1000, beats_per_phrase: 32,
+                playhead_tick: None, playing: false, score_context_id: None, clock_kind: s("system"),
+            }).unwrap();
+            db.upsert_attachment(&PersistedAttachment {
+                track_id: s(track), context_id: f.seat, wakeup_every: 3600,
+                rotate_every_phrases: None, ooda_armed: true,
+            }).unwrap();
+        }
+    }
+    let result = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(!result.is_ok() && result.message().contains("refused to detach"), "{}", result.message());
+
+    let cmds = forwarded(&mut rx).await;
+    let tracks_of = |want_attach: bool| -> std::collections::BTreeSet<String> {
+        cmds.iter().filter_map(|c| match c {
+            BeatCommand::Attach { track, context_id, .. } if want_attach && *context_id == f.seat => Some(track.as_str().to_string()),
+            BeatCommand::Detach { track, context_id } if !want_attach && *context_id == f.seat && track.as_str() != "bbb" => Some(track.as_str().to_string()),
+            _ => None,
+        }).collect()
+    };
+    assert_eq!(tracks_of(true), tracks_of(false), "the predecessor returns to the tracks the scheduler took it from, not to bbb: {cmds:?}");
+}
+
+/// A deferred rotation whose turn ends without settling it leaves its
+/// record. The next rotation of that context abandons the old one, so the
+/// old successor does not stay live beside the new one.
+///
+/// Falsified by a rotation start that leaves the old record in place.
+#[test]
+fn a_rotation_abandons_the_unsettled_rotation_before_it() {
+    crate::on_rc_thread(a_rotation_abandons_the_unsettled_rotation_before_it_body);
+}
+
+async fn a_rotation_abandons_the_unsettled_rotation_before_it_body() {
+    let f = rotation_fixture().await;
+    let lease = f.d.kernel().turns().begin(f.seat);
+    f.d.kernel().turns().open_ingress(f.seat, lease.id(), lease.interrupt());
+    let deferred = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(deferred.is_ok() && deferred.message().contains("under way"), "{}", deferred.message());
+    let first = the_one_successor(&f);
+    f.d.kernel().turns().close_ingress(f.seat, lease.id());
+    drop(lease);
+    assert_eq!(f.d.kernel_db().lock().unfinished_rotations().unwrap(), vec![(f.seat, first)]);
+
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let db = f.d.kernel_db().lock();
+    assert!(db.get_context(first).unwrap().unwrap().is_archived(), "the unsettled rotation's successor is archived");
+    assert!(db.unfinished_rotations().unwrap().is_empty(), "no record of a rotation is left");
+    drop(db);
+    let log = f.d.block_store().block_snapshots(f.seat).unwrap();
+    assert!(
+        log.iter().any(|b| b.content.contains("was never settled")),
+        "the predecessor's log says the earlier rotation was abandoned"
+    );
+}
+
+/// A rotation that stops before its commit leaves no live successor:
+/// the successor is archived with its blocks, its copied watches go
+/// inert, its copied attachment row is deleted, and nothing records the
+/// rotation as unfinished.
+///
+/// Falsified by an abandon that leaves the successor live.
+#[test]
+fn a_rotation_that_stops_before_its_commit_leaves_no_live_successor() {
+    crate::on_rc_thread(a_rotation_that_stops_before_its_commit_leaves_no_live_successor_body);
+}
+
+async fn a_rotation_that_stops_before_its_commit_leaves_no_live_successor_body() {
+    let f = rotation_fixture().await;
+    seat_on_kaiten(&f);
+    {
+        let db = f.d.kernel_db().lock();
+        db.add_path_watch(f.seat, "/w/a", "/h/a", f.banto).unwrap();
+    }
+    deny_inserts_into(&f, "rc_runs");
+    let result = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    allow_every_write(&f);
+    assert!(!result.is_ok(), "{}", result.message());
+    assert!(live_strays(&f).is_empty(), "the successor is not left live: {}", result.message());
+    let successor = the_one_successor(&f);
+    let db = f.d.kernel_db().lock();
+    db.record_path_event("/h/a", true, 5_000, true).unwrap();
+    assert!(db.pending_watches(successor).unwrap().is_empty(), "the successor's copied watch is inert");
+    assert!(db.list_attachments_for_context(successor).unwrap().is_empty(), "the successor's copied attachment row is gone");
+    assert!(db.unfinished_rotations().unwrap().is_empty(), "the abandon deletes the rotation's record");
+    assert_eq!(db.resolve_context("banto").unwrap(), f.seat);
+}
+
+/// A `--migrate` rotation whose rows cannot be written deletes the
+/// conversation it copied, so no document is left that no context owns.
+///
+/// Falsified by returning from the failed insert without the delete.
+#[test]
+fn a_migrate_rotation_whose_rows_fail_leaves_no_document() {
+    crate::on_rc_thread(a_migrate_rotation_whose_rows_fail_leaves_no_document_body);
+}
+
+async fn a_migrate_rotation_whose_rows_fail_leaves_no_document_body() {
+    let f = rotation_fixture().await;
+    seed_story(&f, 2);
+    let docs = f.d.kernel_db().lock().list_documents().unwrap().len();
+    let resident = f.d.block_store().list_ids().len();
+    deny_inserts_into(&f, "context_rotations");
+    let result = f.d.dispatch(&[s("context"), s("rotate"), s("--migrate")], &rotation_caller(f.seat, f.banto)).await;
+    allow_every_write(&f);
+    assert!(!result.is_ok() && result.message().contains("stays live"), "{}", result.message());
+    assert!(result.message().contains("deleted the copied conversation"), "{}", result.message());
+    assert_eq!(f.d.kernel_db().lock().list_documents().unwrap().len(), docs, "no stored document is left");
+    assert_eq!(f.d.block_store().list_ids().len(), resident, "no resident document is left");
+}
+
+/// A rotation the kernel stopped in the middle of is recorded, and the
+/// kernel's start abandons it: the successor is archived, and the
+/// predecessor stays live with a notice in its log.
+///
+/// Falsified by a start that does not read `context_rotations`.
+#[test]
+fn the_kernel_start_abandons_a_rotation_that_never_committed() {
+    crate::on_rc_thread(the_kernel_start_abandons_a_rotation_that_never_committed_body);
+}
+
+async fn the_kernel_start_abandons_a_rotation_that_never_committed_body() {
+    let f = rotation_fixture().await;
+    let successor = register_context(&f.d, None, Some(f.root), f.amy);
+    {
+        let db = f.d.kernel_db().lock();
+        db.update_performer(successor, Some(f.banto)).unwrap();
+        db.record_rotation_start(f.seat, successor).unwrap();
+    }
+    f.d.ensure_root_contexts(PrincipalId::system()).await.unwrap();
+    let db = f.d.kernel_db().lock();
+    assert!(db.get_context(successor).unwrap().unwrap().is_archived(), "the start archives the successor");
+    assert!(!db.get_context(f.seat).unwrap().unwrap().is_archived(), "the predecessor stays live");
+    assert!(db.unfinished_rotations().unwrap().is_empty());
+    drop(db);
+    let notice = f.d.block_store().block_snapshots(f.seat).unwrap().pop().unwrap();
+    assert!(notice.content.contains("did not finish") && notice.content.contains(&successor.to_string()), "{}", notice.content);
+}
+
+/// Rotation carries the control list to the successor, in order, with
+/// layers, and the predecessor keeps its own.
+///
+/// Falsified by a rotation that does not copy the list.
+#[test]
+fn rotation_copies_the_control_list_to_the_successor() {
+    crate::on_rc_thread(rotation_copies_the_control_list_to_the_successor_body);
+}
+
+async fn rotation_copies_the_control_list_to_the_successor_body() {
+    use gogi_proto::control::{Control, ControlOp};
+    let f = rotation_fixture().await;
+    let vector = |c: char| gogi_proto::ContentId::parse(format!("blake3:{}", c.to_string().repeat(64))).unwrap();
+    let items = vec![
+        Control { vector: vector('a'), op: ControlOp::Ablate, strength: 1.0, layers: Some([(12, 1.0), (3, 0.5)].into()) },
+        Control { vector: vector('b'), op: ControlOp::Add, strength: -2.0, layers: None },
+    ];
+    {
+        let db = f.d.kernel_db().lock();
+        for item in &items {
+            db.add_context_control(f.seat, item).unwrap();
+        }
+    }
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let KjResult::Ok { data: Some(data), .. } = &rotated else { panic!("rotate returns ids: {rotated:?}") };
+    let successor = ContextId::parse(data["context_id"].as_str().unwrap()).unwrap();
+    let db = f.d.kernel_db().lock();
+    assert_eq!(db.list_context_controls(successor).unwrap(), items);
+    assert_eq!(db.list_context_controls(f.seat).unwrap(), items);
+}
+
+/// Rotation gives the successor a fresh copy of each watch: the same
+/// target, no waiting changes. The predecessor's rows are archived with
+/// it, so a change after the rotation reaches only the successor.
+#[test]
+fn rotation_restarts_watches_on_the_successor() {
+    crate::on_rc_thread(rotation_restarts_watches_on_the_successor_body);
+}
+
+async fn rotation_restarts_watches_on_the_successor_body() {
+    let f = rotation_fixture().await;
+    {
+        let db = f.d.kernel_db().lock();
+        db.add_path_watch(f.seat, "/w/a", "/h/a", f.banto).unwrap();
+        db.record_path_event("/h/a", true, 1, true).unwrap();
+    }
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let KjResult::Ok { data: Some(data), .. } = &rotated else { panic!("rotate returns ids: {rotated:?}") };
+    let successor = ContextId::parse(data["context_id"].as_str().unwrap()).unwrap();
+
+    let db = f.d.kernel_db().lock();
+    let copied = db.list_watches(successor).unwrap();
+    assert_eq!(copied.len(), 1, "the successor watches what the predecessor did");
+    assert_eq!((copied[0].target.as_str(), copied[0].changes), ("/w/a", 0), "with a fresh status");
+    db.record_path_event("/h/a", true, 5_000, true).unwrap();
+    assert_eq!(db.pending_watches(successor).unwrap().len(), 1);
+    assert_eq!(db.list_watches(f.seat).unwrap()[0].changes, 1, "the archived predecessor's watch is inert");
+}
+
+/// The successor keeps the predecessor's senpai and inherits all live
+/// kohai. Archived kohai stay pointing at the archived predecessor and are
+/// not listed by `list_kohai`.
+async fn rotate_keeps_the_senpai_and_reparents_live_kohai_body() {
+    let f = rotation_fixture().await;
+    let lane = register_context(&f.d, Some("seat-lane"), Some(f.seat), f.amy);
+    let old_lane = register_context(&f.d, Some("seat-old-lane"), Some(f.seat), f.amy);
+    {
+        let db = f.d.kernel_db().lock();
+        db.update_performer(lane, Some(f.coder)).unwrap();
+        db.update_performer(old_lane, Some(f.coder)).unwrap();
+        db.archive_context(old_lane).unwrap();
+    }
+    let senpai = |ctx: ContextId| f.d.kernel_db().lock().senpai_of(ctx).unwrap();
+    let seat_senpai = senpai(f.seat);
+    assert_eq!(senpai(lane), Some(f.seat));
+
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let KjResult::Ok { data: Some(data), .. } = &rotated else { panic!("rotate returns ids: {rotated:?}") };
+    let successor = ContextId::parse(data["context_id"].as_str().unwrap()).unwrap();
+
+    assert_eq!(senpai(successor), seat_senpai, "the successor answers to the predecessor's senpai");
+    assert_eq!(senpai(lane), Some(successor), "live kohai follow the rotated senpai");
+    assert_eq!(senpai(old_lane), Some(f.seat), "archived kohai stay on the archived predecessor");
+    let db = f.d.kernel_db().lock();
+    assert_eq!(
+        db.list_kohai(successor).unwrap().into_iter().map(|row| row.context_id).collect::<Vec<_>>(),
+        vec![lane],
+        "the successor inherits live kohai"
+    );
+    assert!(db.list_kohai(f.seat).unwrap().is_empty(), "the archived predecessor has no live kohai left");
+    assert_eq!(
+        db.route_review(crate::kernel_db::ReviewQuery::ask(lane, f.coder)).unwrap().reviewer(),
+        f.banto,
+        "and their asks reach the same character through the successor"
+    );
+}
+
+/// A rotated root console has no senpai, becomes the root character's
+/// console at the commit, and reparents live seats under the old console
+/// to the successor.
+async fn rotate_a_root_moves_its_console_and_reparents_live_kohai_body() {
+    let f = rotation_fixture().await;
+    let rotated = f.d.dispatch(&[s("context"), s("rotate"), s("amy")], &rotation_caller(f.root, f.amy)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let db = f.d.kernel_db().lock();
+    let successor = db.get_character(f.amy).unwrap().unwrap().root_ctx.unwrap();
+    assert_ne!(successor, f.root);
+    assert_eq!(db.root_console(f.amy).unwrap(), Some(successor));
+    assert_eq!(db.senpai_of(successor).unwrap(), None);
+    assert_eq!(db.senpai_of(f.seat).unwrap(), Some(successor), "live seats follow the rotated root console");
+    assert_eq!(
+        db.list_kohai(successor).unwrap().into_iter().map(|row| row.context_id).collect::<Vec<_>>(),
+        vec![f.seat],
+        "the rotated root console inherits its live seats"
+    );
+    assert!(db.list_kohai(f.root).unwrap().is_empty(), "the archived console has no live seats left");
+    assert_eq!(db.lineage_root(f.seat).unwrap(), f.amy);
+}
+
+#[test]
+fn rotate_keeps_the_senpai_and_reparents_live_kohai() {
+    crate::on_rc_thread(rotate_keeps_the_senpai_and_reparents_live_kohai_body);
+}
+
+#[test]
+fn rotate_a_root_moves_its_console_and_reparents_live_kohai() {
+    crate::on_rc_thread(rotate_a_root_moves_its_console_and_reparents_live_kohai_body);
+}
+
+#[test]
+fn rotate_a_root_context() {
+    crate::on_rc_thread(rotate_a_root_context_body);
+}
+
+#[test]
+fn rotate_runs_the_predecessor_s_archive_lifecycle() {
+    crate::on_rc_thread(rotate_runs_the_predecessor_s_archive_lifecycle_body);
+}
