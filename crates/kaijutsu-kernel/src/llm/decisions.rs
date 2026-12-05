@@ -441,6 +441,14 @@ impl From<RawUsage> for DecisionUsage {
     }
 }
 
+/// What a decisions call produced: the checked answers or the failure, and
+/// the reply body when one arrived.
+#[derive(Debug)]
+pub struct Decided {
+    pub raw: Option<String>,
+    pub result: Result<DecisionResponse, DecideError>,
+}
+
 /// The provider's reply, checked against the request that produced it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecisionResponse {
@@ -682,6 +690,33 @@ impl Client {
         timeout: Duration,
         origin: Option<Origin>,
     ) -> Result<DecisionResponse, DecideError> {
+        self.decide_kept(model, state, questions, timeout, origin).await.result
+    }
+
+    /// [`Self::decide`], also returning the reply body as the provider sent
+    /// it whenever one arrived, whether or not it parsed.
+    pub async fn decide_kept(
+        &self,
+        model: &str,
+        state: serde_json::Value,
+        questions: BTreeMap<String, Choice>,
+        timeout: Duration,
+        origin: Option<Origin>,
+    ) -> Decided {
+        let mut raw = None;
+        let result = self.decide_into(model, state, questions, timeout, origin, &mut raw).await;
+        Decided { raw, result }
+    }
+
+    async fn decide_into(
+        &self,
+        model: &str,
+        state: serde_json::Value,
+        questions: BTreeMap<String, Choice>,
+        timeout: Duration,
+        origin: Option<Origin>,
+        raw: &mut Option<String>,
+    ) -> Result<DecisionResponse, DecideError> {
         let req = DecisionRequest::new(self.wire, model, state, questions)?;
         let timeout = timeout.min(self.request_timeout);
         let timed_out = || DecideError::Timeout(format!("backend '{}' gave no answer within {timeout:?}", self.name));
@@ -710,6 +745,7 @@ impl Client {
             Ok::<_, DecideError>((status, String::from_utf8_lossy(&body).into_owned()))
         };
         let (status, body) = tokio::time::timeout_at(deadline, call).await.map_err(|_| timed_out())??;
+        *raw = Some(body.clone());
         if !status.is_success() {
             return Err(DecideError::Provider { status: status.as_u16(), message: provider_message(&body) });
         }
