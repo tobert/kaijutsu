@@ -1468,7 +1468,8 @@ impl KjDispatcher {
             Ok(Some(n)) => msg.push_str(&format!(
                 " — WARNING: bound to {n} tools with none loaded, so every turn will \
                  refuse. Its rc create lifecycle needs a `kj tool load` line that worked; \
-                 load some with `kj tool load -c '{id}' '<name>'` or rotate it.",
+                 load some with `kj tool load -c '{id}' '<name>'`, and fix the rc's \
+                 `kj tool load` lines before rotating (rotate refuses this state).",
                 id = new_id.short()
             )),
             Ok(None) => {}
@@ -1541,10 +1542,22 @@ impl KjDispatcher {
         }
 
         match self.rebind_loadout(target_id, row.forked_from, &admission, caller).await {
-            Ok(true) => KjResult::ok(format!(
-                "rebound context {} — the rc create lifecycle assigned it a loadout",
-                target_id.short()
-            )),
+            Ok(true) => match self.bound_with_nothing_loaded(target_id, caller.principal_id).await {
+                Ok(None) => KjResult::ok(format!(
+                    "rebound context {} — the rc create lifecycle assigned it a loadout",
+                    target_id.short()
+                )),
+                Ok(Some(n)) => KjResult::Err(format!(
+                    "kj context rebind: context {id} is bound to {n} tools with none loaded, so every \
+                     turn would still refuse. Fix the `kj tool load` lines in its rc create lifecycle, \
+                     or load some with `kj tool load -c '{id}' '<name>'`.",
+                    id = target_id.short()
+                )),
+                Err(e) => KjResult::Err(format!(
+                    "kj context rebind: the loadout is bound, but reading which tools are loaded failed, \
+                     so the repair is unconfirmed: {e}"
+                )),
+            },
             Ok(false) => KjResult::Err(format!(
                 "kj context rebind: the rc create lifecycle ran but context {} still has \
                  no loadout — its binding step is still failing. Read the context's \
@@ -2612,7 +2625,7 @@ impl KjDispatcher {
                 Err(e) => {
                     let fate = attempt.abandon();
                     return KjResult::Err(format!(
-                        "kj context rotate: could not read the successor's loaded tools; {fate}{name} stays live: {e}"
+                        "kj context rotate: could not list the successor's bound tools or read its loads; {fate}{name} stays live: {e}"
                     ));
                 }
             }
@@ -10868,6 +10881,27 @@ mod rebind_tests {
             Ok(true),
             "the rc create lifecycle should have bound it"
         );
+    }
+
+    /// A rebind whose lifecycle binds tools but loads none has repaired
+    /// nothing: every turn would still refuse.
+    #[tokio::test]
+    async fn rebind_does_not_report_success_for_a_binding_with_nothing_loaded() {
+        let d = std::sync::Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        d.kernel().broker().set_db(d.kernel_db().clone()).await;
+        d.kernel()
+            .register_builtin_mcp_servers(d.block_store().clone(), d.kernel().file_cache().clone(), None, d.kernel_db().clone())
+            .await
+            .expect("register builtin mcp servers");
+        install_rc_script_file(&d, "/config/rc/test/create/S10-binding.kai", "kj binding allow \"builtin.tool_search\"\n").await;
+        let ctx = register_context(&d, Some("broken"), None, PrincipalId::new());
+        crate::kj::test_helpers::perform_with_rc_dir(&d, ctx, "test");
+        d.kernel_db().lock().delete_context_binding(ctx).expect("delete the binding row");
+
+        let result = d.dispatch(&[s("context"), s("rebind")], &caller_with_context(ctx)).await;
+        assert!(!result.is_ok(), "rebind must not report success: {}", result.message());
+        assert!(result.message().contains("none loaded") && result.message().contains("kj tool load"), "{}", result.message());
     }
 
     /// Guarding on the outcome is what keeps this a repair instead of a general

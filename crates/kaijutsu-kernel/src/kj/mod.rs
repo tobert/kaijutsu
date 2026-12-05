@@ -917,8 +917,9 @@ impl KjDispatcher {
             .map_err(|e| e.to_string())
     }
 
-    /// How many tools `ctx` is bound to when none of them is loaded: the state
-    /// whose every turn refuses (`docs/tools.md`). `None` when it has no bound
+    /// How many tools `ctx` is bound to when none of them is loaded: the
+    /// "bound, none loaded" refusal of a turn (`docs/tools.md`), not the
+    /// "loaded but instance not running" one. `None` when it has no bound
     /// tools or has loaded one. `has_usable_loadout` reads only the binding.
     pub(crate) async fn bound_with_nothing_loaded(
         &self,

@@ -615,6 +615,22 @@ impl KjDispatcher {
         let rc_caller = root_lifecycle_caller(caller, character.principal_id, ctx);
         let outcome = self.rebind_loadout(ctx, row.forked_from, &admission, &rc_caller).await;
         if matches!(outcome, Ok(true)) {
+            // Boot continues: the context has a binding. Say loudly that its turns will refuse.
+            match self.bound_with_nothing_loaded(ctx, character.principal_id).await {
+                Ok(None) => {}
+                Ok(Some(n)) => tracing::warn!(
+                    character = %character.name,
+                    context = %ctx.short(),
+                    "root context is bound to {n} tools with none loaded after the boot rebind; \
+                     every turn will refuse until its rc create lifecycle's `kj tool load` lines work \
+                     or `kj tool load -c` is run",
+                ),
+                Err(e) => tracing::warn!(
+                    character = %character.name,
+                    context = %ctx.short(),
+                    "could not read which tools the root context has loaded after the boot rebind: {e}",
+                ),
+            }
             return Ok(());
         }
         let detail = match &outcome {
