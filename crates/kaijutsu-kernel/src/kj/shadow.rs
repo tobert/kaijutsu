@@ -1075,25 +1075,32 @@ mod tests {
         let (base, _) = serve(vec![]).await;
         let w = world(&base, Some("qwen")).await;
 
-        // 1) Diverging workspace causes create_document to fail; no live_shadow row may remain.
-        let alt_ws = kaijutsu_types::WorkspaceId::new();
-        {
+        // 1) A shadow whose document cannot be created leaves no live_shadow row.
+        let bad = context_of(&w.d, "bad-src", w.performer);
+        let bad_row = {
             let db = w.d.kernel_db().lock();
-            db.insert_workspace(&crate::kernel_db::WorkspaceRow {
-                workspace_id: alt_ws,
-                label: "alt".into(),
-                description: None,
-                created_at: 0,
-                created_by: w.performer,
-                archived_at: None,
+            let source_row = db.get_context(bad).unwrap().unwrap();
+            let row = crate::council::shadow::shadow_row(&db, &source_row, DESCRIBE_SHADOW).unwrap();
+            db.in_transaction(|db| {
+                super::super::context::insert_new_context_rows(
+                    db,
+                    &row,
+                    super::super::context::CharacterPlacement::Shadow {
+                        performer: w.performer,
+                        senpai: bad,
+                        model_role: crate::model_resolution::IMAGE,
+                    },
+                )?;
+                db.mark_shadow(row.context_id, DESCRIBE_SHADOW)
             })
             .unwrap();
-            db.update_workspace(w.source, Some(alt_ws)).unwrap();
-        }
-        let err = w.d.ensure_description_shadow(w.source).unwrap_err();
+            row
+        };
+        w.d.block_store().create_document(bad_row.context_id, kaijutsu_types::DocKind::Conversation, None).unwrap();
+        let err = crate::council::shadow::create_shadow_document(w.d.kernel_db(), w.d.block_store(), &w.d.drift, &bad_row, bad).unwrap_err();
         assert!(err.contains("shadow document"), "{err}");
         assert!(
-            w.d.kernel_db().lock().live_shadow(w.source, DESCRIBE_SHADOW).unwrap().is_none(),
+            w.d.kernel_db().lock().live_shadow(bad, DESCRIBE_SHADOW).unwrap().is_none(),
             "failed create_document must not leave a live_shadow row"
         );
 
@@ -1122,6 +1129,30 @@ mod tests {
         let recovered = w.d.ensure_description_shadow(other).unwrap();
         assert_eq!(recovered.context_id, stranded.context_id);
         assert!(w.d.block_store().contains(recovered.context_id));
+    }
+
+    #[tokio::test]
+    async fn a_description_shadow_for_a_source_in_another_workspace_shares_its_workspace() {
+        let (base, _) = serve(vec![]).await;
+        let w = world(&base, Some("qwen")).await;
+        let alt_ws = kaijutsu_types::WorkspaceId::new();
+        {
+            let db = w.d.kernel_db().lock();
+            db.insert_workspace(&crate::kernel_db::WorkspaceRow {
+                workspace_id: alt_ws,
+                label: "alt".into(),
+                description: None,
+                created_at: 0,
+                created_by: w.performer,
+                archived_at: None,
+            })
+            .unwrap();
+            db.update_workspace(w.source, Some(alt_ws)).unwrap();
+        }
+        let shadow = w.d.ensure_description_shadow(w.source).unwrap();
+        let db = w.d.kernel_db().lock();
+        assert_eq!(shadow.workspace_id, Some(alt_ws));
+        assert_eq!(db.get_document(shadow.context_id).unwrap().unwrap().workspace_id, alt_ws);
     }
 
     /// A model that does not answer within the timeout is an error that names
