@@ -141,6 +141,12 @@ A rotation asked for inside a context's own running turn now defers its archive 
 
 ## Tui: what is left open
 
+- **Rehydrate reruns have no cap.** A context that overflows its mirror
+  (4096 deliveries) during every rehydrate reruns on every landing and never
+  settles; each rerun also posts "reconnected" (`run/feeds.rs`
+  `rerun_if_stale`). The server's `FlowBusStatusReceiver` resubscribe loop
+  is likewise uncapped, though unreachable in practice (`rpc.rs`; kaibo).
+
 - The stage's `bpm_from_period` falls back to 120 when `period_us == 0`, and
   `track_row_from` falls back to 0; both hard-code `BEATS_PER_BAR` instead of
   `TrackInfo.beats_per_phrase`. Use one helper, show `--`, and leave the tempo
