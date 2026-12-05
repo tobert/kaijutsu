@@ -225,3 +225,55 @@ fn reseed_says_what_force_does_to_a_retired_symlink() {
     assert!(std::fs::symlink_metadata(dir.join("shell")).is_err(), "--force moved the link");
     assert!(target.is_dir(), "the target stays where it is");
 }
+
+/// A kernel.db under the fixture's data home holding one character on `coder`
+/// (retired or not), and a `coder/` directory in the default rc tree.
+fn coder_fixture(xdg: &Xdg, retired: bool) {
+    use kaijutsu_kernel::kernel_db::{CharacterRow, KernelDb};
+    use kaijutsu_types::PrincipalId;
+    let data = xdg.path().join("xdg-data/kaijutsu/kernel");
+    std::fs::create_dir_all(&data).unwrap();
+    let db = KernelDb::open(data.join("kernel.db")).unwrap();
+    db.insert_character(&CharacterRow {
+        rc_dir: Some("coder".into()),
+        console_ctx: None,
+        mcp_hub_ctx: None,
+        principal_id: PrincipalId::new(),
+        name: "kohai-on-coder".into(),
+        created_at: 0,
+        retired_at: retired.then_some(1),
+        handoff_ctx: None,
+        root_ctx: None,
+        root: false,
+    })
+    .unwrap();
+    drop(db);
+    let coder = xdg.default_rc_dir().join("coder");
+    std::fs::create_dir_all(&coder).unwrap();
+    std::fs::write(coder.join("mine.kai"), "x").unwrap();
+}
+
+/// `--force` without `--dir` refuses while a live character runs a retired
+/// directory, names the character, and leaves the tree as it was.
+#[test]
+fn force_refuses_a_retired_directory_a_character_runs() {
+    let xdg = Xdg::new();
+    coder_fixture(&xdg, false);
+    let out = xdg.run(&["rc", "reseed", "--force"]);
+    assert!(!out.status.success(), "must refuse: {}", stdout(&out));
+    assert!(stderr(&out).contains("kohai-on-coder") && stderr(&out).contains("coder/"), "{}", stderr(&out));
+    let rc = xdg.default_rc_dir();
+    assert!(rc.join("coder/mine.kai").is_file(), "coder/ stays where it is");
+    let entries: Vec<_> = std::fs::read_dir(&rc).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(entries.len(), 1, "nothing was seeded or moved: {entries:?}");
+}
+
+/// A retired character names nothing: the reseed moves `coder/` aside.
+#[test]
+fn force_proceeds_when_only_a_retired_character_runs_the_directory() {
+    let xdg = Xdg::new();
+    coder_fixture(&xdg, true);
+    let out = xdg.run(&["rc", "reseed", "--force"]);
+    assert!(out.status.success(), "reseed failed: {}", stderr(&out));
+    assert!(!xdg.default_rc_dir().join("coder").exists(), "coder/ moved aside");
+}

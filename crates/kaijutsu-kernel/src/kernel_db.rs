@@ -575,6 +575,28 @@ impl KernelDb {
         })
     }
 
+    /// Every live character's `(name, rc_dir)` from the database at `path`,
+    /// read without migrating it. No `characters` table means no characters.
+    /// A `characters` table with no `rc_dir` column predates rc directories
+    /// and is an error: the next server start backfills them, so the answer
+    /// is not yet knowable. Waits up to five seconds on a writer.
+    pub fn character_rc_dirs<P: AsRef<Path>>(path: P) -> KernelDbResult<Vec<(String, Option<String>)>> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        if !Self::has_table(&conn, "characters")? {
+            return Ok(Vec::new());
+        }
+        if !Self::has_column(&conn, "characters", "rc_dir")? {
+            return Err(KernelDbError::Corrupt(
+                "the database predates rc directories: start the server once so it migrates, then reseed".into(),
+            ));
+        }
+        let live = if Self::has_column(&conn, "characters", "retired_at")? { " WHERE retired_at IS NULL" } else { "" };
+        let mut stmt = conn.prepare(&format!("SELECT name, rc_dir FROM characters{live} ORDER BY name"))?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Create a real, file-backed database under a fresh throwaway directory,
     /// owned by the returned handle: the directory (and the `.db` file inside
     /// it) is removed when this `KernelDb` drops.
