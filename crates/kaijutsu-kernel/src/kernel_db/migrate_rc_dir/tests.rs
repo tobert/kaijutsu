@@ -600,9 +600,9 @@ fn the_database_is_copied_aside_before_the_rename_only_when_it_has_work() {
 
 // ── character_rc_dirs ──
 
-/// The reseed guard reads without migrating: a database from an older binary
-/// (no `characters` table, or no `rc_dir` column) names no directories, and a
-/// current one lists each character's.
+/// The reseed guard reads without migrating. No `characters` table names no
+/// directories; a table from before `rc_dir` is an error naming the fix; a
+/// current one lists each live character's directory.
 #[test]
 fn character_rc_dirs_reads_current_and_older_schemas() {
     let dir = tempfile::tempdir().unwrap();
@@ -616,13 +616,17 @@ fn character_rc_dirs_reads_current_and_older_schemas() {
         .unwrap()
         .execute_batch("CREATE TABLE characters (name TEXT); INSERT INTO characters VALUES ('a')")
         .unwrap();
-    assert!(KernelDb::character_rc_dirs(&old).unwrap().is_empty());
+    let err = KernelDb::character_rc_dirs(&old).unwrap_err().to_string();
+    assert!(err.contains("predates rc directories") && err.contains("start the server once"), "{err}");
 
     let current = dir.path().join("kernel.db");
     {
         let db = KernelDb::open(&current).unwrap();
         named(&db, "kohai", "coder");
+        let gone = named(&db, "gone", "coder");
+        db.retire_character(gone, 1).unwrap();
     }
     let rows = KernelDb::character_rc_dirs(&current).unwrap();
     assert!(rows.contains(&("kohai".to_string(), Some("coder".to_string()))), "{rows:?}");
+    assert!(!rows.iter().any(|(n, _)| n == "gone"), "a retired character names nothing: {rows:?}");
 }
