@@ -236,6 +236,8 @@ pub(crate) struct JudgeEvidence {
     pub(crate) prompt_hash: String,
     /// The raw reply, when one arrived, parsed or not.
     pub(crate) reply_hash: Option<String>,
+    /// The model the provider says it served, when its reply named one.
+    pub(crate) served_model: Option<String>,
 }
 
 impl JudgeEvidence {
@@ -244,6 +246,7 @@ impl JudgeEvidence {
             system_hash: self.system_hash.clone(),
             prompt_hash: self.prompt_hash.clone(),
             reply_hash: self.reply_hash.clone(),
+            served_model: self.served_model.clone(),
         }
     }
 }
@@ -282,6 +285,7 @@ impl Judged {
             system_hash: store(system, "text/markdown")?,
             prompt_hash: store(prompt, "text/plain")?,
             reply_hash: None,
+            served_model: None,
         });
         Ok(())
     }
@@ -295,6 +299,13 @@ impl Judged {
             evidence.reply_hash = Some(hash.to_string());
         }
         Ok(())
+    }
+
+    /// Note the model the provider reports having served.
+    pub(crate) fn keep_served_model(&mut self, model: &str) {
+        if let Some(evidence) = &mut self.evidence {
+            evidence.served_model = Some(model.to_string());
+        }
     }
 
     /// The judge as the ask and the record name it: `<backend>/<model>`.

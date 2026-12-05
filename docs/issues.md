@@ -486,14 +486,13 @@ Six `cyber_policy` refusals landed on one `gpt-6.2-sol` senpai context in a day 
 Each model-judge judgment keeps its system text, prompt, and reply in the CAS under a `council_evidence` row (`docs/approval-identity.md`, "Record"). From kaibo (deepseek) on the capture:
 
 - **The corpus has few labels.** A guardian allow auto-decides its ask (`decided_by` NULL, `kj/gate.rs` ask path), so no person ever answers an allow, and false allows cannot be measured from people's answers. In the default `Bumper` mode a deny is a bump recorded with no ask, so only escalated, reported, and missed judgments carry a label. A replay must also skip auto-decided asks and `prompt_cancelled`, and read `council_assessments`/`council_pooled` rather than `outcome`, which is the gate's action. People's labels are not blind: the ask shows the judge's rationale.
-- **The decisions judge records part of its request.** The `vibe` question is added after `keep_evidence` and its answer is never kept; `policy_digest` does not cover it. `Client::decide` parses the body itself, so a reply that does not parse, or has no verdict, is lost. The served model (`DecisionResponse.model`) is not recorded.
 - **Request settings are not recorded.** `max_tokens`, temperature, top_p, effort, thinking settings, and the reply's stop reason are on no row, so a replay cannot repeat the request exactly.
 - **The stored system is composed.** It is the policy plus `ANSWER_FORMAT` (or the verdict mapping); replay under a new policy has to strip the suffix. Store the policy as its own object.
-- **Evidence blobs are unprotected.** `kj cas get` and `ls` need no capability, so any context can read another context's judged transcript; `kj cas rm` does not check `council_evidence`. Nothing collects unreferenced blobs, and a judgment that is never recorded (a bump dropped because the rules changed, `kj/gate.rs`) leaves its blobs behind.
+- **Evidence blobs are readable and uncollected.** `kj cas get` and `ls` need no capability, so any context can read another context's judged transcript. Nothing collects unreferenced blobs, and a judgment that is never recorded (a bump dropped because the rules changed, `kj/gate.rs`) leaves its blobs behind. (`kj cas rm` refuses an object a `council_evidence` row names.)
 - **Secrets now persist.** The prompt holds the transcript tail and tool output with no redaction (see "No secret redaction" below), and it is now kept, not only sent.
 - **Size.** Each prompt carries the whole `AGENTS.md`; keeping the house rules as their own object would store them once.
 - **`insert_within` writes evidence only for the shell decision.** A program decision gets none, which is harmless while model judges make no program decisions.
-- **Untested:** evidence on the unlinked bump path, on reports, with `vibe.json` present, and when the CAS store fails.
+- **Untested:** evidence on the unlinked bump path, on reports, with a custom `vibe.json`, and when the CAS store fails.
 
 ## The guardian: what the first pass leaves open (2026-11-18)
 

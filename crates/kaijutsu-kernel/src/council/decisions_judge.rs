@@ -181,8 +181,17 @@ pub(crate) async fn judge(
         Ok(evidence) => evidence,
         Err(cause) => return judged.missed(started, cause),
     };
-    let question = question(&evidence.policy);
-    let instructions = serde_json::json!([question.instructions, question.options]).to_string();
+    let mut questions = std::collections::BTreeMap::from([(QUESTION.to_string(), question(&evidence.policy))]);
+    if config.vibe
+        && let Some(vibe_q) = load_vibe_question(kernel).await
+    {
+        questions.insert(VIBE_QUESTION.to_string(), vibe_q);
+    }
+    // The kept system text is every question sent, so the digest covers them all.
+    let instructions = serde_json::Value::Object(
+        questions.iter().map(|(id, q)| (id.clone(), serde_json::json!([q.instructions, q.options]))).collect(),
+    )
+    .to_string();
     judged.policy_digest = super::gate::text_digest(&instructions);
     if let Err(cause) = judged.keep_evidence(kernel, &instructions, &evidence.prompt) {
         return judged.missed(started, cause);
@@ -194,20 +203,21 @@ pub(crate) async fn judge(
     };
     let deadline = std::time::Duration::from_millis(config.deadline_ms);
     let state = serde_json::Value::String(evidence.prompt);
-    let mut questions = std::collections::BTreeMap::from([(QUESTION.to_string(), question)]);
-    if config.vibe
-        && let Some(vibe_q) = load_vibe_question(kernel).await
-    {
-        questions.insert(VIBE_QUESTION.to_string(), vibe_q);
-    }
     let origin = crate::llm::session::Origin::context(context);
-    let response = match client.decide(&resolved.model, state, questions, deadline, Some(origin)).await {
+    let decided = client.decide_kept(&resolved.model, state, questions, deadline, Some(origin)).await;
+    if let Some(raw) = &decided.raw
+        && let Err(cause) = judged.keep_reply(kernel, raw)
+    {
+        return judged.missed(started, cause);
+    }
+    let response = match decided.result {
         Ok(response) => response,
         Err(e) => {
             let cause = format!("{} failed: {e}", judged.name());
             return judged.missed(started, cause);
         }
     };
+    judged.keep_served_model(&response.model);
     let usage = &response.usage;
     if let Err(e) = crate::runtime::llm_stream::record_turn_spend(
         kernel.kernel_db(), None, client.provider_name(), &resolved.model,
@@ -219,10 +229,6 @@ pub(crate) async fn judge(
         let cause = format!("{} failed: the reply has no verdict", judged.name());
         return judged.missed(started, cause);
     };
-    let reply = serde_json::json!({"choice": answer.choice, "probabilities": answer.probabilities, "confidence": answer.confidence});
-    if let Err(cause) = judged.keep_reply(kernel, &reply.to_string()) {
-        return judged.missed(started, cause);
-    }
     let p = match Probabilities::of(answer) {
         Ok(p) => p,
         Err(cause) => {
