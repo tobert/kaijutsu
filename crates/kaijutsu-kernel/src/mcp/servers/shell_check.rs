@@ -1,7 +1,7 @@
 //! `shell_check`: validate kaish source and echo its plan without running it.
 //!
-//! Projected by both shell facades, so any context that holds a shell can
-//! check source. It checks syntax and kaish's builtin catalog only; context
+//! Projected by `facade:shell`, so a context that can run scripts can check
+//! them first; a read-only seat stays one tool. It checks syntax and kaish's builtin catalog only; context
 //! tools, policy, and the approval gate are outside it, and a clean check
 //! authorizes nothing.
 
@@ -249,17 +249,18 @@ mod tests {
         }
     }
 
-    /// Both shell facades see the tool; a context with neither does not.
+    /// The writable shell facade sees the tool; the read-only one and a
+    /// context with neither do not.
     #[tokio::test]
-    async fn both_shell_facades_project_the_check() {
-        for facade in ["shell", "shell_readonly"] {
+    async fn only_the_writable_shell_facade_projects_the_check() {
+        let (broker, cc, _d) = wired("shell").await;
+        let visible = broker.list_visible_tools(cc.context_id, &cc).await.unwrap();
+        assert!(visible.iter().any(|(name, _)| name == "shell_check"), "{visible:?}");
+        for facade in ["shell_readonly", "edit_input"] {
             let (broker, cc, _d) = wired(facade).await;
             let visible = broker.list_visible_tools(cc.context_id, &cc).await.unwrap();
-            assert!(visible.iter().any(|(name, _)| name == "shell_check"), "{facade}: {visible:?}");
+            assert!(!visible.iter().any(|(name, _)| name == "shell_check"), "{facade}: {visible:?}");
         }
-        let (broker, cc, _d) = wired("edit_input").await;
-        let visible = broker.list_visible_tools(cc.context_id, &cc).await.unwrap();
-        assert!(!visible.iter().any(|(name, _)| name == "shell_check"), "{visible:?}");
     }
 
     #[tokio::test]

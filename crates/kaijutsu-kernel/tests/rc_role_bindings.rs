@@ -208,9 +208,8 @@ async fn toolie_role_seeds_one_read_only_shell_and_refuses_writes_body() {
     let file = InstanceId::new("builtin.file");
     let block = InstanceId::new("builtin.block");
 
-    // The toolie is an explorer modeled on kaibo's: the read-only `shell`
-    // and `shell_check`, which reads a script under the cwd. File, block, and
-    // kernel-search access go through the shell.
+    // The toolie is an explorer modeled on kaibo's: one read-only `shell`.
+    // File, block, and kernel-search access go through it.
     let call_ctx = CallContext::new(h.creator, ctx, SessionId::new(), KernelId::new());
     let visible: Vec<String> = h
         .kernel
@@ -221,7 +220,7 @@ async fn toolie_role_seeds_one_read_only_shell_and_refuses_writes_body() {
         .into_iter()
         .map(|(name, _)| name)
         .collect();
-    assert_eq!(visible, ["shell_check", "shell_readonly"], "the toolie's roster is the read-only shell and its check");
+    assert_eq!(visible, ["shell_readonly"], "the toolie's roster is the read-only shell alone");
     for (instance, tool) in [(&file, "read"), (&file, "write"), (&file, "edit"), (&block, "block_read"),
         (&block, "block_create")] {
         assert!(!binding.allows_tool(instance, tool), "toolie must NOT hold {instance}:{tool}");
