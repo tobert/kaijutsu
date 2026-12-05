@@ -129,8 +129,9 @@ blocks:
 - **Driving, pinging, and waiting.** `kj drive '<ctx>' --prompt '<brief>'` starts one
   autonomous turn on a target context. Without `--prompt`, the turn runs against the
   context's existing block log. A context that holds `drive` without `operator` (a kohai)
-  may drive only itself and its senpai (`.senpai`); `operator` reaches any
-  context. `--if-idle` starts the turn only when the target has none running,
+  may drive only itself and its senpai (`.senpai`); with `senpai` it also
+  reaches its direct kohai, and `operator` reaches any context. `kj interrupt`
+  has the same reach. `--if-idle` starts the turn only when the target has none running,
   and a busy target is left alone with nothing written. `kj ping '<ctx>'` is an
   opaque worker-level wake signal with no sender-authored message: the kernel
   writes a trusted notice naming the sender and any recent shared board

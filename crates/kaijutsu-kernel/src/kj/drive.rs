@@ -39,8 +39,45 @@ pub(crate) struct DriveArgs {
     if_idle: bool,
     /// Target context to drive (label or id; `.senpai` is the context this one
     /// answers to). A context without the `operator` capability may drive only
-    /// itself and its senpai. Defaults to the current context.
+    /// itself, its senpai, and (with the `senpai` capability) its direct
+    /// kohai. Defaults to the current context.
     target: Option<String>,
+}
+
+impl KjDispatcher {
+    /// Which contexts a seat holding `drive` may act on (`kj drive`, `kj
+    /// interrupt`). `drive` alone reaches this context and the one it answers
+    /// to; `senpai` also reaches direct kohai (contexts answering to this one);
+    /// `operator` reaches any context. A privileged caller (the rc lifecycle)
+    /// is the control plane and is not narrowed.
+    pub(crate) fn require_drive_scope(
+        &self,
+        caller: &KjCaller,
+        target: kaijutsu_types::ContextId,
+        verb: &str,
+    ) -> Result<(), KjResult> {
+        if caller.privileged || Some(target) == caller.context_id
+            || self.require_cap(caller, crate::mcp::Capability::Operator, verb).is_ok()
+        {
+            return Ok(());
+        }
+        let db = self.kernel_db().lock();
+        let own_senpai = caller.context_id.and_then(|own| db.senpai_of(own).ok().flatten());
+        let target_senpai = db.senpai_of(target).ok().flatten();
+        drop(db);
+        let is_own_senpai = own_senpai == Some(target);
+        let is_direct_kohai = caller.context_id.is_some()
+            && target_senpai == caller.context_id
+            && self.require_cap(caller, crate::mcp::Capability::Senpai, verb).is_ok();
+        if is_own_senpai || is_direct_kohai {
+            return Ok(());
+        }
+        Err(KjResult::Err(format!(
+            "kj {verb}: this seat may {verb} itself, its senpai, and its direct kohai; context {} \
+             is none of these (the `operator` capability reaches any context)",
+            target.short()
+        )))
+    }
 }
 
 impl KjDispatcher {
@@ -96,28 +133,8 @@ impl KjDispatcher {
             }
         };
 
-        // `drive` alone reaches this context and the one it answers to;
-        // `senpai` also reaches direct kohai (contexts answering to this one);
-        // `operator` reaches any context. A privileged caller (the rc
-        // lifecycle) is the control plane and is not narrowed.
-        if !caller.privileged && Some(target) != caller.context_id
-            && self.require_cap(caller, crate::mcp::Capability::Operator, "drive").is_err()
-        {
-            let db = self.kernel_db().lock();
-            let own_senpai = caller.context_id.and_then(|own| db.senpai_of(own).ok().flatten());
-            let target_senpai = db.senpai_of(target).ok().flatten();
-            drop(db);
-            let is_own_senpai = own_senpai == Some(target);
-            let is_direct_kohai = caller.context_id.is_some()
-                && target_senpai == caller.context_id
-                && self.require_cap(caller, crate::mcp::Capability::Senpai, "drive").is_ok();
-            if !is_own_senpai && !is_direct_kohai {
-                return KjResult::Err(format!(
-                    "kj drive: this seat may drive itself and its senpai; context {} is neither \
-                     (the `operator` capability reaches any context)",
-                    target.short()
-                ));
-            }
+        if let Err(denied) = self.require_drive_scope(caller, target, "drive") {
+            return denied;
         }
 
         // A context a person performs runs no model turns; refuse with the
@@ -874,6 +891,24 @@ mod tests {
         let result = d.dispatch(&[s("drive"), s("other")], &c).await;
         assert!(!result.is_ok(), "senpai without operator must not drive an unrelated context");
         d.kernel().shutdown_runtime_worker().await.unwrap();
+    }
+
+    /// The denial and the help name every context the rule reaches.
+    #[tokio::test]
+    async fn drive_denial_and_help_name_direct_kohai() {
+        let d = test_dispatcher().await;
+        let principal = PrincipalId::new();
+        let me = register_context(&d, Some("me"), None, principal);
+        let other = register_context(&d, Some("other"), None, principal);
+        seed_with_block(&d, other, principal);
+        let mut binding = crate::mcp::ContextToolBinding::new();
+        binding.grant(crate::mcp::Capability::Drive);
+        d.kernel_db().lock().upsert_context_binding(me, &binding).unwrap();
+        let c = caller_with_context(me);
+        let result = d.dispatch(&[s("drive"), s("other")], &c).await;
+        assert!(!result.is_ok() && result.message().contains("direct kohai"), "{}", result.message());
+        let help = d.dispatch(&[s("drive"), s("--help")], &c).await;
+        assert!(help.message().contains("direct kohai"), "{}", help.message());
     }
 
     /// A kohai holding `drive` (without `house` or `senpai`) can wake `.senpai`.

@@ -682,10 +682,22 @@ impl KjDispatcher {
         )) && let Err(denied) =
             self.require_cap(caller, crate::mcp::Capability::Operator, "context")
         {
+            let senpai_seat = self.require_cap(caller, crate::mcp::Capability::Senpai, "context").is_ok();
+            // A senpai supervises kohai: a banto's create rc binds `operator`.
+            if senpai_seat && let ContextCommand::Create { character, .. } = &parsed.command {
+                let rc_dir = self.kernel_db().lock().get_character_by_name(character).ok().flatten()
+                    .and_then(|sheet| sheet.rc_dir);
+                if rc_dir.as_deref() != Some("kohai") {
+                    return KjResult::Err(format!(
+                        "kj context create: a seat without `operator` creates only kohai (a character whose rc \
+                         directory is `kohai`); '{character}' is not one"
+                    ));
+                }
+            }
             let senpai_allowed = matches!(
                 parsed.command,
                 ContextCommand::Create { .. } | ContextCommand::Rotate { .. }
-            ) && self.require_cap(caller, crate::mcp::Capability::Senpai, "context").is_ok();
+            ) && senpai_seat;
             let human = matches!(parsed.command, ContextCommand::Archive { .. } | ContextCommand::Rotate { .. })
                 && match self.caller_is_live_root(caller) {
                     Ok(human) => human,
@@ -8163,6 +8175,31 @@ mod tests {
         let archived = f.d.dispatch(&archive("lane"), &senpai).await;
         assert!(archived.is_ok(), "{}", archived.message());
         assert!(placement_row(&f, f.lane).is_archived());
+    }
+
+    /// A senpai without `operator` creates the characters it supervises (its
+    /// kohai), not a banto: the create rc of a banto binds `operator`.
+    #[tokio::test]
+    async fn a_senpai_without_operator_creates_only_kohai() {
+        let f = placement_fixture().await;
+        {
+            let mut db = f.d.kernel_db().lock();
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("banto".into()), console_ctx: None, mcp_hub_ctx: None,
+                principal_id: PrincipalId::new(), name: s("a-banto"), created_at: 1, retired_at: None,
+                handoff_ctx: None, root_ctx: None, root: false,
+            }).unwrap();
+            let mut binding = crate::mcp::ContextToolBinding::new();
+            binding.grant(crate::mcp::Capability::Senpai);
+            db.upsert_context_binding(f.lane, &binding).unwrap();
+        }
+        let senpai = placement_caller(f.lane, f.coder);
+        let refused = f.d.dispatch(&[s("context"), s("create"), s("a-banto"), s("--name"), s("boss")], &senpai).await;
+        assert!(!refused.is_ok(), "a senpai must not create a banto: {refused:?}");
+        assert!(refused.message().contains("kohai"), "{}", refused.message());
+        assert!(f.d.kernel_db().lock().find_context_by_label("boss").unwrap().is_none());
+
+        let made = f.d.dispatch(&[s("context"), s("create"), s("placement-coder"), s("--name"), s("lane2")], &senpai).await;
+        assert!(made.is_ok(), "a senpai creates a kohai: {}", made.message());
     }
 
     /// root privilege follows the human for rotate as for archive: a live
