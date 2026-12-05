@@ -54,5 +54,7 @@ pub(crate) fn pin_interest() {
             })
             .expect("spawn the interest-pinning thread");
         wait.recv().expect("the interest-pinning thread registered its subscriber");
+        // Callsites another test hit first were cached `never`; recompute them.
+        tracing::callsite::rebuild_interest_cache();
     });
 }
