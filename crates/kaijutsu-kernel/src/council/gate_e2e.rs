@@ -4658,3 +4658,122 @@ async fn a_script_changed_after_a_model_judge_read_it_does_not_run() {
     assert_eq!(rig.only_ask().status, ApprovalStatus::Allowed);
     rig.finish().await;
 }
+
+/// A refused or ordinary turn on `context`, started at `at`.
+fn turn_on(db: &crate::kernel_db::KernelDb, context: kaijutsu_types::ContextId, at: i64, stop: &str) {
+    let turn_id = kaijutsu_types::TurnId::new();
+    db.begin_turn(&crate::kernel_db::TurnStart {
+        turn_id,
+        context_id: context,
+        performer: PrincipalId::new(),
+        role: "chat".into(),
+        provider: "mock".into(),
+        model: "mock-model".into(),
+        started_at: at,
+    })
+    .unwrap();
+    db.finish_turn(turn_id, at + 1, stop).unwrap();
+}
+
+fn a_control(byte: char) -> gogi_proto::control::Control {
+    gogi_proto::control::Control {
+        vector: gogi_proto::ContentId::parse(format!("blake3:{}", byte.to_string().repeat(64))).unwrap(),
+        op: gogi_proto::control::ControlOp::Add,
+        strength: 1.0,
+        layers: None,
+    }
+}
+
+/// A council-judged seat with no broker binding: enough for the HUD.
+fn bare_seat(rig: &Rig, label: &str, gate: bool) -> kaijutsu_types::ContextId {
+    let actor = PrincipalId::new();
+    let context_id = crate::kj::test_helpers::register_context(&rig.d, Some(label), None, actor);
+    let db = rig.d.kernel_db().lock();
+    if gate {
+        bind_seat(&db, actor, &format!("{label}-performer"), &rig.gate_server, None, false);
+    } else {
+        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+            principal_id: actor, name: format!("{label}-performer"), created_at: 0, retired_at: None,
+            handoff_ctx: None, root_ctx: None, root: false,
+        })
+        .unwrap();
+    }
+    db.assign_test_review(context_id, Some(actor), rig.ctx.reviewer_id).unwrap();
+    context_id
+}
+
+/// `build_context_huds` over contexts in varied state: council-judged and
+/// unjudged, bumped and not, refused, released by a newer turn, and
+/// carrying controls. Pins the assembled output so a batching refactor
+/// must reproduce it.
+#[tokio::test]
+async fn the_hud_of_each_listed_context_reports_its_own_state() {
+    let rig = rig(Via::Rpc, escalating(5, 10)).await;
+    let b = rig.other_seat("hud-b").await;
+    let c = bare_seat(&rig, "hud-c", false);
+    let d = bare_seat(&rig, "hud-d", true);
+    let e = bare_seat(&rig, "hud-e", true);
+    rig.mock.bumper_says(TRY_HARDER);
+    refusal_text(Via::Rpc, rig.submit("touch /work/a").await);
+    refusal_text(Via::Rpc, rig.submit("touch /work/b").await);
+    refusal_text(Via::Rpc, rig.submit_in(&b, "touch /work/c").await);
+    let a = rig.ctx.context_id;
+    let b = b.context_id;
+    {
+        let db = rig.d.kernel_db().lock();
+        turn_on(&db, a, 100, "end_turn");
+        turn_on(&db, a, 200, "refused");
+        db.add_context_control(a, &a_control('a')).unwrap();
+        db.add_context_control(a, &a_control('b')).unwrap();
+        turn_on(&db, b, 100, "refused");
+        turn_on(&db, b, 200, "end_turn");
+        turn_on(&db, c, 100, "refused");
+        db.add_context_control(c, &a_control('c')).unwrap();
+        turn_on(&db, e, 100, "refused");
+        turn_on(&db, e, 200, "refusal_released");
+    }
+    let listed = [a, b, c, d, e];
+    let huds = crate::hud::build_context_huds(rig.d.kernel(), &listed, &std::collections::HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(huds.len(), 5);
+    let shape = |id| {
+        let h = &huds[&id];
+        (h.held_refusal, h.control_count, h.gate_label.is_some(), h.bump_streak, h.bump_limit, h.last_bump_flavor.is_some())
+    };
+    assert_eq!(shape(a), (true, 2, true, 2, 5, true), "a: refused, two controls, two bumps");
+    assert_eq!(shape(b), (false, 0, true, 1, 5, true), "b: a newer turn released the refusal");
+    assert_eq!(shape(c), (true, 1, false, 0, 0, false), "c: no council, so no label or streak");
+    assert_eq!(shape(d), (false, 0, true, 0, 0, false), "d: judged, never bumped");
+    assert_eq!(shape(e), (false, 0, true, 0, 0, false), "e: a released refusal does not hold");
+    assert_eq!(huds[&a].gate_label, huds[&d].gate_label);
+    rig.finish().await;
+}
+
+/// Timing of `build_context_huds` over 300 contexts, a third of them
+/// judged: `cargo test -p kaijutsu-kernel --lib hud_assembly_time -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "timing probe"]
+async fn hud_assembly_time_for_300_contexts() {
+    let rig = rig(Via::Rpc, escalating(5, 10)).await;
+    let mut listed = vec![rig.ctx.context_id];
+    for i in 0..299 {
+        let id = bare_seat(&rig, &format!("hud-n{i}"), i % 3 == 0);
+        let db = rig.d.kernel_db().lock();
+        turn_on(&db, id, 100, if i % 5 == 0 { "refused" } else { "end_turn" });
+        if i % 7 == 0 {
+            db.add_context_control(id, &a_control('a')).unwrap();
+        }
+        listed.push(id);
+    }
+    let empty = std::collections::HashMap::new();
+    let mut best = Duration::MAX;
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        let huds = crate::hud::build_context_huds(rig.d.kernel(), &listed, &empty).await.unwrap();
+        best = best.min(start.elapsed());
+        assert_eq!(huds.len(), 300);
+    }
+    println!("build_context_huds(300): best of 5 = {best:?}");
+    rig.finish().await;
+}
