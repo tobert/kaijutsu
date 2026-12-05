@@ -139,18 +139,8 @@ A rotation asked for inside a context's own running turn now defers its archive 
 - **A rename or retag during the signoff can disagree with the commit.** The live router keeps the label captured when the rotation began while the transaction transfers the predecessor's current label (`src/kj/rotate.rs`, `kernel_db/context_ring.rs`).
 - **The held-call test does not assert the whole transfer.** It checks the label but not the handoff pointer or the live seat while the signoff call is held, and `ROTATED_HANDOFF` is a flag rather than evidence of the pointer (`src/rc/tests.rs`).
 
-## Client feeds: what the recovery pass leaves open (2026-11-27)
-- `FlowBusStatusReceiver` (`rpc.rs`) rescans every context after an
-  overflow. On a large store the rescan can overflow the subscriber again
-  and repeat. Page the rescan, or coalesce the contexts to refresh before
-  sending them.
-
 ## Tui: what is left open
 
-- A `BufferOverflow` while a rehydrate is in flight clears the mirror's
-  buffer, and the running round's snapshot may predate the dropped
-  deliveries. Re-run the rehydrate when the round lands (`run/feeds.rs`
-  `apply_delivery`, `land_rehydrate`).
 - The stage's `bpm_from_period` falls back to 120 when `period_us == 0`, and
   `track_row_from` falls back to 0; both hard-code `BEATS_PER_BAR` instead of
   `TrackInfo.beats_per_phrase`. Use one helper, show `--`, and leave the tempo
