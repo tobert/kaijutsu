@@ -800,6 +800,11 @@ one kernel connection per agent session, and nothing configured it. Amy's
 word was "ewww". Stdio is the one path. The kernel's MCP client keeps its
 Unix-socket transport.
 
+On December 5 the kernel's client dropped legacy `resources/subscribe`. It
+kept no record of those subscriptions, so a reconnect would have silently lost
+them, and two mechanisms meant two failure modes. Subscribing now needs a
+2026-07-28 server; older servers still serve tools and reads.
+
 ## A session mirror the kernel binds (November 28)
 
 Amy wanted each Claude Code session to feed its context "almost as a
