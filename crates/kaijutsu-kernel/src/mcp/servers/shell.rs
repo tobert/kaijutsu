@@ -125,7 +125,7 @@ fn description(read_only: bool, limit: PreviewLimit) -> String {
              run immediately; writes and host commands on PATH pass the \
              approval gate. Never wrap commands in `sh -c`, `bash -c`, or \
              `python3 -c` — write kaish directly, or put multi-step work in a \
-             script file, check it with `kaish-validate file.kai`, and run the \
+             script file, check it with `shell_check`, and run the \
              file.\n\n{ABOUT_KAISH_CORE}\n\n{}",
             result_contract(limit)
         );
@@ -434,7 +434,7 @@ mod tests {
                 assert!(!description.contains("script file"), "read-only shell must not suggest writing script files: {description}");
                 assert!(description.contains("git status"), "read-only shell should advertise read-only git: {description}");
             } else {
-                assert!(description.contains("kaish-validate"), "writable shell should advertise kaish-validate: {description}");
+                assert!(description.contains("shell_check"), "writable shell should advertise shell_check: {description}");
                 assert!(description.contains("sh -c"), "writable shell should warn against sh -c wrappers: {description}");
             }
             println!("{} description: {description}\nschema: {}", tool.name, tool.input_schema);
