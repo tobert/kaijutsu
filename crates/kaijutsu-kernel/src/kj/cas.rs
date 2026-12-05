@@ -270,6 +270,20 @@ impl KjDispatcher {
             Err(e) => return KjResult::Err(format!("kj cas rm: invalid hash: {}", e)),
         };
 
+        // The KernelDb lock stays held through the remove, so no judgment can
+        // record this object as evidence between the check and the delete.
+        let db = self.kernel().kernel_db();
+        let db = db.lock();
+        match approval_ledger::council::council_evidence_naming(db.conn_for_ledger(), &hash.to_string()) {
+            Ok(None) => {}
+            Ok(Some(decision)) => {
+                let id: String = decision.iter().map(|b| format!("{b:02x}")).collect();
+                return KjResult::Err(format!(
+                    "kj cas rm: {hash} is evidence of council decision {id} (council_evidence); it is not removed"
+                ));
+            }
+            Err(e) => return KjResult::Err(format!("kj cas rm: could not check council_evidence: {e}")),
+        }
         let cas = self.kernel().cas();
         match cas.remove(&hash) {
             Ok(true) => KjResult::ok_ephemeral(format!("removed {}", hash), ContentType::Plain),
@@ -558,6 +572,50 @@ mod tests {
             res.message().contains("cas rm"),
             "alias `remove` must route to cas_rm, got: {res:?}"
         );
+    }
+
+    /// `kj cas rm` refuses an object a `council_evidence` row names, and
+    /// still removes one nothing references.
+    #[tokio::test]
+    async fn cas_rm_refuses_an_object_council_evidence_references() {
+        let dispatcher = Arc::new(test_dispatcher().await);
+        dispatcher.set_self_arc();
+        let caller = test_caller();
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut hashes = Vec::new();
+        for (name, text) in [
+            ("prompt.txt", "judged transcript"),
+            ("free.txt", "unreferenced"),
+            ("system.txt", "the policy"),
+            ("reply.txt", "the reply"),
+        ] {
+            let src = dir.path().join(name);
+            std::fs::write(&src, text).unwrap();
+            let put = dispatcher.dispatch_cas(&["put".to_string(), src.to_string_lossy().into_owned()], &caller);
+            assert!(put.is_ok(), "{put:?}");
+            hashes.push(put.message().to_string());
+        }
+        {
+            let db = dispatcher.kernel().kernel_db();
+            let db = db.lock();
+            let conn = db.conn_for_ledger();
+            conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+            conn.execute(
+                "INSERT INTO council_evidence (decision_id, system_hash, prompt_hash, reply_hash) VALUES (X'0102', ?1, ?2, ?3)",
+                [&hashes[2], &hashes[0], &hashes[3]],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON").unwrap();
+        }
+        for kept in [0, 2, 3] {
+            let refused = dispatcher.dispatch_cas(&["rm".to_string(), hashes[kept].clone()], &caller);
+            assert!(!refused.is_ok(), "{refused:?}");
+            assert!(refused.message().contains("council_evidence") && refused.message().contains("0102"), "{refused:?}");
+            let got = dispatcher.dispatch_cas(&["get".to_string(), hashes[kept].clone()], &caller);
+            assert!(got.is_ok(), "the referenced object is still there: {got:?}");
+        }
+        let removed = dispatcher.dispatch_cas(&["rm".to_string(), hashes[1].clone()], &caller);
+        assert!(removed.is_ok(), "{removed:?}");
     }
 
     // ── Image byte sniffing (docs/issues.md, "block-tool contracts") ────

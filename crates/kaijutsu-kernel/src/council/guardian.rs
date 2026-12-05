@@ -236,6 +236,8 @@ pub(crate) struct JudgeEvidence {
     pub(crate) prompt_hash: String,
     /// The raw reply, when one arrived, parsed or not.
     pub(crate) reply_hash: Option<String>,
+    /// The model the provider says it served, when its reply named one.
+    pub(crate) served_model: Option<String>,
 }
 
 impl JudgeEvidence {
@@ -244,6 +246,7 @@ impl JudgeEvidence {
             system_hash: self.system_hash.clone(),
             prompt_hash: self.prompt_hash.clone(),
             reply_hash: self.reply_hash.clone(),
+            served_model: self.served_model.clone(),
         }
     }
 }
@@ -272,16 +275,17 @@ impl Judged {
 
     /// Keep what the judge is about to read in the CAS, before it is asked.
     /// `Err` is a miss cause: a judgment is never made without its evidence.
-    pub(crate) fn keep_evidence(&mut self, kernel: &crate::Kernel, system: &str, prompt: &str) -> Result<(), String> {
+    pub(crate) fn keep_evidence(&mut self, kernel: &crate::Kernel, system: &str, system_mime: &str, prompt: &str) -> Result<(), String> {
         use kaijutsu_cas::ContentStore;
         let store = |bytes: &str, mime: &str| {
             kernel.cas().store(bytes.as_bytes(), mime).map(|h| h.to_string())
                 .map_err(|e| format!("the {} evidence could not be kept in the CAS: {e}", self.kind.noun()))
         };
         self.evidence = Some(JudgeEvidence {
-            system_hash: store(system, "text/markdown")?,
+            system_hash: store(system, system_mime)?,
             prompt_hash: store(prompt, "text/plain")?,
             reply_hash: None,
+            served_model: None,
         });
         Ok(())
     }
@@ -295,6 +299,13 @@ impl Judged {
             evidence.reply_hash = Some(hash.to_string());
         }
         Ok(())
+    }
+
+    /// Note the model the provider reports having served.
+    pub(crate) fn keep_served_model(&mut self, model: &str) {
+        if let Some(evidence) = &mut self.evidence {
+            evidence.served_model = Some(model.to_string());
+        }
     }
 
     /// The judge as the ask and the record name it: `<backend>/<model>`.
@@ -578,7 +589,7 @@ pub(crate) async fn judge(
     let system = format!("{}\n\n{ANSWER_FORMAT}", evidence.policy);
     judged.policy_digest = super::gate::text_digest(&system);
     let text = evidence.prompt;
-    if let Err(cause) = judged.keep_evidence(kernel, &system, &text) {
+    if let Err(cause) = judged.keep_evidence(kernel, &system, "text/markdown", &text) {
         return judged.missed(started, cause);
     }
     let Some(provider) = kernel.llm().read().await.get(&resolved.backend) else {
