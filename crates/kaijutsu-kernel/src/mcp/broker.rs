@@ -8939,14 +8939,14 @@ mod tests {
         assert!(text.contains("script file") && text.contains("`./<file>`"), "the denial names the fix: {text}");
 
         // A command kaish cannot parse is a syntax error, not a policy
-        // denial: say so, carry kaish's message, and name both fixes.
+        // denial: say so, carry kaish's message, and name the check.
         let mut call = params("svc", "shell");
         call.arguments = serde_json::json!({ "command": "for x in a b; do echo $x; done | (cat)" });
         let err = broker.call_tool(call, &ctx, CancellationToken::new()).await
             .expect_err("an unparseable command is denied");
         let text = format!("{err}");
         assert!(text.contains("kaish cannot parse this command") && text.contains("help syntax")
-            && text.contains("script file"), "the parse denial names its cause and fixes: {text}");
+            && text.contains("shell_check"), "the parse denial names its cause and fixes: {text}");
         assert!(!text.contains("no execution plan"), "{text}");
 
         // kaish's error quotes the command, and the broker keeps only the
@@ -8958,7 +8958,7 @@ mod tests {
         let err = broker.call_tool(call, &ctx, CancellationToken::new()).await
             .expect_err("an unparseable command is denied");
         let text = format!("{err}");
-        assert!(text.contains("kaish cannot parse this command") && text.contains("script file"),
+        assert!(text.contains("kaish cannot parse this command") && text.contains("shell_check"),
             "a long command keeps the cause and the fix: {text}");
 
         // Data-position occurrences of `sh -c` must not be blocked (a regex

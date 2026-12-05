@@ -96,12 +96,16 @@ pub const KNOWN_AUTHORITIES: &[&str] = &[
 /// `facade:shell_readonly`. Each shipped character grants one shell facade,
 /// never both.
 ///
+/// `builtin.shell_check` (parse-only) is projected by either shell facade.
+///
 /// Shell operation inspection and cancellation are projected by `facade:shell`.
 /// Cancellation also checks that capability at call time.
 pub const FACADE_PROJECTED_INSTANCES: &[(&str, &str)] = &[
     ("builtin.shell", "shell"),
     ("builtin.shell_readonly", "shell_readonly"),
     ("builtin.shell_operations", "shell"),
+    ("builtin.shell_check", "shell"),
+    ("builtin.shell_check", "shell_readonly"),
 ];
 
 /// Instance-id prefix for MCP servers a connected client declared for one
@@ -803,8 +807,11 @@ mod tests {
         cands.sort();
         assert_eq!(
             cands,
-            vec![inst("block"), inst("builtin.shell"), inst("builtin.shell_operations"), inst("file")],
-            "facade:shell projects the writable shell and its background-job sibling"
+            vec![
+                inst("block"), inst("builtin.shell"), inst("builtin.shell_check"),
+                inst("builtin.shell_operations"), inst("file"),
+            ],
+            "facade:shell projects the writable shell, its check, and its background-job sibling"
         );
 
         // And `facade:shell_readonly` projects only the read-only shell — no background ops.
@@ -814,8 +821,8 @@ mod tests {
         rocands.sort();
         assert_eq!(
             rocands,
-            vec![inst("builtin.shell_readonly")],
-            "facade:shell_readonly must project only the read-only shell — background is shell's"
+            vec![inst("builtin.shell_check"), inst("builtin.shell_readonly")],
+            "facade:shell_readonly must project only the read-only shell and its check — background is shell's"
         );
     }
 
