@@ -500,16 +500,22 @@ impl KjDispatcher {
             return KjResult::ok_with_data("(no matches)", serde_json::Value::Array(Vec::new()));
         }
 
+        let topics: Vec<_> = {
+            let db = self.kernel_db().lock();
+            hits.into_iter()
+                .filter_map(|hit| db.get_topic(hit.context_id).ok().flatten().map(|topic| (hit, topic)))
+                .collect()
+        };
+        // Outside the db lock: the visibility check reads (and may load) the
+        // topic's document, and loading takes the db lock itself.
+        let topics: Vec<_> = topics
+            .into_iter()
+            .filter(|(_, topic)| self.topic_has_visible_posts(topic.document_id))
+            .collect();
         let db = self.kernel_db().lock();
-        let mut lines = Vec::with_capacity(hits.len());
-        let mut data = Vec::with_capacity(hits.len());
-        for hit in hits {
-            let Some(topic) = db.get_topic(hit.context_id).ok().flatten() else {
-                continue;
-            };
-            if !self.topic_has_visible_posts(topic.document_id) {
-                continue;
-            }
+        let mut lines = Vec::with_capacity(topics.len());
+        let mut data = Vec::with_capacity(topics.len());
+        for (hit, topic) in topics {
             let board_label = format_board_label(&db, topic.board_id);
             lines.push(format!(
                 "{:.2}  {}  {}/{}  {}",
