@@ -159,6 +159,15 @@ A rotation asked for inside a context's own running turn now defers its archive 
   160us per context in a debug build (49ms for 300); batching `held_refusal`
   did not move it. Fixing it means batching guardian resolution itself.
   Probe: `hud_assembly_time_for_300_contexts` (ignored).
+- `KernelHudStore::forget` does not stick: a turn admitted before its
+  context's archive keeps running, and its council stream, judge, or vibe
+  writes recreate the entry (`entry().or_default()`), which `listContexts`
+  then serves for the archived context and a later `kj context promote`
+  inherits. A tombstone the writers check, cleared on promote, would hold
+  (kaibo review).
+- `contexts_with_refused_latest_turn` full-scans `turns` (no index on
+  `stop_reason`) on every `listContexts`; a partial index
+  `ON turns(context_id) WHERE stop_reason = 'refused'` makes it O(refused).
 - `KernelHudStore` keeps `last_vibe`, `last_tps`, and `last_entropy` for a
   live context until it archives; decay them if they should not outlast a
   quiet context.
