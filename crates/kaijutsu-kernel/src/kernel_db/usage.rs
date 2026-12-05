@@ -343,6 +343,19 @@ impl KernelDb {
         Ok(matches!(latest, Some(Some(reason)) if reason == "refused"))
     }
 
+    /// The contexts whose latest turn ended `refused`: [`Self::last_turn_was_refused`]
+    /// for every context in one query.
+    pub fn contexts_with_refused_latest_turn(&self) -> KernelDbResult<std::collections::HashSet<ContextId>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.context_id FROM turns t
+             WHERE t.stop_reason = 'refused' AND t.rowid = (
+                 SELECT u.rowid FROM turns u WHERE u.context_id = t.context_id
+                 ORDER BY u.started_at DESC, u.rowid DESC LIMIT 1)",
+        )?;
+        let rows = stmt.query_map([], |row| read_context_id(row, 0))?;
+        Ok(rows.collect::<SqliteResult<_>>()?)
+    }
+
     /// Lift the hold a refusal put on the context: `turn_id`, when it is the
     /// context's latest turn and ended `refused`, is recorded
     /// `refusal_released` instead. The hold stays lifted until a newer turn

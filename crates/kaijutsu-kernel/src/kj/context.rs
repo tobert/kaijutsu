@@ -3654,6 +3654,7 @@ impl KjDispatcher {
     pub(crate) fn archived_in_router(&self, archived: impl IntoIterator<Item = ContextId>) {
         let archived: Vec<ContextId> = archived.into_iter().collect();
         for &id in &archived {
+            self.kernel().hud().forget(id);
             self.detach_from_scheduler_unacked(id);
         }
         let mut drift = self.drift_router().write();
@@ -7772,6 +7773,24 @@ mod tests {
             kaijutsu_types::ContextState::Archived,
             "drift router state should be Archived post-archive"
         );
+    }
+
+    #[tokio::test]
+    async fn context_archive_drops_the_contexts_live_hud_entry() {
+        let d = test_dispatcher().await;
+        let principal = PrincipalId::new();
+        let parent = register_context(&d, Some("parent"), None, principal);
+        let target = register_context(&d, Some("target"), Some(parent), principal);
+        d.kernel().hud().record_vibe(target, Some("🌊"));
+        d.kernel().hud().record_vibe(parent, Some("🌊"));
+        assert_eq!(d.kernel().hud().snapshot(target).vibe.as_deref(), Some("🌊"));
+
+        let c = crate::kj::test_helpers::confirmed_holder_caller(&d, parent);
+        let result = d.dispatch(&[s("context"), s("archive"), s("target")], &c).await;
+        assert!(result.is_ok(), "archive failed: {}", result.message());
+
+        assert_eq!(d.kernel().hud().snapshot(target).vibe, None, "the archived context's entry is gone");
+        assert_eq!(d.kernel().hud().snapshot(parent).vibe.as_deref(), Some("🌊"), "others are untouched");
     }
 
     #[tokio::test]
