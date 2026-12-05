@@ -192,9 +192,6 @@ A rotation asked for inside a context's own running turn now defers its archive 
 - `KernelHudStore` keeps `last_vibe`, `last_tps`, and `last_entropy` for a
   live context until it archives; decay them if they should not outlast a
   quiet context.
-- `advance_past_non_history_blocks` clones every block snapshot at each
-  Thinking, Text, and Tool start (`llm_stream.rs`). It needs a borrowing
-  `BlockStore` accessor such as `with_blocks_after(anchor, f)`.
 
 ## Approval UX and `gate.toml` ergonomics (2026-11-24)
 
