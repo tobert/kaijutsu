@@ -32,7 +32,7 @@ use super::{KjCaller, KjDispatcher, KjResult};
 )]
 pub(crate) struct InterruptArgs {
     /// Context to interrupt (label or id); a seat without `operator` reaches
-    /// itself, its senpai, and its direct kohai. Required: there is no default to
+    /// itself and its senpai, and its direct kohai with the `senpai` capability. Required: there is no default to
     /// the caller's own current context, so a bare `kj interrupt` cannot
     /// stop the caller's own turn by accident.
     target: String,
@@ -328,6 +328,28 @@ mod tests {
         d.kernel_db().lock().upsert_context_binding(lead, &binding).unwrap();
         let result = d.dispatch(&[s("interrupt"), s("other")], &c).await;
         assert!(result.is_ok(), "`operator` reaches any context: {}", result.message());
+    }
+
+    /// A kohai (`drive` alone) interrupts itself and its senpai, not a peer.
+    #[tokio::test]
+    async fn a_kohai_with_drive_interrupts_itself_and_its_senpai() {
+        let d = test_dispatcher().await;
+        let principal = PrincipalId::new();
+        let lead = register_context(&d, Some("lead"), None, principal);
+        let me = register_context(&d, Some("me"), None, principal);
+        let peer = register_context(&d, Some("peer"), None, principal);
+        d.kernel_db().lock().set_context_senpai(me, Some(lead)).unwrap();
+        let _leases = [lead, me, peer].map(|c| d.kernel().turns().begin(c));
+        let mut binding = crate::mcp::ContextToolBinding::new();
+        binding.grant(crate::mcp::Capability::Drive);
+        d.kernel_db().lock().upsert_context_binding(me, &binding).unwrap();
+        let c = caller_with_context(me);
+        for reachable in ["me", "lead"] {
+            let result = d.dispatch(&[s("interrupt"), s(reachable)], &c).await;
+            assert!(result.is_ok(), "{reachable}: {}", result.message());
+        }
+        let result = d.dispatch(&[s("interrupt"), s("peer")], &c).await;
+        assert!(!result.is_ok() && result.message().contains("`senpai` capability"), "{}", result.message());
     }
 
     #[tokio::test]

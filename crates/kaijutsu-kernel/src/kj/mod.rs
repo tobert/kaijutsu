@@ -817,15 +817,15 @@ impl KjDispatcher {
     }
 
     /// Refuse a senpai orchestration verb to a context without `senpai` or
-    /// `house`. For `drive`, a seat that explicitly holds `drive` (such as a
-    /// kohai waking `.senpai`) is also allowed through to `dispatch_drive`'s
+    /// `house`. For `drive` and `interrupt`, a seat that explicitly holds `drive` (such as a
+    /// kohai waking `.senpai`) is also allowed through to the verb's
     /// own scope check.
     fn require_senpai_or_house(&self, caller: &KjCaller, verb: &str) -> Result<(), KjResult> {
         let allowed = match self.holds_house(caller) {
             Ok(true) => Ok(true),
             Ok(false) => match self.holds_senpai(caller) {
                 Ok(true) => Ok(true),
-                Ok(false) if verb == "drive" => {
+                Ok(false) if matches!(verb, "drive" | "interrupt") => {
                     self.holds_seat_cap(caller, &crate::mcp::Capability::Drive)
                 }
                 other => other,

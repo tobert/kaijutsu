@@ -39,8 +39,8 @@ pub(crate) struct DriveArgs {
     if_idle: bool,
     /// Target context to drive (label or id; `.senpai` is the context this one
     /// answers to). A context without the `operator` capability may drive only
-    /// itself, its senpai, and (with the `senpai` capability) its direct
-    /// kohai. Defaults to the current context.
+    /// itself and its senpai, and its direct kohai with the `senpai`
+    /// capability. Defaults to the current context.
     target: Option<String>,
 }
 
@@ -73,8 +73,8 @@ impl KjDispatcher {
             return Ok(());
         }
         Err(KjResult::Err(format!(
-            "kj {verb}: this seat may {verb} itself, its senpai, and its direct kohai; context {} \
-             is none of these (the `operator` capability reaches any context)",
+            "kj {verb}: this seat may {verb} itself and its senpai, and its direct kohai with the `senpai` \
+             capability; context {} is none of these (the `operator` capability reaches any context)",
             target.short()
         )))
     }
