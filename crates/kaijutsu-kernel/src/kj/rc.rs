@@ -752,7 +752,7 @@ mod tests {
     fn path_valid_canonical_forms() {
         for (path, expected_type, expected_verb, expected_ext) in [
             ("/config/rc/planner/create/S00-prompt.md", "planner", "create", "md"),
-            ("/config/rc/coder/fork/S05-record.kai", "coder", "fork", "kai"),
+            ("/config/rc/kohai/fork/S05-record.kai", "kohai", "fork", "kai"),
             ("/config/rc/test_v2/attach/S100-many.md", "test_v2", "attach", "md"),
             ("/config/rc/long-name-here/drift/S0-noop.kai", "long-name-here", "drift", "kai"),
         ] {
@@ -1124,7 +1124,7 @@ mod tests {
             &c,
         )
         .await;
-        // Compose it into `coder` by symlink (the init.d move). A real host
+        // Compose it into `kohai` by symlink (the init.d move). A real host
         // symlink target, same shape `reseed_rc_files` writes.
         d.kernel()
             .vfs()
@@ -1288,7 +1288,7 @@ mod tests {
             "a stale hook body is reported as differing: {message}"
         );
         assert!(
-            !message.contains("/config/rc/coder/"),
+            !message.contains("/config/rc/kohai/"),
             "the lib/hooks filter excludes lifecycle scripts: {message}"
         );
     }
@@ -1568,7 +1568,7 @@ mod tests {
         let d = test_dispatcher_rc().await;
         let c = test_caller();
         let s = |v: &str| v.to_string();
-        // A fresh, unshipped rc directory — `coder`/`musician`/etc. all ship
+        // A fresh, unshipped rc directory — `kohai`/`musician`/etc. all ship
         // real seeded files under `create/` that would collide with this
         // test's "user-authored, no seed" setup.
         let target = "/config/rc/tmpuser/create/S05-chair.md";
@@ -1608,12 +1608,12 @@ mod tests {
 
     // ── known_rc_dirs ─────────────────────────────────────────────
 
-    /// A kernel with `/config/rc` mounted over a tempdir holding `coder/`
+    /// A kernel with `/config/rc` mounted over a tempdir holding `kohai/`
     /// and `mcp/` subdirectories — no full seed, just the two directories
     /// the listing reads.
     async fn kernel_with_two_rc_dirs() -> (crate::kernel::Kernel, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tmpdir");
-        std::fs::create_dir_all(dir.path().join("coder/create")).expect("coder dir");
+        std::fs::create_dir_all(dir.path().join("kohai/create")).expect("kohai dir");
         std::fs::create_dir_all(dir.path().join("mcp/create")).expect("mcp dir");
         let kernel = crate::kernel::Kernel::new_ephemeral("test").await;
         kernel.mount(paths::RC_ROOT, crate::vfs::LocalBackend::new(dir.path())).await;
@@ -1624,6 +1624,6 @@ mod tests {
     async fn known_rc_dirs_lists_the_rc_directories() {
         let (kernel, _dir) = kernel_with_two_rc_dirs().await;
         let dirs = known_rc_dirs(kernel.vfs()).await.expect("readdir ok");
-        assert_eq!(dirs, vec!["coder".to_string(), "mcp".to_string()]);
+        assert_eq!(dirs, vec!["kohai".to_string(), "mcp".to_string()]);
     }
 }
