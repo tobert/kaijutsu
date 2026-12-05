@@ -1,4 +1,4 @@
-//! `shell_check`: parse and validate kaish source without running it.
+//! `shell_check`: validate kaish source and echo its plan without running it.
 //!
 //! Projected by both shell facades, so any context that holds a shell can
 //! check source. It checks syntax and kaish's builtin catalog only; context
@@ -26,7 +26,7 @@ pub struct ShellCheckParams {
     /// Inline kaish source. Pass either command or file, not both.
     #[serde(default)]
     pub command: Option<String>,
-    /// UTF-8 script path, relative to the context's working directory.
+    /// UTF-8 script path under the context's working directory.
     #[serde(default)]
     pub file: Option<String>,
 }
@@ -34,9 +34,10 @@ pub struct ShellCheckParams {
 const CHECK_LIMIT: usize = 256 * 1024;
 const PREVIEW_STATEMENTS: usize = 6;
 const PREVIEW_CHARS: usize = 160;
-const DESCRIPTION: &str = "Check kaish syntax and builtin usage, then show a short plan. \
-    Pass `command` or `file` (UTF-8, up to 256 KiB). Runs nothing and approves nothing; \
-    context tools and approval policy are not checked.";
+const DESCRIPTION: &str = "Check kaish syntax and builtin usage, then echo a short plan and \
+    any parse-error context from the source. Pass `command` or `file` (UTF-8, up to 256 KiB, \
+    under the working directory). Runs nothing and approves nothing; context tools and \
+    approval policy are not checked.";
 
 pub struct ShellCheckServer {
     instance_id: InstanceId,
@@ -70,10 +71,25 @@ async fn read_source(
         .await
         .ok_or_else(|| McpError::Protocol("kj dispatcher not wired".into()))?;
     let kernel = dispatcher.kernel();
-    let mut path = std::path::PathBuf::from(file);
-    if path.is_relative() {
-        let cwd = crate::runtime::shell_state::context_cwd(kernel, ctx.context_id).map_err(McpError::Protocol)?;
-        path = cwd.unwrap_or_else(crate::runtime::shell_state::no_cwd_dir).join(path);
+    // Lexical confinement; a symlink inside the cwd is followed by the mount.
+    let mut relative = std::path::PathBuf::new();
+    for part in std::path::Path::new(file).components() {
+        use std::path::Component::*;
+        let escapes = match part {
+            Normal(name) => { relative.push(name); false }
+            CurDir => false,
+            ParentDir => !relative.pop(),
+            RootDir | Prefix(_) => true,
+        };
+        if escapes {
+            return Ok(Err(format!("{file}: file must stay under the context's working directory.")));
+        }
+    }
+    let cwd = crate::runtime::shell_state::context_cwd(kernel, ctx.context_id).map_err(McpError::Protocol)?;
+    let path = cwd.unwrap_or_else(crate::runtime::shell_state::no_cwd_dir).join(relative);
+    let guard = crate::file_tools::WorkspaceGuard::new(dispatcher.kernel_db().clone());
+    if let Err(denied) = guard.check_read(&super::adapter::to_exec_context(ctx), &path.to_string_lossy()) {
+        return Ok(Err(denied.stderr.trim().to_owned()));
     }
     let mut bytes = Vec::new();
     while bytes.len() <= CHECK_LIMIT {
@@ -297,5 +313,64 @@ mod tests {
         let props = &tool.input_schema["properties"];
         assert!(props["command"].is_object() && props["file"].is_object());
         assert_eq!(tool.input_schema["required"], serde_json::Value::Null);
+    }
+
+    /// `file` stays under the context's working directory: no absolute
+    /// path, no `..` out of it, and the workspace guard applies as for
+    /// `read`. Falsified by joining the path unchecked.
+    #[tokio::test]
+    async fn file_is_confined_to_the_cwd_and_the_workspace() {
+        use crate::kernel_db::{WorkspacePathRow, WorkspaceRow};
+        let (broker, cc, d) = wired("shell").await;
+        let kernel = d.kernel();
+        kernel.mount("/work", crate::vfs::backends::MemoryBackend::new()).await;
+        for name in ["/work/sub", "/work/outside.kai", "/work/sub/x.kai"] {
+            let path = std::path::Path::new(name);
+            if name.ends_with(".kai") {
+                kernel.vfs().create(path, 0o644).await.unwrap();
+                kernel.vfs().write_all(path, b"echo hi\n").await.unwrap();
+            } else {
+                kernel.vfs().mkdir(path, 0o755).await.unwrap();
+            }
+        }
+        d.kernel_db().lock().upsert_context_shell(&crate::kernel_db::ContextShellRow {
+            context_id: cc.context_id, cwd: Some("/work/sub".into()), updated_at: 0,
+        }).unwrap();
+
+        let ok = run(&broker, &cc, serde_json::json!({"file": "x.kai"})).await;
+        assert!(!ok.is_error, "{ok:?}");
+        let ok = run(&broker, &cc, serde_json::json!({"file": "./x.kai"})).await;
+        assert!(!ok.is_error, "{ok:?}");
+        for file in ["/work/outside.kai", "../outside.kai", "a/../../outside.kai"] {
+            let r = run(&broker, &cc, serde_json::json!({"file": file})).await;
+            assert!(r.is_error && text(&r).contains("working directory"), "{file}: {r:?}");
+        }
+
+        // A workspace-bound context may read only inside its workspace.
+        let (now, creator) = (0, PrincipalId::new());
+        let ws = WorkspaceRow {
+            workspace_id: kaijutsu_types::WorkspaceId::new(), label: "ws".into(), description: None,
+            created_at: now, created_by: creator, archived_at: None,
+        };
+        {
+            let db = d.kernel_db().lock();
+            db.insert_workspace(&ws).unwrap();
+            db.insert_workspace_path(&WorkspacePathRow {
+                workspace_id: ws.workspace_id, path: "/elsewhere".into(), read_only: false, created_at: now,
+            }).unwrap();
+            db.update_workspace(cc.context_id, Some(ws.workspace_id)).unwrap();
+        }
+        let r = run(&broker, &cc, serde_json::json!({"file": "x.kai"})).await;
+        assert!(r.is_error && text(&r).contains("outside workspace scope"), "{r:?}");
+    }
+
+    /// `*` covers the check exactly as it covers the shells themselves.
+    #[test]
+    fn a_bare_star_covers_the_check_like_the_shells() {
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::AllInstances);
+        for instance in ["builtin.shell", "builtin.shell_readonly", ShellCheckServer::INSTANCE] {
+            assert!(binding.allows(&Capability::Instance(InstanceId::new(instance))), "{instance}");
+        }
     }
 }

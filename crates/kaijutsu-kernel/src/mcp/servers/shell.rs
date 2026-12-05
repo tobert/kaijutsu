@@ -125,8 +125,7 @@ fn description(read_only: bool, limit: PreviewLimit) -> String {
              run immediately; writes and host commands on PATH pass the \
              approval gate. Never wrap commands in `sh -c`, `bash -c`, or \
              `python3 -c` — write kaish directly, or put multi-step work in a \
-             script file, check it with `shell_check`, and run the \
-             file.\n\n{ABOUT_KAISH_CORE}\n\n{}",
+             script file and check it with `shell_check` before you run it.\n\n{ABOUT_KAISH_CORE}\n\n{}",
             result_contract(limit)
         );
     }
