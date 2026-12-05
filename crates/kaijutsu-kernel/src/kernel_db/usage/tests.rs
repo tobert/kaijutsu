@@ -353,6 +353,26 @@ fn a_context_is_refused_only_while_its_latest_turn_was() {
     assert!(!db.last_turn_was_refused(ctx.context_id).unwrap(), "an ordinary failure is not a refusal");
 }
 
+/// The refused-turn scan reads the partial index, not the whole `turns` table.
+#[test]
+fn the_refused_turn_scan_uses_the_partial_index() {
+    let db = KernelDb::temporary().unwrap();
+    let ctx = make_context_row(Some("refused-plan"));
+    let _ = ctx;
+    let plan: Vec<String> = db
+        .conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {REFUSED_LATEST_SQL}"))
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        plan.iter().any(|l| l.contains("idx_turns_refused")),
+        "plan does not use idx_turns_refused: {plan:?}"
+    );
+}
+
 /// A call's hosted tool counts land on its turn, so `tool_prices` can price
 /// them; a call that ran none adds no row.
 ///

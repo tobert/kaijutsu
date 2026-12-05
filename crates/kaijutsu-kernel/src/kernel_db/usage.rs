@@ -140,6 +140,12 @@ pub fn context_used_pct(usage: &ContextUsageRow, window: Option<u64>) -> Option<
         .map(|w| usage.total_tokens() as f64 / w as f64 * 100.0)
 }
 
+/// Contexts whose latest turn ended `refused`; the outer scan rides `idx_turns_refused`.
+const REFUSED_LATEST_SQL: &str = "SELECT t.context_id FROM turns t
+     WHERE t.stop_reason = 'refused' AND t.rowid = (
+         SELECT u.rowid FROM turns u WHERE u.context_id = t.context_id
+         ORDER BY u.started_at DESC, u.rowid DESC LIMIT 1)";
+
 impl KernelDb {
     /// Upsert the context-usage snapshot — overwrites whatever was there
     /// (this is a snapshot of "the last call," not an accumulator; see the
@@ -346,12 +352,7 @@ impl KernelDb {
     /// The contexts whose latest turn ended `refused`: [`Self::last_turn_was_refused`]
     /// for every context in one query.
     pub fn contexts_with_refused_latest_turn(&self) -> KernelDbResult<std::collections::HashSet<ContextId>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT t.context_id FROM turns t
-             WHERE t.stop_reason = 'refused' AND t.rowid = (
-                 SELECT u.rowid FROM turns u WHERE u.context_id = t.context_id
-                 ORDER BY u.started_at DESC, u.rowid DESC LIMIT 1)",
-        )?;
+        let mut stmt = self.conn.prepare(REFUSED_LATEST_SQL)?;
         let rows = stmt.query_map([], |row| read_context_id(row, 0))?;
         Ok(rows.collect::<SqliteResult<_>>()?)
     }
