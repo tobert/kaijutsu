@@ -707,7 +707,9 @@ Feedback retains its original source anchor when available and retries missing a
 - **4.7b Hydration Splitting:** Notification, Resource, Task, Error, and Drift blocks inside open model batches flush during hydration.
 - **2.2 File Caching:** Clean cached files keep serving after delete or rename; `MountBackend` never invalidates caches.
 - **5.3c Block Copying:** `cherry_pick_block` drops metadata; correct copying requires dedicated block-store minting APIs.
-- **3.1 Council Synchronization:** Council shadow's `CREATE` lock drops before `run_create_lifecycle`, priming shadows twice per call.
+- **3.1 Council Synchronization:** Council shadow's `CREATE` lock drops before `run_create_lifecycle`, so a second concurrent call can find the shadow and judge it before its stance is written, recording a miss (`council/shadow.rs`). The double prime is gone.
+- **Shadow priming spends the judge's window.** The prime now runs inside the judge read's 30 s deadline, so a cold judge server's slow create can time the ask out. An eager prime started from `consult` once a council will judge would restore the head start.
+- **A fork of a shadow lands its document in the default workspace.** `publish_fork` writes the document row with the store's default workspace (`block_store.rs`), and `kj workspace bind` moves only the context row, not its document or its shadows' documents.
 - **6.3 MIDI Cues:** CAS-backed ABC cues do not play because `dispatch_midi_cue` has no prefetch path.
 - **7.2 App Rpc Actors:** App spawns new `RpcActor` on every cache-miss context switch, losing collapse state.
 - **7.3 UI Layout Handling:** App input/scroll handlers fire on every screen; split panes draw main cells; shell dock misses cursor/selection tracking.
