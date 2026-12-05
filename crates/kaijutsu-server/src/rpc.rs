@@ -9429,6 +9429,11 @@ mod rc_thread_stack_tests {
              touches no kaish state (rpc.rs, spawn_editor_reconciler)",
         ),
         (
+            "pin-interest",
+            "test-only: parks holding a scoped tracing subscriber; runs no kaish \
+             (kaijutsu-kernel test_logs.rs, pin_interest)",
+        ),
+        (
             "beat-scheduler",
             "advances the clock and serves transport commands; lifecycle scripts \
              are queued on the kernel runtime (beat.rs, spawn_beat_scheduler)",
