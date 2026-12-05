@@ -33,12 +33,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   alone, and a context created from a live `S10-binding.kai` without its
   `kj tool load` lines refuses every turn. Contexts made before this change
   also refuse until rotated or archived.
-- **`rc reseed --force` retires a directory characters still run.** On zorak
-  the `kohai` and `coder` characters still named rc dir `coder` after the
-  rename to `kohai`, and `--force` moved `coder/` aside, so `kj context
-  create kohai` refused until `kj character set kohai --rc kohai`. The rename
-  left no `rc_dir_renamed` migration as `director`→`banto` did; reseed could
-  refuse or name the characters before moving a directory they run.
 
 ## kaijutsu-mcp stdio bridge: what deleting service mode leaves open (2026-11-27)
 - `tests/mrtr_tasks.rs` `on_cancelled_cancels_matching_inflight_token` seeds
