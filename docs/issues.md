@@ -155,15 +155,24 @@ A rotation asked for inside a context's own running turn now defers its archive 
   when kaish moves to 0.33.
 
 ## Context HUD and streaming: what the review pass leaves open (2026-11-27)
-- listContexts runs `last_turn_was_refused`, `performer_of`, `hud_gate_info`,
-  and a ledger query per context under the KernelDb mutex
-  (`hud.rs` `build_context_huds`). Batch `held_refusal` like
-  `control_counts` (one grouped query) and compute streaks only for contexts
-  with a council judge. Measure with several hundred contexts.
-- `KernelHudStore.by_context` is never pruned. Add `KernelHudStore::forget`
-  and call it from the kernel-side archive step (`kernel_db/context_ring.rs`
-  `archive_context`, `archive_with_shadows`); decay `last_vibe`, `last_tps`,
-  and `last_entropy` too.
+- listContexts still resolves each context's gate judge one at a time
+  (`hud.rs` `build_context_huds`: `performer_of`, then `gate_judge` through
+  `resolve_guardian_with_config`, several queries each). Measured at about
+  160us per context in a debug build (49ms for 300); batching `held_refusal`
+  did not move it. Fixing it means batching guardian resolution itself.
+  Probe: `hud_assembly_time_for_300_contexts` (ignored).
+- `KernelHudStore::forget` does not stick: a turn admitted before its
+  context's archive keeps running, and its council stream, judge, or vibe
+  writes recreate the entry (`entry().or_default()`), which `listContexts`
+  then serves for the archived context and a later `kj context promote`
+  inherits. A tombstone the writers check, cleared on promote, would hold
+  (kaibo review).
+- `contexts_with_refused_latest_turn` full-scans `turns` (no index on
+  `stop_reason`) on every `listContexts`; a partial index
+  `ON turns(context_id) WHERE stop_reason = 'refused'` makes it O(refused).
+- `KernelHudStore` keeps `last_vibe`, `last_tps`, and `last_entropy` for a
+  live context until it archives; decay them if they should not outlast a
+  quiet context.
 - `advance_past_non_history_blocks` clones every block snapshot at each
   Thinking, Text, and Tool start (`llm_stream.rs`). It needs a borrowing
   `BlockStore` accessor such as `with_blocks_after(anchor, f)`.
