@@ -740,6 +740,43 @@ async fn semantic_search_fails_when_unconfigured_and_ranks_topics_when_configure
     );
 }
 
+#[tokio::test]
+async fn semantic_search_skips_topics_without_visible_posts() {
+    let d = test_dispatcher().await;
+    let amy_id = create_character(&d, "amy", true).await;
+    let amy = caller_as(amy_id, None);
+    assert!(d.dispatch(&[s("board"), s("create"), s("kb")], &amy).await.is_ok());
+    let posted = d
+        .dispatch(
+            &[s("board"), s("post"), s("kb"), s("--title"), s("Audio Graph"), s("midi synth audio routing")],
+            &amy,
+        )
+        .await;
+    let KjResult::Ok { data: Some(v), .. } = &posted else {
+        panic!("post failed: {posted:?}");
+    };
+    let audio_id = ContextId::parse(v["document_id"].as_str().unwrap()).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = IndexConfig::new(4, 16 * 1024, tmp.path());
+    let index = Arc::new(SemanticIndex::new(cfg, Box::new(MockBoardEmbedder)).unwrap());
+    let snaps = d.block_store().non_draft_snapshots(audio_id).unwrap();
+    index.index_context(audio_id, &snaps).await.unwrap();
+    d.set_semantic_index(Some(index));
+
+    let query = [s("board"), s("search"), s("midi synth"), s("--semantic")];
+    let before = d.dispatch(&query, &amy).await;
+    assert!(before.message().contains("audio-graph"), "{}", before.message());
+
+    let hid = d
+        .dispatch(&[s("board"), s("hide"), s("amy/kb/audio-graph#1")], &amy)
+        .await;
+    assert!(hid.is_ok(), "{}", hid.message());
+    let after = d.dispatch(&query, &amy).await;
+    assert!(after.is_ok(), "{}", after.message());
+    assert!(!after.message().contains("audio-graph"), "hidden-only topic leaked:\n{}", after.message());
+}
+
 #[test]
 fn duration_and_post_ref_parsers_validate_inputs() {
     assert_eq!(parse_duration_ms("60s").unwrap(), 60_000);

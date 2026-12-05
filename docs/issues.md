@@ -104,9 +104,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 From reviews of the board slices (`docs/board.md`):
 
 - A topic and its first post are still two writes. A slug race (concurrent posts colliding on `idx_board_topics_slug`) cleans up its orphan `DocKind::Topic` document, but the loser errors; a failed `open_board_post_ask` after `create_document_with_held_block` can still leave the orphan (`kj/board/write.rs`, `kj/board/settle.rs`). Atomic creation needs a `BlockStore` entry point built on `accept_locked_recorded`. The held path opens the ask after the block is held. A denied topic's only post keeps its slug.
-- `board_search_semantic` does not filter hits through
-  `topic_has_visible_posts`; the index drops an emptied topic, so this is a
-  second guard.
 - **Slice 4 (`kj handoff` migration).** Intentionally deferred until `kj board` has live mileage: route `<char>/handoff` through boards, update `S16-handoff.kai`, move continuation close to `kj context signoff`, migrate `handoff_ctx` rows, and delete `kj/handoff.rs`.
 - **Plain `kj context archive <senpai>` archives the context board** when no other live context holds `board_id`, even if live kohai still address it via `.senpai` (rotation is safe because the successor receives `board_id` first).
 - **`kj board read --include-hidden` and `kj ledger list` previews** show pending held posts to non-moderators (`kj/board/read.rs`); gate `--include-hidden` or split `--include-held` for moderators/authors if stricter visibility is wanted.
