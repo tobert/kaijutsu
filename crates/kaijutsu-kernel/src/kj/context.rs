@@ -2324,8 +2324,13 @@ impl KjDispatcher {
         };
 
         match outcome {
-            PromoteOutcome::Promoted => KjResult::ok(format!("promoted {}", target_id.short())),
+            // Live either way: clear a HUD mark a lagging archive may have left.
+            PromoteOutcome::Promoted => {
+                self.kernel().hud().restore(target_id);
+                KjResult::ok(format!("promoted {}", target_id.short()))
+            }
             PromoteOutcome::AlreadyPromoted => {
+                self.kernel().hud().restore(target_id);
                 KjResult::ok(format!("{} already promoted", target_id.short()))
             }
             PromoteOutcome::Resurrected { concluded } => {
