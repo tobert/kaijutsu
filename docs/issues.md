@@ -153,8 +153,6 @@ A rotation asked for inside a context's own running turn now defers its archive 
 - **The picker failure is unexplained.** After Enter on the picker row, `switch_seat` never reached the kernel.
 - **A draft that survives a shell submit is hidden from its submitter.**
 
-## Overdue splits and duplicate dependencies (2026-11-27)
-- `runtime/llm_stream.rs` is about 11k lines; split the write-point,
   instruction, and lifetime pieces from the stream loop.
 - The kernel carries OpenTelemetry 0.31 (`kaish-opentelemetry`, for kaish
   0.19's context bridge) beside the workspace's 0.33. Drop the second copy
