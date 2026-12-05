@@ -161,7 +161,8 @@ enum RcCommand {
         /// Also overwrite files that differ from their embedded default,
         /// remove retired default files, and move retired directories aside
         /// to <dir>.retired-<UTC timestamp>. Refuses, naming the characters,
-        /// while one still names a retired directory as its rc dir.
+        /// while one still names a retired directory as its rc dir (the check
+        /// is skipped with --dir).
         #[arg(long, short = 'f')]
         force: bool,
         /// Seed this directory instead of the /config/rc tree the path
@@ -374,6 +375,7 @@ fn cmd_rc_reseed(
     config_root: Option<PathBuf>,
     mount: &[String],
 ) -> ExitCode {
+    let dir_given = dir.is_some();
     // Without `--dir`, reseed the rc tree resolved from `--config-root`/`--mount`.
     let root = match dir {
         Some(dir) => dir,
@@ -386,14 +388,17 @@ fn cmd_rc_reseed(
         },
     };
     // A forced reseed moves retired directories aside; refuse while a character
-    // still names one. No kernel.db means no characters.
-    if force {
+    // still names one. The characters live in the default kernel.db, which
+    // pairs with the default rc tree only, so `--dir` skips the check.
+    if force && dir_given {
+        eprintln!("note: --dir names its own tree; not checking the default kernel.db for characters that run its retired directories");
+    } else if force {
         let db_path = default_kernel_db_path();
         if db_path.exists() {
-            let characters = match KernelDb::open_read_only(&db_path).and_then(|db| db.list_characters(true)) {
-                Ok(rows) => rows.into_iter().map(|c| (c.name, c.rc_dir)).collect::<Vec<_>>(),
+            let characters = match KernelDb::character_rc_dirs(&db_path) {
+                Ok(rows) => rows,
                 Err(e) => {
-                    eprintln!("cannot check which rc directories characters run: {} unreadable: {e}", db_path.display());
+                    eprintln!("cannot check which rc directories characters run: reading {} failed: {e}", db_path.display());
                     return ExitCode::FAILURE;
                 }
             };

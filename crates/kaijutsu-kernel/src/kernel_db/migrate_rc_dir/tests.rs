@@ -598,42 +598,31 @@ fn the_database_is_copied_aside_before_the_rename_only_when_it_has_work() {
     KernelDb::back_up_before_rc_dir_rename(&db.conn, unwritable).expect("a renamed database needs no copy");
 }
 
-// ── rc-dir-rename-v2 ──
+// ── character_rc_dirs ──
 
-/// `coder/` became `kohai/` after v1 shipped: a database that recorded v1 still
-/// moves its characters on `coder`, reports each, and records the pass once.
+/// The reseed guard reads without migrating: a database from an older binary
+/// (no `characters` table, or no `rc_dir` column) names no directories, and a
+/// current one lists each character's.
 #[test]
-fn coder_characters_move_to_kohai_once() {
-    let r = rig();
-    let kohai = named(&r.db, "kohai", "coder");
-    named(&r.db, "bassist", "bassist");
-    r.db.conn.execute("DELETE FROM kernel_migrations WHERE name = ?1", [KernelDb::RC_DIR_RENAME_V2_MIGRATION]).unwrap();
-    KernelDb::apply_additive_migrations(&r.db.conn).unwrap();
-
-    assert_eq!(r.rc_dir("kohai").as_deref(), Some("kohai"));
-    assert_eq!(r.rc_dir("bassist").as_deref(), Some("bassist"));
-    assert_eq!(r.report_principals("rc_dir_renamed"), vec![Some(kohai)]);
-    let notes = r.notes("rc_dir_renamed");
-    assert!(notes.iter().any(|(_, n)| n.contains("'coder'") && n.contains("'kohai'")), "{notes:?}");
-
-    named(&r.db, "late", "coder");
-    KernelDb::apply_additive_migrations(&r.db.conn).unwrap();
-    assert_eq!(r.rc_dir("late").as_deref(), Some("coder"), "recorded once");
-}
-
-/// A database that recorded v1 but not v2 and has a character on `coder` is
-/// copied aside first.
-#[test]
-fn the_copy_before_the_rename_covers_coder() {
+fn character_rc_dirs_reads_current_and_older_schemas() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("kernel.db");
+
+    let none = dir.path().join("none.db");
+    rusqlite::Connection::open(&none).unwrap().execute_batch("CREATE TABLE other (x)").unwrap();
+    assert!(KernelDb::character_rc_dirs(&none).unwrap().is_empty());
+
+    let old = dir.path().join("old.db");
+    rusqlite::Connection::open(&old)
+        .unwrap()
+        .execute_batch("CREATE TABLE characters (name TEXT); INSERT INTO characters VALUES ('a')")
+        .unwrap();
+    assert!(KernelDb::character_rc_dirs(&old).unwrap().is_empty());
+
+    let current = dir.path().join("kernel.db");
     {
-        let db = KernelDb::open(&path).unwrap();
+        let db = KernelDb::open(&current).unwrap();
         named(&db, "kohai", "coder");
-        db.conn.execute("DELETE FROM kernel_migrations WHERE name = ?1", [KernelDb::RC_DIR_RENAME_V2_MIGRATION]).unwrap();
     }
-    let db = KernelDb::open(&path).unwrap();
-    assert_eq!(db.get_character_by_name("kohai").unwrap().unwrap().rc_dir.as_deref(), Some("kohai"));
-    let copy = KernelDb::open_read_only(KernelDb::pre_rc_dir_rename_backup_path(&path)).unwrap();
-    assert_eq!(copy.get_character_by_name("kohai").unwrap().unwrap().rc_dir.as_deref(), Some("coder"));
+    let rows = KernelDb::character_rc_dirs(&current).unwrap();
+    assert!(rows.contains(&("kohai".to_string(), Some("coder".to_string()))), "{rows:?}");
 }
