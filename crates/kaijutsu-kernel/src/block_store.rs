@@ -569,6 +569,19 @@ impl BlockStore {
         kind: DocKind,
         language: Option<String>,
     ) -> BlockStoreResult<()> {
+        self.create_document_in_workspace(context_id, kind, language, None)
+    }
+
+    /// [`create_document`](Self::create_document) in `workspace`, or in the
+    /// store's default workspace when `None`. A context row that names a
+    /// workspace must create its document there, or the two diverge.
+    pub fn create_document_in_workspace(
+        &self,
+        context_id: ContextId,
+        kind: DocKind,
+        language: Option<String>,
+        workspace: Option<WorkspaceId>,
+    ) -> BlockStoreResult<()> {
         use dashmap::mapref::entry::Entry;
 
         match self.documents.entry(context_id) {
@@ -581,7 +594,7 @@ impl BlockStore {
                     let db_guard = db.lock();
                     let row = DocumentRow {
                         document_id: context_id,
-                                                workspace_id: self.default_workspace_id.unwrap_or_default(),
+                        workspace_id: workspace.or(self.default_workspace_id).unwrap_or_default(),
                         doc_kind: kind,
                         language: language.clone(),
                         path: None,

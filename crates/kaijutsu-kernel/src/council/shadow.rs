@@ -16,12 +16,12 @@
 //! (`projection::project_shadow`).
 //!
 //! The shadow's `model` slot names its judge. A judge on a council server (a
-//! backend of kind `council`) is primed after each call: the shadow is sent whole
-//! on a task of its own, warming the seat's shell spec, so the server holds
-//! the dialogue before it is asked about it. A judge on a chat backend is
+//! backend of kind `council`) is read after the council decides a call, and
+//! the shadow is sent whole to it then. A call the static rules decide never
+//! reaches a judge, so it sends nothing. A judge on a chat backend is
 //! not asked: its shadow records the dialogue and nothing reads it. A judge
 //! on a `council` backend with no address, or a shadow with no `model` slot, is
-//! never primed, and each judge read is a miss that names why.
+//! never read, and each judge read is a miss that names why.
 //!
 //! After the council decides a judged seat's call, [`spawn_judge`] reads the
 //! decision's configured contexts and the shadow on the judge's server,
@@ -93,12 +93,6 @@ struct Judge {
     shadow_label: String,
     /// The seat's label, or its short id when it has none.
     seat_name: String,
-    /// The name of the seat's performer, for logs.
-    seat_performer: String,
-    /// The shell spec of the council the seat reads, resolved once with the
-    /// judge's name: the spec the judge is primed under. `None` when the
-    /// council declares no shell spec.
-    spec_name: Option<String>,
     /// The council server that holds the shadow: its `model` slot's backend
     /// address and model when its kind is `council`, or why it names none. `None`
     /// for a chat backend.
@@ -106,7 +100,8 @@ struct Judge {
 }
 
 /// Appends the call `spec` describes to the judge shadow of `seat`, creating
-/// the shadow on the seat's first call, and primes a council-server judge.
+/// the shadow on the seat's first call. A council-server judge is primed
+/// only when the call goes to it ([`spawn_judge`]).
 /// `None` when the seat's council names no judge, or when writing failed
 /// (logged).
 pub(crate) async fn record_call(
@@ -138,7 +133,6 @@ pub(crate) async fn record_call(
             return None;
         }
     };
-    spawn_prime(kernel, &judge);
     let read = judge.server.clone().map(|server| JudgeRead {
         seat,
         seat_name: judge.seat_name.clone(),
@@ -148,32 +142,6 @@ pub(crate) async fn record_call(
         server,
     });
     Some(ShadowCall { shadow, call, judge: read })
-}
-
-/// Primes a council-server judge on a task of its own. The judge is read
-/// under the shell spec of the council the seat read when the judge was
-/// named; a council with no shell spec primes nothing.
-fn spawn_prime(kernel: &Arc<crate::Kernel>, judge: &Judge) {
-    let Some(Ok(SlotServer { server, model })) = judge.server.clone() else { return };
-    let Some(spec_name) = judge.spec_name.clone() else {
-        let performer = &judge.seat_performer;
-        tracing::warn!(shadow = %judge.shadow, %performer, "shadow: not primed: gate.toml declares no council shell spec for the seat's performer");
-        return;
-    };
-    let (kernel, shadow, seat_name) = (kernel.clone(), judge.shadow, judge.seat_name.clone());
-    tokio::spawn(async move {
-        let started = std::time::Instant::now();
-        let deadline = tokio::time::Instant::now() + super::sync::SHADOW_PRIME_TIMEOUT;
-        let waits = crate::llm::endpoint::SlotWaits::default();
-        match kernel.council_sync().prime_shadow(&kernel, &server, Some(&model), &spec_name, shadow, &seat_name, deadline, &waits).await {
-            Ok((_, head)) => tracing::info!(
-                target: "kaijutsu::council",
-                %shadow, %server, head = %head, elapsed_ms = started.elapsed().as_millis() as u64,
-                "shadow primed"
-            ),
-            Err(miss) => tracing::error!(target: "kaijutsu::council", %shadow, %server, "shadow: priming failed: {}", miss.0),
-        }
-    });
 }
 
 /// Reads the judge about the call `read` names, after the council decision
@@ -459,22 +427,20 @@ async fn run_create_lifecycle(kernel: &crate::Kernel, shadow: ContextId) {
     }
 }
 
-/// The judge character `config` names for `seat`, which `performer` plays,
-/// and the name of the shell spec it is primed under: the `judge` of the
-/// council the seat reads ([`crate::kj::gate_policy::council_for_context`]),
-/// resolved once. `None` when it has no council or the council names no
+/// The judge character `config` names for `seat`, which `performer` plays:
+/// the `judge` of the council the seat reads
+/// ([`crate::kj::gate_policy::council_for_context`]). `None` when it has no council or the council names no
 /// judge, or the config did not load.
 fn judge_name(
     db: &crate::kernel_db::KernelDb,
     config: &GateConfigLoad,
     seat: ContextId,
     performer: Option<&crate::kj::gate_policy::GatePerformer>,
-) -> KernelDbResult<Option<(String, Option<String>)>> {
+) -> KernelDbResult<Option<String>> {
     let Ok(config) = config.as_ref() else { return Ok(None) };
     let council = crate::kj::gate_policy::council_for_context(db, config, seat, performer).map_err(KernelDbError::Validation)?;
     Ok(council.and_then(|council| {
-        let spec_name = super::gate::shell_spec(&council).map(|s| s.name.clone());
-        council.judge.map(|judge| (judge, spec_name))
+        council.judge
     }))
 }
 
@@ -521,7 +487,7 @@ pub(crate) fn ensure_existing_shadow_document(
             .load_one_from_db(row.context_id)
             .map_err(|e| format!("shadow document: {e}"))?;
         if !loaded && !blocks.contains(row.context_id) {
-            match blocks.create_document(row.context_id, DocKind::Conversation, None) {
+            match blocks.create_document_in_workspace(row.context_id, DocKind::Conversation, None, row.workspace_id) {
                 Ok(()) | Err(crate::block_store::BlockStoreError::DocumentAlreadyExists(_)) => {}
                 Err(e) => return Err(format!("shadow document: {e}")),
             }
@@ -547,7 +513,7 @@ pub(crate) fn create_shadow_document(
     row: &ContextRow,
     source: ContextId,
 ) -> Result<(), String> {
-    if let Err(e) = blocks.create_document(row.context_id, DocKind::Conversation, None) {
+    if let Err(e) = blocks.create_document_in_workspace(row.context_id, DocKind::Conversation, None, row.workspace_id) {
         if let Err(archive_err) = db.lock().archive_context(row.context_id) {
             tracing::error!(
                 %source,
@@ -583,14 +549,12 @@ fn judge_shadow(kernel: &crate::Kernel, seat: ContextId, config: &GateConfigLoad
             return Err(KernelDbError::Validation(format!("seat context {seat} has no row")));
         };
         let performer = crate::kj::gate_policy::performer_of(&db, Some(seat)).map_err(KernelDbError::Validation)?;
-        let Some((name, spec_name)) = judge_name(&db, config, seat, performer.as_ref())? else { return Ok(None) };
+        let Some(name) = judge_name(&db, config, seat, performer.as_ref())? else { return Ok(None) };
         let sheet = judge_character(&db, &name)?;
         let mut judge = Judge {
             shadow: seat,
             shadow_label: String::new(),
             seat_name: name_of(&seat_row),
-            seat_performer: performer.as_ref().map_or_else(|| "none".to_owned(), |p| p.name.clone()),
-            spec_name,
             server: None,
         };
         if let Some(existing) = live_shadow(&db, seat, sheet.principal_id)? {
@@ -785,24 +749,26 @@ mod tests {
         )
         .unwrap());
 
-        // 1) A seat with a diverging workspace causes create_document to fail; no live_shadow may remain.
+        // 1) A shadow whose document cannot be created leaves no live_shadow row.
         let bad_seat = register_rooted_context(&d, Some("bad-seat"), performer_id);
-        let alt_ws = kaijutsu_types::WorkspaceId::new();
-        {
+        let bad_row = {
             let db = d.kernel_db().lock();
-            db.insert_workspace(&crate::kernel_db::WorkspaceRow {
-                workspace_id: alt_ws,
-                label: "alt".into(),
-                description: None,
-                created_at: 0,
-                created_by: performer_id,
-                archived_at: None,
+            let seat_row = db.get_context(bad_seat).unwrap().unwrap();
+            let row = shadow_row(&db, &seat_row, JUDGE).unwrap();
+            db.in_transaction(|db| {
+                crate::kj::context::insert_new_context_rows(
+                    db,
+                    &row,
+                    crate::kj::context::CharacterPlacement::Start { performer: judge_id, senpai: Some(bad_seat) },
+                )?;
+                db.mark_judge_shadow(row.context_id)
             })
             .unwrap();
-            db.update_workspace(bad_seat, Some(alt_ws)).unwrap();
-        }
-        let err = judge_shadow(d.kernel(), bad_seat, &config).err().expect("create_document failure");
-        assert!(err.to_string().contains("shadow document"), "{err}");
+            row
+        };
+        d.block_store().create_document(bad_row.context_id, DocKind::Conversation, None).unwrap();
+        let err = create_shadow_document(d.kernel().kernel_db(), d.block_store(), d.kernel().drift(), &bad_row, bad_seat).unwrap_err();
+        assert!(err.contains("shadow document"), "{err}");
         assert!(
             live_shadow(&d.kernel_db().lock(), bad_seat, judge_id).unwrap().is_none(),
             "failed create_document must not leave a live_shadow row"
@@ -831,5 +797,60 @@ mod tests {
         assert_eq!(judge.shadow, stranded_row.context_id);
         assert!(d.block_store().contains(judge.shadow), "existing live_shadow document must be recovered");
         assert!(append(d.kernel(), judge.shadow, Role::User, "call".into()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_judge_shadow_for_a_seat_in_another_workspace_shares_its_workspace() {
+        use crate::kj::gate_policy::GateConfig;
+        use crate::kj::test_helpers::{register_rooted_context, test_dispatcher};
+
+        let d = test_dispatcher().await;
+        let judge_id = PrincipalId::new();
+        let performer_id = PrincipalId::new();
+        {
+            let db = d.kernel_db().lock();
+            for (id, name, rc) in [(judge_id, JUDGE, "judge"), (performer_id, "coder", "coder")] {
+                db.insert_character(&crate::kernel_db::CharacterRow {
+                    rc_dir: Some(rc.into()),
+                    console_ctx: None,
+                    mcp_hub_ctx: None,
+                    principal_id: id,
+                    name: name.into(),
+                    created_at: 0,
+                    retired_at: None,
+                    handoff_ctx: None,
+                    root_ctx: None,
+                    root: false,
+                })
+                .unwrap();
+                db.seed_test_slot_entries(id, &[("model", "mock", "mock-model")]).unwrap();
+            }
+        }
+        let config = Ok(GateConfig::parse(
+            "[council]\ncontexts = [\"reviewer\"]\npool = { method = \"loglinear\", weights = \"mass\" }\ndeadline_ms = 500\n\
+             [[council.spec]]\nname = \"shell-gate\"\ncase = \"shell\"\n\
+             [rc.coder.council]\nenabled = true\njudge = \"judge\"\n",
+        )
+        .unwrap());
+        let seat = register_rooted_context(&d, Some("alt-seat"), performer_id);
+        let alt_ws = kaijutsu_types::WorkspaceId::new();
+        {
+            let db = d.kernel_db().lock();
+            db.insert_workspace(&crate::kernel_db::WorkspaceRow {
+                workspace_id: alt_ws,
+                label: "alt".into(),
+                description: None,
+                created_at: 0,
+                created_by: performer_id,
+                archived_at: None,
+            })
+            .unwrap();
+            db.update_workspace(seat, Some(alt_ws)).unwrap();
+        }
+        let (judge, created) = judge_shadow(d.kernel(), seat, &config).unwrap().unwrap();
+        assert!(created);
+        let db = d.kernel_db().lock();
+        assert_eq!(db.get_context(judge.shadow).unwrap().unwrap().workspace_id, Some(alt_ws));
+        assert_eq!(db.get_document(judge.shadow).unwrap().unwrap().workspace_id, alt_ws);
     }
 }

@@ -3606,32 +3606,31 @@ async fn a_judge_with_no_model_records_a_miss_naming_the_fix() {
     rig.finish().await;
 }
 
-/// A judge on a council server is primed with each call as it arrives: the
-/// shadow is `PUT` whole after the call is recorded, under the council
+/// A judge on a council server is primed only by a call that goes to it: the
+/// shadow is `PUT` whole when the judge reads the call, under the council
 /// framing and the judge stance, and each later `PUT` extends the one before.
-/// Each `PUT` may also carry the call's outcome, which can land first.
+/// A call the static rules allow is recorded in the shadow and sends nothing.
 ///
-/// Falsified by priming only at decision time (no `PUT` for a static
-/// allow), or by framing the shadow with anything but the council framing
-/// and the `judge` rc directory's stance.
+/// Falsified by priming at record time (a `PUT` for a static allow), or by
+/// framing the shadow with anything but the council framing and the `judge`
+/// rc directory's stance.
 #[tokio::test]
-async fn a_judge_on_a_council_server_is_primed_with_each_call() {
+async fn a_judge_on_a_council_server_is_primed_only_by_a_judged_call() {
     let rig = rig(Via::Tool, Setup { global: "allow = [\"echo\"]", judge: Some(SlotSpec::council("judge-council", Base::Gate)), ..Setup::default() }).await;
-    rig.submit("echo one").await.unwrap();
+    rig.submit("echo static").await.unwrap();
     assert!(!judge_shadows(&rig).is_empty(), "the seat has a shadow");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(rig.mock.builds_for("shadow").is_empty(), "a static allow sends no prime");
+    assert!(rig.mock.decisions().is_empty(), "a call no council decided is recorded, not judged");
+
+    rig.mock.answers(&ALLOW);
+    rig.submit("touch /work/judged").await.unwrap_or_else(|e| panic!("the council allows: {e:?}"));
     let puts = rig.mock.wait_for_builds("shadow", 1).await;
-    // Priming runs on its own task, so it may read the outcome turn too.
     let turns: Vec<&str> = puts[0].turns.iter().map(String::as_str).collect();
-    assert_eq!(turns[0], "shell: echo one", "{turns:?}");
+    assert_eq!(turns[..3], ["shell: echo static", "ran", "shell: touch /work/judged"], "{turns:?}");
     assert!(puts[0].system.contains("Unwind the command before you judge it"), "the council framing opens it: {}", puts[0].system);
     assert!(puts[0].system.contains("You are a tool interpreter."), "the judge stance follows: {}", puts[0].system);
     assert!(!puts[0].system.contains("seat"), "the system message names no seat: {}", puts[0].system);
-
-    rig.submit("echo two").await.unwrap();
-    let puts = rig.mock.wait_for_builds("shadow", 2).await;
-    let turns: Vec<&str> = puts[1].turns.iter().map(String::as_str).collect();
-    assert_eq!(turns[..3], ["shell: echo one", "ran", "shell: echo two"], "{turns:?}");
-    assert!(rig.mock.decisions().is_empty(), "a call no council decided is recorded, not judged");
     rig.finish().await;
 }
 
@@ -3710,13 +3709,14 @@ async fn a_slot_change_moves_neither_the_gate_nor_the_judge_of_a_running_context
 #[tokio::test]
 async fn a_shadow_without_its_stance_is_not_primed() {
     use crate::vfs::VfsOps;
-    let rig = rig(Via::Tool, Setup { global: "allow = [\"echo\"]", judge: Some(SlotSpec::council("judge-council", Base::Gate)), ..Setup::default() }).await;
+    let rig = rig(Via::Tool, Setup { judge: Some(SlotSpec::council("judge-council", Base::Gate)), ..Setup::default() }).await;
     for (path, _) in JUDGE_RC {
         rig.d.kernel().vfs().unlink(std::path::Path::new(path)).await.unwrap();
     }
-    rig.submit("echo one").await.unwrap();
+    rig.mock.answers(&ALLOW);
+    rig.submit("touch /work/one").await.unwrap_or_else(|e| panic!("the council allows: {e:?}"));
     assert!(!judge_shadows(&rig).is_empty(), "the seat has a shadow");
-    rig.submit("echo two").await.unwrap();
+    rig.submit("touch /work/two").await.unwrap_or_else(|e| panic!("the council allows: {e:?}"));
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(rig.mock.builds_for("shadow").is_empty(), "no PUT without the stance");
     rig.finish().await;
