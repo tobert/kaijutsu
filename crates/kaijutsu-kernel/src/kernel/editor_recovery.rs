@@ -976,10 +976,13 @@ mod tests {
 
     /// A record with no file rows, beside one good list that a restart cut off.
     async fn a_good_list_beside_a_corrupt_record() -> (Kernel, RecoveryId, tempfile::TempDir) {
+        a_good_list_beside_a_corrupt_record_with(RecoveryId::new()).await
+    }
+
+    async fn a_good_list_beside_a_corrupt_record_with(bad: RecoveryId) -> (Kernel, RecoveryId, tempfile::TempDir) {
         let old = kernel_with_files().await;
         old.editor_open_list(&abc(), Some(opener_for(me()))).await.unwrap();
         let (new, dir) = restart(&old, &ALL).await;
-        let bad = RecoveryId::new();
         new.kernel_db()
             .lock()
             .conn_for_test_mut()
@@ -1016,7 +1019,23 @@ mod tests {
     #[tokio::test]
     async fn a_corrupt_record_refuses_reopen_naming_the_reason_and_is_discardable() {
         let (new, bad, _dir) = a_good_list_beside_a_corrupt_record().await;
-        let err = new.editor_recover(&bad.short(), opener_for(me())).await.unwrap_err();
+        a_corrupt_record_refuses_reopen(new, bad).await;
+    }
+
+    /// A short id of digits only is a listing number, so a pick by id must not
+    /// depend on how the random id happened to come out.
+    #[tokio::test]
+    async fn a_corrupt_record_whose_short_id_is_all_digits_still_refuses_reopen() {
+        let mut bytes = [0xab; 16];
+        bytes[8..].copy_from_slice(&[0x12, 0x34, 0x56, 0x78, 0x90, 0x12, 0x34, 0x56]);
+        let bad = RecoveryId::try_from_slice(&bytes).unwrap();
+        assert!(bad.short().bytes().all(|b| b.is_ascii_digit()), "{}", bad.short());
+        let (new, bad, _dir) = a_good_list_beside_a_corrupt_record_with(bad).await;
+        a_corrupt_record_refuses_reopen(new, bad).await;
+    }
+
+    async fn a_corrupt_record_refuses_reopen(new: Kernel, bad: RecoveryId) {
+        let err = new.editor_recover(&bad.to_hex(), opener_for(me())).await.unwrap_err();
         assert!(err.contains("corrupt") && err.contains("no files") && err.contains("--discard"), "{err}");
         let err = new.editor_recover("2", opener_for(me())).await.unwrap_err();
         assert!(err.contains("no files"), "{err}");
@@ -1031,7 +1050,7 @@ mod tests {
         assert_eq!(new.kernel_db().lock().list_editor_recoveries().unwrap().len(), 1, "the good record stays");
 
         // By id, too.
-        let (new, bad, _dir) = a_good_list_beside_a_corrupt_record().await;
+        let (new, bad, _dir) = a_good_list_beside_a_corrupt_record_with(bad).await;
         new.editor_recovery_discard(&bad.to_hex()).unwrap();
         assert_eq!(new.editor_recoveries().unwrap().len(), 1);
     }
