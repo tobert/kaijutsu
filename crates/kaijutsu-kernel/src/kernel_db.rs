@@ -575,6 +575,21 @@ impl KernelDb {
         })
     }
 
+    /// Every character's `(name, rc_dir)` from the database at `path`, read
+    /// without migrating it, so a file an older binary last opened still
+    /// answers: a missing `characters` table or `rc_dir` column means no
+    /// character names a directory. Waits up to five seconds on a writer.
+    pub fn character_rc_dirs<P: AsRef<Path>>(path: P) -> KernelDbResult<Vec<(String, Option<String>)>> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        if !Self::has_table(&conn, "characters")? || !Self::has_column(&conn, "characters", "rc_dir")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare("SELECT name, rc_dir FROM characters ORDER BY name")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Create a real, file-backed database under a fresh throwaway directory,
     /// owned by the returned handle: the directory (and the `.db` file inside
     /// it) is removed when this `KernelDb` drops.

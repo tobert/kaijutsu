@@ -430,8 +430,8 @@ pub fn check_retired_dirs_unused(
     }
     Err(format!(
         "refusing to move retired rc directories that characters still run:\n{}\n\
-         Repoint each with `kj character set <name> --rc <dir>` (the shipped directory that \
-         replaced it), or create <dir>.keep beside the directory to keep it, then reseed again.",
+         Repoint each character with `kj character set <name> --rc <dir>`, or create \
+         <dir>.keep beside the directory to leave it where it is, then reseed again.",
         lines.join("\n")
     ))
 }

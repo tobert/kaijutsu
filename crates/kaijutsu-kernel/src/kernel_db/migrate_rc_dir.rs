@@ -297,19 +297,8 @@ const RC_DIR_RENAMES: &[(&str, &str)] = &[
     ("shell", "person"),
 ];
 
-/// `coder/` became `kohai/` after `rc-dir-rename-v1` had shipped, so it is a
-/// pass of its own: a database that recorded v1 still has characters on `coder`.
-const RC_DIR_RENAMES_V2: &[(&str, &str)] = &[("coder", "kohai")];
-
-/// Each rename pass: its migration name and the moves it makes, in order.
-const RC_DIR_RENAME_PASSES: &[(&str, &[(&str, &str)])] = &[
-    (KernelDb::RC_DIR_RENAME_MIGRATION, RC_DIR_RENAMES),
-    (KernelDb::RC_DIR_RENAME_V2_MIGRATION, RC_DIR_RENAMES_V2),
-];
-
 impl KernelDb {
     pub(super) const RC_DIR_RENAME_MIGRATION: &'static str = "rc-dir-rename-v1";
-    pub(super) const RC_DIR_RENAME_V2_MIGRATION: &'static str = "rc-dir-rename-v2";
 
     /// Where a database is copied before `rc-dir-rename-v1` changes it:
     /// `kernel.db.pre-rc-dir-rename`.
@@ -330,23 +319,18 @@ impl KernelDb {
         if !Self::has_table(conn, "characters")? {
             return Ok(());
         }
-        let recorded = |name: &str| -> KernelDbResult<bool> {
-            if !Self::has_table(conn, "kernel_migrations")? {
-                return Ok(false);
+        if Self::has_table(conn, "kernel_migrations")? {
+            let done: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM kernel_migrations WHERE name = ?1)",
+                [Self::RC_DIR_RENAME_MIGRATION],
+                |r| r.get(0),
+            )?;
+            if done {
+                return Ok(());
             }
-            Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM kernel_migrations WHERE name = ?1)", [name], |r| r.get(0))?)
-        };
-        let mut pending: Vec<&str> = Vec::new();
-        for (name, renames) in RC_DIR_RENAME_PASSES {
-            if !recorded(name)? {
-                pending.extend(renames.iter().map(|(from, _)| *from));
-            }
-        }
-        if pending.is_empty() {
-            return Ok(());
         }
         let changes: bool = if Self::has_column(conn, "characters", "rc_dir")? {
-            let retired = pending.iter().map(|from| format!("'{from}'")).collect::<Vec<_>>().join(", ");
+            let retired = RC_DIR_RENAMES.iter().map(|(from, _)| format!("'{from}'")).collect::<Vec<_>>().join(", ");
             // Until the backfill has run, a row with no directory may get a
             // retired name from it in the same open.
             let backfill_pending = !Self::has_table(conn, "kernel_migrations")?
@@ -382,16 +366,9 @@ impl KernelDb {
     /// directory the backfill gave from an old type moves in the same open.
     /// The migration never refuses.
     pub(super) fn migrate_rc_dir_rename(conn: &Connection) -> KernelDbResult<()> {
-        for (name, renames) in RC_DIR_RENAME_PASSES {
-            Self::migrate_rc_dir_rename_pass(conn, name, renames)?;
-        }
-        Ok(())
-    }
-
-    fn migrate_rc_dir_rename_pass(conn: &Connection, migration: &str, renames: &[(&str, &str)]) -> KernelDbResult<()> {
         let done: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM kernel_migrations WHERE name = ?1)",
-            [migration],
+            [Self::RC_DIR_RENAME_MIGRATION],
             |r| r.get(0),
         )?;
         if done {
@@ -400,7 +377,7 @@ impl KernelDb {
         let tx = conn.unchecked_transaction()?;
         let recorded_at = now_millis();
         let mut moved = 0usize;
-        for (from, to) in renames {
+        for (from, to) in RC_DIR_RENAMES {
             let characters: Vec<(PrincipalId, String, bool)> = {
                 let mut stmt = tx.prepare("SELECT principal_id, name, root FROM characters WHERE rc_dir = ?1 ORDER BY name")?;
                 stmt.query_map([from], |r| Ok((read_principal_id(r, 0)?, r.get(1)?, r.get(2)?)))?
@@ -440,7 +417,7 @@ impl KernelDb {
                 moved += 1;
             }
         }
-        tx.execute("INSERT INTO kernel_migrations (name) VALUES (?1)", [migration])?;
+        tx.execute("INSERT INTO kernel_migrations (name) VALUES (?1)", [Self::RC_DIR_RENAME_MIGRATION])?;
         tx.commit()?;
         if moved > 0 {
             info!(moved, "moved the characters on retired rc directories");
