@@ -142,6 +142,17 @@ A rotation asked for inside a context's own running turn now defers its archive 
 - The server's `FlowBusStatusReceiver` resubscribe loop is uncapped, though
   unreachable in practice (`rpc.rs`; kaibo). The tui's own rehydrate reruns
   are capped at three in a row (`run/feeds.rs`).
+- **`land_rehydrate` serves two paths.** The reconnect path and the
+  rejected-delivery path share it, so a mirror that rejects one delivery with
+  no connection loss still posts "reconnected; ... turn liveness reset" and
+  `forget_turn_liveness` clears every context's running flag.
+- **A hot context whose hydrate always fails** is retried on every 5 s refresh
+  forever, re-posting "cannot watch X".
+- **`Feeds::stop` does not remove the id from `hydrating`**, so a context
+  released mid-round cannot be re-hydrated until that answer lands (self-heals
+  within 5 s).
+- **`StageModel::hydrate_error` is one slot**; a second failure overwrites the
+  first.
 - The stage and picker hard-code `BEATS_PER_BAR` (4) for bar.beat.
   `TrackInfo.beats_per_phrase` is phrase length, not beats per bar, so it
   cannot stand in; a real beats-per-bar needs the kernel to report it.
