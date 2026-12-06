@@ -283,6 +283,24 @@ fn rebuilt_failed(e: anyhow::Error) -> HydrateOutcome {
     HydrateOutcome::Rebuilt(Err(e))
 }
 
+/// Tell the player a hot context would not hydrate: on the status row when
+/// it is the one on screen, and on the stage when it is a track's score.
+/// Returns whether anything on screen changed.
+pub(super) fn note_hydrate_failure(app: &mut App, context_id: ContextId, error: &anyhow::Error) -> bool {
+    let mut changed = false;
+    if app.current == Some(context_id) {
+        app.note(format!("cannot watch {}: {error}", app.label_for(context_id)));
+        changed = true;
+    }
+    if app.track_infos.iter().any(|t| t.score_context_id == context_id) {
+        if let Some(stage) = app.overlay.stage_mut() {
+            stage.hydrate_failed(context_id, error.to_string());
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Drop every watched context that has left the hot set, and stop its feed.
 /// No kernel call, so a key path may run it.
 ///
@@ -1246,5 +1264,32 @@ pub(super) mod tests {
             "",
             "a sibling's submit must clear our idle compose buffer"
         );
+    }
+
+    /// A failed hydrate of the open stage's score context reaches the stage,
+    /// where the pane would otherwise say "hydrating" forever.
+    #[test]
+    fn a_failed_hydrate_of_the_stages_score_context_reaches_the_stage() {
+        let score = ContextId::new();
+        let mut app = App::new("amy");
+        app.track_infos = vec![kaijutsu_client::TrackInfo {
+            id: "jam".into(),
+            score_context_id: score,
+            playing: false,
+            playhead_tick: 0,
+            period_us: 500_000,
+            beats_per_phrase: 16,
+            beat_count: 0,
+            last_epoch_ns: 0,
+            clock_kind: "system".into(),
+            attached: vec![score],
+        }];
+        app.overlay = crate::app::Overlay::Stage(crate::stage::StageModel::new());
+
+        assert!(note_hydrate_failure(&mut app, score, &anyhow::anyhow!("boom")), "the stage needs a redraw");
+        assert!(app.overlay.stage().unwrap().hydrate_error_for(score).is_some_and(|e| e.contains("boom")));
+
+        let elsewhere = ContextId::new();
+        assert!(!note_hydrate_failure(&mut app, elsewhere, &anyhow::anyhow!("boom")), "not current, not a score");
     }
 }
