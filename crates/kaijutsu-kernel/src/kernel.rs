@@ -1690,7 +1690,7 @@ impl Kernel {
                 // Fetch errors report on the status line; hard errors stay reserved for session/infra failures.
                 if let Some(io) = io {
                     let (index, at) = io_cursor.ok_or_else(|| {
-                        format!("{}: lost during ':r'", crate::editor::NO_SUCH_SESSION)
+                        format!("{}: lost during ':r'", kaijutsu_types::editor::NO_SUCH_SESSION)
                     })?;
                     match self.fetch_editor_io(io, io_opener).await {
                         Ok(content) => {
