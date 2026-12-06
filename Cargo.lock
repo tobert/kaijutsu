@@ -6594,7 +6594,6 @@ dependencies = [
  "kaijutsu-diff",
  "kaijutsu-editor",
  "kaijutsu-hyoushigi",
- "kaijutsu-kernel",
  "kaijutsu-present",
  "kaijutsu-telemetry",
  "kaijutsu-types",
