@@ -188,18 +188,15 @@ fn to_llm(name: &str, e: CouncilError) -> LlmError {
     let detail = format!("council backend '{name}': {e}");
     match e {
         CouncilError::Request(_) => LlmError::InvalidRequest(detail),
-        CouncilError::Status { status: 400 | 404 | 413, .. } => LlmError::InvalidRequest(detail),
-        CouncilError::Status { status: 429, .. } => LlmError::RateLimited(detail),
-        CouncilError::Status { status: 402, .. } => LlmError::InsufficientBalance(detail),
+        CouncilError::Status { status, .. } => LlmError::from_http_status(status, detail),
         CouncilError::Timeout | CouncilError::Transport(_) => LlmError::NetworkError(detail),
         CouncilError::ContextFull { .. } => LlmError::ContextFull(format!(
             "{detail}; exclude blocks with `kj stage exclude`, then fork"
         )),
         CouncilError::Stream { .. }
         | CouncilError::Truncated(_)
-        | CouncilError::Decode { .. }
-        | CouncilError::Status { .. }
-        | CouncilError::SpecIdMismatch { .. } => LlmError::ApiError(detail),
+        => LlmError::ApiError(detail),
+        CouncilError::Decode { .. } | CouncilError::SpecIdMismatch { .. } => LlmError::Protocol(detail),
     }
 }
 
@@ -227,6 +224,7 @@ fn status_kind(status: u16) -> StreamErrorKind {
         401 | 403 => Auth,
         402 => Billing,
         408 | 504 => Timeout,
+        409 | 425 => ServerError,
         400..=499 => InvalidRequest,
         500..=599 => ServerError,
         other => Unknown(other.to_string()),
@@ -1147,6 +1145,23 @@ mod tests {
         for (error, kind) in cases {
             assert_eq!(error_kind(&error), kind, "{error}");
         }
+    }
+
+    /// A body the client cannot read, or a permanent 4xx, is not sent again;
+    /// the transient statuses are.
+    #[test]
+    fn to_llm_stops_permanent_failures_and_keeps_transient_ones() {
+        let status = |status: u16| CouncilError::Status { status, error: None, retry_after: None, body: String::new(), request_id: None };
+        for n in [401, 403, 404, 422] {
+            assert!(!matches!(to_llm("c", status(n)), LlmError::ApiError(_) | LlmError::RateLimited(_)), "{n}");
+        }
+        for n in [408, 409, 425, 500, 503] {
+            assert!(matches!(to_llm("c", status(n)), LlmError::ApiError(_)), "{n}");
+        }
+        let decode = CouncilError::Decode { what: "w", message: "m".into(), body: String::new() };
+        assert!(matches!(to_llm("c", decode), LlmError::Protocol(_)));
+        assert_eq!(error_kind(&status(425)), StreamErrorKind::ServerError);
+        assert_eq!(error_kind(&status(409)), StreamErrorKind::ServerError);
     }
 
     #[tokio::test]

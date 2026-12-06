@@ -166,13 +166,7 @@ async fn error_for_status(response: reqwest::Response) -> LlmResult<reqwest::Res
 }
 
 fn map_status(status: reqwest::StatusCode, detail: String) -> LlmError {
-    match status.as_u16() {
-        401 | 403 => LlmError::AuthError(detail),
-        429 => LlmError::RateLimited(detail),
-        400..=499 => LlmError::InvalidRequest(detail),
-        500..=599 => LlmError::ApiError(detail),
-        _ => LlmError::ApiError(format!("HTTP {}: {detail}", status.as_u16())),
-    }
+    LlmError::from_http_status(status.as_u16(), detail)
 }
 
 fn busy_status(kind: &StreamErrorKind) -> Option<u16> {
@@ -317,6 +311,19 @@ mod tests {
     use super::*;
     use crate::llm::{Provider, http_user_agent};
     use kaijutsu_council::test_server::{serve, sse};
+
+    #[test]
+    fn a_permanent_client_error_is_not_retried_and_a_transient_one_is() {
+        let code = |n: u16| reqwest::StatusCode::from_u16(n).unwrap();
+        for n in [404, 422] {
+            assert!(matches!(map_status(code(n), "x".into()), LlmError::InvalidRequest(_)), "{n}");
+        }
+        for n in [408, 409, 425, 503] {
+            assert!(matches!(map_status(code(n), "x".into()), LlmError::ApiError(_)), "{n}");
+        }
+        assert!(matches!(map_status(code(402), "x".into()), LlmError::InsufficientBalance(_)));
+        assert!(matches!(map_status(code(302), "x".into()), LlmError::Protocol(_)));
+    }
 
     /// A turn's request labels its context (`labels.kaijutsu_context`) and
     /// carries the context and turn headers; a one-shot request has neither;

@@ -70,13 +70,7 @@ pub fn open_error(status: reqwest::StatusCode, body: &str, bearer: &str) -> Open
         Some(StreamErrorKind::Overloaded | StreamErrorKind::ServerError) => LlmError::ApiError(detail),
         Some(StreamErrorKind::InvalidRequest) => LlmError::InvalidRequest(detail),
         Some(StreamErrorKind::RateLimited) => LlmError::RateLimited(detail),
-        _ => match status.as_u16() {
-            401 | 403 => LlmError::AuthError(detail),
-            402 => LlmError::InsufficientBalance(detail),
-            429 => LlmError::RateLimited(detail),
-            400..=499 => LlmError::InvalidRequest(detail),
-            _ => LlmError::ApiError(format!("HTTP {status}: {detail}")),
-        },
+        _ => LlmError::from_http_status(status.as_u16(), detail),
     };
     if status == reqwest::StatusCode::UNAUTHORIZED {
         OpenError::Unauthorized(llm)
@@ -346,6 +340,13 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
     /// bare `detail` keeps its text, and only a 401 asks for a refresh.
     #[test]
     fn open_errors_map_codes_and_detail() {
+        let status = |n: u16, body: &str| match open_error(reqwest::StatusCode::from_u16(n).unwrap(), body, "b") {
+            OpenError::Other(e) | OpenError::Unauthorized(e) => e,
+        };
+        assert!(matches!(status(404, "gone"), LlmError::InvalidRequest(_)));
+        assert!(matches!(status(425, "early"), LlmError::ApiError(_)));
+        assert!(matches!(status(408, "slow"), LlmError::ApiError(_)));
+        assert!(matches!(status(302, "moved"), LlmError::Protocol(_)));
         let spent = open_error(
             reqwest::StatusCode::TOO_MANY_REQUESTS,
             r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"limit"}}"#,
