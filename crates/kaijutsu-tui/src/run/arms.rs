@@ -378,6 +378,10 @@ pub(super) fn on_refresh_joined(
 /// A hot context's hydrate round answered.
 pub(super) fn on_hydrated(bridge: &KernelBridge, app: &mut App, feeds: &mut Feeds, frame: &mut Frame, context_id: ContextId, hydrated: HydrateOutcome) {
     feeds.hydrating.remove(&context_id);
+    // A hydrate that worked ends the stage's error whether or not it is adopted.
+    if let (HydrateOutcome::Fresh(Ok(_)), Some(stage)) = (&hydrated, app.overlay.stage_mut()) {
+        stage.hydrate_succeeded(context_id);
+    }
     match hydrated {
         // The hot set can move while a hydrate is in flight, and
         // a switch can have hydrated the same context first. A
@@ -388,9 +392,6 @@ pub(super) fn on_hydrated(bridge: &KernelBridge, app: &mut App, feeds: &mut Feed
                 && !app.views.contains_key(&context_id) =>
         {
             adopt(app, feeds, context_id, mirror, rx);
-            if let Some(stage) = app.overlay.stage_mut() {
-                stage.hydrate_succeeded(context_id);
-            }
             // The switch that waited for this round said so on
             // the status row; the transcript answers now. Only
             // that exact line comes down, so a notice posted
