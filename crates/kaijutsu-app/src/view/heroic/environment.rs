@@ -48,12 +48,11 @@ pub struct HeroicGlider {
     pub span: f32,
 }
 
-/// Marker for a sky star or constellation node.
+/// Marker for a sky star.
 #[derive(Component)]
 #[allow(dead_code)]
 pub struct HeroicStar {
     pub idx: usize,
-    pub is_constellation: bool,
 }
 
 /// Spawn the static and shader-driven environment under `root`.
@@ -242,7 +241,6 @@ pub fn spawn_environment(
         commands.spawn((
             HeroicStar {
                 idx: i,
-                is_constellation: false,
             },
             Mesh3d(star_mesh.clone()),
             MeshMaterial3d(star_mat.clone()),
