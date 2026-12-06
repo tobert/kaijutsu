@@ -897,7 +897,7 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
             retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         };
         let error = performer_rc_dir(&sheet(Some(""))).unwrap_err();
-        assert!(error.contains("kj character set blank --rc <dir>"), "{error}");
+        assert!(error.contains("kj character set 'blank' --rc '<dir>'"), "{error}");
         assert_eq!(performer_rc_dir(&sheet(Some("coder"))).unwrap(), "coder");
     }
 
@@ -919,10 +919,10 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
         let admission = admit(&d, ctx);
         let error = crate::rc::run(&d, test_invocation("create", &admission), &caller_with_context(ctx)).await.unwrap_err();
 
-        assert!(error.contains("dirless") && error.contains("kj character set dirless --rc <dir>"), "{error}");
+        assert!(error.contains("dirless") && error.contains("kj character set 'dirless' --rc '<dir>'"), "{error}");
         let errors: Vec<_> = d.block_store().block_snapshots(ctx).unwrap().into_iter()
             .filter(|b| b.kind == BlockKind::Error).map(|b| b.content).collect();
-        assert!(errors.iter().any(|e| e.contains("kj character set dirless --rc <dir>")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("kj character set 'dirless' --rc '<dir>'")), "{errors:?}");
         let run = find_run_for_context(&d, ctx, "create").unwrap();
         assert_eq!(run.outcome, Some(RcOutcome::Failed));
     }

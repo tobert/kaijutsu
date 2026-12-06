@@ -773,7 +773,6 @@ Findings from an Opus review of `8b346f61..HEAD` (Claude's own findings, the ref
 
 ## Orientation, quoting, and `kj context info`: what is left (2026-11-22)
 
-- **Quote the ids the kernel prints.** About two dozen command hints built in Rust strings (for example the next step a verb prints after an ask) still show an unquoted id; the rule is in `docs/writing.md`, "Commands in examples", and the rc text now follows it. A test could scan hint strings the way one now could scan the rc text.
 - **`kj help` is at its size limit.** `crates/kaijutsu-kernel/docs/help/kj.md` is 4,066 of 4,096 bytes, so its `<command>` placeholders are unquoted. Raising the budget, or moving the verb groups out, would let them be.
 - **`kj ledger list` has no reviewer filter,** so the arrival card says "Asks pending on this kernel", not "waiting on you". `kj ledger bumps --context` still resolves only live contexts.
 - **`kj context info` has no drift-queue count:** the router's `staged_len` is not per context. Its gate-judge line is tested only for the no-judge case.

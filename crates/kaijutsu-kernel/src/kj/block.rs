@@ -1252,7 +1252,7 @@ impl KjDispatcher {
                 return KjResult::Err(format!(
                     "kj block reproject: block '{id_str}' has no stored original for \
                      transform '{transform}' — nothing to reproject from \
-                     (`kj block original {id_str}` reports what it does have)"
+                     (`kj block original '{id_str}'` reports what it does have)"
                 ));
             }
         };

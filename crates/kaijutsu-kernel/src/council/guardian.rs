@@ -478,7 +478,7 @@ pub(crate) async fn load_policy(
         .and_then(|bytes| String::from_utf8(bytes).map_err(|e| format!("not valid UTF-8: {e}")))
         .and_then(|policy| checked_policy(&policy).map(str::to_owned))
         .map_err(|why| {
-            format!("the {noun} policy {path} could not be read ({why}); `kj config reset {POLICY_PATH}` restores the shipped one")
+            format!("the {noun} policy {path} could not be read ({why}); `kj config reset '{POLICY_PATH}'` restores the shipped one")
         })?;
     if let Some(name) = guardian_name
         && !name.is_empty()

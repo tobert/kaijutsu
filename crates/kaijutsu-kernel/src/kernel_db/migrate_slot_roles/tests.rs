@@ -344,7 +344,7 @@ fn a_context_left_with_no_model_is_reported_with_its_rotation() {
     assert_eq!(notes.iter().map(|n| n.context_id).collect::<Vec<_>>(), [Some(odd.context_id)], "{notes:?}");
     let note = &notes[0].note;
     assert!(note.contains("`judge`") && note.contains("`musician`"), "names the dropped roles: {note}");
-    assert!(note.contains("`kj context rotate odd-lane`"), "names the fix: {note}");
+    assert!(note.contains("`kj context rotate 'odd-lane'`"), "names the fix: {note}");
 }
 
 /// An old slot that breaks a `character_models` CHECK cannot become its

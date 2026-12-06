@@ -488,7 +488,7 @@ impl KjDispatcher {
         let mut data = data.expect("wait_report always carries data");
         data["ask"] = serde_json::json!({ "request_id": id, "description": ask.description });
         KjResult::Ok {
-            message: format!("{message}\nask for you: kj ledger show {id}, then kj ledger allow {id} or kj ledger deny {id}"),
+            message: format!("{message}\nask for you: kj ledger show '{id}', then kj ledger allow '{id}' or kj ledger deny '{id}'"),
             content_type, ephemeral, data: Some(data),
         }
     }
@@ -1097,7 +1097,7 @@ mod tests {
         assert_eq!(data["resolved_by"], "ledger");
         assert_eq!(data["ask"]["request_id"], request_id);
         assert_eq!(data["ask"]["description"], "shell_write: cargo check");
-        assert!(r.message().contains(&format!("kj ledger show {request_id}")), "{}", r.message());
+        assert!(r.message().contains(&format!("kj ledger show '{request_id}'")), "{}", r.message());
     }
 
     /// An ask the waiter cannot answer does not end its wait.

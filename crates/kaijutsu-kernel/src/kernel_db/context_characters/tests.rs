@@ -616,7 +616,7 @@ fn a_character_slot_of_another_role_refuses() {
         principal_id: who, role: "coder".into(), backend_id: w.deepseek, model: "ds-flash".into(),
         max_tokens: Some(10), temperature: None, top_p: None, effort: None, thinking_budget: None, thinking_style: None,
     }).unwrap_err().to_string();
-    assert!(error.contains("kj character model set old-shape <backend>/<model>"), "{error}");
+    assert!(error.contains("kj character model set 'old-shape' '<backend>/<model>'"), "{error}");
     // A retired `gate` slot refuses and points to guardian binding.
     let gate_err = w.db.set_character_slot(&CharacterSlotRow {
         principal_id: who, role: "gate".into(), backend_id: w.deepseek, model: "ds-flash".into(),
@@ -630,7 +630,7 @@ fn a_character_slot_of_another_role_refuses() {
     );
     let conv = w.ctx("conv", "coder", None, None);
     let error = w.db.write_context_character(conv.context_id, who, None, None).unwrap_err().to_string();
-    assert!(error.contains("`coder` slot") && error.contains("kj character slot unset old-shape coder"), "{error}");
+    assert!(error.contains("`coder` slot") && error.contains("kj character slot unset 'old-shape' 'coder'"), "{error}");
     assert!(w.roles(&conv).is_empty(), "a refused write leaves nothing");
 }
 

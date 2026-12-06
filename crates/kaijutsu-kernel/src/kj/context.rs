@@ -1167,7 +1167,7 @@ impl KjDispatcher {
                 )),
                 Ok(Some(row)) => row,
                 Ok(None) => return KjResult::Err(format!(
-                    "kj context create: no character named '{character}'; use `kj character list` or `kj character create <name>`"
+                    "kj context create: no character named '{character}'; use `kj character list` or `kj character create '<name>'`"
                 )),
                 Err(e) => return KjResult::Err(format!("kj context create: {e}")),
             };
@@ -1284,7 +1284,7 @@ impl KjDispatcher {
                      scripts at {}; the context would be committed inert \
                      (deny-by-default, no loadout) with no create lifecycle to bind one. \
                      Add a script there, point the character at another directory with \
-                     `kj character set {character} --rc <dir>`, or run `kaijutsu-server rc \
+                     `kj character set '{character}' --rc '<dir>'`, or run `kaijutsu-server rc \
                      reseed` to restore the shipped bucket.",
                     kaijutsu_types::paths::rc_dir(&rc_dir, crate::rc::VERB_CREATE),
                 ));
@@ -2229,7 +2229,7 @@ impl KjDispatcher {
         if verb == "conclude" && target_is_root {
             return refuse(format!(
                 "{name} is a root console. Conclusion has no undo, and a concluded context \
-                 refuses drifts. To start its history fresh, run kj context rotate {name}"
+                 refuses drifts. To start its history fresh, run kj context rotate '{name}'"
             ));
         }
         if verb != "promote" {
@@ -2383,7 +2383,7 @@ impl KjDispatcher {
             command: "kj context demote".to_string(),
             target: ctx_ref.to_string(),
             message: format!(
-                "kj context demote {ctx_ref} archives it, because it is already demoted; re-run with --confirm"
+                "kj context demote '{ctx_ref}' archives it, because it is already demoted; re-run with --confirm"
             ),
         };
         let archiving = match self.kernel_db().lock().get_context(target_id) {
@@ -2838,8 +2838,8 @@ pub(super) fn describe_cost(cost: &crate::pricing::ContextCost) -> String {
     match (cost.priced_calls, cost.unpriced_calls) {
         (_, 0) => format!("{amount} ({})", priced(cost.priced_calls)),
         (0, n) => format!(
-            "unknown ({}: `kj price set <backend>/<model> --input <$/M> --output <$/M>`, \
-             or `kj price set-tool <backend> <tool> --per-call <$>`)",
+            "unknown ({}: `kj price set '<backend>/<model>' --input '<$/M>' --output '<$/M>'`, \
+             or `kj price set-tool '<backend>' '<tool>' --per-call '<$>'`)",
             unpriced(n)
         ),
         (_, n) => format!("at least {amount} ({}, {}: `kj price list`)", priced(cost.priced_calls), unpriced(n)),
@@ -4458,7 +4458,7 @@ pub(crate) mod tests {
 
         let result = d.dispatch(&[s("context"), s("create"), s("dirless"), s("--name"), s("x")], &c).await;
         assert!(!result.is_ok(), "expected error, got: {}", result.message());
-        assert!(result.message().contains("kj character set dirless --rc <dir>"), "{}", result.message());
+        assert!(result.message().contains("kj character set 'dirless' --rc '<dir>'"), "{}", result.message());
         assert!(
             !d.kernel_db().lock().list_active_contexts().unwrap().iter().any(|r| r.label.as_deref() == Some("x")),
             "a refused create must not leave a row"
@@ -5532,7 +5532,7 @@ pub(crate) mod tests {
                 assert!(matches!(refused, KjResult::Err(_)), "demote must not archive root console {target}: {refused:?}");
                 assert!(
                     refused.message().contains(&format!("{target} is a root console"))
-                        && refused.message().contains(&format!("kj context rotate {target}")),
+                        && refused.message().contains(&format!("kj context rotate '{target}'")),
                     "the refusal is archive's: {}", refused.message()
                 );
                 assert!(!placement_row(&f, id).is_archived(), "{target} stays live");
@@ -6056,7 +6056,7 @@ pub(crate) mod tests {
         crate::kj::test_helpers::give_character(&d, &c);
         let warns = |message: &str, ctx: ContextId| message.contains(&format!(
             "\nwarning: context {short} has cwd /, which is almost always a mistake; \
-             set its work tree with `kj context set {short} --cwd DIR`", short = ctx.short()));
+             set its work tree with `kj context set '{short}' --cwd DIR`", short = ctx.short()));
 
         let result = d.dispatch(&[s("context"), s("set"), s("."), s("--cwd"), s("/")], &c).await;
         assert!(result.is_ok() && warns(result.message(), parent), "set --cwd /: {}", result.message());
@@ -6723,8 +6723,8 @@ pub(crate) mod tests {
         match result {
             KjResult::Ok { data: Some(v), .. } => {
                 let line = v["model_absent"].as_str().expect("a reason");
-                assert!(line.contains("has no model: ") && line.contains("`kj character model set model-"), "{line}");
-                assert!(line.contains("<backend>/<model>`, then `kj context rotate`"), "{line}");
+                assert!(line.contains("has no model: ") && line.contains("`kj character model set 'model-"), "{line}");
+                assert!(line.contains("'<backend>/<model>'`, then `kj context rotate`"), "{line}");
             }
             other => panic!("expected Ok with data, got {other:?}"),
         }
@@ -6751,14 +6751,14 @@ pub(crate) mod tests {
         let KjResult::Ok { data: Some(v), .. } = &result else { panic!("{result:?}") };
         let line = v["model_absent"].as_str().expect("a reason");
         assert!(line.contains("early-ctx") && line.contains("made before"), "{line}");
-        assert!(line.contains("`kj context rotate early-ctx`"), "{line}");
+        assert!(line.contains("`kj context rotate 'early-ctx'`"), "{line}");
         assert!(!line.contains("kj character model set"), "the character has a model: {line}");
 
         let fork = d.dispatch(&[s("fork"), s("--compact"), s("--name"), s("child")], &caller_with_context(early)).await;
         assert!(!fork.is_ok(), "{}", fork.message());
         let msg = fork.message();
         assert!(msg.contains("cannot distill") && msg.contains("made before"), "{msg}");
-        assert!(msg.contains("`kj context rotate early-ctx`") && !msg.contains("kj character model set"), "{msg}");
+        assert!(msg.contains("`kj context rotate 'early-ctx'`") && !msg.contains("kj character model set"), "{msg}");
     }
 
     /// A `distill` slot on a council server without `max_tokens` refuses
@@ -6792,7 +6792,7 @@ pub(crate) mod tests {
         assert!(!fork.is_ok(), "{}", fork.message());
         let msg = fork.message();
         assert!(msg.contains("cannot distill") && msg.contains("has no max_tokens"), "{msg}");
-        assert!(msg.contains(&format!("`kj character slot set {name} distill nagaya/gemma --max-tokens <n>`")), "{msg}");
+        assert!(msg.contains(&format!("`kj character slot set '{name}' 'distill' 'nagaya/gemma' --max-tokens '<n>'`")), "{msg}");
     }
     /// The flip side: once `LlmRegistry::context_window_for` resolves a real
     /// window (mirroring how it's populated from the backend model metadata in
@@ -7055,7 +7055,7 @@ pub(crate) mod tests {
         assert!(create.is_ok(), "create failed: {}", create.message());
         assert!(
             create.message().contains(
-                "has no model: kohai-tester has no model; `kj character model set kohai-tester <backend>/<model>`, then `kj context rotate`"
+                "has no model: kohai-tester has no model; `kj character model set 'kohai-tester' '<backend>/<model>'`, then `kj context rotate`"
             ),
             "{}", create.message()
         );

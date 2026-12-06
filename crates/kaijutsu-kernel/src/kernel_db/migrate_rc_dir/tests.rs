@@ -122,7 +122,7 @@ fn the_backfill_gives_each_character_the_directory_its_sheet_or_live_contexts_na
     assert_eq!(unset.len(), 1, "{unset:?}");
     assert_eq!(unset[0].0, None);
     assert_eq!(r.report_principals("rc_dir_unset"), vec![Some(ghost)], "the note names the character");
-    assert!(unset[0].1.contains("ghost") && unset[0].1.contains("kj character set ghost --rc <dir>"), "{}", unset[0].1);
+    assert!(unset[0].1.contains("ghost") && unset[0].1.contains("kj character set 'ghost' --rc '<dir>'"), "{}", unset[0].1);
 
     // Recorded once: a second open changes nothing, even for a character
     // made with no directory since.
@@ -184,7 +184,7 @@ fn several_live_consoles_leave_the_pointer_unset_and_name_them() {
     let notes = r.notes("console_ambiguous");
     let named: Vec<Option<ContextId>> = notes.iter().map(|(c, _)| *c).collect();
     assert_eq!(named, vec![Some(one.context_id), Some(two.context_id)]);
-    assert!(notes[0].1.contains("console-2") && notes[0].1.contains("kj character set amy --console"), "{}", notes[0].1);
+    assert!(notes[0].1.contains("console-2") && notes[0].1.contains("kj character set 'amy' --console"), "{}", notes[0].1);
 }
 
 /// A console pointer that is already set is kept, even on an archived
@@ -274,7 +274,7 @@ fn a_judge_only_character_is_told_why_it_has_no_vote() {
     let unset = r.notes("rc_dir_unset");
     assert_eq!(unset.len(), 1, "{unset:?}");
     assert!(unset[0].1.contains("judge") && !unset[0].1.contains("no live context"), "{}", unset[0].1);
-    assert!(unset[0].1.contains("kj character set judge-only --rc <dir>"), "{}", unset[0].1);
+    assert!(unset[0].1.contains("kj character set 'judge-only' --rc '<dir>'"), "{}", unset[0].1);
 }
 
 /// An empty `rc_dir` is unset: the backfill fills it.
@@ -483,7 +483,7 @@ fn only_roots_move_to_person() {
     let note = |name: &str| notes.iter().map(|(_, n)| n).find(|n| n.starts_with(name)).unwrap_or_else(|| panic!("{name}: {notes:?}"));
     let left = note("shell-player");
     assert!(left.contains("no rc directory") && left.contains("'shell'") && !left.contains("moved from"), "{left}");
-    assert!(left.contains("kj character set shell-player --rc <dir>") && left.contains("refuses"), "{left}");
+    assert!(left.contains("kj character set 'shell-player' --rc '<dir>'") && left.contains("refuses"), "{left}");
     // The whole consequence: no lifecycle of a context it already performs
     // runs, archive included.
     assert!(left.contains("kj context archive") && left.contains("no rc lifecycle"), "{left}");

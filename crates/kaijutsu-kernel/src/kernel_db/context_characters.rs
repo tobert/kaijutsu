@@ -414,14 +414,14 @@ impl KernelDb {
         if let Some(stray) = slots.iter().find(|slot| !CHARACTER_SLOT_ROLES.contains(&slot.role.as_str())) {
             return Err(KernelDbError::Validation(format!(
                 "character {who} holds a `{}` slot, and a character's slots are `distill`, `image`, `audio`, and `video`; \
-                 `kj character slot unset {who} {}` removes it",
+                 `kj character slot unset '{who}' '{}'` removes it",
                 stray.role, stray.role
             )));
         }
         if let Some(role) = model_role {
             let Some(slot) = slots.iter().find(|slot| slot.role == role) else {
                 return Err(KernelDbError::Validation(format!(
-                    "character {who} has no `{role}` slot; `kj character slot set {who} {role} <backend>/<model>`"
+                    "character {who} has no `{role}` slot; `kj character slot set '{who}' '{role}' '<backend>/<model>'`"
                 )));
             };
             let subject = format!("slot {role} of character {who}");
@@ -487,7 +487,7 @@ impl KernelDb {
             let fix = if subject.starts_with("slot") {
                 format!("`kj character slot set` names a chat backend for the `{role}` slot")
             } else {
-                "`kj character model set <character> <backend>/<model>` names a chat model".to_string()
+                "`kj character model set '<character>' '<backend>/<model>'` names a chat model".to_string()
             };
             return Err(KernelDbError::Validation(format!(
                 "{subject} runs model {model} on backend {}, whose kind {} answers gate decisions and runs no chat \
@@ -645,7 +645,7 @@ impl KernelDb {
         self.context_character(context_id)?.ok_or_else(|| {
             KernelDbError::Validation(format!(
                 "context {} has no performer, so it runs no turns; a context gets one from \
-                 `kj context create <character>`, or by forking one that has it",
+                 `kj context create '<character>'`, or by forking one that has it",
                 self.context_name(context_id)
             ))
         })
@@ -785,7 +785,7 @@ impl KernelDb {
                 let names = many.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>();
                 Err(KernelDbError::Corrupt(format!(
                     "context {} is named as the console of {}, and a context is the console of one character; \
-                     `kj character set <name> --no-console` clears all but one",
+                     `kj character set '<name>' --no-console` clears all but one",
                     self.context_name(context),
                     names.join(" and ")
                 )))

@@ -149,7 +149,7 @@ impl KjDispatcher {
 /// `3  /work/repo/AGENTS.md  2 changes, last 4m ago` or `... no changes`.
 fn line(row: &WatchRow) -> String {
     if row.stopped_at.is_some() {
-        return format!("{}  {}  stopped; `kj watch add {}` starts it again", row.watch_id, row.target, row.target);
+        return format!("{}  {}  stopped; `kj watch add '{}'` starts it again", row.watch_id, row.target, row.target);
     }
     let status = match (row.changes, row.last_change_at) {
         (0, _) | (_, None) => "no changes".to_string(),

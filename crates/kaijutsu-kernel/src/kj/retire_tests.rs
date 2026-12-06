@@ -99,7 +99,7 @@ async fn an_mcp_session_does_not_retire_the_performer_of_a_persons_console() {
     let result = h.d.dispatch(&retire("ret-banto"), &caller(h.session, h.mcp)).await;
     let KjResult::Err(message) = result else { panic!("expected a refusal, got {result:?}") };
     assert!(message.contains("console") && message.contains("ret-amy"), "{message}");
-    assert!(message.contains("kj character set ret-amy --console <ctx>") && message.contains("--no-console"), "{message}");
+    assert!(message.contains("kj character set 'ret-amy' --console '<ctx>'") && message.contains("--no-console"), "{message}");
     assert!(message.contains("archive"), "{message}");
     assert!(!retired(&h, h.banto));
     assert!(live(&h, h.console));

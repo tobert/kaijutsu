@@ -10345,7 +10345,7 @@ mod tests {
             .await
             .expect_err("a broken gate.toml refuses even a read");
         let text = err.to_string();
-        assert!(text.contains("gate.toml") && text.contains("kj config reset gate.toml"), "{text}");
+        assert!(text.contains("gate.toml") && text.contains("kj config reset 'gate.toml'"), "{text}");
         assert!(text.contains("nope"), "the message names the bad key: {text}");
     }
 
