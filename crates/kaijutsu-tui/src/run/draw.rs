@@ -239,7 +239,7 @@ mod tests {
             id: "t1".to_string(),
             score_context_id: ContextId::new(),
             playing: true,
-            bpm: 120,
+            bpm: Some(120),
             bar: 1,
             beat: 1,
         }];

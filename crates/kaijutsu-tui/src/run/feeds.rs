@@ -51,7 +51,14 @@ pub(super) struct Feeds {
     /// round's snapshot may predate what was lost. [`rerun_if_stale`] starts
     /// the next round when the running one lands.
     pub(super) stale: std::collections::HashSet<ContextId>,
+    /// Consecutive reruns [`rerun_if_stale`] has started per context. A
+    /// context that overflows its mirror during every round would otherwise
+    /// rerun on every landing and never settle.
+    reruns: std::collections::HashMap<ContextId, u8>,
 }
+
+/// Reruns in a row before the view gives up and says it may be stale.
+const MAX_RERUNS: u8 = 3;
 
 impl Feeds {
     pub(super) fn new(tx: mpsc::Sender<TaggedFeed>, hydrated_tx: mpsc::Sender<Hydrated>, actor: ActorHandle) -> Self {
@@ -61,6 +68,7 @@ impl Feeds {
             hydrated_tx,
             hydrating: std::collections::HashSet::new(),
             stale: std::collections::HashSet::new(),
+            reruns: std::collections::HashMap::new(),
             actor,
         }
     }
@@ -92,6 +100,7 @@ impl Feeds {
     /// inside `event_loop` without awaiting anything.
     fn stop(&mut self, context_id: ContextId) {
         self.stale.remove(&context_id);
+        self.reruns.remove(&context_id);
         if let Some(task) = self.tasks.remove(&context_id) {
             task.abort();
         }
@@ -274,6 +283,24 @@ fn rebuilt_failed(e: anyhow::Error) -> HydrateOutcome {
     HydrateOutcome::Rebuilt(Err(e))
 }
 
+/// Tell the player a hot context would not hydrate: on the status row when
+/// it is the one on screen, and on the stage when it is a track's score.
+/// Returns whether anything on screen changed.
+pub(super) fn note_hydrate_failure(app: &mut App, context_id: ContextId, error: &anyhow::Error) -> bool {
+    let mut changed = false;
+    if app.current == Some(context_id) {
+        app.note(format!("cannot watch {}: {error}", app.label_for(context_id)));
+        changed = true;
+    }
+    if app.track_infos.iter().any(|t| t.score_context_id == context_id) {
+        if let Some(stage) = app.overlay.stage_mut() {
+            stage.hydrate_failed(context_id, error.to_string());
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Drop every watched context that has left the hot set, and stop its feed.
 /// No kernel call, so a key path may run it.
 ///
@@ -334,6 +361,19 @@ pub(super) fn rerun_if_stale(bridge: &KernelBridge, app: &mut App, context_id: C
     if !feeds.stale.remove(&context_id) {
         return;
     }
+    if !app.views.contains_key(&context_id) {
+        return;
+    }
+    let reruns = feeds.reruns.entry(context_id).or_insert(0);
+    if *reruns >= MAX_RERUNS {
+        feeds.reruns.remove(&context_id);
+        app.note(format!(
+            "{} keeps changing faster than it can refresh; the view may be stale. Ctrl+A <digit> reattaches",
+            app.label_for(context_id)
+        ));
+        return;
+    }
+    *reruns += 1;
     if let Some(view) = app.views.get_mut(&context_id) {
         view.mirror.begin_rehydrate();
         start_rehydrate(bridge, context_id, feeds);
@@ -474,7 +514,12 @@ pub(super) fn land_rehydrate(
             // Reset turn liveness on reconnect because the stream carrying
             // TurnCompleted/TurnFailed was broken.
             app.forget_turn_liveness();
-            app.note("reconnected; context rehydrated; turn liveness reset");
+            // A rerun is owed: the recovery is not over, and
+            // `rerun_if_stale` speaks for it.
+            if !feeds.stale.contains(&context_id) {
+                feeds.reruns.remove(&context_id);
+                app.note("reconnected; context rehydrated; turn liveness reset");
+            }
         }
         Err(e) => abandon_rehydrate(app, feeds, context_id, e),
     }
@@ -804,6 +849,49 @@ pub(super) mod tests {
         assert!(feeds.hydrating.contains(&id), "a second round must be in flight");
         assert!(!feeds.stale.contains(&id));
         assert!(!app.views[&id].mirror.is_hydrated(), "the mirror buffers again until the second snapshot");
+    }
+
+    /// A context that overflows during every round must settle: after
+    /// `MAX_RERUNS` reruns the view says it may be stale and stops, and only
+    /// the round that ends a recovery posts "reconnected".
+    #[test]
+    fn a_rehydrate_that_always_overflows_stops_after_a_few_reruns() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().expect("build a runtime");
+        let _entered = runtime.enter();
+        let id = ContextId::new();
+        let a = text_block(id, 1, "a");
+        let mut app = App::new("amy");
+        let mut mirror = ContextMirror::new(id);
+        mirror.apply_snapshot(vec![a.clone()], 5).unwrap();
+        app.views.insert(id, ContextView::new(mirror));
+        let (mut feeds, _hydrated) = feeds_for_test();
+        let bridge = KernelBridge::never_answers_for_test();
+        apply_feed(&bridge, &mut app, id, FeedEvent::Resubscribed, &mut feeds);
+
+        let mut reruns = 0;
+        loop {
+            feeds.stale.insert(id);
+            feeds.hydrating.remove(&id);
+            assert!(land_rehydrate(&mut app, &mut feeds, id, vec![a.clone()], 7));
+            assert!(
+                app.notice().is_none_or(|n| !n.starts_with("reconnected")),
+                "a round that owes a rerun is not yet a reconnect"
+            );
+            rerun_if_stale(&bridge, &mut app, id, &mut feeds);
+            if !feeds.hydrating.contains(&id) {
+                break;
+            }
+            reruns += 1;
+            assert!(reruns <= MAX_RERUNS, "the reruns must be bounded");
+        }
+        assert_eq!(reruns, MAX_RERUNS);
+        let notice = app.notice().expect("the player is told");
+        assert!(notice.contains("may be stale") && notice.contains("Ctrl+A"), "{notice}");
+
+        // A later clean landing is a fresh recovery with a fresh budget.
+        feeds.hydrating.remove(&id);
+        assert!(land_rehydrate(&mut app, &mut feeds, id, vec![a.clone()], 8));
+        assert!(app.notice().unwrap().starts_with("reconnected"));
     }
 
     /// A round with no overflow behind it leaves nothing owing.
@@ -1176,5 +1264,32 @@ pub(super) mod tests {
             "",
             "a sibling's submit must clear our idle compose buffer"
         );
+    }
+
+    /// A failed hydrate of the open stage's score context reaches the stage,
+    /// where the pane would otherwise say "hydrating" forever.
+    #[test]
+    fn a_failed_hydrate_of_the_stages_score_context_reaches_the_stage() {
+        let score = ContextId::new();
+        let mut app = App::new("amy");
+        app.track_infos = vec![kaijutsu_client::TrackInfo {
+            id: "jam".into(),
+            score_context_id: score,
+            playing: false,
+            playhead_tick: 0,
+            period_us: 500_000,
+            beats_per_phrase: 16,
+            beat_count: 0,
+            last_epoch_ns: 0,
+            clock_kind: "system".into(),
+            attached: vec![score],
+        }];
+        app.overlay = crate::app::Overlay::Stage(crate::stage::StageModel::new());
+
+        assert!(note_hydrate_failure(&mut app, score, &anyhow::anyhow!("boom")), "the stage needs a redraw");
+        assert!(app.overlay.stage().unwrap().hydrate_error_for(score).is_some_and(|e| e.contains("boom")));
+
+        let elsewhere = ContextId::new();
+        assert!(!note_hydrate_failure(&mut app, elsewhere, &anyhow::anyhow!("boom")), "not current, not a score");
     }
 }
