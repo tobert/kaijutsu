@@ -438,6 +438,16 @@ pub struct ApiErrorBody {
     pub message: String,
     #[serde(rename = "type", default)]
     pub kind: Option<String>,
+    /// A string on OpenAI; some servers send a number, which reads as absent.
+    #[serde(default, deserialize_with = "string_or_none")]
+    pub code: Option<String>,
+}
+
+fn string_or_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
