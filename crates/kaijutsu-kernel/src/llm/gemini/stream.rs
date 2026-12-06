@@ -21,6 +21,9 @@ enum OpenBlock {
 pub struct StateMachine {
     open: Option<OpenBlock>,
     pending_thinking_signature: Option<String>,
+    /// A signature an empty text part sent after its text, emitted once the
+    /// text (and the citations that arrive with it) closes.
+    trailing_text_signature: Option<String>,
     usage: UsageMetadata,
     finish_reason: Option<String>,
     finish_message: Option<String>,
@@ -67,6 +70,10 @@ impl StateMachine {
             }
             Some(OpenBlock::Text) => {
                 out.push(StreamEvent::TextEnd);
+                if let Some(signature) = self.trailing_text_signature.take() {
+                    out.push(StreamEvent::ThinkingStart);
+                    out.push(StreamEvent::ThinkingEnd { signature: Some(signature) });
+                }
             }
             None => {}
         }
@@ -285,10 +292,15 @@ impl StateMachine {
                     if !text.is_empty() {
                         self.ensure_text(out);
                         out.push(StreamEvent::TextDelta(text));
-                    } else if let Some(s) = sig
-                        && self.open == Some(OpenBlock::Thinking)
-                    {
-                        self.pending_thinking_signature = Some(s);
+                    } else if let Some(s) = sig {
+                        match self.open {
+                            Some(OpenBlock::Thinking) => self.pending_thinking_signature = Some(s),
+                            Some(OpenBlock::Text) => self.trailing_text_signature = Some(s),
+                            None => {
+                                out.push(StreamEvent::ThinkingStart);
+                                out.push(StreamEvent::ThinkingEnd { signature: Some(s) });
+                            }
+                        }
                     }
                 }
             }
@@ -453,6 +465,30 @@ mod tests {
             r#"{"candidates":[{"content":{"role":"model","parts":[{"executableCode":{"language":"PYTHON","code":"print(1)"}}]}}]}"#,
         ));
         assert!(matches!(events.last(), Some(StreamEvent::Error(e)) if e.message.contains("executableCode")), "{events:?}");
+    }
+
+    /// After its text, Gemini ends a reply with an empty text part carrying a
+    /// `thoughtSignature`. It is kept, after the text and its citations, as an
+    /// empty signed block the next request sends back.
+    ///
+    /// Falsified by the signature dropped, or the block ahead of the text end.
+    #[test]
+    fn a_trailing_empty_signed_text_part_is_kept_after_the_text() {
+        let mut sm = StateMachine::new();
+        let mut events = Vec::new();
+        events.extend(sm.step(chunk_event(
+            r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"Hello."}]}}]}"#,
+        )));
+        events.extend(sm.step(chunk_event(
+            r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"","thoughtSignature":"tSig"}]},"finishReason":"STOP"}]}"#,
+        )));
+        events.extend(sm.finish());
+        assert!(matches!(events[0], StreamEvent::TextStart), "{events:?}");
+        assert!(matches!(&events[1], StreamEvent::TextDelta(t) if t == "Hello."), "{events:?}");
+        assert!(matches!(events[2], StreamEvent::TextEnd), "{events:?}");
+        assert!(matches!(events[3], StreamEvent::ThinkingStart), "{events:?}");
+        assert!(matches!(&events[4], StreamEvent::ThinkingEnd { signature: Some(s) } if s == "gemini:tSig"), "{events:?}");
+        assert!(matches!(events[5], StreamEvent::Done { .. }), "{events:?}");
     }
 
     #[test]

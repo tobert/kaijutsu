@@ -48,6 +48,7 @@ pub fn build_request(
     // (docs/hosted-tools.md); nothing below sees a hosted block.
     let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, "openai");
     let (opts, messages) = lowered.as_ref().map_or((opts, messages), |(opts, messages)| (opts, messages.as_slice()));
+    crate::llm::hosted::refuse_unlowered(messages, "openai")?;
     let hosted_openai = dialect == Dialect::HostedOpenAi;
     let mut wire: Vec<RequestMessage> = Vec::with_capacity(messages.len() + 1);
 
@@ -386,7 +387,7 @@ fn translate_assistant(msg: &Message, out: &mut Vec<RequestMessage>, dialect: Di
                     // Tool results never appear in an assistant turn.
                     ContentBlock::ToolResult { .. } => {}
                     ContentBlock::Media { .. } => {}
-                    ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => unreachable!("build_request lowers hosted content first"),
+                    ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => {} // refused up front by `build_request`
                 }
             }
             // Real reasoning rides verbatim, except to hosted OpenAI, which
@@ -463,6 +464,26 @@ mod tests {
     ) -> ChatRequest {
         let dialect = if reasoning_required { Dialect::DeepSeek } else { Dialect::Generic };
         super::build_request(opts, messages, streaming, dialect, "test").unwrap()
+    }
+
+    /// A hosted block the lowering leaves in place (one in a user message, or
+    /// one this dialect claims) is refused, not dropped and not a panic.
+    ///
+    /// Falsified by a panic, or `Ok` with the block gone from the wire.
+    #[test]
+    fn a_hosted_block_the_lowering_leaves_is_refused() {
+        use crate::llm::ProviderRaw;
+        let hosted = |dialect: &str| ContentBlock::HostedCall {
+            id: "h1".into(),
+            name: "web_search".into(),
+            input: serde_json::json!({}),
+            raw: ProviderRaw { dialect: dialect.into(), block: serde_json::json!({}) },
+        };
+        let blocks = |role, block| Message { role, content: MessageContent::Blocks(vec![block]), turn_scoped: false };
+        for message in [blocks(Role::User, hosted("anthropic")), blocks(Role::Assistant, hosted("openai"))] {
+            let refused = super::build_request(&opts(), &[Message::user("x"), message], false, Dialect::Generic, "test");
+            assert!(matches!(&refused, Err(crate::LlmError::InvalidRequest(why)) if why.contains("hosted")), "{:?}", refused.err());
+        }
     }
 
     /// Hosted OpenAI takes a turn's context as `prompt_cache_key`; other

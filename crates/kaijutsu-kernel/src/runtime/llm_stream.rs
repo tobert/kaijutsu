@@ -2257,6 +2257,7 @@ async fn run_llm_stream(
     // Hosted calls this turn made, by provider id, for their results: a
     // reply paused inside the provider's loop gets its result in the next.
     let mut hosted_calls: std::collections::HashMap<String, kaijutsu_types::BlockId> = std::collections::HashMap::new();
+    let mut hosted_answered: std::collections::HashSet<String> = std::collections::HashSet::new();
     // A paused reply, last in `messages` while its continuation streams; the
     // continuation joins it, so the turn holds one reply as hydration does.
     let mut paused_reply: Vec<ContentBlock> = Vec::new();
@@ -2704,6 +2705,7 @@ async fn run_llm_stream(
                         status, None, Some(TypesToolKind::Hosted), Some(actor_principal), Some(call_id.clone()))?;
                     documents.set_provider_payload(context_id, &result, Some(provider_payload(&raw)))?;
                     documents.set_status(context_id, &call, Status::Done)?;
+                    hosted_answered.insert(call_id.clone());
                     turn_lease.track_block(result);
                     last_block_id = result;
                     assistant_content.push(ContentBlock::HostedResult { call_id, name, content, is_error, raw });
@@ -2980,6 +2982,16 @@ async fn run_llm_stream(
                 }
                 tracing::warn!(%context_id, limit = MAX_PAUSE_CONTINUATIONS,
                     "the provider paused its reply again after the resume limit; the turn ends with it paused");
+            }
+            // The turn ends paused: the provider ran each call still open,
+            // and only its result never arrived. Left `Running`, settling
+            // the turn would mark it `Error`.
+            if paused {
+                for (id, call) in &hosted_calls {
+                    if !hosted_answered.contains(id) {
+                        documents.set_status(context_id, call, Status::Done)?;
+                    }
+                }
             }
             // The rotation signoff is one inference and no more: a reply in
             // words ends the turn here, whatever it said. No notice asks for a
