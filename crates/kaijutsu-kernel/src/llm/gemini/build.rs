@@ -219,6 +219,11 @@ fn build_assistant_block(
     match block {
         ContentBlock::Reasoning { text, signature } => {
             let sig = own_signature(signature.as_deref())?;
+            // An empty one is the signature Gemini sent after its text, on an
+            // empty text part that was not a thought.
+            if text.is_empty() {
+                return Some(Part { text: Some(String::new()), thought_signature: Some(sig), ..Default::default() });
+            }
             Some(Part::thought(text, Some(sig)))
         }
         ContentBlock::Text { text } | ContentBlock::CitedText { text, .. } if text.is_empty() => None,
@@ -344,6 +349,26 @@ mod tests {
         assert_eq!(resp.name, "read_file");
         assert_eq!(resp.id.as_deref(), Some("call_1"));
         assert_eq!(resp.response, json!({"result": "[package]"}));
+    }
+
+    /// An empty signed block after text is Gemini's trailing signature: it
+    /// goes back as an empty text part carrying it, not as a thought.
+    ///
+    /// Falsified by the signature dropped, or the part marked `thought`.
+    #[test]
+    fn a_trailing_signature_replays_as_an_empty_signed_text_part() {
+        let opts = BuildOpts::new("gemini-3-flash", 2048);
+        let messages = vec![
+            Message::user("hi"),
+            Message::assistant_reply(vec![
+                ContentBlock::Text { text: "Hello.".into() },
+                ContentBlock::Reasoning { text: String::new(), signature: Some("gemini:tSig".into()) },
+            ]).unwrap(),
+        ];
+        let req = build_request(&opts, &messages).unwrap();
+        let parts = &req.contents[1].parts;
+        let wire = serde_json::to_value(parts).unwrap();
+        assert_eq!(wire, json!([{ "text": "Hello." }, { "text": "", "thoughtSignature": "tSig" }]), "{wire}");
     }
 
     #[test]
