@@ -514,7 +514,9 @@ impl KjDispatcher {
         *self.weak_self.write() = Some(Arc::downgrade(self));
         // A turn that ends without settling its deferred rotation reports it
         // here; this is the kernel-owned task that abandons it.
-        if let (Some(mut unsettled), Ok(_)) = (self.kernel().turns().take_unsettled_rotations(), tokio::runtime::Handle::try_current()) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            tracing::warn!("no tokio runtime at set_self_arc: an unsettled rotation waits for the next rotation or restart");
+        } else if let Some(mut unsettled) = self.kernel().turns().take_unsettled_rotations() {
             let dispatcher = Arc::downgrade(self);
             tokio::spawn(async move {
                 while let Some(rotation) = unsettled.recv().await {

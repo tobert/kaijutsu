@@ -516,10 +516,6 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
 ## Server-side tools & Alibaba backend (2026-11-06)
 
 - **Hosted tools.** Provider-run tools (Alibaba web search, Anthropic server tool use) are in progress: `docs/hosted-tools.md`.
-- **Hosted-tool review leftovers (kaibo, 2026-12-02).** (a) A hosted result for an earlier turn's still-open call is accepted (`open_hosted_call`); one whose call is answered or absent still fails the live turn but is dropped with a warning by hydration (`runtime/llm_stream.rs` hosted result arm vs `llm/hydrate.rs`), so align them. (b) `lower_messages` rewrites only assistant messages, so a hosted block elsewhere reaches a builder that panics (`openai/build.rs`, `council/build.rs`); refuse instead.
-- **The Gemini decoder drops a trailing signature.** After text, Gemini ends a reply with an empty text part carrying a `thoughtSignature`; `gemini/stream.rs` keeps it only while a thinking block is open, so a text reply's signature never goes back. Gemini calls returning it recommended, not required (a hosted-search replay was accepted without it, 2026-12-02).
-- **A context's hosted tools are not shown.** `kj character show` lists a character's; nothing lists the copy in a context's `model` slot (`context_slot_hosted_tools`). `kj context info` is the natural home.
-- **`main` e6862b85 broke about 165 kernel tests.** It retired `assets/defaults/rc/coder/` while the `kj` test seed still creates a `coder`, and changed prose the runtime tests assert on (`a_refusal_shows_people…`, `a_note_accepted_by_a_failing_turn…`). Found from the hosted-tools rebase; not fixed there.
 - **Gemini's trailing text signature is fixture-verified only.** The empty signed part that ends a text reply is kept as an empty signed block after the text and replayed as an empty, non-thought text part with the signature (`gemini/stream.rs`, `gemini/build.rs`). No live replay has confirmed Gemini accepts that shape or that it matters.
 - **Alibaba backend.** Cache write details and Token Plan credit billing need live validation against captured responses.
 
