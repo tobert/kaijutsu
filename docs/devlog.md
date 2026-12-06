@@ -888,3 +888,20 @@ call, since the spawned task has no span. MCP calls take theirs from the
 rmcp sends from its own task. The kernel's tests check propagation with
 `kaijutsu_telemetry::test_tracer`, a thread-local OpenTelemetry subscriber that
 exports nothing.
+
+## Hydration repairs; the live stream refuses (December 6)
+
+A hosted result whose call is not in its reply is handled two ways on
+purpose. On the live stream it is a provider protocol break and fails the
+turn. In hydration it is curated history: a person may have excluded the
+call with `kj stage exclude`, so the result is dropped with a warning, as an
+orphaned `tool_result` is, and an unanswered call is left out. A change that
+kept the orphan and refused it in pairing validation made one exclude
+refuse every later turn; a second that let a later turn's result bind to an
+earlier reply's open call wrote a result the next hydration dropped. Both
+were reverted. If the provider ever needs an earlier call answered, the
+answer belongs in the reply that holds the call.
+
+Parallel lanes that each delete fixed entries from `docs/issues.md` merged
+cleanly twice while bringing deleted entries back. After merging lanes,
+check every entry line deleted that day against the file.
