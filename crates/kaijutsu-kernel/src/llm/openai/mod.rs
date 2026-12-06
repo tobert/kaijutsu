@@ -302,6 +302,8 @@ impl Client {
 fn error_from_body(status: reqwest::StatusCode, body: String) -> LlmError {
     let parsed = serde_json::from_str::<ApiError>(&body).ok();
     let detail = match &parsed {
+        // A body with no message still names its code; keep it readable.
+        Some(e) if e.error.message.is_empty() => body.clone(),
         Some(e) => match &e.error.kind {
             Some(k) => format!("{k}: {}", e.error.message),
             None => e.error.message.clone(),
@@ -549,7 +551,7 @@ mod tests {
             // A server that names the code but sends no message is still spent.
             let terse = r#"{"error":{"code":"insufficient_quota"}}"#;
             let err = error_from_body(reqwest::StatusCode::TOO_MANY_REQUESTS, terse.into());
-            assert!(matches!(err, LlmError::InsufficientBalance(_)), "{err:?}");
+            assert!(matches!(&err, LlmError::InsufficientBalance(m) if m.contains("insufficient_quota")), "{err:?}");
         }
 
         #[test]
