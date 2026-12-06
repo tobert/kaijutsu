@@ -3260,6 +3260,64 @@ mod tests {
         (external, server_task)
     }
 
+    /// A client transport whose close never finishes.
+    struct StuckClose<T>(T);
+
+    impl<T: rmcp::transport::Transport<rmcp::RoleClient>> rmcp::transport::Transport<rmcp::RoleClient>
+        for StuckClose<T>
+    {
+        type Error = T::Error;
+        fn send(
+            &mut self,
+            item: rmcp::service::TxJsonRpcMessage<rmcp::RoleClient>,
+        ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
+            self.0.send(item)
+        }
+        fn receive(
+            &mut self,
+        ) -> impl std::future::Future<Output = Option<rmcp::service::RxJsonRpcMessage<rmcp::RoleClient>>> + Send
+        {
+            self.0.receive()
+        }
+        fn close(&mut self) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+            std::future::pending()
+        }
+    }
+
+    /// `shutdown` abandons a service whose close never finishes after one teardown window.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_does_not_wait_on_a_close_that_never_finishes() {
+        let (update_tx, _) = tokio::sync::broadcast::channel::<String>(16);
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let server_task = tokio::spawn(async move {
+            let handler = SubscriptionTestServer {
+                update_tx,
+                cancelled_tx: Arc::new(tokio::sync::Notify::new()),
+            };
+            let running = rmcp::serve_server(handler, server_io).await.expect("serve_server");
+            let _ = running.waiting().await;
+        });
+        let (notif_tx, _) = broadcast::channel(64);
+        let (read, write) = tokio::io::split(client_io);
+        let transport = StuckClose(rmcp::transport::async_rw::AsyncRwTransport::new_client(read, write));
+        let running_client = BrokerClientHandler::new(notif_tx.clone())
+            .serve_with_lifecycle(transport, client_lifecycle_mode())
+            .await
+            .expect("serve_with_lifecycle");
+        let external = ExternalMcpServer {
+            service: PlRwLock::new(Some(running_client)),
+            notif_tx,
+            ..fake_server("test.stuck-close")
+        };
+
+        tokio::time::timeout(REMOTE_TEARDOWN_TIMEOUT + std::time::Duration::from_secs(1), external.shutdown())
+            .await
+            .expect("shutdown must bound the wait on the service's close")
+            .expect("shutdown");
+        assert!(external.service.read().is_none(), "the service is taken");
+        server_task.abort();
+    }
+
     /// A listen stream the server ends is opened again; the context is told to
     /// re-read the resource, and later updates arrive.
     #[tokio::test(start_paused = true)]
