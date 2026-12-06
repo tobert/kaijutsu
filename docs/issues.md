@@ -35,9 +35,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   create kohai` refused until `kj character set kohai --rc kohai`. The rename
   left no `rc_dir_renamed` migration as `director`→`banto` did; reseed could
   refuse or name the characters before moving a directory they run.
-  alone, and a context created from a live `S10-binding.kai` without its
-  `kj tool load` lines refuses every turn. Contexts made before this change
-  also refuse until rotated or archived.
 
 - **A live root in a worker seat cannot `kj context create`.** The dispatch
   gate's live-root arm covers Archive and Rotate, not Create
@@ -157,8 +154,6 @@ A rotation asked for inside a context's own running turn now defers its archive 
   drift in `run/terminal.rs` and `signals.rs`.
 - **The picker failure is unexplained.** After Enter on the picker row, `switch_seat` never reached the kernel.
 - **A draft that survives a shell submit is hidden from its submitter.**
-
-  instruction, and lifetime pieces from the stream loop.
 - The kernel carries OpenTelemetry 0.31 (`kaish-opentelemetry`, for kaish
   0.19's context bridge) beside the workspace's 0.33. Drop the second copy
   when kaish moves to 0.33.
@@ -447,15 +442,10 @@ Six `cyber_policy` refusals landed on one `gpt-6.2-sol` senpai context in a day 
 - **Tool delivery.** The catalog says `use_responses_lite` and `tool_mode: code_mode_only` with a freeform `apply_patch`; we send a classic `tools` array of our own function tools. Lite delivery (tools as a developer item) is a contained change in `llm/openai/responses/build.rs`; `code_mode_only` is not. Read Codex's lite format before building, and do not try it on the live account without a reason. The catalog's freeform `apply_patch` tool shape is likewise unused.
 - **A refusal logs the request's shape (`llm.refusal`) and the server's metadata is logged (`llm.server_metadata`).** Shape and sizes only, never text. Read them with `journalctl --user -u kaijutsu | grep -E 'llm.refusal|llm.server_metadata'` after the next refusal. Compare the refused request with the turns before it.
 - **Server signals still not acted on.** Codex reads `openai_verification_recommendation` (`trusted_access_for_cyber`) and `openai_chatgpt_moderation_metadata` from `response.metadata`, the `OpenAI-Model` reroute header, and the safety-buffering headers. We log the metadata only.
-- **A refusal should raise an ask.** A refused turn now stops: its error block leaves the model's history, the notice tells the model to carry on from the last result, and the continuation closes to automatic resume until a new drive or prompt. That stop should also be a decision a person sees: a ledger ask (`Origin::Refusal`, like `Origin::Drift` an ask that never executes source) whose approval opens a new epoch and resumes the context, and whose denial leaves it stopped. Its text names the provider's decision and says that sending again may be refused again, and that `kj context rotate` continues from a handoff. Needs the origin in `approval-ledger`, the reviewer routing for the refused context, `kj ledger` rendering, and the approval worker's resume.
 - **The senpai's tool surface** includes `admin`, `config-write`, `house`, `system`, `builtin.bindings`, and the ledger verbs, which Codex's agent never has. Moving context operations to a banto supervisor would shrink it. A seat that holds `drive` with `senpai` but without `operator` reaches itself, its senpai, and its direct kohai (`kj drive`, `kj interrupt`).
 
 - **A senpai's `kj context rotate` of a direct kohai that is not a `kohai` character** re-runs that character's create lifecycle: another path around the create rule (`senpai_allowed` admits rotate).
 - **The RPC `interruptContext` is unscoped.** It serves a person's client, which is probably intended.
-
-## Stale banto prompt tests (2026-11-30)
-
-`3ae20cdf` rewrote banto's rc prompt; three `kj::context` tests still assert the old text and fail on `main`: `banto_stance_names_its_senpai_from_the_kernel_fact` (expects "In this context we are banto, the operator…"), `context_create_as_preserves_character_names_in_rc_and_handoff_advice`, and `context_create_as_records_performer_and_loads_director_handoff`. Decide whether the stance line was meant to go, then update the prompt or the tests.
 
 ## Guardian evidence: what the first capture leaves open (2026-11-30)
 
@@ -541,10 +531,8 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
 
 - **Hosted tools.** Provider-run tools (Alibaba web search, Anthropic server tool use) are in progress: `docs/hosted-tools.md`.
 - **Hosted-tool review leftovers (kaibo, 2026-12-02).** (a) A hosted result whose call is in an earlier message fails the live turn but is dropped with a warning by hydration (`runtime/llm_stream.rs` hosted result arm vs `llm/hydrate.rs`); unreachable today, align them. (b) `lower_messages` rewrites only assistant messages, so a hosted block elsewhere reaches a builder that panics (`openai/build.rs`, `council/build.rs`); refuse instead. (c) A turn that ends still paused leaves its open hosted call `Running`, and `fail_running_blocks` marks it `Error` though the provider ran it.
-- **`main` e6862b85 broke about 165 kernel tests.** It retired `assets/defaults/rc/coder/` while the `kj` test seed still creates a `coder`, and changed prose the runtime tests assert on (`a_refusal_shows_people…`, `a_note_accepted_by_a_failing_turn…`). Found from the hosted-tools rebase; not fixed there.
 - **The Gemini decoder drops a trailing signature.** After text, Gemini ends a reply with an empty text part carrying a `thoughtSignature`; `gemini/stream.rs` keeps it only while a thinking block is open, so a text reply's signature never goes back. Gemini calls returning it recommended, not required (a hosted-search replay was accepted without it, 2026-12-02).
 - **A context's hosted tools are not shown.** `kj character show` lists a character's; nothing lists the copy in a context's `model` slot (`context_slot_hosted_tools`). `kj context info` is the natural home.
-- **Five kernel tests fail on main 218f0f5a.** `migrate_slot_roles::a_character_s_type_slot_becomes_its_model_and_the_rest_are_reported`, `kj::context::banto_stance_names_its_senpai_from_the_kernel_fact`, `context_create_as_preserves_character_names_in_rc_and_handoff_advice`, `context_create_as_records_performer_and_loads_director_handoff`, and `house_verb_tests::help_fits_the_model_preview_for_every_seat` (house `kj help` is 4173 bytes, over 4096). Found 2026-12-02 from the hosted-tools worktree; uncommitted work on main touched the same files.
 - **Alibaba backend.** Cache write details and Token Plan credit billing need live validation against captured responses.
 
 ## Type melt M2–M8 remaining items (2026-11-05)
@@ -786,7 +774,7 @@ Findings from an Opus review of `8b346f61..HEAD` (Claude's own findings, the ref
 ## Orientation, quoting, and `kj context info`: what is left (2026-11-22)
 
 - **Quote the ids the kernel prints.** About two dozen command hints built in Rust strings (for example the next step a verb prints after an ask) still show an unquoted id; the rule is in `docs/writing.md`, "Commands in examples", and the rc text now follows it. A test could scan hint strings the way one now could scan the rc text.
-- **`kj help` is at its size limit.** `crates/kaijutsu-kernel/docs/help/kj.md` is 4,095 of 4,096 bytes, so its `<command>` placeholders are unquoted. Raising the budget, or moving the verb groups out, would let them be.
+- **`kj help` is at its size limit.** `crates/kaijutsu-kernel/docs/help/kj.md` is 4,066 of 4,096 bytes, so its `<command>` placeholders are unquoted. Raising the budget, or moving the verb groups out, would let them be.
 - **`kj ledger list` has no reviewer filter,** so the arrival card says "Asks pending on this kernel", not "waiting on you". `kj ledger bumps --context` still resolves only live contexts.
 - **`kj context info` has no drift-queue count:** the router's `staged_len` is not per context. Its gate-judge line is tested only for the no-judge case.
 - **The rc layout** (88 link files, an `S` prefix nothing reads) and the console and banto roles are written up for a decision: layering the shared scripts with per-directory overrides, a phase letter in place of `S`, a sleepy `console` rc, and a banto context created by bootstrap and left unattached.
