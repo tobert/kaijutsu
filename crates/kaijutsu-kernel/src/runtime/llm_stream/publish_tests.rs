@@ -2184,6 +2184,41 @@ async fn a_paused_reply_continues_without_a_new_message() {
         .await;
 }
 
+/// A turn that ends while the provider keeps pausing leaves each open
+/// hosted call `Done`: the provider ran it, and only its result never
+/// arrived. Settling the turn's running blocks must not call it an error.
+///
+/// Falsified by a hosted call left `Running` or marked `Error` after the
+/// resume limit ends the turn.
+#[tokio::test]
+async fn a_turn_that_ends_paused_leaves_its_hosted_calls_done() {
+    use crate::llm::{ANTHROPIC_DIALECT, ProviderRaw, StreamEvent as E};
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let kernel = Arc::new(Kernel::new_ephemeral("ends-paused").await);
+            // The resume limit is 5, so the sixth pause ends the turn.
+            let pauses: Vec<Vec<E>> = (0..6)
+                .map(|n| {
+                    let id = format!("srvtoolu_{n}");
+                    vec![
+                        E::HostedCall { id: id.clone(), name: "web_search".into(), input: serde_json::json!({ "query": "rust" }),
+                            raw: ProviderRaw { dialect: ANTHROPIC_DIALECT.into(), block: serde_json::json!({ "type": "server_tool_use", "id": id }) } },
+                        E::Done { stop_reason: Some("pause_turn".into()), input_tokens: Some(10), output_tokens: Some(5), extra: None },
+                    ]
+                })
+                .collect();
+            let mock = MockClient::new("unused").with_scripted_stream(pauses);
+            let (documents, ctx, _player) =
+                drive_turn_with(TurnOrigin::Interactive, kernel.clone(), Provider::Mock(mock), |_| {}).await;
+            let log = documents.block_snapshots(ctx).unwrap();
+            let calls: Vec<_> = log.iter().filter(|b| b.kind == BlockKind::ToolCall && b.tool_kind == Some(TypesToolKind::Hosted)).collect();
+            assert_eq!(calls.len(), 6, "{calls:?}");
+            assert!(calls.iter().all(|b| b.status == Status::Done), "{:?}", calls.iter().map(|b| b.status).collect::<Vec<_>>());
+        })
+        .await;
+}
+
 /// Text that keeps streaming after its citations arrived (a provider
 /// that grounds mid-block) joins the cited text, in the block log and in
 /// the reply the next request carries.
