@@ -264,6 +264,17 @@ impl KernelDb {
         Ok(())
     }
 
+    /// Make `delete_context_binding` fail, to exercise `Broker::clear_binding`'s
+    /// ordering. Never compiled outside test builds.
+    #[cfg(test)]
+    pub(crate) fn fail_context_binding_deletes_for_test(&self) -> KernelDbResult<()> {
+        self.conn.execute_batch(
+            "CREATE TRIGGER fail_binding_delete BEFORE DELETE ON context_bindings \
+             BEGIN SELECT RAISE(ABORT, 'simulated delete failure'); END",
+        )?;
+        Ok(())
+    }
+
     /// Delete the full binding for a context (cascades to instances + names).
     /// Returns true if a parent row existed.
     pub fn delete_context_binding(&self, context_id: ContextId) -> KernelDbResult<bool> {
