@@ -1292,4 +1292,31 @@ pub(super) mod tests {
         let elsewhere = ContextId::new();
         assert!(!note_hydrate_failure(&mut app, elsewhere, &anyhow::anyhow!("boom")), "not current, not a score");
     }
+
+    /// The hydrate answered after the context left the hot set: nothing
+    /// adopts it, but the failure the stage showed is over.
+    #[test]
+    fn a_hydrate_that_lands_unwanted_still_clears_the_stages_error() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("build a runtime");
+        let _entered = runtime.enter();
+        let score = ContextId::new();
+        let mut app = App::new("amy");
+        app.overlay = crate::app::Overlay::Stage(crate::stage::StageModel::new());
+        app.overlay.stage_mut().unwrap().hydrate_failed(score, "boom".into());
+        assert!(!app.hot_set().contains(&score), "the score context is not hot");
+        let (mut feeds, _hydrated) = feeds_for_test();
+        let bridge = KernelBridge::never_answers_for_test();
+        let mut frame = super::super::Frame {
+            tick: tokio::time::interval(std::time::Duration::from_secs(1)),
+            dirty: false,
+            answer: false,
+            last_strip_frame: std::time::Instant::now(),
+            presented: Default::default(),
+            panic_in_frame: false,
+        };
+        let (_tx, rx) = mpsc::channel::<FeedEvent>(1);
+        let outcome = HydrateOutcome::Fresh(Ok((ContextMirror::new(score), rx)));
+        super::super::arms::on_hydrated(&bridge, &mut app, &mut feeds, &mut frame, score, outcome);
+        assert_eq!(app.overlay.stage().unwrap().hydrate_error_for(score), None);
+    }
 }

@@ -39,6 +39,11 @@ use crate::score::{
 /// Default beats per bar (matches `picker::BEATS_PER_BAR`).
 const BEATS_PER_BAR: u64 = 4;
 
+/// The range the tempo keys step within; outside it a key does nothing rather
+/// than clamp the tempo toward the range.
+const TEMPO_MIN: u64 = 20;
+const TEMPO_MAX: u64 = 300;
+
 /// Maximum rows per engraved system in the Stage score pane.
 const STAGE_MAX_ROWS_PER_SYSTEM: u16 = 14;
 
@@ -482,8 +487,8 @@ impl StageModel {
                 }
             }
             KeyCode::Char('+') | KeyCode::Char('=') => {
-                if let Some((track, current)) = self.selected_track(tracks).and_then(|t| Some((t, bpm_from_period(t.period_us)?))) {
-                    let bpm = current.saturating_add(5).min(300);
+                if let Some((track, current)) = self.selected_track(tracks).and_then(|t| Some((t, bpm_from_period(t.period_us)?))).filter(|(_, c)| *c < TEMPO_MAX) {
+                    let bpm = current.saturating_add(5).min(TEMPO_MAX);
                     StageOutcome::SetTempo {
                         track_id: track.id.clone(),
                         bpm,
@@ -493,8 +498,8 @@ impl StageModel {
                 }
             }
             KeyCode::Char('-') => {
-                if let Some((track, current)) = self.selected_track(tracks).and_then(|t| Some((t, bpm_from_period(t.period_us)?))) {
-                    let bpm = current.saturating_sub(5).max(20);
+                if let Some((track, current)) = self.selected_track(tracks).and_then(|t| Some((t, bpm_from_period(t.period_us)?))).filter(|(_, c)| *c > TEMPO_MIN) {
+                    let bpm = current.saturating_sub(5).max(TEMPO_MIN);
                     StageOutcome::SetTempo {
                         track_id: track.id.clone(),
                         bpm,
@@ -946,6 +951,21 @@ mod tests {
         assert!(text.contains("-- BPM"), "{text}");
         let roster: String = prepared.roster.iter().flat_map(|l| l.spans.iter().map(|s| s.content.to_string())).collect();
         assert!(roster.contains("--bpm"), "{roster}");
+    }
+
+    #[test]
+    fn the_tempo_keys_never_move_a_tempo_the_wrong_way() {
+        let ctx = ContextId::new();
+        let key = |period_us: u64, c: char| {
+            let track = TrackInfo { period_us, ..track_for(ctx) };
+            StageModel::new().handle_key(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), &[track], None)
+        };
+        // 400 BPM is above the 300 ceiling: `+` must not pull it down.
+        assert_eq!(key(150_000, '+'), StageOutcome::None);
+        // 10 BPM is below the 20 floor: `-` must not push it up.
+        assert_eq!(key(6_000_000, '-'), StageOutcome::None);
+        assert_eq!(key(201_342, '+'), StageOutcome::SetTempo { track_id: "jam".into(), bpm: 300 });
+        assert_eq!(key(2_700_000, '-'), StageOutcome::SetTempo { track_id: "jam".into(), bpm: 20 });
     }
 
     fn track_for(score: ContextId) -> TrackInfo {

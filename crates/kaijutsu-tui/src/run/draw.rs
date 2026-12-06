@@ -114,6 +114,11 @@ pub(super) fn rearm_beat_wake(app: &App, beat: &mut Beat) {
         return;
     };
     beat.tempo_bps = track.tempo_bps();
+    // No tempo, no onset: `next_onset` would answer `now` and the arm would spin.
+    if beat.tempo_bps <= 0.0 {
+        beat.wake = None;
+        return;
+    }
     beat.wake = Some(picker::next_onset(position, beat.tempo_bps, now));
 }
 
@@ -250,5 +255,32 @@ mod tests {
         let mut beat = Beat { wake: Some(Instant::now()), tempo_bps: 2.0 };
         rearm_beat_wake(&app, &mut beat);
         assert_eq!(beat.wake, None, "an unfocused re-arm disarms instead");
+    }
+
+    /// A track with no known tempo has no onset to wait for: arming at
+    /// `now` would fire the beat arm with `sleep(0)` forever.
+    #[test]
+    fn an_unknown_tempo_leaves_the_beat_timer_disarmed() {
+        let score = ContextId::new();
+        let mut app = App::new("amy");
+        app.tracks = vec![crate::picker::TrackRow {
+            id: "t1".to_string(),
+            score_context_id: score,
+            playing: true,
+            bpm: None,
+            bar: 1,
+            beat: 1,
+        }];
+        let anchor = kaijutsu_audio::BeatRef { beat: 0.0, tempo_bps: 2.0, epoch_ns: 0 };
+        observe_beat_sync(&mut app, score, anchor, 0);
+        assert!(app.beats.beat_position(&score, Instant::now()).is_some(), "the phasor is anchored");
+
+        let mut beat = Beat { wake: None, tempo_bps: 0.0 };
+        rearm_beat_wake(&app, &mut beat);
+        assert_eq!(beat.wake, None, "an unknown tempo must not arm the timer");
+
+        app.tracks[0].bpm = Some(120);
+        rearm_beat_wake(&app, &mut beat);
+        assert!(beat.wake.is_some(), "a known tempo arms it");
     }
 }
