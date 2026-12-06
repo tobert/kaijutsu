@@ -369,15 +369,12 @@ impl HydrationState {
             }
             (_, BlockKind::ToolResult) if block.tool_kind == Some(kaijutsu_types::ToolKind::Hosted) => {
                 let call_id = block.tool_use_id.clone().unwrap_or_default();
+                // A result with no call in its reply is kept as written;
+                // `validate_tool_pairing` refuses the turn that would send it.
                 let name = self.assistant.iter().find_map(|b| match b {
                     ContentBlock::HostedCall { id, name, .. } if *id == call_id => Some(name.clone()),
                     _ => None,
-                });
-                let Some(name) = name else {
-                    tracing::warn!(block_id = %block.id.to_key(), call = %call_id,
-                        "dropping a hosted result whose call is not in its reply from hydration");
-                    return;
-                };
+                }).unwrap_or_else(|| block.tool_name.clone().unwrap_or_default());
                 self.assistant.push(ContentBlock::HostedResult {
                     call_id,
                     name,
@@ -889,6 +886,8 @@ pub(crate) fn validate_tool_pairing(messages: &[Message]) -> LlmResult<()> {
     for (msg_idx, message) in messages.iter().enumerate() {
         let mut unanswered = std::mem::take(&mut pending);
         let mut answered = HashSet::new();
+        // A hosted result rides in the reply that holds its call.
+        let mut hosted_calls = HashSet::new();
         let mut saw_content = false;
         if let MessageContent::Blocks(blocks) = &message.content {
             for block in blocks {
@@ -914,6 +913,16 @@ pub(crate) fn validate_tool_pairing(messages: &[Message]) -> LlmResult<()> {
                         if !unanswered.remove(tool_use_id.as_str()) {
                             return Err(pairing_error(msg_idx, format_args!("tool_result {tool_use_id:?} has no tool_use in the preceding assistant message")));
                         }
+                    }
+                    ContentBlock::HostedCall { id, .. } => {
+                        hosted_calls.insert(id.as_str());
+                        saw_content = true;
+                    }
+                    ContentBlock::HostedResult { call_id, .. } => {
+                        if !hosted_calls.contains(call_id.as_str()) {
+                            return Err(pairing_error(msg_idx, format_args!("hosted result {call_id:?} has no hosted call before it in its reply")));
+                        }
+                        saw_content = true;
                     }
                     _ => saw_content = true,
                 }
@@ -1620,6 +1629,24 @@ mod withheld_thinking_tests {
             state.translate_block(block, None);
         }
         state.into_messages()
+    }
+
+    /// A hosted result whose call is not in its reply hydrates as written,
+    /// and pairing validation refuses it, as the live turn refuses it.
+    ///
+    /// Falsified by the result dropped with a warning and the turn going on.
+    #[test]
+    fn a_hosted_result_without_its_call_is_refused_not_dropped() {
+        let ctx = ContextId::new();
+        let model = PrincipalId::new();
+        let id = |seq| BlockId::new(ctx, model, seq);
+        let orphan = BlockSnapshot::tool_result(
+            id(2), id(1), kaijutsu_types::ToolKind::Hosted, "Rust <https://rust-lang.org>", false, None, Some("srvtoolu_1".into()),
+        );
+        let blocks = [BlockSnapshot::text(id(0), None, BlockRole::User, "find it"), orphan, model_text("done")];
+        let messages = hydrate(&blocks);
+        let refused = validate_tool_pairing(&messages);
+        assert!(matches!(&refused, Err(LlmError::InvalidRequest(why)) if why.contains("srvtoolu_1")), "{refused:?}");
     }
 
     /// Thinking the API withheld has empty text and a signature the next
