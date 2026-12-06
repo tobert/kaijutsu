@@ -1081,7 +1081,7 @@ impl KjDispatcher {
 
     async fn context_current(&self, caller: &KjCaller) -> KjResult {
         let Some(ctx_id) = caller.context_id else {
-            return KjResult::ok("No active context joined. Use 'kj context switch' to join one.");
+            return KjResult::ok("No active context joined. Use `kj context switch` to join one.");
         };
 
         let router = self.drift_router().read();
@@ -2213,7 +2213,7 @@ impl KjDispatcher {
             if caller.context_id == Some(target_id) || row.performer == Some(caller.actor_id) {
                 return refuse(format!(
                     "{name} is this context or one its performer plays, and no performer may {verb} its own context. \
-                     To have it done, ask the console, for example: kj drift push console \"please {verb} {name}\""
+                     To have it done, ask the console: `kj drift push console '<request>'`"
                 ));
             }
         }
