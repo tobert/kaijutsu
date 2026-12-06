@@ -87,12 +87,13 @@ impl CouncilError {
     }
 
     /// Whether the server refused the request's `thinking`: a 400 whose
-    /// `param` is `thinking` or `contexts[N].thinking`. The served model
+    /// `param` is `thinking`, `context.thinking` (a generation's one context),
+    /// or `contexts[N].thinking`. The served model
     /// takes another `thinking` than the caller's identity said.
     pub fn refuses_thinking(&self) -> bool {
         let CouncilError::Status { status: 400, error: Some(error), .. } = self else { return false };
         match error.param.as_deref() {
-            Some("thinking") => true,
+            Some("thinking" | "context.thinking") => true,
             Some(p) => p
                 .strip_prefix("contexts[")
                 .and_then(|rest| rest.strip_suffix("].thinking"))
@@ -239,15 +240,15 @@ impl CouncilClient {
             req = req.timeout(timeout);
         }
         for (name, value) in headers {
-            req = req.header(HeaderName::from_static(name), header_value(name, value)?);
+            req = req.header(header_name(name)?, header_value(name, value)?);
         }
         for (name, value) in &self.headers {
-            if !headers.iter().any(|(n, _)| n == name) {
-                req = req.header(HeaderName::from_static(name), header_value(name, value)?);
+            if !headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+                req = req.header(header_name(name)?, header_value(name, value)?);
             }
         }
         if let Some(body) = body {
-            if !headers.iter().chain(&self.headers).any(|(n, _)| *n == "content-type") {
+            if !headers.iter().chain(&self.headers).any(|(n, _)| n.eq_ignore_ascii_case("content-type")) {
                 req = req.header(CONTENT_TYPE, "application/json");
             }
             req = req.body(body);
@@ -306,6 +307,11 @@ pub(crate) fn map_reqwest(e: reqwest::Error) -> CouncilError {
     } else {
         CouncilError::Transport(e.to_string())
     }
+}
+
+/// A header name in its lowercase form; one the HTTP grammar refuses is an error.
+fn header_name(name: &str) -> Result<HeaderName, CouncilError> {
+    HeaderName::from_bytes(name.as_bytes()).map_err(|_| CouncilError::Request(format!("{name:?} is not a valid header name")))
 }
 
 fn header_value(name: &str, value: &str) -> Result<HeaderValue, CouncilError> {
@@ -399,13 +405,32 @@ mod tests {
             body: String::new(),
             request_id: None,
         };
-        for param in ["thinking", "contexts[0].thinking", "contexts[12].thinking"] {
+        for param in ["thinking", "context.thinking", "contexts[0].thinking", "contexts[12].thinking"] {
             assert!(status(400, Some(param)).refuses_thinking(), "{param}");
         }
-        for param in [None, Some("contexts"), Some("contexts[].thinking"), Some("contexts[a].thinking"), Some("messages[0].thinking")] {
+        for param in [None, Some("contexts"), Some("contexts[].thinking"), Some("contexts[a].thinking"), Some("messages[0].thinking"), Some("context.thinking.x"), Some("other.thinking")] {
             assert!(!status(400, param).refuses_thinking(), "{param:?}");
         }
         assert!(!status(409, Some("thinking")).refuses_thinking());
         assert!(!CouncilError::Request("thinking".into()).refuses_thinking());
+    }
+
+    /// A header name the HTTP grammar refuses comes back as an error before
+    /// any connection, and a capitalized one is sent in its lowercase form.
+    ///
+    /// Falsified by a panic on either name.
+    #[tokio::test]
+    async fn an_invalid_header_name_is_an_error_not_a_panic() {
+        let client = CouncilClient::new("http://127.0.0.1:1", Duration::from_secs(1)).unwrap();
+        for bad in ["bad name", "", "x:y"] {
+            let err = client.send(Method::GET, "/", None, &[(bad, "v".into())], None).await.unwrap_err();
+            assert!(matches!(err, CouncilError::Request(_)), "{bad:?}: {err:?}");
+        }
+        let client = client.with_headers([("Bad Name", "v".to_string())]);
+        let err = client.send(Method::GET, "/", None, &[], None).await.unwrap_err();
+        assert!(matches!(err, CouncilError::Request(_)), "{err:?}");
+        let client = CouncilClient::new("http://127.0.0.1:1", Duration::from_secs(1)).unwrap();
+        let sent = client.with_headers([("X-Session-Id", "v".to_string())]).send(Method::GET, "/", None, &[], None).await.unwrap_err();
+        assert!(!matches!(sent, CouncilError::Request(_)), "a capitalized name is normalized: {sent:?}");
     }
 }
