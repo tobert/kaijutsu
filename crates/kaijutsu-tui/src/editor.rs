@@ -479,7 +479,7 @@ pub fn leave_on_session_lost(app: &mut crate::app::App, notice: &str) -> bool {
 /// Match `editor: no such session N` so kernel restarts evict stale sessions
 /// without letting transient RPC errors kill a live editor.
 pub fn is_session_lost(error: &str) -> bool {
-    error.contains("no such session")
+    kaijutsu_types::editor::is_no_such_session(error)
 }
 
 /// Whether this process holds the alternate screen. [`take_screen`] sets it
@@ -832,6 +832,7 @@ mod tests {
         assert!(!is_session_lost("connection closed"));
         assert!(!is_session_lost("editor_keys timed out"));
         assert!(!is_session_lost("editor: block not found in 019ef"));
+        assert!(!is_session_lost("no such session 7 in the sftp table"), "only the editor's own verdict evicts");
     }
 
     // ── the open signal ─────────────────────────────────────────────────────
