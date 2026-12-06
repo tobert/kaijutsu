@@ -546,6 +546,11 @@ pub enum LlmError {
     #[error("api error: {0}")]
     ApiError(String),
 
+    /// The provider's reply broke the wire contract: an unreadable body or a
+    /// status no error carries. The same request reads the same way again.
+    #[error("protocol error: {0}")]
+    Protocol(String),
+
     /// Network error.
     #[error("network error: {0}")]
     NetworkError(String),
@@ -561,6 +566,21 @@ pub enum LlmError {
 }
 
 impl LlmError {
+    /// The error for a failing HTTP status. 408, 409, and 425 are the 4xx
+    /// that a later attempt can answer; every other 4xx repeats. A status
+    /// outside 400..=599 is no error answer at all.
+    pub fn from_http_status(status: u16, detail: String) -> Self {
+        match status {
+            401 | 403 => LlmError::AuthError(detail),
+            402 => LlmError::InsufficientBalance(detail),
+            408 | 409 | 425 => LlmError::ApiError(detail),
+            429 => LlmError::RateLimited(detail),
+            400..=499 => LlmError::InvalidRequest(detail),
+            500..=599 => LlmError::ApiError(detail),
+            _ => LlmError::Protocol(format!("unexpected HTTP {status}: {detail}")),
+        }
+    }
+
     /// The category and code an error block carries for this error.
     pub fn category_and_code(&self) -> (kaijutsu_types::ErrorCategory, Option<&'static str>) {
         match self {
@@ -613,12 +633,12 @@ impl From<StreamError> for LlmError {
             StreamErrorKind::Billing => LlmError::InsufficientBalance(detail),
             StreamErrorKind::Transport => LlmError::NetworkError(detail),
             StreamErrorKind::Truncated(_) => LlmError::CompletionError(detail),
+            StreamErrorKind::Protocol => LlmError::Protocol(detail),
             StreamErrorKind::Overloaded
             | StreamErrorKind::ServerError
             | StreamErrorKind::Timeout
             | StreamErrorKind::CapacityCut
             | StreamErrorKind::ContentFilter
-            | StreamErrorKind::Protocol
             | StreamErrorKind::Unknown(_) => LlmError::ApiError(detail),
         }
     }
@@ -1665,6 +1685,33 @@ pub(crate) fn hydrate_in_form(blocks: &[kaijutsu_types::BlockSnapshot], form: hy
 
 #[cfg(test)]
 mod tests {
+    /// One status table for every provider that has no case of its own:
+    /// permanent client errors stop, the transient ones and 5xx retry, and a
+    /// status no HTTP error carries is a broken exchange.
+    #[test]
+    fn http_status_picks_the_error_and_its_retry() {
+        use super::LlmError as E;
+        assert!(matches!(E::from_http_status(400, "x".into()), E::InvalidRequest(_)));
+        assert!(matches!(E::from_http_status(401, "x".into()), E::AuthError(_)));
+        assert!(matches!(E::from_http_status(402, "x".into()), E::InsufficientBalance(_)));
+        assert!(matches!(E::from_http_status(404, "x".into()), E::InvalidRequest(_)));
+        assert!(matches!(E::from_http_status(422, "x".into()), E::InvalidRequest(_)));
+        for transient in [408, 409, 425, 500, 502, 503, 504, 529] {
+            assert!(matches!(E::from_http_status(transient, "x".into()), E::ApiError(_)), "{transient}");
+        }
+        assert!(matches!(E::from_http_status(429, "x".into()), E::RateLimited(_)));
+        for odd in [100, 302, 304] {
+            assert!(matches!(E::from_http_status(odd, "x".into()), E::Protocol(_)), "{odd}");
+        }
+    }
+
+    /// A protocol break on a stream stays a protocol break as an `LlmError`.
+    #[test]
+    fn a_protocol_stream_error_converts_to_protocol() {
+        let e = StreamError::new(StreamErrorKind::Protocol, "bad json");
+        assert!(matches!(LlmError::from(e), LlmError::Protocol(_)));
+    }
+
     use super::*;
 
     /// A provider sends an image whose type CAS recorded, and names the real

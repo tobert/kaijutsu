@@ -69,3 +69,13 @@ fn completion_error_is_transient() {
         RetryDisposition::Transient
     );
 }
+
+/// A reply the provider sent in a shape this client cannot read is read the
+/// same way on every attempt.
+#[test]
+fn protocol_error_is_permanent() {
+    assert_eq!(
+        retry_disposition(&LlmError::Protocol("undecodable body".into())),
+        RetryDisposition::Permanent
+    );
+}

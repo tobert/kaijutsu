@@ -305,14 +305,7 @@ impl Client {
 
 /// Map a failing HTTP status and its decoded detail onto [`LlmError`].
 fn map_status(status: reqwest::StatusCode, detail: String) -> LlmError {
-    match status.as_u16() {
-        401 | 403 => LlmError::AuthError(detail),
-        402 => LlmError::InsufficientBalance(detail),
-        429 => LlmError::RateLimited(detail),
-        400..=499 => LlmError::InvalidRequest(detail),
-        500..=599 => LlmError::ApiError(detail),
-        _ => LlmError::ApiError(format!("unexpected HTTP {status}: {detail}")),
-    }
+    LlmError::from_http_status(status.as_u16(), detail)
 }
 
 /// The status that tells an endpoint it is busy, for the stream error kinds
@@ -518,6 +511,18 @@ mod tests {
 
     mod map_status_tests {
         use super::*;
+
+        #[test]
+        fn a_permanent_client_error_is_not_retried_and_a_transient_one_is() {
+            let code = |n: u16| reqwest::StatusCode::from_u16(n).unwrap();
+            for n in [404, 422] {
+                assert!(matches!(map_status(code(n), "x".into()), LlmError::InvalidRequest(_)), "{n}");
+            }
+            for n in [408, 409, 425, 503] {
+                assert!(matches!(map_status(code(n), "x".into()), LlmError::ApiError(_)), "{n}");
+            }
+            assert!(matches!(map_status(code(302), "x".into()), LlmError::Protocol(_)));
+        }
 
         #[test]
         fn payment_required_is_an_insufficient_balance_error() {
