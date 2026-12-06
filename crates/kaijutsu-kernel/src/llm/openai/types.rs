@@ -435,6 +435,7 @@ pub struct ApiError {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ApiErrorBody {
+    #[serde(default)]
     pub message: String,
     #[serde(rename = "type", default)]
     pub kind: Option<String>,

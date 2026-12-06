@@ -298,7 +298,7 @@ impl Drop for TurnLease {
                 context = %self.context,
                 predecessor = %rotation.predecessor,
                 successor = %rotation.successor,
-                "a turn ended without settling its rotation; the kernel abandons it, so {} stays live and successor {} is archived",
+                "a turn ended without settling its rotation; {} stays live, and successor {} is handed to the kernel's abandon task (failing that, the next rotation or the next start abandons it)",
                 rotation.name,
                 rotation.successor.short(),
             );

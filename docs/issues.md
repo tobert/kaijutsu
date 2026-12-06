@@ -100,6 +100,9 @@ From reviews of the board slices (`docs/board.md`):
 
 A rotation asked for inside a context's own running turn now defers its archive to that turn's end: the turn takes one more inference with only `done` offered, then the `archive` lifecycle runs and one transaction archives the predecessor and moves its label, ring seat, and handoff pointer (`docs/contexts.md`, "Rotation, handoffs, and archive"). A cold review of that change raised nine findings; its three blockers are fixed. Open:
 
+- **The unsettled-rotation abandon can skip** (kaibo, 2026-12-06). `abandon_unsettled_rotation` (`kj/rotate.rs`) returns when the context's rotation slot is busy or the recorded successor differs (two orphan rows; `pending_rotation_successor` returns the oldest), and the channel message is gone: the successor stays live and unlabeled, with no notice, until the next rotation or start. It also runs its SQLite and block writes on a tokio worker while holding the slot, so a concurrent `kj context rotate` refuses meanwhile.
+- **Only `kj wait` counts a settling rotation as in flight.** The ACP quiet poll, `kj drive --if-idle`, and `kj context info` read `turn_in_flight` alone; and a `Reserved` rotation on the immediate path (create and archive lifecycles running) reads as idle to `kj wait` too.
+- **`take_rotation` writes `Settling` before it matches** (`runtime/turn_state.rs`), so a `Reserved` or `Settling` arm would leave a `Settling` entry no guard clears. Unreachable today: only `Pending` carries an owner.
 - A crash between `--migrate`/`--compact` copying the successor document and
   the row transaction leaves an orphan Conversation document. The error paths
   delete it, but no boot sweep covers the crash window; row-first needs
@@ -736,7 +739,7 @@ wire suites on 2 MiB and keep a sensor that fails when a nest outgrows it
 - **Lossy text round-trips:** `EditorCore::insert_at` normalizes text and strips trailing newlines, leaving buffers short of final newlines until hydration.
 
 ### Retries & Rate Limits
-- **Error classification:** Statuses now share `LlmError::from_http_status` (4xx other than 408/409/425/429 and unreadable replies are permanent, and the Decisions API retry list shares that table through `http_status_is_transient`; retries stop at `MAX_LLM_RETRIES`, 2). Still open: a 2xx body that fails to parse in a non-streaming call, and 503 bodies outside OpenAI's error shape, were not checked against live providers; `CompletionError` and `LlmError::ApiError` raised from stream-start `Unknown` kinds remain retriable.
+- **Error classification:** Statuses now share `LlmError::from_http_status` (4xx other than 408/409/425/429 and unreadable replies are permanent, and the Decisions API retry list shares that table through `http_status_is_transient`; retries stop at `MAX_LLM_RETRIES`, 2). Still open: a 2xx body that fails to parse in a non-streaming call, and 503 bodies outside OpenAI's error shape, were not checked against live providers; `CompletionError` and `LlmError::ApiError` raised from stream-start `Unknown` kinds remain retriable. OpenAI billing codes other than `insufficient_quota` and `billing_error` (e.g. `billing_hard_limit_reached`) still read as a retried 429, and the chat path checks `code` and `type` while Responses takes `code` first.
 - **Lock contention & burst limits:** Concurrency limits and queue timeouts need tuning under heavy load, and SQLite locking across editor sessions and council megakernels stalls concurrent work.
 - **Deadlines and timeouts:** Endpoints give free slots regardless of elapsed caller deadlines; long-running shell calls need robust timeout policy enforcement.
 
