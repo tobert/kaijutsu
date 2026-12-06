@@ -55,10 +55,11 @@ const NOTIF_CAPACITY: usize = 256;
 const SUBSCRIPTION_TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Unsubscribe every `(context, instance, server, uri)` together, best-effort, under one
-/// [`SUBSCRIPTION_TEARDOWN_TIMEOUT`]: N unresponsive servers must not cost N waits.
+/// `window`: N unresponsive servers must not cost N waits.
 async fn unsubscribe_bounded(
     items: Vec<(ContextId, InstanceId, Arc<dyn McpServerLike>, String)>,
     during: &str,
+    window: std::time::Duration,
 ) {
     let all = futures::future::join_all(items.into_iter().map(
         |(ctx_id, instance, server, uri)| async move {
@@ -74,10 +75,10 @@ async fn unsubscribe_bounded(
             }
         },
     ));
-    if tokio::time::timeout(SUBSCRIPTION_TEARDOWN_TIMEOUT, all).await.is_err() {
+    if tokio::time::timeout(window, all).await.is_err() {
         tracing::warn!(
             "unsubscribing during {during} did not finish within \
-             {SUBSCRIPTION_TEARDOWN_TIMEOUT:?}; abandoning the rest",
+             {window:?}; abandoning the rest",
         );
     }
 }
@@ -647,6 +648,7 @@ impl Broker {
         self: &Arc<Self>,
         instance: &InstanceId,
         server: Option<&Arc<dyn McpServerLike>>,
+        window: std::time::Duration,
     ) {
         // Collect (context_id, uri) pairs we need to tear down, then drop
         // the lock before awaiting on the server.
@@ -677,7 +679,7 @@ impl Broker {
                 .into_iter()
                 .map(|(ctx_id, uri)| (ctx_id, instance.clone(), server.clone(), uri))
                 .collect();
-            unsubscribe_bounded(items, "unregister").await;
+            unsubscribe_bounded(items, "unregister", window).await;
         }
     }
 
@@ -726,19 +728,11 @@ impl Broker {
         let server_arc = self.instances.write().await.remove(id);
         self.policies.write().await.remove(id);
         self.semaphores.write().await.remove(id);
-        // The second sweep catches an in-flight `subscribe()` that finished after remove;
-        // both share one window.
-        let sweeps = async {
-            self.teardown_subscriptions_for_instance(id, server_arc.as_ref()).await;
-            self.teardown_subscriptions_for_instance(id, server_arc.as_ref()).await;
-        };
-        if tokio::time::timeout(SUBSCRIPTION_TEARDOWN_TIMEOUT, sweeps).await.is_err() {
-            tracing::warn!(
-                instance = %id,
-                "unregister: subscription teardown did not finish within \
-                 {SUBSCRIPTION_TEARDOWN_TIMEOUT:?}; abandoning the rest",
-            );
-        }
+        // The second sweep catches an in-flight `subscribe()` that finished after remove. Each
+        // gets half the window so a hung first cannot starve the second, and the total stays one.
+        let half = SUBSCRIPTION_TEARDOWN_TIMEOUT / 2;
+        self.teardown_subscriptions_for_instance(id, server_arc.as_ref(), half).await;
+        self.teardown_subscriptions_for_instance(id, server_arc.as_ref(), half).await;
 
         // Shut down the server directly (external subprocesses may not exit on transport EOF alone).
         if let Some(server) = &server_arc
@@ -919,7 +913,7 @@ impl Broker {
                 .into_iter()
                 .map(|uri| (context_id, instance.clone(), server.clone(), uri))
                 .collect();
-            unsubscribe_bounded(items, "binding narrowing").await;
+            unsubscribe_bounded(items, "binding narrowing", SUBSCRIPTION_TEARDOWN_TIMEOUT).await;
         }
     }
 
@@ -1153,7 +1147,7 @@ impl Broker {
                     items.push((*context_id, instance, server, uri));
                 }
             }
-            unsubscribe_bounded(items, "clear_binding").await;
+            unsubscribe_bounded(items, "clear_binding", SUBSCRIPTION_TEARDOWN_TIMEOUT).await;
         }
         // Drop any parent-block entries for this context.
         self.resource_parents
@@ -2828,7 +2822,7 @@ impl Broker {
             };
             if unwatched {
                 let items = vec![(ctx.context_id, instance.clone(), server, uri.to_string())];
-                unsubscribe_bounded(items, "subscribe rollback").await;
+                unsubscribe_bounded(items, "subscribe rollback", SUBSCRIPTION_TEARDOWN_TIMEOUT).await;
             }
             return Err(e);
         }
@@ -6161,6 +6155,51 @@ mod tests {
             "both sweeps share one window; took {:?}",
             start.elapsed(),
         );
+    }
+
+    /// A hanging first sweep must not consume the second sweep's time: the second
+    /// reaches a racing subscribe well before the whole window is spent.
+    #[tokio::test(start_paused = true)]
+    async fn unregister_second_sweep_runs_after_a_hanging_first() {
+        let (broker, _store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "res").await;
+        let server = Arc::new(
+            ResourceMock::new("res")
+                .with_text_resource("file:///a", "A")
+                .with_text_resource("file:///b", "B"),
+        );
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let mut call_ctx = CallContext::test();
+        call_ctx.context_id = ctx;
+        let id = InstanceId::new("res");
+        broker.subscribe(&id, "file:///a", &call_ctx).await.unwrap();
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *server.read_gate.lock().unwrap() = Some(gate.clone());
+        let racing = {
+            let (broker, id, call_ctx) = (broker.clone(), id.clone(), call_ctx.clone());
+            tokio::spawn(async move { broker.subscribe(&id, "file:///b", &call_ctx).await })
+        };
+        while server.read_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+        server.unsubscribe_hangs.store(true, std::sync::atomic::Ordering::SeqCst);
+        let unregister = {
+            let (broker, id) = (broker.clone(), id.clone());
+            tokio::spawn(async move { broker.unregister(&id).await })
+        };
+        sleep(Duration::from_secs(1)).await;
+        gate.notify_one();
+        racing.await.unwrap().unwrap();
+
+        // The window is 5s; a second sweep sharing it would not have started by 4s.
+        sleep(Duration::from_secs(3)).await;
+        assert_eq!(
+            server.unsubscribe_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the second sweep reached the racing subscribe",
+        );
+        unregister.await.unwrap().unwrap();
     }
 
     /// Unbinding a context whose servers never answer `unsubscribe` waits once.
