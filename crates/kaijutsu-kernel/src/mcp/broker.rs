@@ -54,6 +54,33 @@ const NOTIF_CAPACITY: usize = 256;
 /// Bound on one teardown's `unsubscribe` calls (unregister, unbind, binding reset).
 const SUBSCRIPTION_TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+type PendingKey = (ContextId, InstanceId, String);
+
+/// One in-flight `subscribe` counted as a watcher until it is dropped.
+struct PendingSubscribe<'a> {
+    map: &'a std::sync::Mutex<HashMap<PendingKey, usize>>,
+    key: PendingKey,
+}
+
+impl<'a> PendingSubscribe<'a> {
+    fn enter(map: &'a std::sync::Mutex<HashMap<PendingKey, usize>>, key: PendingKey) -> Self {
+        *map.lock().unwrap().entry(key.clone()).or_default() += 1;
+        Self { map, key }
+    }
+}
+
+impl Drop for PendingSubscribe<'_> {
+    fn drop(&mut self) {
+        let mut map = self.map.lock().unwrap();
+        if let Some(n) = map.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
 /// Unsubscribe every `(context, instance, server, uri)` together, best-effort, under one
 /// `window`: N unresponsive servers must not cost N waits.
 async fn unsubscribe_bounded(
@@ -178,7 +205,7 @@ pub struct Broker {
     subscriptions: Mutex<HashMap<ContextId, HashSet<(InstanceId, String)>>>,
     /// `subscribe` calls between `server.subscribe` and their row: they count as watchers
     /// in `unwatched_only`, so a sibling's unsubscribe cannot stop the stream under them.
-    pending_subscribes: std::sync::Mutex<HashMap<(ContextId, InstanceId, String), usize>>,
+    pending_subscribes: std::sync::Mutex<HashMap<PendingKey, usize>>,
     /// Parent block id for each subscribed resource, used to thread `ResourceUpdated` re-reads.
     resource_parents: Mutex<HashMap<(ContextId, InstanceId, String), BlockId>>,
     /// Builtin hook registry looked up by name (wire omits `Arc<dyn Hook>`).
@@ -2793,22 +2820,11 @@ impl Broker {
         let key = (ctx.context_id, instance.clone(), uri.to_string());
 
         // Count as a watcher before the upstream call, until the row exists.
-        *self.pending_subscribes.lock().unwrap().entry(key.clone()).or_default() += 1;
-        let done_pending = || {
-            let mut pending = self.pending_subscribes.lock().unwrap();
-            if let Some(n) = pending.get_mut(&key) {
-                *n -= 1;
-                if *n == 0 {
-                    pending.remove(&key);
-                }
-            }
-        };
+        // A guard, so a caller that drops this future mid-await stops counting too.
+        let pending = PendingSubscribe::enter(&self.pending_subscribes, key.clone());
 
         // Subscribe first: a refused subscribe must leave no block or parent row.
-        if let Err(e) = server.subscribe(uri, ctx).await {
-            done_pending();
-            return Err(e);
-        }
+        server.subscribe(uri, ctx).await?;
 
         let has_parent = self.resource_parents.lock().await.contains_key(&key);
         let seeded = if has_parent {
@@ -2828,7 +2844,7 @@ impl Broker {
             }
         };
         if let Err(e) = seeded {
-            done_pending();
+            drop(pending);
             // Stop the stream unless a sibling context still watches this URI.
             let unwatched = {
                 let subs = self.subscriptions.lock().await;
@@ -2847,7 +2863,7 @@ impl Broker {
             .entry(ctx.context_id)
             .or_default()
             .insert((instance.clone(), uri.to_string()));
-        done_pending();
+        drop(pending);
         Ok(())
     }
 
@@ -6687,6 +6703,39 @@ mod tests {
         gate.notify_one();
         racing.await.unwrap().unwrap();
         assert!(server.was_subscribed("file:///a"), "c's subscribe completed with a live stream");
+    }
+
+    /// A subscribe cancelled mid-read stops counting as a watcher: the last
+    /// real watcher's unsubscribe still stops the stream.
+    #[tokio::test]
+    async fn a_cancelled_subscribe_does_not_keep_the_stream_alive() {
+        let (broker, store, ctx_a) = wired_broker().await;
+        let ctx_c = ContextId::new();
+        store.create_document(ctx_c, DocumentKind::File, Some("rust".into())).unwrap();
+        bind(&broker, ctx_a, "res").await;
+        bind(&broker, ctx_c, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let id = InstanceId::new("res");
+        let mut call_a = CallContext::test();
+        call_a.context_id = ctx_a;
+        let mut call_c = CallContext::test();
+        call_c.context_id = ctx_c;
+        broker.subscribe(&id, "file:///a", &call_a).await.unwrap();
+
+        *server.read_gate.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
+        let racing = {
+            let (broker, id, call_c) = (broker.clone(), id.clone(), call_c.clone());
+            tokio::spawn(async move { broker.subscribe(&id, "file:///a", &call_c).await })
+        };
+        while server.read_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+        racing.abort();
+        let _ = racing.await;
+
+        broker.unsubscribe(&id, "file:///a", &call_a).await.unwrap();
+        assert!(!server.was_subscribed("file:///a"), "no watcher is left, so the stream stops");
     }
 
     /// A subscribe whose root block cannot be written has no parent for updates to
