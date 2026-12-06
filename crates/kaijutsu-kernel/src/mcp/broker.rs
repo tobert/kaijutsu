@@ -2811,9 +2811,23 @@ impl Broker {
         }
 
         let has_parent = self.resource_parents.lock().await.contains_key(&key);
-        if !has_parent
-            && let Err(e) = self.read_resource(instance, uri, ctx).await
-        {
+        let seeded = if has_parent {
+            Ok(())
+        } else {
+            // `read_resource` logs a failed block insert and answers Ok; updates need the parent.
+            match self.read_resource(instance, uri, ctx).await {
+                Ok(_) if self.documents.read().await.is_some()
+                    && !self.resource_parents.lock().await.contains_key(&key) =>
+                {
+                    Err(McpError::Protocol(format!(
+                        "subscribe {uri}: the root resource block could not be written"
+                    )))
+                }
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            }
+        };
+        if let Err(e) = seeded {
             done_pending();
             // Stop the stream unless a sibling context still watches this URI.
             let unwatched = {
@@ -6673,6 +6687,27 @@ mod tests {
         gate.notify_one();
         racing.await.unwrap().unwrap();
         assert!(server.was_subscribed("file:///a"), "c's subscribe completed with a live stream");
+    }
+
+    /// A subscribe whose root block cannot be written has no parent for updates to
+    /// thread under; it fails and stops the stream rather than recording a dead row.
+    #[tokio::test]
+    async fn a_subscribe_whose_block_insert_fails_is_rolled_back() {
+        let (broker, _store, _ctx) = wired_broker().await;
+        let orphan = ContextId::new(); // no document: the block insert errors
+        bind(&broker, orphan, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let mut call_ctx = CallContext::test();
+        call_ctx.context_id = orphan;
+
+        broker
+            .subscribe(&InstanceId::new("res"), "file:///a", &call_ctx)
+            .await
+            .expect_err("no parent block exists");
+
+        assert!(!server.was_subscribed("file:///a"), "the upstream subscription is undone");
+        assert!(broker.subscriptions.lock().await.is_empty(), "no subscription row");
     }
 
     /// One context's unsubscribe must not stop a sibling's stream for the same URI.
