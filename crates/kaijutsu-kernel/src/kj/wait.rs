@@ -1013,7 +1013,7 @@ mod tests {
         turns.open_ingress(context, lease.id(), lease.interrupt());
         let reservation = turns.try_reserve_rotation(context).expect("reserve");
         let rotation = PendingRotation {
-            predecessor: context, successor: ContextId::new(), label: None, name: "rotating".into(),
+            predecessor: context, successor: ContextId::new(), name: "rotating".into(),
             principal, actor: principal, reviewer: None, session: kaijutsu_types::SessionId::new(),
         };
         assert!(matches!(turns.begin_rotation_signoff(context, reservation, rotation), SignoffAsk::Taken));

@@ -30,8 +30,6 @@ type ActiveTurns = HashMap<ContextId, std::collections::BTreeMap<TurnId, ActiveT
 pub(crate) struct PendingRotation {
     pub predecessor: ContextId,
     pub successor: ContextId,
-    /// The predecessor's label when the rotation began; the successor takes it.
-    pub label: Option<String>,
     /// The predecessor's display name, for messages.
     pub name: String,
     /// Who asked for the rotation; the archive lifecycle runs as this caller.
@@ -871,7 +869,6 @@ mod rotation_tests {
         PendingRotation {
             predecessor: context,
             successor: ContextId::new(),
-            label: Some("seat".into()),
             name: "seat".into(),
             principal: PrincipalId::new(),
             actor: PrincipalId::new(),

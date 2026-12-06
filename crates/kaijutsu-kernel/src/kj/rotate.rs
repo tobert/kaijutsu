@@ -773,7 +773,7 @@ impl KjDispatcher {
                  {fate}{name} stays live, and its archive lifecycle already ran"
             ));
         }
-        let moved = match self.hand_over_to_successor(predecessor.context_id, successor_id, predecessor.label.as_deref()) {
+        let moved = match self.hand_over_to_successor(predecessor.context_id, successor_id) {
             Ok((moved, label_error)) => {
                 attempt.committed();
                 match label_error {
@@ -971,7 +971,6 @@ impl KjDispatcher {
             crate::runtime::turn_state::PendingRotation {
                 predecessor: predecessor.context_id,
                 successor,
-                label: predecessor.label.clone(),
                 name: name.to_string(),
                 principal: caller.principal_id,
                 actor: caller.actor_id,
@@ -1036,7 +1035,6 @@ impl KjDispatcher {
         &self,
         predecessor: ContextId,
         successor: ContextId,
-        label: Option<&str>,
     ) -> Result<(usize, Option<String>), String> {
         let commit = self.kernel_db().lock().commit_rotation(predecessor, successor).map_err(|e| e.to_string())?;
         self.archived_in_router(commit.shadows.iter().copied());
@@ -1044,7 +1042,9 @@ impl KjDispatcher {
         self.delete_persisted_attachments(commit.shadows.iter().copied().chain(std::iter::once(predecessor)));
         self.attach_from_rows(successor, None);
         self.kernel().repls().rebind_context(predecessor, successor);
-        let label_error = label.and_then(|label| {
+        // The committed label, not one read when the rotation began: a rename
+        // or retag during the signoff is what the row transferred.
+        let label_error = commit.label.as_deref().and_then(|label| {
             let mut drift = self.drift_router().write();
             drift.rename(successor, Some(label)).err().map(|e| e.to_string())
         });
@@ -1068,7 +1068,7 @@ impl KjDispatcher {
     ) -> Result<String, String> {
         use crate::runtime::turn_state::PendingRotation;
         let PendingRotation {
-            predecessor, successor, label, name, principal, actor, reviewer, session,
+            predecessor, successor, name, principal, actor, reviewer, session,
         } = rotation;
         let caller = KjCaller {
             principal_id: principal,
@@ -1081,7 +1081,7 @@ impl KjDispatcher {
             privileged: false,
             cancel: tokio_util::sync::CancellationToken::new(),
         };
-        let settled = self.settle_rotation_steps(&caller, predecessor, successor, label.as_deref(), &name).await;
+        let settled = self.settle_rotation_steps(&caller, predecessor, successor, &name).await;
         match settled {
             Ok(message) => {
                 self.record_rotation_notice(predecessor, &message);
@@ -1101,7 +1101,6 @@ impl KjDispatcher {
         caller: &KjCaller,
         predecessor: ContextId,
         successor: ContextId,
-        label: Option<&str>,
         name: &str,
     ) -> Result<String, String> {
         // The predecessor left its tracks when the rotation began.
@@ -1147,7 +1146,7 @@ impl KjDispatcher {
                 "{e}; {fate}{name} stays live. Scripts its archive lifecycle already ran keep their effects"
             ));
         }
-        match self.hand_over_to_successor(predecessor, successor, label) {
+        match self.hand_over_to_successor(predecessor, successor) {
             Ok((moved, label_error)) => {
                 attempt.committed();
                 // A turn queued behind this one would start on a context that
