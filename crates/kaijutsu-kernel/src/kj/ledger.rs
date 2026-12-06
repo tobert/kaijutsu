@@ -674,9 +674,9 @@ impl KjDispatcher {
             lines.push(String::new());
         }
         if newest_first {
-            lines.push("see full detail with: kj ledger show <request-id>".into());
+            lines.push("see full detail with: kj ledger show '<request-id>'".into());
         } else {
-            lines.push("answer with: kj ledger allow <request-id>  |  kj ledger deny <request-id>".into());
+            lines.push("answer with: kj ledger allow '<request-id>'  |  kj ledger deny '<request-id>'".into());
         }
         KjResult::ok_with_data(lines.join("\n"), data)
     }
@@ -1181,7 +1181,7 @@ impl KjDispatcher {
             "builtin: every kj verb declaring Read, kj ledger, and kj … --help are allowed beneath these"
                 .to_string(),
         );
-        lines.push("forget with: kj ledger forget <rule-id>".into());
+        lines.push("forget with: kj ledger forget '<rule-id>'".into());
         KjResult::ok_with_data(lines.join("\n"), data)
     }
 
@@ -1288,7 +1288,7 @@ impl KjDispatcher {
             lines.push(notice);
             lines.push(String::new());
         }
-        lines.push("see one run's scripts with: kj ledger runs <run-id>".into());
+        lines.push("see one run's scripts with: kj ledger runs '<run-id>'".into());
         KjResult::ok_with_data(lines.join("\n"), data)
     }
 
@@ -1405,7 +1405,7 @@ impl KjDispatcher {
         lines.push(format!(
             "STREAK is bumps in a row since the seat's last submission that was not bumped (it ran or asked); window {since}."
         ));
-        lines.push("see one seat's submissions with: kj ledger bumps --context <context>".into());
+        lines.push("see one seat's submissions with: kj ledger bumps --context '<context>'".into());
         KjResult::ok_with_data(lines.join("\n"), data)
     }
 
@@ -1558,7 +1558,7 @@ impl KjDispatcher {
             (false, None) => {
                 return KjResult::Err(
                     "kj ledger signal add: give --auto-allow (create a new advisory ask) or \
-                     --request-id <id> (attach to an existing one)"
+                     --request-id '<id>' (attach to an existing one)"
                         .to_string(),
                 );
             }

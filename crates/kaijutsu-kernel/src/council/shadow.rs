@@ -452,7 +452,7 @@ fn judge_character(db: &crate::kernel_db::KernelDb, name: &str) -> KernelDbResul
             "the council names judge {name}, which is retired; name another judge in gate.toml"
         ))),
         None => Err(KernelDbError::Validation(format!(
-            "the council names judge {name}, which is no character; `kj character create {name} --rc judge` makes it"
+            "the council names judge {name}, which is no character; `kj character create '{name}' --rc judge` makes it"
         ))),
     }
 }
@@ -622,7 +622,7 @@ fn shadow_server(
         let name = performer.map(|p| db.name_for(p)).unwrap_or_else(|| "(none)".into());
         return Ok(Some(Err(format!(
             "the shadow has none: its judge character {name} had no model when the shadow was made; \
-             `kj character model set {name} <council-backend>/<model>`, then archive {} so the next gate call makes another",
+             `kj character model set '{name}' '<council-backend>/<model>'`, then archive {} so the next gate call makes another",
             db.context_name(shadow)
         ))));
     };

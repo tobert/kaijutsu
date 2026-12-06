@@ -128,7 +128,7 @@ impl KjDispatcher {
             Ok(Some(row)) => Ok(row),
             Ok(None) => Err(format!(
                 "kj handoff {verb}: principal {} has no character — \
-                 `kj character create <name>` first",
+                 `kj character create '<name>'` first",
                 caller.actor_id.short()
             )),
             Err(e) => Err(format!("kj handoff {verb}: {e}")),
@@ -167,7 +167,7 @@ impl KjDispatcher {
         if target.retired_at.is_some() {
             return KjResult::Err(format!(
                 "kj handoff note: {} is retired — its handoff log is read-only \
-                 (`kj handoff tail {}` still works)",
+                 (`kj handoff tail '{}'` still works)",
                 target.name, target.name
             ));
         }
@@ -179,7 +179,7 @@ impl KjDispatcher {
         match self.kernel_db().lock().get_context(ctx) {
             Ok(Some(row)) if row.is_archived() => return KjResult::Err(format!(
                 "kj handoff note: {}'s handoff log {} is archived, so it takes no new notes; \
-                 `kj context promote {}` restores it, or `kj context rotate` of a live log starts a fresh one",
+                 `kj context promote '{}'` restores it, or `kj context rotate` of a live log starts a fresh one",
                 target.name, ctx.short(), ctx.short()
             )),
             Ok(Some(_)) => {}

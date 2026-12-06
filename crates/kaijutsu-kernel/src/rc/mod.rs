@@ -295,7 +295,7 @@ impl<'a> RcInvocation<'a> {
 pub(crate) fn performer_rc_dir(sheet: &crate::kernel_db::CharacterRow) -> Result<String, String> {
     sheet.rc_dir.clone().filter(|dir| !dir.is_empty()).ok_or_else(|| format!(
         "{name} names no rc directory, so a context it performs cannot run its lifecycle; \
-         `kj character set {name} --rc <dir>` names one",
+         `kj character set '{name}' --rc '<dir>'` names one",
         name = sheet.name,
     ))
 }

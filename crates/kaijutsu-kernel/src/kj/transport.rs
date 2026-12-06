@@ -752,7 +752,7 @@ impl KjDispatcher {
                 Ok(Some(_)) => {}
                 Ok(None) => return KjResult::Err(format!(
                     "kj transport repeat: context {} is not attached to track '{}'; a repeat plays on \
-                     the caller's own track (`kj transport attach --track {}` first)",
+                     the caller's own track (`kj transport attach --track '{}'` first)",
                     ctx.short(), track.as_str(), track.as_str()
                 )),
                 Err(e) => return KjResult::Err(format!("kj transport repeat: reading attachment: {e}")),
@@ -824,7 +824,7 @@ impl KjDispatcher {
             }),
             many => Err(format!(
                 "kj transport: context {} is attached to {} tracks — \
-                 pass --track <name> to disambiguate",
+                 pass --track '<name>' to disambiguate",
                 ctx.short(),
                 many.len()
             )),
@@ -900,7 +900,7 @@ impl KjDispatcher {
                 many => {
                     return Err(format!(
                         "kj transport attach: context {} is attached to {} tracks — \
-                         pass --track <name>",
+                         pass --track '<name>'",
                         ctx.short(),
                         many.len()
                     ));

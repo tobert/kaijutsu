@@ -409,7 +409,7 @@ impl KjDispatcher {
             let id = row.context_id.to_hex();
             return Err(format!(
                 "label '{label}' is already in use by context {id} — switch to it with \
-                 `kj context switch {id}`, or fork under a different --name"
+                 `kj context switch '{id}'`, or fork under a different --name"
             ));
         }
         Ok(())
@@ -2799,7 +2799,7 @@ mod tests {
             let child = d.kernel_db().lock().find_context_by_label(label).unwrap().unwrap().context_id;
             let warning = format!(
                 "\nwarning: context {short} has cwd /, which is almost always a mistake; \
-                 set its work tree with `kj context set {short} --cwd DIR`", short = child.short());
+                 set its work tree with `kj context set '{short}' --cwd DIR`", short = child.short());
             assert_eq!(result.message().contains(&warning), warned, "{label}: {}", result.message());
         }
     }

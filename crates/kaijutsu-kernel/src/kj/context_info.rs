@@ -299,7 +299,7 @@ fn model_and_slots(view: &InfoView<'_>) -> Result<Option<Section>, String> {
                             g.guardian_name, g.backend, g.model
                         )
                     } else {
-                        "no guardian bound (bind with `kj character set <char> --guardian <g>` or `kj context set --guardian <g>`)".to_string()
+                        "no guardian bound (bind with `kj character set '<char>' --guardian '<g>'` or `kj context set --guardian '<g>'`)".to_string()
                     };
                     (None, None, Some(why))
                 }

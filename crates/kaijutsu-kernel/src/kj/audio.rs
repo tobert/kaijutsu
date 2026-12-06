@@ -671,7 +671,7 @@ impl KjDispatcher {
         if !font.is_file() {
             return KjResult::Err(format!(
                 "kj audio render: no SoundFont at {} — install a General MIDI .sf2 file there \
-                 or pass --soundfont <path>",
+                 or pass --soundfont '<path>'",
                 font.display()
             ));
         }

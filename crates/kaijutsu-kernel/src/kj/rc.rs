@@ -278,7 +278,7 @@ impl KjDispatcher {
             Some(c) => c,
             None => {
                 return KjResult::Err(
-                    "kj rc add: missing content\nusage: kj rc add <path> --content <body>"
+                    "kj rc add: missing content\nusage: kj rc add '<path>' --content '<body>'"
                         .to_string(),
                 );
             }
@@ -289,7 +289,7 @@ impl KjDispatcher {
         if self.rc_exists(path).await {
             return KjResult::Err(format!(
                 "kj rc add: '{path}' already exists\n\
-                 rewrite it in place with `vi {path}`, or `kj rc rm {path}` first"
+                 rewrite it in place with `vi '{path}'`, or `kj rc rm '{path}'` first"
             ));
         }
         if let Err(e) = self.write_rc_file(path, content).await {

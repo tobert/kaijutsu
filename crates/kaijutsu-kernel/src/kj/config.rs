@@ -169,7 +169,7 @@ impl KjDispatcher {
                 "{message}\n\
                  kj config reset: the host file was written, but its cached copy was not \
                  refreshed, so reads still serve the old text: {refusal}; then run \
-                 `kj config reset {canonical}` again."
+                 `kj config reset '{canonical}'` again."
             ));
         }
         result
@@ -595,7 +595,7 @@ mod tests {
         let KjResult::Err(message) = refused else { panic!("a stale cache is not a clean success: {refused:?}") };
         assert!(message.contains("the host file was written"), "{message}");
         assert!(message.contains(&format!("editor session {}", id.as_u64())), "names the session: {message}");
-        assert!(message.contains("kj config reset /config/kernel/theme.toml"), "says what to run: {message}");
+        assert!(message.contains("kj config reset '/config/kernel/theme.toml'"), "says what to run: {message}");
         assert_eq!(
             d.read_config_content(path).await.unwrap().as_deref(),
             Some(crate::config_seed::DEFAULT_THEME),

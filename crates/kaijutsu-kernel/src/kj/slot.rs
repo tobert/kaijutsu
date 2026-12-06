@@ -356,7 +356,7 @@ impl KjDispatcher {
                     }
                     Ok(None) => {
                         return KjResult::Err(format!(
-                            "kj character model set: character '{character}' not found (`kj character create {character}` first)"
+                            "kj character model set: character '{character}' not found (`kj character create '{character}'` first)"
                         ));
                     }
                     Err(e) => return KjResult::Err(format!("kj character model set: {e}")),
@@ -434,7 +434,7 @@ impl KjDispatcher {
                 let mut text = match &model {
                     Some(m) => format!("{character}: {}", model_summary(m, &backends)),
                     None => format!(
-                        "{character} has no model (`kj character model set {character} BACKEND/MODEL`)"
+                        "{character} has no model (`kj character model set '{character}' BACKEND/MODEL`)"
                     ),
                 };
                 for tool in &hosted {
@@ -530,7 +530,7 @@ fn max_tokens_warnings(
         None if needs_max_tokens => format!(
             " — WARN: no max_tokens in the settings or in the model's row. This backend \
              requires it to create a context for {character}. Set `--max-tokens` here or run \
-             `kj backend model set {} {model} --max-tokens N`", backend.name
+             `kj backend model set '{}' '{model}' --max-tokens N`", backend.name
         ),
         Some(effective) => match thinking_budget {
             Some(tb) if tb >= effective => format!(
@@ -573,7 +573,7 @@ impl KjDispatcher {
                     }
                     Ok(None) => {
                         return KjResult::Err(format!(
-                            "kj character slot set: character '{character}' not found (`kj character create {character}` first)"
+                            "kj character slot set: character '{character}' not found (`kj character create '{character}'` first)"
                         ));
                     }
                     Err(e) => return KjResult::Err(format!("kj character slot set: {e}")),
@@ -680,7 +680,7 @@ fn slot_listing(
     let mut lines = Vec::new();
     if slots.is_empty() {
         let roles = crate::model_resolution::CHARACTER_SLOT_ROLES.join("|");
-        lines.push(format!("{character} has no slots (`kj character slot set {character} {roles} BACKEND/MODEL`)"));
+        lines.push(format!("{character} has no slots (`kj character slot set '{character}' '{roles}' BACKEND/MODEL`)"));
     }
     for s in slots {
         let backend = backends.get(&s.backend_id).cloned().unwrap_or_else(|| "(missing backend)".to_string());
@@ -857,7 +857,7 @@ mod tests {
         let r = d.dispatch(&argv(&["character", "slot", "list", "house"]), &test_caller()).await;
         let roles = crate::model_resolution::CHARACTER_SLOT_ROLES.join("|");
         assert!(
-            r.message().contains(&format!("kj character slot set house {roles} BACKEND/MODEL")),
+            r.message().contains(&format!("kj character slot set 'house' '{roles}' BACKEND/MODEL")),
             "{}",
             r.message()
         );
@@ -903,7 +903,7 @@ mod tests {
         };
         let bare = d.dispatch(&set("distill", &[]), &c).await;
         assert!(bare.message().contains("WARN") && bare.message().contains("no max_tokens"), "{}", bare.message());
-        assert!(bare.message().contains("kj backend model set anthropic claude-opus-5"), "{}", bare.message());
+        assert!(bare.message().contains("kj backend model set 'anthropic' 'claude-opus-5'"), "{}", bare.message());
         let sized = d.dispatch(&set("distill", &["--max-tokens", "4096"]), &c).await;
         assert!(!sized.message().contains("WARN"), "{}", sized.message());
         // A council server needs no max_tokens, by its backend's kind.
@@ -1118,7 +1118,7 @@ mod tests {
         assert!(set.is_ok(), "{set:?}");
         let refused = d.dispatch(&argv(&["character", "set", "house", "--root"]), &c).await;
         assert!(
-            matches!(&refused, KjResult::Err(m) if m.contains("a root runs no model") && m.contains("kj character model unset house")),
+            matches!(&refused, KjResult::Err(m) if m.contains("a root runs no model") && m.contains("kj character model unset 'house'")),
             "{refused:?}"
         );
         let sheet = d.kernel_db().lock().get_character_by_name("house").unwrap().unwrap();
@@ -1272,7 +1272,7 @@ mod tests {
                 let r = d.dispatch(&argv(&words), &c).await;
                 assert!(
                     matches!(&r, KjResult::Err(m) if m.contains("a character has one model")
-                        && m.contains("kj character model set house <backend>/<model>")),
+                        && m.contains("kj character model set 'house' '<backend>/<model>'")),
                     "{verb} {role}: {r:?}"
                 );
             }

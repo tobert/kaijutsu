@@ -524,7 +524,7 @@ impl FileToolsServer {
             return ExecResult::failure(1, format!(
                 "{path}: has unsaved changes in a buffer and changed on disk since it was read; \
                  nothing was edited. Keep the buffer with the editor's :w!, or drop it with \
-                 `kj swap discard {path}` so the disk text wins."));
+                 `kj swap discard '{path}'` so the disk text wins."));
         }
 
         let plan = if let Some(anchor) = &p.anchor {

@@ -244,7 +244,7 @@ impl KjDispatcher {
                 None => String::new(),
             };
             return Err(format!(
-                "{} slot {} has no max_tokens, which backend {} requires; `kj character slot set {} image {maker} --max-tokens <n>`{archive_note}",
+                "{} slot {} has no max_tokens, which backend {} requires; `kj character slot set '{}' image '{maker}' --max-tokens '<n>'`{archive_note}",
                 slot.existing_shadow.as_deref().unwrap_or(&slot.character),
                 crate::model_resolution::IMAGE,
                 slot.backend,
@@ -253,7 +253,7 @@ impl KjDispatcher {
         }
         let provider = self.kernel.llm().read().await.get(&slot.backend).ok_or_else(|| {
             format!(
-                "backend '{}' of the image slot is not registered (missing key? see `kj backend show {}`)",
+                "backend '{}' of the image slot is not registered (missing key? see `kj backend show '{}'`)",
                 slot.backend, slot.backend
             )
         })?;
@@ -296,7 +296,7 @@ impl KjDispatcher {
         };
         let max_tokens = bound.request_max_tokens(crate::model_resolution::IMAGE).map_err(|error| {
             format!(
-                "{error}; `kj character slot set {} image {maker} --max-tokens <n>`, \
+                "{error}; `kj character slot set '{}' image '{maker}' --max-tokens '<n>'`, \
                  then archive {} so the next request makes a new shadow",
                 bound.character, bound.context
             )
@@ -321,7 +321,7 @@ impl KjDispatcher {
         if source_row.is_archived() {
             return Err(format!(
                 "{} is archived, and a shadow of it would be a live context under an archived senpai. \
-                 Bring it back first with `kj context promote {}`",
+                 Bring it back first with `kj context promote '{}'`",
                 db.context_name(source),
                 source.to_hex()
             ));
@@ -355,7 +355,7 @@ impl KjDispatcher {
             .ok_or_else(|| {
                 format!(
                     "{} cannot get a description: its performer {} has no `image` slot. \
-                     Fix: `kj character slot set {} image <backend>/<model> --max-tokens <n>`",
+                     Fix: `kj character slot set '{}' image '<backend>/<model>' --max-tokens '<n>'`",
                     db.context_name(source),
                     sheet.name,
                     sheet.name
@@ -430,7 +430,7 @@ impl KjDispatcher {
             if source_row.is_archived() {
                 return Err(format!(
                     "{} is archived, and a shadow of it would be a live context under an archived senpai. \
-                     Bring it back first with `kj context promote {}`",
+                     Bring it back first with `kj context promote '{}'`",
                     db.context_name(source),
                     source.to_hex()
                 ));
@@ -453,7 +453,7 @@ impl KjDispatcher {
                 {
                     return Err(format!(
                         "{} cannot get a description: its performer {} has no `image` slot. \
-                         Fix: `kj character slot set {} image <backend>/<model> --max-tokens <n>`",
+                         Fix: `kj character slot set '{}' image '<backend>/<model>' --max-tokens '<n>'`",
                         db.context_name(source),
                         sheet.name,
                         sheet.name
@@ -802,7 +802,7 @@ mod tests {
         let image = media(&w.d, w.source, PICTURE, "image/png");
         let r = describe(&w.d, w.source, image).await;
         assert!(
-            matches!(&r, KjResult::Err(m) if m.contains("kj character slot set describer image <backend>/<model>")),
+            matches!(&r, KjResult::Err(m) if m.contains("kj character slot set 'describer' image '<backend>/<model>'")),
             "{r:?}"
         );
         assert!(w.d.kernel_db().lock().live_shadow(w.source, DESCRIBE_SHADOW).unwrap().is_none(), "no shadow is made");
@@ -1279,7 +1279,7 @@ mod tests {
         assert!(w.d.kernel_db().lock().archive_context(w.source).unwrap());
         let r = describe(&w.d, w.source, image).await;
         assert!(
-            matches!(&r, KjResult::Err(m) if m.contains("archived") && m.contains(&format!("kj context promote {}", w.source.to_hex()))),
+            matches!(&r, KjResult::Err(m) if m.contains("archived") && m.contains(&format!("kj context promote '{}'", w.source.to_hex()))),
             "{r:?}"
         );
         assert!(w.d.kernel_db().lock().fork_children(w.source).unwrap().is_empty(), "no shadow was made");

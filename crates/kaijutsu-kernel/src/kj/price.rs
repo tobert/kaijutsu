@@ -270,7 +270,7 @@ impl KjDispatcher {
         }
         if lines.is_empty() {
             return KjResult::ok_with_data(
-                "Nothing has a price: every cost is unknown. Set a model's with `kj price set <backend>/<model> --input <$/M> --output <$/M>` (`--free` for a local model), a provider-billed tool's with `kj price set-tool <backend> <tool> --per-call <$>`.",
+                "Nothing has a price: every cost is unknown. Set a model's with `kj price set '<backend>/<model>' --input '<$/M>' --output '<$/M>'` (`--free` for a local model), a provider-billed tool's with `kj price set-tool '<backend>' '<tool>' --per-call '<$>'`.",
                 serde_json::Value::Array(names),
             );
         }

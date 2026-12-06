@@ -74,6 +74,8 @@ pub mod search;
 mod edge_tests;
 #[cfg(test)]
 mod retire_tests;
+#[cfg(test)]
+mod hint_quoting_tests;
 pub mod shell_gate;
 pub mod system;
 pub mod stage;
@@ -1119,7 +1121,7 @@ impl KjDispatcher {
         let provider = self.kernel.llm().read().await.get(&provider_name).ok_or_else(|| {
             format!(
                 "distillation: backend '{provider_name}' of the distill slot is not registered \
-                 (missing key? see `kj backend show {provider_name}`)"
+                 (missing key? see `kj backend show '{provider_name}'`)"
             )
         })?;
 
@@ -1225,7 +1227,7 @@ fn unbound_denial(verb: &str, ctx: ContextId, state: &str, label: &str) -> KjRes
          Read this context's Error blocks for why it failed. \
          Repair: `kj context rebind`. Or leave it: `kj context scratch` \
          then `kj context switch scratch` (both ungated), and \
-         `kj context archive {ctx_short}` from there.",
+         `kj context archive '{ctx_short}'` from there.",
         ctx_short = ctx.short()
     ))
 }

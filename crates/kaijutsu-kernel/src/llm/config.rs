@@ -272,7 +272,7 @@ impl BackendConfig {
             if self.api_key_env.is_some() || self.api_key_file.is_some() {
                 return Err(format!(
                     "backend '{}' has kind 'chatgpt', which takes no API key: \
-                     sign it in with `kj backend login {}`",
+                     sign it in with `kj backend login '{}'`",
                     self.name, self.name
                 ));
             }

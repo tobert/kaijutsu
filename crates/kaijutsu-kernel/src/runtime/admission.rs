@@ -29,7 +29,7 @@ impl ContextAdmission {
         let row = db.get_context(context).map_err(|error| format!("could not admit execution in context {context}: {error}"))?
             .ok_or_else(|| format!("context {context} not found; no execution was admitted"))?;
         if row.is_archived() {
-            return Err(format!("context {context} is archived; restore it with `kj context promote {context}` before starting new work"));
+            return Err(format!("context {context} is archived; restore it with `kj context promote '{context}'` before starting new work"));
         }
         Ok(Self { context })
     }

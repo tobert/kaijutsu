@@ -173,7 +173,7 @@ CREATE TABLE IF NOT EXISTS contexts (
     performer    BLOB,
     -- The context this one answers to. NULL only for a character's root
     -- console (`characters.root_ctx`); a trigger refuses any other change to
-    -- NULL. `kj context set <ctx> --senpai <ctx>` is the one writer after creation.
+    -- NULL. `kj context set '<ctx>' --senpai '<ctx>'` is the one writer after creation.
     senpai_ctx   BLOB REFERENCES contexts(context_id),
     persona      TEXT,
     board_id     BLOB REFERENCES boards(board_id),
