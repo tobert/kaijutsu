@@ -82,20 +82,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - External MCP servers never reconnect: a `Down` server stays down
   (`mcp/servers/external.rs`, `mark_down`). A `subscriptions/listen` stream
   re-opens only on the same live peer; a reconnect must re-open them all.
-- `Broker::subscribe` reads the resource (emitting its root block) before
-  `server.subscribe`, so a refused subscribe, such as on a server before
-  2026-07-28, leaves the block and parent row behind (kaibo review).
-- Listen streams are keyed by URI alone, and `Broker::unsubscribe` lacks
-  `teardown_subscriptions_for_context`'s `unwatched_only` guard, so one
-  context's unsubscribe may stop another's stream (kaibo review, unverified).
-- `unregister` sweeps twice (`teardown_subscriptions_for_instance`, then a
-  second sweep for a racing `subscribe`), each under its own
-  `SUBSCRIPTION_TEARDOWN_TIMEOUT`, so a hanging server can cost two windows.
-- `clear_binding` drops subscriptions and parent rows before its fallible
-  durable delete; a failed delete leaves the cached binding live with its
-  subscriptions gone (kaibo review).
-- `shutdown`'s bounded `service.cancel()` has no test; a test server that
-  never finishes its close would pin it.
 - `subscribe` racing `shutdown` (the `closed` flag) has no deterministic
   test; only a multi-thread interleave between `open_listen` returning and
   the insert exposes it.
