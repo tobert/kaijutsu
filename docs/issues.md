@@ -759,7 +759,7 @@ wire suites on 2 MiB and keep a sensor that fails when a nest outgrows it
 - **Lossy text round-trips:** `EditorCore::insert_at` normalizes text and strips trailing newlines, leaving buffers short of final newlines until hydration.
 
 ### Retries & Rate Limits
-- **Error classification:** Statuses now share `LlmError::from_http_status` (4xx other than 408/409/425/429 and unreadable replies are permanent; retries stop at `MAX_LLM_RETRIES`, 2). Still open: a 2xx body that fails to parse in a non-streaming call, and 503 bodies outside OpenAI's error shape, were not checked against live providers; `CompletionError` and `LlmError::ApiError` raised from stream-start `Unknown` kinds remain retriable.
+- **Error classification:** Statuses now share `LlmError::from_http_status` (4xx other than 408/409/425/429 and unreadable replies are permanent, and the Decisions API retry list shares that table through `http_status_is_transient`; retries stop at `MAX_LLM_RETRIES`, 2). Still open: a 2xx body that fails to parse in a non-streaming call, and 503 bodies outside OpenAI's error shape, were not checked against live providers; `CompletionError` and `LlmError::ApiError` raised from stream-start `Unknown` kinds remain retriable.
 - **Lock contention & burst limits:** Concurrency limits and queue timeouts need tuning under heavy load, and SQLite locking across editor sessions and council megakernels stalls concurrent work.
 - **Deadlines and timeouts:** Endpoints give free slots regardless of elapsed caller deadlines; long-running shell calls need robust timeout policy enforcement.
 

@@ -560,12 +560,12 @@ pub enum DecideError {
 }
 
 impl DecideError {
-    /// Whether the same request may pass when sent again: a 408, 425, 429,
+    /// Whether the same request may pass when sent again: a 408, 409, 425, 429,
     /// or 5xx, a timeout, or a transport failure. Any other failure needs a different
     /// request.
     pub fn retryable(&self) -> bool {
         match self {
-            Self::Provider { status, .. } => matches!(*status, 408 | 425 | 429) || *status >= 500,
+            Self::Provider { status, .. } => super::http_status_is_transient(*status),
             Self::Timeout(_) | Self::Transport(_) => true,
             _ => false,
         }
@@ -1028,8 +1028,8 @@ mod tests {
     }
 
     #[test]
-    fn retryable_includes_request_timeout_and_too_early() {
-        for status in [408, 425] {
+    fn retryable_includes_request_timeout_conflict_and_too_early() {
+        for status in [408, 409, 425] {
             assert!(DecideError::Provider { status, message: String::new() }.retryable(), "{status}");
         }
     }
