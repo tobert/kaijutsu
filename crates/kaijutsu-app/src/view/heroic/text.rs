@@ -39,9 +39,6 @@ pub struct HeroicLaneNameplate;
 #[derive(Component)]
 pub struct HeroicStreamRibbon;
 
-#[derive(Component)]
-pub struct HeroicCandidateBarsRoot;
-
 #[derive(Debug, Clone)]
 struct LanePlateSlot {
     entity: Entity,
@@ -62,8 +59,6 @@ pub struct HeroicTextState {
     pub root: Option<Entity>,
     lane_plates: Vec<LanePlateSlot>,
     ribbons: HashMap<ContextId, StreamRibbonSlot>,
-    bar_mesh: Option<Handle<Mesh>>,
-    candidate_slots: HashMap<ContextId, Vec<(Entity, Handle<StandardMaterial>)>>,
 }
 
 /// Spawn text/bars root container under `root`.
@@ -129,7 +124,6 @@ pub fn sync_heroic_text(
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut card_mats: ResMut<Assets<WellCardMaterial>>,
-    mut std_mats: ResMut<Assets<StandardMaterial>>,
     mut msdf_q: Query<(Option<&mut MsdfBlockGlyphs>, &mut Transform, &mut Visibility)>,
 ) {
     let Some(root) = text_state.root else {
@@ -344,94 +338,6 @@ pub fn sync_heroic_text(
                         rslot.last_text = snippet.to_string();
                         rslot.last_refresh = now;
                     }
-                }
-            }
-        }
-    }
-
-    // 3. Cached 3D candidate probability bars beside decision-player crystals (zero per-frame alloc).
-    let bar_mesh = text_state
-        .bar_mesh
-        .get_or_insert_with(|| meshes.add(Cuboid::new(0.08, 1.0, 0.08)))
-        .clone();
-
-    let stale_bars: Vec<ContextId> = text_state
-        .candidate_slots
-        .keys()
-        .copied()
-        .filter(|id| !pool.slots.contains_key(id))
-        .collect();
-    for id in stale_bars {
-        if let Some(bars) = text_state.candidate_slots.remove(&id) {
-            for (e, _) in bars {
-                commands.entity(e).despawn();
-            }
-        }
-    }
-
-    for lane in &state.lanes {
-        for perf in &lane.performers {
-            let Some(perf_slot) = pool.slots.get(&perf.context_id) else {
-                continue;
-            };
-            let slots = text_state
-                .candidate_slots
-                .entry(perf.context_id)
-                .or_insert_with(|| {
-                    (0..4)
-                        .map(|ci| {
-                            let mat = std_mats.add(StandardMaterial {
-                                base_color: Color::WHITE,
-                                unlit: true,
-                                ..default()
-                            });
-                            let e = commands
-                                .spawn((
-                                    HeroicCandidateBarsRoot,
-                                    Mesh3d(bar_mesh.clone()),
-                                    MeshMaterial3d(mat.clone()),
-                                    Transform::default(),
-                                    Visibility::Hidden,
-                                    Name::new(format!("CandidateBar:{}:{ci}", perf.display_name())),
-                                    ChildOf(root),
-                                ))
-                                .id();
-                            (e, mat)
-                        })
-                        .collect()
-                });
-
-            let dim = match sel_id {
-                Some(s) if s != perf.context_id => palette.unselected_opacity,
-                _ => 1.0,
-            };
-            let perf_col = heroic_identity_color(perf.lane_name());
-
-            for (ci, (bar_e, bar_mat)) in slots.iter().enumerate() {
-                if let Some(cand) = perf.candidates.get(ci) {
-                    let h = (0.10 + cand.probability.clamp(0.0, 1.0) * 0.65).max(0.08);
-                    let col = if cand.picked {
-                        LinearRgba::rgb(
-                            palette.now.red * 1.45 * dim,
-                            palette.now.green * 1.45 * dim,
-                            palette.now.blue * 1.45 * dim,
-                        )
-                    } else {
-                        LinearRgba::rgb(
-                            perf_col.red * 0.55 * dim,
-                            perf_col.green * 0.55 * dim,
-                            perf_col.blue * 0.55 * dim,
-                        )
-                    };
-                    super::set_base_color(&mut std_mats, bar_mat, Color::LinearRgba(col));
-                    if let Ok((_, mut tf, mut vis)) = msdf_q.get_mut(*bar_e) {
-                        *vis = Visibility::Inherited;
-                        tf.translation = perf_slot.world_pos
-                            + Vec3::new(0.46 + (ci as f32) * 0.11, h * 0.5 - 0.12, 0.0);
-                        tf.scale = Vec3::new(1.0, h, 1.0);
-                    }
-                } else if let Ok((_, _, mut vis)) = msdf_q.get_mut(*bar_e) {
-                    *vis = Visibility::Hidden;
                 }
             }
         }

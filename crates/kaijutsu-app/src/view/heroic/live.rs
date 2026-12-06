@@ -17,7 +17,7 @@ use kaijutsu_present::work::compute_performer_slack;
 use kaijutsu_types::{BlockKind, ContextId, PrincipalId, Role};
 
 use super::state::{
-    ConstellationStar, HeroicLane, HeroicPerformer, HeroicState, PadFlashEvent,
+    HeroicLane, HeroicPerformer, HeroicState, PadFlashEvent,
 };
 use crate::connection::actor_plugin::{RpcActor, RpcConnectionState, RpcResultChannel, RpcResultMessage, ServerEventMessage};
 use crate::connection::drift::DriftState;
@@ -503,8 +503,6 @@ pub fn sync_heroic_state(
                 statuses: work,
                 lead_beats,
                 slack,
-                candidates: Vec::new(),
-                recent_picks: Vec::new(),
                 tail_lines: tail,
                 instructions,
                 flare_remaining,
@@ -525,27 +523,6 @@ pub fn sync_heroic_state(
             performers,
         });
     }
-
-    // Build optional sky constellation from DriftState contexts.
-    state.constellation = drift
-        .contexts
-        .iter()
-        .take(24)
-        .enumerate()
-        .map(|(i, c)| {
-            let angle = (i as f32) * 0.65;
-            let x = (angle.cos()) * (10.0 + (i as f32 % 4.0) * 4.5);
-            let y = 12.0 + ((i as f32) * 1.1).sin().abs() * 10.0;
-            let z = -38.0 - (i as f32 % 5.0) * 4.0;
-            let active = tracks.track_of.contains_key(&c.id);
-            ConstellationStar {
-                context_id: c.id,
-                character: c.performer.clone().unwrap_or_else(|| c.label.clone()),
-                pos: Vec3::new(x, y, z),
-                active,
-            }
-        })
-        .collect();
 
     state.lanes = lanes;
     if state.selected_performer.is_some() && state.selected_location().is_none() {

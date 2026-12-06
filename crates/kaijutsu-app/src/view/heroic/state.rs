@@ -9,14 +9,6 @@ use kaijutsu_hyoushigi::WorkStatus;
 use kaijutsu_present::work::{PerformerSlack, SlackState};
 use kaijutsu_types::ContextId;
 
-/// One candidate probability bar for a decision-player performer.
-#[derive(Debug, Clone, PartialEq)]
-pub struct CandidateChoice {
-    pub label: String,
-    pub probability: f32,
-    pub picked: bool,
-}
-
 /// An instruction sent by the player to a performer (`docs/newui.md`, "On the road").
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeroicInstruction {
@@ -42,8 +34,6 @@ pub struct HeroicPerformer {
     pub statuses: Vec<WorkStatus>,
     pub lead_beats: f32,
     pub slack: PerformerSlack,
-    pub candidates: Vec<CandidateChoice>,
-    pub recent_picks: Vec<String>,
     pub tail_lines: Vec<String>,
     pub instructions: Vec<HeroicInstruction>,
     /// Remaining flare timer in seconds after receiving an instruction.
@@ -91,16 +81,6 @@ pub struct PadFlashEvent {
     pub hollow: bool,
 }
 
-/// One context star in the optional sky constellation.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct ConstellationStar {
-    pub context_id: ContextId,
-    pub character: String,
-    pub pos: Vec3,
-    pub active: bool,
-}
-
 /// Single shared scene state read by all heroic visual systems.
 #[derive(Resource)]
 pub struct HeroicState {
@@ -120,8 +100,6 @@ pub struct HeroicState {
     /// Round length in beats and current round phase `[0, 1)`.
     pub round_beats: f64,
     pub round_shares: Vec<(String, f32)>,
-    /// Optional context constellation stars in the sky.
-    pub constellation: Vec<ConstellationStar>,
     /// Current horizontal orbit offset in radians.
     pub orbit_angle: f32,
 }
@@ -142,7 +120,6 @@ impl Default for HeroicState {
             pending_flashes: Vec::new(),
             round_beats: 64.0,
             round_shares: Vec::new(),
-            constellation: Vec::new(),
             orbit_angle: 0.0,
         }
     }
@@ -182,7 +159,6 @@ impl HeroicState {
         self.selected_performer = None;
         self.pending_flashes.clear();
         self.round_shares.clear();
-        self.constellation.clear();
     }
 
     /// True if any performer across any lane is currently in `SlackState::Alarm`.
