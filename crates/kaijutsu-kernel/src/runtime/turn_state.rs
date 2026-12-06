@@ -24,14 +24,12 @@ type ActiveTurns = HashMap<ContextId, std::collections::BTreeMap<TurnId, ActiveT
 /// end runs the predecessor's `archive` lifecycle, archives it, and moves its
 /// label, ring seat, and handoff pointer to the successor
 /// (`docs/contexts.md`, "Rotation, handoffs, and archive"). The lease owns
-/// the record, so a turn that ends without settling one drops it and says so
-/// instead of refusing a later rotation.
+/// the record, so a turn that ends without settling one reports it to the
+/// kernel to abandon instead of refusing a later rotation.
 #[derive(Clone, Debug)]
 pub(crate) struct PendingRotation {
     pub predecessor: ContextId,
     pub successor: ContextId,
-    /// The predecessor's label when the rotation began; the successor takes it.
-    pub label: Option<String>,
     /// The predecessor's display name, for messages.
     pub name: String,
     /// Who asked for the rotation; the archive lifecycle runs as this caller.
@@ -187,6 +185,8 @@ pub struct TurnLease {
     refused: std::sync::atomic::AtomicBool,
     /// The rotations this turn deferred to its end, shared with the state.
     rotations: Arc<parking_lot::Mutex<Rotations>>,
+    /// Where a rotation this turn never settled goes when the lease ends.
+    unsettled: tokio::sync::mpsc::UnboundedSender<PendingRotation>,
 }
 
 impl TurnLease {
@@ -298,10 +298,12 @@ impl Drop for TurnLease {
                 context = %self.context,
                 predecessor = %rotation.predecessor,
                 successor = %rotation.successor,
-                "a turn ended without settling its rotation; {} stays live, possibly off its tracks, and successor {} stays live until the context's next rotation or the kernel's next start abandons the rotation",
+                "a turn ended without settling its rotation; the kernel abandons it, so {} stays live and successor {} is archived",
                 rotation.name,
                 rotation.successor.short(),
             );
+            // Never block here: the kernel's abandon task does the work.
+            let _ = self.unsettled.send(rotation);
         }
     }
 }
@@ -313,6 +315,14 @@ pub struct TurnState {
     ingress: parking_lot::Mutex<Ingresses>,
     /// Rotations deferred to a turn's end, keyed by the predecessor.
     rotations: Arc<parking_lot::Mutex<Rotations>>,
+    /// Rotations whose turn ended without settling them, for the kernel to abandon.
+    unsettled: Unsettled,
+}
+
+/// The channel [`TurnLease::drop`] reports an unsettled rotation on.
+struct Unsettled {
+    tx: tokio::sync::mpsc::UnboundedSender<PendingRotation>,
+    rx: parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<PendingRotation>>>,
 }
 
 #[derive(Default)]
@@ -330,11 +340,27 @@ impl Default for TurnState {
             active: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             ingress: parking_lot::Mutex::new(Ingresses::default()),
             rotations: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            unsettled: {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                Unsettled { tx, rx: parking_lot::Mutex::new(Some(rx)) }
+            },
         }
     }
 }
 
 impl TurnState {
+    /// The stream of rotations whose turn ended without settling them. One
+    /// consumer takes it, once, and abandons each.
+    pub(crate) fn take_unsettled_rotations(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<PendingRotation>> {
+        self.unsettled.rx.lock().take()
+    }
+
+    /// Whether a rotation's settlement is running for `context`: its turn is
+    /// over and the archive lifecycle and commit have not finished.
+    pub(crate) fn rotation_settling(&self, context: ContextId) -> bool {
+        matches!(self.rotations.lock().get(&context), Some((_, RotationState::Settling)))
+    }
+
     pub fn conversations(&self) -> &Arc<ConversationCache> { &self.conversations }
 
     pub fn begin(&self, context: ContextId) -> TurnLease {
@@ -358,7 +384,7 @@ impl TurnState {
         active.entry(context).or_default().insert(id, ActiveTurn {
             began: std::time::Instant::now(), interrupt: interrupt.clone(), origin: None,
         });
-        Some(TurnLease { active: self.active.clone(), context, id, delivery: None, blocks: Default::default(), interrupt, done: Default::default(), refused: Default::default(), rotations: self.rotations.clone() })
+        Some(TurnLease { active: self.active.clone(), context, id, delivery: None, blocks: Default::default(), interrupt, done: Default::default(), refused: Default::default(), rotations: self.rotations.clone(), unsettled: self.unsettled.tx.clone() })
     }
 
     pub fn active_count(&self, context: ContextId) -> usize {
@@ -843,7 +869,6 @@ mod rotation_tests {
         PendingRotation {
             predecessor: context,
             successor: ContextId::new(),
-            label: Some("seat".into()),
             name: "seat".into(),
             principal: PrincipalId::new(),
             actor: PrincipalId::new(),

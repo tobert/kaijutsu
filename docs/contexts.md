@@ -93,7 +93,10 @@ separate batch before using relative paths in that directory.
   deleted, and the predecessor stays live and is attached to its tracks
   again. `context_rotations` records each rotation until it commits or is
   abandoned, and the kernel's start abandons any it still records, with a
-  notice in the predecessor's log.
+  notice in the predecessor's log. A turn that ends without settling a
+  deferred rotation has it abandoned the same way as its lease ends. The
+  turn's completion is published before the settlement, but `kj wait` on the
+  context does not return until the settlement has finished.
 - **Archive (`kj context archive '<id>' --confirm`) and promote
   (`kj context promote '<id>'`).** Contexts are never deleted. Archiving runs the
   performer's `archive` rc lifecycle, abandons pending asks for that context,

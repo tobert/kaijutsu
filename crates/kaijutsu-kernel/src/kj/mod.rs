@@ -512,6 +512,17 @@ impl KjDispatcher {
     /// (which needs `Arc<KjDispatcher>`). Call once after `Arc::new`.
     pub fn set_self_arc(self: &Arc<Self>) {
         *self.weak_self.write() = Some(Arc::downgrade(self));
+        // A turn that ends without settling its deferred rotation reports it
+        // here; this is the kernel-owned task that abandons it.
+        if let (Some(mut unsettled), Ok(_)) = (self.kernel().turns().take_unsettled_rotations(), tokio::runtime::Handle::try_current()) {
+            let dispatcher = Arc::downgrade(self);
+            tokio::spawn(async move {
+                while let Some(rotation) = unsettled.recv().await {
+                    let Some(dispatcher) = dispatcher.upgrade() else { break };
+                    dispatcher.abandon_unsettled_rotation(&rotation);
+                }
+            });
+        }
     }
 
     /// Install the host's service-backed semantic index at bootstrap.

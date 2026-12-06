@@ -3245,6 +3245,9 @@ esac
         use crate::llm::StreamEvent;
         let (d, console, mid, rot) = rotate_fixture(true).await;
         seat_on_track(&d, rot);
+        let character = d.kernel_db().lock().get_context(rot).unwrap().unwrap().performer
+            .expect("the seat has a performer");
+        d.kernel_db().lock().set_character_handoff_ctx(character, Some(rot)).unwrap();
         let script = vec![
             vec![
                 StreamEvent::ToolUse {
@@ -3290,6 +3293,11 @@ esac
         let successor = successor_of(&d, rot);
         assert_eq!(d.kernel_db().lock().get_context(successor).unwrap().unwrap().label, None,
             "the successor takes no label until the signoff call ends");
+        assert_eq!(d.kernel_db().lock().get_character(character).unwrap().unwrap().handoff_ctx, Some(rot),
+            "the handoff pointer stays on the predecessor until the signoff call ends");
+        assert!(d.kernel_db().lock().list_attachments_for_context(rot).unwrap().iter()
+                .any(|attachment| attachment.track_id == "kaiten"),
+            "the predecessor keeps its ring seat while the signoff call is held");
 
         hold.release.notify_one();
         wait_for("the rotation to settle", || {
@@ -3318,6 +3326,8 @@ esac
         let env = context_env(&d, successor);
         assert_eq!(env.get("ROTATED_FROM"), Some(&rot.to_hex()), "the successor names its predecessor");
         assert_eq!(env.get("ROTATED_HANDOFF"), Some(&"1".to_string()), "the handoff flag carried");
+        assert_eq!(d.kernel_db().lock().get_character(character).unwrap().unwrap().handoff_ctx, Some(successor),
+            "the character's handoff pointer moved to the successor");
         let attachments = d.kernel_db().lock().list_attachments_for_context(successor).unwrap();
         assert!(attachments.iter().any(|attachment| attachment.track_id == "kaiten"),
             "the successor keeps the predecessor's ring seat: {attachments:?}");
