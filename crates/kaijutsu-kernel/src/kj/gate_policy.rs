@@ -745,7 +745,7 @@ impl std::fmt::Display for GateConfigError {
         write!(
             f,
             "/config/kernel/{GATE_CONFIG_FILE} {what}: {detail} — every gated shell submission \
-             is refused until it is fixed; `kj config reset {GATE_CONFIG_FILE}` restores the \
+             is refused until it is fixed; `kj config reset '{GATE_CONFIG_FILE}'` restores the \
              shipped default"
         )
     }
@@ -3185,7 +3185,7 @@ deny = ["kj context create"]
     fn the_error_text_names_the_file_and_the_remedy() {
         let text = GateConfigError::Parse("x".into()).to_string();
         assert!(
-            text.contains("/config/kernel/gate.toml") && text.contains("kj config reset gate.toml"),
+            text.contains("/config/kernel/gate.toml") && text.contains("kj config reset 'gate.toml'"),
             "{text}"
         );
     }
@@ -3197,7 +3197,7 @@ deny = ["kj context create"]
     fn a_classifier_section_fails_the_load_as_an_unknown_section() {
         let err = GateConfig::parse("[classifier]\nurl = \"http://127.0.0.1:8088\"\n").unwrap_err();
         assert!(matches!(err, GateConfigError::Parse(ref m) if m.contains("classifier")), "{err:?}");
-        assert!(err.to_string().contains("kj config reset gate.toml"), "{err}");
+        assert!(err.to_string().contains("kj config reset 'gate.toml'"), "{err}");
     }
 
     // ── config layers ───────────────────────────────────────────────

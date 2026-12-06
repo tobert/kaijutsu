@@ -515,7 +515,7 @@ fn place_subagent(
     caller_ctx: ContextId,
 ) -> Result<Placement, String> {
     let no_session = || {
-        format!("{agent} session {session} has no live context; run `kj session attach --agent {agent} --session {session}` first")
+        format!("{agent} session {session} has no live context; run `kj session attach --agent '{agent}' --session '{session}'` first")
     };
     let bound = db.get_agent_session(agent, session, "").map_err(|e| e.to_string())?.ok_or_else(no_session)?;
     let parent_row = db

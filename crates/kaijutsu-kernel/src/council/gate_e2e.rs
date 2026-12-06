@@ -3601,7 +3601,7 @@ async fn a_judge_with_no_model_records_a_miss_naming_the_fix() {
     let o = &rows[0].observation;
     assert_eq!(o.outcome, CouncilObservationOutcome::Miss, "{o:?}");
     let cause = o.miss_cause.clone().unwrap();
-    assert!(cause.contains("judge character judge had no model") && cause.contains("kj character model set judge"), "{cause}");
+    assert!(cause.contains("judge character judge had no model") && cause.contains("kj character model set 'judge'"), "{cause}");
     assert_eq!(judge_shadows(&rig).len(), 1, "the shadow is made");
     rig.finish().await;
 }

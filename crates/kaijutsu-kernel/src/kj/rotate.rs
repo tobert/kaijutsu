@@ -473,7 +473,7 @@ impl KjDispatcher {
                     Some(senpai) => CharacterPlacement::Senpai(senpai),
                     None => return KjResult::Err(format!(
                         "kj context rotate: {name} has no senpai for its successor to answer to; \
-                         `kj context set <ctx> --senpai <ctx>` gives it one"
+                         `kj context set '<ctx>' --senpai '<ctx>'` gives it one"
                     )),
                 }
             }

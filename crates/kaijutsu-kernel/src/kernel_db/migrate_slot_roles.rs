@@ -230,7 +230,7 @@ impl KernelDb {
             };
             let note = format!(
                 "dropped {}'s `{}` slot ({}/{}): a character has one model and the slots `distill` and `gate`; \
-                 `kj character model set {} <backend>/<model>` sets its model.{why}",
+                 `kj character model set '{}' '<backend>/<model>'` sets its model.{why}",
                 slot.character, slot.role, slot.backend, slot.model, slot.character
             );
             warn!(character = %slot.character, role = %slot.role, "{note}");
@@ -315,7 +315,7 @@ impl KernelDb {
             let roles = roles.iter().map(|role| format!("`{role}`")).collect::<Vec<_>>().join(", ");
             let note = format!(
                 "{name} has no model: none of its slots was for its type, the one a model turn read, and the \
-                 migration dropped {roles}; `kj context rotate {name}` gives it its performer's model"
+                 migration dropped {roles}; `kj context rotate '{name}'` gives it its performer's model"
             );
             warn!(context = %context.short(), "{note}");
             let recorded = tx.execute(

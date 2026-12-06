@@ -603,7 +603,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
         let (base, seen) = serve_with(|_| reply(200, "{}")).await;
         let client = Client::new("gpt", Arc::new(Credentials::at(tmp.path()))).with_base_url(base);
         let err = client.stream(BuildOpts::new("m", 1), vec![Message::user("hi")]).await.err().unwrap();
-        assert!(matches!(&err, LlmError::AuthError(m) if m.contains("kj backend login gpt")), "{err:?}");
+        assert!(matches!(&err, LlmError::AuthError(m) if m.contains("kj backend login 'gpt'")), "{err:?}");
         assert!(seen.lock().unwrap().is_empty());
     }
 }

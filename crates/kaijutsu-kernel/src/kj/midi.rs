@@ -455,7 +455,7 @@ impl KjDispatcher {
                 if live.is_empty() {
                     return KjResult::Err(
                         "kj midi panic: no device is reported live on this rig — \
-                         name one explicitly (`kj midi panic <device>`) to send anyway, \
+                         name one explicitly (`kj midi panic '<device>'`) to send anyway, \
                          or check `kj midi list`"
                             .to_string(),
                     );
@@ -1585,7 +1585,7 @@ mod tests {
         match d.dispatch(&[s("midi"), s("panic")], &c).await {
             KjResult::Err(msg) => {
                 assert!(msg.contains("no device is reported live"), "msg: {msg}");
-                assert!(msg.contains("kj midi panic <device>"), "names the escape hatch: {msg}");
+                assert!(msg.contains("kj midi panic '<device>'"), "names the escape hatch: {msg}");
             }
             other => panic!("expected Err, got {other:?}"),
         }

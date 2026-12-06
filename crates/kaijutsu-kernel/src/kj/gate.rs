@@ -62,12 +62,12 @@ pub(crate) struct GateOutcome {
 
 /// Pending reason when `exec_source` is `Some` (kept named for layering tests).
 pub const PENDING_REASON_EXECUTES: &str = "nothing was run. The assigned reviewer answers with `kj ledger \
-     allow <id>` and the command runs, in the directory and with the free-variable \
-     values this ask recorded; `kj ledger deny <id>` runs nothing.";
+     allow '<id>'` and the command runs, in the directory and with the free-variable \
+     values this ask recorded; `kj ledger deny '<id>'` runs nothing.";
 
 /// Pending reason when `exec_source` is `None` (caller must retry once answered).
 pub const PENDING_REASON_RETRY: &str = "nothing was run. The assigned reviewer answers with `kj ledger \
-     allow <id>` or `kj ledger deny <id>`, then run the same command again — \
+     allow '<id>'` or `kj ledger deny '<id>'`, then run the same command again — \
      an allowed ask authorizes it exactly once.";
 
 impl GateOutcome {
@@ -776,10 +776,10 @@ async fn run_gate_once(
             Ok(Some((request_id, _, row, true, _))) => {
                 return GateOutcome::unavailable_without_row(if row.exec_source.is_some() {
                     format!("Approval {request_id} runs its command once, in the approval worker. \
-                             No new command ran. Read its status with kj wait --ask {request_id}.")
+                             No new command ran. Read its status with kj wait --ask '{request_id}'.")
                 } else {
                     format!("Approval {request_id} belongs to its original invocation. No new command ran. \
-                             Read its status with kj wait --ask {request_id}.")
+                             Read its status with kj wait --ask '{request_id}'.")
                 });
             }
             Ok(Some((request_id, status, row, false, reason))) => {

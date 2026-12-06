@@ -57,21 +57,21 @@ pub fn refuse_character_slot_role(role: &str, character: &str) -> Result<(), Str
     if role == crate::council::gate::GATE {
         return Err(format!(
             "a character holds no `gate` slot: bind a guardian character with \
-             `kj character set {character} --guardian <guardian>` or \
-             `kj context set <ctx> --guardian <guardian>` (create a guardian with \
-             `kj character create <name> --rc guardian --model <backend>/<model>`)"
+             `kj character set '{character}' --guardian '<guardian>'` or \
+             `kj context set '<ctx>' --guardian '<guardian>'` (create a guardian with \
+             `kj character create '<name>' --rc guardian --model '<backend>/<model>'`)"
         ));
     }
     if role == crate::council::shadow::JUDGE {
         return Err(
             "a character holds no `judge` slot: the judge is a character, `judge` on a shipped host. \
-             `kj character model set judge <council-backend>/<model>` gives it its council server, and \
+             `kj character model set judge '<council-backend>/<model>'` gives it its council server, and \
              `judge = \"judge\"` in the council block names it"
                 .to_string(),
         );
     }
     Err(format!(
-        "a character has one model; `kj character model set {character} <backend>/<model>`. \
+        "a character has one model; `kj character model set '{character}' '<backend>/<model>'`. \
          A character's slots are `distill`, `image`, `audio`, and `video`, not `{role}`"
     ))
 }
@@ -151,9 +151,9 @@ impl NoModel {
     /// The verb that gives `character`'s role `model` a `max_tokens`.
     fn max_tokens_fix(&self, character: &str, model: &str) -> String {
         if self.role == MODEL {
-            format!("`kj character model set {character} {model} --max-tokens <n>`")
+            format!("`kj character model set '{character}' '{model}' --max-tokens '<n>'`")
         } else {
-            format!("`kj character slot set {character} {} {model} --max-tokens <n>`", self.role)
+            format!("`kj character slot set '{character}' '{}' '{model}' --max-tokens '<n>'`", self.role)
         }
     }
 
@@ -165,22 +165,22 @@ impl NoModel {
                 format!("{} has no performer, so it runs no model", self.context)
             }
             NoModelReason::NoMaxTokens { model } => format!(
-                "{} runs no {} turn: {model} has no max_tokens; {}, then `kj context rotate {}`",
+                "{} runs no {} turn: {model} has no max_tokens; {}, then `kj context rotate '{}'`",
                 self.context, self.role, self.max_tokens_fix(character, model), self.context_ref
             ),
             NoModelReason::NoSlot if self.rotation_fills && self.role == MODEL => format!(
-                "{} has no model: it was made before {character} had one; `kj context rotate {}` copies \
+                "{} has no model: it was made before {character} had one; `kj context rotate '{}'` copies \
                  {character}'s model",
                 self.context, self.context_ref
             ),
             NoModelReason::NoSlot if self.rotation_fills => format!(
-                "{} has no {} slot: it was made before {character} had one to copy; `kj context rotate {}` \
+                "{} has no {} slot: it was made before {character} had one to copy; `kj context rotate '{}'` \
                  copies it",
                 self.context, self.role, self.context_ref
             ),
             NoModelReason::NoSlot if self.role == MODEL => format!(
-                "{} has no model: {character} has no model; `kj character model set {character} \
-                 <backend>/<model>`, then `kj context rotate`",
+                "{} has no model: {character} has no model; `kj character model set '{character}' \
+                 '<backend>/<model>'`, then `kj context rotate`",
                 self.context
             ),
             NoModelReason::NoSlot if self.role == DISTILL => format!(
@@ -208,30 +208,30 @@ impl NoModel {
         match &self.reason {
             NoModelReason::NoContextCharacter => format!(
                 "{} has no performer, so it {what}. Start one: \
-                 `kj context create <character> [--name <label>]`",
+                 `kj context create '<character>' [--name <label>]`",
                 self.context
             ),
             NoModelReason::NoMaxTokens { model } => format!(
-                "{} {what}: its {} slot {model} has no max_tokens. Fix: {}, then `kj context rotate {}`",
+                "{} {what}: its {} slot {model} has no max_tokens. Fix: {}, then `kj context rotate '{}'`",
                 self.context, self.role, self.max_tokens_fix(character, model), self.context_ref
             ),
             NoModelReason::NoSlot if self.rotation_fills && self.role == MODEL => format!(
-                "{} {what}: it was made before character {character} had a model. Fix: `kj context rotate {}`",
+                "{} {what}: it was made before character {character} had a model. Fix: `kj context rotate '{}'`",
                 self.context, self.context_ref
             ),
             NoModelReason::NoSlot if self.rotation_fills => format!(
                 "{} {what}: it was made before character {character} had a {} model to copy. Fix: \
-                 `kj context rotate {}`",
+                 `kj context rotate '{}'`",
                 self.context, self.role, self.context_ref
             ),
             NoModelReason::NoSlot if self.role == MODEL => format!(
-                "{} {what}: character {character} has no model. Fix: `kj character model set {character} \
-                 <backend>/<model>`, then `kj context rotate`",
+                "{} {what}: character {character} has no model. Fix: `kj character model set '{character}' \
+                 '<backend>/<model>'`, then `kj context rotate`",
                 self.context
             ),
             NoModelReason::NoSlot if self.role == DISTILL => format!(
                 "{} {what}: character {character} has no {DISTILL} slot and no chat model. Fix: \
-                 `kj character slot set {character} {DISTILL} <backend>/<model>`, then `kj context rotate {}`",
+                 `kj character slot set '{character}' '{DISTILL}' '<backend>/<model>'`, then `kj context rotate '{}'`",
                 self.context, self.context_ref
             ),
             NoModelReason::NoSlot => format!(
@@ -546,7 +546,7 @@ impl ResolvedGuardian {
             None if !self.backend_kind.requires_slot_output_limit() => Ok(None),
             None => Err(format!(
                 "guardian `{}` model `{}/{}` has no max_tokens; set it with \
-                 `kj character model set {} {}/{} --max-tokens <n>`",
+                 `kj character model set '{}' '{}/{}' --max-tokens '<n>'`",
                 self.guardian_name, self.backend, self.model,
                 self.guardian_name, self.backend, self.model
             )),
@@ -601,7 +601,7 @@ pub fn resolve_guardian_character(
             guardian_name: sheet.name.clone(),
             source,
             reason: format!(
-                "guardian character `{}` has no model; run `kj character model set {} <backend>/<model>`",
+                "guardian character `{}` has no model; run `kj character model set '{}' '<backend>/<model>'`",
                 sheet.name, sheet.name
             ),
         });
@@ -716,7 +716,7 @@ pub fn resolve_guardian_with_config(
                 source,
                 reason: format!(
                     "no character named `{gname}` (named in gate.toml {section}); create it with \
-                     `kj character create {gname} --rc guardian --model <backend>/<model>`"
+                     `kj character create '{gname}' --rc guardian --model '<backend>/<model>'`"
                 ),
             });
         };

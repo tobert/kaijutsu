@@ -295,12 +295,12 @@ impl KjDispatcher {
             match db.get_character_by_name(name) {
                 Ok(Some(existing)) => {
                     let mut note = if model.is_some() {
-                        format!("; its model is unchanged (`kj character model set {name} BACKEND/MODEL` changes it)")
+                        format!("; its model is unchanged (`kj character model set '{name}' BACKEND/MODEL` changes it)")
                     } else {
                         String::new()
                     };
                     if rc_dir.is_some() {
-                        note.push_str(&format!("; its rc directory is unchanged (`kj character set {name} --rc DIR` changes it)"));
+                        note.push_str(&format!("; its rc directory is unchanged (`kj character set '{name}' --rc DIR` changes it)"));
                     }
                     return KjResult::ok_with_data(
                         format!("{name} already exists ({}){note}", existing.principal_id.short()),
@@ -384,7 +384,7 @@ impl KjDispatcher {
             {
                 return KjResult::Err(format!(
                     "kj character create: created {name} ({}) but could not set its model: {e}; \
-                     `kj character model set {name} BACKEND/MODEL` sets it",
+                     `kj character model set '{name}' BACKEND/MODEL` sets it",
                     row.principal_id.short()
                 ));
             }
@@ -521,7 +521,7 @@ impl KjDispatcher {
                     character = %row.name,
                     console = %console.short(),
                     "the console pointer names an archived or missing context; clearing it. \
-                     `kaijutsu-server bootstrap` or `kj character set <person> --console <ctx>` sets another",
+                     `kaijutsu-server bootstrap` or `kj character set '<person>' --console '<ctx>'` sets another",
                 );
                 self.kernel_db()
                     .lock()
@@ -639,7 +639,7 @@ impl KjDispatcher {
         };
         let expected = match character.rc_dir.as_deref() {
             Some(dir) => format!("Expected rc bucket /config/rc/{dir}/create — restore it (e.g. `kaijutsu-server rc reseed`)"),
-            None => format!("{} names no rc directory — set one with `kj character set {} --rc <dir>`", character.name, character.name),
+            None => format!("{} names no rc directory — set one with `kj character set '{}' --rc '<dir>'`", character.name, character.name),
         };
         Err(format!(
             "root character '{}' root context {} still has no usable loadout after rebinding \
@@ -918,7 +918,7 @@ impl KjDispatcher {
                     if accepts_pings { "yes" } else { "no" },
                     match row.rc_dir.as_deref().filter(|dir| !dir.is_empty()) {
                         Some(dir) => dir.to_string(),
-                        None => format!("- (unset: kj character set {} --rc <dir>)", row.name),
+                        None => format!("- (unset: kj character set '{}' --rc '<dir>')", row.name),
                     },
                     model.as_ref().map_or_else(|| "-".to_string(), |m| super::slot::model_summary(m, &backends)),
                     if slot_names.is_empty() { "-".to_string() } else { slot_names.join(", ") },
@@ -1104,7 +1104,7 @@ impl KjDispatcher {
                     Ok(Some(_)) => {
                         return KjResult::Err(format!(
                             "kj character set: {name} has a model, and a root runs no model; \
-                             `kj character model unset {name}` first"
+                             `kj character model unset '{name}'` first"
                         ));
                     }
                     Err(e) => return KjResult::Err(format!("kj character set: {e}")),
@@ -1391,8 +1391,8 @@ fn retire_refusal(
             let owner = db.name_for(owner);
             return Ok(Err(format!(
                 "{name} performs {label}, which is {owner}'s console, and only {owner} may retire {name}; \
-                 point {owner}'s console at another context with `kj character set {owner} --console <ctx>` \
-                 or clear it with `kj character set {owner} --no-console`, or archive {label} first"
+                 point {owner}'s console at another context with `kj character set '{owner}' --console '<ctx>'` \
+                 or clear it with `kj character set '{owner}' --no-console`, or archive {label} first"
             )));
         }
         let own_root_console = sheet.root && db.is_root_console(ctx.context_id)?;
@@ -1461,7 +1461,7 @@ fn check_console(
     }
     if row.senpai_ctx != Some(root_console) {
         return Err(format!(
-            "context '{label}' does not answer to {}'s root console '{}'; `kj context set {label} --senpai {}` first",
+            "context '{label}' does not answer to {}'s root console '{}'; `kj context set '{label}' --senpai '{}'` first",
             sheet.name,
             db.context_name(root_console),
             db.context_name(root_console),
@@ -2543,7 +2543,7 @@ mod tests {
 
         let KjResult::Ok { message, data: Some(data), .. } =
             d.dispatch(&[s("character"), s("show"), s("plain")], &caller).await else { panic!("show plain") };
-        assert!(message.contains("RC dir:          - (unset: kj character set plain --rc <dir>)"), "{message}");
+        assert!(message.contains("RC dir:          - (unset: kj character set 'plain' --rc '<dir>')"), "{message}");
         assert!(!message.contains("Console:"), "only a root shows pointers: {message}");
         assert_eq!(data["rc_dir"], serde_json::Value::Null);
     }
@@ -2568,7 +2568,7 @@ mod tests {
 
         let KjResult::Ok { message, data: Some(data), .. } =
             d.dispatch(&[s("character"), s("show"), s("ghost")], &caller).await else { panic!("show ghost") };
-        assert!(message.contains("RC dir:          - (unset: kj character set ghost --rc <dir>)"), "{message}");
+        assert!(message.contains("RC dir:          - (unset: kj character set 'ghost' --rc '<dir>')"), "{message}");
         assert!(message.contains("Migration note (rc_dir_unset): ghost plays no context"), "{message}");
         assert_eq!(data["migration_notes"][0]["kind"], "rc_dir_unset");
 
@@ -3167,7 +3167,7 @@ mod tests {
 
         let refused = d.dispatch(&[s("context"), s("promote"), root_ctx.to_hex()], &person_caller()).await;
         let KjResult::Err(message) = refused else { panic!("expected a refusal, got {refused:?}") };
-        assert!(message.contains("kj character set boss --root"), "{message}");
+        assert!(message.contains("kj character set 'boss' --root"), "{message}");
         assert!(d.kernel_db().lock().get_context(root_ctx).unwrap().unwrap().is_archived(), "it stays archived");
     }
 
@@ -3182,8 +3182,8 @@ mod tests {
 
         let refused = d.dispatch(&[s("context"), s("promote"), con.to_hex()], &person_caller()).await;
         let KjResult::Err(message) = refused else { panic!("expected a refusal, got {refused:?}") };
-        assert!(message.contains(&format!("kj context promote {}", root_ctx.to_hex())), "{message}");
-        assert!(message.contains(&format!("kj context set {} --senpai <ctx>", con.to_hex())), "{message}");
+        assert!(message.contains(&format!("kj context promote '{}'", root_ctx.to_hex())), "{message}");
+        assert!(message.contains(&format!("kj context set '{}' --senpai '<ctx>'", con.to_hex())), "{message}");
         assert!(d.kernel_db().lock().get_context(con).unwrap().unwrap().is_archived(), "it stays archived");
 
         let root = d.dispatch(&[s("character"), s("set"), s("boss"), s("--root")], &test_caller()).await;

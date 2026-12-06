@@ -155,7 +155,7 @@ fn warn_if_near_context_window(
          window (~{pct:.0}%). The turn was sent anyway; the provider is the hard limit. \
          Remedies: exclude large blocks then fork; `kj fork --compact`; if this model's window \
          is wrong, re-pin it with \
-         `kj backend model set {provider_name} {model_name} --context-window <N>` and rotate \
+         `kj backend model set '{provider_name}' '{model_name}' --context-window '<N>'` and rotate \
          the context to bind it."
     );
     tracing::warn!("{detail}");
@@ -730,7 +730,7 @@ pub(super) async fn spawn_admitted_turn(
             None => {
                 let detail = format!(
                     "backend '{backend_name}' for this context is not registered (missing key? \
-                     see `kj backend list` / `kj backend show {backend_name}`)"
+                     see `kj backend list` / `kj backend show '{backend_name}'`)"
                 );
                 tracing::error!("LLM resolution failed for context {context_id}: {detail}");
                 return Err(detail);

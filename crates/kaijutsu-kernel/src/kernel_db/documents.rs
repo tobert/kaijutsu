@@ -201,7 +201,7 @@ impl KernelDb {
         let tx = self.conn.unchecked_transaction()?;
         if self.get_context(id)?.is_some() {
             return Err(KernelDbError::Validation(format!(
-                "context history is retained; use `kj context archive {id}`"
+                "context history is retained; use `kj context archive '{id}'`"
             )));
         }
         let deleted = tx.execute(

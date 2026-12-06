@@ -203,7 +203,7 @@ impl KjDispatcher {
         if self.kernel().track_timeline(&track).is_none() {
             return KjResult::Err(format!(
                 "kj play --track: track '{}' is not armed — attach it first \
-                 (`kj transport attach --track {}`)",
+                 (`kj transport attach --track '{}'`)",
                 track.as_str(),
                 track.as_str()
             ));

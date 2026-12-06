@@ -141,7 +141,7 @@ pub fn check_callback(attempt: &Attempt, pasted: &str, known_client_id: Option<&
     }
     if state.as_deref() != Some(attempt.state.as_str()) {
         return Err("the pasted address is not from this sign-in (its state does not match); \
-                    run `kj backend login <name>` again and paste the address the browser ends on"
+                    run `kj backend login '<name>'` again and paste the address the browser ends on"
             .into());
     }
     if let Some(error) = error {
@@ -153,7 +153,7 @@ pub fn check_callback(attempt: &Attempt, pasted: &str, known_client_id: Option<&
         && issued != known
     {
         return Err("the sign-in returned a different client_id than this backend's earlier sign-in; \
-                    run `kj backend logout <name>`, then sign in again"
+                    run `kj backend logout '<name>'`, then sign in again"
             .into());
     }
     Ok(CallbackCode { code, client_id })

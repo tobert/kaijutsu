@@ -212,8 +212,8 @@ fn flush_error_message(
         }
         FlushError::UnacknowledgedSwap { .. } => format!(
             "{path}: a recovered unsaved buffer is waiting at {}/{}{path} \
-             (docs/file-buffers.md) — `kj swap ack {path}` keeps it and allows \
-             the write, or `kj swap discard {path}` drops it",
+             (docs/file-buffers.md) — `kj swap ack '{path}'` keeps it and allows \
+             the write, or `kj swap discard '{path}'` drops it",
             kaijutsu_types::paths::SWAP_ROOT,
             kernel_id.to_hex(),
         ),
@@ -2164,7 +2164,7 @@ impl Kernel {
         if targets.is_empty() {
             tracing::warn!(
                 "open_editor: no app peer to signal for session {} (headless?) — \
-                 the session is open; drive it with `kj vi keys {0} …`",
+                 the session is open; drive it with `kj vi keys '{0}' …`",
                 session.as_u64()
             );
             return;
