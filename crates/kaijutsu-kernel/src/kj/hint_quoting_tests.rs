@@ -63,11 +63,13 @@ fn unquoted_placeholders(line: &str) -> Vec<String> {
     let mut found = Vec::new();
     let mut rest = line;
     while let Some(at) = rest.find("kj ") {
-        let boundary_ok = rest[..at]
-            .chars()
-            .last()
-            .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.'));
+        let before = rest[..at].chars().last();
+        let boundary_ok = before.is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.'));
         let after = &rest[at + 3..];
+        // A command wrapped in prose single quotes belongs in backticks.
+        if before == Some('\'') && boundary_ok && after.split_whitespace().next().is_some_and(|v| v.chars().all(|c| c.is_alphabetic() || c == '-')) {
+            found.push("'kj ...' in prose quotes".to_string());
+        }
         rest = after;
         let mut words = after.split_whitespace();
         // A verb followed by a colon is an error label, not a command.
@@ -81,10 +83,12 @@ fn unquoted_placeholders(line: &str) -> Vec<String> {
                 break;
             }
             // The command ends at a closing quote or backtick, or at the
-            // colon of a `kj board add-note: ...` error prefix.
-            let (token, ends) = match raw.find(['"', '`']) {
-                Some(cut) => (&raw[..cut], true),
-                None => (raw, false),
+            // colon of a `kj board add-note: ...` error prefix. An escaped `\"`
+            // inside the literal is an argument's double quote, not the end.
+            let unescaped = raw.replace("\\\"", "");
+            let (token, ends) = match unescaped.find(['"', '`']) {
+                Some(cut) => (&unescaped[..cut], true),
+                None => (unescaped.as_str(), false),
             };
             if token.ends_with(':') {
                 break;
@@ -146,4 +150,10 @@ fn scanner_flags_unquoted_and_passes_quoted() {
     assert_eq!(unquoted_placeholders("\"kj board {verb}: principal\""), Vec::<String>::new());
     assert_eq!(unquoted_placeholders("\"kj cache list: {e}\""), Vec::<String>::new());
     assert_eq!(unquoted_placeholders("\"kj cache add --max-tokens <n>,\""), vec!["<n>"]);
+    // Prose single quotes are not a command delimiter.
+    assert_eq!(unquoted_placeholders("\"Use 'kj context switch <label>' to join.\""), vec!["'kj ...' in prose quotes"]);
+    assert_eq!(unquoted_placeholders("\"Use `kj context switch '<label>'` to join.\""), Vec::<String>::new());
+    // An escaped double quote around an argument is not single-quoting.
+    assert_eq!(unquoted_placeholders("\"kj binding allow \\\"{label}\\\" {ctx_short}\""), vec!["{label}", "{ctx_short}"]);
+    assert_eq!(unquoted_placeholders("\"say \\\"hi\\\" then `kj ledger allow {id}`\""), vec!["{id}"]);
 }

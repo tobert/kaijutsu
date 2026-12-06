@@ -623,11 +623,11 @@ impl KjDispatcher {
                     Ok(id) => KjResult::Err(match &durable {
                         Ok(()) => format!(
                             "kj drift push: delivery to {dst_query} failed: {e}; staged as \
-                             #{id} — run 'kj drift flush' to retry"
+                             #{id} — run `kj drift flush` to retry"
                         ),
                         Err(attach_err) => format!(
                             "kj drift push: delivery to {dst_query} failed: {e}; staged as \
-                             #{id} — run 'kj drift flush' to retry. WARNING: the durable \
+                             #{id} — run `kj drift flush` to retry. WARNING: the durable \
                              drift queue could not be attached ({attach_err}), so this item \
                              will NOT survive a kernel restart"
                         ),
@@ -807,7 +807,7 @@ impl KjDispatcher {
             };
             match row.forked_from {
                 Some(parent) => parent,
-                None => return KjResult::Err("kj drift merge: not a fork (no parent context); use 'kj drift merge <ctx>' to specify a target".to_string()),
+                None => return KjResult::Err("kj drift merge: not a fork (no parent context); use `kj drift merge '<ctx>'` to specify a target".to_string()),
             }
         };
 

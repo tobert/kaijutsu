@@ -233,7 +233,7 @@ impl KjCaller {
     pub(crate) fn require_context(&self) -> Result<ContextId, KjResult> {
         self.context_id.ok_or_else(|| {
             KjResult::Err(
-                "no active context joined. Use 'kj context switch <label>' to join one."
+                "no active context joined. Use `kj context switch '<label>'` to join one."
                     .to_string(),
             )
         })
@@ -755,7 +755,7 @@ impl KjDispatcher {
 
         // Everything else requires an active context
         if caller.context_id.is_none() {
-            return KjResult::Err("no active context joined. Use 'kj context switch <label>' to join one.".to_string());
+            return KjResult::Err("no active context joined. Use `kj context switch '<label>'` to join one.".to_string());
         }
 
         match cmd {
@@ -918,7 +918,7 @@ impl KjDispatcher {
             Ok(Some(_)) => Err(KjResult::Err(format!(
                 "kj {verb}: denied — context {ctx_short} lacks the '{label}' capability. \
                  A context cannot widen its own loadout: grant it from a binding-admin \
-                 context with `kj binding allow \"{label}\" {ctx_short}`.",
+                 context with `kj binding allow '{label}' '{ctx_short}'`.",
                 ctx_short = ctx.short()
             ))),
         }
