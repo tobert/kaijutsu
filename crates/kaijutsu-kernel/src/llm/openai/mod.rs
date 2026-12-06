@@ -293,14 +293,28 @@ impl Client {
             .text()
             .await
             .unwrap_or_else(|e| format!("(failed to read body: {e})"));
-        let detail = serde_json::from_str::<ApiError>(&body)
-            .map(|e| match e.error.kind {
-                Some(k) => format!("{k}: {}", e.error.message),
-                None => e.error.message,
-            })
-            .unwrap_or(body);
-        Err(map_status(status, detail))
+        Err(error_from_body(status, body))
     }
+}
+
+/// Map a failing response's status and body to [`LlmError`]. A spent balance
+/// is permanent whatever status carries it (OpenAI sends it as a 429).
+fn error_from_body(status: reqwest::StatusCode, body: String) -> LlmError {
+    let parsed = serde_json::from_str::<ApiError>(&body).ok();
+    let detail = match &parsed {
+        Some(e) => match &e.error.kind {
+            Some(k) => format!("{k}: {}", e.error.message),
+            None => e.error.message.clone(),
+        },
+        None => body,
+    };
+    let spent = parsed.as_ref().is_some_and(|e| {
+        [&e.error.code, &e.error.kind].into_iter().flatten().any(|c| matches!(c.as_str(), "insufficient_quota" | "billing_error"))
+    });
+    if spent {
+        return LlmError::InsufficientBalance(detail);
+    }
+    map_status(status, detail)
 }
 
 /// Map a failing HTTP status and its decoded detail onto [`LlmError`].
@@ -522,6 +536,16 @@ mod tests {
                 assert!(matches!(map_status(code(n), "x".into()), LlmError::ApiError(_)), "{n}");
             }
             assert!(matches!(map_status(code(302), "x".into()), LlmError::Protocol(_)));
+        }
+
+        #[test]
+        fn a_spent_quota_is_a_balance_error_even_as_a_429() {
+            let body = r#"{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}"#;
+            let err = error_from_body(reqwest::StatusCode::TOO_MANY_REQUESTS, body.into());
+            assert!(matches!(&err, LlmError::InsufficientBalance(m) if m.contains("exceeded your current quota")), "{err:?}");
+            let busy = r#"{"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limit_exceeded"}}"#;
+            let err = error_from_body(reqwest::StatusCode::TOO_MANY_REQUESTS, busy.into());
+            assert!(matches!(err, LlmError::RateLimited(_)), "{err:?}");
         }
 
         #[test]
