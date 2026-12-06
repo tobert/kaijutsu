@@ -565,6 +565,13 @@ pub enum LlmError {
     ContextFull(String),
 }
 
+/// Whether an HTTP status is a failure the same request may outlast: 408,
+/// 409, 425, 429, or any 5xx. [`LlmError::from_http_status`] maps exactly
+/// these to retryable errors.
+pub(crate) fn http_status_is_transient(status: u16) -> bool {
+    matches!(status, 408 | 409 | 425 | 429 | 500..=599)
+}
+
 impl LlmError {
     /// The error for a failing HTTP status. 408, 409, and 425 are the 4xx
     /// that a later attempt can answer; every other 4xx repeats. A status
@@ -1700,6 +1707,10 @@ mod tests {
             assert!(matches!(E::from_http_status(transient, "x".into()), E::ApiError(_)), "{transient}");
         }
         assert!(matches!(E::from_http_status(429, "x".into()), E::RateLimited(_)));
+        for status in 100..600 {
+            let retried = matches!(E::from_http_status(status, "x".into()), E::ApiError(_) | E::RateLimited(_));
+            assert_eq!(http_status_is_transient(status), retried, "{status}");
+        }
         for odd in [100, 302, 304] {
             assert!(matches!(E::from_http_status(odd, "x".into()), E::Protocol(_)), "{odd}");
         }
