@@ -71,7 +71,8 @@ pub struct TrackRow {
     pub id: String,
     pub score_context_id: ContextId,
     pub playing: bool,
-    pub bpm: u64,
+    /// `None` when the kernel reports no period.
+    pub bpm: Option<u64>,
     /// 1-indexed bar and beat, derived from `playhead_tick` and
     /// [`BEATS_PER_BAR`] — see that constant's doc for the assumption this
     /// rests on.
@@ -84,8 +85,14 @@ impl TrackRow {
     /// from `bpm` rather than carrying `period_us` separately, since the two
     /// are the same tempo in different units.
     pub fn tempo_bps(&self) -> f64 {
-        self.bpm as f64 / 60.0
+        self.bpm.map_or(0.0, |bpm| bpm as f64 / 60.0)
     }
+}
+
+/// Beats per minute for a tick period, or `None` when the period is unknown
+/// (zero). The one place a period becomes a tempo, for the picker and the stage.
+pub fn bpm_from_period(period_us: u64) -> Option<u64> {
+    60_000_000u64.checked_div(period_us).map(|bpm| bpm.max(1))
 }
 
 fn bar_beat(playhead_tick: i64, beats_per_bar: u64) -> (u64, u64) {
@@ -98,7 +105,7 @@ fn bar_beat(playhead_tick: i64, beats_per_bar: u64) -> (u64, u64) {
 /// and `run.rs`'s periodic `App::tracks` refresh (the status line's `bar.beat`
 /// figure reads the latter) so the two never disagree.
 pub fn track_row_from(info: &TrackInfo) -> TrackRow {
-    let bpm = 60_000_000u64.checked_div(info.period_us).unwrap_or(0);
+    let bpm = bpm_from_period(info.period_us);
     let (bar, beat) = bar_beat(info.playhead_tick, BEATS_PER_BAR);
     TrackRow { id: info.id.clone(), score_context_id: info.score_context_id, playing: info.playing, bpm, bar, beat }
 }
@@ -716,7 +723,7 @@ fn track_row_line(row: &TrackRow, selected: bool, id_w: usize, width: usize, pal
     let text = format!(
         "{marker}{glyph} {} {:>3} bpm  {}.{}  {}",
         pad(&row.id, id_w),
-        row.bpm,
+        row.bpm.map_or_else(|| "--".to_string(), |bpm| bpm.to_string()),
         row.bar,
         row.beat,
         pulse_glyph(row.beat, BEATS_PER_BAR),
@@ -1604,7 +1611,7 @@ mod tests {
     fn a_refresh_keeps_the_cursor_in_tracks_when_the_score_context_is_also_a_row() {
         let mut score = ctx("bass-score");
         score.promoted_at = Some(1_000);
-        let track = TrackRow { id: "bass".into(), score_context_id: score.id, playing: true, bpm: 120, bar: 1, beat: 1 };
+        let track = TrackRow { id: "bass".into(), score_context_id: score.id, playing: true, bpm: Some(120), bar: 1, beat: 1 };
         let mut model = PickerModel::build(std::slice::from_ref(&score), std::slice::from_ref(&track), &no_activity(), &empty_tails(), 0);
         model.handle_key(press(KeyCode::Tab));
         model.handle_key(press(KeyCode::Tab));

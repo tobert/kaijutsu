@@ -20,6 +20,7 @@ use kaijutsu_abc::ast::Tune;
 use kaijutsu_abc::midi::events as midi_events;
 use kaijutsu_client::TrackInfo;
 use kaijutsu_types::{BlockSnapshot, ContextId};
+use crate::picker::bpm_from_period;
 use std::rc::Rc;
 
 use ratatui::Frame;
@@ -462,8 +463,8 @@ impl StageModel {
                 }
             }
             KeyCode::Char('+') | KeyCode::Char('=') => {
-                if let Some(track) = self.selected_track(tracks) {
-                    let bpm = bpm_from_period(track.period_us).saturating_add(5).min(300);
+                if let Some((track, current)) = self.selected_track(tracks).and_then(|t| Some((t, bpm_from_period(t.period_us)?))) {
+                    let bpm = current.saturating_add(5).min(300);
                     StageOutcome::SetTempo {
                         track_id: track.id.clone(),
                         bpm,
@@ -473,8 +474,8 @@ impl StageModel {
                 }
             }
             KeyCode::Char('-') => {
-                if let Some(track) = self.selected_track(tracks) {
-                    let bpm = bpm_from_period(track.period_us).saturating_sub(5).max(20);
+                if let Some((track, current)) = self.selected_track(tracks).and_then(|t| Some((t, bpm_from_period(t.period_us)?))) {
+                    let bpm = current.saturating_sub(5).max(20);
                     StageOutcome::SetTempo {
                         track_id: track.id.clone(),
                         bpm,
@@ -560,8 +561,8 @@ pub fn latest_abc_in_blocks(blocks: &[BlockSnapshot]) -> Option<(String, String)
     None
 }
 
-fn bpm_from_period(period_us: u64) -> u64 {
-    60_000_000u64.checked_div(period_us).map_or(120, |bpm| bpm.max(1))
+fn bpm_label(period_us: u64) -> String {
+    bpm_from_period(period_us).map_or_else(|| "--".to_string(), |bpm| bpm.to_string())
 }
 
 /// Pre-built Stage frame ready to paint inside `?2026`.
@@ -592,7 +593,7 @@ pub fn prepare_stage(app: &mut App, width: u16, height: u16, armed: bool) -> Pre
     let transport = match &selected_track {
         Some(t) => {
             let play_glyph = if t.playing { "▶" } else { "⏸" };
-            let bpm = bpm_from_period(t.period_us);
+            let bpm = bpm_label(t.period_us);
             let live_pos = app.beats.beat_position(&t.score_context_id, now);
             let tick = live_pos.map_or(t.playhead_tick.max(0) as u64, |p| p.floor().max(0.0) as u64);
             let bar = tick / BEATS_PER_BAR + 1;
@@ -639,7 +640,7 @@ pub fn prepare_stage(app: &mut App, width: u16, height: u16, armed: bool) -> Pre
                 RosterRow::Track { track_idx } => {
                     let t = &tracks[*track_idx];
                     let play = if t.playing { "▶" } else { "⏸" };
-                    let bpm = bpm_from_period(t.period_us);
+                    let bpm = bpm_label(t.period_us);
                     let pulse = if t.playing && app.beats.envelope(&t.score_context_id, now) > 0.5 {
                         "●"
                     } else {
@@ -894,6 +895,32 @@ mod tests {
             stage.handle_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tracks, None),
             StageOutcome::SwitchContext(ctx)
         );
+    }
+
+    #[test]
+    fn an_unknown_tempo_shows_dashes_and_leaves_the_tempo_keys_inert() {
+        let ctx = ContextId::new();
+        let mut track = TrackInfo { period_us: 0, ..track_for(ctx) };
+        assert_eq!(crate::picker::track_row_from(&track).bpm, None);
+        let mut stage = StageModel::new();
+        for key in ['+', '=', '-'] {
+            assert_eq!(
+                stage.handle_key(&KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE), std::slice::from_ref(&track), None),
+                StageOutcome::None,
+                "{key} must not guess a tempo"
+            );
+        }
+        track.period_us = 500_000;
+        assert_eq!(crate::picker::track_row_from(&track).bpm, Some(120));
+
+        let mut app = App::new("amy");
+        app.track_infos = vec![TrackInfo { period_us: 0, ..track_for(ctx) }];
+        app.overlay = crate::app::Overlay::Stage(StageModel::new());
+        let prepared = prepare_stage(&mut app, 100, 30, false);
+        let text: String = prepared.transport.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.contains("-- BPM"), "{text}");
+        let roster: String = prepared.roster.iter().flat_map(|l| l.spans.iter().map(|s| s.content.to_string())).collect();
+        assert!(roster.contains("--bpm"), "{roster}");
     }
 
     fn track_for(score: ContextId) -> TrackInfo {
