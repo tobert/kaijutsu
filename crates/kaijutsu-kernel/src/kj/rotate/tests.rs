@@ -1413,6 +1413,73 @@ async fn a_rotation_abandons_the_unsettled_rotation_before_it_body() {
     );
 }
 
+/// A deferred rotation whose turn ends without settling it is abandoned by
+/// the kernel as the lease drops, not at the context's next rotation or the
+/// kernel's next start: the successor is archived and the predecessor stays
+/// live with a notice in its log.
+///
+/// Falsified by a lease whose drop only logs.
+#[test]
+fn a_turn_that_ends_unsettled_has_its_rotation_abandoned_by_the_kernel() {
+    crate::on_rc_thread(a_turn_that_ends_unsettled_has_its_rotation_abandoned_by_the_kernel_body);
+}
+
+async fn a_turn_that_ends_unsettled_has_its_rotation_abandoned_by_the_kernel_body() {
+    let f = rotation_fixture().await;
+    let lease = f.d.kernel().turns().begin(f.seat);
+    f.d.kernel().turns().open_ingress(f.seat, lease.id(), lease.interrupt());
+    let deferred = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(deferred.is_ok() && deferred.message().contains("under way"), "{}", deferred.message());
+    let successor = the_one_successor(&f);
+    f.d.kernel().turns().close_ingress(f.seat, lease.id());
+    drop(lease);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !f.d.kernel_db().lock().get_context(successor).unwrap().unwrap().is_archived()
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let db = f.d.kernel_db().lock();
+    assert!(db.get_context(successor).unwrap().unwrap().is_archived(), "the kernel archives the unsettled successor");
+    assert!(!db.get_context(f.seat).unwrap().unwrap().is_archived(), "the predecessor stays live");
+    assert!(db.unfinished_rotations().unwrap().is_empty(), "no record of the rotation is left");
+    drop(db);
+    let log = f.d.block_store().block_snapshots(f.seat).unwrap();
+    assert!(log.iter().any(|b| b.content.contains("was never settled")), "the predecessor's log says so");
+}
+
+/// A rename during the signoff moves with the commit: the label the
+/// successor ends with, in the database and in the live router, is the
+/// predecessor's label at the commit, not the one captured when the rotation
+/// began.
+///
+/// Falsified by a settlement that renames the router's entry to the captured label.
+#[test]
+fn a_rename_during_the_signoff_is_the_label_the_successor_takes() {
+    crate::on_rc_thread(a_rename_during_the_signoff_is_the_label_the_successor_takes_body);
+}
+
+async fn a_rename_during_the_signoff_is_the_label_the_successor_takes_body() {
+    let f = rotation_fixture().await;
+    let lease = f.d.kernel().turns().begin(f.seat);
+    f.d.kernel().turns().open_ingress(f.seat, lease.id(), lease.interrupt());
+    let caller = rotation_caller(f.seat, f.banto);
+    let deferred = f.d.dispatch(&[s("context"), s("rotate")], &caller).await;
+    assert!(deferred.is_ok() && deferred.message().contains("under way"), "{}", deferred.message());
+    let successor = the_one_successor(&f);
+    let renamed = f.d.dispatch(&[s("context"), s("rename"), s("newname")], &caller).await;
+    assert!(renamed.is_ok(), "{}", renamed.message());
+
+    let (rotation, _settling) = lease.take_rotation().expect("the turn owns the rotation");
+    f.d.settle_rotation(rotation).await.expect("the rotation settles");
+
+    assert_eq!(f.d.kernel_db().lock().get_context(successor).unwrap().unwrap().label.as_deref(), Some("newname"));
+    let router = f.d.drift_router().read();
+    assert_eq!(router.get(successor).expect("registered").label.as_deref(), Some("newname"), "the router follows the row");
+    assert_eq!(router.resolve_context("newname").unwrap(), successor);
+}
+
 /// A rotation that stops before its commit leaves no live successor:
 /// the successor is archived with its blocks, its copied watches go
 /// inert, its copied attachment row is deleted, and nothing records the
