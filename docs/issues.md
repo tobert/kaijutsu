@@ -263,8 +263,6 @@ From kaibo (deepseek) on `kaijutsu-council`:
 
 - **Object reads are whole.** `get_object` sends no `Range` and buffers the whole object, while `object_bytes` on the nagaya is 8 GiB. Media for omni turns is small; a large object needs ranged or streamed reads.
 - **A HEAD 404 has no body.** `has_object` cannot tell a server without the objects route from an absent object; its caller checks the identity's `objects` capability first.
-- **`send` panics on a capitalized header name.** It uses `HeaderName::from_static`; callers pass lowercase names today.
-- **`refuses_thinking` misses `context.thinking`.** It matches `thinking` and `contexts[i].thinking`; a generation names its one context `context`. Unverified which name the nagaya sends.
 - **Media blocks: producers still make images only.** `ContentType::Media` holds a CAS hash of an image, audio, or video object, and the turn path takes its real type from the CAS record (`resolve_media_blocks_from_cas`). The attach paths validate image bytes by magic number; no producer sniffs audio or video bytes. `kj block create --content-type audio/*|video/*` takes a hash whose CAS record has that type, and is the only way an audio block reaches a model today. A derived sibling of an `audio/*` timeline cell (including `audio/midi`) is a `Media` block, but it is stamped ephemeral, so hydration never shows it to a model.
 - **No byte limit on audio or video blocks.** The 5 MiB cap lives only in the image attach path (`MAX_ATTACHED_IMAGE_BYTES`, `mcp/servers/block.rs`); `kj block create --content-type video/mp4` checks the CAS record and no size, and the resolver encodes the whole object.
 - **Audio and video bytes sit base64 in memory per turn.** The resolver fills `data_base64` for every media block, and `MediaBase64Cache` is bounded by entry count, not bytes, so a few long clips can hold far more than a few screenshots.
@@ -753,7 +751,7 @@ wire suites on 2 MiB and keep a sensor that fails when a nest outgrows it
 - **Lossy text round-trips:** `EditorCore::insert_at` normalizes text and strips trailing newlines, leaving buffers short of final newlines until hydration.
 
 ### Retries & Rate Limits
-- **Error classification:** Catch-all HTTP statuses and JSON parse failures map to retriable `ApiError`, risking infinite retry loops on permanent failures.
+- **Error classification:** Statuses now share `LlmError::from_http_status` (4xx other than 408/409/425/429 and unreadable replies are permanent; retries stop at `MAX_LLM_RETRIES`, 2). Still open: a 2xx body that fails to parse in a non-streaming call, and 503 bodies outside OpenAI's error shape, were not checked against live providers; `CompletionError` and `LlmError::ApiError` raised from stream-start `Unknown` kinds remain retriable.
 - **Lock contention & burst limits:** Concurrency limits and queue timeouts need tuning under heavy load, and SQLite locking across editor sessions and council megakernels stalls concurrent work.
 - **Deadlines and timeouts:** Endpoints give free slots regardless of elapsed caller deadlines; long-running shell calls need robust timeout policy enforcement.
 

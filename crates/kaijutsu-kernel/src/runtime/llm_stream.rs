@@ -909,6 +909,8 @@ fn retry_disposition(error: &LlmError) -> RetryDisposition {
         LlmError::ApiError(_) => RetryDisposition::Transient,
         LlmError::NetworkError(_) => RetryDisposition::Transient,
         LlmError::CompletionError(_) => RetryDisposition::Transient,
+        // An unreadable reply reads the same way on every attempt.
+        LlmError::Protocol(_) => RetryDisposition::Permanent,
         // The same history fills the same window on every attempt.
         LlmError::ContextFull(_) => RetryDisposition::Permanent,
         // The balance does not refill during the backoff.

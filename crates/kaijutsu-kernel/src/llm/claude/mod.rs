@@ -275,13 +275,8 @@ pub(crate) async fn error_for_status(response: reqwest::Response) -> LlmResult<r
 /// no retry fixes.
 fn map_status(status: u16, detail: String) -> LlmError {
     match status {
-        401 | 403 => LlmError::AuthError(detail),
-        402 => LlmError::InsufficientBalance(detail),
-        429 => LlmError::RateLimited(detail),
         400 if detail.contains("prompt is too long") => LlmError::ContextFull(detail),
-        400..=499 => LlmError::InvalidRequest(detail),
-        500..=599 => LlmError::ApiError(detail),
-        _ => LlmError::ApiError(format!("unexpected HTTP {status}: {detail}")),
+        _ => LlmError::from_http_status(status, detail),
     }
 }
 
@@ -783,6 +778,11 @@ data: {\"type\":\"message_stop\"}
             LlmError::ContextFull(_)
         ));
         assert!(matches!(map_status(400, "other".into()), LlmError::InvalidRequest(_)));
+        assert!(matches!(map_status(422, "x".into()), LlmError::InvalidRequest(_)));
+        for transient in [408, 409, 425] {
+            assert!(matches!(map_status(transient, "x".into()), LlmError::ApiError(_)), "{transient}");
+        }
+        assert!(matches!(map_status(302, "x".into()), LlmError::Protocol(_)));
     }
 
     /// A mid-stream `overloaded_error` ends the stream with an error that
