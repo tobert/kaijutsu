@@ -26,7 +26,7 @@ use super::act::{Acted, act, handle_boards_key, handle_picker_key, handle_stage_
 use super::overlay_io::{OverlayLanded, land_overlay};
 use super::asks_io::{AskLanded, AskReadFor, raise_card, spawn_ask_read, spawn_ask_work};
 use super::draw::{observe_beat_sync, present, rearm_beat_wake};
-use super::feeds::{Feeds, HydrateOutcome, abandon_rehydrate, adopt, land_rehydrate, rerun_if_stale, mark_activity, mark_turn_liveness, release_cold, start_hydrate};
+use super::feeds::{Feeds, note_hydrate_failure, HydrateOutcome, abandon_rehydrate, adopt, land_rehydrate, rerun_if_stale, mark_activity, mark_turn_liveness, release_cold, start_hydrate};
 use super::probe::ProbePanic;
 use super::seat::hydrating_notice;
 use super::signals::suspend;
@@ -388,6 +388,9 @@ pub(super) fn on_hydrated(bridge: &KernelBridge, app: &mut App, feeds: &mut Feed
                 && !app.views.contains_key(&context_id) =>
         {
             adopt(app, feeds, context_id, mirror, rx);
+            if let Some(stage) = app.overlay.stage_mut() {
+                stage.hydrate_succeeded(context_id);
+            }
             // The switch that waited for this round said so on
             // the status row; the transcript answers now. Only
             // that exact line comes down, so a notice posted
@@ -407,8 +410,7 @@ pub(super) fn on_hydrated(bridge: &KernelBridge, app: &mut App, feeds: &mut Feed
                 error = %e,
                 "cannot watch a hot context"
             );
-            if app.current == Some(context_id) {
-                app.note(format!("cannot watch {}: {e}", app.label_for(context_id)));
+            if note_hydrate_failure(app, context_id, &e) {
                 frame.dirty = true;
             }
         }

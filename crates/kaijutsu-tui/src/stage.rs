@@ -354,6 +354,9 @@ pub struct StageModel {
     pub score_scroll: usize,
     score_cache: Option<StageScoreCache>,
     abc_cache: Option<AbcCache>,
+    /// The last failed hydrate of a score context, shown in place of
+    /// "hydrating" until a hydrate lands.
+    hydrate_error: Option<(ContextId, String)>,
     /// Scans of a mirror's blocks the cache has had to make.
     #[cfg(test)]
     abc_scans: usize,
@@ -362,6 +365,22 @@ pub struct StageModel {
 impl StageModel {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Record that hydrating `context_id` failed.
+    pub fn hydrate_failed(&mut self, context_id: ContextId, error: String) {
+        self.hydrate_error = Some((context_id, error));
+    }
+
+    /// Forget a failure once `context_id` hydrates.
+    pub fn hydrate_succeeded(&mut self, context_id: ContextId) {
+        if self.hydrate_error.as_ref().is_some_and(|(id, _)| *id == context_id) {
+            self.hydrate_error = None;
+        }
+    }
+
+    pub fn hydrate_error_for(&self, context_id: ContextId) -> Option<&str> {
+        self.hydrate_error.as_ref().filter(|(id, _)| *id == context_id).map(|(_, e)| e.as_str())
     }
 
     /// Build the flat selectable roster of tracks and their attached chairs.
@@ -750,16 +769,22 @@ pub fn prepare_stage(app: &mut App, width: u16, height: u16, armed: bool) -> Pre
             palette.alarm(),
         ))],
         None => {
+            let mut is_error = false;
             let msg = if let Some(t) = &selected_track {
                 if app.views.contains_key(&t.score_context_id) {
                     format!(" no ABC score blocks in track '{}' yet", t.id)
+                } else if let Some(err) = app.overlay.stage().and_then(|s| s.hydrate_error_for(t.score_context_id)) {
+                    let msg = format!(" cannot load the score for '{}': {err}", t.id);
+                    is_error = true;
+                    msg
                 } else {
                     format!(" hydrating score context for '{}'…", t.id)
                 }
             } else {
                 " select a track to view its live piano roll or score".to_string()
             };
-            vec![Line::from(Span::styled(msg, palette.score_dim()))]
+            let style = if is_error { palette.alarm() } else { palette.score_dim() };
+            vec![Line::from(Span::styled(msg, style))]
         }
     };
 
@@ -990,5 +1015,22 @@ mod tests {
         app.overlay = crate::app::Overlay::Stage(StageModel::new());
         let prepared = prepare_stage(&mut app, 100, 30, false);
         assert!(text_of(&prepared.main_pane).contains("hydrating score context"));
+    }
+
+    #[test]
+    fn prepare_stage_shows_why_the_score_context_could_not_hydrate() {
+        let score = ContextId::new();
+        let mut app = App::new("amy");
+        app.track_infos = vec![track_for(score)];
+        app.overlay = crate::app::Overlay::Stage(StageModel::new());
+        app.overlay.stage_mut().unwrap().hydrate_failed(score, "no such context".into());
+        let pane = text_of(&prepare_stage(&mut app, 100, 30, false).main_pane);
+        assert!(pane.contains("cannot load the score") && pane.contains("no such context"), "{pane}");
+        assert!(!pane.contains("hydrating"), "{pane}");
+
+        // A failure for some other context is not this track's.
+        app.overlay.stage_mut().unwrap().hydrate_failed(ContextId::new(), "other".into());
+        let pane = text_of(&prepare_stage(&mut app, 100, 30, false).main_pane);
+        assert!(pane.contains("hydrating"), "{pane}");
     }
 }
