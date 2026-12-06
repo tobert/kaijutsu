@@ -964,8 +964,8 @@ mod tests {
         assert_eq!(key(150_000, '+'), StageOutcome::None);
         // 10 BPM is below the 20 floor: `-` must not push it up.
         assert_eq!(key(6_000_000, '-'), StageOutcome::None);
-        assert_eq!(key(200_000, '+'), StageOutcome::SetTempo { track_id: "jam".into(), bpm: 300 });
-        assert_eq!(key(3_000_000, '-'), StageOutcome::SetTempo { track_id: "jam".into(), bpm: 20 });
+        assert_eq!(key(201_342, '+'), StageOutcome::SetTempo { track_id: "jam".into(), bpm: 300 });
+        assert_eq!(key(2_700_000, '-'), StageOutcome::SetTempo { track_id: "jam".into(), bpm: 20 });
     }
 
     fn track_for(score: ContextId) -> TrackInfo {
