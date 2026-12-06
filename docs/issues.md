@@ -222,7 +222,7 @@ Layout, rendering, and client-boundary follow-ups.
 - Work records identify the performer by principal. When two contexts on a track share a performer, Heroic shows both lanes and leaves their work unassigned. Context-level attribution needs the originating context on the record.
 - Audio spectrum hills currently derive 16-band energy from beat crossings and `RenderCue` onsets rather than FFT of mixed audio frames.
 - Heroic demo/test scenarios should be driven via a kernel/fixture script that creates and plays real tracks over RPC rather than a client-side fake driver (`view/heroic/fake.rs` removed).
-- Council `/decide` turns currently emit only the final chosen ABC text block without persisting per-slot pooled option probability distributions on the block or `WorkStatus`, so live 3D candidate probability bars (`HeroicPerformer.candidates`) remain unpopulated until decision weights cross the wire.
+- Council `/decide` turns currently emit only the final chosen ABC text block without persisting per-slot pooled option probability distributions on the block or `WorkStatus`, so Heroic has no candidate probability bars; the unwritten `HeroicPerformer.candidates` scaffold was deleted (2026-12-06) and comes back with a producer once decision weights cross the wire.
 
 ## Shell output a model reads: what the preview-limit change leaves open (2026-11-19)
 
@@ -714,6 +714,17 @@ has other hard links; then it truncates and rewrites in place so every alias
 sees the update, and a failed write there can leave the file truncated. A
 durable alias update needs a different mechanism (e.g. one canonical name per
 inode, with the aliases as symlinks).
+
+### A forked child can hold a test's `kernel.lock`
+`KernelLock` is an `flock` on an open file description. `bootstrap` takes and
+drops it, then the in-process server takes it again; a child forked by
+another test in the same process between those steps (the acp e2e tests spawn
+`kaijutsu-acp`) holds a copy until it execs, so the server's non-blocking
+acquire refuses. Seen once in a loaded full-suite run
+(`a_person_s_session_with_no_character_is_refused_and_names_the_option`,
+`kaijutsu-acp/tests/kernel_e2e.rs`); it passed 3/3 alone. A short bounded
+retry in the in-process acquire, or `bootstrap` handing its lock to the
+server, would close it.
 
 ### Test stacks: the kaish-sized test thread
 Every test that hosts a kernel runs its runtime on a 16 MiB thread through
