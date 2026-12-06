@@ -91,7 +91,8 @@ ships and when.
 - **Verbs.** `kj character model hosted set '<character>' '<tool>' --type
   '<wire_type>' [--max-uses N] [--allow-domain H]… [--block-domain H]…` and
   `kj character model hosted remove '<character>' '<tool>'`; `kj character
-  model show` and `kj character show` list them.
+  model show` and `kj character show` list them, and `kj context info`
+  lists the copy in a context's `model` slot.
 - **Billing.** Anthropic `usage.server_tool_use` becomes
   `ClaudeUsageExtra::server_tool_use` (`web_search` → count), and
   `record_turn_spend` writes it to `turn_tool_uses`, which `tool_prices` and

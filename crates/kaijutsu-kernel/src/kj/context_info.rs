@@ -269,6 +269,11 @@ fn model_and_slots(view: &InfoView<'_>) -> Result<Option<Section>, String> {
         (_, _, Some(notice)) => section = section.line(format!("Model:    {notice}")),
         _ => section = section.line("Model:    (the client brings its own)"),
     }
+    let hosted = db.context_slot_hosted_tools(id, crate::model_resolution::MODEL).map_err(|e| format!("hosted tools: {e}"))?;
+    if !hosted.is_empty() {
+        let tools: Vec<String> = hosted.iter().map(super::slot::hosted_summary).collect();
+        section = section.line(format!("Hosted:   {}", tools.join("; ")));
+    }
     for line in other_lines {
         section = section.line(line);
     }
@@ -319,6 +324,7 @@ fn model_and_slots(view: &InfoView<'_>) -> Result<Option<Section>, String> {
             .field("resolved_model", serde_json::json!(model))
             .field("model_absent", serde_json::json!(absent))
             .field("slots", slot_json.into())
+            .field("hosted_tools", serde_json::to_value(&hosted).expect("hosted tools serialize"))
             .field("gate_judge", serde_json::json!(judge))
             .field("gate_judge_error", serde_json::json!(judge_error)),
     ))
@@ -968,6 +974,43 @@ mod tests {
         assert!(text.contains("Created: just now by "), "{text}");
         assert!(json["created_by"].is_string() && json["created_at"].is_i64(), "{json}");
         assert!(text.contains("Host:    -"), "{text}");
+    }
+
+    /// The hosted tools in a context's `model` slot show beside its model,
+    /// in the text and the JSON; a context with none shows no line.
+    ///
+    /// Falsified by a missing line, or a line on a context with no tools.
+    #[tokio::test]
+    async fn the_model_slots_hosted_tools_are_shown() {
+        let d = test_dispatcher().await;
+        let who = PrincipalId::new();
+        {
+            let db = d.kernel_db().lock();
+            db.insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None, principal_id: who,
+                name: "searcher".into(), created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            }).unwrap();
+            db.upsert_backend(&crate::kernel_db::BackendRow {
+                backend_id: kaijutsu_types::BackendId::new(), name: "claude".into(), kind: "anthropic".into(), base_url: None,
+                api_key_env: None, api_key_file: None, key_optional: true, request_timeout_secs: None, idle_timeout_secs: None,
+                max_concurrent: None, created_at: 0, created_by: PrincipalId::system(),
+            }).unwrap();
+            db.seed_test_slot_entries(who, &[("model", "claude", "claude-haiku-5-5")]).unwrap();
+            db.set_character_hosted_tool(who, &crate::llm::stream::HostedToolSpec {
+                name: "web_search".into(), wire_type: "web_search_20250305".into(), max_uses: Some(3),
+                allowed_domains: vec!["rust-lang.org".into()], blocked_domains: Vec::new(),
+            }).unwrap();
+        }
+        let ctx = register_context(&d, Some("searching"), None, who);
+        d.kernel_db().lock().assign_stand_in_character(ctx, who).unwrap();
+        let (text, json) = info(&d, ctx).await;
+        assert!(text.contains("Hosted:   web_search (web_search_20250305) max_uses=3 allow=rust-lang.org"), "{text}");
+        assert_eq!(json["hosted_tools"][0]["name"], "web_search", "{json}");
+
+        let plain = register_context(&d, Some("plain"), None, PrincipalId::new());
+        let (text, json) = info(&d, plain).await;
+        assert!(!text.contains("Hosted:"), "{text}");
+        assert_eq!(json["hosted_tools"], serde_json::json!([]), "{json}");
     }
 
     /// One line per slot, with the settings the slot row carries, and the
