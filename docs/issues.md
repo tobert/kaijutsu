@@ -142,17 +142,12 @@ A rotation asked for inside a context's own running turn now defers its archive 
 
 ## Tui: what is left open
 
-- **Rehydrate reruns have no cap.** A context that overflows its mirror
-  (4096 deliveries) during every rehydrate reruns on every landing and never
-  settles; each rerun also posts "reconnected" (`run/feeds.rs`
-  `rerun_if_stale`). The server's `FlowBusStatusReceiver` resubscribe loop
-  is likewise uncapped, though unreachable in practice (`rpc.rs`; kaibo).
-
-- The stage's `bpm_from_period` falls back to 120 when `period_us == 0`, and
-  `track_row_from` falls back to 0; both hard-code `BEATS_PER_BAR` instead of
-  `TrackInfo.beats_per_phrase`. Use one helper, show `--`, and leave the tempo
-  keys inert.
-- A hydrate failure for the stage's score context is only logged.
+- The server's `FlowBusStatusReceiver` resubscribe loop is uncapped, though
+  unreachable in practice (`rpc.rs`; kaibo). The tui's own rehydrate reruns
+  are capped at three in a row (`run/feeds.rs`).
+- The stage and picker hard-code `BEATS_PER_BAR` (4) for bar.beat.
+  `TrackInfo.beats_per_phrase` is phrase length, not beats per bar, so it
+  cannot stand in; a real beats-per-bar needs the kernel to report it.
 - Lane L6 items not taken today: F6.9, F6.10, F6.13, F6.15, and blank-line
   drift in `run/terminal.rs` and `signals.rs`.
 - **The picker failure is unexplained.** After Enter on the picker row, `switch_seat` never reached the kernel.
@@ -336,7 +331,10 @@ The footer line grows leftward over the badge cluster when a request is pending 
 
 Folds and the reader's block landed in both clients (`docs/input.md`). Left from the survey:
 - **`render.rs`, `app.rs` and `present.rs` have smaller splits.**
-- **Four tui tests read the `run` module's source as text.**
+- **Four tui tests read the `run` module's source as text.** They are
+  structural lints (every switch goes through `switch_seat`; the loop never
+  awaits the kernel; key paths record overlay work). Asserting behavior
+  needs `event_loop` driven against a stub kernel, which does not exist yet.
 - **Logic both clients carry.** Ask-to-tool join, short age/count formatting, picker head/tail lines.
 - **Two layouts of tool output** (`compute_output_layout` vs `layout_output`).
 - **`Ctrl+O` in the tui's draft is the fold toggle.**
