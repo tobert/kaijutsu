@@ -546,6 +546,10 @@ mod tests {
             let busy = r#"{"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limit_exceeded"}}"#;
             let err = error_from_body(reqwest::StatusCode::TOO_MANY_REQUESTS, busy.into());
             assert!(matches!(err, LlmError::RateLimited(_)), "{err:?}");
+            // A server that names the code but sends no message is still spent.
+            let terse = r#"{"error":{"code":"insufficient_quota"}}"#;
+            let err = error_from_body(reqwest::StatusCode::TOO_MANY_REQUESTS, terse.into());
+            assert!(matches!(err, LlmError::InsufficientBalance(_)), "{err:?}");
         }
 
         #[test]
