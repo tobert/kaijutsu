@@ -2219,6 +2219,74 @@ async fn a_turn_that_ends_paused_leaves_its_hosted_calls_done() {
         .await;
 }
 
+/// Another turn on a context a first turn left: a user block, then
+/// `process_llm_stream` against `provider`.
+async fn drive_next_turn(kernel: Arc<Kernel>, ctx: ContextId, player: PrincipalId, provider: Provider) {
+    let documents = kernel.blocks().clone();
+    let last = documents.block_snapshots(ctx).unwrap().last().expect("a first turn").id;
+    let after = documents
+        .insert_block_as(ctx, None, Some(&last), Role::User, BlockKind::Text, "go on", Status::Done, ContentType::Plain, Some(player))
+        .unwrap();
+    let interrupt = ContextInterruptState::new();
+    let tool_ctx = crate::ExecContext::new(player, ctx, std::path::PathBuf::from("/"), SessionId::new(), kernel.id());
+    let turn_lease = kernel.clone().turns().begin_with_interrupt(ctx, interrupt.clone());
+    process_llm_stream(
+        Arc::new(provider), documents, ctx, "mock-model".to_string(), kernel.clone(), kernel.kernel_db().clone(),
+        vec![], after, "system".to_string(), Some(1024), None, StreamTimeouts::from_policy(kernel.timeouts()),
+        SlotTunables::default(), Arc::new(ConversationCache::new(8)), player, None, tool_ctx, interrupt, turn_lease,
+        TurnOrigin::Interactive, None,
+    )
+    .await;
+}
+
+/// A turn that ended with a hosted call open (the pause limit) is
+/// answered by the next turn's first event: the result joins the call
+/// the earlier turn made, and the turn completes.
+///
+/// Falsified by the result refused as answering a call this reply did
+/// not make, or recorded under no call.
+#[tokio::test]
+async fn a_hosted_result_answers_the_last_turns_open_call() {
+    use crate::llm::{ANTHROPIC_DIALECT, ProviderRaw, StreamEvent as E};
+    let raw = |block: serde_json::Value| ProviderRaw { dialect: ANTHROPIC_DIALECT.into(), block };
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let kernel = Arc::new(Kernel::new_ephemeral("late-result").await);
+            let pauses: Vec<Vec<E>> = (0..6)
+                .map(|n| {
+                    let id = format!("srvtoolu_{n}");
+                    vec![
+                        E::HostedCall { id: id.clone(), name: "web_search".into(), input: serde_json::json!({ "query": "rust" }),
+                            raw: raw(serde_json::json!({ "type": "server_tool_use", "id": id })) },
+                        E::Done { stop_reason: Some("pause_turn".into()), input_tokens: Some(10), output_tokens: Some(5), extra: None },
+                    ]
+                })
+                .collect();
+            let (documents, ctx, player) = drive_turn_with(
+                TurnOrigin::Interactive, kernel.clone(), Provider::Mock(MockClient::new("unused").with_scripted_stream(pauses)), |_| {},
+            ).await;
+
+            let mut completed = kernel.turn_flows().subscribe("turn.*");
+            let answer = vec![
+                E::HostedResult { call_id: "srvtoolu_5".into(), name: "web_search".into(), content: "Rust <https://rust-lang.org>".into(),
+                    is_error: false, raw: raw(serde_json::json!({ "type": "web_search_tool_result", "tool_use_id": "srvtoolu_5" })) },
+                E::TextStart, E::TextDelta("Found it.".into()), E::TextEnd,
+                E::Done { stop_reason: Some("end_turn".into()), input_tokens: Some(20), output_tokens: Some(5), extra: None },
+            ];
+            drive_next_turn(kernel.clone(), ctx, player, Provider::Mock(MockClient::new("unused").with_scripted_stream(vec![answer]))).await;
+            match completed.try_recv().expect("the turn ends").payload {
+                TurnFlow::Completed { reason, .. } => assert_eq!(reason, TurnStopReason::EndTurn),
+                other => panic!("expected Completed, got {other:?}"),
+            }
+            let log = documents.block_snapshots(ctx).unwrap();
+            let call = log.iter().find(|b| b.kind == BlockKind::ToolCall && b.tool_use_id.as_deref() == Some("srvtoolu_5")).expect("the call");
+            let result = log.iter().find(|b| b.kind == BlockKind::ToolResult && b.tool_kind == Some(TypesToolKind::Hosted)).expect("the result is recorded");
+            assert_eq!(result.tool_call_id, Some(call.id), "the result joins the earlier turn's call");
+        })
+        .await;
+}
+
 /// Text that keeps streaming after its citations arrived (a provider
 /// that grounds mid-block) joins the cited text, in the block log and in
 /// the reply the next request carries.
