@@ -885,6 +885,21 @@ impl KjDispatcher {
         );
     }
 
+    /// Abandon the rotation a turn ended without settling. A rotation that
+    /// started since holds the predecessor's slot and abandons any record
+    /// left over itself, so a busy slot is not this pass's to clear.
+    pub(crate) fn abandon_unsettled_rotation(&self, rotation: &crate::runtime::turn_state::PendingRotation) {
+        let predecessor = rotation.predecessor;
+        let Some(_reservation) = self.kernel().turns().try_reserve_rotation(predecessor) else {
+            return;
+        };
+        if self.orphaned_rotation_of(predecessor) != Some(rotation.successor) {
+            return;
+        }
+        let tracks = self.attached_tracks(predecessor).unwrap_or_default();
+        self.abandon_orphaned_rotation(predecessor, rotation.successor, &tracks, "was never settled; its turn ended first");
+    }
+
     /// Settle the loose ends of a `rotate` lifecycle the beat scheduler ran
     /// for `context` after detaching it at its rotate horizon. A rotation
     /// that committed archived the context, and one a running turn settles
