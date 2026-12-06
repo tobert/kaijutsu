@@ -66,6 +66,15 @@ fn provider_payload(raw: &crate::llm::ProviderRaw) -> String {
     serde_json::to_string(raw).expect("a provider record serializes")
 }
 
+/// The hosted call the log holds under provider id `call_id` with no result yet.
+fn open_hosted_call(log: &[kaijutsu_types::BlockSnapshot], call_id: &str) -> Option<kaijutsu_types::BlockId> {
+    let call = log.iter().rev().find(|b| {
+        b.kind == BlockKind::ToolCall && b.tool_kind == Some(TypesToolKind::Hosted) && b.tool_use_id.as_deref() == Some(call_id)
+    })?;
+    let answered = log.iter().any(|b| b.kind == BlockKind::ToolResult && b.tool_call_id == Some(call.id));
+    (!answered).then_some(call.id)
+}
+
 /// Check framing before accepting bytes or dispatching a provider's tool call.
 fn validate_content_event(open: Option<OpenContent>, event: &StreamEvent) -> Result<(), StreamFailure> {
     let valid = match event {
@@ -2694,6 +2703,13 @@ async fn run_llm_stream(
                 }
 
                 StreamEvent::HostedResult { call_id, name, content, is_error, raw } => {
+                    // A turn that ended with the call open (the resume limit, a
+                    // cancel) leaves its result to the next turn's first reply.
+                    if !hosted_calls.contains_key(&call_id)
+                        && let Some(open) = open_hosted_call(&documents.block_snapshots(context_id)?, &call_id)
+                    {
+                        hosted_calls.insert(call_id.clone(), open);
+                    }
                     let Some(call) = hosted_calls.get(&call_id).copied() else {
                         return Err(StreamFailure::Protocol(format!(
                             "a hosted {name} result answers call {call_id}, which this reply did not make"
