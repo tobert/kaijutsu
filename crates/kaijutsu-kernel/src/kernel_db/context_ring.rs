@@ -62,6 +62,8 @@ pub struct RotationCommit {
     pub handoffs_moved: usize,
     /// The predecessor's shadows, archived with it.
     pub shadows: Vec<ContextId>,
+    /// The label the successor took: the predecessor's at the commit.
+    pub label: Option<String>,
 }
 
 /// What [`KernelDb::retire_with_contexts`] changed.
@@ -389,7 +391,7 @@ impl KernelDb {
                 "DELETE FROM context_rotations WHERE successor_id = ?1",
                 params![blob_param(successor.as_bytes())],
             )?;
-            Ok(RotationCommit { handoffs_moved: moved, shadows: archived.shadows })
+            Ok(RotationCommit { handoffs_moved: moved, shadows: archived.shadows, label: row.label })
         })
     }
 

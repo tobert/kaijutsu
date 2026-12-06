@@ -1449,6 +1449,37 @@ async fn a_turn_that_ends_unsettled_has_its_rotation_abandoned_by_the_kernel_bod
     assert!(log.iter().any(|b| b.content.contains("was never settled")), "the predecessor's log says so");
 }
 
+/// A rename during the signoff moves with the commit: the label the
+/// successor ends with, in the database and in the live router, is the
+/// predecessor's label at the commit, not the one captured when the rotation
+/// began.
+///
+/// Falsified by a settlement that renames the router's entry to the captured label.
+#[test]
+fn a_rename_during_the_signoff_is_the_label_the_successor_takes() {
+    crate::on_rc_thread(a_rename_during_the_signoff_is_the_label_the_successor_takes_body);
+}
+
+async fn a_rename_during_the_signoff_is_the_label_the_successor_takes_body() {
+    let f = rotation_fixture().await;
+    let lease = f.d.kernel().turns().begin(f.seat);
+    f.d.kernel().turns().open_ingress(f.seat, lease.id(), lease.interrupt());
+    let caller = rotation_caller(f.seat, f.banto);
+    let deferred = f.d.dispatch(&[s("context"), s("rotate")], &caller).await;
+    assert!(deferred.is_ok() && deferred.message().contains("under way"), "{}", deferred.message());
+    let successor = the_one_successor(&f);
+    let renamed = f.d.dispatch(&[s("context"), s("rename"), s("newname")], &caller).await;
+    assert!(renamed.is_ok(), "{}", renamed.message());
+
+    let (rotation, _settling) = lease.take_rotation().expect("the turn owns the rotation");
+    f.d.settle_rotation(rotation).await.expect("the rotation settles");
+
+    assert_eq!(f.d.kernel_db().lock().get_context(successor).unwrap().unwrap().label.as_deref(), Some("newname"));
+    let router = f.d.drift_router().read();
+    assert_eq!(router.get(successor).expect("registered").label.as_deref(), Some("newname"), "the router follows the row");
+    assert_eq!(router.resolve_context("newname").unwrap(), successor);
+}
+
 /// A rotation that stops before its commit leaves no live successor:
 /// the successor is archived with its blocks, its copied watches go
 /// inert, its copied attachment row is deleted, and nothing records the
