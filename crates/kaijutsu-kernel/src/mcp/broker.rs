@@ -175,6 +175,9 @@ pub struct Broker {
     parked_snapshots: Mutex<HashMap<InstanceId, Vec<KernelTool>>>,
     /// Live resource subscriptions per context, unsubscribed on `clear_binding` / `unregister`.
     subscriptions: Mutex<HashMap<ContextId, HashSet<(InstanceId, String)>>>,
+    /// `subscribe` calls between `server.subscribe` and their row: they count as watchers
+    /// in `unwatched_only`, so a sibling's unsubscribe cannot stop the stream under them.
+    pending_subscribes: std::sync::Mutex<HashMap<(ContextId, InstanceId, String), usize>>,
     /// Parent block id for each subscribed resource, used to thread `ResourceUpdated` re-reads.
     resource_parents: Mutex<HashMap<(ContextId, InstanceId, String), BlockId>>,
     /// Builtin hook registry looked up by name (wire omits `Arc<dyn Hook>`).
@@ -317,6 +320,7 @@ impl Broker {
             tool_snapshots: Mutex::new(HashMap::new()),
             parked_snapshots: Mutex::new(HashMap::new()),
             subscriptions: Mutex::new(HashMap::new()),
+            pending_subscribes: std::sync::Mutex::new(HashMap::new()),
             resource_parents: Mutex::new(HashMap::new()),
             builtin_hooks: BuiltinHookRegistry::new(),
             db: RwLock::new(None),
@@ -860,17 +864,20 @@ impl Broker {
         Ok(())
     }
 
-    /// Keep only `uris` on `instance` that no remaining context in `subs` watches.
+    /// Keep only `uris` on `instance` that no context watches, by row or by in-flight subscribe.
     fn unwatched_only(
+        &self,
         subs: &HashMap<ContextId, HashSet<(InstanceId, String)>>,
         instance: &InstanceId,
         uris: Vec<String>,
     ) -> Vec<String> {
+        let pending = self.pending_subscribes.lock().unwrap();
         uris.into_iter()
             .filter(|uri| {
                 !subs
                     .values()
                     .any(|set| set.contains(&(instance.clone(), uri.clone())))
+                    && !pending.keys().any(|(_, i, u)| i == instance && u == uri)
             })
             .collect()
     }
@@ -896,7 +903,7 @@ impl Broker {
                 subs.remove(&context_id);
             }
             // Upstream `unsubscribe` is per-(instance, uri) without context identity.
-            Self::unwatched_only(&subs, instance, hits)
+            self.unwatched_only(&subs, instance, hits)
         };
         if uris.is_empty() {
             return;
@@ -2789,24 +2796,35 @@ impl Broker {
         ctx: &CallContext,
     ) -> McpResult<()> {
         let server = self.resolve_instance(instance).await?;
+        let key = (ctx.context_id, instance.clone(), uri.to_string());
+
+        // Count as a watcher before the upstream call, until the row exists.
+        *self.pending_subscribes.lock().unwrap().entry(key.clone()).or_default() += 1;
+        let done_pending = || {
+            let mut pending = self.pending_subscribes.lock().unwrap();
+            if let Some(n) = pending.get_mut(&key) {
+                *n -= 1;
+                if *n == 0 {
+                    pending.remove(&key);
+                }
+            }
+        };
 
         // Subscribe first: a refused subscribe must leave no block or parent row.
-        server.subscribe(uri, ctx).await?;
+        if let Err(e) = server.subscribe(uri, ctx).await {
+            done_pending();
+            return Err(e);
+        }
 
-        let has_parent = {
-            self.resource_parents.lock().await.contains_key(&(
-                ctx.context_id,
-                instance.clone(),
-                uri.to_string(),
-            ))
-        };
+        let has_parent = self.resource_parents.lock().await.contains_key(&key);
         if !has_parent
             && let Err(e) = self.read_resource(instance, uri, ctx).await
         {
+            done_pending();
             // Stop the stream unless a sibling context still watches this URI.
             let unwatched = {
                 let subs = self.subscriptions.lock().await;
-                !Self::unwatched_only(&subs, instance, vec![uri.to_string()]).is_empty()
+                !self.unwatched_only(&subs, instance, vec![uri.to_string()]).is_empty()
             };
             if unwatched {
                 let items = vec![(ctx.context_id, instance.clone(), server, uri.to_string())];
@@ -2821,6 +2839,7 @@ impl Broker {
             .entry(ctx.context_id)
             .or_default()
             .insert((instance.clone(), uri.to_string()));
+        done_pending();
         Ok(())
     }
 
@@ -2844,7 +2863,7 @@ impl Broker {
                     subs.remove(&ctx.context_id);
                 }
             }
-            !Self::unwatched_only(&subs, instance, vec![uri.to_string()]).is_empty()
+            !self.unwatched_only(&subs, instance, vec![uri.to_string()]).is_empty()
         };
         self.resource_parents
             .lock()
@@ -5544,6 +5563,7 @@ mod tests {
                 tool_snapshots: Mutex::new(HashMap::new()),
             parked_snapshots: Mutex::new(HashMap::new()),
                 subscriptions: Mutex::new(HashMap::new()),
+                pending_subscribes: std::sync::Mutex::new(HashMap::new()),
                 resource_parents: Mutex::new(HashMap::new()),
                 builtin_hooks: BuiltinHookRegistry::new(),
                 kernel: RwLock::new(None),
@@ -5823,6 +5843,7 @@ mod tests {
                 tool_snapshots: Mutex::new(HashMap::new()),
             parked_snapshots: Mutex::new(HashMap::new()),
                 subscriptions: Mutex::new(HashMap::new()),
+                pending_subscribes: std::sync::Mutex::new(HashMap::new()),
                 resource_parents: Mutex::new(HashMap::new()),
                 builtin_hooks: BuiltinHookRegistry::new(),
                 kernel: RwLock::new(None),
@@ -6577,6 +6598,42 @@ mod tests {
 
         assert!(!server.was_subscribed("file:///a"), "the upstream subscription is undone");
         assert!(broker.subscriptions.lock().await.is_empty());
+    }
+
+    /// A subscribe still reading its first block counts as a watcher: another
+    /// context's unsubscribe must not stop the shared stream under it.
+    #[tokio::test]
+    async fn an_in_flight_subscribe_keeps_the_stream_alive() {
+        let (broker, store, ctx_a) = wired_broker().await;
+        let ctx_c = ContextId::new();
+        store.create_document(ctx_c, DocumentKind::File, Some("rust".into())).unwrap();
+        bind(&broker, ctx_a, "res").await;
+        bind(&broker, ctx_c, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let id = InstanceId::new("res");
+        let mut call_a = CallContext::test();
+        call_a.context_id = ctx_a;
+        let mut call_c = CallContext::test();
+        call_c.context_id = ctx_c;
+        broker.subscribe(&id, "file:///a", &call_a).await.unwrap();
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *server.read_gate.lock().unwrap() = Some(gate.clone());
+        let racing = {
+            let (broker, id, call_c) = (broker.clone(), id.clone(), call_c.clone());
+            tokio::spawn(async move { broker.subscribe(&id, "file:///a", &call_c).await })
+        };
+        while server.read_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+
+        broker.unsubscribe(&id, "file:///a", &call_a).await.unwrap();
+        assert!(server.was_subscribed("file:///a"), "c is mid-subscribe and still counts");
+
+        gate.notify_one();
+        racing.await.unwrap().unwrap();
+        assert!(server.was_subscribed("file:///a"), "c's subscribe completed with a live stream");
     }
 
     /// One context's unsubscribe must not stop a sibling's stream for the same URI.
@@ -7748,6 +7805,7 @@ mod tests {
                 tool_snapshots: Mutex::new(HashMap::new()),
             parked_snapshots: Mutex::new(HashMap::new()),
                 subscriptions: Mutex::new(HashMap::new()),
+                pending_subscribes: std::sync::Mutex::new(HashMap::new()),
                 resource_parents: Mutex::new(HashMap::new()),
                 builtin_hooks: BuiltinHookRegistry::new(),
                 kernel: RwLock::new(None),
