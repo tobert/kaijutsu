@@ -251,10 +251,9 @@ mod tests {
     async fn db_backup_denied_without_operator_capability() {
         let d = test_dispatcher().await;
         // A fresh, never-registered context: `get_context_binding` returns
-        // no row for it, so `require_cap` denies by default. (Unlike
-        // `broker().clear_binding`, which only drops the broker's in-memory
-        // cache — `require_cap` reads the KernelDb row directly, so a
-        // *registered* context's DB-persisted grant would still apply.)
+        // no row for it, so `require_cap` denies by default. (`require_cap`
+        // reads the KernelDb row directly, so a *registered* context's
+        // DB-persisted grant would still apply.)
         let c = caller_with_context(kaijutsu_types::ContextId::new());
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("denied.db");
