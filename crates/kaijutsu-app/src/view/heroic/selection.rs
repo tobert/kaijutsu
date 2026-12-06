@@ -410,24 +410,6 @@ fn format_panel_text(state: &HeroicState, lane_idx: usize, perf_idx: usize, scor
         ))
     }).unwrap_or_default();
 
-    // Candidate probability bars (if present).
-    let cands_block = if perf.candidates.is_empty() {
-        String::new()
-    } else {
-        let mut lines = Vec::new();
-        for c in perf.candidates.iter().take(4) {
-            let filled = ((c.probability.clamp(0.0, 1.0) * 8.0).round() as usize).min(8);
-            let bar = format!("{}{}", "#".repeat(filled), ".".repeat(8 - filled));
-            let mark = if c.picked { "*" } else { " " };
-            lines.push(format!(
-                "  {mark}{:<6} {bar} {:>2.0}%",
-                c.label,
-                c.probability * 100.0
-            ));
-        }
-        format!("CANDIDATES\n{}\n", lines.join("\n"))
-    };
-
     let chair = perf.lane_name();
     let bpm = 60.0 / lane.period_secs;
     let mut text = format!("{chair}  ·  {}  ·  {bpm:.0} BPM\n", lane.track_id);
@@ -446,13 +428,7 @@ fn format_panel_text(state: &HeroicState, lane_idx: usize, perf_idx: usize, scor
         "\nPhrases  {history_strip}\nSlack  {slack_lbl} · {:.0} beats · lead {:.0}{timing_row}",
         perf.slack.slack_beats, perf.lead_beats,
     ));
-    if !perf.recent_picks.is_empty() {
-        text.push_str(&format!("\nPicked  {}", perf.recent_picks.join(", ")));
-    }
-    if !cands_block.is_empty() {
-        text.push('\n');
-        text.push_str(cands_block.trim_end());
-    } else if let Some(line) = perf.tail_lines.last() {
+    if let Some(line) = perf.tail_lines.last() {
         text.push_str(&format!("\n\n{}", crate::text::truncate_chars(line, 56)));
     }
     text

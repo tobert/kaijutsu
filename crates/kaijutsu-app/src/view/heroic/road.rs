@@ -354,15 +354,12 @@ pub fn sync_road(
         let mut col = Vec::new();
         let mut idx = Vec::new();
 
-        if z <= 0.5 && z >= -road_len {
+        // No producer writes round_shares yet; draw nothing rather than a placeholder ring.
+        if !state.round_shares.is_empty() && z <= 0.5 && z >= -road_len {
             let r_outer = palette.sizes.ring_radius.max(road_w * 0.75);
             let r_inner = r_outer - 0.14;
             let segs = 48usize;
-            let shares: Vec<(String, f32)> = if state.round_shares.is_empty() {
-                vec![("default".into(), 1.0)]
-            } else {
-                state.round_shares.clone()
-            };
+            let shares = state.round_shares.clone();
             let total_share: f32 = shares.iter().map(|s| s.1).sum::<f32>().max(0.001);
 
             let mut acc_angle = 0.0_f32;
