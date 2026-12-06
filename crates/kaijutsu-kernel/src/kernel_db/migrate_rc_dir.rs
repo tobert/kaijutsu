@@ -194,19 +194,19 @@ impl KernelDb {
                         if judges {
                             Err(format!(
                                 "{} has no context type and plays only judge contexts, which cast no vote; \
-                                 `kj character set {} --rc <dir>` names its rc directory",
+                                 `kj character set '{}' --rc '<dir>'` names its rc directory",
                                 c.name, c.name
                             ))
                         } else {
                             Err(format!(
-                                "{} has no context type and plays no context; `kj character set {} --rc <dir>` names its rc directory",
+                                "{} has no context type and plays no context; `kj character set '{}' --rc '<dir>'` names its rc directory",
                                 c.name, c.name
                             ))
                         }
                     }
                     [(top, n), (next, m), ..] if n == m => Err(format!(
                         "{}'s {which} are as often '{top}' as '{next}' ({n} each), so the migration did not choose; \
-                         `kj character set {} --rc <dir>` names its rc directory",
+                         `kj character set '{}' --rc '<dir>'` names its rc directory",
                         c.name, c.name
                     )),
                     [(top, _), ..] => Ok(top.clone()),
@@ -259,7 +259,7 @@ impl KernelDb {
                         .collect();
                     let note = format!(
                         "{} live console contexts answer to {}'s root console ({}), so its console pointer stays unset; \
-                         `kj character set {} --console <ctx>` points it at one",
+                         `kj character set '{}' --console '<ctx>'` points it at one",
                         several.len(),
                         c.name,
                         named.join(", "),
@@ -397,7 +397,7 @@ impl KernelDb {
                         "{name}'s rc directory '{from}' was retired into 'person', which belongs to root characters and \
                          {name} is not one, so {name} now has no rc directory: no rc lifecycle of a context {name} \
                          performs runs, so `kj context create` refuses for it and so does `kj context archive` of a \
-                         context it already performs; `kj character set {name} --rc <dir>` names one"
+                         context it already performs; `kj character set '{name}' --rc '<dir>'` names one"
                     )
                 } else {
                     let effect = if *from == "default" { "narrower than" } else { "wider than" };
@@ -405,7 +405,7 @@ impl KernelDb {
                         "{name}'s rc directory moved from '{from}' to '{to}', which absorbed it; \
                          {name}'s contexts now run '{to}' bindings, {effect} the '{from}' bindings they ran; \
                          `kj binding show` in any context {name} plays checks them, \
-                         and `kj character set {name} --rc <dir>` names another directory"
+                         and `kj character set '{name}' --rc '<dir>'` names another directory"
                     )
                 };
                 info!(character = %name, from, to, "renamed a retired rc directory");

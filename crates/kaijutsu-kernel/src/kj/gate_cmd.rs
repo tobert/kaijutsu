@@ -18,10 +18,10 @@ use crate::vfs::VfsOps;
     after_help = "\
 Setup:
   1. Create a guardian character:
-     kj character create oss-guardian --rc guardian --model <backend>/<model>
+     kj character create oss-guardian --rc guardian --model '<backend>/<model>'
   2. Bind it (takes effect immediately, no rotation needed):
-     kj character set <character> --guardian oss-guardian
-     kj context set <ctx> --guardian oss-guardian
+     kj character set '<character>' --guardian oss-guardian
+     kj context set '<ctx>' --guardian oss-guardian
      or in /config/kernel/gate.toml:
        [guardian]
        character = \"oss-guardian\"

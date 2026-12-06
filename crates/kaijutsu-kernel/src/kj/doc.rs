@@ -371,7 +371,7 @@ impl KjDispatcher {
 
         match self.kernel_db().lock().get_context(ctx_id) {
             Ok(Some(_)) => return KjResult::Err(format!(
-                "context history is retained; use `kj context archive {ctx_id}`"
+                "context history is retained; use `kj context archive '{ctx_id}'`"
             )),
             Ok(None) => {}
             Err(e) => return KjResult::Err(format!("kj doc delete: {e}")),

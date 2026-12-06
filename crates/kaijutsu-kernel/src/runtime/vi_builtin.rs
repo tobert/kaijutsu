@@ -143,7 +143,7 @@ impl Tool for ViBuiltin {
                 let note = st.message.as_deref().map(|m| format!("\n{m}")).unwrap_or_default();
                 let mut result = ExecResult::success(format!(
                     "{verb} editor session {session} on {}{} \
-                     — drive it with `kj vi keys {session} …`{note}",
+                     — drive it with `kj vi keys '{session}' …`{note}",
                     st.path,
                     kaijutsu_types::editor::arg_position_label(st.arg_index, st.arg_count)
                         .map(|p| format!(" {p}"))

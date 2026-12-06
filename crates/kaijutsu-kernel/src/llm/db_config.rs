@@ -199,7 +199,7 @@ pub fn resolve_embedding(db: &KernelDb, row: &EmbeddingConfigRow) -> LlmResult<E
         .and_then(|m| m.embedding_profile)
         .ok_or_else(|| LlmError::InvalidRequest(format!(
             "{spec} has no embedding profile; record one with \
-             `kj backend model set {} {} --embedding-profile <plain|qwen3|embeddinggemma>`",
+             `kj backend model set '{}' '{}' --embedding-profile '<plain|qwen3|embeddinggemma>'`",
             backend.name, row.model
         )))?;
     if let Some(why) = crate::kernel_db::embedding_refusal(backend.kind.as_str(), &profile) {

@@ -398,8 +398,8 @@ impl KjDispatcher {
                 };
                 return Err(format!(
                     "{label} is the console of {}, who {why}, so nobody releases a drift into it; \
-                     `kj character set <person> --console {label}` gives it to a live person, \
-                     or `kj context archive {label} --confirm` archives it",
+                     `kj character set '<person>' --console '{label}'` gives it to a live person, \
+                     or `kj context archive '{label}' --confirm` archives it",
                     db.name_for(owner)
                 ));
             }
@@ -408,7 +408,7 @@ impl KjDispatcher {
             .map_err(|e| format!("could not read the console's character: {e}"))?
             .ok_or_else(|| format!(
                 "The console has no performer, so nobody answers for it and a drift into it has no reviewer; \
-                 `kj context create <character> --name console` and `kj character set <person> --console console` make one"
+                 `kj context create '<character>' --name console` and `kj character set '<person>' --console console` make one"
             ))?
             .principal_id;
         let reviewer = db.route_review(crate::kernel_db::ReviewQuery::ask(target_ctx, performer))
@@ -526,7 +526,7 @@ impl KjDispatcher {
         let archived_senpai = db.get_context(from).ok().flatten().is_some_and(|row| row.senpai_ctx == Some(target))
             && db.get_context(target).ok().flatten().is_some_and(|row| row.is_archived());
         if archived_senpai {
-            "; `kj context promote` it to reach it again, or move this context under a live senpai with `kj context set <ctx> --senpai <ctx>`"
+            "; `kj context promote` it to reach it again, or move this context under a live senpai with `kj context set '<ctx>' --senpai '<ctx>'`"
         } else {
             ""
         }
@@ -1702,7 +1702,7 @@ mod tests {
         let ask = drift_ask(&h.d);
         let block = drift_in(&h.d, h.console).id;
         let included = h.d.dispatch(&[s("stage"), s("include"), block.to_key()], &seat(h.console, h.amy)).await;
-        assert!(!included.is_ok() && included.message().contains(&format!("kj ledger allow {}", ask.request_id)),
+        assert!(!included.is_ok() && included.message().contains(&format!("kj ledger allow '{}'", ask.request_id)),
             "{}", included.message());
         assert!(h.d.block_store().set_excluded(h.console, &block, false).is_err());
         assert!(drift_in(&h.d, h.console).is_held_drift() && drift_in(&h.d, h.console).excluded);
@@ -1752,8 +1752,8 @@ mod tests {
         assert!(!result.is_ok(), "the drift is refused: {}", result.message());
         let message = result.message();
         assert!(message.contains("house-amy") && message.contains("retired"), "{message}");
-        assert!(message.contains("kj character set <person> --console console"), "names the re-own: {message}");
-        assert!(message.contains("kj context archive console"), "names the archive: {message}");
+        assert!(message.contains("kj character set '<person>' --console 'console'"), "names the re-own: {message}");
+        assert!(message.contains("kj context archive 'console'"), "names the archive: {message}");
         assert!(
             h.d.block_store().block_snapshots(h.console).unwrap().iter().all(|b| b.kind != kaijutsu_types::BlockKind::Drift),
             "a refused drift writes nothing"

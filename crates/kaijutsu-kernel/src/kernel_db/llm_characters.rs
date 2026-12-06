@@ -187,7 +187,7 @@ impl KernelDb {
             return Err(KernelDbError::Validation(format!(
                 "backend {} has kind decisions, which answers gate decisions and runs no chat turn, so it \
                  cannot fill a `{}` slot; set it as a guardian character's model with \
-                 `kj character model set <guardian> {}/{}`",
+                 `kj character model set '<guardian>' '{}/{}'`",
                 backend.name, row.role, backend.name, row.model
             )));
         }
@@ -565,7 +565,7 @@ impl KernelDb {
             return Ok(());
         }
         let fix = match column {
-            "console_ctx" => format!("; `kj character set {} --no-console` frees it", holders[0]),
+            "console_ctx" => format!("; `kj character set '{}' --no-console` frees it", holders[0]),
             _ => String::new(),
         };
         Err(KernelDbError::Validation(format!(

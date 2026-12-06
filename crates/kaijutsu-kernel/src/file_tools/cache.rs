@@ -445,7 +445,7 @@ impl FileDocumentCache {
                     Some(snapshot) => snapshot.id,
                     None if dirty_row.is_some() => {
                         return Err(CacheReadError::Backend(format!(
-                            "{path}: the unflushed edit recorded for this file never reached durable storage, so its content is gone. `kj swap discard {path}` clears the marker, after which the file reads from disk again."
+                            "{path}: the unflushed edit recorded for this file never reached durable storage, so its content is gone. `kj swap discard '{path}'` clears the marker, after which the file reads from disk again."
                         )));
                     }
                     None => {
@@ -1093,7 +1093,7 @@ fn pinned_refusal(path: &str, sessions: &[u64]) -> String {
     format!(
         "{path}: held open by editor {noun} {ids}, perhaps as a hidden file of an \
          argument list (`:args` lists it) — close the session (`:q`, `ZZ`, or \
-         `kj vi quit <session>`)"
+         `kj vi quit '<session>'`)"
     )
 }
 

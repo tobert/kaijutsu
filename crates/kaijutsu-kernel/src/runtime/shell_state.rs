@@ -112,7 +112,7 @@ pub(crate) fn move_missing_cwd(
 pub fn root_cwd_line(context: ContextId, cwd: &str) -> Option<String> {
     kaijutsu_types::shell_envelope::is_root_cwd(std::path::Path::new(cwd)).then(|| format!(
         "warning: context {short} has cwd /, which is almost always a mistake; \
-         set its work tree with `kj context set {short} --cwd DIR`",
+         set its work tree with `kj context set '{short}' --cwd DIR`",
         short = context.short(),
     ))
 }

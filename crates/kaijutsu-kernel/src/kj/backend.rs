@@ -421,7 +421,7 @@ impl KjDispatcher {
                         && matches!(self.kernel().credentials().grant(name), Ok(None));
                     if signed_out {
                         message.push_str(&format!(
-                            " — registered; sign it in with `kj backend login {name}` before its first turn"
+                            " — registered; sign it in with `kj backend login '{name}'` before its first turn"
                         ));
                     } else if registered {
                         message.push_str(" — registered and live");
@@ -500,7 +500,7 @@ impl KjDispatcher {
         if row.kind != BackendKind::ChatGpt.as_str() {
             return Err(format!(
                 "kj backend {verb}: '{name}' has kind '{}'; only a backend of kind 'chatgpt' signs in \
-                 (`kj backend set <name> --kind chatgpt`)",
+                 (`kj backend set '<name>' --kind chatgpt`)",
                 row.kind
             ));
         }
@@ -518,7 +518,7 @@ impl KjDispatcher {
                     "Open this address in a browser and approve the sign-in:\n\n{url}\n\n\
                      The browser then goes to http://127.0.0.1:1455/auth/callback?... and fails to load; \
                      that is expected. Copy that whole address and run, within 15 minutes:\n\n  \
-                     kj backend login {name} --callback '<address>'"
+                     kj backend login '{name}' --callback '<address>'"
                 )),
                 Err(e) => KjResult::Err(format!("kj backend login: {e}")),
             };
@@ -573,7 +573,7 @@ impl KjDispatcher {
         };
         let Some(provider) = provider else {
             return KjResult::Err(format!(
-                "kj backend decide: backend '{name}' is not registered (missing key? see `kj backend show {name}`)"
+                "kj backend decide: backend '{name}' is not registered (missing key? see `kj backend show '{name}'`)"
             ));
         };
         let Some(client) = provider.decisions() else {
@@ -682,7 +682,7 @@ impl KjDispatcher {
                         if left > 0 { format!("expires in {}m", left / 60) } else { "expired".to_string() },
                     )
                 }
-                Ok(None) => format!("Sign-in: none; run `kj backend login {}`", backend.name),
+                Ok(None) => format!("Sign-in: none; run `kj backend login '{}'`", backend.name),
                 Err(e) => format!("Sign-in: unreadable ({e})"),
             });
         }
@@ -1500,7 +1500,7 @@ mod tests {
         let d = seeded().await;
         let c = test_caller();
         let set = d.dispatch(&argv(&["backend", "set", "gpt-plan", "--kind", "chatgpt"]), &c).await;
-        assert!(matches!(&set, KjResult::Ok { message, .. } if message.contains("kj backend login gpt-plan")), "{set:?}");
+        assert!(matches!(&set, KjResult::Ok { message, .. } if message.contains("kj backend login 'gpt-plan'")), "{set:?}");
         assert!(d.kernel().llm().read().await.get("gpt-plan").is_some(), "a chatgpt backend registers before sign-in");
 
         let message = match d.dispatch(&argv(&["backend", "login", "gpt-plan"]), &c).await {

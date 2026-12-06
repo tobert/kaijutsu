@@ -430,7 +430,7 @@ pub fn check_retired_dirs_unused(
     }
     Err(format!(
         "refusing to move retired rc directories that characters still run:\n{}\n\
-         Repoint each character with `kj character set <name> --rc <dir>`, or create \
+         Repoint each character with `kj character set '<name>' --rc '<dir>'`, or create \
          <dir>.keep beside the directory to leave it where it is, then reseed again.",
         lines.join("\n")
     ))
@@ -1385,7 +1385,7 @@ mod tests {
         ];
         let err = check_retired_dirs_unused(root, &chars).unwrap_err();
         assert!(err.contains("coder/") && err.contains("kohai") && !err.contains("amy"), "{err}");
-        assert!(err.contains("kj character set <name> --rc <dir>"), "{err}");
+        assert!(err.contains("kj character set '<name>' --rc '<dir>'"), "{err}");
         // Nobody runs it, or it is kept, or it is absent: no complaint.
         check_retired_dirs_unused(root, &chars[1..]).unwrap();
         std::fs::write(root.join("coder.keep"), "").unwrap();
