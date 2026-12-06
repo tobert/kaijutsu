@@ -425,7 +425,7 @@ impl KjDispatcher {
         if !human {
             return Err(format!(
                 "The console's reviewer resolves to {}, which is not a live root character, and only a human \
-                 releases a drift into the console; set one with `kj context set console --senpai <root context>`",
+                 releases a drift into the console; set one with `kj context set 'console' --senpai '<root-context>'`",
                 db.name_for(reviewer)
             ));
         }
