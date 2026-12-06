@@ -37,7 +37,7 @@ pub(crate) fn refuse_a_persons_context(db: &KernelDb, context_id: ContextId) -> 
 /// about the reviewer, which is not the repair the caller needs.
 pub(crate) fn require_performer(actor: Option<PrincipalId>) -> Result<PrincipalId, String> {
     actor.ok_or_else(||
-        "No performer assigned: this context has no performer. A context gets its character when it is made, with 'kj context create <character>'.".to_string()
+        "No performer assigned: this context has no performer. A context gets its character when it is made, with `kj context create '<character>'`.".to_string()
     )
 }
 
@@ -48,7 +48,7 @@ pub(crate) fn resolve(
 ) -> Result<TurnIdentity, String> {
     let actor = require_performer(actor)?;
     if actor == reviewer {
-        return Err("The performer cannot review its own work. Ask the holder of this context's senpai, or its lineage root, to move it under a senpai another character holds with 'kj context set . --senpai <senpai-context>'.".to_string());
+        return Err("The performer cannot review its own work. Ask the holder of this context's senpai, or its lineage root, to move it under a senpai another character holds with `kj context set . --senpai '<senpai-context>'`.".to_string());
     }
     let character = db.get_character(actor)
         .map_err(|e| format!("Could not resolve performer: {e}"))?

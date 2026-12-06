@@ -773,6 +773,12 @@ Findings from an Opus review of `8b346f61..HEAD` (Claude's own findings, the ref
 ## Orientation, quoting, and `kj context info`: what is left (2026-11-22)
 
 - **`kj help` is at its size limit.** `crates/kaijutsu-kernel/docs/help/kj.md` is 4,066 of 4,096 bytes, so its `<command>` placeholders are unquoted. Raising the budget, or moving the verb groups out, would let them be.
+- **A label or path containing `'` still breaks a single-quoted hint.** The hints quote an interpolated id, label, or path with plain single quotes and do not escape an embedded `'`; the scanner in `kj/hint_quoting_tests.rs` checks the template, not the value. Escape in the hint builder or restrict labels.
+- **The hint scanner reads one source line at a time.** A command split across string-literal lines, or a placeholder inside a multi-word single-quoted argument, is not checked.
 - **`kj ledger list` has no reviewer filter,** so the arrival card says "Asks pending on this kernel", not "waiting on you". `kj ledger bumps --context` still resolves only live contexts.
 - **`kj context info` has no drift-queue count:** the router's `staged_len` is not per context. Its gate-judge line is tested only for the no-judge case.
 - **The rc layout** (88 link files, an `S` prefix nothing reads) and the console and banto roles are written up for a decision: layering the shared scripts with per-directory overrides, a phase letter in place of `S`, a sleepy `console` rc, and a banto context created by bootstrap and left unattached.
+
+## MCP resource subscriptions: what is left
+
+- **`unsubscribe` can still stop a stream a subscribe just joined.** The watcher check and the upstream `server.unsubscribe` are separate steps: a subscribe that registers after the check but before the unsubscribe lands finds the stream live (its upstream subscribe is a no-op) and then loses it. Closing it needs a per-URI lock around check and call.
