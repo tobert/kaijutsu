@@ -1210,7 +1210,7 @@ impl Broker {
     pub async fn clear_binding(self: &Arc<Self>, context_id: &ContextId) -> McpResult<()> {
         // Durable row first: a failed delete leaves the binding and its subscriptions live.
         self.forget_persisted_binding(context_id).await?;
-        // Before the sweep: a subscribe whose row lands later finds no binding and rolls back.
+        // Before the sweep: a subscribe bound at its start whose row lands later rolls back.
         self.bindings.write().await.remove(context_id);
         let items: Vec<(ContextId, InstanceId, String)> = self
             .subscriptions
