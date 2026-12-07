@@ -780,4 +780,4 @@ Findings from an Opus review of `8b346f61..HEAD` (Claude's own findings, the ref
 
 ## MCP resource subscriptions: what is left
 
-- **A hung server read stalls its URI's unsubscribe.** `subscribe` holds the `(instance, uri)` lock across `server.subscribe` and the first `read_resource`, so a direct `unsubscribe` of that URI waits on it unbounded (teardown paths bound their waits to one window and then drop their rows). Bounding the subscribe's own upstream calls would close it.
+- **A hung server read stalls its URI's unsubscribe.** `subscribe` holds the `(instance, uri)` lock across `server.subscribe` and the first `read_resource`, neither bounded by the subscribe itself, so a hung read holds the lock until the caller's own tool-call timeout cancels it. A direct `unsubscribe` of that URI waits behind it; teardown paths (unregister, unbind, `clear_binding`) return within their window and finish the queued release in the background once the lock frees. Bounding the subscribe's own upstream calls would close it.
