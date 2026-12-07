@@ -2889,6 +2889,8 @@ impl Broker {
         ctx: &CallContext,
     ) -> McpResult<()> {
         let key = (ctx.context_id, instance.clone(), uri.to_string());
+        // Loads and caches the binding, so the insert check below reads a warm cache.
+        let bound_at_start = self.binding(&ctx.context_id).await.is_some_and(|b| b.is_allowed(instance));
 
         // Subscribe first: a refused subscribe must leave no block or parent row.
         server.subscribe(uri, ctx).await?;
@@ -2927,13 +2929,15 @@ impl Broker {
                 .is_some_and(|s| Arc::ptr_eq(s, server));
             // `clear_binding` and `set_binding` install the new binding before they sweep
             // rows, so a row that lands after the sweep's snapshot sees the revocation here.
+            // Only a revocation during this subscribe refuses; an unbound target is not gated.
             let allowed = live
-                && self
-                    .bindings
-                    .read()
-                    .await
-                    .get(&ctx.context_id)
-                    .is_some_and(|b| b.is_allowed(instance));
+                && (!bound_at_start
+                    || self
+                        .bindings
+                        .read()
+                        .await
+                        .get(&ctx.context_id)
+                        .is_some_and(|b| b.is_allowed(instance)));
             if live && allowed {
                 subs.entry(ctx.context_id)
                     .or_default()
@@ -7155,6 +7159,23 @@ mod tests {
         assert!(broker.subscriptions.lock().await.contains_key(&ctx));
         assert!(!broker.resource_parents.lock().await.is_empty());
         assert!(broker.bindings.read().await.contains_key(&ctx), "cached binding stays");
+    }
+
+    /// The insert check refuses only a revocation during the subscribe: a context may
+    /// subscribe to an instance it is not bound to, as before (whether it should is a
+    /// capability question of its own).
+    #[tokio::test]
+    async fn a_subscribe_to_an_unbound_instance_is_not_refused_as_revoked() {
+        let (broker, _store, ctx) = wired_broker().await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let mut call_ctx = CallContext::test();
+        call_ctx.context_id = ctx;
+        broker
+            .subscribe(&InstanceId::new("res"), "file:///a", &call_ctx)
+            .await
+            .expect("no binding changed during the subscribe");
+        assert!(server.was_subscribed("file:///a"));
     }
 
     /// A subscribe whose row would land after `clear_binding` swept must fail and leave nothing.
