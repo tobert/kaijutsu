@@ -37,7 +37,7 @@ use rmcp::model::{
 // see the `enable_roots` comment on `BrokerClientHandler::with_responder`.
 #[allow(deprecated)]
 use rmcp::model::{ListRootsResult, LoggingLevel, LoggingMessageNotificationParam};
-use rmcp::service::{NotificationContext, Peer, RequestContext, RunningService};
+use rmcp::service::{ClientInitializeError, NotificationContext, Peer, RequestContext, RunningService};
 use rmcp::transport::TokioChildProcess;
 use rmcp::{ClientHandler, ClientLifecycleMode, ClientServiceExt, RoleClient};
 use tokio::process::Command;
@@ -147,6 +147,14 @@ impl BrokerClientHandler {
             elicitation_responder,
             tools_dirty: Arc::default(),
         }
+    }
+
+    /// Clone this handler with a different advertised `protocol_version`, used
+    /// when falling back to a legacy `initialize` handshake.
+    fn with_protocol_version(&self, protocol_version: ProtocolVersion) -> Self {
+        let mut handler = self.clone();
+        handler.info.protocol_version = protocol_version;
+        handler
     }
 }
 
@@ -438,12 +446,26 @@ fn init_error(e: impl std::fmt::Display) -> McpError {
     McpError::Protocol(format!("init: {e}"))
 }
 
-/// Open the connection `config.transport` names and run the MCP handshake
-/// over it.
-async fn serve_transport(
+enum ServeAttemptError {
+    Setup(McpError),
+    Init(ClientInitializeError),
+}
+
+impl ServeAttemptError {
+    fn into_mcp_error(self) -> McpError {
+        match self {
+            Self::Setup(err) => err,
+            Self::Init(err) => init_error(err),
+        }
+    }
+}
+
+/// Open the connection `config.transport` names and run one MCP handshake attempt.
+async fn serve_transport_once(
     config: &McpServerConfig,
     handler: BrokerClientHandler,
-) -> McpResult<RunningService<RoleClient, BrokerClientHandler>> {
+    lifecycle: ClientLifecycleMode,
+) -> Result<RunningService<RoleClient, BrokerClientHandler>, ServeAttemptError> {
     match config.transport {
         McpTransport::Stdio => {
             let mut cmd = Command::new(&config.command);
@@ -457,32 +479,96 @@ async fn serve_transport(
             }
             harden_child_command(&mut cmd);
             let transport = TokioChildProcess::new(cmd)
-                .map_err(|e| McpError::Protocol(format!("spawn: {e}")))?;
+                .map_err(|e| ServeAttemptError::Setup(McpError::Protocol(format!("spawn: {e}"))))?;
             handler
-                .serve_with_lifecycle(transport, client_lifecycle_mode())
+                .serve_with_lifecycle(transport, lifecycle)
                 .await
-                .map_err(init_error)
+                .map_err(ServeAttemptError::Init)
         }
         McpTransport::StreamableHttp => {
-            let transport = http_transport(config)?;
+            let transport = http_transport(config).map_err(ServeAttemptError::Setup)?;
             handler
-                .serve_with_lifecycle(transport, client_lifecycle_mode())
+                .serve_with_lifecycle(transport, lifecycle)
                 .await
-                .map_err(init_error)
+                .map_err(ServeAttemptError::Init)
         }
         #[cfg(unix)]
         McpTransport::UnixSocket => {
-            let transport = unix_socket_transport(config)?;
+            let transport = unix_socket_transport(config).map_err(ServeAttemptError::Setup)?;
             handler
-                .serve_with_lifecycle(transport, client_lifecycle_mode())
+                .serve_with_lifecycle(transport, lifecycle)
                 .await
-                .map_err(init_error)
+                .map_err(ServeAttemptError::Init)
         }
         #[cfg(not(unix))]
-        McpTransport::UnixSocket => Err(McpError::Protocol(
+        McpTransport::UnixSocket => Err(ServeAttemptError::Setup(McpError::Protocol(
             "UnixSocket transport is only supported on Unix platforms".to_string(),
-        )),
+        ))),
     }
+}
+
+/// Open the connection `config.transport` names and run the MCP handshake
+/// over it.
+///
+/// Starts with [`ClientLifecycleMode::Auto`] probing `2026-07-28`. Servers
+/// that reject `2026-07-28` on `server/discover` with
+/// `UNSUPPORTED_PROTOCOL_VERSION` (or return a `DiscoverResult` listing only
+/// pre-`2026-07-28` revisions) surface
+/// [`ClientInitializeError::NoCompatibleProtocolVersion`] out of rmcp's
+/// `Auto` mode without falling back; when `server_supported` includes a known
+/// legacy `initialize`-era version (or is empty), retry on a fresh transport
+/// with [`ClientLifecycleMode::Initialize`] at the newest compatible legacy
+/// version.
+async fn serve_transport(
+    config: &McpServerConfig,
+    handler: BrokerClientHandler,
+) -> McpResult<RunningService<RoleClient, BrokerClientHandler>> {
+    match serve_transport_once(config, handler.clone(), client_lifecycle_mode()).await {
+        Ok(service) => Ok(service),
+        Err(ServeAttemptError::Setup(err)) => Err(err),
+        Err(ServeAttemptError::Init(err)) => {
+            if let ClientInitializeError::NoCompatibleProtocolVersion {
+                ref server_supported,
+                ..
+            } = err
+                && let Some(legacy_version) = legacy_fallback_version(server_supported)
+            {
+                tracing::info!(
+                    server = %config.name,
+                    %legacy_version,
+                    ?server_supported,
+                    "external MCP server does not support 2026-07-28; retrying with legacy initialize"
+                );
+                return serve_transport_once(
+                    config,
+                    handler.with_protocol_version(legacy_version),
+                    ClientLifecycleMode::Initialize,
+                )
+                .await
+                .map_err(ServeAttemptError::into_mcp_error);
+            }
+            Err(init_error(err))
+        }
+    }
+}
+
+/// Pick the newest protocol version supported by both `rmcp` and the server
+/// that uses the legacy `initialize` handshake (`has_initialize()`).
+///
+/// When the server rejected `2026-07-28` without advertising a `supported`
+/// list (`server_supported` is empty), falls back to
+/// [`ProtocolVersion::LATEST_WITH_INITIALIZE`] (`2025-11-25`) so the server
+/// can negotiate down in its `InitializeResult`. Returns `None` when the
+/// server advertised versions none of which is a known legacy revision.
+fn legacy_fallback_version(server_supported: &[ProtocolVersion]) -> Option<ProtocolVersion> {
+    if server_supported.is_empty() {
+        return Some(ProtocolVersion::LATEST_WITH_INITIALIZE);
+    }
+    ProtocolVersion::KNOWN_VERSIONS
+        .iter()
+        .rev()
+        .find(|v| v.has_initialize() && server_supported.contains(v))
+        .cloned()
 }
 
 /// Lifecycle mode for external MCP client connections: probe `server/discover`
@@ -2639,6 +2725,259 @@ mod tests {
         list_and_call_naming_the_session(&external, "external.http_echo", &seen).await;
 
         external.shutdown().await.expect("shutdown");
+        server_task.abort();
+    }
+
+    #[test]
+    fn legacy_fallback_version_picks_newest_supported_legacy_revision() {
+        let future: ProtocolVersion =
+            serde_json::from_value(serde_json::json!("2099-01-01")).expect("parse future version");
+
+        // Exact Aperture server list (newest-first, no 2026-07-28).
+        assert_eq!(
+            legacy_fallback_version(&[
+                ProtocolVersion::V_2025_11_25,
+                ProtocolVersion::V_2025_06_18,
+                ProtocolVersion::V_2025_03_26,
+                ProtocolVersion::V_2024_11_05,
+            ]),
+            Some(ProtocolVersion::V_2025_11_25)
+        );
+        // Older legacy ceiling without 2025-11-25.
+        assert_eq!(
+            legacy_fallback_version(&[
+                ProtocolVersion::V_2025_06_18,
+                ProtocolVersion::V_2025_03_26,
+                ProtocolVersion::V_2024_11_05,
+            ]),
+            Some(ProtocolVersion::V_2025_06_18)
+        );
+        // Oldest legacy revision only.
+        assert_eq!(
+            legacy_fallback_version(&[ProtocolVersion::V_2024_11_05]),
+            Some(ProtocolVersion::V_2024_11_05)
+        );
+        // Server omitted `supported` in its error payload -> try latest legacy handshake.
+        assert_eq!(
+            legacy_fallback_version(&[]),
+            Some(ProtocolVersion::LATEST_WITH_INITIALIZE)
+        );
+        // Only unknown/future or non-initialize revisions -> do not silently fall back.
+        assert_eq!(legacy_fallback_version(&[future]), None);
+        assert_eq!(legacy_fallback_version(&[ProtocolVersion::V_2026_07_28]), None);
+    }
+
+    #[derive(Clone)]
+    struct VersionCappedEchoServer {
+        supported: Vec<ProtocolVersion>,
+    }
+
+    impl rmcp::ServerHandler for VersionCappedEchoServer {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            let mut info = EchoServer.get_info();
+            if let Some(newest) = self.supported.iter().max_by(|a, b| a.as_str().cmp(b.as_str())) {
+                info.protocol_version = newest.clone();
+            }
+            info
+        }
+
+        fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+            std::borrow::Cow::Owned(self.supported.clone())
+        }
+
+        fn list_tools(
+            &self,
+            request: Option<rmcp::model::PaginatedRequestParams>,
+            context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> impl std::future::Future<Output = Result<rmcp::model::ListToolsResult, rmcp::ErrorData>>
+        + Send
+        + '_ {
+            EchoServer.list_tools(request, context)
+        }
+
+        fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> impl std::future::Future<Output = Result<rmcp::model::CallToolResponse, rmcp::ErrorData>>
+        + Send
+        + '_ {
+            EchoServer.call_tool(request, context)
+        }
+    }
+
+    fn serve_version_capped_http(
+        listener: std::sync::Arc<tokio::net::TcpListener>,
+        supported: Vec<ProtocolVersion>,
+        seen: EchoSeen,
+    ) -> tokio::task::JoinHandle<()> {
+        use rmcp::transport::streamable_http_server::{
+            StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+        };
+        let mcp_service = std::sync::Arc::new(StreamableHttpService::new(
+            move || {
+                Ok(VersionCappedEchoServer {
+                    supported: supported.clone(),
+                })
+            },
+            LocalSessionManager::default().into(),
+            StreamableHttpServerConfig::default(),
+        ));
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let svc = mcp_service.clone();
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    let hyper_svc = hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            let svc = svc.clone();
+                            let seen = seen.clone();
+                            async move {
+                                seen.paths.lock().push(req.uri().path().to_string());
+                                let header = |name: &str| {
+                                    req.headers()
+                                        .get(name)
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(str::to_string)
+                                };
+                                if req.method() == hyper::Method::POST {
+                                    seen.sessions.lock().push(header("x-session-id"));
+                                }
+                                if let Some(v) = header("x-test-client") {
+                                    *seen.header.lock() = Some(v);
+                                }
+                                Ok::<_, std::convert::Infallible>(svc.handle(req).await)
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, hyper_svc)
+                        .await;
+                });
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn streamable_http_falls_back_to_legacy_2025_11_25_when_discover_rejects_2026_07_28() {
+        let listener =
+            std::sync::Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind"));
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let seen = EchoSeen::default();
+        // Exact version list advertised by Aperture (no 2026-07-28).
+        let server_task = serve_version_capped_http(
+            listener,
+            vec![
+                ProtocolVersion::V_2025_11_25,
+                ProtocolVersion::V_2025_06_18,
+                ProtocolVersion::V_2025_03_26,
+                ProtocolVersion::V_2024_11_05,
+            ],
+            seen.clone(),
+        );
+
+        let config = McpServerConfig {
+            name: "http-legacy-2025-11-25".into(),
+            transport: McpTransport::StreamableHttp,
+            url: Some(url),
+            headers: HashMap::from([("x-test-client".to_string(), "kaijutsu-test".to_string())]),
+            ..Default::default()
+        };
+        let external = ExternalMcpServer::connect(
+            config,
+            InstanceId::new("external.http_legacy"),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("connect must fall back to legacy initialize on 2025-11-25");
+
+        {
+            let guard = external.service.read();
+            let peer = guard.as_ref().expect("live service").peer();
+            let negotiated = &peer.peer_info().expect("peer info").protocol_version;
+            assert_eq!(negotiated, &ProtocolVersion::V_2025_11_25);
+        }
+
+        list_and_call_naming_the_session(&external, "external.http_legacy", &seen).await;
+
+        external.shutdown().await.expect("shutdown");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn streamable_http_falls_back_to_older_legacy_version_when_2025_11_25_is_absent() {
+        let listener =
+            std::sync::Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind"));
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let seen = EchoSeen::default();
+        let server_task = serve_version_capped_http(
+            listener,
+            vec![
+                ProtocolVersion::V_2025_06_18,
+                ProtocolVersion::V_2025_03_26,
+                ProtocolVersion::V_2024_11_05,
+            ],
+            seen.clone(),
+        );
+
+        let config = McpServerConfig {
+            name: "http-legacy-2025-06-18".into(),
+            transport: McpTransport::StreamableHttp,
+            url: Some(url),
+            headers: HashMap::from([("x-test-client".to_string(), "kaijutsu-test".to_string())]),
+            ..Default::default()
+        };
+        let external = ExternalMcpServer::connect(
+            config,
+            InstanceId::new("external.http_legacy_older"),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("connect must fall back to legacy initialize on 2025-06-18");
+
+        {
+            let guard = external.service.read();
+            let peer = guard.as_ref().expect("live service").peer();
+            let negotiated = &peer.peer_info().expect("peer info").protocol_version;
+            assert_eq!(negotiated, &ProtocolVersion::V_2025_06_18);
+        }
+
+        list_and_call_naming_the_session(&external, "external.http_legacy_older", &seen).await;
+
+        external.shutdown().await.expect("shutdown");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn streamable_http_does_not_fall_back_for_future_only_protocol_version() {
+        let listener =
+            std::sync::Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind"));
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let seen = EchoSeen::default();
+        let future: ProtocolVersion =
+            serde_json::from_value(serde_json::json!("2099-01-01")).expect("parse future version");
+        let server_task = serve_version_capped_http(listener, vec![future], seen);
+
+        let config = McpServerConfig {
+            name: "http-future-only".into(),
+            transport: McpTransport::StreamableHttp,
+            url: Some(url),
+            ..Default::default()
+        };
+        let err = ExternalMcpServer::connect(
+            config,
+            InstanceId::new("external.http_future"),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .err()
+        .expect("future-only server must fail with no compatible protocol version");
+        assert!(
+            err.to_string().contains("no compatible protocol version"),
+            "unexpected error: {err}"
+        );
+
         server_task.abort();
     }
 
