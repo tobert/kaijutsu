@@ -780,4 +780,5 @@ Findings from an Opus review of `8b346f61..HEAD` (Claude's own findings, the ref
 
 ## MCP resource subscriptions: what is left
 
+- **Subscribe does not gate the target on the caller's binding (needs Amy).** `builtin.resources` `subscribe`/`read`/`list` reach any registered instance, bound or not; the insert check refuses only a binding revoked during the subscribe. A subscription to an unbound instance therefore survives `clear_binding`, which sweeps only the instances the context bound. Gating the target would make bindings narrow resources too.
 - **A hung server read stalls its URI's unsubscribe.** `subscribe` holds the `(instance, uri)` lock across `server.subscribe` and the first `read_resource`, neither bounded by the subscribe itself, so a hung read holds the lock until the caller's own tool-call timeout cancels it. A direct `unsubscribe` of that URI waits behind it; teardown paths (unregister, unbind, `clear_binding`) return within their window and finish the queued release in the background once the lock frees. Bounding the subscribe's own upstream calls would close it.
