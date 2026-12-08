@@ -58,10 +58,12 @@ pub struct ViewImageParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EditParams {
-    /// File path to edit.
+    /// File path to edit or create.
     pub path: String,
     /// String mode: exact substring to find and replace (whitespace-exact).
-    /// Mutually exclusive with `anchor`.
+    /// Pass `""` with a non-empty `new_string` to create a new file or populate
+    /// an empty (0-byte) file; non-empty files reject `""`. Mutually exclusive
+    /// with `anchor`.
     #[serde(default)]
     pub old_string: Option<String>,
     /// Replacement text. In hashline mode this is the full new content for the
@@ -168,7 +170,7 @@ impl McpServerLike for FileToolsServer {
                 "Attach an image file (png, jpg, webp, gif; up to 5 MB) to this turn. The result confirms the attachment, and the image follows as a user message. Requires a model that accepts images."
             )?,
             tool_def::<EditParams>(&self.instance_id, "edit",
-                "Edit a file. String mode: exact `old_string` to `new_string` substring replacement (whitespace-exact; set `replace_all` to replace every match). Hashline mode: pass `anchor` (`N:hash` or `N:hash..M:hash` from `read`) to replace a line or range by reference; `new_string` is the full new line content (empty deletes). The hash is verified before writing."
+                "Edit or create a file. String mode: exact `old_string` to `new_string` substring replacement (whitespace-exact; set `replace_all` to replace every match). Pass `old_string: \"\"` with non-empty `new_string` to create a new file or populate an empty (0-byte) file; non-empty files reject `old_string: \"\"`. Hashline mode: pass `anchor` (`N:hash` or `N:hash..M:hash` from `read`) to replace a line or range by reference; `new_string` is the full new line content (empty deletes). The hash is verified before writing."
             )?,
             tool_def::<WriteParams>(&self.instance_id, "write",
                 "Create or replace a file with the given content."
@@ -449,6 +451,73 @@ impl FileToolsServer {
         }
     }
 
+    async fn create_new_file_via_edit(
+        &self,
+        path: String,
+        content: String,
+        actor: kaijutsu_types::PrincipalId,
+    ) -> ExecResult {
+        let before = match self.cache.mark_buffer(&path) {
+            Ok(before) => before,
+            Err(e) => return ExecResult::failure(1, e),
+        };
+        if let Err(e) = self.cache.create_or_replace(&path, &content, actor).await {
+            return ExecResult::failure(1, e);
+        }
+        if let Err(e) = self.cache.mark_dirty(&path) {
+            return ExecResult::failure(
+                1,
+                format!("edited the document but failed to record it dirty: {}", e),
+            );
+        }
+        if let Err(e) = self.cache.flush_one(&path).await {
+            let rollback = self.roll_back_failed_flush(&path, before, &content, actor);
+            return ExecResult::failure(
+                1,
+                format!("failed to write {}: {}. {}", path, e, rollback),
+            );
+        }
+
+        let updated = match self.cache.try_read_content(&path).await {
+            Ok(c) => c,
+            Err(CacheReadError::Backend(e)) => {
+                return ExecResult::failure(
+                    1,
+                    format!("edit applied but post-write read failed for {}: {}", path, e),
+                );
+            }
+            Err(CacheReadError::NotCached) => {
+                return ExecResult::failure(
+                    1,
+                    format!(
+                        "edit applied but {} could not be read back to verify it",
+                        path
+                    ),
+                );
+            }
+        };
+        if updated != content {
+            let line = updated.lines().zip(content.lines()).take_while(|(a, b)| a == b).count() + 1;
+            return ExecResult::failure(
+                1,
+                format!(
+                    "edit applied, but {} read back differs from it starting at line {}: \
+                     another writer changed it, or the write did not land as planned. \
+                     Re-read the file before further edits.",
+                    path, line
+                ),
+            );
+        }
+
+        let context = extract_context(&updated, 0, updated.len());
+        ExecResult::success(format!(
+            "Created {} ({} bytes)\n\n{}",
+            path,
+            updated.len(),
+            context
+        ))
+    }
+
     async fn apply_edit_plan(&self, p: EditParams, path: String, tool_ctx: &ExecContext) -> ExecResult {
         match (&p.anchor, &p.old_string) {
             (Some(_), Some(_)) => {
@@ -485,6 +554,18 @@ impl FileToolsServer {
         let (ctx_id, block_id) = match self.cache.try_get_or_load(&path).await {
             Ok(ids) => ids,
             Err(CacheReadError::NotCached) => {
+                // Only create when string mode explicitly targets an empty
+                // preimage AND nothing exists at `path` (never clobber an
+                // existing binary file or directory).
+                if p.anchor.is_none()
+                    && p.old_string.as_deref() == Some("")
+                    && !p.new_string.is_empty()
+                    && !self.vfs.exists(std::path::Path::new(&path)).await
+                {
+                    return self
+                        .create_new_file_via_edit(path, p.new_string, tool_ctx.actor_id)
+                        .await;
+                }
                 return ExecResult::failure(1, format!("{}: not found or not a text file", path));
             }
             Err(CacheReadError::Backend(e)) => return ExecResult::failure(1, e),
@@ -710,7 +791,21 @@ fn plan_string_edit(
     replace_all: bool,
 ) -> Result<EditPlan, String> {
     if old.is_empty() {
-        return Err("old_string must not be empty".to_string());
+        if content.is_empty() {
+            if new.is_empty() {
+                return Err("old_string and new_string are identical".to_string());
+            }
+            return Ok(EditPlan {
+                ops: vec![ReplaceOp {
+                    char_offset: 0,
+                    char_delete: 0,
+                    insert: new.to_string(),
+                }],
+                expected: new.to_string(),
+                replacements: 1,
+            });
+        }
+        return Err("old_string must not be empty for a non-empty file".to_string());
     }
 
     let byte_offsets: Vec<usize> = content.match_indices(old).map(|(i, _)| i).collect();
@@ -2276,5 +2371,321 @@ mod tests {
         let (broker, ctx, _blocks) = broker_with_image("/tmp/pixel.png", TEST_PNG).await;
         let result = call_with_ctx(&broker, "view_image", serde_json::json!({ "path": "nope.png" }), &ctx).await;
         assert!(result.is_error);
+    }
+
+    // ── Empty and new file support for `edit` ────────────────────────────────
+
+    #[test]
+    fn string_empty_old_populates_empty_content() {
+        let plan = plan_string_edit("", "", "hello\n", false).unwrap();
+        assert_eq!(plan.replacements, 1);
+        assert_eq!(plan.expected, "hello\n");
+        assert_eq!(
+            plan.ops,
+            vec![ReplaceOp {
+                char_offset: 0,
+                char_delete: 0,
+                insert: "hello\n".to_string(),
+            }]
+        );
+        assert!(plan_string_edit("", "", "", false).is_err());
+    }
+
+    #[tokio::test]
+    async fn edit_populates_existing_empty_file_with_empty_old_string() {
+        let path = "/tmp/empty.txt";
+        let blocks = shared_block_store(PrincipalId::system());
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount("/tmp", MemoryBackend::new()).await;
+        vfs.write_all(std::path::Path::new(path), b"").await.unwrap();
+        let cache = Arc::new(FileDocumentCache::new(blocks, vfs.clone(), test_kernel_db()));
+        let server = Arc::new(file_server(cache.clone(), vfs.clone()));
+        let broker = Arc::new(Broker::new());
+        broker.register(server, InstancePolicy::default()).await.unwrap();
+
+        let performer = PrincipalId::new();
+        let ctx = default_ctx().with_actor(performer, None);
+
+        let res = call_with_ctx(
+            &broker,
+            "edit",
+            serde_json::json!({
+                "path": path,
+                "old_string": "",
+                "new_string": "line1\nline2\n",
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(!res.is_error, "edit on empty file failed: {}", text_of(&res));
+        let out = text_of(&res);
+        assert!(out.contains(&format!("1:{}→ line1", line_hash("line1"))), "got: {out}");
+        assert!(out.contains(&format!("2:{}→ line2", line_hash("line2"))), "got: {out}");
+
+        assert_eq!(vfs.read_all(std::path::Path::new(path)).await.unwrap(), b"line1\nline2\n");
+        assert_eq!(cache.try_read_content(path).await.unwrap(), "line1\nline2\n");
+        assert_eq!(
+            cache
+                .block_store()
+                .get(crate::file_tools::cache::file_context_id(path))
+                .expect("file document")
+                .doc
+                .principal_id(),
+            performer,
+        );
+
+        let anchor = window_anchor(&out, "line2");
+        let res2 = call_with_ctx(
+            &broker,
+            "edit",
+            serde_json::json!({ "path": path, "anchor": anchor, "new_string": "LINE2" }),
+            &ctx,
+        )
+        .await;
+        assert!(!res2.is_error, "follow-up anchor edit failed: {}", text_of(&res2));
+        assert_eq!(vfs.read_all(std::path::Path::new(path)).await.unwrap(), b"line1\nLINE2\n");
+    }
+
+    #[tokio::test]
+    async fn edit_creates_new_file_with_empty_old_string() {
+        let path = "/tmp/brand-new.txt";
+        let blocks = shared_block_store(PrincipalId::system());
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount("/tmp", MemoryBackend::new()).await;
+        let cache = Arc::new(FileDocumentCache::new(blocks, vfs.clone(), test_kernel_db()));
+        let server = Arc::new(file_server(cache.clone(), vfs.clone()));
+        let broker = Arc::new(Broker::new());
+        broker.register(server, InstancePolicy::default()).await.unwrap();
+
+        let performer = PrincipalId::new();
+        let ctx = default_ctx().with_actor(performer, None);
+
+        let res = call_with_ctx(
+            &broker,
+            "edit",
+            serde_json::json!({
+                "path": path,
+                "old_string": "",
+                "new_string": "alpha\nbeta\n",
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(!res.is_error, "edit creating new file failed: {}", text_of(&res));
+        let out = text_of(&res);
+        assert!(out.starts_with("Created /tmp/brand-new.txt (11 bytes)"), "got: {out}");
+        assert!(out.contains(&format!("1:{}→ alpha", line_hash("alpha"))), "got: {out}");
+        assert!(out.contains(&format!("2:{}→ beta", line_hash("beta"))), "got: {out}");
+
+        assert_eq!(vfs.read_all(std::path::Path::new(path)).await.unwrap(), b"alpha\nbeta\n");
+        assert_eq!(cache.try_read_content(path).await.unwrap(), "alpha\nbeta\n");
+        assert_eq!(
+            cache
+                .block_store()
+                .get(crate::file_tools::cache::file_context_id(path))
+                .expect("file document")
+                .doc
+                .principal_id(),
+            performer,
+        );
+
+        let anchor = window_anchor(&out, "beta");
+        let res2 = call_with_ctx(
+            &broker,
+            "edit",
+            serde_json::json!({ "path": path, "anchor": anchor, "new_string": "BETA" }),
+            &ctx,
+        )
+        .await;
+        assert!(!res2.is_error, "follow-up anchor edit failed: {}", text_of(&res2));
+        assert_eq!(vfs.read_all(std::path::Path::new(path)).await.unwrap(), b"alpha\nBETA\n");
+    }
+
+    #[tokio::test]
+    async fn edit_non_empty_file_still_rejects_empty_old_string() {
+        let path = "/tmp/nonempty.txt";
+        let blocks = shared_block_store(PrincipalId::system());
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount("/tmp", MemoryBackend::new()).await;
+        vfs.write_all(std::path::Path::new(path), b"original\n").await.unwrap();
+        let cache = Arc::new(FileDocumentCache::new(blocks, vfs.clone(), test_kernel_db()));
+        let server = Arc::new(file_server(cache.clone(), vfs.clone()));
+        let broker = Arc::new(Broker::new());
+        broker.register(server, InstancePolicy::default()).await.unwrap();
+
+        let res = call(
+            &broker,
+            "edit",
+            serde_json::json!({
+                "path": path,
+                "old_string": "",
+                "new_string": "overwrite\n",
+            }),
+        )
+        .await;
+        assert!(res.is_error, "non-empty file must reject empty old_string");
+        assert!(text_of(&res).contains("must not be empty"), "got: {}", text_of(&res));
+        assert_eq!(vfs.read_all(std::path::Path::new(path)).await.unwrap(), b"original\n");
+        assert_eq!(cache.try_read_content(path).await.unwrap(), "original\n");
+    }
+
+    #[tokio::test]
+    async fn edit_missing_file_still_rejects_non_empty_old_string_and_anchor() {
+        let blocks = shared_block_store(PrincipalId::system());
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount("/tmp", MemoryBackend::new()).await;
+        let cache = Arc::new(FileDocumentCache::new(blocks, vfs.clone(), test_kernel_db()));
+        let server = Arc::new(file_server(cache, vfs.clone()));
+        let broker = Arc::new(Broker::new());
+        broker.register(server, InstancePolicy::default()).await.unwrap();
+
+        let r1 = call(
+            &broker,
+            "edit",
+            serde_json::json!({
+                "path": "/tmp/missing-str.txt",
+                "old_string": "x",
+                "new_string": "y",
+            }),
+        )
+        .await;
+        assert!(r1.is_error);
+        assert_eq!(text_of(&r1), "/tmp/missing-str.txt: not found or not a text file");
+        assert!(!vfs.exists(std::path::Path::new("/tmp/missing-str.txt")).await);
+
+        let r2 = call(
+            &broker,
+            "edit",
+            serde_json::json!({
+                "path": "/tmp/missing-anc.txt",
+                "anchor": "1:abcd",
+                "new_string": "y",
+            }),
+        )
+        .await;
+        assert!(r2.is_error);
+        assert_eq!(text_of(&r2), "/tmp/missing-anc.txt: not found or not a text file");
+        assert!(!vfs.exists(std::path::Path::new("/tmp/missing-anc.txt")).await);
+
+        let r3 = call(
+            &broker,
+            "edit",
+            serde_json::json!({
+                "path": "/tmp/missing-empty.txt",
+                "old_string": "",
+                "new_string": "",
+            }),
+        )
+        .await;
+        assert!(r3.is_error);
+        assert!(text_of(&r3).contains("identical"), "got: {}", text_of(&r3));
+        assert!(!vfs.exists(std::path::Path::new("/tmp/missing-empty.txt")).await);
+    }
+
+    #[tokio::test]
+    async fn edit_does_not_clobber_existing_binary_file_with_empty_old_string() {
+        let path = "/tmp/blob.bin";
+        let raw = b"\x89PNG\r\n\x1a\n\xff\xfe";
+        let blocks = shared_block_store(PrincipalId::system());
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount("/tmp", MemoryBackend::new()).await;
+        vfs.write_all(std::path::Path::new(path), raw).await.unwrap();
+        let cache = Arc::new(FileDocumentCache::new(blocks, vfs.clone(), test_kernel_db()));
+        let server = Arc::new(file_server(cache, vfs.clone()));
+        let broker = Arc::new(Broker::new());
+        broker.register(server, InstancePolicy::default()).await.unwrap();
+
+        let res = call(
+            &broker,
+            "edit",
+            serde_json::json!({
+                "path": path,
+                "old_string": "",
+                "new_string": "clobbered",
+            }),
+        )
+        .await;
+        assert!(res.is_error, "binary file must not be overwritten");
+        assert_eq!(text_of(&res), "/tmp/blob.bin: not found or not a text file");
+        assert_eq!(vfs.read_all(std::path::Path::new(path)).await.unwrap(), raw);
+    }
+
+    #[tokio::test]
+    async fn edit_create_new_file_on_readonly_mount_refuses_cleanly() {
+        use crate::vfs::backends::LocalBackend;
+        let tmp = tempfile::tempdir().unwrap();
+        let new_file = tmp.path().join("does-not-exist.txt");
+        let path = new_file.to_str().unwrap().to_string();
+
+        let blocks = shared_block_store(PrincipalId::system());
+        let vfs = Arc::new(MountTable::new());
+        vfs.mount(tmp.path().to_str().unwrap(), LocalBackend::read_only(tmp.path()))
+            .await;
+        let cache = Arc::new(FileDocumentCache::new(blocks, vfs.clone(), test_kernel_db()));
+        let server = Arc::new(file_server(cache.clone(), vfs));
+        let broker = Arc::new(Broker::new());
+        broker.register(server, InstancePolicy::default()).await.unwrap();
+
+        let ctx = CallContext::test().with_cwd(tmp.path().to_path_buf());
+        let res = call_with_ctx(
+            &broker,
+            "edit",
+            serde_json::json!({
+                "path": path,
+                "old_string": "",
+                "new_string": "tampered",
+            }),
+            &ctx,
+        )
+        .await;
+        assert!(res.is_error, "read-only mount must refuse creating a new file");
+        assert!(
+            text_of(&res).to_lowercase().contains("read-only")
+                || text_of(&res).to_lowercase().contains("read only"),
+            "got: {}",
+            text_of(&res)
+        );
+        assert!(!new_file.exists(), "must not create file on read-only mount");
+        assert!(matches!(
+            cache.try_read_content(&path).await,
+            Err(CacheReadError::NotCached)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_failed_new_file_edit_flush_rolls_back_and_leaves_no_swap_marker() {
+        let path = "/tmp/flushfail-new.txt";
+        let blocks = shared_block_store(PrincipalId::system());
+        let vfs = Arc::new(MountTable::new());
+        let (backend, faults) = crate::vfs::backends::faulty::FaultyBackend::new();
+        vfs.mount("/tmp", backend).await;
+        let db = test_kernel_db();
+        let cache = Arc::new(FileDocumentCache::new(blocks, vfs.clone(), db.clone()));
+        let server = Arc::new(file_server(cache.clone(), vfs));
+        let broker = Arc::new(Broker::new());
+        broker.register(server, InstancePolicy::default()).await.unwrap();
+
+        faults.fail_writes(true);
+        let res = call(
+            &broker,
+            "edit",
+            serde_json::json!({
+                "path": path,
+                "old_string": "",
+                "new_string": "never landed\n",
+            }),
+        )
+        .await;
+
+        assert!(res.is_error, "failed flush must fail: {}", text_of(&res));
+        assert!(
+            db.lock().list_dirty_file_buffers().unwrap().is_empty(),
+            "rolled-back new-file edit must not leave a swap marker"
+        );
+        faults.fail_writes(false);
+        assert!(
+            !cache.try_read_content(path).await.unwrap().contains("never landed"),
+            "later read must not serve text that never reached disk"
+        );
     }
 }
