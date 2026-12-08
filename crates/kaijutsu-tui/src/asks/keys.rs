@@ -474,7 +474,7 @@ mod tests {
 
     fn ledger_with(ids: &[&str]) -> App {
         let mut app = App::new("amy");
-        app.overlay = crate::app::Overlay::Ledger(LedgerViewState {
+        app.overlay = crate::app::Overlay::Ledger(Box::new(LedgerViewState {
             rows: ids
                 .iter()
                 .map(|id| {
@@ -492,7 +492,7 @@ mod tests {
                 })
                 .collect(),
             ..Default::default()
-        });
+        }));
         app
     }
 
@@ -587,7 +587,7 @@ mod tests {
 
     fn ledger_of(offer: Offer) -> App {
         let mut app = App::new("amy");
-        app.overlay = crate::app::Overlay::Ledger(LedgerViewState { rows: vec![row_with("p-1", offer)], ..Default::default() });
+        app.overlay = crate::app::Overlay::Ledger(Box::new(LedgerViewState { rows: vec![row_with("p-1", offer)], ..Default::default() }));
         app
     }
 

@@ -362,7 +362,7 @@ impl Palette {
     /// waiting region is still.
     pub fn strip_region(&self, doing: &crate::inflight::Doing, phase: u8) -> Style {
         // Two shades up on the even phases, one on the odd: a slow breath.
-        let breath = u8::from(phase % 2 == 0);
+        let breath = u8::from(phase.is_multiple_of(2));
         match doing {
             crate::inflight::Doing::Running => {
                 let bg = if self.light_ground { 252 - breath } else { 237 + breath };
@@ -618,23 +618,39 @@ pub fn render_block(
 ) -> Vec<Line<'static>> {
     let width = width.max(1);
     let base = palette.block(block_tone(block));
-    // A `Thinking` block is its raw content: the divider names the speaker
-    // and the tone says what it is, so the formatter's `Thinking` header
-    // line (`kaijutsu_present::format`) would only cost a row.
-    let text = if block.kind == BlockKind::Thinking {
-        block.content.trim_end().to_string()
-    } else {
-        format_single_block(block, view.local_ctx, &|id| {
-            view.lineage.iter().find(|b| b.id == *id).cloned()
-        })
-    };
-
     let mut lines = Vec::new();
     if view.show_divider {
         let rule_ch = if block.kind == BlockKind::Trace { '┄' } else { '─' };
         let header = divider_text_with_rule(view, width, rule_ch);
         lines.push(Line::from(Span::styled(header, palette.divider())));
     }
+
+    // A `Thinking` block is its raw content: the divider names the speaker
+    // and the tone says what it is, so the formatter's `Thinking` header
+    // line (`kaijutsu_present::format`) would only cost a row. Likewise, a
+    // `ToolCall` under its own divider already names the tool, so strip the
+    // redundant `<tool>: ` prefix from `format_single_block`.
+    let text = if block.kind == BlockKind::Thinking {
+        block.content.trim_end().to_string()
+    } else {
+        let formatted = format_single_block(block, view.local_ctx, &|id| {
+            view.lineage.iter().find(|b| b.id == *id).cloned()
+        });
+        if block.kind == BlockKind::ToolCall && view.show_divider {
+            let raw_name = block.tool_name.as_deref().unwrap_or("unknown");
+            let stripped = formatted
+                .strip_prefix(raw_name)
+                .and_then(|s| s.strip_prefix(": "))
+                .map(str::to_string)
+                .unwrap_or(formatted);
+            if stripped == raw_name || stripped == "{}" {
+                return lines;
+            }
+            stripped
+        } else {
+            formatted
+        }
+    };
 
     if view.collapsed {
         let stub = match block.kind {
@@ -1447,14 +1463,21 @@ mod tests {
         assert!(!header.contains("kj ledger list"), "command stays out of divider: {header:?}");
         assert!(header.ends_with(" deepseek-v4-flash · jev-1.13 ✓ · 14:02:11"), "got {header:?}");
         assert_eq!(header.chars().count(), 80);
-        assert_eq!(line_text(&lines[1]), "shell: kj ledger list");
+        assert_eq!(line_text(&lines[1]), "kj ledger list");
 
-        // Multi-arg calls follow the same shape.
+        // Multi-arg calls strip the redundant tool prefix too.
         let two = call("read", r#"{"path":"a.rs","range":"1:4"}"#);
         let hdr = BlockView { speaker: "senpai", performer: "senpai", tool: Some("read"), show_divider: true, ..view() };
         let lines = render_block(&two, &hdr, 80, &palette);
         assert!(line_text(&lines[0]).starts_with("─ senpai · read ─"), "got {:?}", line_text(&lines[0]));
-        assert!(lines.len() > 1);
+        assert_eq!(line_text(&lines[1]), "a.rs");
+        assert!(lines.len() > 2);
+
+        // Zero-arg calls don't echo the tool name on a second line under its divider.
+        let zero = call("list_all", "{}");
+        let hdr = BlockView { speaker: "senpai", performer: "senpai", tool: Some("list_all"), show_divider: true, ..view() };
+        let lines = render_block(&zero, &hdr, 80, &palette);
+        assert_eq!(lines.len(), 1, "got {:?}", lines.iter().map(line_text).collect::<Vec<_>>());
     }
 
     #[test]

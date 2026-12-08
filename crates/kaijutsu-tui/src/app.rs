@@ -148,7 +148,7 @@ pub enum Overlay {
     #[default]
     None,
     Picker(crate::picker::PickerModel),
-    Ledger(crate::asks::LedgerViewState),
+    Ledger(Box<crate::asks::LedgerViewState>),
     Boards(crate::boards::BoardsModel),
     Stage(crate::stage::StageModel),
 }
@@ -625,7 +625,12 @@ impl App {
                 BlockKind::Error => "diag".to_string(),
                 _ => "system".to_string(),
             },
-            Role::Tool => block.tool_name.clone().unwrap_or_else(|| "tool".to_string()),
+            Role::Tool => block
+                .tool_name
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .map(|name| name.rsplit('.').next().unwrap_or(name).to_string())
+                .unwrap_or_else(|| "tool".to_string()),
             Role::Asset => "asset".to_string(),
         }
     }
@@ -906,13 +911,18 @@ impl App {
     }
 }
 
-/// A tool call's header tool name, or `None` for any other block
-/// (`present::BlockView::tool`).
+/// A tool call's header tool leaf (`"builtin.shell.shell"` → `"shell"`), or
+/// `None` for any other block (`present::BlockView::tool`).
 pub fn tool_header(block: &BlockSnapshot) -> Option<&str> {
     if block.kind != BlockKind::ToolCall {
         return None;
     }
-    block.tool_name.as_deref().filter(|t| !t.is_empty()).or(Some("call"))
+    block
+        .tool_name
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .map(|name| name.rsplit('.').next().unwrap_or(name))
+        .or(Some("call"))
 }
 
 /// `"deepseek/deepseek-v4"` → `"deepseek-v4"`.

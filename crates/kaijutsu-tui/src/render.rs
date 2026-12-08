@@ -1606,7 +1606,7 @@ mod tests {
             .position(|r| r.starts_with("─ coder · shell ─") && r.contains("deepseek-v4 · "))
             .expect("the pair header");
         assert!(!rows[header].contains("kj ledger list"), "command stays out of the divider: {rows:?}");
-        assert_eq!(rows[header + 1], "shell: kj ledger list", "the command renders below the header: {rows:?}");
+        assert_eq!(rows[header + 1], "kj ledger list", "the command renders below the header: {rows:?}");
         assert_eq!(rows[header + 2], "(no pending approvals)", "the result follows the command directly: {rows:?}");
         assert_eq!(rows.iter().filter(|r| r.contains("· shell")).count(), 1, "one header for the pair: {rows:?}");
         let next = rows.iter().position(|r| r == "Nothing pending.").expect("the model's next words");
@@ -1786,7 +1786,7 @@ mod tests {
     #[test]
     fn a_long_ledger_keeps_the_key_hints_line_last() {
         let (mut app, _id) = fixture();
-        app.overlay = crate::app::Overlay::Ledger(ledger_view(10));
+        app.overlay = crate::app::Overlay::Ledger(Box::new(ledger_view(10)));
         let overlay = text_of(&overlay_lines(&mut app, 96));
         assert!(
             overlay.last().is_some_and(|l| l.starts_with("a allow once")),
@@ -1799,7 +1799,7 @@ mod tests {
     #[test]
     fn a_screen_shorter_than_the_overlay_keeps_its_tail() {
         let (mut app, _id) = fixture();
-        app.overlay = crate::app::Overlay::Ledger(ledger_view(10));
+        app.overlay = crate::app::Overlay::Ledger(Box::new(ledger_view(10)));
         let mut terminal = Terminal::new(TestBackend::new(96, 6)).expect("test backend builds");
         app.screen_rows = 6;
         draw_screen(&mut terminal, &mut app, 0, false).expect("draw");
@@ -1861,7 +1861,7 @@ mod tests {
     #[test]
     fn the_ledger_view_draws_over_the_transcript() {
         let (mut app, _id) = fixture();
-        app.overlay = crate::app::Overlay::Ledger(ledger_view(1));
+        app.overlay = crate::app::Overlay::Ledger(Box::new(ledger_view(1)));
         let overlay = text_of(&overlay_lines(&mut app, 96));
         assert!(overlay[0].starts_with("LEDGER"), "got {overlay:?}");
         assert!(overlay.iter().any(|l| l.contains("p0") && l.contains("shell_write")), "got {overlay:?}");
@@ -1878,7 +1878,7 @@ mod tests {
         let bare = transcript_height(&mut app, 80);
         assert_eq!(bare, 24 - usize::from(band_rows(&app, 80)));
 
-        app.overlay = crate::app::Overlay::Ledger(ledger_view(2));
+        app.overlay = crate::app::Overlay::Ledger(Box::new(ledger_view(2)));
         let overlay = overlay_lines(&mut app, 80).len();
         assert!(overlay > 0, "the ledger is open");
         assert_eq!(
@@ -1952,10 +1952,10 @@ mod tests {
         let rows = transcript_text(&mut app, 80);
         let header = rows
             .iter()
-            .position(|r| r.starts_with("─ coder · builtin.shell.shell ─") && r.contains("deepseek-v4 · "))
+            .position(|r| r.starts_with("─ coder · shell ─") && r.contains("deepseek-v4 · "))
             .unwrap_or_else(|| panic!("the call's header: {rows:?}"));
         assert!(!rows[header].contains("cargo build"), "command stays out of divider: {rows:?}");
-        assert_eq!(rows[header + 1], "builtin.shell.shell: cargo build", "{rows:?}");
+        assert_eq!(rows[header + 1], "cargo build", "{rows:?}");
         assert_eq!(rows[header + 2], "▸ 40 lines · line 39", "{rows:?}");
         assert!(!rows.iter().any(|r| r == "line 20"), "{rows:?}");
 
@@ -2183,7 +2183,7 @@ mod tests {
             "expected chat model left of gate stamp on ToolCall header: {header:?}"
         );
         assert!(
-            drawn.iter().any(|line| line == "shell_write: cargo test"),
+            drawn.iter().any(|line| line == "cargo test"),
             "expected command body below header: {drawn:?}"
         );
     }

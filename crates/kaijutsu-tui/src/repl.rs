@@ -582,7 +582,7 @@ impl ReplState {
             .jobs
             .iter()
             .find(|j| j.kind == ReplJobKind::Client)
-            .map_or(true, |j| j.current);
+            .is_none_or(|j| j.current);
         let marker = if client_is_current { '+' } else { ' ' };
         all.push(Line::from(vec![
             Span::styled(format!("[0]{marker}  Stopped   "), palette.status_warning()),
