@@ -45,6 +45,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use super::super::context::CallContext;
+use super::super::oauth::{McpOAuthConfig, McpOAuthConnectError, McpOAuthRegistry};
 use super::http_origin::{CONTEXT_META, OriginHeaders, TRACE_META};
 use super::super::error::{McpError, McpResult};
 use super::super::server_like::{McpServerLike, ServerNotification};
@@ -89,6 +90,9 @@ pub struct McpServerConfig {
     /// mcp.toml's `call_timeout_ms`. `None` falls back to
     /// `TimeoutPolicy::mcp_call_timeout_default`.
     pub call_timeout: Option<std::time::Duration>,
+    /// OAuth sign-in for an HTTP server, from mcp.toml's `oauth`. `None`
+    /// leaves the server unauthenticated (or on its static `headers`).
+    pub oauth: Option<crate::mcp::oauth::McpOAuthConfig>,
 }
 
 /// Async callback that answers MCP elicitation requests for an external server.
@@ -359,6 +363,45 @@ fn http_transport(
     Ok(rmcp::transport::StreamableHttpClientTransport::with_client(client, transport_config))
 }
 
+/// Build the streamable-HTTP transport for an `oauth` server: [`http_transport`]'s
+/// URL and headers, with each request carrying the bearer token of the stored
+/// sign-in. rmcp refreshes it through the file store when the server rejects it.
+///
+/// Built per handshake attempt, so a protocol fallback gets a fresh manager
+/// from the same stored grant.
+async fn oauth_http_transport(
+    config: &McpServerConfig,
+    oauth_config: &McpOAuthConfig,
+    registry: &McpOAuthRegistry,
+) -> McpResult<
+    rmcp::transport::StreamableHttpClientTransport<
+        rmcp::transport::AuthClient<OriginHeaders<reqwest::Client>>,
+    >,
+> {
+    let url = config
+        .url
+        .as_deref()
+        .ok_or_else(|| McpError::Protocol("StreamableHttp transport requires url".to_string()))?;
+    let headers = http_headers(config)?;
+    let manager = registry
+        .build_auth_manager(&config.name, url, oauth_config)
+        .await
+        .map_err(|e| match e {
+            McpOAuthConnectError::NotSignedIn { .. } => McpError::Protocol(format!(
+                "MCP server '{0}' is not signed in; run kj mcp login '{0}'",
+                config.name
+            )),
+            other => McpError::Protocol(format!("{other}; run kj mcp login '{}'", config.name)),
+        })?;
+    let transport_config =
+        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(url)
+            .custom_headers(headers);
+    let origin = OriginHeaders::reqwest()
+        .map_err(|e| McpError::Protocol(format!("could not build an HTTP client: {e}")))?;
+    let client = rmcp::transport::AuthClient::new(origin, manager);
+    Ok(rmcp::transport::StreamableHttpClientTransport::with_client(client, transport_config))
+}
+
 /// Build the streamable-HTTP-over-Unix-socket transport for one server: its
 /// socket path, request URI (defaulting to [`DEFAULT_UNIX_SOCKET_URL`]), and
 /// [`http_headers`].
@@ -452,12 +495,39 @@ enum ServeAttemptError {
 }
 
 impl ServeAttemptError {
-    fn into_mcp_error(self) -> McpError {
+    fn into_mcp_error(self, config: &McpServerConfig) -> McpError {
         match self {
             Self::Setup(err) => err,
-            Self::Init(err) => init_error(err),
+            Self::Init(err) => init_failure(config, err),
         }
     }
+}
+
+/// Actionable message when an HTTP MCP server rejects an unauthenticated or
+/// expired connect attempt (`initialize` or initial `tools/list`).
+fn connect_auth_error(config: &McpServerConfig) -> McpError {
+    if config.oauth.is_some() {
+        McpError::Protocol(format!(
+            "OAuth authorization expired or revoked for MCP server '{0}'; run kj mcp login '{0}'",
+            config.name
+        ))
+    } else {
+        McpError::Protocol(format!(
+            "MCP server '{0}' answered 401 Unauthorized; if it uses OAuth, add `oauth = true` (or \
+             a [servers.{0}.oauth] table) to mcp.toml and run kj mcp login '{0}'",
+            config.name
+        ))
+    }
+}
+
+/// A failed handshake. A 401 is named for what the player can do about it:
+/// sign in (an `oauth` server whose grant was rejected) or configure `oauth`
+/// (a plain HTTP server that wants one).
+fn init_failure(config: &McpServerConfig, err: ClientInitializeError) -> McpError {
+    if config.transport == McpTransport::StreamableHttp && err.is_authorization_required() {
+        return connect_auth_error(config);
+    }
+    init_error(err)
 }
 
 /// Open the connection `config.transport` names and run one MCP handshake attempt.
@@ -465,6 +535,7 @@ async fn serve_transport_once(
     config: &McpServerConfig,
     handler: BrokerClientHandler,
     lifecycle: ClientLifecycleMode,
+    oauth: Option<&Arc<McpOAuthRegistry>>,
 ) -> Result<RunningService<RoleClient, BrokerClientHandler>, ServeAttemptError> {
     match config.transport {
         McpTransport::Stdio => {
@@ -485,13 +556,31 @@ async fn serve_transport_once(
                 .await
                 .map_err(ServeAttemptError::Init)
         }
-        McpTransport::StreamableHttp => {
-            let transport = http_transport(config).map_err(ServeAttemptError::Setup)?;
-            handler
-                .serve_with_lifecycle(transport, lifecycle)
-                .await
-                .map_err(ServeAttemptError::Init)
-        }
+        McpTransport::StreamableHttp => match &config.oauth {
+            Some(oauth_config) => {
+                let registry = oauth.ok_or_else(|| {
+                    ServeAttemptError::Setup(McpError::Protocol(format!(
+                        "MCP server '{}' is configured for oauth, but this connection has no OAuth \
+                         registry",
+                        config.name
+                    )))
+                })?;
+                let transport = oauth_http_transport(config, oauth_config, registry)
+                    .await
+                    .map_err(ServeAttemptError::Setup)?;
+                handler
+                    .serve_with_lifecycle(transport, lifecycle)
+                    .await
+                    .map_err(ServeAttemptError::Init)
+            }
+            None => {
+                let transport = http_transport(config).map_err(ServeAttemptError::Setup)?;
+                handler
+                    .serve_with_lifecycle(transport, lifecycle)
+                    .await
+                    .map_err(ServeAttemptError::Init)
+            }
+        },
         #[cfg(unix)]
         McpTransport::UnixSocket => {
             let transport = unix_socket_transport(config).map_err(ServeAttemptError::Setup)?;
@@ -522,8 +611,9 @@ async fn serve_transport_once(
 async fn serve_transport(
     config: &McpServerConfig,
     handler: BrokerClientHandler,
+    oauth: Option<&Arc<McpOAuthRegistry>>,
 ) -> McpResult<RunningService<RoleClient, BrokerClientHandler>> {
-    match serve_transport_once(config, handler.clone(), client_lifecycle_mode()).await {
+    match serve_transport_once(config, handler.clone(), client_lifecycle_mode(), oauth).await {
         Ok(service) => Ok(service),
         Err(ServeAttemptError::Setup(err)) => Err(err),
         Err(ServeAttemptError::Init(err)) => {
@@ -543,11 +633,12 @@ async fn serve_transport(
                     config,
                     handler.with_protocol_version(legacy_version),
                     ClientLifecycleMode::Initialize,
+                    oauth,
                 )
                 .await
-                .map_err(ServeAttemptError::into_mcp_error);
+                .map_err(|e| e.into_mcp_error(config));
             }
-            Err(init_error(err))
+            Err(init_failure(config, err))
         }
     }
 }
@@ -713,6 +804,18 @@ impl ExternalMcpServer {
         instance_id: InstanceId,
         connect_timeout: std::time::Duration,
     ) -> McpResult<Self> {
+        Self::connect_with_oauth(config, instance_id, connect_timeout, None).await
+    }
+
+    /// [`Self::connect`] for a server that may be configured with `oauth`: its
+    /// stored sign-in comes from `oauth`. An `oauth` server connected without a
+    /// registry fails rather than going out unauthenticated.
+    pub async fn connect_with_oauth(
+        config: McpServerConfig,
+        instance_id: InstanceId,
+        connect_timeout: std::time::Duration,
+        oauth: Option<&Arc<McpOAuthRegistry>>,
+    ) -> McpResult<Self> {
         let (notif_tx, _) = broadcast::channel(256);
         let elicitation_responder = Arc::new(PlRwLock::new(None));
         let handler =
@@ -720,12 +823,20 @@ impl ExternalMcpServer {
         let tools_dirty = handler.tools_dirty.clone();
 
         let init = async {
-            let service = serve_transport(&config, handler).await?;
+            let service = serve_transport(&config, handler, oauth).await?;
             let tools = service
                 .peer()
                 .list_all_tools()
                 .await
-                .map_err(|e| McpError::Protocol(format!("list_tools: {e}")))?;
+                .map_err(|e| {
+                    if config.transport == McpTransport::StreamableHttp
+                        && e.is_authorization_required()
+                    {
+                        connect_auth_error(&config)
+                    } else {
+                        McpError::Protocol(format!("list_tools: {e}"))
+                    }
+                })?;
             McpResult::Ok((service, tools))
         };
 
@@ -948,12 +1059,46 @@ fn map_rmcp_service_error(
                 reason.as_deref().unwrap_or("<unknown>")
             ))
         }
+        // A 401 the token could not answer: the server rejected the access
+        // token and the stored refresh token could not replace it. Only a new
+        // sign-in helps, so say so rather than echoing the transport error.
+        e if e.is_authorization_required() => {
+            let server = instance.as_str().strip_prefix("external.").unwrap_or(instance.as_str());
+            let msg = format!(
+                "OAuth authorization expired or revoked for {instance}; run kj mcp login '{server}'"
+            );
+            mark_down(msg.clone());
+            McpError::Protocol(msg)
+        }
+        // A refresh that failed without a verdict (network, provider outage,
+        // token store I/O) says nothing about the grant. Like a timeout, it
+        // fails this call and leaves the next one to refresh again.
+        e if is_transient_auth_failure(&e) => McpError::Protocol(format!(
+            "OAuth token refresh for {instance} failed and will be retried on the next call: {e}"
+        )),
         other => {
             let msg = other.to_string();
             mark_down(msg.clone());
             McpError::Protocol(msg)
         }
     }
+}
+
+/// Whether `err`'s source chain holds a refresh failure rmcp documents as
+/// retryable, or a credential store failure.
+fn is_transient_auth_failure(err: &(dyn std::error::Error + 'static)) -> bool {
+    use rmcp::transport::auth::AuthError;
+    let mut current = Some(err);
+    while let Some(e) = current {
+        if matches!(
+            e.downcast_ref::<AuthError>(),
+            Some(AuthError::TokenRefreshFailed(_) | AuthError::CredentialStoreError(_))
+        ) {
+            return true;
+        }
+        current = e.source();
+    }
+    false
 }
 
 /// Translate an MCP tool result for the kernel. An image is handed to
@@ -1777,6 +1922,331 @@ impl McpServerLike for ExternalMcpServer {
             }
         }
         Ok(())
+    }
+}
+
+/// A local MCP server behind OAuth: an authorization server and a
+/// streamable-HTTP MCP endpoint on one origin, for the sign-in, refresh, and
+/// revocation tests here and in `kj mcp`.
+///
+/// `/mcp` answers 401 with a challenge unless the bearer token is one the
+/// token endpoint issued and has not since been revoked. `/token` issues
+/// `at-N`/`rt-N`, rotating the refresh token on each refresh.
+#[cfg(test)]
+pub(crate) mod oauth_test_server {
+    use std::collections::{HashMap, HashSet};
+    use std::convert::Infallible;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+
+    use parking_lot::Mutex;
+    use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ProtocolVersion};
+
+    use super::{McpServerConfig, McpTransport};
+    use crate::mcp::oauth::{McpOAuthConfig, McpOAuthRegistry};
+
+    /// How `/token` answers a `refresh_token` grant.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum RefreshMode {
+        /// Issue the next token pair if the refresh token is the current one.
+        Rotate,
+        /// 400 `invalid_grant`: the refresh token is dead.
+        InvalidGrant,
+        /// 503: the authorization server is down, which says nothing about the grant.
+        Unavailable,
+    }
+
+    /// One request to `/mcp`.
+    #[derive(Clone, Debug)]
+    pub(crate) struct McpRequest {
+        pub authorization: Option<String>,
+        pub session: Option<String>,
+        pub context: Option<String>,
+    }
+
+    pub(crate) struct State {
+        /// Access tokens `/mcp` accepts.
+        pub accepted: Mutex<HashSet<String>>,
+        pub requests: Mutex<Vec<McpRequest>>,
+        /// Each form posted to `/token`.
+        pub token_forms: Mutex<Vec<HashMap<String, String>>>,
+        pub refresh: Mutex<RefreshMode>,
+        /// Answer every `/mcp` request 401, whatever token it carries.
+        pub reject_all: Mutex<bool>,
+        issued: Mutex<u32>,
+    }
+
+    impl State {
+        /// `/mcp` requests that carried `Authorization: Bearer <token>`.
+        pub(crate) fn requests_with(&self, token: &str) -> Vec<McpRequest> {
+            let want = format!("Bearer {token}");
+            self.requests.lock().iter().filter(|r| r.authorization.as_deref() == Some(want.as_str())).cloned().collect()
+        }
+    }
+
+    pub(crate) struct OAuthMcpServer {
+        pub url: String,
+        pub state: Arc<State>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for OAuthMcpServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Echo;
+
+    impl rmcp::ServerHandler for Echo {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            let mut info = rmcp::model::ServerConfig::default();
+            info.protocol_version = ProtocolVersion::V_2026_07_28;
+            info.capabilities = rmcp::model::ServerCapabilities::builder().enable_tools().build();
+            info
+        }
+
+        fn list_tools(
+            &self,
+            _request: Option<rmcp::model::PaginatedRequestParams>,
+            _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> impl std::future::Future<Output = Result<rmcp::model::ListToolsResult, rmcp::ErrorData>> + Send + '_ {
+            let schema = serde_json::json!({"type": "object", "properties": {"msg": {"type": "string"}}});
+            let tool = rmcp::model::Tool::new("echo", "Echo back msg", schema.as_object().cloned().unwrap());
+            std::future::ready(Ok(rmcp::model::ListToolsResult::with_all_items(vec![tool])))
+        }
+
+        fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> impl std::future::Future<Output = Result<rmcp::model::CallToolResponse, rmcp::ErrorData>> + Send + '_ {
+            let msg = request
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get("msg"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            std::future::ready(Ok(CallToolResult::success(vec![ContentBlock::text(format!("echo:{msg}"))]).into()))
+        }
+    }
+
+    /// rmcp's boxed body or a small text one, so a handler can answer either.
+    enum Body {
+        Mcp(Pin<Box<dyn hyper::body::Body<Data = bytes::Bytes, Error = Infallible> + Send>>),
+        Text(Option<bytes::Bytes>),
+    }
+
+    impl hyper::body::Body for Body {
+        type Data = bytes::Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<bytes::Bytes>, Infallible>>> {
+            match &mut *self {
+                Body::Mcp(inner) => inner.as_mut().poll_frame(cx),
+                Body::Text(text) => Poll::Ready(text.take().map(|b| Ok(hyper::body::Frame::data(b)))),
+            }
+        }
+    }
+
+    async fn read_body(mut body: hyper::body::Incoming) -> String {
+        use hyper::body::Body as _;
+        let mut out = Vec::new();
+        while let Some(Ok(frame)) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+            if let Ok(data) = frame.into_data() {
+                out.extend_from_slice(&data);
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn token_json(n: u32) -> String {
+        serde_json::json!({
+            "access_token": format!("at-{n}"), "token_type": "Bearer", "expires_in": 3600,
+            "refresh_token": format!("rt-{n}"), "scope": "read",
+        })
+        .to_string()
+    }
+
+    impl OAuthMcpServer {
+        pub(crate) async fn start() -> Self {
+            use rmcp::transport::streamable_http_server::{
+                StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let state = Arc::new(State {
+                accepted: Mutex::default(),
+                requests: Mutex::default(),
+                token_forms: Mutex::default(),
+                refresh: Mutex::new(RefreshMode::Rotate),
+                reject_all: Mutex::new(false),
+                issued: Mutex::new(0),
+            });
+            let mcp = Arc::new(StreamableHttpService::new(
+                || Ok(Echo),
+                LocalSessionManager::default().into(),
+                StreamableHttpServerConfig::default(),
+            ));
+            let (task_state, task_base) = (state.clone(), base.clone());
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else { return };
+                    let (mcp, state, base) = (mcp.clone(), task_state.clone(), task_base.clone());
+                    tokio::spawn(async move {
+                        let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                            let (mcp, state, base) = (mcp.clone(), state.clone(), base.clone());
+                            async move { Ok::<_, Infallible>(handle(&mcp, &state, &base, req).await) }
+                        });
+                        let io = hyper_util::rt::TokioIo::new(stream);
+                        let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            });
+            let url = format!("{base}/mcp");
+            Self { url, state, task }
+        }
+
+        /// An `oauth = true` entry for this server.
+        pub(crate) fn config(&self, name: &str) -> McpServerConfig {
+            McpServerConfig {
+                name: name.into(),
+                transport: McpTransport::StreamableHttp,
+                url: Some(self.url.clone()),
+                oauth: Some(McpOAuthConfig::default()),
+                ..Default::default()
+            }
+        }
+
+        /// Sign `name` in the way a player does: begin, then paste the callback.
+        pub(crate) async fn sign_in(&self, registry: &McpOAuthRegistry, name: &str) {
+            let begun = registry.begin_login(name, &self.url, &McpOAuthConfig::default()).await.expect("begin_login");
+            let state = url::Url::parse(&begun.authorize_url)
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "state")
+                .map(|(_, v)| v.into_owned())
+                .expect("the authorize URL carries a state");
+            registry
+                .finish_login(name, &format!("{}?code=CODE&state={state}", begun.redirect_uri))
+                .await
+                .expect("finish_login");
+            // The login's unauthenticated probe is not part of what a test observes.
+            self.state.requests.lock().clear();
+        }
+    }
+
+    async fn handle(
+        mcp: &rmcp::transport::streamable_http_server::StreamableHttpService<
+            Echo,
+            rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
+        >,
+        state: &State,
+        base: &str,
+        req: hyper::Request<hyper::body::Incoming>,
+    ) -> hyper::Response<Body> {
+        let text = |status: u16, body: String| {
+            hyper::Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::Text(Some(bytes::Bytes::from(body))))
+                .unwrap()
+        };
+        let header = |req: &hyper::Request<hyper::body::Incoming>, name: &str| {
+            req.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
+        };
+        let path = req.uri().path().to_string();
+        let method = req.method().clone();
+
+        match (method.as_str(), path.as_str()) {
+            (_, "/mcp") => {
+                let authorization = header(&req, "authorization");
+                state.requests.lock().push(McpRequest {
+                    authorization: authorization.clone(),
+                    session: header(&req, "x-session-id"),
+                    context: header(&req, "x-kaijutsu-context"),
+                });
+                let token = authorization.as_deref().and_then(|a| a.strip_prefix("Bearer "));
+                if !*state.reject_all.lock() && token.is_some_and(|t| state.accepted.lock().contains(t)) {
+                    let (parts, body) = mcp.handle(req).await.into_parts();
+                    hyper::Response::from_parts(parts, Body::Mcp(Box::pin(body)))
+                } else {
+                    let mut r = text(401, "{}".into());
+                    r.headers_mut().insert(
+                        "www-authenticate",
+                        format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\"")
+                            .parse()
+                            .unwrap(),
+                    );
+                    r
+                }
+            }
+            ("GET", "/.well-known/oauth-protected-resource/mcp") => text(
+                200,
+                serde_json::json!({
+                    "resource": format!("{base}/mcp"), "authorization_servers": [base], "scopes_supported": ["read"],
+                })
+                .to_string(),
+            ),
+            ("GET", "/.well-known/oauth-authorization-server" | "/.well-known/openid-configuration") => text(
+                200,
+                serde_json::json!({
+                    "issuer": base,
+                    "authorization_endpoint": format!("{base}/authorize"),
+                    "token_endpoint": format!("{base}/token"),
+                    "registration_endpoint": format!("{base}/register"),
+                    "response_types_supported": ["code"],
+                    "code_challenge_methods_supported": ["S256"],
+                    "scopes_supported": ["read", "offline_access"],
+                    "token_endpoint_auth_methods_supported": ["client_secret_basic"],
+                })
+                .to_string(),
+            ),
+            ("POST", "/register") => {
+                let body: serde_json::Value = serde_json::from_str(&read_body(req.into_body()).await).unwrap_or_default();
+                text(
+                    201,
+                    serde_json::json!({
+                        "client_id": "dcr-client-1", "client_secret": "dcr-secret-1", "redirect_uris": body["redirect_uris"],
+                    })
+                    .to_string(),
+                )
+            }
+            ("POST", "/token") => {
+                let form: HashMap<String, String> =
+                    url::form_urlencoded::parse(read_body(req.into_body()).await.as_bytes()).into_owned().collect();
+                state.token_forms.lock().push(form.clone());
+                match form.get("grant_type").map(String::as_str) {
+                    Some("authorization_code") => {
+                        *state.issued.lock() = 1;
+                        state.accepted.lock().insert("at-1".into());
+                        text(200, token_json(1))
+                    }
+                    Some("refresh_token") => match *state.refresh.lock() {
+                        RefreshMode::Unavailable => text(503, "the authorization server is unavailable".into()),
+                        RefreshMode::InvalidGrant => text(400, r#"{"error":"invalid_grant"}"#.into()),
+                        RefreshMode::Rotate => {
+                            let mut issued = state.issued.lock();
+                            if form.get("refresh_token").map(String::as_str) == Some(format!("rt-{}", *issued).as_str()) {
+                                *issued += 1;
+                                state.accepted.lock().insert(format!("at-{}", *issued));
+                                text(200, token_json(*issued))
+                            } else {
+                                text(400, r#"{"error":"invalid_grant"}"#.into())
+                            }
+                        }
+                    },
+                    _ => text(400, r#"{"error":"unsupported_grant_type"}"#.into()),
+                }
+            }
+            _ => text(404, "{}".into()),
+        }
     }
 }
 
@@ -4130,5 +4600,207 @@ mod tests {
 
         external.shutdown().await.expect("shutdown");
         server_task.abort();
+    }
+
+    // ---- OAuth over streamable HTTP ----------------------------------------
+
+    use super::oauth_test_server::{OAuthMcpServer, RefreshMode};
+    use crate::mcp::oauth::{McpOAuthRegistry, McpOAuthStatus};
+
+    const OAUTH_NAME: &str = "oauthsrv";
+    const OAUTH_INSTANCE: &str = "external.oauthsrv";
+
+    fn oauth_registry(dir: &tempfile::TempDir) -> Arc<McpOAuthRegistry> {
+        Arc::new(McpOAuthRegistry::at(dir.path().join("mcp")))
+    }
+
+    async fn connect_oauth(server: &OAuthMcpServer, registry: &Arc<McpOAuthRegistry>) -> McpResult<ExternalMcpServer> {
+        ExternalMcpServer::connect_with_oauth(
+            server.config(OAUTH_NAME),
+            InstanceId::new(OAUTH_INSTANCE),
+            std::time::Duration::from_secs(10),
+            Some(registry),
+        )
+        .await
+    }
+
+    async fn call_echo(external: &ExternalMcpServer, ctx: &CallContext) -> McpResult<KernelToolResult> {
+        external
+            .call_tool(
+                KernelCallParams {
+                    instance: InstanceId::new(OAUTH_INSTANCE),
+                    tool: "echo".to_string(),
+                    arguments: serde_json::json!({ "msg": "hi" }),
+                },
+                ctx,
+                CancellationToken::new(),
+            )
+            .await
+    }
+
+    fn protocol_message<T>(result: McpResult<T>) -> String {
+        match result {
+            Err(McpError::Protocol(m)) => m,
+            Err(other) => panic!("expected a Protocol error, got {other:?}"),
+            Ok(_) => panic!("expected a Protocol error, got Ok"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oauth_server_without_a_grant_fails_fast_naming_the_login() {
+        let server = OAuthMcpServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = oauth_registry(&dir);
+
+        let msg = protocol_message(connect_oauth(&server, &registry).await);
+        assert!(msg.contains("not signed in") && msg.contains("kj mcp login 'oauthsrv'"), "{msg}");
+        assert!(server.state.requests.lock().is_empty(), "no request goes out unauthenticated");
+
+        // Without a registry an oauth server is refused rather than connected bare.
+        let msg = protocol_message(
+            ExternalMcpServer::connect(
+                server.config(OAUTH_NAME),
+                InstanceId::new(OAUTH_INSTANCE),
+                std::time::Duration::from_secs(10),
+            )
+            .await,
+        );
+        assert!(msg.contains("no OAuth registry"), "{msg}");
+        assert!(server.state.requests.lock().is_empty());
+    }
+
+    /// The bearer token rides every request, and the origin headers a call
+    /// names its context with survive the wrapping.
+    #[tokio::test]
+    async fn a_stored_grant_attaches_the_bearer_and_keeps_the_origin_headers() {
+        let server = OAuthMcpServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = oauth_registry(&dir);
+        server.sign_in(&registry, OAUTH_NAME).await;
+
+        let external = connect_oauth(&server, &registry).await.expect("connect with a stored grant");
+        let ctx = CallContext::test();
+        let result = call_echo(&external, &ctx).await.expect("call_tool");
+        assert_eq!(texts(&result), vec!["echo:hi"]);
+
+        let requests = server.state.requests.lock().clone();
+        assert!(!requests.is_empty());
+        assert!(
+            requests.iter().all(|r| r.authorization.as_deref() == Some("Bearer at-1")),
+            "every request is authenticated: {requests:?}"
+        );
+        let context = ctx.context_id.to_string();
+        let named: Vec<_> = requests.iter().filter(|r| r.context.is_some()).collect();
+        assert_eq!(named.len(), 1, "only the call names a context: {requests:?}");
+        assert_eq!(named[0].context.as_deref(), Some(context.as_str()));
+        assert!(named[0].session.is_some(), "the call carries x-session-id: {named:?}");
+        assert!(server.state.token_forms.lock().iter().all(|f| f["grant_type"] != "refresh_token"));
+        assert!(matches!(external.health().await, Health::Ready));
+
+        external.shutdown().await.expect("shutdown");
+    }
+
+    /// A token the server stops accepting is refreshed under the call, the
+    /// rotated refresh token is stored, and the server stays up.
+    #[tokio::test]
+    async fn a_rejected_token_is_refreshed_silently_and_the_refresh_token_rotates() {
+        let server = OAuthMcpServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = oauth_registry(&dir);
+        server.sign_in(&registry, OAUTH_NAME).await;
+        let external = connect_oauth(&server, &registry).await.expect("connect");
+
+        server.state.accepted.lock().clear();
+        let result = call_echo(&external, &CallContext::test()).await.expect("the call survives a revoked token");
+        assert_eq!(texts(&result), vec!["echo:hi"]);
+
+        let forms = server.state.token_forms.lock().clone();
+        let refresh = forms.iter().filter(|f| f["grant_type"] == "refresh_token").collect::<Vec<_>>();
+        assert_eq!(refresh.len(), 1, "{forms:?}");
+        assert_eq!(refresh[0]["refresh_token"], "rt-1");
+        assert!(!server.state.requests_with("at-2").is_empty(), "the retry used the refreshed token");
+        assert!(matches!(external.health().await, Health::Ready), "a refresh is not a health event");
+
+        let stored = crate::mcp::oauth_store::FileCredentialStore::new(dir.path().join("mcp"), OAUTH_NAME)
+            .unwrap()
+            .load_envelope()
+            .unwrap()
+            .expect("the grant is still stored");
+        let rotated = stored.credentials.token_response.as_ref().and_then(|t| {
+            use oauth2::TokenResponse as _;
+            t.refresh_token().map(|r| r.secret().clone())
+        });
+        assert_eq!(rotated.as_deref(), Some("rt-2"), "the rotated refresh token is the one kept");
+
+        external.shutdown().await.expect("shutdown");
+    }
+
+    /// A refresh token the server refuses for good needs a new sign-in: the
+    /// instance goes Down and the message names the command.
+    #[tokio::test]
+    async fn a_dead_refresh_token_takes_the_server_down_naming_the_login() {
+        let server = OAuthMcpServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = oauth_registry(&dir);
+        server.sign_in(&registry, OAUTH_NAME).await;
+        let external = connect_oauth(&server, &registry).await.expect("connect");
+
+        server.state.accepted.lock().clear();
+        *server.state.refresh.lock() = RefreshMode::InvalidGrant;
+        let msg = protocol_message(call_echo(&external, &CallContext::test()).await);
+        let want = "OAuth authorization expired or revoked for external.oauthsrv; run kj mcp login 'oauthsrv'";
+        assert_eq!(msg, want);
+        let Health::Down { reason } = external.health().await else {
+            panic!("a dead grant must mark the instance Down");
+        };
+        assert_eq!(reason, want);
+
+        external.shutdown().await.expect("shutdown");
+    }
+
+    /// A token endpoint that is merely down fails the call, not the server:
+    /// the next call refreshes again.
+    #[tokio::test]
+    async fn a_refresh_that_hits_an_outage_fails_the_call_but_not_the_server() {
+        let server = OAuthMcpServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = oauth_registry(&dir);
+        server.sign_in(&registry, OAUTH_NAME).await;
+        let external = connect_oauth(&server, &registry).await.expect("connect");
+
+        server.state.accepted.lock().clear();
+        *server.state.refresh.lock() = RefreshMode::Unavailable;
+        let msg = protocol_message(call_echo(&external, &CallContext::test()).await);
+        assert!(msg.contains("will be retried on the next call"), "{msg}");
+        assert!(matches!(external.health().await, Health::Ready), "an outage is not a dead grant");
+        assert!(
+            matches!(registry.status(OAUTH_NAME, &server.url), McpOAuthStatus::SignedIn { has_refresh_token: true, .. }
+                | McpOAuthStatus::Expired { has_refresh_token: true }),
+            "the grant is untouched: {:?}",
+            registry.status(OAUTH_NAME, &server.url)
+        );
+
+        *server.state.refresh.lock() = RefreshMode::Rotate;
+        let result = call_echo(&external, &CallContext::test()).await.expect("the next call refreshes and succeeds");
+        assert_eq!(texts(&result), vec!["echo:hi"]);
+        assert!(matches!(external.health().await, Health::Ready));
+
+        external.shutdown().await.expect("shutdown");
+    }
+
+    /// A 401 on connect from a server not configured for OAuth says what to add.
+    #[tokio::test]
+    async fn a_401_from_a_server_without_oauth_hints_at_the_config() {
+        let server = OAuthMcpServer::start().await;
+        let config = McpServerConfig { oauth: None, ..server.config("plain") };
+
+        let msg = protocol_message(
+            ExternalMcpServer::connect(config, InstanceId::new("external.plain"), std::time::Duration::from_secs(10))
+                .await,
+        );
+        assert!(
+            msg.contains("401 Unauthorized") && msg.contains("oauth = true") && msg.contains("kj mcp login 'plain'"),
+            "{msg}"
+        );
     }
 }

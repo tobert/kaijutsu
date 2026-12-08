@@ -16,6 +16,8 @@
 //! kj mcp list               # alias: status
 //! kj mcp reload            # re-read mcp.toml, reconcile
 //! kj mcp restart <name>    # stop one server, then reconcile so it comes back
+//! kj mcp login <name>      # sign in to an `oauth` server (paste-back, see below)
+//! kj mcp logout <name>     # forget the sign-in and stop the server
 //! ```
 
 use clap::{Parser, Subcommand};
@@ -55,6 +57,28 @@ enum McpCommand {
         /// The `[servers.<name>]` key in mcp.toml
         name: String,
     },
+    /// Sign in to a streamable_http server configured with `oauth`.
+    ///
+    /// Without --callback, prints an address to open in any browser. After
+    /// you approve, the browser goes to the redirect address (by default
+    /// http://127.0.0.1:1456/mcp/callback), which fails to load; that is
+    /// expected. Copy that whole address and run this again with --callback
+    /// '<address>' within 15 minutes; the waiting sign-in is held in memory,
+    /// so a kernel restart between the two calls needs a fresh start. Once
+    /// the sign-in is saved the server is (re)started with it.
+    Login {
+        /// The `[servers.<name>]` key in mcp.toml
+        name: String,
+        /// The address the browser ended on after you approved
+        #[arg(long)]
+        callback: Option<String>,
+    },
+    /// Forget a server's sign-in and stop it if it is running. The mcp.toml
+    /// entry stays.
+    Logout {
+        /// The `[servers.<name>]` key in mcp.toml
+        name: String,
+    },
 }
 
 impl KjDispatcher {
@@ -82,8 +106,16 @@ impl KjDispatcher {
         // new content. Gated on `ConfigWrite`, the same capability the
         // SQL-native model-config verbs use, rather than a bespoke one.
         // `list` is a read.
-        if matches!(parsed.command, McpCommand::Reload {} | McpCommand::Restart { .. })
-            && let Err(denied) = self.require_cap(caller, Capability::ConfigWrite, "mcp reload")
+        // `login` and `logout` write the server's stored grant and start or
+        // stop it, so they take the same gate as `kj backend login`.
+        let gated = match parsed.command {
+            McpCommand::List {} => None,
+            McpCommand::Reload {} | McpCommand::Restart { .. } => Some("mcp reload"),
+            McpCommand::Login { .. } => Some("mcp login"),
+            McpCommand::Logout { .. } => Some("mcp logout"),
+        };
+        if let Some(verb) = gated
+            && let Err(denied) = self.require_cap(caller, Capability::ConfigWrite, verb)
         {
             return denied;
         }
@@ -92,6 +124,8 @@ impl KjDispatcher {
             McpCommand::List {} => self.mcp_list().await,
             McpCommand::Reload {} => self.mcp_reload().await,
             McpCommand::Restart { name } => self.mcp_restart(&name).await,
+            McpCommand::Login { name, callback } => self.mcp_login(&name, callback.as_deref()).await,
+            McpCommand::Logout { name } => self.mcp_logout(&name).await,
         }
     }
 
@@ -193,12 +227,16 @@ impl KjDispatcher {
                     (false, false) => "unknown", // unreachable in practice — in `names` because of one of the two sets
                 }
             };
+            let oauth = cfg
+                .and_then(|c| c.oauth.as_ref().zip(c.url.as_deref()))
+                .map(|(_, url)| self.kernel().mcp_oauth().status(name, url).to_string());
             rows.push((
                 name.clone(),
                 status,
                 cfg.map(|c| format!("{:?}", c.transport)),
                 health,
                 invalid_reason.cloned().or_else(|| last_failures.get(name).cloned()),
+                oauth,
             ));
         }
 
@@ -212,14 +250,14 @@ impl KjDispatcher {
 
         let data = serde_json::Value::Array(
             rows.iter()
-                .map(|(name, _, _, _, _)| external_instance_id(name).as_str().to_string())
+                .map(|(name, ..)| external_instance_id(name).as_str().to_string())
                 .chain(declared.iter().map(|(_, _, instance)| instance.as_str().to_string()))
                 .map(serde_json::Value::String)
                 .collect(),
         );
 
         let mut lines = Vec::with_capacity(rows.len() + declared.len() + 1);
-        for (name, status, transport, health, last_failure) in &rows {
+        for (name, status, transport, health, last_failure, oauth) in &rows {
             let health_str = match health {
                 Some(Health::Ready) => " ready".to_string(),
                 Some(Health::Degraded { reason }) => format!(" degraded ({reason})"),
@@ -227,7 +265,8 @@ impl KjDispatcher {
                 None => String::new(),
             };
             let transport_str = transport.as_deref().map(|t| format!(" [{t}]")).unwrap_or_default();
-            let mut line = format!("  {name} — {status}{transport_str}{health_str}");
+            let oauth_str = oauth.as_deref().map(|o| format!(" [oauth: {o}]")).unwrap_or_default();
+            let mut line = format!("  {name} — {status}{transport_str}{health_str}{oauth_str}");
             if let Some(reason) = last_failure {
                 line.push_str(&format!("\n    last failure: {reason}"));
             }
@@ -324,6 +363,136 @@ impl KjDispatcher {
     }
 }
 
+impl KjDispatcher {
+    /// The configured `oauth` server `name`, with the URL its grant is for.
+    async fn oauth_server(
+        &self,
+        verb: &str,
+        name: &str,
+    ) -> Result<(crate::mcp::servers::McpServerConfig, crate::mcp::McpOAuthConfig, String), String> {
+        use crate::mcp::load_mcp_config_toml;
+        use crate::vfs::VfsOps;
+        use kaijutsu_types::paths;
+
+        let mcp_path = paths::config_path("mcp.toml");
+        let raw = self
+            .kernel()
+            .vfs()
+            .read_all(std::path::Path::new(&mcp_path))
+            .await
+            .map_err(|e| format!("kj mcp {verb}: read {mcp_path}: {e}"))?;
+        let load = load_mcp_config_toml(&String::from_utf8_lossy(&raw)).map_err(|e| {
+            format!("kj mcp {verb}: {mcp_path} is unparseable: {e} — repair with `kj config reset mcp.toml`")
+        })?;
+        if let Some(invalid) = load.invalid.iter().find(|i| i.name == name) {
+            return Err(format!(
+                "kj mcp {verb}: the mcp.toml entry for '{name}' is invalid: {}",
+                invalid.reason
+            ));
+        }
+        let cfg = load.servers.into_iter().find(|s| s.name == name).ok_or_else(|| {
+            format!("kj mcp {verb}: no server named '{name}' in mcp.toml — see `kj mcp list`")
+        })?;
+        let oauth = cfg.oauth.clone().ok_or_else(|| {
+            format!(
+                "kj mcp {verb}: '{name}' is not configured for OAuth; add `oauth = true` (or a \
+                 [servers.{name}.oauth] table) to its mcp.toml entry"
+            )
+        })?;
+        let url = cfg
+            .url
+            .clone()
+            .ok_or_else(|| format!("kj mcp {verb}: '{name}' has no url in mcp.toml"))?;
+        Ok((cfg, oauth, url))
+    }
+
+    /// `login <name>`: start a sign-in, or with `--callback` finish it, then
+    /// start the server with the grant. A server that will not connect keeps
+    /// the sign-in, so the player never has to sign in twice for it.
+    async fn mcp_login(&self, name: &str, callback: Option<&str>) -> KjResult {
+        use crate::mcp::reconcile_external_mcp_servers;
+
+        let (cfg, oauth_config, url) = match self.oauth_server("login", name).await {
+            Ok(found) => found,
+            Err(e) => return KjResult::Err(e),
+        };
+        let registry = self.kernel().mcp_oauth();
+        let Some(callback) = callback else {
+            return match registry.begin_login(&cfg.name, &url, &oauth_config).await {
+                Ok(begun) => KjResult::ok(format!(
+                    "Open this address in a browser and approve the sign-in:\n\n{}\n\n\
+                     The browser then goes to {}?... and fails to load; that is expected. \
+                     Copy that whole address and run, within 15 minutes:\n\n  \
+                     kj mcp login '{name}' --callback '<address>'",
+                    begun.authorize_url, begun.redirect_uri
+                )),
+                Err(e) => KjResult::Err(format!("kj mcp login: {e}")),
+            };
+        };
+        let status = match registry.finish_login(&cfg.name, callback).await {
+            Ok(status) => status,
+            Err(e) => return KjResult::Err(format!("kj mcp login: {e}")),
+        };
+
+        // Start the server on the new grant; a running one holds the old token.
+        let broker = self.kernel().broker();
+        let instance = external_instance_id(name);
+        let was_running = broker.list_instances().await.contains(&instance);
+        if was_running && let Err(e) = broker.unregister_for_restart(&instance).await {
+            return KjResult::ok(format!(
+                "{name} is signed in ({status}), but the running server could not be stopped to use it: \
+                 {e}; run kj mcp restart '{name}'"
+            ));
+        }
+        let report = reconcile_external_mcp_servers(self.kernel()).await;
+        let data = serde_json::json!({
+            "name": name,
+            "was_running": was_running,
+            "added": report.added,
+            "failed": report.failed,
+        });
+        let connected = report.added.iter().any(|n| n == name);
+        let message = if connected {
+            format!("{name} is signed in ({status}); the server is {}", if was_running { "restarted" } else { "running" })
+        } else if let Some((_, reason)) = report.failed.iter().find(|(n, _)| n == name) {
+            format!(
+                "{name} is signed in ({status}) and the sign-in is saved, but the server failed to \
+                 start: {reason}\nFix that, then run kj mcp restart '{name}' — no new login is needed."
+            )
+        } else {
+            format!("{name} is signed in ({status}); the server is already running")
+        };
+        KjResult::ok_with_data(message, data)
+    }
+
+    /// `logout <name>`: delete the grant and stop the server, which would
+    /// otherwise keep using the token it holds in memory.
+    async fn mcp_logout(&self, name: &str) -> KjResult {
+        let was_signed_in = match self.kernel().mcp_oauth().logout(name).await {
+            Ok(was) => was,
+            Err(e) => return KjResult::Err(format!("kj mcp logout: {e}")),
+        };
+        let broker = self.kernel().broker();
+        let instance = external_instance_id(name);
+        let stopped = if broker.list_instances().await.contains(&instance) {
+            if let Err(e) = broker.unregister(&instance).await {
+                return KjResult::Err(format!(
+                    "kj mcp logout: {name} is signed out, but its running server could not be stopped: {e}"
+                ));
+            }
+            true
+        } else {
+            false
+        };
+        KjResult::ok(match (was_signed_in, stopped) {
+            (true, true) => format!("{name} is signed out and its server is stopped"),
+            (true, false) => format!("{name} is signed out"),
+            (false, true) => format!("{name} was not signed in; its server is stopped"),
+            (false, false) => format!("{name} was not signed in"),
+        })
+    }
+}
+
 // Verb class: kj/effect.rs
 impl Classify for McpArgs {
     fn effect(&self) -> Effect {
@@ -335,7 +504,10 @@ impl Classify for McpCommand {
     fn effect(&self) -> Effect {
         match self {
             McpCommand::List { .. } => Effect::Read,
-            McpCommand::Reload {} | McpCommand::Restart { .. } => Effect::Write,
+            McpCommand::Reload {}
+            | McpCommand::Restart { .. }
+            | McpCommand::Login { .. }
+            | McpCommand::Logout { .. } => Effect::Write,
         }
     }
 }
@@ -344,6 +516,7 @@ impl Classify for McpCommand {
 mod tests {
     use super::*;
     use crate::kj::test_helpers;
+    use crate::mcp::servers::external::oauth_test_server::OAuthMcpServer;
     use crate::vfs::VfsOps;
     use kaijutsu_types::paths;
 
@@ -536,6 +709,172 @@ command = "/bin/true"
 
         let result = d.dispatch_mcp(&[s("list")], &caller).await;
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn login_and_logout_are_denied_without_config_write_capability() {
+        let d = test_dispatcher("").await;
+        let caller = test_helpers::caller_with_context(kaijutsu_types::ContextId::new());
+
+        for argv in [vec![s("login"), s("linear")], vec![s("login"), s("linear"), s("--callback"), s("x")], vec![s("logout"), s("linear")]] {
+            let KjResult::Err(msg) = d.dispatch_mcp(&argv, &caller).await else {
+                panic!("{argv:?} must be denied");
+            };
+            assert!(msg.contains("denied"), "{msg}");
+            assert!(!msg.contains("no server named"), "the gate comes before any lookup: {msg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn login_refuses_an_unknown_a_non_oauth_and_an_invalid_server() {
+        let d = test_dispatcher(
+            r#"
+[servers.plain]
+transport = "streamable_http"
+url = "http://127.0.0.1:9/mcp"
+
+[servers.local]
+command = "/bin/true"
+
+[servers.typo]
+transport = "streemable_http"
+url = "http://127.0.0.1:9/mcp"
+"#,
+        )
+        .await;
+        let caller = test_helpers::test_caller();
+
+        let err = |argv: Vec<String>| {
+            let (d, caller) = (&d, &caller);
+            async move {
+                let KjResult::Err(msg) = d.dispatch_mcp(&argv, caller).await else { panic!("{argv:?} must fail") };
+                msg
+            }
+        };
+        assert!(err(vec![s("login"), s("nope")]).await.contains("no server named 'nope'"));
+        let msg = err(vec![s("login"), s("plain")]).await;
+        assert!(msg.contains("'plain' is not configured for OAuth") && msg.contains("oauth = true"), "{msg}");
+        assert!(err(vec![s("login"), s("local")]).await.contains("not configured for OAuth"));
+        let msg = err(vec![s("login"), s("typo"), s("--callback"), s("code=c&state=s")]).await;
+        assert!(msg.contains("invalid") && msg.contains("streemable_http"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn login_finishes_without_a_waiting_login_by_saying_so() {
+        let server = OAuthMcpServer::start().await;
+        let d = oauth_dispatcher(&server).await;
+        let caller = test_helpers::test_caller();
+
+        let KjResult::Err(msg) =
+            d.dispatch_mcp(&[s("login"), s("linear"), s("--callback"), s("code=c&state=s")], &caller).await
+        else {
+            panic!("no login is waiting");
+        };
+        assert!(msg.contains("no login is waiting for 'linear'"), "{msg}");
+    }
+
+    async fn oauth_dispatcher(server: &OAuthMcpServer) -> KjDispatcher {
+        test_dispatcher(&format!(
+            "[servers.linear]\ntransport = \"streamable_http\"\nurl = \"{}\"\noauth = true\n",
+            server.url
+        ))
+        .await
+    }
+
+    async fn run(d: &KjDispatcher, argv: &[&str]) -> String {
+        let argv: Vec<String> = argv.iter().map(|a| s(a)).collect();
+        match d.dispatch_mcp(&argv, &test_helpers::test_caller()).await {
+            KjResult::Ok { message, .. } => message,
+            other => panic!("kj mcp {argv:?}: {other:?}"),
+        }
+    }
+
+    /// begin -> paste the callback -> the server connects -> list shows it
+    /// signed in; logout stops it and list shows it signed out.
+    #[tokio::test]
+    async fn login_then_callback_connects_the_server_and_logout_stops_it() {
+        let server = OAuthMcpServer::start().await;
+        let d = oauth_dispatcher(&server).await;
+        let broker = d.kernel().broker();
+        let instance = external_instance_id("linear");
+
+        let listed = run(&d, &["list"]).await;
+        assert!(
+            listed.contains("linear — failed [StreamableHttp] [oauth: not signed in]"),
+            "{listed}"
+        );
+
+        let begun = run(&d, &["login", "linear"]).await;
+        let authorize = begun.lines().find(|l| l.starts_with("http")).expect("the authorize URL is printed");
+        assert!(authorize.contains("/authorize?") && authorize.contains("code_challenge="), "{begun}");
+        assert!(begun.contains("within 15 minutes") && begun.contains("kj mcp login 'linear' --callback '<address>'"), "{begun}");
+        assert!(!broker.list_instances().await.contains(&instance), "begin starts nothing");
+        let state = url::Url::parse(authorize)
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
+
+        let finished = run(
+            &d,
+            &["login", "linear", "--callback", &format!("http://127.0.0.1:1456/mcp/callback?code=CODE&state={state}")],
+        )
+        .await;
+        assert!(finished.contains("linear is signed in (") && finished.contains("the server is running"), "{finished}");
+        assert!(broker.list_instances().await.contains(&instance));
+
+        let listed = run(&d, &["list"]).await;
+        assert!(
+            listed.contains("linear — running [StreamableHttp] ready [oauth: signed in ("),
+            "{listed}"
+        );
+        assert!(!listed.contains("last failure"), "{listed}");
+
+        // A second login while it runs replaces the running server on the new grant.
+        let begun = run(&d, &["login", "linear"]).await;
+        let state = url::Url::parse(begun.lines().find(|l| l.starts_with("http")).unwrap())
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
+        let again = run(&d, &["login", "linear", "--callback", &format!("code=CODE&state={state}")]).await;
+        assert!(again.contains("the server is restarted"), "{again}");
+        assert!(broker.list_instances().await.contains(&instance));
+
+        let out = run(&d, &["logout", "linear"]).await;
+        assert_eq!(out, "linear is signed out and its server is stopped");
+        assert!(!broker.list_instances().await.contains(&instance), "the running server is unregistered");
+        let listed = run(&d, &["list"]).await;
+        assert!(listed.contains("[oauth: not signed in]"), "{listed}");
+        assert_eq!(run(&d, &["logout", "linear"]).await, "linear was not signed in");
+    }
+
+    /// A server that cannot connect after sign-in keeps the sign-in, and the
+    /// message says so and says why.
+    #[tokio::test]
+    async fn login_keeps_the_sign_in_when_the_server_will_not_connect() {
+        let server = OAuthMcpServer::start().await;
+        let d = oauth_dispatcher(&server).await;
+
+        let begun = run(&d, &["login", "linear"]).await;
+        let state = url::Url::parse(begun.lines().find(|l| l.starts_with("http")).unwrap())
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.into_owned())
+            .unwrap();
+        // The server turns every token away, so the connect after sign-in fails.
+        *server.state.reject_all.lock() = true;
+        let message = run(&d, &["login", "linear", "--callback", &format!("code=CODE&state={state}")]).await;
+        assert!(
+            message.contains("linear is signed in (") && message.contains("the sign-in is saved")
+                && message.contains("failed to start") && message.contains("no new login is needed"),
+            "{message}"
+        );
+        let listed = run(&d, &["list"]).await;
+        assert!(listed.contains("[oauth: signed in ("), "{listed}");
     }
 
     fn s(x: &str) -> String {

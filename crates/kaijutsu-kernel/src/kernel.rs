@@ -123,6 +123,8 @@ pub struct Kernel {
     endpoints: crate::llm::endpoint::Endpoints,
     /// Signed-in model credentials (`chatgpt` backends).
     credentials: Arc<crate::llm::chatgpt::credentials::Credentials>,
+    /// Signed-in MCP server grants (`oauth` servers in mcp.toml).
+    mcp_oauth: Arc<crate::mcp::McpOAuthRegistry>,
     /// Open in-app editor sessions. Sync mutex because `!Send` `EditorCore` cannot cross an await.
     editor_sessions: parking_lot::Mutex<crate::editor::SendSessions>,
     /// Board-backed editor sessions that commit to the board on `:w` instead of `file_cache`.
@@ -351,6 +353,7 @@ impl Kernel {
             council_sync: crate::council::sync::CouncilSync::default(),
             endpoints: crate::llm::endpoint::Endpoints::default(),
             credentials: Arc::new(crate::llm::chatgpt::credentials::Credentials::at(data_dir.join("credentials"))),
+            mcp_oauth: Arc::new(crate::mcp::McpOAuthRegistry::at(data_dir.join("credentials").join("mcp"))),
             editor_sessions: parking_lot::Mutex::new(crate::editor::SendSessions({
                 let mut sessions = crate::editor::EditorSessions::new();
                 sessions.set_register_loader(Self::register_loader(db.clone()));
@@ -1189,6 +1192,10 @@ impl Kernel {
 
     pub fn credentials(&self) -> &Arc<crate::llm::chatgpt::credentials::Credentials> {
         &self.credentials
+    }
+
+    pub fn mcp_oauth(&self) -> &Arc<crate::mcp::McpOAuthRegistry> {
+        &self.mcp_oauth
     }
 
     pub(crate) fn council_sync(&self) -> &crate::council::sync::CouncilSync {

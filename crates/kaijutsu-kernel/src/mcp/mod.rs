@@ -16,6 +16,8 @@ pub mod hook_persist;
 pub mod hook_table;
 pub mod hooks_builtin;
 pub mod loaded;
+pub mod oauth;
+pub mod oauth_store;
 pub mod policy;
 pub mod schema;
 pub mod server_like;
@@ -29,6 +31,7 @@ pub use coalescer::{CoalescePolicy, NotificationCoalescer};
 pub use external_registry::{
     ExternalMcpReconcileReport, external_instance_id, reconcile_external_mcp_servers,
 };
+pub use oauth::{McpOAuthConfig, McpOAuthRegistry, McpOAuthStatus};
 pub use toml::{McpConfigLoad, load_mcp_config_toml};
 pub use context::{CallContext, TraceContext};
 pub use context_servers::{

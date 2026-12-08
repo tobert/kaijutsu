@@ -408,6 +408,7 @@ async fn connect(
         socket: None,
         headers: HashMap::new(),
         call_timeout: None,
+        oauth: None,
     };
     ExternalMcpServer::connect(
         config,

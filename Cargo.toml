@@ -197,8 +197,11 @@ rusqlite = { version = "0.43", features = ["bundled", "hooks"] }
 toml = "1.2"
 
 # MCP (Model Context Protocol)
-rmcp = { version = "3.11", features = ["client", "elicitation", "transport-child-process", "transport-streamable-http-client-reqwest", "transport-streamable-http-client-unix-socket"] }
+rmcp = { version = "3.11", features = ["auth", "client", "elicitation", "transport-child-process", "transport-streamable-http-client-reqwest", "transport-streamable-http-client-unix-socket"] }
 http = "1"
+# Direct dep only for the `TokenResponse` trait methods on rmcp's
+# `OAuthTokenResponse` (already in the tree through rmcp/auth).
+oauth2 = { version = "5", default-features = false }
 # The SSE event type rmcp's StreamableHttpClient trait names but does not re-export.
 sse-stream = "0.2"
 

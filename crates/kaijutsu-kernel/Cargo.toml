@@ -146,6 +146,8 @@ rmcp = { workspace = true, features = ["server", "macros", "transport-io"] }
 http = { workspace = true }
 # `Sse`, for wrapping rmcp's HTTP client (mcp/servers/http_origin.rs).
 sse-stream = { workspace = true }
+# `TokenResponse` trait methods on rmcp's `OAuthTokenResponse` (mcp/oauth.rs).
+oauth2 = { workspace = true }
 
 # JSON schema derivation for tool Params structs (Phase 1 tool redesign)
 schemars = { version = "1.0", features = ["chrono04"] }
