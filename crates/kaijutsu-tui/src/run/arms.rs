@@ -34,6 +34,7 @@ use super::surfaces::observe_editor_event;
 use super::terminal::TermLock;
 
 /// One terminal event: a key, a paste, a resize or a focus change.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn on_input(
     bridge: &KernelBridge,
     app: &mut App,

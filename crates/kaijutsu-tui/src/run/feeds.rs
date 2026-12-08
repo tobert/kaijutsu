@@ -292,11 +292,11 @@ pub(super) fn note_hydrate_failure(app: &mut App, context_id: ContextId, error: 
         app.note(format!("cannot watch {}: {error}", app.label_for(context_id)));
         changed = true;
     }
-    if app.track_infos.iter().any(|t| t.score_context_id == context_id) {
-        if let Some(stage) = app.overlay.stage_mut() {
-            stage.hydrate_failed(context_id, error.to_string());
-            changed = true;
-        }
+    if app.track_infos.iter().any(|t| t.score_context_id == context_id)
+        && let Some(stage) = app.overlay.stage_mut()
+    {
+        stage.hydrate_failed(context_id, error.to_string());
+        changed = true;
     }
     changed
 }
@@ -340,17 +340,17 @@ pub(super) fn apply_feed(
     event: FeedEvent,
     feeds: &mut Feeds,
 ) {
-    if apply_delivery(app, feeds, context_id, event) == Rehydrate::Needed {
-        if let Some(view) = app.views.get_mut(&context_id) {
-            view.mirror.begin_rehydrate();
-            // A round already in flight read its snapshot before this
-            // request; `start_rehydrate` would drop the request, so remember
-            // it for when that round lands.
-            if feeds.hydrating.contains(&context_id) {
-                feeds.stale.insert(context_id);
-            }
-            start_rehydrate(bridge, context_id, feeds);
+    if apply_delivery(app, feeds, context_id, event) == Rehydrate::Needed
+        && let Some(view) = app.views.get_mut(&context_id)
+    {
+        view.mirror.begin_rehydrate();
+        // A round already in flight read its snapshot before this
+        // request; `start_rehydrate` would drop the request, so remember
+        // it for when that round lands.
+        if feeds.hydrating.contains(&context_id) {
+            feeds.stale.insert(context_id);
         }
+        start_rehydrate(bridge, context_id, feeds);
     }
 }
 

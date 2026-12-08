@@ -271,11 +271,12 @@ fn clear_draft(app: &mut App, ctx: ContextId) {
 /// rewrite the bar to the selected candidate. Purely local — the bar is not
 /// a kernel-mirrored block, unlike the compose draft, so no RPC is needed.
 pub(super) fn apply_kj_completion(app: &mut App) {
-    if let Some(mut prev) = app.completion.take() {
-        if app.compose.command_line().is_some() && !prev.candidates.is_empty() {
-            prev.cycle();
-            app.completion = Some(prev);
-        }
+    if let Some(mut prev) = app.completion.take()
+        && app.compose.command_line().is_some()
+        && !prev.candidates.is_empty()
+    {
+        prev.cycle();
+        app.completion = Some(prev);
     }
     if app.completion.is_none() {
         let Some(typed) = app.compose.kj_typed() else {

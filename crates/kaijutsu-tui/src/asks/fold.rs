@@ -260,7 +260,7 @@ pub fn land_ledger(app: &mut App, reads: Result<LedgerReads, CallError>, now_ms:
     if let Some(card) = app.ask_card.take() {
         app.asks_set_aside.insert(card.request_id);
     }
-    app.overlay = crate::app::Overlay::Ledger(LedgerViewState { rows, filter: String::new(), selected: 0, filtering: false, detail: None });
+    app.overlay = crate::app::Overlay::Ledger(Box::new(LedgerViewState { rows, filter: String::new(), selected: 0, filtering: false, detail: None }));
 }
 
 /// One ask's record as the ledger view's PENDING row, its age taken at

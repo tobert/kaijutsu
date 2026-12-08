@@ -1014,7 +1014,7 @@ mod tests {
         assert!(pane.contains("block #1"), "the roll is headed by the score block: {pane}");
         assert!(pane.contains("notes"), "{pane}");
         assert!(text_of(&first.roster).contains("jam"));
-        assert!(text_of(&[first.transport.clone()]).contains("120 BPM"));
+        assert!(text_of(std::slice::from_ref(&first.transport)).contains("120 BPM"));
 
         prepare_stage(&mut app, 100, 30, false);
         prepare_stage(&mut app, 100, 30, false);

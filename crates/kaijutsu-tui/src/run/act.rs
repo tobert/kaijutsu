@@ -904,7 +904,7 @@ mod tests {
             app.open_picker(0);
             std::mem::take(&mut app.overlay)
         };
-        let ledger = || Overlay::Ledger(Default::default());
+        let ledger = || Overlay::Ledger(Box::default());
         let boards = || Overlay::Boards(BoardsModel::new());
         let stage = || Overlay::Stage(crate::stage::StageModel::new());
 

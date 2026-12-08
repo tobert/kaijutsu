@@ -92,6 +92,11 @@ impl DiffScreen {
         self.lines.len()
     }
 
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
     /// The body height of the last frame drawn.
     pub fn body_h(&self) -> usize {
         self.body_h
