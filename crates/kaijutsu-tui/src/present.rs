@@ -513,24 +513,23 @@ fn parse_hex_color(s: &str, blend_bg: Option<Color>) -> Option<Color> {
 /// What a block needs from outside itself to render.
 #[derive(Debug, Clone)]
 pub struct BlockView<'a> {
-    /// Who is speaking, for the role divider — a principal's display name,
-    /// the model, or the tool. Resolved by the caller, which is the only
-    /// side that knows the identity and the performer.
+    /// Who is speaking, for the role divider's left side — a principal's
+    /// display name, the performer (for a model reply), or the tool. Resolved
+    /// by the caller, which is the only side that knows identity and performer.
     pub speaker: &'a str,
-    /// The context's performer, for the role divider (`-` for none).
+    /// The context's performer, for the role divider (`-` for none, omitted
+    /// when it matches `speaker` or is empty).
     pub performer: &'a str,
-    /// The block's wallclock, already formatted (`14:02:11`). The clock
-    /// lives at the edge so this module stays pure.
+    /// Right-hand divider metadata: model name, optional judge/council summary,
+    /// and formatted wallclock (`14:02:11`). The clock lives at the edge so
+    /// this module stays pure.
     pub stamp: &'a str,
     /// Draw the role divider above this block. A caller suppresses it when
     /// the previous printed block had the same speaker.
     pub show_divider: bool,
-    /// For a `ToolCall`: the tool's name and, when the input amounts to one
-    /// string, that string — the pair header's `· shell ─ kj ledger list`
-    /// ([`crate::inflight::one_line_arg`]). `tool: None` for every other
-    /// block.
+    /// For a `ToolCall`: the tool's name (`─ senpai · shell`); `None` for every
+    /// other block. Commands render in the block body below the divider.
     pub tool: Option<&'a str>,
-    pub arg: Option<String>,
     /// The block's parent and grandparent, when the context holds them —
     /// what an `Error` block's provenance line names (`tool error ← shell
     /// (#12)`). Resolved by the caller from the context mirror; empty when
@@ -564,46 +563,36 @@ pub fn block_version(block: &BlockSnapshot, collapsed: bool) -> u64 {
     v
 }
 
-/// The role divider text: `─ claude · coder ────────────────── 14:02:11`, or
-/// for a tool call the pair header `─ claude · shell ─ kj ledger list ─── 14:02:11`
-/// — who called, the tool, and the one-line argument when the input is one.
-/// Also whether the header carried the whole argument: `false` when the
-/// argument was clipped to fit or the block has none — the call body then
-/// prints, so nothing is lost to the header.
-pub fn divider_text(view: &BlockView<'_>, width: u16) -> (String, bool) {
+/// The role divider text: `─ amy · senpai ────────────────────── 14:02:11`,
+/// `─ senpai ────────────────────────────────── gemini-4-neon · 14:02:11`, or
+/// for a tool call `─ senpai · shell ─── gemini-4-neon · jev-1.13 ✓ · 14:02:11`.
+/// Tool arguments render in the block body below rather than in the rule.
+pub fn divider_text(view: &BlockView<'_>, width: u16) -> String {
     divider_text_with_rule(view, width, '─')
 }
 
-fn divider_text_with_rule(view: &BlockView<'_>, width: u16, rule_ch: char) -> (String, bool) {
+fn divider_text_with_rule(view: &BlockView<'_>, width: u16, rule_ch: char) -> String {
     let width = usize::from(width.max(1));
     let tail = format!(" {}", view.stamp);
     let tail_w = display_width(&tail);
-    let (head, whole) = match (view.tool, view.arg.as_deref()) {
-        (Some(tool), Some(arg)) => {
-            let lead = format!("{rule_ch} {} · {} {rule_ch} ", view.speaker, tool);
-            // Leave a rule of at least two cells before the stamp.
-            let room = width.saturating_sub(display_width(&lead) + tail_w + 3);
-            if display_width(arg) <= room {
-                (format!("{lead}{arg} "), true)
-            } else {
-                let clipped: String = arg.chars().take(room.saturating_sub(1)).collect();
-                (format!("{lead}{clipped}… "), false)
-            }
+    let head = match view.tool {
+        Some(tool) => format!("{rule_ch} {} · {} ", view.speaker, tool),
+        None if view.performer.is_empty() || view.speaker == view.performer => {
+            format!("{rule_ch} {} ", view.speaker)
         }
-        (Some(tool), None) => (format!("{rule_ch} {} · {} ", view.speaker, tool), false),
-        (None, _) => (format!("{rule_ch} {} · {} ", view.speaker, view.performer), false),
+        None => format!("{rule_ch} {} · {} ", view.speaker, view.performer),
     };
     let head_w = display_width(&head);
     let rule = width.saturating_sub(head_w + tail_w);
     if rule == 0 {
         // Too narrow for the stamp — the identity is what must survive.
-        (ellipsize(&head, width), false)
+        ellipsize(&head, width)
     } else {
         let mut fill = String::with_capacity(rule * rule_ch.len_utf8());
         for _ in 0..rule {
             fill.push(rule_ch);
         }
-        (format!("{head}{fill}{tail}"), whole)
+        format!("{head}{fill}{tail}")
     }
 }
 
@@ -643,17 +632,8 @@ pub fn render_block(
     let mut lines = Vec::new();
     if view.show_divider {
         let rule_ch = if block.kind == BlockKind::Trace { '┄' } else { '─' };
-        let (header, whole_arg) = divider_text_with_rule(view, width, rule_ch);
+        let header = divider_text_with_rule(view, width, rule_ch);
         lines.push(Line::from(Span::styled(header, palette.divider())));
-        // A call whose whole one-line argument sits in its header has
-        // nothing left to say: the body would repeat the header as JSON. A
-        // heredoc's lines still print whole.
-        if block.kind == BlockKind::ToolCall
-            && whole_arg
-            && crate::inflight::single_arg(&block.content).is_some_and(|raw| !raw.contains('\n'))
-        {
-            return lines;
-        }
     }
 
     if view.collapsed {
@@ -1053,7 +1033,7 @@ struct Entry {
 /// one key.
 ///
 /// The block's own version is not enough: the divider carries the speaker,
-/// the context's performer, the stamp and a tool call's argument, an `Error` block's
+/// the context's performer, the stamp and a tool call's name, an `Error` block's
 /// provenance line reads the lineage, and a result's body reads `output`,
 /// `stderr` and `style_spans`. A performer rename or a rehydrate moves those with
 /// the block's own fields untouched, and a key that missed them would serve
@@ -1076,7 +1056,6 @@ fn render_key(block: &BlockSnapshot, view: &BlockView<'_>) -> u64 {
     view.stamp.hash(&mut hasher);
     view.show_divider.hash(&mut hasher);
     view.tool.hash(&mut hasher);
-    view.arg.hash(&mut hasher);
     view.local_ctx.hash(&mut hasher);
     for parent in &view.lineage {
         parent.id.hash(&mut hasher);
@@ -1385,7 +1364,6 @@ mod tests {
             stamp: "14:02:11",
             show_divider: false,
             tool: None,
-            arg: None,
             lineage: Vec::new(),
             collapsed: false,
             local_ctx: None,
@@ -1438,47 +1416,44 @@ mod tests {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
-    /// The pair header: caller, tool, the one-line argument, the stamp at
-    /// the edge. A call whose whole argument fits prints no body; one that
-    /// is clipped, or has more shape than one string, prints it whole.
+    /// Tool calls keep the divider clean (`─ senpai · shell ─── model · stamp`)
+    /// and render their command/arguments in the body below.
     #[test]
-    fn a_tool_call_prints_as_one_header_when_its_argument_fits() {
+    fn a_tool_call_keeps_its_command_below_the_divider() {
         let palette = Palette::builtin();
         let ctx = ContextId::new();
-        let call = |input: &str| {
+        let call = |tool: &str, input: &str| {
             BlockSnapshotBuilder::new(BlockId::new(ctx, PrincipalId::new(), 4), BlockKind::ToolCall)
                 .role(Role::Model)
                 .status(Status::Done)
-                .tool_name("shell")
+                .tool_name(tool)
                 .tool_input(input)
                 .content(input)
                 .build()
         };
-        let one = call(r#"{"command":"kj ledger list"}"#);
+        let one = call("shell", r#"{"command":"kj ledger list"}"#);
         let hdr = BlockView {
-            speaker: "deepseek-v4-flash",
+            speaker: "senpai",
+            performer: "senpai",
             tool: Some("shell"),
-            arg: Some("kj ledger list".to_string()),
+            stamp: "deepseek-v4-flash · jev-1.13 ✓ · 14:02:11",
             show_divider: true,
             ..view()
         };
         let lines = render_block(&one, &hdr, 80, &palette);
-        assert_eq!(lines.len(), 1, "the header is the whole call: {:?}", lines.iter().map(line_text).collect::<Vec<_>>());
-        let text = line_text(&lines[0]);
-        assert!(text.starts_with("─ deepseek-v4-flash · shell ─ kj ledger list ─"), "got {text:?}");
-        assert!(text.ends_with(" 14:02:11"), "got {text:?}");
-        assert_eq!(text.chars().count(), 80);
+        assert_eq!(lines.len(), 2, "header + command body: {:?}", lines.iter().map(line_text).collect::<Vec<_>>());
+        let header = line_text(&lines[0]);
+        assert!(header.starts_with("─ senpai · shell ─"), "got {header:?}");
+        assert!(!header.contains("kj ledger list"), "command stays out of divider: {header:?}");
+        assert!(header.ends_with(" deepseek-v4-flash · jev-1.13 ✓ · 14:02:11"), "got {header:?}");
+        assert_eq!(header.chars().count(), 80);
+        assert_eq!(line_text(&lines[1]), "shell: kj ledger list");
 
-        // Too narrow: the argument clips and the body prints whole.
-        let lines = render_block(&one, &hdr, 44, &palette);
-        assert!(lines.len() > 1, "a clipped argument keeps the body");
-        assert!(line_text(&lines[0]).contains('…'), "got {:?}", line_text(&lines[0]));
-
-        // Two members: no argument in the header, the body prints.
-        let two = call(r#"{"path":"a.rs","range":"1:4"}"#);
-        let hdr = BlockView { tool: Some("read"), arg: None, show_divider: true, ..view() };
+        // Multi-arg calls follow the same shape.
+        let two = call("read", r#"{"path":"a.rs","range":"1:4"}"#);
+        let hdr = BlockView { speaker: "senpai", performer: "senpai", tool: Some("read"), show_divider: true, ..view() };
         let lines = render_block(&two, &hdr, 80, &palette);
-        assert!(line_text(&lines[0]).starts_with("─ claude · read ─"), "got {:?}", line_text(&lines[0]));
+        assert!(line_text(&lines[0]).starts_with("─ senpai · read ─"), "got {:?}", line_text(&lines[0]));
         assert!(lines.len() > 1);
     }
 
@@ -1556,15 +1531,28 @@ mod tests {
 
     #[test]
     fn the_divider_names_speaker_performer_and_wallclock() {
-        let (text, _) = divider_text(&view(), 60);
+        let text = divider_text(&view(), 60);
         assert_eq!(text.chars().count(), 60, "the rule fills the width");
         assert!(text.starts_with("─ claude · coder ─"), "got {text:?}");
         assert!(text.ends_with(" 14:02:11"), "got {text:?}");
+
+        // When speaker matches performer (model replies), don't duplicate it.
+        let model_view = BlockView {
+            speaker: "senpai",
+            performer: "senpai",
+            stamp: "gemini-4-neon · 14:02:11",
+            ..view()
+        };
+        let model_text = divider_text(&model_view, 60);
+        assert_eq!(model_text.chars().count(), 60);
+        assert!(model_text.starts_with("─ senpai ─"), "got {model_text:?}");
+        assert!(!model_text.contains("senpai · senpai"), "got {model_text:?}");
+        assert!(model_text.ends_with(" gemini-4-neon · 14:02:11"), "got {model_text:?}");
     }
 
     #[test]
     fn a_narrow_divider_keeps_the_identity_over_the_stamp() {
-        let (text, _) = divider_text(&view(), 12);
+        let text = divider_text(&view(), 12);
         assert!(text.contains("claude"), "got {text:?}");
         assert!(!text.contains("14:02:11"), "got {text:?}");
     }

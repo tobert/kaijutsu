@@ -129,6 +129,9 @@ pub fn animating(entries: &[Entry]) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct StripHud<'a> {
     pub hud: Option<&'a kaijutsu_types::ContextHud>,
+    /// Chat model leaf for the current context (e.g. `gemini-4-neon`), shown on
+    /// the right side of the separator strip immediately left of the gate judge.
+    pub chat_model: Option<&'a str>,
     /// Streaming phase observed on the open block in `ContextMirror`
     /// (`"thinking"` or `"writing"`), ahead of the next `listContexts` poll.
     pub open_phase: Option<&'a str>,
@@ -154,8 +157,8 @@ pub fn strip_line(
 ///   chips (or live streaming/council phase + token rate + entropy sparkline),
 ///   and background shell job chips.
 /// - Right side of the `─` rule: bump streak, residual control count, `--decide`
-///   program, active gate judge, and operational weather glyphs + council timing
-///   when width allows. Always exactly `width` display cells.
+///   program, chat model name, active gate judge, and operational weather glyphs
+///   + council timing when width allows. Always exactly `width` display cells.
 pub fn strip_line_with_hud(
     entries: &[Entry],
     width: u16,
@@ -309,6 +312,9 @@ pub fn strip_line_with_hud(
     // position `(order, priority, text, style)` so low-priority items drop first
     // on narrow terminals while survivors stay in reading order.
     let mut right_candidates: Vec<(u8, u8, String, Style)> = Vec::new();
+    if let Some(model) = strip_hud.chat_model.filter(|m| !m.is_empty()) {
+        right_candidates.push((3, 3, model.to_string(), palette.divider()));
+    }
     if let Some(h) = hud {
         if h.bump_streak > 0 {
             let count = if h.bump_limit > 0 {
@@ -327,12 +333,12 @@ pub fn strip_line_with_hud(
             right_candidates.push((1, 2, format!("⌖ ctl×{}", h.control_count), palette.divider()));
         }
         if let Some(prog) = h.decide_program.as_deref() {
-            right_candidates.push((2, 3, format!("decide:{prog}"), palette.divider()));
+            right_candidates.push((2, 5, format!("decide:{prog}"), palette.divider()));
         }
         if h.judging_tool.is_none()
             && let Some(gate) = h.gate_label.as_deref()
         {
-            right_candidates.push((3, 4, format!("⚖ {gate}"), palette.divider()));
+            right_candidates.push((4, 4, format!("⚖ {gate}"), palette.divider()));
         }
         let mut council_tail: Vec<String> = Vec::new();
         if let Some(vibe) = h.vibe.as_deref() {
@@ -358,7 +364,7 @@ pub fn strip_line_with_hud(
                 (true, n) if n > 1 => format!("{} {}", council_tail[0], council_tail[1..].join(" · ")),
                 _ => council_tail.join(" · "),
             };
-            right_candidates.push((4, 1, joined, palette.status()));
+            right_candidates.push((5, 1, joined, palette.status()));
         }
     }
 
@@ -426,25 +432,6 @@ fn tool_label(block: &BlockSnapshot) -> String {
             BlockKind::ToolCall => "call".to_string(),
             _ => "result".to_string(),
         },
-    }
-}
-
-/// Fold single-member string JSON objects or bare strings to one line for
-/// tool pair headers; returns `None` for multi-field inputs.
-pub fn one_line_arg(input: &str) -> Option<String> {
-    let text = single_arg(input)?;
-    let folded: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!folded.is_empty()).then_some(folded)
-}
-
-/// [`one_line_arg`]'s source string, unfolded — a caller that must know
-/// whether the argument spans lines (a heredoc) reads this.
-pub fn single_arg(input: &str) -> Option<String> {
-    let value = serde_json::from_str::<serde_json::Value>(input).ok()?;
-    match value {
-        serde_json::Value::String(s) => Some(s),
-        serde_json::Value::Object(map) if map.len() == 1 => map.into_iter().next()?.1.as_str().map(str::to_string),
-        _ => None,
     }
 }
 
@@ -714,21 +701,29 @@ mod tests {
         };
         let strip_hud = StripHud {
             hud: Some(&hud),
+            chat_model: Some("gemini-4-neon"),
             open_phase: None,
             bg_running: 1,
             bg_oldest_age: Some(Duration::from_secs(12)),
             bg_failed_code: None,
             now_millis: 50_000,
         };
-        let wide = text(&strip_line_with_hud(&[], 130, &Palette::builtin(), 0, false, &strip_hud));
-        assert_eq!(UnicodeWidthStr::width(wide.as_str()), 130);
+        let wide = text(&strip_line_with_hud(&[], 150, &Palette::builtin(), 0, false, &strip_hud));
+        assert_eq!(UnicodeWidthStr::width(wide.as_str()), 150);
         assert!(wide.contains("⛔ HELD · refusal"), "{wide:?}");
         assert!(wide.contains("⚙ 1 bg · 12s"), "{wide:?}");
         assert!(wide.contains("bump 1/3 (network)"), "{wide:?}");
         assert!(wide.contains("⌖ ctl×2"), "{wide:?}");
-        assert!(wide.contains("decide:haiku"), "{wide:?}");
-        assert!(wide.contains("⚖ jev-1.13"), "{wide:?}");
-        assert!(wide.contains("🌊🔍 58t/s · ttft 140ms · H ▂▃▅▂"), "{wide:?}");
+        assert!(wide.contains("decide:haiku · gemini-4-neon · ⚖ jev-1.13 · 🌊🔍 58t/s · ttft 140ms · H ▂▃▅▂"), "{wide:?}");
+
+        // Chat model renders on the right even without a gate judge or council HUD.
+        let model_only = StripHud {
+            chat_model: Some("gemini-4-neon"),
+            ..Default::default()
+        };
+        let idle = text(&strip_line_with_hud(&[], 60, &Palette::builtin(), 0, false, &model_only));
+        assert_eq!(UnicodeWidthStr::width(idle.as_str()), 60);
+        assert!(idle.ends_with(" gemini-4-neon ─"), "{idle:?}");
 
         // Narrow widths drop lower-priority right items while keeping exact column count.
         for width in [16u16, 42, 68, 96] {
