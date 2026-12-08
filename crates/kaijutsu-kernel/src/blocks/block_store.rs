@@ -189,10 +189,10 @@ impl BlockDocument {
             return;
         };
         for id in &ids[pos + 1..] {
-            if let Some(snapshot) = self.get_block_snapshot(id) {
-                if !f(&snapshot) {
-                    return;
-                }
+            if let Some(snapshot) = self.get_block_snapshot(id)
+                && !f(&snapshot)
+            {
+                return;
             }
         }
     }

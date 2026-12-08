@@ -1123,7 +1123,7 @@ impl KjDispatcher {
                 )
             }))
             .collect();
-        learned.sort_by(|a, b| b.3.cmp(&a.3));
+        learned.sort_by_key(|r| std::cmp::Reverse(r.3));
         learned.truncate(limit as usize);
         let data = serde_json::Value::Array(
             learned.iter().map(|r| serde_json::json!(r.4.clone())).collect(),
@@ -1786,14 +1786,13 @@ fn decide_ask_with_reason(
     };
     if let Ok(ref answered) = result
         && answered.summary.origin == AskOrigin::Board
+        && let Err(e) = crate::kj::board::settle_board_post_answer(kernel, request_id, allow)
     {
-        if let Err(e) = crate::kj::board::settle_board_post_answer(kernel, request_id, allow) {
-            crate::kj::gate::announce_ledger_change(db_handle, kernel.ledger_flows());
-            return Err(failure(
-                AskAnswerFailureKind::Refused,
-                format!("ask {request_id} was decided, but settling the held board post failed: {e}"),
-            ));
-        }
+        crate::kj::gate::announce_ledger_change(db_handle, kernel.ledger_flows());
+        return Err(failure(
+            AskAnswerFailureKind::Refused,
+            format!("ask {request_id} was decided, but settling the held board post failed: {e}"),
+        ));
     }
     crate::kj::gate::announce_ledger_change(db_handle, kernel.ledger_flows());
     result
@@ -2118,9 +2117,6 @@ fn learn_family_for_ask(
     tx.commit().map_err(|e| e.to_string())?;
     Ok(keys)
 }
-
-/// A key or label on one listing line.
-
 /// The `gate.toml` sections a context `performer` plays reads, earliest
 /// first, each later one reading over the ones before it; a section the
 /// file does not have is marked.

@@ -227,8 +227,7 @@ impl ReplSession {
 
         let cancel = CancellationToken::new();
         *self.active_cancel.lock() = Some(cancel.clone());
-        let mut opts = ExecuteOptions::default();
-        opts.cancel_token = Some(cancel);
+        let opts = ExecuteOptions { cancel_token: Some(cancel), ..Default::default() };
 
         let started = Instant::now();
         let outcome = self.kaish.execute_with_options(code, opts).await;

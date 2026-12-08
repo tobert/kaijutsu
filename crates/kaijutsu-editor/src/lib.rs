@@ -1558,12 +1558,9 @@ fn named_key(token: &str) -> Option<TerminalKey> {
         "del" | "delete" => (KeyCode::Delete, KeyModifiers::NONE),
         other => {
             // <C-x> control chord.
-            if let Some(rest) = other.strip_prefix("c-") {
-                let ch = rest.chars().next()?;
-                (KeyCode::Char(ch), KeyModifiers::CONTROL)
-            } else {
-                return None;
-            }
+            let rest = other.strip_prefix("c-")?;
+            let ch = rest.chars().next()?;
+            (KeyCode::Char(ch), KeyModifiers::CONTROL)
         }
     };
     Some(TerminalKey::from(KeyEvent::new(code, mods)))

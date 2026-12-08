@@ -146,10 +146,10 @@ pub async fn check_shell_cwd(
 }
 
 pub(crate) fn validate_cwd(cwd: Option<&std::path::Path>) -> Result<(), String> {
-    if let Some(path) = cwd {
-        if !path.is_absolute() {
-            return Err(format!("cwd '{}' must be absolute; set a valid cwd before executing", path.display()));
-        }
+    if let Some(path) = cwd
+        && !path.is_absolute()
+    {
+        return Err(format!("cwd '{}' must be absolute; set a valid cwd before executing", path.display()));
     }
     Ok(())
 }

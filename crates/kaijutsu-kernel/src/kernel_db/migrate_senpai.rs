@@ -259,7 +259,7 @@ impl KernelDb {
             )));
         }
 
-        let now = now_millis() as i64;
+        let now = now_millis();
         for (context, senpai) in &assigned {
             tx.execute(
                 "UPDATE contexts SET senpai_ctx = ?1 WHERE context_id = ?2",

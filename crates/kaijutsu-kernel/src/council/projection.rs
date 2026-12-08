@@ -104,7 +104,7 @@ fn project_framed(system: String, thinks: bool, drift: bool, blocks: &[BlockSnap
     // Finished thinking waiting for the model reply it belongs to.
     let mut thinking: Vec<&str> = Vec::new();
     let push = |turns: &mut Vec<Message>, role, content: String, reasoning| {
-        let snap = turns.len() % SNAP_EVERY == 0;
+        let snap = turns.len().is_multiple_of(SNAP_EVERY);
         turns.push(Message { role, content: Some(content.into()), reasoning, tool_calls: Vec::new(), tool_call_id: None, is_error: false, snap, open: false });
     };
     for b in blocks {

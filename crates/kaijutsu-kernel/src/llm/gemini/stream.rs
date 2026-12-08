@@ -135,6 +135,7 @@ impl StateMachine {
         out.push(StreamEvent::Error(error));
     }
 
+    #[allow(clippy::result_large_err)] // StreamError is the shared LLM stream error type
     fn tool_type(part: &Value) -> Result<&'static str, StreamError> {
         let tool_type = part.get("toolType").and_then(Value::as_str).unwrap_or("");
         hosted_name(tool_type).ok_or_else(|| {
@@ -144,6 +145,7 @@ impl StateMachine {
 
     /// A `toolCall` part: a hosted call, its queries kept for the result and
     /// counted for billing (one search per query).
+    #[allow(clippy::result_large_err)] // StreamError is the shared LLM stream error type
     fn hosted_call(&mut self, call: &Value, signature: Option<&str>, out: &mut Vec<StreamEvent>) -> Result<(), StreamError> {
         let name = Self::tool_type(call)?;
         self.close_open(out);
@@ -165,6 +167,7 @@ impl StateMachine {
 
     /// A `toolResponse` part: the result of the call with its id, summarized
     /// by the queries it ran; the sources arrive later as grounding.
+    #[allow(clippy::result_large_err)] // StreamError is the shared LLM stream error type
     fn hosted_response(&mut self, response: &Value, signature: Option<&str>, out: &mut Vec<StreamEvent>) -> Result<(), StreamError> {
         let name = Self::tool_type(response)?;
         self.close_open(out);

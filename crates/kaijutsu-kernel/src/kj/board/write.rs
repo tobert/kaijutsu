@@ -3,6 +3,7 @@
 use super::*;
 
 impl KjDispatcher {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn board_add_note(&self, track: Option<&str>, performer: Option<&str>, at: Option<i64>, phrase_start: Option<i64>, score: Option<&str>, vi: bool, text: &str, caller: &KjCaller) -> KjResult {
         let (track, owner) = match self.notes_identity(track, performer, caller) {
             Ok(v) => v,
@@ -38,8 +39,10 @@ impl KjDispatcher {
                 Err(e) => return KjResult::Err(format!("kj board add-note: {e}")),
             }
         };
-        if !board_exists {
-            if let KjResult::Err(e) = self.board_create("music-notes", Some(&owner.name), "open", "Track notes", caller) { return KjResult::Err(e); }
+        if !board_exists
+            && let KjResult::Err(e) = self.board_create("music-notes", Some(&owner.name), "open", "Track notes", caller)
+        {
+            return KjResult::Err(e);
         }
         match topic {
             Some(topic) => self.board_reply(&topic.document_id.to_hex(), None, &body, caller).await,

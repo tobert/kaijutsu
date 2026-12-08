@@ -1443,7 +1443,7 @@ fn merge_turn_ranges(ranges: &mut Vec<Range<usize>>, first: usize, second: usize
     }
     let start = ranges[start_group].start;
     let end = ranges[end_group].end;
-    ranges.splice(start_group..=end_group, [start..end]);
+    ranges.splice(start_group..=end_group, std::iter::once(start..end));
 }
 
 fn eligible_turn_groups(blocks: &[BlockSnapshot]) -> Vec<Vec<&BlockSnapshot>> {

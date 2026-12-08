@@ -302,6 +302,7 @@ fn marker(media_type: &str, base64: &str) -> String {
 ///
 /// Returns the writer task when one was spawned (tests await it); the request
 /// path ignores it.
+#[allow(clippy::too_many_arguments)]
 pub fn record<B: Serialize>(
     trace: Option<&RequestTrace>,
     provider: &str,
@@ -319,6 +320,7 @@ pub fn record<B: Serialize>(
 /// the body in the background for one decision request. `decision` is a 1-based
 /// sequence number so multiple decisions in the same `(step, attempt)`
 /// millisecond write to non-colliding files.
+#[allow(clippy::too_many_arguments)]
 pub fn record_decision<B: Serialize>(
     trace: Option<&RequestTrace>,
     decision: u64,

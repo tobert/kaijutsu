@@ -479,10 +479,11 @@ impl Stream {
         }
         // Only a `[DONE]` the state machine did not turn into an error
         // completes the answer.
-        if completes && !self.state.failed() {
-            if let Some(slot) = &self.slot {
-                slot.completed();
-            }
+        if completes
+            && !self.state.failed()
+            && let Some(slot) = &self.slot
+        {
+            slot.completed();
         }
         // An error that means "too much load" cools the endpoint as the same
         // answer on the HTTP status would.

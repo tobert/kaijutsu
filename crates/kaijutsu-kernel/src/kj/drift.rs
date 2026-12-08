@@ -271,6 +271,7 @@ impl KjDispatcher {
     /// cancellation is reported as an outcome. Neither fails the delivery:
     /// the block is already durable, and refusing to acknowledge a
     /// delivered block would be the worse lie.
+    #[allow(clippy::too_many_arguments)]
     async fn deliver_drift(
         &self,
         source_ctx: ContextId,
@@ -406,10 +407,10 @@ impl KjDispatcher {
         }
         let performer = db.context_character(target_ctx)
             .map_err(|e| format!("could not read the console's character: {e}"))?
-            .ok_or_else(|| format!(
+            .ok_or_else(|| {
                 "The console has no performer, so nobody answers for it and a drift into it has no reviewer; \
-                 `kj context create '<character>' --name console` and `kj character set '<person>' --console console` make one"
-            ))?
+                 `kj context create '<character>' --name console` and `kj character set '<person>' --console console` make one".to_string()
+            })?
             .principal_id;
         let reviewer = db.route_review(crate::kernel_db::ReviewQuery::ask(target_ctx, performer))
             .map_err(|e| match e {
@@ -1069,7 +1070,7 @@ impl KjDispatcher {
                     item.target_ctx.short(),
                     item.retry_count,
                     item.drift_kind,
-                    &item.content,
+                    item.content,
                 );
                 // A dead letter keeps its original sender. `lost+found` exists
                 // to answer "whose message died?", which the flusher's identity

@@ -1475,15 +1475,15 @@ impl KjDispatcher {
                 content: text,
                 expected,
             } => {
-                if let Some(ref want) = expected {
-                    if let Err(e) = crate::block_tools::translate::validate_expected_text(
+                if let Some(ref want) = expected
+                    && let Err(e) = crate::block_tools::translate::validate_expected_text(
                         &content,
                         start_line,
                         end_line,
                         want,
-                    ) {
-                        return KjResult::Err(format!("kj block edit replace: CAS mismatch — {e}"));
-                    }
+                    )
+                {
+                    return KjResult::Err(format!("kj block edit replace: CAS mismatch — {e}"));
                 }
                 let (start, end) = match line_range_to_char_range(&content, start_line, end_line) {
                     Ok(pair) => pair,
@@ -1749,10 +1749,10 @@ impl KjDispatcher {
         // the referenced object (an image's bytes by magic number, an audio
         // or video object by its CAS-recorded type) and refuse loudly rather
         // than label something that does not match as `ContentType::Media`.
-        if declared_content_type == ContentType::Media {
-            if let Err(e) = self.validate_image_block_content(&content_type, &content_str) {
-                return KjResult::Err(format!("kj block create: {e}"));
-            }
+        if declared_content_type == ContentType::Media
+            && let Err(e) = self.validate_image_block_content(&content_type, &content_str)
+        {
+            return KjResult::Err(format!("kj block create: {e}"));
         }
 
         // The new block is authored by the performer, not the requester —

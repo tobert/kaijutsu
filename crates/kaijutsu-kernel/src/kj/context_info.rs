@@ -473,7 +473,9 @@ impl RcChange {
 
 /// The scripts (path, sha256) of a context's newest `create` run, `None` when
 /// it has recorded none.
-fn latest_create_scripts(db: &KernelDb, id: ContextId) -> Result<Option<(approval_ledger::types::RcRunRow, Vec<(String, String)>)>, String> {
+type CreateScripts = (approval_ledger::types::RcRunRow, Vec<(String, String)>);
+
+fn latest_create_scripts(db: &KernelDb, id: ContextId) -> Result<Option<CreateScripts>, String> {
     let conn = db.conn_for_ledger();
     let filter = approval_ledger::rc_runs::RunListFilter {
         context_id: Some(id.as_bytes().to_vec()),

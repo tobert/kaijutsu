@@ -628,6 +628,7 @@ impl BlockStore {
     /// not-in-memory recovery and the block is journaled onto it, while a
     /// divergent one is `DocumentDiverged` and nothing is written.
     /// `DocumentAlreadyExists` means the document is already resident.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_document_with_block(
         &self,
         context_id: ContextId,
@@ -657,6 +658,7 @@ impl BlockStore {
     /// Create a new document whose opening block is held for review (`Status::Pending`
     /// and `excluded = true`) in the same accepted creation, so no reader or index
     /// sees it visible before `settle_held_board_post` releases it.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_document_with_held_block(
         &self,
         context_id: ContextId,
@@ -703,7 +705,7 @@ impl BlockStore {
         const FIRST_SEQ: i64 = 1;
 
         match self.documents.entry(context_id) {
-            Entry::Occupied(_) => return Err(BlockStoreError::DocumentAlreadyExists(context_id)),
+            Entry::Occupied(_) => Err(BlockStoreError::DocumentAlreadyExists(context_id)),
             Entry::Vacant(vacant) => {
                 let mut entry = DocumentEntry::new(context_id, kind, language.clone(), principal_id);
                 entry.doc.set_principal_id(principal_id);
@@ -1256,6 +1258,7 @@ impl BlockStore {
     /// * `role` - Role of the block author (Human, Agent, System, Tool)
     /// * `kind` - Content type (Text, Thinking, ToolCall, ToolResult)
     /// * `content` - Initial text content
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_block(
         &self,
         context_id: ContextId,
@@ -1276,6 +1279,7 @@ impl BlockStore {
     ///
     /// If `principal_id` is `Some`, the block will be stamped with that principal.
     /// If `None`, the store's default principal_id is used (backwards compat).
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_block_as(
         &self,
         context_id: ContextId,
@@ -1655,6 +1659,7 @@ impl BlockStore {
     ///
     /// `role` overrides the block role (default: `Role::Model`). Pass `Some(Role::User)`
     /// for human-initiated shell commands.
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_tool_call_as(
         &self,
         context_id: ContextId,
@@ -1755,6 +1760,7 @@ impl BlockStore {
     }
 
     /// Insert a tool result block into a document.
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_tool_result(
         &self,
         context_id: ContextId,
@@ -1782,6 +1788,7 @@ impl BlockStore {
     ///
     /// `tool_use_id` is the LLM-assigned tool invocation ID for correlating
     /// tool calls with results during hydration.
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_tool_result_as(
         &self,
         context_id: ContextId,
@@ -1843,6 +1850,7 @@ impl BlockStore {
     /// Commit a model tool result and both statuses, linking its ask and
     /// execution receipt before publishing Waiting. A failed ownership
     /// transfer rolls back the result acceptance.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn settle_tool_result_as(
         &self, context_id: ContextId, call: &BlockId, result: &BlockId,
         content: &str, model: ModelRecord<'_>, status: Status, is_error: bool, author: PrincipalId,
@@ -2188,6 +2196,7 @@ impl BlockStore {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_text_edit(
         &self,
         entry: &mut DocumentEntry,
@@ -3646,6 +3655,7 @@ impl BlockStore {
     }
 
     /// Insert a drift block with an explicit author (`None` falls back to store principal).
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_drift_block_as(
         &self,
         context_id: ContextId,
@@ -3665,6 +3675,7 @@ impl BlockStore {
     /// same accepted insert, so no reader sees it included first. A held
     /// drift reaches no model until [`Self::settle_held_drift`] releases it
     /// (`docs/character.md`, "The root console and its shell").
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_held_drift_block_as(
         &self,
         context_id: ContextId,

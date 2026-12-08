@@ -325,6 +325,9 @@ pub(crate) fn cell_offset_samples(
 
 /// Select and place the last `phrases` phrases a track committed. A window
 /// with no committed notation is refused.
+pub(crate) type MidiLoader<'a> = &'a dyn Fn(&str) -> Result<Option<Vec<u8>>, String>;
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn track_parts(
     track: &str,
     blocks: &[BlockSnapshot],
@@ -333,7 +336,7 @@ pub(crate) fn track_parts(
     beat_period: Duration,
     phrases: u64,
     rate: u32,
-    load_midi: &dyn Fn(&str) -> Result<Option<Vec<u8>>, String>,
+    load_midi: MidiLoader<'_>,
 ) -> Result<(Vec<RenderPart>, Vec<String>), String> {
     if beats_per_phrase == 0 {
         return Err(format!(

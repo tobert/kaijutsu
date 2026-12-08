@@ -144,6 +144,7 @@ impl CouncilClient {
     /// A client for the server at `base_url` (such as `http://localhost:8090`).
     /// `timeout` bounds each call that does not take its own. The client
     /// ignores proxy environment variables: the server is addressed directly.
+    #[allow(clippy::result_large_err)] // CouncilError is a public error enum with status/body diagnostics
     pub fn new(base_url: impl Into<String>, timeout: Duration) -> Result<Self, CouncilError> {
         let http = reqwest::Client::builder()
             .no_proxy()
@@ -277,6 +278,7 @@ impl CouncilClient {
 
 /// Decodes a success body. Unknown fields are ignored; a missing field or a
 /// wrong type is a decode error.
+#[allow(clippy::result_large_err)] // CouncilError is a public error enum with status/body diagnostics
 pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8], what: &'static str) -> Result<T, CouncilError> {
     serde_json::from_slice(bytes).map_err(|e| CouncilError::Decode {
         what,
@@ -310,14 +312,17 @@ pub(crate) fn map_reqwest(e: reqwest::Error) -> CouncilError {
 }
 
 /// A header name in its lowercase form; one the HTTP grammar refuses is an error.
+#[allow(clippy::result_large_err)]
 fn header_name(name: &str) -> Result<HeaderName, CouncilError> {
     HeaderName::from_bytes(name.as_bytes()).map_err(|_| CouncilError::Request(format!("{name:?} is not a valid header name")))
 }
 
+#[allow(clippy::result_large_err)]
 fn header_value(name: &str, value: &str) -> Result<HeaderValue, CouncilError> {
     HeaderValue::from_str(value).map_err(|_| CouncilError::Request(format!("{name} header value is not valid")))
 }
 
+#[allow(clippy::result_large_err)]
 pub(crate) fn to_body<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, CouncilError> {
     serde_json::to_vec(value).map_err(|e| CouncilError::Request(format!("request does not serialize: {e}")))
 }

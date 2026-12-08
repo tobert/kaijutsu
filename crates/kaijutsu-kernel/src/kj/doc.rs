@@ -423,6 +423,7 @@ impl PreservingRecord for KjResult {
 // When we factor out a shared tree-format helper (likely into
 // kaijutsu-types where ConversationDAG lives), both consumers swap to it.
 
+#[allow(clippy::too_many_arguments)]
 fn format_dag_node(
     dag: &ConversationDAG,
     block_id: &BlockId,

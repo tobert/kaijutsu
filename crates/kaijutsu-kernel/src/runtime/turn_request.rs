@@ -105,7 +105,7 @@ impl Kernel {
         };
         let turn_id = lease.id();
         let score = request.score.as_ref().map(|intent|
-            crate::hyoushigi::model::admit(self, &mut lease, request.after_block_id.clone(), intent)
+            crate::hyoushigi::model::admit(self, &mut lease, request.after_block_id, intent)
         ).transpose()?;
         let work_id = score.as_ref().map(|(id, _)| *id);
         let accepted = request.clone();
@@ -161,14 +161,14 @@ pub(crate) fn queue_startup(
         let turn_id = lease.id();
         let interrupt = lease.interrupt();
         let cancel = interrupt.cancel.clone();
-        if let Some(ready) = ready {
-            if ready.await.is_err() {
-                drop(lease);
-                let error = "turn admission ended before publication".to_string();
-                report_failure(&host, turn_id, &request, origin, error.clone());
-                let _ = reply.send(Err(error));
-                return;
-            }
+        if let Some(ready) = ready
+            && ready.await.is_err()
+        {
+            drop(lease);
+            let error = "turn admission ended before publication".to_string();
+            report_failure(&host, turn_id, &request, origin, error.clone());
+            let _ = reply.send(Err(error));
+            return;
         }
         let outcome = {
             let startup = std::panic::AssertUnwindSafe(async {
