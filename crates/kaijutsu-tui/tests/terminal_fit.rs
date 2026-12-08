@@ -1486,7 +1486,7 @@ fn the_client_under_test_keeps_its_state_out_of_the_host_directories() {
     let _serial = serial();
     let (_server, key_dir, mut session) = spawn_session(24, 100);
     wait_for_attach(&session);
-    let seeded = TuiSession::xdg_home(&key_dir.path().join("id_ed25519"), "data").join("kaijutsu").join("tui-client-id");
+    let seeded = TuiSession::data_home(&key_dir.path().join("id_ed25519")).join("kaijutsu").join("tui-client-id");
     assert!(seeded.is_file(), "no client id was seeded at {}: {}", seeded.display(), session.dump("attached"));
     quit(&mut session);
 }

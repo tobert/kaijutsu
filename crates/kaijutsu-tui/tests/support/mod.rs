@@ -26,6 +26,41 @@ pub fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Raise the soft open-file limit once per test process.
+///
+/// `EphemeralServer` drop cancels the accept loop, but the kernel it built
+/// keeps its beat-scheduler thread, runtime worker and SQLite handles for the
+/// life of the process (observed: an earlier probe's `kernel.db` is still open
+/// during the next; the beat thread owns the kernel and its ingress receiver
+/// while the kernel owns the sender). Each probe therefore leaves roughly 15 to
+/// 20 descriptors behind, which exhausts macOS's default soft limit of 256 about 16 probes in.
+/// The server answers a failed runtime build (EMFILE) with
+/// `process::exit(1)`, which libtest reports as "test exited abnormally".
+/// Until the server releases a dropped kernel, give the process room for the
+/// whole suite.
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    static RAISE: std::sync::Once = std::sync::Once::new();
+    RAISE.call_once(|| {
+        // macOS refuses RLIM_INFINITY and anything above OPEN_MAX (10240).
+        const WANT: libc::rlim_t = 10_240;
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `limit` is a valid, writable `rlimit` for the call's duration.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0, "getrlimit(RLIMIT_NOFILE)");
+        let target = WANT.min(limit.rlim_max);
+        if limit.rlim_cur >= target {
+            return;
+        }
+        limit.rlim_cur = target;
+        // SAFETY: `limit` is a valid `rlimit`; raising the soft limit up to the hard limit.
+        let rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
+        assert_eq!(rc, 0, "setrlimit(RLIMIT_NOFILE, {target}): {}", std::io::Error::last_os_error());
+    });
+}
+
+#[cfg(not(unix))]
+fn raise_open_file_limit() {}
+
 // The ephemeral server
 
 /// A `kaijutsu-server` bound to an ephemeral loopback port, running on its
@@ -47,6 +82,7 @@ pub struct EphemeralServer {
 impl EphemeralServer {
     /// Start the server and block until it has actually bound a port.
     pub fn start() -> Self {
+        raise_open_file_limit();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let cancel = Arc::new(tokio::sync::Notify::new());
         let cancel_task = cancel.clone();
@@ -429,6 +465,21 @@ impl TuiSession {
         key_path.with_file_name("xdg").join(kind)
     }
 
+    /// Where the client under test keeps `<dir>/kaijutsu/...` data files. The
+    /// `dirs` crate honors `XDG_DATA_HOME` only off macOS; there it follows
+    /// `$HOME`, which `spawn_seat` points beside the key.
+    pub fn data_home(key_path: &Path) -> PathBuf {
+        if cfg!(target_os = "macos") {
+            Self::macos_home(key_path).join("Library").join("Application Support")
+        } else {
+            Self::xdg_home(key_path, "data")
+        }
+    }
+
+    fn macos_home(key_path: &Path) -> PathBuf {
+        key_path.with_file_name("home")
+    }
+
     fn spawn_with(
         server: SocketAddr,
         key_path: &Path,
@@ -499,6 +550,14 @@ impl TuiSession {
             ("XDG_CONFIG_HOME", "config"),
         ] {
             cmd.env(var, Self::xdg_home(key_path, kind));
+        }
+        // macOS ignores the XDG variables above, so `$HOME` moves too, or the
+        // client would seed its id and state into the real user's Library.
+        if cfg!(target_os = "macos") {
+            // `portable_pty` starts the child in `$HOME` unless told otherwise.
+            let home = Self::macos_home(key_path);
+            std::fs::create_dir_all(&home).expect("create the client's HOME");
+            cmd.env("HOME", home);
         }
         cmd.env("TERM", "xterm-256color");
         // These probes inspect SGR styling. Individual probes can opt into
@@ -833,8 +892,7 @@ fn read_loop(
         carry.extend_from_slice(&buf[..n]);
         counts.fold(&buf[..n]);
 
-        loop {
-            let Some(pos) = find_subslice(&carry, DSR_CURSOR) else { break };
+        while let Some(pos) = find_subslice(&carry, DSR_CURSOR) {
             let split_at = pos + DSR_CURSOR.len();
             let head: Vec<u8> = carry.drain(..split_at).collect();
             let (row, col) = {
