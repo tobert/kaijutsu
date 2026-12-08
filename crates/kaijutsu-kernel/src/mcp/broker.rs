@@ -60,8 +60,10 @@ const SUBSCRIPTION_TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::
 /// (read, only at a subscribe's row insert). Nothing takes the URI lock while holding
 /// any of the others, nothing holds `bindings` while awaiting `subscriptions` or a URI
 /// lock, and `resource_parents` is never held across a URI lock or an upstream call.
+type UriLockMap = std::sync::Mutex<HashMap<(InstanceId, String), Arc<tokio::sync::Mutex<()>>>>;
+
 struct UriLock<'a> {
-    map: &'a std::sync::Mutex<HashMap<(InstanceId, String), Arc<tokio::sync::Mutex<()>>>>,
+    map: &'a UriLockMap,
     key: (InstanceId, String),
     lock: Option<Arc<tokio::sync::Mutex<()>>>,
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -218,7 +220,7 @@ pub struct Broker {
     subscriptions: Mutex<HashMap<ContextId, HashSet<(InstanceId, String)>>>,
     /// One lock per `(instance, uri)` orders "does anyone else watch?" before the upstream
     /// call; entries disappear when idle (see `UriLock`).
-    uri_locks: std::sync::Mutex<HashMap<(InstanceId, String), Arc<tokio::sync::Mutex<()>>>>,
+    uri_locks: UriLockMap,
     /// Parent block id for each subscribed resource, used to thread `ResourceUpdated` re-reads.
     resource_parents: Mutex<HashMap<(ContextId, InstanceId, String), BlockId>>,
     /// Builtin hook registry looked up by name (wire omits `Arc<dyn Hook>`).
@@ -1987,6 +1989,7 @@ impl Broker {
     }
 
     /// Open the chain's ask or collect an existing answer (`Continue` = allowed).
+    #[allow(clippy::too_many_arguments)]
     async fn settle_escalation(
         &self,
         hook_id: HookId,
@@ -2210,6 +2213,7 @@ impl Broker {
     /// Exposes `KJ_HOOK_PHASE`, `KJ_HOOK_INSTANCE`, `KJ_HOOK_TOOL`, `KJ_PRINCIPAL`,
     /// `KJ_CONTEXT`, `KJ_TOOL_ARGS`, plus `KJ_TOOL_RESULT` (PostCall), `KJ_TOOL_ERROR`
     /// (OnError), and `KJ_TOOL_PLAN`/`KJ_TOOL_PLAN_ERROR` (shell tools).
+    #[allow(clippy::too_many_arguments)]
     async fn run_kaish_hook(
         &self,
         phase: McpHookPhase,
@@ -2334,9 +2338,10 @@ impl Broker {
 
         // Populate `KJ_TOOL_PLAN` (or `KJ_TOOL_PLAN_ERROR` on parse failure) for shell calls.
         // Commands are annotated with `kj_readonly`, `clause`, `interpreter`, and `tier`.
-        if matches!(params.tool.as_str(), "shell" | "shell_readonly") {
-            if let Some(command) = params.arguments.get("command").and_then(|v| v.as_str()) {
-                match kaish_kernel::ast::plan::plan_program(command) {
+        if matches!(params.tool.as_str(), "shell" | "shell_readonly")
+            && let Some(command) = params.arguments.get("command").and_then(|v| v.as_str())
+        {
+            match kaish_kernel::ast::plan::plan_program(command) {
                     Ok(statements) => {
                         let gate_config = match &gate_config_load {
                             Ok(config) => config.clone(),
@@ -2449,7 +2454,6 @@ impl Broker {
                             kaish_kernel::ast::Value::String(msg),
                         );
                     }
-                }
             }
         }
 
@@ -4052,11 +4056,12 @@ pub(crate) fn truncate_result_to_budget(result: &mut KernelToolResult, budget: u
     use super::types::ToolContent;
 
     // Keep lone JSON object bodies parseable by shrinking inner strings in place.
-    if let [ToolContent::Json(v)] = result.content.as_mut_slice() {
-        if v.is_object() && shrink_json_to_budget(v, budget) {
-            result.structured = Some(v.clone());
-            return;
-        }
+    if let [ToolContent::Json(v)] = result.content.as_mut_slice()
+        && v.is_object()
+        && shrink_json_to_budget(v, budget)
+    {
+        result.structured = Some(v.clone());
+        return;
     }
 
     result.structured = None;

@@ -469,7 +469,7 @@ pub fn list_asks_filtered(conn: &Connection, filter: &AskListFilter) -> Result<(
     select_params.push(Value::Integer(filter.limit));
     let mut stmt = conn.prepare(&select_sql)?;
     let rows = stmt
-        .query_map(rusqlite::params_from_iter(select_params.into_iter()), row_to_approval)?
+        .query_map(rusqlite::params_from_iter(select_params), row_to_approval)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok((rows, total))
 }

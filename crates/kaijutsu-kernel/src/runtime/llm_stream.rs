@@ -592,6 +592,7 @@ async fn signoff_surface(
 
 /// Prepare an admitted turn and transfer its existing lease to inference.
 /// Startup ownership and cancellation belong to `turn_request::queue_startup`.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn spawn_admitted_turn(
     kernel: &Arc<Kernel>,
     context_id: ContextId,
@@ -658,7 +659,7 @@ pub(super) async fn spawn_admitted_turn(
                 Some(after_block_id),
                 kaijutsu_types::Role::System,
                 kaijutsu_types::BlockKind::Text,
-                &format!(
+                format!(
                     "The kernel is quiesced, so no turn starts.{reason} Writes still \
                      land — anything you or anyone else writes is saved and will be \
                      here when turns resume. `kj system status` shows the flag; \
@@ -1249,6 +1250,7 @@ fn runs_in_background(params: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_pending_shell_receipt(
     kernel: &Arc<Kernel>, documents: &SharedBlockStore, context_id: ContextId,
     tool_ctx: &crate::ExecContext, tool_name: &str, params: &str,
@@ -1392,6 +1394,7 @@ fn place_running_result(
 
 /// Execute a recorded model call only after its Running result exists
 /// (`place_running_result`).
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_recorded_tool_result(
     documents: &SharedBlockStore, context_id: ContextId, kernel: &Arc<Kernel>,
     tool_name: &str, input: &serde_json::Value, tool_ctx: &crate::ExecContext,
@@ -1888,7 +1891,7 @@ async fn process_llm_stream(
 ) {
     let turn_id = turn_lease.id();
     let records_turn = provenance.is_some();
-    let panic_anchor = after_block_id.clone();
+    let panic_anchor = after_block_id;
     // The mailbox lock keeps conversation exclusion through terminal publication.
     // The lease releases liveness first so observers see that this turn ended.
     // A queued cancellation does not need to acquire the mailbox lock.
@@ -2026,7 +2029,7 @@ async fn process_llm_stream(
                 tracing::error!(%context_id, "recording the panic diagnostic also panicked");
             }
             let event = TurnFlow::Failed {
-                turn_id, context_id, principal_id: user_principal_id, error: error.into(), origin,
+                turn_id, context_id, principal_id: user_principal_id, error, origin,
             };
             if records_turn && let Some(record) = finish_turn_record(&kernel_db, &event, false) {
                 tracing::error!(%context_id, "{record}");
@@ -2355,7 +2358,7 @@ async fn run_llm_stream(
                     crate::kj::gate_policy::guardian_for_context(&db, &cfg, context_id, perf.as_ref())
                         .ok()
                         .flatten()
-                        .map_or(true, |g| g.vibe)
+                        .is_none_or(|g| g.vibe)
                 }
                 Err(_) => true,
             };
@@ -3195,7 +3198,6 @@ async fn run_llm_stream(
             let tool_ctx = tool_ctx.clone();
             let interrupt = interrupt.clone();
             let signoff_call = signoff_call;
-            let signoff_done = signoff_done;
             let signoff_server = signoff_server.clone();
             async move {
                 let finished = match file_order {

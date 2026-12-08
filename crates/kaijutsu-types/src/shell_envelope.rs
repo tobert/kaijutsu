@@ -302,7 +302,8 @@ impl ShellEnvelope {
         lines.len() == items.len()
             && items.iter().zip(&lines).all(|(item, line)| match item {
                 Value::String(s) => s == line,
-                Value::Number(_) | Value::Bool(_) => item.to_string() == *line,
+                Value::Bool(b) => *line == if *b { "true" } else { "false" },
+                Value::Number(n) => n.to_string() == *line,
                 _ => false,
             })
     }

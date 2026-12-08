@@ -190,7 +190,7 @@ impl KernelDb {
     pub fn list_editor_recoveries(&self) -> KernelDbResult<Vec<RecoverySession>> {
         self.list_editor_recovery_entries()?
             .into_iter()
-            .map(|entry| entry_or_error(entry))
+            .map(entry_or_error)
             .collect()
     }
 

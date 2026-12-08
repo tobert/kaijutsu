@@ -88,7 +88,7 @@ impl ApprovedKj {
     /// Whether the approval confirms a `kj` invocation with this argv.
     pub fn confirms(&self, argv: &[String]) -> bool {
         let argv = Self::comparable(argv.to_vec());
-        self.0.iter().any(|planned| *planned == argv)
+        self.0.contains(&argv)
     }
 
     /// `argv` without the flags kaish or the builtin lifts before dispatch.
@@ -421,9 +421,7 @@ impl Tool for KjBuiltin {
         // binding. So a one-variable-at-a-time mutation on a subcommand that
         // sets no data shows green and proves nothing. Mutate against a
         // subcommand that does (`kj context list` attaches the id array).
-        let schema = schema.with_typed_substitution().with_verbatim_argv();
-
-        schema
+        schema.with_typed_substitution().with_verbatim_argv()
     }
 
     async fn execute(&self, args: ToolArgs, ctx: &mut dyn ToolCtx) -> ExecResult {

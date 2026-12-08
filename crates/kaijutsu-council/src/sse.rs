@@ -55,6 +55,7 @@ impl CouncilClient {
 pub trait StreamItem: Sized {
     /// Decodes one server-sent event. An `error` event is an error, and
     /// `None` is an event the stream skips.
+    #[allow(clippy::result_large_err)] // CouncilError is a public error enum with status/body diagnostics
     fn decode(frame: &Frame) -> Result<Option<Self>, CouncilError>;
     /// Whether this event ends the stream.
     fn is_last(&self) -> bool;

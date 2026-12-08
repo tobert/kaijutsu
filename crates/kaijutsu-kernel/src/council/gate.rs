@@ -1871,6 +1871,7 @@ fn bound_council_server(
 }
 
 /// Where the gate's decisions for a seat go.
+#[allow(clippy::large_enum_variant)] // NoCouncil vs Council(CouncilConfig, ...); short-lived routing decision
 pub(crate) enum SeatRoute {
     /// The seat has no bound guardian: the gate decides without a council.
     NoCouncil,
@@ -2179,12 +2180,14 @@ pub(crate) fn judge_summary(
 }
 
 /// Short judge label and bump policy for `context`'s HUD (`hud::build_context_huds`).
+pub(crate) type HudGateInfo = (String, Option<u64>, Option<crate::kj::gate_policy::JudgeEscalate>);
+
 pub(crate) fn hud_gate_info(
     db: &crate::kernel_db::KernelDb,
     config: &crate::kj::gate_policy::GateConfig,
     context: ContextId,
     performer: Option<&crate::kj::gate_policy::GatePerformer>,
-) -> Result<Option<(String, Option<u64>, Option<crate::kj::gate_policy::JudgeEscalate>)>, String> {
+) -> Result<Option<HudGateInfo>, String> {
     Ok(gate_judge(db, config, context, performer)?.map(|judge| match judge {
         GateJudge::Council(c, _) => {
             let label = shell_spec(&c)

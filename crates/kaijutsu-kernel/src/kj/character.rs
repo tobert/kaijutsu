@@ -254,6 +254,7 @@ impl KjDispatcher {
     }
 
     /// Idempotent on `name`: returns an existing row unchanged without minting a second principal.
+    #[allow(clippy::too_many_arguments)]
     async fn character_create(
         &self,
         name: &str,

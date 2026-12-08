@@ -401,7 +401,7 @@ impl KernelDb {
     pub(crate) fn record_rotation_start(&self, predecessor: ContextId, successor: ContextId) -> KernelDbResult<()> {
         self.conn.execute(
             "INSERT INTO context_rotations (successor_id, predecessor_id, started_at) VALUES (?1, ?2, ?3)",
-            params![blob_param(successor.as_bytes()), blob_param(predecessor.as_bytes()), now_millis() as i64],
+            params![blob_param(successor.as_bytes()), blob_param(predecessor.as_bytes()), now_millis()],
         )?;
         Ok(())
     }

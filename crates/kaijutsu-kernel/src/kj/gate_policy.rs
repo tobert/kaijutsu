@@ -842,10 +842,8 @@ impl GateConfig {
                     Some("labels must be non-empty".to_string())
                 } else if contexts[..i].contains(label) {
                     Some(format!("`{label}` is listed twice"))
-                } else if let Some(spec) = council.specs.iter().find(|s| s.contexts.contains(label)) {
-                    Some(format!("`{label}` is already in spec {} contexts", spec.name))
                 } else {
-                    None
+                    council.specs.iter().find(|s| s.contexts.contains(label)).map(|spec| format!("`{label}` is already in spec {} contexts", spec.name))
                 };
                 if let Some(why) = why {
                     return Err(GateConfigError::Parse(format!("{section} contexts: {why}")));

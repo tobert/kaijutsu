@@ -662,6 +662,7 @@ impl DecisionUsage {
     }
 }
 
+#[allow(clippy::large_enum_variant)] // Failed(StreamError) is rare error path; avoid boxing StreamError
 pub(super) enum StepOutcome {
     Continue,
     Finished(Vec<StreamEvent>),

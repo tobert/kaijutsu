@@ -187,7 +187,7 @@ async fn register(
     }
 
     let token = registry
-        .register(client_id.clone(), principal.clone(), nick, shares, raw)
+        .register(client_id.clone(), *principal, nick, shares, raw)
         .await
         .map_err(|e| e.to_string())?;
     Ok((client_id, token))

@@ -1439,10 +1439,7 @@ impl BeatScheduler {
             if failures.len() <= water {
                 return; // nothing new since the last drain
             }
-            failures[water..]
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
+            failures[water..].to_vec()
         };
 
         for event in &new_events {

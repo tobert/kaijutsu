@@ -21,6 +21,7 @@ impl KjDispatcher {
         Ok((track, owner))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn board_notes(&self, topic_ref: Option<&str>, track: Option<&str>, performer: Option<&str>, after: Option<usize>, before: Option<usize>, limit: Option<usize>, json: bool, caller: &KjCaller) -> KjResult {
         let topic = if let Some(topic_ref) = topic_ref {
             let db = self.kernel_db().lock();

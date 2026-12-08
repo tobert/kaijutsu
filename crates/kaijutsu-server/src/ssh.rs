@@ -807,7 +807,7 @@ async fn run_rpc(
 
     let session_contexts = registry.kernel.session_contexts.clone();
     let connection = Rc::new(RefCell::new(ConnectionState::new(
-        principal.clone(),
+        principal,
         session_contexts.clone(),
     )));
     let session_id = connection.borrow().session_id;
@@ -992,7 +992,7 @@ impl server::Handler for ConnectionHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         let principal = match &self.identity {
-            Some(id) => id.clone(),
+            Some(id) => *id,
             None => {
                 log::warn!("Channel open without authentication");
                 reply
@@ -1055,7 +1055,7 @@ impl server::Handler for ConnectionHandler {
         // Every exit path must ack with channel_success or channel_failure:
         // the client requests with want_reply, so a silent return hangs it.
         let principal = match &self.identity {
-            Some(id) => id.clone(),
+            Some(id) => *id,
             None => {
                 log::warn!(
                     "Subsystem request {:?} on unauthenticated channel {}",

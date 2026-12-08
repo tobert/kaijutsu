@@ -138,7 +138,7 @@ pub(crate) async fn record_call(
         seat_name: judge.seat_name.clone(),
         shadow,
         shadow_label: judge.shadow_label.clone(),
-        call: call.clone(),
+        call,
         server,
     });
     Some(ShadowCall { shadow, call, judge: read })

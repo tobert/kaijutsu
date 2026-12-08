@@ -22,6 +22,7 @@ pub(crate) const RC_EXIT_SKIP: i64 = 77;
 
 /// The exact outcome captured from one attempted rc script.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)] // Persisted JSON enum; boxing Completed::result changes serde/construction
 pub(crate) enum ScriptExecution {
     Completed {
         result: kaish_kernel::interpreter::ExecResult,

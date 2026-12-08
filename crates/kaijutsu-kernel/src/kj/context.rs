@@ -1128,6 +1128,7 @@ impl KjDispatcher {
     /// `kj context create`: makes a new context performed by `character`,
     /// answering to the caller's context (or `--senpai` if authorized).
     /// `--parent` is provenance only and defaults to the caller's context.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn context_create(
         &self,
         label: Option<&str>,
@@ -2156,6 +2157,7 @@ impl KjDispatcher {
     ///   concluding a root console or touching another live root's console.
     /// - Console callers need Operator and cannot demote/conclude root consoles or the console.
     /// - Other seats need Operator and cannot act on root consoles, the console, or their own contexts.
+    ///
     /// Note: `who_answers_for` below builds the refusal suffix naming the senpai holder / lineage root.
     fn who_answers_for(&self, caller: &KjCaller) -> String {
         let Some(here) = caller.context_id else { return String::new() };
@@ -2175,7 +2177,8 @@ impl KjDispatcher {
     fn require_placement_authority(&self, verb: &str, target_id: ContextId, caller: &KjCaller) -> Result<(), KjResult> {
         let (row, target_is_root, console_owner, in_console) = {
             let db = self.kernel_db().lock();
-            let read = || -> KernelDbResult<Option<(ContextRow, bool, Option<(PrincipalId, String, bool)>, bool)>> {
+            type PlacementAuthorityRow = (ContextRow, bool, Option<(PrincipalId, String, bool)>, bool);
+            let read = || -> KernelDbResult<Option<PlacementAuthorityRow>> {
                 let Some(row) = db.get_context(target_id)? else { return Ok(None) };
                 let target_is_root = db.is_root_console(target_id)?;
                 let owner = match db.console_owner(target_id)? {

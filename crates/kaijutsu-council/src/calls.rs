@@ -259,11 +259,13 @@ impl CouncilClient {
     }
 }
 
+#[allow(clippy::result_large_err)] // CouncilError is a public error enum with status/body diagnostics
 fn pins_path(owner: &str) -> Result<String, CouncilError> {
     owner_path("pins", owner)
 }
 
 /// The path of an object, after checking that `id` is a whole content id.
+#[allow(clippy::result_large_err)]
 fn object_path(id: &str) -> Result<String, CouncilError> {
     if let Some(problem) = content_id_problem(id) {
         return Err(CouncilError::Request(format!("invalid request: id: {problem}")));
@@ -273,6 +275,7 @@ fn object_path(id: &str) -> Result<String, CouncilError> {
 
 /// The path of a pin or keep owner under `route`, escaped. Pins and keeps
 /// share the owner rules.
+#[allow(clippy::result_large_err)]
 fn owner_path(route: &str, owner: &str) -> Result<String, CouncilError> {
     validate_owner(owner)?;
     let mut path = format!("/council/v2/{route}/");

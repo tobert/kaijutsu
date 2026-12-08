@@ -125,6 +125,7 @@ pub(crate) fn settle_operation_redeeming(
         outcome, None, Some(receipt), Some(redeem))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn settle_known_outcome(
     kernel: &Kernel, context_id: ContextId, command_block_id: &BlockId, output_block_id: &BlockId,
     outcome: &CommandOutcome, ask_owner: Option<crate::PairOwner>, operation: Option<&crate::shell_operations::ShellOperationReceipt>,
@@ -143,10 +144,9 @@ fn settle_known_outcome(
     }
     if let Some(operation) = &operation
         && status != Status::Waiting
+        && kernel.shell_operations().prepare_settlement(&operation.operation_id, outcome)?
     {
-        if kernel.shell_operations().prepare_settlement(&operation.operation_id, outcome)? {
-            crate::kj::gate::announce_ledger_change(kernel.kernel_db(), kernel.ledger_flows());
-        }
+        crate::kj::gate::announce_ledger_change(kernel.kernel_db(), kernel.ledger_flows());
     }
     let documents = kernel.blocks();
     let raw = match (&outcome.hook, &outcome.execution) {
@@ -344,15 +344,13 @@ pub async fn run_into_blocks(
     // Let other accepted work make progress before entering the interpreter.
     tokio::task::yield_now().await;
     let context = receipt.context_id;
-    let mut options = kaish_kernel::ExecuteOptions::default();
-    options.cancel_token = run.cancel.clone();
-    if let Some(stdin) = run.stdin.take() { options = options.with_stdin(stdin); }
     let manager = kernel.context_job_manager(context);
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let job = manager.register(code.to_owned(), receiver).await;
     let cancel = run.cancel.clone().unwrap_or_default();
     manager.set_cancel_token(job, cancel.clone()).await;
-    options.cancel_token = Some(cancel);
+    let mut options = kaish_kernel::ExecuteOptions { cancel_token: Some(cancel), ..Default::default() };
+    if let Some(stdin) = run.stdin.take() { options = options.with_stdin(stdin); }
     let prepared = async {
         kernel.shell_operations().attach_job(&receipt.operation_id, job, manager.clone())?;
         if call_ctx.context_id != context {
@@ -508,6 +506,7 @@ async fn capture_and_review(
     CommandAttempt { outcome, review, panic }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn capture_command(
     kaish: &EmbeddedKaish,
     code: &str,

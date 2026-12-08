@@ -491,14 +491,14 @@ fn init_error(e: impl std::fmt::Display) -> McpError {
 
 enum ServeAttemptError {
     Setup(McpError),
-    Init(ClientInitializeError),
+    Init(Box<ClientInitializeError>),
 }
 
 impl ServeAttemptError {
     fn into_mcp_error(self, config: &McpServerConfig) -> McpError {
         match self {
             Self::Setup(err) => err,
-            Self::Init(err) => init_failure(config, err),
+            Self::Init(err) => init_failure(config, *err),
         }
     }
 }
@@ -554,7 +554,7 @@ async fn serve_transport_once(
             handler
                 .serve_with_lifecycle(transport, lifecycle)
                 .await
-                .map_err(ServeAttemptError::Init)
+                .map_err(|e| ServeAttemptError::Init(Box::new(e)))
         }
         McpTransport::StreamableHttp => match &config.oauth {
             Some(oauth_config) => {
@@ -571,14 +571,14 @@ async fn serve_transport_once(
                 handler
                     .serve_with_lifecycle(transport, lifecycle)
                     .await
-                    .map_err(ServeAttemptError::Init)
+                    .map_err(|e| ServeAttemptError::Init(Box::new(e)))
             }
             None => {
                 let transport = http_transport(config).map_err(ServeAttemptError::Setup)?;
                 handler
                     .serve_with_lifecycle(transport, lifecycle)
                     .await
-                    .map_err(ServeAttemptError::Init)
+                    .map_err(|e| ServeAttemptError::Init(Box::new(e)))
             }
         },
         #[cfg(unix)]
@@ -587,7 +587,7 @@ async fn serve_transport_once(
             handler
                 .serve_with_lifecycle(transport, lifecycle)
                 .await
-                .map_err(ServeAttemptError::Init)
+                .map_err(|e| ServeAttemptError::Init(Box::new(e)))
         }
         #[cfg(not(unix))]
         McpTransport::UnixSocket => Err(ServeAttemptError::Setup(McpError::Protocol(
@@ -620,7 +620,7 @@ async fn serve_transport(
             if let ClientInitializeError::NoCompatibleProtocolVersion {
                 ref server_supported,
                 ..
-            } = err
+            } = *err
                 && let Some(legacy_version) = legacy_fallback_version(server_supported)
             {
                 tracing::info!(
@@ -638,7 +638,7 @@ async fn serve_transport(
                 .await
                 .map_err(|e| e.into_mcp_error(config));
             }
-            Err(init_failure(config, err))
+            Err(init_failure(config, *err))
         }
     }
 }

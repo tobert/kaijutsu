@@ -372,7 +372,7 @@ impl KjDispatcher {
                     }
                 }
             }
-            topics.sort_by(|a, b| b.0.cmp(&a.0));
+            topics.sort_by_key(|t| std::cmp::Reverse(t.0));
             ((desc, sender_char), topics)
         };
 

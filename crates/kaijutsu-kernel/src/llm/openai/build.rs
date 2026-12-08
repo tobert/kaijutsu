@@ -169,9 +169,8 @@ pub fn build_request(
 /// already warned about a dropped, inert tunable. A live endpoint sends the
 /// same tuple on every request — without this, `resolve_effort` logged the
 /// identical warning 58 times in 15 minutes against one backend/model pair.
-static WARNED_INERT_TUNABLE_DROPS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashSet<(String, String, String, String)>>,
-> = std::sync::OnceLock::new();
+type InertTunableSet = std::sync::Mutex<std::collections::HashSet<(String, String, String, String)>>;
+static WARNED_INERT_TUNABLE_DROPS: std::sync::OnceLock<InertTunableSet> = std::sync::OnceLock::new();
 
 /// Whether this `(backend, model, knob, value)` tuple should warn — true the
 /// first time it is seen this process, false on every later call. The drop

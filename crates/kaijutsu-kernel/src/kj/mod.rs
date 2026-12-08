@@ -595,10 +595,10 @@ impl KjDispatcher {
             if let Err(refusal) = self.require_house(caller, cmd) {
                 return refusal;
             }
-        } else if house::is_senpai_verb(cmd) {
-            if let Err(refusal) = self.require_senpai_or_house(caller, cmd) {
-                return refusal;
-            }
+        } else if house::is_senpai_verb(cmd)
+            && let Err(refusal) = self.require_senpai_or_house(caller, cmd)
+        {
+            return refusal;
         }
 
         // Verb class: kj/effect.rs. A Destroy verb latches here,

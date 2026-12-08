@@ -274,7 +274,7 @@ impl KjDispatcher {
         // record this object as evidence between the check and the delete.
         let db = self.kernel().kernel_db();
         let db = db.lock();
-        match approval_ledger::council::council_evidence_naming(db.conn_for_ledger(), &hash.to_string()) {
+        match approval_ledger::council::council_evidence_naming(db.conn_for_ledger(), hash.as_ref()) {
             Ok(None) => {}
             Ok(Some(decision)) => {
                 let id: String = decision.iter().map(|b| format!("{b:02x}")).collect();

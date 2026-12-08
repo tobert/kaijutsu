@@ -467,6 +467,7 @@ impl KernelDb {
     /// Write one context slot for `role` from a backend, a model and the
     /// tunables its source sets, filling the rest from the model's row.
     /// `subject` names the source in a refusal.
+    #[allow(clippy::too_many_arguments)]
     fn copy_one_slot(
         &self,
         context_id: ContextId,

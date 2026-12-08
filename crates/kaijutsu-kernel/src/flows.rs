@@ -502,10 +502,12 @@ struct SlotState<T> {
     reported: bool,
 }
 
+type FlowFilter<T> = Box<dyn Fn(&T) -> bool + Send + Sync>;
+
 struct SubscriberSlot<T> {
     topics: Vec<&'static str>,
     pattern: String,
-    filter: Option<Box<dyn Fn(&T) -> bool + Send + Sync>>,
+    filter: Option<FlowFilter<T>>,
     ordered_capacity: usize,
     timing_capacity: usize,
     state: Mutex<SlotState<T>>,
@@ -676,7 +678,7 @@ impl<T: Clone + Send + HasSubject + FlowTopics + 'static> FlowBus<T> {
     fn subscribe_inner(
         &self,
         pattern: &str,
-        filter: Option<Box<dyn Fn(&T) -> bool + Send + Sync>>,
+        filter: Option<FlowFilter<T>>,
     ) -> Subscription<T> {
         let topics: Vec<&'static str> = self
             .inner

@@ -382,6 +382,8 @@ impl DisconnectToken {
     }
 }
 
+type PeerAttachments = (Arc<Kernel>, Vec<(String, u64)>);
+
 pub struct ConnectionState {
     pub principal: PrincipalId,
     pub session_id: SessionId,
@@ -414,7 +416,7 @@ pub struct ConnectionState {
     midi_exchange: Option<Arc<kaijutsu_kernel::midi_exchange::MidiExchangeRegistry>>,
     /// `(registry key, attach token)` pairs detached by `Drop` (the bridge task on
     /// `LocalSet` is dropped when the session returns without running tail code).
-    peer_attachments: Option<(Arc<Kernel>, Vec<(String, u64)>)>,
+    peer_attachments: Option<PeerAttachments>,
     /// Kernel where this connection declared context MCP servers; withdrawn on `Drop`.
     context_mcp: Option<Arc<Kernel>>,
 }
@@ -3090,7 +3092,7 @@ impl kernel::Server for KernelImpl {
                     user_principal_id, session_id,
                     kaijutsu_kernel::runtime::prompt::PromptSource::Text { content })
                     .await.map_err(|error| capnp::Error::failed(error.to_string()))?;
-                results.get().set_prompt_id(&uuid::Uuid::new_v4().to_string());
+                results.get().set_prompt_id(uuid::Uuid::new_v4().to_string());
                 Ok(())
             }
             .instrument(trace_span),
@@ -7888,6 +7890,8 @@ async fn run_block_bridge(
             // Which bus woke us. Cancel-safe because we always drain before
             // parking: a lost `Notify` permit can only ever correspond to an
             // event we have already taken.
+            // Local stack-only select result; avoid heap allocation on hot block bridge loop.
+            #[allow(clippy::large_enum_variant)]
             enum Woke {
                 Block(FlowRecv<BlockFlow>),
                 Closed,

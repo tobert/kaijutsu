@@ -744,6 +744,7 @@ impl EditorSessions {
     /// text. The session carries `recovery`, the id of the record it reopens,
     /// so its writes update that record; a live session already carrying it
     /// refuses the open.
+    #[allow(clippy::too_many_arguments)]
     pub fn open_recovered(
         &mut self,
         files: &[RecoveryFile],
@@ -1787,6 +1788,7 @@ fn state_of(
 /// One rule, one place: `keys_checked` (typed keys, including Enter),
 /// `insert_at_cursor` (paste), and `insert_text` (`:r`'s fetch-then-insert)
 /// all call this instead of splicing ops onto the raw block themselves.
+#[allow(clippy::too_many_arguments)]
 fn mirror_ops(
     ops: &[kaijutsu_editor::EditOp],
     target: &EditorTarget,

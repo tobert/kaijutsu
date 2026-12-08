@@ -29,6 +29,7 @@ impl WorkspaceGuard {
 
     /// Check if a read operation is allowed on this path for the caller's context.
     /// Returns Ok(()) if allowed, or an ExecResult::failure if denied.
+    #[allow(clippy::result_large_err)] // ExecResult is the kernel tool error type; callers propagate directly
     pub fn check_read(&self, ctx: &ExecContext, path: &str) -> Result<(), ExecResult> {
         let db = self.db.lock();
         match db.check_workspace_path(ctx.context_id, path) {
@@ -44,6 +45,7 @@ impl WorkspaceGuard {
 
     /// Check if a write operation is allowed on this path for the caller's context.
     /// Returns Ok(()) if allowed, or an ExecResult::failure if denied.
+    #[allow(clippy::result_large_err)] // ExecResult is the kernel tool error type; callers propagate directly
     pub fn check_write(&self, ctx: &ExecContext, path: &str) -> Result<(), ExecResult> {
         let db = self.db.lock();
         match db.check_workspace_path(ctx.context_id, path) {

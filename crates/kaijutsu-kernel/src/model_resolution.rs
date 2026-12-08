@@ -266,6 +266,7 @@ fn character_fills(db: &KernelDb, principal: kaijutsu_types::PrincipalId, role: 
 
 /// A role's answer on a context.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // Public return enum; variants carry owned resolution metadata
 pub enum ContextModelLookup {
     Model(ContextModel),
     None(NoModel),
@@ -371,6 +372,7 @@ impl BoundSlot {
 
 /// What [`role_slot`] found.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // Public return enum; variants carry owned resolution metadata
 pub enum RoleSlot {
     Slot(BoundSlot),
     None(NoModel),
@@ -556,6 +558,7 @@ impl ResolvedGuardian {
 
 /// Result of resolving which guardian character judges a context.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::large_enum_variant)] // Public return enum; variants carry owned resolution metadata
 pub enum GuardianLookup {
     /// No guardian character is bound on the context, its performer, or its senpai chain.
     None,
