@@ -14,6 +14,7 @@
 //!   when `NAME` resolves to a file beside the working directory;
 //! - `bash`, `sh`, `dash`, `zsh`, `ksh`: a script operand, `-c CODE`, or a
 //!   heredoc on stdin;
+//! - kaish `source` / `.`: a script operand read into the current shell;
 //! - a command named by a path (`./fix.sh`): a program when the file starts
 //!   with `#!`;
 //! - each of those behind `env`, `timeout`, `nice`, `nohup`, or `time`.
@@ -36,6 +37,8 @@ pub(crate) enum Language {
     Python,
     /// A POSIX-family shell script.
     Shell,
+    /// A kaish script loaded with `source` or `.`.
+    Kaish,
     /// A file run by its own `#!` line.
     Shebang,
 }
@@ -45,6 +48,7 @@ impl Language {
         match self {
             Self::Python => "python",
             Self::Shell => "shell",
+            Self::Kaish => "kaish",
             Self::Shebang => "shebang",
         }
     }
@@ -82,6 +86,9 @@ pub(crate) struct ProgramRun {
 
 /// Shells whose script operand, `-c`, and stdin forms are read here.
 const SHELLS: [&str; 5] = ["bash", "sh", "dash", "zsh", "ksh"];
+
+/// Kaish builtins that source a script file into the current shell.
+const KAISH_SOURCES: [&str; 2] = ["source", "."];
 
 /// Commands that run the command after their own options.
 const WRAPPERS: [&str; 5] = ["env", "timeout", "nice", "nohup", "time"];
@@ -331,6 +338,15 @@ fn program_of(command: &PlannedCommand, cwd: &str, moved: bool) -> Option<(Langu
             )),
         };
         return Some((Language::Shell, source));
+    }
+    if KAISH_SOURCES.contains(&command.name.as_str()) {
+        let mut args = command.args.iter();
+        let first = match args.next() {
+            Some(arg) if arg.literal_value() == Some("--") => args.next(),
+            other => other,
+        };
+        let target = first?;
+        return Some((Language::Kaish, path_source(target, cwd, moved, command, false)));
     }
     if command.name.contains('/') {
         let word = PlannedValue::literal(command.name.clone(), command.name.clone());
@@ -883,5 +899,40 @@ mod tests {
         let err = verify_judged(&vfs, &judged).await.unwrap_err();
         assert!(err.contains("16384-byte limit"), "{err}");
         assert!(!err.contains("no longer holds the text"), "{err}");
+    }
+
+    #[test]
+    fn kaish_source_forms_resolve_their_script_path() {
+        assert_eq!(only("source /Users/atobey/exomemory/meetings/brief.kai"), (Language::Kaish, file("/Users/atobey/exomemory/meetings/brief.kai")));
+        assert_eq!(only(". ./helper.kai"), (Language::Kaish, file("/work/helper.kai")));
+        assert_eq!(only("source -- helper.kai arg1"), (Language::Kaish, file("/work/helper.kai")));
+        assert!(programs("source").is_empty());
+        assert!(matches!(only("source $SCRIPT"), (Language::Kaish, ProgramSource::Unknown(_))));
+        assert!(matches!(only("cd sub; source helper.kai"), (Language::Kaish, ProgramSource::Unknown(_))));
+        assert_eq!(only("cd sub; source /abs/helper.kai"), (Language::Kaish, file("/abs/helper.kai")));
+
+        let repeated = programs("PFX=2026-12-03; source /work/brief.kai; PFX=2026-12-04; source /work/brief.kai");
+        assert_eq!(repeated.len(), 2);
+        assert_eq!((repeated[0].language, &repeated[0].source), (Language::Kaish, &file("/work/brief.kai")));
+        assert_eq!((repeated[1].language, &repeated[1].source), (Language::Kaish, &file("/work/brief.kai")));
+
+        let written = programs("cat > /work/tmp.kai <<'KAI'\necho hi\nKAI\nsource /work/tmp.kai");
+        assert_eq!(written.len(), 1);
+        assert_eq!(
+            (written[0].language, &written[0].source),
+            (Language::Kaish, &ProgramSource::Written { path: "/work/tmp.kai".into(), text: "echo hi\n".into() })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sourced_kaish_script_is_read_and_pinned() {
+        let script = b"echo $PFX\nghead -n 5 notes.md\n";
+        let vfs = vfs_with(&[("/work/brief.kai", script)]).await;
+        let found = read(&vfs, "PFX=2026-12-03; source /work/brief.kai").await;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].run.language, Language::Kaish);
+        let text = found[0].text.as_ref().unwrap();
+        assert_eq!(text.text.as_bytes(), script);
+        assert_eq!(text.file, Some(JudgedFile { path: "/work/brief.kai".into(), sha256: sha256_of(script) }));
     }
 }

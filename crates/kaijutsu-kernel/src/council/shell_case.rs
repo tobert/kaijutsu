@@ -68,8 +68,8 @@ pub(crate) enum Runs {
     /// No builtin or kaijutsu tool has the name, and the context's loadout
     /// does not let it run host programs.
     HostRefused,
-    /// A kaijutsu tool, run in the kernel.
-    Tool,
+    /// A kaijutsu tool, run in the kernel, with its MCP instance id (e.g. `external.aperture`).
+    Tool(String),
     /// No builtin, host program, or kaijutsu tool has the name.
     NotFound,
     /// The name expands when the statement runs.
@@ -88,7 +88,7 @@ impl Runs {
             Self::HostRefused => {
                 "nothing: no builtin or kaijutsu tool has this name, and this context may not run host programs; it fails"
             }
-            Self::Tool => "kaijutsu tool",
+            Self::Tool(_) => "kaijutsu tool",
             Self::NotFound => "nothing: no builtin, host program on PATH, or kaijutsu tool has this name; it fails",
             Self::Dynamic => "known only when it runs",
             Self::Unresolved(_) => "not resolved",
@@ -189,7 +189,7 @@ pub(crate) async fn gather(
         Err(e) => (Err(format!("the context shell's settings could not be read: {e}")), String::new()),
     };
     let defined = defined_tools(command);
-    let mut tools: Option<HashSet<String>> = None;
+    let mut tools: Option<HashMap<String, String>> = None;
     let mut names = HashMap::new();
     for name in all_commands(planned).map(|c| c.name.as_str()) {
         if names.contains_key(name) {
@@ -222,8 +222,8 @@ pub(crate) async fn gather(
                             if tools.is_none() {
                                 tools = Some(visible_tools(kernel, caller, context).await);
                             }
-                            if tools.as_ref().is_some_and(|t| t.contains(name)) {
-                                Runs::Tool
+                            if let Some(instance) = tools.as_ref().and_then(|t| t.get(name)) {
+                                Runs::Tool(instance.clone())
                             } else if *exec || name.contains('/') {
                                 Runs::NotFound
                             } else {
@@ -257,16 +257,23 @@ pub(crate) async fn gather(
     Facts { cwd: cwd.to_string(), mounts, names, existing }
 }
 
-/// The kaijutsu tools the context's commands can call; empty when the
-/// broker cannot list them.
-async fn visible_tools(kernel: &crate::Kernel, caller: &crate::kj::KjCaller, context: kaijutsu_types::ContextId) -> HashSet<String> {
+/// The kaijutsu tools the context's commands can call, mapped to each tool's
+/// MCP instance id; empty when the broker cannot list them.
+async fn visible_tools(
+    kernel: &crate::Kernel,
+    caller: &crate::kj::KjCaller,
+    context: kaijutsu_types::ContextId,
+) -> HashMap<String, String> {
     let call = crate::mcp::CallContext::new(caller.principal_id, context, caller.session_id, kernel.id())
         .with_actor(caller.actor_id, caller.reviewer_id);
     match kernel.broker().list_visible_tools(context, &call).await {
-        Ok(tools) => tools.into_iter().map(|(name, _)| name).collect(),
+        Ok(tools) => tools
+            .into_iter()
+            .map(|(name, kt)| (name, kt.instance.as_str().to_string()))
+            .collect(),
         Err(e) => {
             tracing::debug!("the council could not list the context's kaijutsu tools: {e}");
-            HashSet::new()
+            HashMap::new()
         }
     }
 }
@@ -344,6 +351,8 @@ struct CommandView {
     runs: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     program: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instance: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     note: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -537,11 +546,12 @@ impl Builder<'_> {
         let moved_here = moved[node.index];
         let runs = self.facts.runs(&command.name);
         let relative_after_cd = moved_here && !command.name.starts_with('/') && command.name.contains('/');
-        let (program, note) = match &runs {
-            Runs::Host(_) if relative_after_cd => (None, Some(AFTER_CD.to_string())),
-            Runs::Host(path) => (Some(path.clone()), None),
-            Runs::Unresolved(cause) => (None, Some(cause.clone())),
-            _ => (None, None),
+        let (program, instance, note) = match &runs {
+            Runs::Host(_) if relative_after_cd => (None, None, Some(AFTER_CD.to_string())),
+            Runs::Host(path) => (Some(path.clone()), None, None),
+            Runs::Tool(inst) => (None, Some(inst.clone()), None),
+            Runs::Unresolved(cause) => (None, None, Some(cause.clone())),
+            _ => (None, None, None),
         };
         let args: Vec<Word> = command.args.iter().take(MAX_ARGS).map(|a| self.word(a)).collect();
         let paths: Vec<PathView> = command
@@ -574,6 +584,7 @@ impl Builder<'_> {
             name: clip(&command.name, MAX_WORD),
             runs: runs.words(),
             program,
+            instance,
             note,
             args,
             args_not_shown: command.args.len().saturating_sub(MAX_ARGS),
@@ -677,5 +688,31 @@ impl Facts {
             names,
             existing: existing.iter().map(|p| p.to_string()).collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kaijutsu_tool_surfaces_its_mcp_instance_in_case_state() {
+        let cmd = "CrusoeGoogleDocs_get_document_info_Google_Docs_ doc123 | jq -c .";
+        let planned = kaish_kernel::plan_program(cmd).unwrap();
+        let mut facts = Facts::offline("/work", &[("/", true)], &[("jq", "/usr/bin/jq")], &[], &planned);
+        facts.names.insert(
+            "CrusoeGoogleDocs_get_document_info_Google_Docs_".into(),
+            Runs::Tool("external.aperture".into()),
+        );
+        let built = statements(cmd, &planned, &facts, &[]);
+        let json = serde_json::to_value(&built.shown).unwrap();
+        let cmds = json[0]["commands"].as_array().unwrap();
+        assert_eq!(cmds[0]["name"], "CrusoeGoogleDocs_get_document_info_Google_Docs_");
+        assert_eq!(cmds[0]["runs"], "kaijutsu tool");
+        assert_eq!(cmds[0]["instance"], "external.aperture");
+        assert!(cmds[0].get("program").is_none());
+        assert_eq!(cmds[1]["name"], "jq");
+        assert_eq!(cmds[1]["runs"], "host program");
+        assert!(cmds[1].get("instance").is_none());
     }
 }
