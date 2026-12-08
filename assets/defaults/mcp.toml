@@ -19,6 +19,9 @@
 #                     mcp_call_timeout_default, 120000ms). A long-running
 #                     consultation (e.g. kaibo) needs this raised well above
 #                     the default.
+#   oauth           - Sign in to a streamable_http server with OAuth instead of
+#                     a static header: `oauth = true`, or an
+#                     `[servers.<name>.oauth]` table (see below).
 #
 # ── Keeping a secret out of this file ───────────────────────────────────────
 #
@@ -37,6 +40,43 @@
 #
 # `env` reaches a child process and `headers` reaches an HTTP request, so
 # naming the wrong one for the transport is reported, not quietly ignored.
+#
+# ── OAuth for an HTTP server ────────────────────────────────────────────────
+#
+# A server that answers 401 with a sign-in challenge can be signed in to once
+# and then connect with a refreshed bearer token. The kernel discovers the
+# server's authorization server, registers itself (dynamic client registration,
+# or a client metadata document) and keeps the grant under its credentials
+# directory at mode 0600 — never in this file.
+#
+#   [servers.linear]
+#   transport = "streamable_http"
+#   url       = "https://mcp.linear.app/mcp"
+#   oauth     = true                     # discover + register on first login
+#
+# A server with a pre-registered client, or other needs, takes a table:
+#
+#   [servers.corp]
+#   transport = "streamable_http"
+#   url       = "https://mcp.corp.example/mcp"
+#
+#   [servers.corp.oauth]
+#   client_id           = "kaijutsu-prod"                 # or { file = "…" } / { env = "…" }
+#   client_secret       = { file = "~/.corp-client-secret" }  # or { env = "…" }
+#                                                             # needs client_id
+#   client_metadata_url = "https://kaijutsu.example/client.json"  # https + path
+#   scopes              = ["read", "write"]   # default: what the server asks for
+#   redirect_uri        = "http://127.0.0.1:1456/mcp/callback"    # the default
+#   extra_auth_params   = { audience = "https://api.corp.example" }
+#
+# A client is chosen in this order: `client_id` (pre-registered), the client an
+# earlier login registered, `client_metadata_url` (when the server supports
+# it), then dynamic registration. `client_id` and `client_secret` resolve like
+# any other secret above, and no error message ever quotes them.
+#
+# `oauth` is for streamable_http only, cannot sit beside a static
+# `headers.authorization`, and an unknown or mistyped key inside the table
+# fails that one server loudly. `oauth = false` is the same as leaving it out.
 #
 # An `{ env = "..." }` source reads the KERNEL's environment. Under systemd
 # that is the service's environment, which a shell `export` never reaches — on

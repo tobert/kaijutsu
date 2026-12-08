@@ -210,10 +210,11 @@ pub async fn reconcile_with_toml(
         }
 
         // New entry — connect + register.
-        match ExternalMcpServer::connect(
+        match ExternalMcpServer::connect_with_oauth(
             cfg.clone(),
             instance.clone(),
             kernel.timeouts().mcp_connect_timeout,
+            Some(kernel.mcp_oauth()),
         )
         .await
         {
@@ -414,6 +415,32 @@ command = "/bin/whatever"
             "Broker::external_mcp_failures must carry the malformed entry too, \
              not just connect failures: {failures:?}"
         );
+    }
+
+    /// An `oauth` server nobody has signed in to fails fast and visibly, naming
+    /// the command that fixes it, without a network round trip.
+    #[tokio::test]
+    async fn an_oauth_server_without_a_grant_is_visibly_failed_with_the_login_hint() {
+        let kernel = fake_kernel().await;
+        let toml = r#"
+[servers.linear]
+transport = "streamable_http"
+url = "http://127.0.0.1:1/mcp"
+oauth = true
+"#;
+        let report = reconcile_with_toml(&kernel, toml).await;
+
+        assert!(report.added.is_empty(), "{report:?}");
+        let (name, reason) = report.failed.first().expect("the unsigned server is reported failed");
+        assert_eq!(name, "linear");
+        assert!(reason.contains("not signed in") && reason.contains("kj mcp login 'linear'"), "{reason}");
+
+        let failures = kernel.broker().external_mcp_failures().await.unwrap();
+        assert!(
+            failures.iter().any(|(n, r)| n == "linear" && r.contains("kj mcp login")),
+            "the broker's failure record carries the hint: {failures:?}"
+        );
+        assert!(kernel.broker().list_instances().await.iter().all(|id| id.as_str() != "external.linear"));
     }
 
     #[tokio::test]

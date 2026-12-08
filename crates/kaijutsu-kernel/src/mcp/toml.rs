@@ -43,6 +43,7 @@
 
 use std::collections::HashMap;
 
+use super::oauth::{McpOAuthConfig, RESERVED_AUTH_PARAMS};
 use super::servers::external::{DEFAULT_UNIX_SOCKET_URL, McpServerConfig, McpTransport};
 use crate::secret_source::{read_secret_env, read_secret_file};
 
@@ -127,6 +128,11 @@ mod toml_types {
 
         #[serde(default)]
         pub call_timeout_ms: Option<u64>,
+
+        /// Raw: `true`/`false`, or a `[servers.X.oauth]` table.
+        /// `parse_oauth` interprets it.
+        #[serde(default)]
+        pub oauth: Option<toml::Value>,
     }
 }
 
@@ -239,10 +245,14 @@ pub fn load_mcp_config_toml(content: &str) -> Result<McpConfigLoad, String> {
             continue;
         }
 
-        let resolved = resolve_values("env", &srv.env)
-            .and_then(|env| Ok((env, resolve_values("headers", &srv.headers)?)));
-        let (env, headers) = match resolved {
-            Ok(pair) => pair,
+        // `oauth` first: its transport and header-conflict checks are
+        // structural, like the misplaced-field check above.
+        let resolved = parse_oauth(&transport, srv).and_then(|oauth| {
+            let env = resolve_values("env", &srv.env)?;
+            Ok((env, resolve_values("headers", &srv.headers)?, oauth))
+        });
+        let (env, headers, oauth) = match resolved {
+            Ok(triple) => triple,
             Err(reason) => {
                 warnings.push(format!("server '{name}': {reason} — skipped"));
                 invalid.push(InvalidServer { name: name.clone(), reason });
@@ -273,10 +283,159 @@ pub fn load_mcp_config_toml(content: &str) -> Result<McpConfigLoad, String> {
             socket: srv.socket.as_deref().map(|s| s.trim().to_string()),
             headers,
             call_timeout: srv.call_timeout_ms.map(std::time::Duration::from_millis),
+            oauth,
         });
     }
 
     Ok(McpConfigLoad { servers, warnings, invalid })
+}
+
+/// Keys a `[servers.X.oauth]` table may hold.
+const OAUTH_KEYS: &[&str] = &[
+    "client_id",
+    "client_secret",
+    "client_metadata_url",
+    "scopes",
+    "redirect_uri",
+    "extra_auth_params",
+];
+
+/// Interpret one server's `oauth` value: `true` (discover and register on
+/// login), `false` (off), or a table of overrides. A shape or transport
+/// mistake fails the entry; so does an unresolvable `client_id` or `client_secret` source.
+///
+/// Errors name the field, never a value, so they are safe to log and show.
+fn parse_oauth(
+    transport: &McpTransport,
+    srv: &toml_types::ServerToml,
+) -> Result<Option<McpOAuthConfig>, String> {
+    let table = match &srv.oauth {
+        None | Some(toml::Value::Boolean(false)) => return Ok(None),
+        Some(toml::Value::Boolean(true)) => None,
+        Some(toml::Value::Table(table)) => Some(table),
+        Some(_) => {
+            return Err("oauth must be true, false, or a [servers.<name>.oauth] table".to_string());
+        }
+    };
+
+    if *transport != McpTransport::StreamableHttp {
+        return Err(
+            "'oauth' applies to streamable_http only; a stdio or unix_socket server has no \
+             browser sign-in to run"
+                .to_string(),
+        );
+    }
+    if srv.headers.keys().any(|h| h.eq_ignore_ascii_case("authorization")) {
+        return Err(
+            "'oauth' and a static 'headers.authorization' both set the Authorization header; \
+             keep one"
+                .to_string(),
+        );
+    }
+
+    let mut config = McpOAuthConfig::default();
+    let Some(table) = table else {
+        return Ok(Some(config));
+    };
+
+    let mut keys: Vec<&String> = table.keys().collect();
+    keys.sort();
+    if let Some(unknown) = keys.iter().find(|k| !OAUTH_KEYS.contains(&k.as_str())) {
+        return Err(format!(
+            "oauth.{unknown}: unknown key (expected one of {})",
+            OAUTH_KEYS.join(", ")
+        ));
+    }
+
+    let string = |key: &str| -> Result<Option<String>, String> {
+        match table.get(key) {
+            None => Ok(None),
+            Some(toml::Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.trim().to_string())),
+            Some(toml::Value::String(_)) => Err(format!("oauth.{key} is empty")),
+            Some(_) => Err(format!("oauth.{key} must be a string")),
+        }
+    };
+
+    if let Some(value) = table.get("client_id") {
+        let id = match value {
+            toml::Value::String(s) if s.trim().is_empty() => return Err("oauth.client_id is empty".to_string()),
+            other => resolve_value("oauth", "client_id", other)?,
+        };
+        let id = id.trim().to_string();
+        if id.is_empty() {
+            return Err("oauth.client_id is empty".to_string());
+        }
+        config.client_id = Some(id);
+    }
+    config.client_metadata_url = string("client_metadata_url")?;
+    config.redirect_uri = string("redirect_uri")?;
+
+    if let Some(url) = &config.client_metadata_url {
+        let usable = url::Url::parse(url)
+            .is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some() && u.path() != "/");
+        if !usable {
+            return Err(
+                "oauth.client_metadata_url must be an https URL with a path, e.g. \
+                 https://example.com/client.json"
+                    .to_string(),
+            );
+        }
+    }
+    if let Some(uri) = &config.redirect_uri
+        && !url::Url::parse(uri).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+    {
+        return Err("oauth.redirect_uri must be an http(s) URL".to_string());
+    }
+
+    if let Some(value) = table.get("client_secret") {
+        let secret = match value {
+            toml::Value::String(s) if s.is_empty() => return Err("oauth.client_secret is empty".to_string()),
+            other => resolve_value("oauth", "client_secret", other)?,
+        };
+        config.client_secret = Some(secret);
+    }
+    if config.client_secret.is_some() && config.client_id.is_none() {
+        return Err("oauth.client_secret needs oauth.client_id: the secret belongs to a pre-registered client".to_string());
+    }
+
+    match table.get("scopes") {
+        None => {}
+        Some(toml::Value::Array(items)) => {
+            for item in items {
+                match item {
+                    toml::Value::String(s) if !s.is_empty() && !s.contains(char::is_whitespace) => {
+                        config.scopes.push(s.clone());
+                    }
+                    _ => return Err("oauth.scopes must be an array of non-empty strings without spaces".to_string()),
+                }
+            }
+        }
+        Some(_) => return Err("oauth.scopes must be an array of strings".to_string()),
+    }
+
+    match table.get("extra_auth_params") {
+        None => {}
+        Some(toml::Value::Table(params)) => {
+            let mut names: Vec<&String> = params.keys().collect();
+            names.sort();
+            for name in names {
+                if RESERVED_AUTH_PARAMS.contains(&name.as_str()) {
+                    return Err(format!(
+                        "oauth.extra_auth_params.{name} is set by the sign-in itself and cannot be overridden"
+                    ));
+                }
+                match &params[name] {
+                    toml::Value::String(v) => {
+                        config.extra_auth_params.insert(name.clone(), v.clone());
+                    }
+                    _ => return Err(format!("oauth.extra_auth_params.{name} must be a string")),
+                }
+            }
+        }
+        Some(_) => return Err("oauth.extra_auth_params must be a table of strings".to_string()),
+    }
+
+    Ok(Some(config))
 }
 
 /// Resolve every value in one `env` or `headers` table, or name the first
@@ -998,5 +1157,345 @@ transport = "unix_socket"
         .unwrap();
         assert!(on_http.servers.is_empty());
         assert!(on_http.invalid[0].reason.contains("unix_socket only"), "{}", on_http.invalid[0].reason);
+    }
+
+    // ---- oauth -----------------------------------------------------------
+
+    fn oauth_reason(toml: &str) -> String {
+        let load = load_mcp_config_toml(toml).unwrap();
+        assert!(load.servers.is_empty(), "the entry must be dropped: {:?}", load.servers);
+        assert_eq!(load.invalid.len(), 1, "{:?}", load.invalid);
+        assert_eq!(load.warnings.len(), 1);
+        load.invalid[0].reason.clone()
+    }
+
+    #[test]
+    fn oauth_is_off_unless_asked_for() {
+        let load = load_mcp_config_toml(
+            r#"
+            [servers.a]
+            transport = "streamable_http"
+            url = "https://mcp.example/mcp"
+            "#,
+        )
+        .unwrap();
+        assert!(load.servers[0].oauth.is_none());
+    }
+
+    #[test]
+    fn oauth_true_means_discover_and_register() {
+        let load = load_mcp_config_toml(
+            r#"
+            [servers.a]
+            transport = "streamable_http"
+            url = "https://mcp.example/mcp"
+            oauth = true
+            "#,
+        )
+        .unwrap();
+        assert!(load.invalid.is_empty(), "{:?}", load.invalid);
+        assert_eq!(load.servers[0].oauth, Some(McpOAuthConfig::default()));
+    }
+
+    #[test]
+    fn oauth_false_is_off_on_any_transport() {
+        let load = load_mcp_config_toml(
+            r#"
+            [servers.http]
+            transport = "streamable_http"
+            url = "https://mcp.example/mcp"
+            oauth = false
+            headers.Authorization = "Bearer static"
+
+            [servers.local]
+            command = "x"
+            oauth = false
+            "#,
+        )
+        .unwrap();
+        assert!(load.invalid.is_empty(), "{:?}", load.invalid);
+        assert_eq!(load.servers.len(), 2);
+        assert!(load.servers.iter().all(|s| s.oauth.is_none()));
+    }
+
+    #[test]
+    fn an_empty_oauth_table_is_oauth_true() {
+        let load = load_mcp_config_toml(
+            r#"
+            [servers.a]
+            transport = "streamable_http"
+            url = "https://mcp.example/mcp"
+            [servers.a.oauth]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(load.servers[0].oauth, Some(McpOAuthConfig::default()));
+    }
+
+    #[test]
+    fn the_oauth_table_parses_every_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client-secret");
+        std::fs::write(&path, "  secret-from-file\n").unwrap();
+        let toml = format!(
+            r#"
+            [servers.a]
+            transport = "streamable_http"
+            url = "https://mcp.example/mcp"
+
+            [servers.a.oauth]
+            client_id = "app-1"
+            client_secret = {{ file = "{}" }}
+            client_metadata_url = "https://kaijutsu.example/client.json"
+            scopes = ["read", "write"]
+            redirect_uri = "http://127.0.0.1:9999/cb"
+            extra_auth_params = {{ audience = "https://api.example", prompt = "consent" }}
+            "#,
+            path.to_str().unwrap()
+        );
+        let load = load_mcp_config_toml(&toml).unwrap();
+        assert!(load.invalid.is_empty(), "{:?}", load.invalid);
+        let oauth = load.servers[0].oauth.clone().unwrap();
+        assert_eq!(oauth.client_id.as_deref(), Some("app-1"));
+        assert_eq!(oauth.client_secret.as_deref(), Some("secret-from-file"));
+        assert_eq!(oauth.client_metadata_url.as_deref(), Some("https://kaijutsu.example/client.json"));
+        assert_eq!(oauth.scopes, vec!["read", "write"]);
+        assert_eq!(oauth.redirect_uri.as_deref(), Some("http://127.0.0.1:9999/cb"));
+        assert_eq!(oauth.extra_auth_params["audience"], "https://api.example");
+        assert_eq!(oauth.extra_auth_params["prompt"], "consent");
+    }
+
+    #[test]
+    fn the_client_secret_takes_a_literal_or_an_env_source() {
+        // SAFETY: single-threaded test; unique var name avoids cross-test races.
+        unsafe {
+            std::env::set_var("KAIJUTSU_MCP_TOML_TEST_OAUTH_SECRET", "secret-from-env");
+        }
+        let load = load_mcp_config_toml(
+            r#"
+            [servers.env]
+            transport = "streamable_http"
+            url = "https://mcp.example/mcp"
+            oauth = { client_id = "a", client_secret = { env = "KAIJUTSU_MCP_TOML_TEST_OAUTH_SECRET" } }
+
+            [servers.literal]
+            transport = "streamable_http"
+            url = "https://mcp.example/mcp"
+            oauth = { client_id = "a", client_secret = "secret-literal" }
+            "#,
+        )
+        .unwrap();
+        // SAFETY: single-threaded test cleanup.
+        unsafe {
+            std::env::remove_var("KAIJUTSU_MCP_TOML_TEST_OAUTH_SECRET");
+        }
+        assert!(load.invalid.is_empty(), "{:?}", load.invalid);
+        assert_eq!(load.servers[0].oauth.as_ref().unwrap().client_secret.as_deref(), Some("secret-from-env"));
+        assert_eq!(load.servers[1].oauth.as_ref().unwrap().client_secret.as_deref(), Some("secret-literal"));
+    }
+
+    #[test]
+    fn the_client_id_takes_a_file_or_env_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client-id");
+        std::fs::write(&path, "  id-from-file\n").unwrap();
+        let empty = dir.path().join("empty-id");
+        std::fs::write(&empty, "  \n").unwrap();
+        // SAFETY: single-threaded test; unique var name avoids cross-test races.
+        unsafe {
+            std::env::set_var("KAIJUTSU_MCP_TOML_TEST_OAUTH_ID", "id-from-env");
+        }
+        let load = load_mcp_config_toml(&format!(
+            r#"
+            [servers.file]
+            transport = "streamable_http"
+            url = "https://mcp.example/mcp"
+            oauth = {{ client_id = {{ file = "{}" }} }}
+
+            [servers.env]
+            transport = "streamable_http"
+            url = "https://mcp.example/mcp"
+            oauth = {{ client_id = {{ env = "KAIJUTSU_MCP_TOML_TEST_OAUTH_ID" }}, client_secret = "s" }}
+
+            [servers.blank]
+            transport = "streamable_http"
+            url = "https://mcp.example/mcp"
+            oauth = {{ client_id = {{ file = "{}" }} }}
+            "#,
+            path.to_str().unwrap(),
+            empty.to_str().unwrap()
+        ))
+        .unwrap();
+        // SAFETY: single-threaded test cleanup.
+        unsafe {
+            std::env::remove_var("KAIJUTSU_MCP_TOML_TEST_OAUTH_ID");
+        }
+        let id_of = |name: &str| {
+            load.servers.iter().find(|s| s.name == name).and_then(|s| s.oauth.as_ref()?.client_id.clone())
+        };
+        assert_eq!(id_of("file").as_deref(), Some("id-from-file"));
+        assert_eq!(id_of("env").as_deref(), Some("id-from-env"));
+        assert_eq!(load.invalid.len(), 1, "{:?}", load.invalid);
+        assert!(load.invalid[0].reason.contains("oauth.client_id"), "{}", load.invalid[0].reason);
+    }
+
+    #[test]
+    fn oauth_on_stdio_or_unix_socket_fails_the_entry() {
+        for toml in [
+            r#"
+            [servers.a]
+            command = "x"
+            oauth = true
+            "#,
+            r#"
+            [servers.a]
+            transport = "unix_socket"
+            socket = "/tmp/a.sock"
+            oauth = { client_id = "a" }
+            "#,
+        ] {
+            let reason = oauth_reason(toml);
+            assert!(reason.contains("streamable_http only"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn oauth_beside_a_static_authorization_header_fails_the_entry() {
+        for name in ["authorization", "Authorization", "AUTHORIZATION"] {
+            let reason = oauth_reason(&format!(
+                r#"
+                [servers.a]
+                transport = "streamable_http"
+                url = "https://mcp.example/mcp"
+                oauth = true
+                headers.{name} = "Bearer static"
+                "#
+            ));
+            assert!(reason.contains("headers.authorization"), "{reason}");
+        }
+        // Other headers coexist with oauth.
+        let load = load_mcp_config_toml(
+            r#"
+            [servers.a]
+            transport = "streamable_http"
+            url = "https://mcp.example/mcp"
+            oauth = true
+            headers.x-team = "kaijutsu"
+            "#,
+        )
+        .unwrap();
+        assert!(load.invalid.is_empty(), "{:?}", load.invalid);
+    }
+
+    #[test]
+    fn a_client_secret_without_a_client_id_fails_the_entry() {
+        let reason = oauth_reason(
+            r#"
+            [servers.a]
+            transport = "streamable_http"
+            url = "https://mcp.example/mcp"
+            oauth = { client_secret = "s3cr3t-value" }
+            "#,
+        );
+        assert!(reason.contains("oauth.client_secret needs oauth.client_id"), "{reason}");
+    }
+
+    #[test]
+    fn unknown_keys_and_bad_types_inside_oauth_fail_cleanly() {
+        let head = r#"
+            [servers.a]
+            transport = "streamable_http"
+            url = "https://mcp.example/mcp"
+        "#;
+        let cases = [
+            ("oauth = { clientid = \"a\" }", "oauth.clientid: unknown key"),
+            ("oauth = { client_id = 7 }", "oauth.client_id must be a string"),
+            ("oauth = { client_id = \"\" }", "oauth.client_id is empty"),
+            ("oauth = { scopes = \"read\" }", "oauth.scopes must be an array"),
+            ("oauth = { scopes = [\"a b\"] }", "oauth.scopes must be an array of non-empty strings"),
+            ("oauth = { scopes = [1] }", "oauth.scopes must be an array of non-empty strings"),
+            ("oauth = { extra_auth_params = \"x\" }", "oauth.extra_auth_params must be a table"),
+            ("oauth = { extra_auth_params = { a = 1 } }", "oauth.extra_auth_params.a must be a string"),
+            ("oauth = { extra_auth_params = { state = \"x\" } }", "cannot be overridden"),
+            ("oauth = { extra_auth_params = { redirect_uri = \"x\" } }", "cannot be overridden"),
+            ("oauth = { client_metadata_url = \"http://x.example/c.json\" }", "must be an https URL"),
+            ("oauth = { client_metadata_url = \"https://x.example/\" }", "must be an https URL"),
+            ("oauth = { redirect_uri = \"not a url\" }", "must be an http(s) URL"),
+            ("oauth = { client_id = \"a\", client_secret = 5 }", "oauth.client_secret must be a string"),
+            ("oauth = { client_id = \"a\", client_secret = { fil = \"x\" } }", "unknown source 'fil'"),
+            ("oauth = \"yes\"", "oauth must be true, false"),
+            ("oauth = 1", "oauth must be true, false"),
+        ];
+        for (line, expect) in cases {
+            let reason = oauth_reason(&format!("{head}\n{line}\n"));
+            assert!(reason.contains(expect), "{line}: {reason}");
+        }
+    }
+
+    #[test]
+    fn an_unresolvable_client_secret_fails_its_entry_and_spares_its_neighbors() {
+        let load = load_mcp_config_toml(
+            r#"
+            [servers.broken]
+            transport = "streamable_http"
+            url = "https://mcp.example/mcp"
+            oauth = { client_id = "a", client_secret = { file = "/nonexistent/oauth-secret" } }
+
+            [servers.fine]
+            command = "y"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(load.servers.len(), 1);
+        assert_eq!(load.servers[0].name, "fine");
+        assert!(load.invalid[0].reason.contains("oauth.client_secret"), "{}", load.invalid[0].reason);
+        assert!(load.invalid[0].reason.contains("/nonexistent/oauth-secret"), "names the source");
+    }
+
+    /// A reason is logged and shown to players: whatever the entry's
+    /// `client_secret` held, no failure may quote it.
+    #[test]
+    fn no_oauth_failure_carries_the_client_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client-secret");
+        std::fs::write(&path, "file-secret-value-9f3a").unwrap();
+        let file_secret = format!("{{ file = \"{}\" }}", path.to_str().unwrap());
+
+        let failing_tails = [
+            // Secret without an id.
+            String::new(),
+            // Secret beside an id, but a later key is wrong.
+            "client_id = \"a\"\nscopes = \"read\"".to_string(),
+            "client_id = \"a\"\nbogus = true".to_string(),
+            "client_id = \"a\"\nextra_auth_params = { state = \"x\" }".to_string(),
+            "client_id = \"a\"\nredirect_uri = \"not a url\"".to_string(),
+        ];
+        for secret in ["\"literal-secret-value-7c1d\"".to_string(), file_secret] {
+            for tail in &failing_tails {
+                let toml = format!(
+                    "[servers.a]\ntransport = \"streamable_http\"\nurl = \"https://mcp.example/mcp\"\n\
+                     [servers.a.oauth]\nclient_secret = {secret}\n{tail}\n"
+                );
+                let load = load_mcp_config_toml(&toml).unwrap();
+                assert!(load.servers.is_empty(), "{toml}");
+                for text in load.invalid.iter().map(|i| i.reason.as_str()).chain(load.warnings.iter().map(String::as_str)) {
+                    for leaked in ["literal-secret-value-7c1d", "file-secret-value-9f3a"] {
+                        assert!(!text.contains(leaked), "the failure leaked the secret: {text}");
+                    }
+                }
+            }
+        }
+
+        // A resolved secret never shows in the config's Debug either.
+        let load = load_mcp_config_toml(
+            r#"
+            [servers.a]
+            transport = "streamable_http"
+            url = "https://mcp.example/mcp"
+            oauth = { client_id = "a", client_secret = "debug-secret-value-2b8e" }
+            "#,
+        )
+        .unwrap();
+        assert!(!format!("{:?}", load.servers[0]).contains("debug-secret-value-2b8e"));
     }
 }
