@@ -609,13 +609,14 @@ impl App {
         self.wrap.forget_context(id);
     }
 
-    /// Who a block's divider names: the local user for their own text, the
-    /// context's model for a reply, otherwise the role.
+    /// Who a block's divider names on the left: the local user for their own
+    /// text, the context's performer for a model reply (its model leaf sits on
+    /// the right), otherwise the role.
     pub fn speaker_for(&self, block: &BlockSnapshot, info: Option<&ContextInfo>) -> String {
         match block.role {
             Role::User => self.identity.clone(),
             Role::Model => info
-                .map(|c| model_leaf(&c.model).to_string())
+                .and_then(|c| c.performer.clone())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "model".to_string()),
             Role::System => match block.kind {
@@ -627,6 +628,12 @@ impl App {
             Role::Tool => block.tool_name.clone().unwrap_or_else(|| "tool".to_string()),
             Role::Asset => "asset".to_string(),
         }
+    }
+
+    /// The context's chat model leaf (`"deepseek/deepseek-v4"` → `"deepseek-v4"`),
+    /// or `None` when unconfigured.
+    pub fn model_for<'a>(&self, info: Option<&'a ContextInfo>) -> Option<&'a str> {
+        info.map(|c| model_leaf(&c.model)).filter(|s| !s.is_empty())
     }
 
     /// The block's parent and grandparent from its context's mirror — the
@@ -899,19 +906,17 @@ impl App {
     }
 }
 
-/// A tool call's header parts — its tool name and its one-line argument —
-/// or `(None, None)` for any other block (`present::BlockView::tool`).
-pub fn tool_header(block: &BlockSnapshot) -> (Option<&str>, Option<String>) {
+/// A tool call's header tool name, or `None` for any other block
+/// (`present::BlockView::tool`).
+pub fn tool_header(block: &BlockSnapshot) -> Option<&str> {
     if block.kind != BlockKind::ToolCall {
-        return (None, None);
+        return None;
     }
-    let tool = block.tool_name.as_deref().filter(|t| !t.is_empty()).or(Some("call"));
-    let input = block.tool_input.as_deref().unwrap_or(block.content.as_str());
-    (tool, crate::inflight::one_line_arg(input))
+    block.tool_name.as_deref().filter(|t| !t.is_empty()).or(Some("call"))
 }
 
 /// `"deepseek/deepseek-v4"` → `"deepseek-v4"`.
-fn model_leaf(model: &str) -> &str {
+pub fn model_leaf(model: &str) -> &str {
     model.rsplit('/').next().unwrap_or(model)
 }
 
@@ -995,12 +1000,11 @@ mod tests {
     fn wrap_one(app: &mut App, context: ContextId) {
         let blk = block(context, 1, BlockKind::Text, Role::Model);
         let view = BlockView {
-            speaker: "claude",
+            speaker: "coder",
             performer: "coder",
             stamp: "14:02:11",
             show_divider: false,
             tool: None,
-            arg: None,
             lineage: Vec::new(),
             collapsed: false,
             local_ctx: Some(context),
@@ -1282,10 +1286,17 @@ mod tests {
     }
 
     #[test]
-    fn the_divider_names_the_model_for_a_reply() {
-        let (app, aid, _) = app_with_two();
+    fn the_divider_names_the_performer_and_model_for_a_reply() {
+        let (mut app, aid, _) = app_with_two();
         let b = block(aid, 1, BlockKind::Text, Role::Model);
-        assert_eq!(app.speaker_for(&b, app.info(aid)), "deepseek-v4");
+        assert_eq!(app.speaker_for(&b, app.info(aid)), "model", "falls back when no performer is set");
+        assert_eq!(app.model_for(app.info(aid)), Some("deepseek-v4"));
+
+        let mut info = app.info(aid).unwrap().clone();
+        info.performer = Some("senpai".to_string());
+        app.set_contexts(vec![info]);
+        assert_eq!(app.speaker_for(&b, app.info(aid)), "senpai");
+        assert_eq!(app.model_for(app.info(aid)), Some("deepseek-v4"));
     }
 
     #[test]

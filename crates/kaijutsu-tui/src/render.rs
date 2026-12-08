@@ -104,13 +104,17 @@ fn run_text_summary<'a>(
     app: &App,
     info: Option<&kaijutsu_client::ContextInfo>,
     tail: &'a [BlockSnapshot],
+    role: kaijutsu_types::Role,
     speaker: &str,
 ) -> Option<&'a str> {
     for next in tail {
         if next.status == Status::Draft {
             continue;
         }
-        if next.kind == kaijutsu_types::BlockKind::ToolCall || app.speaker_for(next, info) != speaker {
+        if next.kind == kaijutsu_types::BlockKind::ToolCall
+            || next.role != role
+            || app.speaker_for(next, info) != speaker
+        {
             break;
         }
         if next.kind == kaijutsu_types::BlockKind::Text
@@ -139,7 +143,7 @@ fn transcript_plan(app: &App) -> Vec<(BlockSnapshot, BlockPlan)> {
     };
     let info = app.info(context_id);
     let mut out = Vec::new();
-    let mut last_speaker: Option<String> = None;
+    let mut last_speaker: Option<(kaijutsu_types::Role, String)> = None;
     let mut last_block = None;
     let blocks = view.mirror.blocks();
     for (idx, block) in blocks.iter().enumerate() {
@@ -152,9 +156,11 @@ fn transcript_plan(app: &App) -> Vec<(BlockSnapshot, BlockPlan)> {
         // text by the same model does not hide their command or gate verdict.
         let show_divider = !pair
             && (block.kind == kaijutsu_types::BlockKind::ToolCall
-                || last_speaker.as_deref() != Some(speaker.as_str()));
-        let gap = !pair && speaker_gap(show_divider, last_speaker.as_deref());
-        last_speaker = Some(speaker.clone());
+                || last_speaker
+                    .as_ref()
+                    .is_none_or(|(role, prev)| *role != block.role || prev != &speaker));
+        let gap = !pair && speaker_gap(show_divider, last_speaker.as_ref().map(|(_, s)| s.as_str()));
+        last_speaker = Some((block.role, speaker.clone()));
         last_block = Some((block.id, block.kind));
         if crate::inflight::takes_from_stream(block) {
             continue;
@@ -164,14 +170,23 @@ fn transcript_plan(app: &App) -> Vec<(BlockSnapshot, BlockPlan)> {
                 block.summary.as_deref().filter(|s| !s.is_empty())
             }
             kaijutsu_types::BlockKind::Thinking if show_divider => {
-                run_text_summary(app, info, &blocks[idx + 1..], &speaker)
+                run_text_summary(app, info, &blocks[idx + 1..], block.role, &speaker)
             }
             _ => None,
         };
-        let stamp = match meta {
-            Some(meta) => format!("{meta} · {}", wallclock(block.created_at)),
-            None => wallclock(block.created_at),
-        };
+        let chat_model = (block.role == kaijutsu_types::Role::Model)
+            .then(|| app.model_for(info))
+            .flatten();
+        let clock = wallclock(block.created_at);
+        let mut parts: Vec<&str> = Vec::with_capacity(3);
+        if let Some(model) = chat_model {
+            parts.push(model);
+        }
+        if let Some(meta) = meta {
+            parts.push(meta);
+        }
+        parts.push(&clock);
+        let stamp = parts.join(" · ");
         out.push((
             block.clone(),
             BlockPlan {
@@ -320,7 +335,7 @@ fn render_block_window_slice(
             }
             if item.show_divider {
                 if rem_skip == 0 && rem_take > 0 {
-                    let (header, _) = crate::present::divider_text(&view, width);
+                    let header = crate::present::divider_text(&view, width);
                     out.push(Line::from(ratatui::text::Span::styled(header, palette.divider())));
                     rem_take -= 1;
                 } else {
@@ -360,7 +375,7 @@ fn render_block_plain_lines(
         if let Some(entry) = app.inline_scores.measure(block, ver, width, app.kitty.cell_px, &palette) {
             let mut lines = entry.render_plain_lines();
             if item.show_divider {
-                let (header, _) = crate::present::divider_text(&view, width);
+                let header = crate::present::divider_text(&view, width);
                 lines.insert(0, Line::from(ratatui::text::Span::styled(header, palette.divider())));
             }
             return lines;
@@ -552,14 +567,18 @@ fn block_view<'a>(
     performer: &'a str,
     block: &'a BlockSnapshot,
 ) -> crate::present::BlockView<'a> {
-    let (tool, arg) = crate::app::tool_header(block);
+    let tool = crate::app::tool_header(block);
+    let performer = if block.role == kaijutsu_types::Role::Model && performer == crate::app::NO_PERFORMER {
+        ""
+    } else {
+        performer
+    };
     crate::present::BlockView {
         speaker: &item.speaker,
         performer,
         stamp: &item.stamp,
         show_divider: item.show_divider,
         tool,
-        arg,
         lineage: Vec::new(),
         collapsed: item.collapsed,
         local_ctx: Some(block.id.context_id),
@@ -641,6 +660,7 @@ pub fn band_frame(app: &mut App, width: u16, now_millis: u64, armed: bool) -> Ba
     let current_info = app.current.and_then(|id| app.info(id));
     let strip_hud = crate::inflight::StripHud {
         hud: current_info.map(|c| &c.hud),
+        chat_model: app.model_for(current_info),
         open_phase,
         bg_running: current_info.map_or(0, |c| c.background_running_count),
         bg_oldest_age: current_info
@@ -1460,8 +1480,8 @@ mod tests {
         assert_eq!(rows[1], "and getattr?");
         assert_eq!(rows[2], "", "one blank row of air above the next speaker");
         assert!(
-            rows[3].starts_with("─ deepseek-v4 · coder ─"),
-            "the model's divider follows: {rows:?}"
+            rows[3].starts_with("─ coder ─") && rows[3].contains("deepseek-v4 · "),
+            "the model's divider follows with the chat model on the right: {rows:?}"
         );
         assert_eq!(rows[4], "rename and getattr share the cause.");
         assert!(rows[6].starts_with('❯'), "the draft is the band's second row: {rows:?}");
@@ -1542,8 +1562,9 @@ mod tests {
         );
     }
 
-    /// With nothing in flight the separator row is a clean horizontal rule
-    /// directly above `❯`, so the band's row count is the same in both states.
+    /// With nothing in flight the separator row is a horizontal rule carrying
+    /// the current chat model on the right directly above `❯`, so the band's
+    /// row count is the same in both states.
     #[test]
     fn the_strip_row_is_present_when_empty() {
         let (mut app, _) = fixture();
@@ -1551,10 +1572,12 @@ mod tests {
         let prompt = band.iter().position(|l| l.spans.iter().any(|s| s.content.contains('❯'))).expect("prompt row");
         let strip = &band[prompt - 1];
         let text: String = strip.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(text, "─".repeat(40), "an idle strip is a full-width horizontal rule");
+        assert_eq!(text.chars().count(), 40);
+        assert!(text.starts_with("───") && text.ends_with(" deepseek-v4 ─"), "got {text:?}");
     }
 
-    /// A tool call and its result render under a single pair header.
+    /// A tool call and its result render under a single pair header, with the
+    /// command below the divider rather than crowded into the rule.
     #[test]
     fn a_tool_pair_renders_under_one_header() {
         let (mut app, id) = fixture();
@@ -1578,12 +1601,19 @@ mod tests {
         snapshot(&mut app, id, vec![call, result, after]);
 
         let rows = transcript_text(&mut app, 96);
-        let header = rows.iter().position(|r| r.starts_with("─ deepseek-v4 · shell ─ kj ledger list ─")).expect("the pair header");
-        assert_eq!(rows[header + 1], "(no pending approvals)", "the result follows the header directly: {rows:?}");
+        let header = rows
+            .iter()
+            .position(|r| r.starts_with("─ coder · shell ─") && r.contains("deepseek-v4 · "))
+            .expect("the pair header");
+        assert!(!rows[header].contains("kj ledger list"), "command stays out of the divider: {rows:?}");
+        assert_eq!(rows[header + 1], "shell: kj ledger list", "the command renders below the header: {rows:?}");
+        assert_eq!(rows[header + 2], "(no pending approvals)", "the result follows the command directly: {rows:?}");
         assert_eq!(rows.iter().filter(|r| r.contains("· shell")).count(), 1, "one header for the pair: {rows:?}");
-        assert!(!rows.iter().any(|r| r.contains(r#"{"command""#)), "the call body folded into the header: {rows:?}");
         let next = rows.iter().position(|r| r == "Nothing pending.").expect("the model's next words");
-        assert!(rows[next - 1].starts_with("─ deepseek-v4 · coder ─"), "the model's words get their divider back: {rows:?}");
+        assert!(
+            rows[next - 1].starts_with("─ coder ─") && rows[next - 1].contains("deepseek-v4 · "),
+            "the model's words get their divider back: {rows:?}"
+        );
     }
 
     /// A draft past one row grows the band, and the transcript gives up the
@@ -1879,7 +1909,10 @@ mod tests {
         let first = rows.iter().position(|r| r == "thought 0").unwrap_or_else(|| panic!("inline: {rows:?}"));
         assert_eq!(rows[first + 1], "thought 1", "{rows:?}");
         assert_eq!(rows[first + 2], "thought 2", "{rows:?}");
-        assert!(rows[first - 1].starts_with("─ deepseek-v4 · coder ─"), "under the model's divider: {rows:?}");
+        assert!(
+            rows[first - 1].starts_with("─ coder ─") && rows[first - 1].contains("deepseek-v4 · "),
+            "under the model's divider: {rows:?}"
+        );
         assert_eq!(rows.iter().filter(|r| r.starts_with("thought")).count(), 3, "drawn once: {rows:?}");
         assert!(overlay_lines(&mut app, 80).is_empty(), "no overlay takes rows for it");
     }
@@ -1919,9 +1952,11 @@ mod tests {
         let rows = transcript_text(&mut app, 80);
         let header = rows
             .iter()
-            .position(|r| r.starts_with("─ deepseek-v4 · builtin.shell.shell ─ cargo build"))
+            .position(|r| r.starts_with("─ coder · builtin.shell.shell ─") && r.contains("deepseek-v4 · "))
             .unwrap_or_else(|| panic!("the call's header: {rows:?}"));
-        assert_eq!(rows[header + 1], "▸ 40 lines · line 39", "{rows:?}");
+        assert!(!rows[header].contains("cargo build"), "command stays out of divider: {rows:?}");
+        assert_eq!(rows[header + 1], "builtin.shell.shell: cargo build", "{rows:?}");
+        assert_eq!(rows[header + 2], "▸ 40 lines · line 39", "{rows:?}");
         assert!(!rows.iter().any(|r| r == "line 20"), "{rows:?}");
 
         let mut blocks = long_result(id, 3);
@@ -2137,11 +2172,19 @@ mod tests {
         let drawn = text_of(&transcript_all_lines(&mut app, 96));
         let header = drawn
             .iter()
-            .find(|line| line.starts_with("─ deepseek-v4 · shell_write ─ cargo test"))
+            .find(|line| line.starts_with("─ coder · shell_write ─"))
             .unwrap_or_else(|| panic!("expected ToolCall header after Thinking: {drawn:?}"));
         assert!(
-            header.contains("jev-1.13 🌊 ✓ .97 · "),
-            "expected gate stamp on ToolCall header: {header:?}"
+            !header.contains("cargo test"),
+            "command should render below the divider: {header:?}"
+        );
+        assert!(
+            header.contains("deepseek-v4 · jev-1.13 🌊 ✓ .97 · "),
+            "expected chat model left of gate stamp on ToolCall header: {header:?}"
+        );
+        assert!(
+            drawn.iter().any(|line| line == "shell_write: cargo test"),
+            "expected command body below header: {drawn:?}"
         );
     }
 
@@ -2156,9 +2199,9 @@ mod tests {
 
         let drawn = text_of(&transcript_all_lines(&mut app, 96));
         assert!(
-            drawn[0].starts_with("─ deepseek-v4 · coder ─")
-                && drawn[0].contains("🌊 · 31.4t/s · H ▂▃▅ · "),
-            "expected model telemetry before time on divider: {drawn:?}"
+            drawn[0].starts_with("─ coder ─")
+                && drawn[0].contains("deepseek-v4 · 🌊 · 31.4t/s · H ▂▃▅ · "),
+            "expected chat model and telemetry before time on divider: {drawn:?}"
         );
         assert_eq!(
             drawn[1], "▸ thinking · 3 lines · check the crate layout",
