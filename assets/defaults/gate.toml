@@ -120,6 +120,7 @@
 #
 #   [rc.kohai.guardian]
 #   character = "oss-guardian"              # override default guardian per rc directory (or [character.<name>.guardian])
+#   allow_at = 0.75                         # optional per-section decisions threshold override; 0 < x <= 1
 #
 #   [rc.toolie.guardian]
 #   enabled = false                         # opt out a directory or character from bound model judges
