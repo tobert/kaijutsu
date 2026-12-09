@@ -2131,6 +2131,21 @@ mod tests {
         assert!(!screen.iter().any(|r| r.starts_with('❯')), "compose row hidden in full-screen browser: {screen:?}");
     }
 
+    /// The browser opens with its cursor on the attached context and shows
+    /// that context's open ask as `!`.
+    #[test]
+    fn draw_picker_opens_on_the_attached_context_and_flags_its_ask() {
+        let (mut app, id) = fixture();
+        app.open_asks.insert("r-1".into(), crate::asks::fixtures::summary("r-1", id, "rm"));
+        app.open_picker(60_000);
+        let mut terminal = Terminal::new(TestBackend::new(110, 16)).expect("test backend");
+        draw_picker(&mut terminal, &app, false).expect("draw picker");
+        let screen = rows(&terminal);
+        let selected = screen.iter().find(|r| r.starts_with('›')).unwrap_or_else(|| panic!("no cursor row: {screen:?}"));
+        assert!(selected.contains("kaijutsu*"), "cursor on the attached context: {selected:?}");
+        assert!(selected.contains(" ! "), "the ask flag: {selected:?}");
+    }
+
     #[test]
     fn settled_tool_call_summary_renders_as_gate_stamp_on_divider() {
         let (mut app, id) = fixture();

@@ -6,7 +6,7 @@
 //! line per context from `ServerEvent`. `next_onset`/`rearm` handle beat-timer
 //! scheduling for `run.rs`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -43,9 +43,9 @@ const TAIL_CHARS: usize = 90;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub context_id: ContextId,
-    /// The seat digit — `Some` only in ACTIVE, matching the well and the
-    /// status line (`Ctrl+A <digit>` and the picker digit both name this
-    /// same seat).
+    /// The seat digit `0–9`, counted across ACTIVE then RECENT — the same
+    /// order as [`kaijutsu_client::rank::ranked_seats`], the status line,
+    /// and `Ctrl+A <digit>`. `None` past the tenth seat and in the horizon.
     pub digit: Option<usize>,
     pub label: String,
     pub performer: String,
@@ -54,9 +54,15 @@ pub struct Row {
     /// `@` — activity since this context was last on screen (the same flag
     /// the status line's rank carries).
     pub activity: bool,
+    /// `!` — an approval ask is open on this context.
+    pub ask: bool,
+    /// The kernel reports the context running, or this client saw its turn
+    /// start and not yet end.
     pub running: bool,
     pub errored: bool,
     pub paused: bool,
+    pub demoted: bool,
+    pub concluded: bool,
     /// Age of `last_activity_at` (or `created_at` if never touched), in
     /// milliseconds.
     pub age_ms: u64,
@@ -110,19 +116,22 @@ pub fn track_row_from(info: &TrackInfo) -> TrackRow {
     TrackRow { id: info.id.clone(), score_context_id: info.score_context_id, playing: info.playing, bpm, bar, beat }
 }
 
-fn row_from(info: &ContextInfo, digit: Option<usize>, activity: bool, tails: &PickerTails, now_millis: u64) -> Row {
+fn row_from(info: &ContextInfo, digit: Option<usize>, inputs: &PickerInputs<'_>) -> Row {
     Row {
         context_id: info.id,
         digit,
         label: if info.label.is_empty() { info.id.short() } else { info.label.clone() },
         performer: info.performer.clone().unwrap_or_else(|| crate::app::NO_PERFORMER.to_string()),
-        chatter: tails.chatter(info.id, now_millis, CHATTER_WINDOW_MS),
-        activity,
-        running: info.live_status == Status::Running,
+        chatter: inputs.tails.chatter(info.id, inputs.now_millis, CHATTER_WINDOW_MS),
+        activity: inputs.activity.contains(&info.id),
+        ask: inputs.asks.contains(&info.id),
+        running: info.live_status == Status::Running || inputs.running.contains(&info.id),
         errored: info.live_status == Status::Error,
         paused: info.paused_at.is_some(),
-        age_ms: now_millis.saturating_sub(info.last_activity_at.unwrap_or(info.created_at)),
-        tail: tails.last(info.id).map(str::to_string),
+        demoted: info.demoted_at.is_some(),
+        concluded: info.concluded_at.is_some(),
+        age_ms: inputs.now_millis.saturating_sub(info.last_activity_at.unwrap_or(info.created_at)),
+        tail: inputs.tails.last(info.id).map(str::to_string),
     }
 }
 
@@ -228,40 +237,47 @@ pub enum Section {
     Tracks,
 }
 
-impl Section {
-    fn next(self) -> Self {
-        match self {
-            Section::Active => Section::Recent,
-            Section::Recent => Section::Tracks,
-            Section::Tracks => Section::Active,
-        }
-    }
-
-    fn prev(self) -> Self {
-        match self {
-            Section::Active => Section::Tracks,
-            Section::Recent => Section::Active,
-            Section::Tracks => Section::Recent,
-        }
-    }
-}
+/// The sections in reading order, which is also navigation order.
+const SECTIONS: [Section; 3] = [Section::Active, Section::Recent, Section::Tracks];
 
 /// What a keystroke asks the caller to do. The picker never touches the
 /// kernel itself — every effect crosses back out through this enum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     None,
-    /// `Esc` from the top level — dismiss the picker.
+    /// Dismiss the picker: `q`, or `Esc` at the top level with no filter.
     Dismiss,
     /// Attach to this context and dismiss.
     Switch(ContextId),
-    /// Run a placement verb: `execute_kj(context_id, argv)` — against the
-    /// picker's TARGET context (the row acted on), not the attached
-    /// context, because a `kj` run authors a tool-call pair into the
-    /// context it runs in and this must land on the row's own transcript,
-    /// not bleed into whatever the picker was opened from.
+    /// Run a placement verb: `execute_kj_quiet(context_id, argv)` — against
+    /// the picker's TARGET context (the row acted on), not the attached
+    /// context. It is quiet because a placement key is a UI gesture: a loud
+    /// `kj` run would author a tool-call pair into that transcript and bump
+    /// its `last_activity_at`, tails and activity flag.
     Placement { context_id: ContextId, argv: Vec<String> },
 }
+
+/// Everything [`PickerModel::build`] and [`PickerModel::refreshed`] read,
+/// borrowed from the app: the roster, the track rows, which contexts carry
+/// the `@` activity flag (the same set the status line's rank reads), which
+/// have a turn running or an ask open, the tail buffer, the context on
+/// screen, and the clock.
+pub struct PickerInputs<'a> {
+    pub contexts: &'a [ContextInfo],
+    pub tracks: &'a [TrackRow],
+    pub activity: &'a HashSet<ContextId>,
+    pub running: &'a HashSet<ContextId>,
+    pub asks: &'a HashSet<ContextId>,
+    pub tails: &'a PickerTails,
+    pub current: Option<ContextId>,
+    pub now_millis: u64,
+}
+
+/// Rows a `PageUp`/`PageDown` moves.
+const PAGE: usize = 10;
+
+/// Seats addressable by digit: `0–9`.
+const SEAT_DIGITS: usize = 10;
 
 pub struct PickerModel {
     pub active: Vec<Row>,
@@ -276,29 +292,25 @@ pub struct PickerModel {
     pub index: usize,
     pub horizon_open: bool,
     filter_editing: bool,
+    /// Where the main list's cursor was when the horizon opened, put back
+    /// when it closes.
+    main_cursor: (Section, usize),
     /// A placement verb whose press on this exact (verb, context) pair came
     /// back latched (`kj context archive`, the demote step that archives),
     /// waiting for a repeat to confirm it. A second press of the SAME verb
-    /// on the SAME row appends `--confirm`; any other key clears it — see
-    /// [`Self::handle_key`] and [`Self::latched`].
+    /// on the SAME row appends `--confirm`; any other keystroke clears it —
+    /// see [`Self::handle_key`] and [`Self::latched`].
     pending_confirm: Option<(char, ContextId)>,
     /// The last placement press, until its result says whether it latched.
     last_placement: Option<(char, ContextId)>,
 }
 
 impl PickerModel {
-    /// Build a fresh picker from the state a caller already has: the last
-    /// `list_contexts` answer, the track rows the refresh keeps on the app,
-    /// which contexts carry the `@` activity flag (the same set the status
-    /// line's rank reads), the tail buffer, and the clock.
-    pub fn build(
-        contexts: &[ContextInfo],
-        tracks: &[TrackRow],
-        activity: &std::collections::HashSet<ContextId>,
-        tails: &PickerTails,
-        now_millis: u64,
-    ) -> Self {
-        let live: Vec<&ContextInfo> = contexts.iter().filter(|c| !c.archived).collect();
+    /// Build a fresh picker from the state a caller already has. The cursor
+    /// starts on the context on screen when it is in ACTIVE or RECENT, else
+    /// on the first row of the first section that has one.
+    pub fn build(inputs: &PickerInputs<'_>) -> Self {
+        let live: Vec<&ContextInfo> = inputs.contexts.iter().filter(|c| !c.archived).collect();
         let by_id: HashMap<ContextId, &ContextInfo> = live.iter().map(|c| (c.id, *c)).collect();
         let lifecycles: Vec<ContextLifecycle<ContextId>> = live
             .iter()
@@ -315,35 +327,44 @@ impl PickerModel {
 
         let row_of = |id: &ContextId, digit: Option<usize>| -> Option<Row> {
             let info = *by_id.get(id)?;
-            Some(row_from(info, digit, activity.contains(id), tails, now_millis))
+            Some(row_from(info, digit, inputs))
         };
 
-        let active: Vec<Row> = placement.rings[Band::Active.index()]
-            .iter()
-            .enumerate()
-            .filter_map(|(i, id)| row_of(id, Some(i)))
-            .collect();
+        // Seats count across ACTIVE then RECENT, as `ranked_seats` does.
+        let seat = |n: usize| (n < SEAT_DIGITS).then_some(n);
+        let active_ids = &placement.rings[Band::Active.index()];
+        let active: Vec<Row> = active_ids.iter().enumerate().filter_map(|(i, id)| row_of(id, seat(i))).collect();
         let recent: Vec<Row> = placement.rings[Band::Recent.index()]
             .iter()
-            .filter_map(|id| row_of(id, None))
+            .enumerate()
+            .filter_map(|(i, id)| row_of(id, seat(active_ids.len() + i)))
             .collect();
         let horizon: Vec<Row> = placement.horizon.iter().filter_map(|id| row_of(id, None)).collect();
 
-        let tracks: Vec<TrackRow> = tracks.to_vec();
-
-        Self {
+        let mut model = Self {
             active,
             recent,
             horizon,
-            tracks,
+            tracks: inputs.tracks.to_vec(),
             filter: String::new(),
             section: Section::Active,
             index: 0,
             horizon_open: false,
             filter_editing: false,
+            main_cursor: (Section::Active, 0),
             pending_confirm: None,
             last_placement: None,
+        };
+        let on_screen = inputs.current.and_then(|id| {
+            [Section::Active, Section::Recent]
+                .into_iter()
+                .find_map(|s| model.position_in(s, id).map(|i| (s, i)))
+        });
+        match on_screen {
+            Some((section, index)) => (model.section, model.index) = (section, index),
+            None => model.ensure_valid_selection(),
         }
+        model
     }
 
     /// Whether the filter input is currently capturing keystrokes.
@@ -360,7 +381,7 @@ impl PickerModel {
         match self.section {
             Section::Active => self.visible_active().get(self.index).map(|r| r.context_id),
             Section::Recent => self.visible_recent().get(self.index).map(|r| r.context_id),
-            Section::Tracks => self.tracks.get(self.index).map(|t| t.score_context_id),
+            Section::Tracks => self.visible_tracks().get(self.index).map(|t| t.score_context_id),
         }
     }
 
@@ -370,21 +391,15 @@ impl PickerModel {
     /// context it was on — a promote moves the row from RECENT to ACTIVE
     /// and the cursor goes with it — and clamps into what remains when
     /// that context left the roster.
-    pub fn refreshed(
-        &self,
-        contexts: &[ContextInfo],
-        tracks: &[TrackRow],
-        activity: &std::collections::HashSet<ContextId>,
-        tails: &PickerTails,
-        now_millis: u64,
-    ) -> Self {
+    pub fn refreshed(&self, inputs: &PickerInputs<'_>) -> Self {
         let selected = self.selected_context();
-        let mut next = Self::build(contexts, tracks, activity, tails, now_millis);
+        let mut next = Self::build(inputs);
         next.filter = self.filter.clone();
         next.section = self.section;
         next.index = self.index;
         next.horizon_open = self.horizon_open;
         next.filter_editing = self.filter_editing;
+        next.main_cursor = self.main_cursor;
         next.pending_confirm = self.pending_confirm;
         next.last_placement = self.last_placement;
         next.follow(selected);
@@ -395,81 +410,174 @@ impl PickerModel {
     /// open: the horizon list when it is, else the section the cursor was
     /// in first and then the others in order, switching section to reach
     /// it. A score context is both a TRACKS row and a context row, so the
-    /// current section wins the tie. Otherwise clamp the index.
+    /// current section wins the tie. Otherwise keep the cursor valid
+    /// ([`Self::ensure_valid_selection`]).
     fn follow(&mut self, target: Option<ContextId>) {
         let found = target.and_then(|id| {
             if self.horizon_open {
                 return self.visible_horizon().iter().position(|r| r.context_id == id).map(|i| (self.section, i));
             }
-            let others = [Section::Active, Section::Recent, Section::Tracks].into_iter().filter(|s| *s != self.section);
-            std::iter::once(self.section).chain(others).find_map(|section| {
-                let at = match section {
-                    Section::Active => self.visible_active().iter().position(|r| r.context_id == id),
-                    Section::Recent => self.visible_recent().iter().position(|r| r.context_id == id),
-                    Section::Tracks => self.tracks.iter().position(|t| t.score_context_id == id),
-                };
-                at.map(|i| (section, i))
-            })
+            let others = SECTIONS.into_iter().filter(|s| *s != self.section);
+            std::iter::once(self.section).chain(others).find_map(|s| self.position_in(s, id).map(|i| (s, i)))
         });
         match found {
             Some((section, index)) => {
                 self.section = section;
                 self.index = index;
             }
-            None => self.index = self.index.min(self.current_len().saturating_sub(1)),
+            None => self.ensure_valid_selection(),
         }
     }
 
-    fn matches(&self, label: &str) -> bool {
-        self.filter.is_empty() || label.to_lowercase().contains(&self.filter.to_lowercase())
+    /// Keep the cursor on a row that is on screen: clamp inside the current
+    /// list, or — when a section has emptied under a filter or a refresh —
+    /// move to the first row of the first section that has one. Never
+    /// leaves the cursor on an empty section while another has rows.
+    fn ensure_valid_selection(&mut self) {
+        if self.horizon_open {
+            self.index = self.index.min(self.visible_horizon().len().saturating_sub(1));
+            return;
+        }
+        let len = self.section_len(self.section);
+        if len > 0 {
+            self.index = self.index.min(len - 1);
+        } else if let Some(first) = self.non_empty_sections().first() {
+            self.section = *first;
+            self.index = 0;
+        } else {
+            self.index = 0;
+        }
+    }
+
+    /// Whether a row matches the filter: case-insensitively against its
+    /// label, performer, or short id.
+    fn matches_row(&self, row: &Row) -> bool {
+        self.matches_any(&[&row.label, &row.performer, &row.context_id.short()])
+    }
+
+    fn matches_any(&self, haystacks: &[&str]) -> bool {
+        if self.filter.is_empty() {
+            return true;
+        }
+        let needle = self.filter.to_lowercase();
+        haystacks.iter().any(|h| h.to_lowercase().contains(&needle))
     }
 
     pub fn visible_active(&self) -> Vec<&Row> {
-        self.active.iter().filter(|r| self.matches(&r.label)).collect()
+        self.active.iter().filter(|r| self.matches_row(r)).collect()
     }
 
     pub fn visible_recent(&self) -> Vec<&Row> {
-        self.recent.iter().filter(|r| self.matches(&r.label)).collect()
+        self.recent.iter().filter(|r| self.matches_row(r)).collect()
     }
 
     pub fn visible_horizon(&self) -> Vec<&Row> {
-        self.horizon.iter().filter(|r| self.matches(&r.label)).collect()
+        self.horizon.iter().filter(|r| self.matches_row(r)).collect()
     }
 
-    fn current_len(&self) -> usize {
-        if self.horizon_open {
-            return self.visible_horizon().len();
-        }
-        match self.section {
+    /// Tracks whose id matches the filter.
+    pub fn visible_tracks(&self) -> Vec<&TrackRow> {
+        self.tracks.iter().filter(|t| self.matches_any(&[&t.id])).collect()
+    }
+
+    /// Visible rows in `section`.
+    fn section_len(&self, section: Section) -> usize {
+        match section {
             Section::Active => self.visible_active().len(),
             Section::Recent => self.visible_recent().len(),
-            Section::Tracks => self.tracks.len(),
+            Section::Tracks => self.visible_tracks().len(),
         }
     }
 
-    fn move_index(&mut self, delta: i32) {
-        let len = self.current_len();
-        if len == 0 {
-            self.index = 0;
+    /// Where `id` sits among the visible rows of `section`.
+    fn position_in(&self, section: Section, id: ContextId) -> Option<usize> {
+        match section {
+            Section::Active => self.visible_active().iter().position(|r| r.context_id == id),
+            Section::Recent => self.visible_recent().iter().position(|r| r.context_id == id),
+            Section::Tracks => self.visible_tracks().iter().position(|t| t.score_context_id == id),
+        }
+    }
+
+    fn non_empty_sections(&self) -> Vec<Section> {
+        SECTIONS.into_iter().filter(|s| self.section_len(*s) > 0).collect()
+    }
+
+    /// The cursor's place counted over every visible row, sections in order.
+    fn flat_position(&self) -> usize {
+        let before: usize = SECTIONS.iter().take_while(|s| **s != self.section).map(|s| self.section_len(*s)).sum();
+        before + self.index
+    }
+
+    /// Put the cursor on the `n`th visible row over all sections.
+    fn set_flat_position(&mut self, n: usize) {
+        let mut rest = n;
+        for section in SECTIONS {
+            let len = self.section_len(section);
+            if rest < len {
+                self.section = section;
+                self.index = rest;
+                return;
+            }
+            rest -= len;
+        }
+    }
+
+    fn visible_total(&self) -> usize {
+        SECTIONS.iter().map(|s| self.section_len(*s)).sum()
+    }
+
+    /// Move the cursor over one continuous list — the horizon, or ACTIVE,
+    /// RECENT and TRACKS as one. `wrap` turns the ends into a loop; without
+    /// it the cursor clamps.
+    fn step(&mut self, delta: isize, wrap: bool) {
+        self.ensure_valid_selection();
+        let (total, at) = if self.horizon_open {
+            (self.visible_horizon().len(), self.index)
+        } else {
+            (self.visible_total(), self.flat_position())
+        };
+        if total == 0 {
             return;
         }
-        self.index = (self.index as i32 + delta).rem_euclid(len as i32) as usize;
+        let to = if wrap {
+            (at as isize + delta).rem_euclid(total as isize) as usize
+        } else {
+            (at as isize + delta).clamp(0, total as isize - 1) as usize
+        };
+        self.jump(to);
+    }
+
+    /// Put the cursor on visible row `n` of the open list.
+    fn jump(&mut self, n: usize) {
+        if self.horizon_open {
+            self.index = n;
+        } else {
+            self.set_flat_position(n);
+        }
+    }
+
+    fn jump_last(&mut self) {
+        let total = if self.horizon_open { self.visible_horizon().len() } else { self.visible_total() };
+        self.jump(total.saturating_sub(1));
+    }
+
+    /// `Tab` / `BackTab`: the first row of the next (or previous) section
+    /// that has rows. A no-op when no other section has any.
+    fn hop_section(&mut self, forward: bool) {
+        self.ensure_valid_selection();
+        let at = SECTIONS.iter().position(|s| *s == self.section).unwrap_or(0);
+        let n = SECTIONS.len();
+        let target = (1..n)
+            .map(|step| SECTIONS[if forward { (at + step) % n } else { (at + n - step) % n }])
+            .find(|s| self.section_len(*s) > 0);
+        if let Some(section) = target {
+            self.section = section;
+            self.index = 0;
+        }
     }
 
     fn activate_selection(&self) -> Outcome {
-        if self.horizon_open {
-            return self
-                .visible_horizon()
-                .get(self.index)
-                .map(|r| Outcome::Switch(r.context_id))
-                .unwrap_or(Outcome::None);
-        }
-        match self.section {
-            Section::Active => self.visible_active().get(self.index).map(|r| Outcome::Switch(r.context_id)),
-            Section::Recent => self.visible_recent().get(self.index).map(|r| Outcome::Switch(r.context_id)),
-            Section::Tracks => self.tracks.get(self.index).map(|t| Outcome::Switch(t.score_context_id)),
-        }
-        .unwrap_or(Outcome::None)
+        self.selected_context().map(Outcome::Switch).unwrap_or(Outcome::None)
     }
 
     /// The last placement press came back latched: a repeat of the same
@@ -480,13 +588,18 @@ impl PickerModel {
         self.pending_confirm = self.last_placement.take();
     }
 
-    /// Placement verbs (`p`/`d`/`z`/`a`/`c`) mapped to `kj context <verb>`.
+    /// Placement verbs (`p`/`d`/`z`/`a`/`c`) mapped to `kj context <verb>`,
+    /// on the row under the cursor — in the horizon as in the main list.
     /// A repeat confirms a press that came back latched (`a`, or archiving `d`).
     fn placement(&mut self, verb: char) -> Outcome {
-        let selected = match self.section {
-            Section::Active => self.visible_active().get(self.index).map(|r| (r.context_id, r.paused)),
-            Section::Recent => self.visible_recent().get(self.index).map(|r| (r.context_id, r.paused)),
-            Section::Tracks => None,
+        let selected = if self.horizon_open {
+            self.visible_horizon().get(self.index).map(|r| (r.context_id, r.paused))
+        } else {
+            match self.section {
+                Section::Active => self.visible_active().get(self.index).map(|r| (r.context_id, r.paused)),
+                Section::Recent => self.visible_recent().get(self.index).map(|r| (r.context_id, r.paused)),
+                Section::Tracks => None,
+            }
         };
         let Some((target, paused)) = selected else {
             return Outcome::None;
@@ -512,151 +625,172 @@ impl PickerModel {
         Outcome::Placement { context_id: target, argv }
     }
 
-    /// Interpret one key event. Filter-editing and horizon-diving are
-    /// distinct modes layered over the same row/selection state; the top
-    /// level below is the ordinary navigation surface the figure shows.
+    /// A key while the filter input has focus. `Ctrl+U` clears the filter
+    /// and `Ctrl+W` deletes its last word; other Ctrl/Alt chords do nothing.
+    fn handle_filter_key(&mut self, key: KeyEvent) {
+        let chord = key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT);
+        let edited = match key.code {
+            KeyCode::Esc => {
+                self.filter.clear();
+                self.filter_editing = false;
+                true
+            }
+            KeyCode::Enter => {
+                self.filter_editing = false;
+                true
+            }
+            KeyCode::Backspace if !chord => self.filter.pop().is_some(),
+            KeyCode::Char('u') if ctrl_only => {
+                self.filter.clear();
+                true
+            }
+            KeyCode::Char('w') if ctrl_only => {
+                let trimmed = self.filter.trim_end();
+                let kept = trimmed
+                    .rfind(char::is_whitespace)
+                    .map_or(0, |i| i + trimmed[i..].chars().next().map_or(0, char::len_utf8));
+                self.filter.truncate(kept);
+                true
+            }
+            KeyCode::Char(c) if !chord => {
+                self.filter.push(c);
+                true
+            }
+            _ => false,
+        };
+        if edited {
+            self.ensure_valid_selection();
+        }
+    }
+
+    fn start_filter(&mut self) {
+        self.filter_editing = true;
+        self.filter.clear();
+        self.ensure_valid_selection();
+    }
+
+    fn open_horizon(&mut self) {
+        self.main_cursor = (self.section, self.index);
+        self.horizon_open = true;
+        self.index = 0;
+        self.ensure_valid_selection();
+    }
+
+    fn close_horizon(&mut self) {
+        self.horizon_open = false;
+        (self.section, self.index) = self.main_cursor;
+        self.ensure_valid_selection();
+    }
+
+    /// `Esc`: clear an applied filter first; then leave the horizon; then
+    /// dismiss.
+    fn escape(&mut self) -> Outcome {
+        if !self.filter.is_empty() {
+            self.filter.clear();
+            self.ensure_valid_selection();
+            Outcome::None
+        } else if self.horizon_open {
+            self.close_horizon();
+            Outcome::None
+        } else {
+            Outcome::Dismiss
+        }
+    }
+
+    /// Interpret one key event. Filter-editing is a mode over the same
+    /// state; the horizon is the same keys over its own list.
     pub fn handle_key(&mut self, key: KeyEvent) -> Outcome {
         if key.kind == KeyEventKind::Release {
             return Outcome::None;
         }
-        // Every key here is a bare letter. A Ctrl or Alt chord is someone
-        // reaching for another surface (`Ctrl+A Ctrl+A` is the last-context
-        // toggle), so it is never a verb and never confirms a latch.
-        if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        let chord = key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        // The one key that may keep a latch is the verb that confirms it
+        // (`placement` reads and resets it itself); everything else —
+        // unbound keys, empty seats, filter edits — drops it.
+        let verb = match key.code {
+            KeyCode::Char(v @ ('p' | 'd' | 'z' | 'a' | 'c')) if !chord && !self.filter_editing => Some(v),
+            _ => None,
+        };
+        if verb.is_none() {
             self.pending_confirm = None;
-            return Outcome::None;
         }
 
         if self.filter_editing {
-            match key.code {
-                KeyCode::Esc => {
-                    self.filter.clear();
-                    self.filter_editing = false;
-                    self.index = 0;
-                }
-                KeyCode::Enter => self.filter_editing = false,
-                KeyCode::Backspace => {
-                    self.filter.pop();
-                    self.index = 0;
-                }
-                KeyCode::Char(c) => {
-                    self.filter.push(c);
-                    self.index = 0;
-                }
-                _ => {}
-            }
+            self.handle_filter_key(key);
             return Outcome::None;
         }
-
-        if self.horizon_open {
-            return match key.code {
-                KeyCode::Esc => {
-                    self.horizon_open = false;
-                    self.filter.clear();
-                    self.index = 0;
-                    Outcome::None
-                }
-                KeyCode::Char('q') => Outcome::Dismiss,
-                KeyCode::Char('/') => {
-                    self.filter_editing = true;
-                    self.filter.clear();
-                    Outcome::None
-                }
-                KeyCode::Char('j') | KeyCode::Down => {
-                    self.move_index(1);
-                    Outcome::None
-                }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    self.move_index(-1);
-                    Outcome::None
-                }
-                KeyCode::PageDown => {
-                    self.move_index(10);
-                    Outcome::None
-                }
-                KeyCode::PageUp => {
-                    self.move_index(-10);
-                    Outcome::None
-                }
-                KeyCode::Home => {
-                    self.index = 0;
-                    Outcome::None
-                }
-                KeyCode::End | KeyCode::Char('G') => {
-                    self.index = self.current_len().saturating_sub(1);
-                    Outcome::None
-                }
-                KeyCode::Enter => self.activate_selection(),
-                _ => Outcome::None,
-            };
+        // Every other key is a bare key. A Ctrl or Alt chord is someone
+        // reaching for another surface (`Ctrl+A Ctrl+A` is the last-context
+        // toggle), so it is never a verb.
+        if chord {
+            return Outcome::None;
+        }
+        if let Some(v) = verb {
+            return self.placement(v);
         }
 
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => Outcome::Dismiss,
+            KeyCode::Char('q') => Outcome::Dismiss,
+            KeyCode::Esc => self.escape(),
             KeyCode::Char('/') => {
-                self.filter_editing = true;
-                self.filter.clear();
-                self.pending_confirm = None;
+                self.start_filter();
                 Outcome::None
             }
             KeyCode::Char('h') => {
-                self.horizon_open = true;
-                self.index = 0;
-                self.pending_confirm = None;
-                Outcome::None
-            }
-            KeyCode::Tab => {
-                self.section = self.section.next();
-                self.index = 0;
-                self.pending_confirm = None;
-                Outcome::None
-            }
-            KeyCode::BackTab => {
-                self.section = self.section.prev();
-                self.index = 0;
-                self.pending_confirm = None;
+                if self.horizon_open {
+                    self.close_horizon();
+                } else {
+                    self.open_horizon();
+                }
                 Outcome::None
             }
             KeyCode::Char('j') | KeyCode::Down => {
-                self.move_index(1);
-                self.pending_confirm = None;
+                self.step(1, true);
                 Outcome::None
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.move_index(-1);
-                self.pending_confirm = None;
+                self.step(-1, true);
                 Outcome::None
             }
             KeyCode::PageDown => {
-                self.move_index(10);
-                self.pending_confirm = None;
+                self.step(PAGE as isize, false);
                 Outcome::None
             }
             KeyCode::PageUp => {
-                self.move_index(-10);
-                self.pending_confirm = None;
+                self.step(-(PAGE as isize), false);
                 Outcome::None
             }
-            KeyCode::Home => {
-                self.index = 0;
-                self.pending_confirm = None;
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.ensure_valid_selection();
+                self.jump(0);
                 Outcome::None
             }
             KeyCode::End | KeyCode::Char('G') => {
-                self.index = self.current_len().saturating_sub(1);
-                self.pending_confirm = None;
+                self.ensure_valid_selection();
+                self.jump_last();
                 Outcome::None
             }
-            KeyCode::Char(c) if c.is_ascii_digit() => {
+            KeyCode::Tab if !self.horizon_open => {
+                self.hop_section(true);
+                Outcome::None
+            }
+            KeyCode::BackTab if !self.horizon_open => {
+                self.hop_section(false);
+                Outcome::None
+            }
+            // Digits name seats — the original ones, even when the filter
+            // hides the row. The horizon has none.
+            KeyCode::Char(c) if c.is_ascii_digit() && !self.horizon_open => {
                 let n = c as usize - '0' as usize;
                 self.active
                     .iter()
+                    .chain(self.recent.iter())
                     .find(|r| r.digit == Some(n))
                     .map(|r| Outcome::Switch(r.context_id))
                     .unwrap_or(Outcome::None)
             }
             KeyCode::Enter => self.activate_selection(),
-            KeyCode::Char(v @ ('p' | 'd' | 'z' | 'a' | 'c')) => self.placement(v),
             _ => Outcome::None,
         }
     }
@@ -685,36 +819,29 @@ fn pulse_glyph(beat: u64, beats_per_bar: u64) -> String {
     (0..beats_per_bar).map(|i| if i == lit { '●' } else { '○' }).collect()
 }
 
-const KEY_LINE_FULL: &str = "j/k move  Tab section  Enter switch  0-9 seat  p promote  d demote  z pause  a archive  c conclude  / filter  h horizon  Esc dismiss";
-const KEY_LINE_SHORT: &str = "j/k move  Enter switch  / filter  h horizon  Esc dismiss";
+const KEY_LINE_FULL: &str = "j/k move  Tab section  Enter switch  0-9 seat  p promote  d demote  z pause  a archive  c conclude  / filter  h horizon  Esc dismiss  q close";
+const KEY_LINE_SHORT: &str = "j/k move  Enter switch  / filter  h horizon  Esc dismiss  q close";
+const KEY_LINE_HORIZON_FULL: &str = "j/k move  Enter switch  p promote  d demote  z pause  a archive  c conclude  / filter  h/Esc back  q close";
+const KEY_LINE_HORIZON_SHORT: &str = "j/k move  Enter switch  p promote  h/Esc back  q close";
+const KEY_LINE_FILTERING: &str = "Type to filter  Enter apply  Esc clear";
 
-fn key_line(width: usize, palette: &Palette) -> Line<'static> {
-    let text = if display_width(KEY_LINE_FULL) <= width { KEY_LINE_FULL } else { KEY_LINE_SHORT };
-    Line::from(Span::styled(text.to_string(), palette.divider()))
-}
-
-fn row_line(row: &Row, selected: bool, label_w: usize, performer_w: usize, width: usize, palette: &Palette) -> Line<'static> {
-    let marker = if selected { "› " } else { "  " };
-    let digit = row.digit.map(|d| d.to_string()).unwrap_or_else(|| " ".to_string());
-    let flag = if row.chatter { "●" } else if row.activity { "@" } else { " " };
-    let state = if row.errored { "error" } else if row.running { "running" } else { "idle" };
-    let head = format!(
-        "{marker}{digit} {} {flag} {} {:<7} {:>3}  ",
-        pad(&row.label, label_w),
-        pad(&row.performer, performer_w),
-        state,
-        format_age(row.age_ms),
-    );
-    let remaining = width.saturating_sub(display_width(&head));
-    let tail = ellipsize(row.tail.as_deref().unwrap_or(""), remaining);
-    let style = if row.errored { palette.alarm() } else { palette.status() };
-    Line::from(Span::styled(format!("{head}{tail}"), style))
-}
-
-fn horizon_row_line(row: &Row, selected: bool, label_w: usize, width: usize, palette: &Palette) -> Line<'static> {
-    let marker = if selected { "› " } else { "  " };
-    let text = format!("{marker}{} {}  {}", pad(&row.label, label_w), pad(&row.performer, 10), format_age(row.age_ms));
-    Line::from(Span::styled(ellipsize(&text, width), palette.status()))
+/// The footer's key hints for what the picker is doing now, as wide as
+/// `width` allows. With a filter applied, `Esc` clears it before it dismisses.
+fn key_hints(model: &PickerModel, width: usize) -> String {
+    if model.filter_editing {
+        return KEY_LINE_FILTERING.to_string();
+    }
+    let (full, short) = if model.horizon_open {
+        (KEY_LINE_HORIZON_FULL, KEY_LINE_HORIZON_SHORT)
+    } else {
+        (KEY_LINE_FULL, KEY_LINE_SHORT)
+    };
+    let text = if display_width(full) <= width { full } else { short };
+    if !model.horizon_open && !model.filter.is_empty() {
+        text.replace("Esc dismiss", "Esc clear filter")
+    } else {
+        text.to_string()
+    }
 }
 
 fn track_row_line(row: &TrackRow, selected: bool, id_w: usize, width: usize, palette: &Palette) -> Line<'static> {
@@ -737,65 +864,6 @@ fn label_width(rows: &[&Row]) -> usize {
 
 fn performer_width(rows: &[&Row]) -> usize {
     rows.iter().map(|r| display_width(&r.performer)).max().unwrap_or(0).clamp(6, 10)
-}
-
-/// The picker's lines: the header, ACTIVE/RECENT/TRACKS or the horizon list,
-/// and the key line every grown view ends with.
-pub fn render(model: &PickerModel, width: u16, palette: &Palette) -> Vec<Line<'static>> {
-    let width = usize::from(width.max(1));
-    let mut lines = Vec::new();
-
-    if model.filter_editing {
-        lines.push(Line::from(Span::styled(format!("/ {}_", model.filter), palette.compose())));
-    }
-
-    if model.horizon_open {
-        let rows = model.visible_horizon();
-        lines.push(Line::from(Span::styled(
-            format!("HORIZON  {} of {}", rows.len(), model.horizon.len()),
-            palette.divider(),
-        )));
-        let label_w = label_width(&rows);
-        for (i, row) in rows.iter().enumerate() {
-            lines.push(horizon_row_line(row, i == model.index, label_w, width, palette));
-        }
-        lines.push(key_line(width, palette));
-        return lines;
-    }
-
-    let active = model.visible_active();
-    lines.push(Line::from(Span::styled("ACTIVE", palette.divider())));
-    let label_w = label_width(&active.iter().chain(model.visible_recent().iter()).copied().collect::<Vec<_>>());
-    let performer_w = performer_width(&active.iter().chain(model.visible_recent().iter()).copied().collect::<Vec<_>>());
-    for (i, row) in active.iter().enumerate() {
-        let selected = model.section == Section::Active && i == model.index;
-        lines.push(row_line(row, selected, label_w, performer_w, width, palette));
-    }
-
-    let recent = model.visible_recent();
-    lines.push(Line::from(Span::styled("RECENT", palette.divider())));
-    for (i, row) in recent.iter().enumerate() {
-        let selected = model.section == Section::Recent && i == model.index;
-        lines.push(row_line(row, selected, label_w, performer_w, width, palette));
-    }
-
-    let horizon_count = model.horizon.len();
-    if horizon_count > 0 {
-        lines.push(Line::from(Span::styled(
-            format!("+{horizon_count} beyond the horizon"),
-            palette.divider(),
-        )));
-    }
-
-    lines.push(Line::from(Span::styled("TRACKS", palette.divider())));
-    let id_w = model.tracks.iter().map(|t| display_width(&t.id)).max().unwrap_or(0).clamp(6, 16);
-    for (i, track) in model.tracks.iter().enumerate() {
-        let selected = model.section == Section::Tracks && i == model.index;
-        lines.push(track_row_line(track, selected, id_w, width, palette));
-    }
-
-    lines.push(key_line(width, palette));
-    lines
 }
 
 /// Draw the full-screen Context Browser onto `frame`:
@@ -871,12 +939,8 @@ pub fn draw_fullscreen(
             Span::styled(" ".repeat(pad), palette.status_bar()),
         ])
     } else {
-        let hints = if display_width(KEY_LINE_FULL) <= width {
-            KEY_LINE_FULL
-        } else {
-            KEY_LINE_SHORT
-        };
-        let clipped = ellipsize(hints, width);
+        let hints = key_hints(model, width);
+        let clipped = ellipsize(&hints, width);
         let pad = width.saturating_sub(display_width(&clipped));
         Line::from(vec![
             Span::styled(clipped, palette.status_bar()),
@@ -895,8 +959,8 @@ fn fullscreen_header(model: &PickerModel, width: usize, palette: &Palette) -> (L
             " CONTEXTS  {} active · {} recent · {} horizon · {} tracks",
             model.visible_active().len(),
             model.visible_recent().len(),
-            model.horizon.len(),
-            model.tracks.len(),
+            model.visible_horizon().len(),
+            model.visible_tracks().len(),
         )
     };
     let right = if model.filter_editing {
@@ -927,39 +991,66 @@ fn fullscreen_header(model: &PickerModel, width: usize, palette: &Palette) -> (L
     (line, cursor_col)
 }
 
-fn fullscreen_row_line(
-    row: &Row,
-    selected: bool,
-    is_current: bool,
+/// Which list a row is drawn in — its digit reads differently in each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowBand {
+    Active,
+    Recent,
+    Horizon,
+}
+
+/// The state column, fixed at nine columns. Precedence: errored, running,
+/// paused, concluded, demoted, idle.
+fn state_label(row: &Row) -> &'static str {
+    if row.errored {
+        "error    "
+    } else if row.running {
+        "running  "
+    } else if row.paused {
+        "paused   "
+    } else if row.concluded {
+        "concluded"
+    } else if row.demoted {
+        "demoted  "
+    } else {
+        "idle     "
+    }
+}
+
+/// The column widths and palette every row of one list is drawn with.
+struct RowLayout<'a> {
     label_w: usize,
     performer_w: usize,
     width: usize,
-    palette: &Palette,
-) -> Line<'static> {
+    palette: &'a Palette,
+}
+
+fn fullscreen_row_line(row: &Row, band: RowBand, selected: bool, is_current: bool, layout: &RowLayout<'_>) -> Line<'static> {
+    let RowLayout { label_w, performer_w, width, palette } = *layout;
     let marker = if selected { "› " } else { "  " };
     let digit = row.digit.map(|d| d.to_string()).unwrap_or_else(|| " ".to_string());
     let cur = if is_current { "*" } else { " " };
-    let flag = if row.chatter { "●" } else if row.activity { "@" } else { " " };
-    let state = if row.errored {
-        "error  "
-    } else if row.running {
-        "running"
-    } else if row.paused {
-        "paused "
-    } else {
-        "idle   "
-    };
-    let head = format!(
-        "{marker}{digit} {}{cur} {flag} {} {state} {:>3}  ",
+    // Two cells so `●`/`@` and `!` both show: `●!`, `@ `, ` !`.
+    let flag = format!(
+        "{}{}",
+        if row.chatter { "●" } else if row.activity { "@" } else { " " },
+        if row.ask { "!" } else { " " }
+    );
+    let head_lead = marker.to_string();
+    let head_rest = format!(
+        " {}{cur} {flag} {} {} {:>3}  ",
         pad(&row.label, label_w),
         pad(&row.performer, performer_w),
+        state_label(row),
         format_age(row.age_ms),
     );
-    let remaining = width.saturating_sub(display_width(&head));
+    let remaining = width.saturating_sub(display_width(&head_lead) + display_width(&digit) + display_width(&head_rest));
     let tail = ellipsize(row.tail.as_deref().unwrap_or(""), remaining);
-    let full = format!("{head}{tail}");
-    let fill = width.saturating_sub(display_width(&full));
-    let style = if selected {
+    let rest = format!("{head_rest}{tail}");
+    let used = display_width(&head_lead) + display_width(&digit) + display_width(&rest);
+    let fill = " ".repeat(width.saturating_sub(used));
+
+    let body = if selected {
         palette.copy_selection()
     } else if row.errored {
         palette.alarm()
@@ -968,7 +1059,38 @@ fn fullscreen_row_line(
     } else {
         palette.status()
     };
-    Line::from(Span::styled(format!("{full}{}", " ".repeat(fill)), style))
+    // RECENT's digits read dimmer than ACTIVE's: same seats, one step
+    // further from the well.
+    let digit_style = if selected || row.errored {
+        body
+    } else if band == RowBand::Recent {
+        palette.divider()
+    } else {
+        palette.status().add_modifier(Modifier::BOLD)
+    };
+    Line::from(vec![
+        Span::styled(head_lead, body),
+        Span::styled(digit, digit_style),
+        Span::styled(format!("{rest}{fill}"), body),
+    ])
+}
+
+fn push_section_rows(
+    lines: &mut Vec<Line<'static>>,
+    selected_line: &mut Option<usize>,
+    rows: &[&Row],
+    band: RowBand,
+    cursor: Option<usize>,
+    current: Option<ContextId>,
+    layout: &RowLayout<'_>,
+) {
+    for (i, row) in rows.iter().enumerate() {
+        let selected = cursor == Some(i);
+        if selected {
+            *selected_line = Some(lines.len());
+        }
+        lines.push(fullscreen_row_line(row, band, selected, current == Some(row.context_id), layout));
+    }
 }
 
 fn fullscreen_list_lines(
@@ -982,23 +1104,8 @@ fn fullscreen_list_lines(
 
     if model.horizon_open {
         let rows = model.visible_horizon();
-        let label_w = label_width(&rows);
-        let performer_w = performer_width(&rows);
-        for (i, row) in rows.iter().enumerate() {
-            let selected = i == model.index;
-            if selected {
-                selected_line = Some(lines.len());
-            }
-            lines.push(fullscreen_row_line(
-                row,
-                selected,
-                current == Some(row.context_id),
-                label_w,
-                performer_w,
-                width,
-                palette,
-            ));
-        }
+        let layout = RowLayout { label_w: label_width(&rows), performer_w: performer_width(&rows), width, palette };
+        push_section_rows(&mut lines, &mut selected_line, &rows, RowBand::Horizon, Some(model.index), current, &layout);
         if rows.is_empty() {
             lines.push(Line::from(Span::styled("  (no contexts in horizon)", palette.divider())));
         }
@@ -1008,28 +1115,14 @@ fn fullscreen_list_lines(
     let active = model.visible_active();
     let recent = model.visible_recent();
     let both: Vec<&Row> = active.iter().chain(recent.iter()).copied().collect();
-    let label_w = label_width(&both);
-    let performer_w = performer_width(&both);
+    let layout = RowLayout { label_w: label_width(&both), performer_w: performer_width(&both), width, palette };
+    let cursor_in = |section: Section| (model.section == section).then_some(model.index);
 
     lines.push(Line::from(Span::styled("ACTIVE", palette.divider().add_modifier(Modifier::BOLD))));
     if active.is_empty() {
         lines.push(Line::from(Span::styled("  (none)", palette.divider())));
     } else {
-        for (i, row) in active.iter().enumerate() {
-            let selected = model.section == Section::Active && i == model.index;
-            if selected {
-                selected_line = Some(lines.len());
-            }
-            lines.push(fullscreen_row_line(
-                row,
-                selected,
-                current == Some(row.context_id),
-                label_w,
-                performer_w,
-                width,
-                palette,
-            ));
-        }
+        push_section_rows(&mut lines, &mut selected_line, &active, RowBand::Active, cursor_in(Section::Active), current, &layout);
     }
 
     lines.push(Line::default());
@@ -1037,38 +1130,23 @@ fn fullscreen_list_lines(
     if recent.is_empty() {
         lines.push(Line::from(Span::styled("  (none)", palette.divider())));
     } else {
-        for (i, row) in recent.iter().enumerate() {
-            let selected = model.section == Section::Recent && i == model.index;
-            if selected {
-                selected_line = Some(lines.len());
-            }
-            lines.push(fullscreen_row_line(
-                row,
-                selected,
-                current == Some(row.context_id),
-                label_w,
-                performer_w,
-                width,
-                palette,
-            ));
-        }
+        push_section_rows(&mut lines, &mut selected_line, &recent, RowBand::Recent, cursor_in(Section::Recent), current, &layout);
     }
 
-    if !model.horizon.is_empty() {
-        lines.push(Line::from(Span::styled(
-            format!("  +{} beyond the horizon (press h)", model.horizon.len()),
-            palette.divider(),
-        )));
+    let beyond = model.visible_horizon().len();
+    if beyond > 0 {
+        lines.push(Line::from(Span::styled(format!("  +{beyond} beyond the horizon (press h)"), palette.divider())));
     }
 
     lines.push(Line::default());
     lines.push(Line::from(Span::styled("TRACKS", palette.divider().add_modifier(Modifier::BOLD))));
-    if model.tracks.is_empty() {
+    let tracks = model.visible_tracks();
+    if tracks.is_empty() {
         lines.push(Line::from(Span::styled("  (no tracks)", palette.divider())));
     } else {
-        let id_w = model.tracks.iter().map(|t| display_width(&t.id)).max().unwrap_or(0).clamp(6, 16);
-        for (i, track) in model.tracks.iter().enumerate() {
-            let selected = model.section == Section::Tracks && i == model.index;
+        let id_w = tracks.iter().map(|t| display_width(&t.id)).max().unwrap_or(0).clamp(6, 16);
+        for (i, track) in tracks.iter().enumerate() {
+            let selected = cursor_in(Section::Tracks) == Some(i);
             if selected {
                 selected_line = Some(lines.len());
             }
@@ -1112,7 +1190,17 @@ fn fullscreen_detail_lines(
         .as_ref()
         .map(|c| crate::status::cost_figure(c).text)
         .unwrap_or_else(|| "—".to_string());
-    let row1 = format!("  {label} ({}) · {performer} · {model_name} · {tokens} · {cost}", info.id.short());
+    // Placement state rides after the performer so the row stays one line.
+    let placement: String = [
+        (info.paused_at.is_some(), "paused"),
+        (info.concluded_at.is_some(), "concluded"),
+        (info.demoted_at.is_some(), "demoted"),
+    ]
+    .iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, word)| format!(" · {word}"))
+    .collect();
+    let row1 = format!("  {label} ({}) · {performer}{placement} · {model_name} · {tokens} · {cost}", info.id.short());
     lines.push(Line::from(Span::styled(ellipsize(&row1, width), palette.compose())));
 
     let cwd = info
@@ -1146,7 +1234,7 @@ impl PickerModel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
     use kaijutsu_types::{BlockId, BlockSnapshotBuilder, PrincipalId};
@@ -1155,7 +1243,8 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
-    fn ctx(label: &str) -> ContextInfo {
+    /// A live, never-promoted context row for tests across the crate.
+    pub(crate) fn ctx(label: &str) -> ContextInfo {
         ContextInfo {
             id: ContextId::new(),
             label: label.to_string(),
@@ -1200,12 +1289,77 @@ mod tests {
         }
     }
 
-    fn empty_tails() -> PickerTails {
-        PickerTails::new()
+    /// A picker over `contexts` and `tracks` with nothing running, asked, or
+    /// active, and no context on screen.
+    fn built(contexts: &[ContextInfo], tracks: &[TrackRow], now_millis: u64) -> PickerModel {
+        built_with(contexts, tracks, None, &HashSet::new(), &HashSet::new(), now_millis)
     }
 
-    fn no_activity() -> std::collections::HashSet<ContextId> {
-        std::collections::HashSet::new()
+    fn built_with(
+        contexts: &[ContextInfo],
+        tracks: &[TrackRow],
+        current: Option<ContextId>,
+        running: &HashSet<ContextId>,
+        asks: &HashSet<ContextId>,
+        now_millis: u64,
+    ) -> PickerModel {
+        PickerModel::build(&PickerInputs {
+            contexts,
+            tracks,
+            activity: &HashSet::new(),
+            running,
+            asks,
+            tails: &PickerTails::new(),
+            current,
+            now_millis,
+        })
+    }
+
+    fn refresh(model: &PickerModel, contexts: &[ContextInfo], tracks: &[TrackRow], now_millis: u64) -> PickerModel {
+        model.refreshed(&PickerInputs {
+            contexts,
+            tracks,
+            activity: &HashSet::new(),
+            running: &HashSet::new(),
+            asks: &HashSet::new(),
+            tails: &PickerTails::new(),
+            current: None,
+            now_millis,
+        })
+    }
+
+    fn promoted(label: &str, at: u64) -> ContextInfo {
+        let mut c = ctx(label);
+        c.promoted_at = Some(at);
+        c
+    }
+
+    fn key(model: &mut PickerModel, code: KeyCode) -> Outcome {
+        model.handle_key(press(code))
+    }
+
+    fn typed(model: &mut PickerModel, text: &str) {
+        for c in text.chars() {
+            key(model, KeyCode::Char(c));
+        }
+    }
+
+    fn track(id: &str, score: ContextId) -> TrackRow {
+        TrackRow { id: id.into(), score_context_id: score, playing: false, bpm: Some(120), bar: 1, beat: 1 }
+    }
+
+    /// The model drawn full-screen onto a `width` × `height` test terminal,
+    /// one trimmed string per row.
+    fn drawn(model: &PickerModel, current: Option<ContextId>, notice: Option<&str>, width: u16, height: u16) -> Vec<String> {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let palette = Palette::builtin();
+        terminal.draw(|f| draw_fullscreen(f, model, current, None, notice, false, &palette)).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>().trim_end().to_string())
+            .collect()
     }
 
     #[test]
@@ -1223,7 +1377,7 @@ mod tests {
         let contexts: Vec<ContextInfo> =
             std::iter::once(promoted.clone()).chain(std::iter::once(auto.clone())).chain(overflow.drain(..)).collect();
 
-        let model = PickerModel::build(&contexts, &[], &no_activity(), &empty_tails(), 5_000);
+        let model = built(&contexts, &[], 5_000);
         assert_eq!(model.active.len(), 1);
         assert_eq!(model.active[0].context_id, promoted.id);
         assert_eq!(model.active[0].digit, Some(0));
@@ -1232,10 +1386,51 @@ mod tests {
     }
 
     #[test]
-    fn a_never_promoted_row_carries_no_digit() {
-        let a = ctx("kaish");
-        let model = PickerModel::build(std::slice::from_ref(&a), &[], &no_activity(), &empty_tails(), 0);
-        assert_eq!(model.recent[0].digit, None);
+    fn seat_digits_run_across_active_then_recent_and_stop_at_ten() {
+        let mut contexts = vec![promoted("a0", 2_000), promoted("a1", 1_000)];
+        contexts.extend((0..9).map(|i| {
+            let mut c = ctx(&format!("r{i}"));
+            c.last_activity_at = Some(3_000 + i as u64);
+            c
+        }));
+        let model = built(&contexts, &[], 5_000);
+        assert_eq!(model.active.len(), 2);
+        let digits: Vec<Option<usize>> = model.active.iter().chain(model.recent.iter()).map(|r| r.digit).collect();
+        let want: Vec<Option<usize>> = (0..10).map(Some).chain(std::iter::once(None)).collect();
+        assert_eq!(digits, want, "0-9 over ACTIVE then RECENT; the eleventh row has none");
+        assert!(model.horizon.iter().all(|r| r.digit.is_none()));
+    }
+
+    #[test]
+    fn a_digit_in_recent_switches_to_that_seat() {
+        let a = promoted("a", 1_000);
+        let r = ctx("r");
+        let mut model = built(&[a.clone(), r.clone()], &[], 5_000);
+        assert_eq!(model.recent[0].digit, Some(1));
+        assert_eq!(key(&mut model, KeyCode::Char('0')), Outcome::Switch(a.id));
+        assert_eq!(key(&mut model, KeyCode::Char('1')), Outcome::Switch(r.id));
+        assert_eq!(key(&mut model, KeyCode::Char('2')), Outcome::None, "an empty seat resolves to nothing");
+    }
+
+    #[test]
+    fn a_digit_in_recent_addresses_the_seat_even_when_the_filter_hides_it() {
+        let a = promoted("alpha", 1_000);
+        let r = ctx("beta");
+        let mut model = built(&[a.clone(), r.clone()], &[], 5_000);
+        key(&mut model, KeyCode::Char('/'));
+        typed(&mut model, "alpha");
+        key(&mut model, KeyCode::Enter);
+        assert!(model.visible_recent().is_empty());
+        assert_eq!(key(&mut model, KeyCode::Char('1')), Outcome::Switch(r.id));
+    }
+
+    #[test]
+    fn digits_do_nothing_in_the_horizon() {
+        let mut c = ctx("gone");
+        c.demoted_at = Some(9_000);
+        let mut model = built(&[promoted("a", 1_000), c], &[], 5_000);
+        key(&mut model, KeyCode::Char('h'));
+        assert_eq!(key(&mut model, KeyCode::Char('0')), Outcome::None);
     }
 
     #[test]
@@ -1245,7 +1440,7 @@ mod tests {
         let mut b = ctx("kaish");
         b.promoted_at = Some(2_000);
         let contexts = vec![a.clone(), b.clone()];
-        let mut model = PickerModel::build(&contexts, &[], &no_activity(), &empty_tails(), 0);
+        let mut model = built(&contexts, &[], 0);
 
         model.filter = "kai".to_string();
         assert_eq!(model.visible_active().len(), 2, "both labels contain 'kai'");
@@ -1260,42 +1455,194 @@ mod tests {
     }
 
     #[test]
-    fn tab_hops_sections_and_resets_the_index() {
-        let mut model = PickerModel::build(&[], &[], &no_activity(), &empty_tails(), 0);
-        model.index = 3;
-        assert_eq!(model.section, Section::Active);
-        model.handle_key(press(KeyCode::Tab));
-        assert_eq!(model.section, Section::Recent);
-        assert_eq!(model.index, 0);
-        model.handle_key(press(KeyCode::Tab));
+    fn tab_hops_to_the_next_non_empty_section_and_resets_the_index() {
+        let a = promoted("a", 2_000);
+        let b = promoted("b", 1_000);
+        let r = ctx("r");
+        let t = track("bass", a.id);
+        let mut model = built(&[a, b, r], &[t], 5_000);
+        key(&mut model, KeyCode::Char('j'));
+        assert_eq!((model.section, model.index), (Section::Active, 1));
+        key(&mut model, KeyCode::Tab);
+        assert_eq!((model.section, model.index), (Section::Recent, 0));
+        key(&mut model, KeyCode::Tab);
+        assert_eq!((model.section, model.index), (Section::Tracks, 0));
+        key(&mut model, KeyCode::Tab);
+        assert_eq!((model.section, model.index), (Section::Active, 0));
+        key(&mut model, KeyCode::BackTab);
         assert_eq!(model.section, Section::Tracks);
-        model.handle_key(press(KeyCode::Tab));
-        assert_eq!(model.section, Section::Active);
+        key(&mut model, KeyCode::BackTab);
+        assert_eq!(model.section, Section::Recent);
     }
 
     #[test]
-    fn j_and_k_wrap_within_the_current_section() {
-        let mut a = ctx("a");
-        a.promoted_at = Some(1_000);
-        let mut b = ctx("b");
-        b.promoted_at = Some(2_000);
-        let mut model = PickerModel::build(&[a, b], &[], &no_activity(), &empty_tails(), 0);
+    fn tab_skips_empty_sections_and_is_a_no_op_with_only_one() {
+        let a = promoted("a", 1_000);
+        let t = track("bass", a.id);
+        let mut model = built(std::slice::from_ref(&a), &[t], 5_000);
+        key(&mut model, KeyCode::Tab);
+        assert_eq!(model.section, Section::Tracks, "RECENT is empty and skipped");
+        key(&mut model, KeyCode::BackTab);
+        assert_eq!(model.section, Section::Active);
+
+        let mut only = built(&[a], &[], 5_000);
+        key(&mut only, KeyCode::Tab);
+        key(&mut only, KeyCode::BackTab);
+        assert_eq!((only.section, only.index), (Section::Active, 0));
+        let mut none = built(&[], &[], 0);
+        key(&mut none, KeyCode::Tab);
+        assert_eq!((none.section, none.index), (Section::Active, 0));
+    }
+
+    /// ACTIVE: a, b. RECENT: r. TRACKS: t. Four rows in one list.
+    fn four_rows() -> (PickerModel, [ContextId; 3]) {
+        let a = promoted("a", 2_000);
+        let b = promoted("b", 1_000);
+        let r = ctx("r");
+        let t = track("t", r.id);
+        let ids = [a.id, b.id, r.id];
+        (built(&[a, b, r], &[t], 5_000), ids)
+    }
+
+    fn at(model: &PickerModel) -> (Section, usize) {
+        (model.section, model.index)
+    }
+
+    #[test]
+    fn j_and_k_walk_one_list_across_sections_and_wrap_at_the_ends() {
+        let (mut model, _) = four_rows();
+        let walk: Vec<(Section, usize)> = (0..4)
+            .map(|_| {
+                let here = at(&model);
+                key(&mut model, KeyCode::Char('j'));
+                here
+            })
+            .collect();
+        assert_eq!(
+            walk,
+            [(Section::Active, 0), (Section::Active, 1), (Section::Recent, 0), (Section::Tracks, 0)]
+        );
+        assert_eq!(at(&model), (Section::Active, 0), "j from the last row wraps to the first");
+        key(&mut model, KeyCode::Up);
+        assert_eq!(at(&model), (Section::Tracks, 0), "k from the first row wraps to the last");
+        key(&mut model, KeyCode::Char('k'));
+        assert_eq!(at(&model), (Section::Recent, 0), "k crosses back into the section above");
+        key(&mut model, KeyCode::Down);
+        assert_eq!(at(&model), (Section::Tracks, 0));
+    }
+
+    #[test]
+    fn paging_moves_ten_rows_and_clamps() {
+        let mut contexts: Vec<ContextInfo> = (0..10).map(|i| promoted(&format!("p{i}"), 1_000 + i)).collect();
+        contexts.extend((0..5).map(|i| ctx(&format!("r{i}"))));
+        let mut model = built(&contexts, &[track("t", contexts[0].id)], 5_000);
+        let total = model.visible_total();
+        assert_eq!(total, 10 + 5 + 1);
+        key(&mut model, KeyCode::PageDown);
+        assert_eq!(model.flat_position(), 10);
+        key(&mut model, KeyCode::PageDown);
+        assert_eq!(model.flat_position(), total - 1, "PageDown clamps at the end");
+        key(&mut model, KeyCode::PageUp);
+        assert_eq!(model.flat_position(), total - 11);
+        key(&mut model, KeyCode::PageUp);
+        key(&mut model, KeyCode::PageUp);
+        assert_eq!(at(&model), (Section::Active, 0), "PageUp clamps at the start");
+    }
+
+    #[test]
+    fn home_g_and_end_capital_g_jump_across_sections() {
+        let (mut model, _) = four_rows();
+        key(&mut model, KeyCode::End);
+        assert_eq!(at(&model), (Section::Tracks, 0));
+        key(&mut model, KeyCode::Home);
+        assert_eq!(at(&model), (Section::Active, 0));
+        key(&mut model, KeyCode::Char('G'));
+        assert_eq!(at(&model), (Section::Tracks, 0));
+        key(&mut model, KeyCode::Char('g'));
+        assert_eq!(at(&model), (Section::Active, 0));
+    }
+
+    #[test]
+    fn navigation_skips_empty_sections() {
+        let a = promoted("a", 1_000);
+        let t = track("t", a.id);
+        let mut model = built(&[a], &[t], 5_000);
+        key(&mut model, KeyCode::Char('j'));
+        assert_eq!(at(&model), (Section::Tracks, 0), "RECENT is empty; j goes straight to TRACKS");
+        key(&mut model, KeyCode::Char('j'));
+        assert_eq!(at(&model), (Section::Active, 0));
+    }
+
+    #[test]
+    fn the_horizon_wraps_within_itself_and_pages_and_jumps() {
+        let mut contexts: Vec<ContextInfo> = (0..24).map(|i| ctx(&format!("old-{i}"))).collect();
+        for (i, c) in contexts.iter_mut().enumerate() {
+            c.created_at = 10 + i as u64;
+            c.last_activity_at = Some(10 + i as u64);
+        }
+        let mut model = built(&contexts, &[], 5_000);
+        let n = model.horizon.len();
+        assert!(n > 11, "fixture must overflow RECENT by enough to page: {n}");
+        key(&mut model, KeyCode::Char('h'));
+        key(&mut model, KeyCode::Char('k'));
+        assert_eq!(model.index, n - 1, "k from the top wraps to the bottom");
+        key(&mut model, KeyCode::Char('j'));
         assert_eq!(model.index, 0);
-        model.handle_key(press(KeyCode::Char('k')));
-        assert_eq!(model.index, 1, "k from the top wraps to the bottom");
-        model.handle_key(press(KeyCode::Char('j')));
+        key(&mut model, KeyCode::PageDown);
+        assert_eq!(model.index, 10);
+        key(&mut model, KeyCode::PageDown);
+        key(&mut model, KeyCode::PageDown);
+        assert_eq!(model.index, n - 1, "PageDown clamps");
+        key(&mut model, KeyCode::Home);
         assert_eq!(model.index, 0);
+        key(&mut model, KeyCode::PageUp);
+        assert_eq!(model.index, 0, "PageUp clamps");
+        key(&mut model, KeyCode::Char('G'));
+        assert_eq!(model.index, n - 1);
+        key(&mut model, KeyCode::Char('g'));
+        assert_eq!(model.index, 0);
+        assert!(model.horizon_open);
+    }
+
+    #[test]
+    fn a_fresh_picker_puts_the_cursor_on_the_context_on_screen() {
+        let a = promoted("a", 2_000);
+        let r = ctx("r");
+        let model = built_with(&[a.clone(), r.clone()], &[], Some(r.id), &HashSet::new(), &HashSet::new(), 5_000);
+        assert_eq!(model.section, Section::Recent);
+        assert_eq!(model.selected_context(), Some(r.id));
+        let on_a = built_with(&[a.clone(), r], &[], Some(a.id), &HashSet::new(), &HashSet::new(), 5_000);
+        assert_eq!(on_a.selected_context(), Some(a.id));
+    }
+
+    #[test]
+    fn a_fresh_picker_never_strands_the_cursor_on_an_empty_section() {
+        let r = ctx("r");
+        let model = built(std::slice::from_ref(&r), &[], 5_000);
+        assert!(model.active.is_empty());
+        assert_eq!(at(&model), (Section::Recent, 0));
+        assert_eq!(model.selected_context(), Some(r.id));
+
+        let t = track("t", ContextId::new());
+        let tracks_only = built(&[], &[t], 0);
+        assert_eq!(at(&tracks_only), (Section::Tracks, 0));
+        assert!(tracks_only.selected_context().is_some());
+
+        let mut gone = ctx("gone");
+        gone.demoted_at = Some(9_000);
+        let off_screen = built_with(std::slice::from_ref(&r), &[], Some(gone.id), &HashSet::new(), &HashSet::new(), 5_000);
+        assert_eq!(off_screen.selected_context(), Some(r.id), "a current context outside ACTIVE/RECENT falls back");
     }
 
     #[test]
     fn esc_dismisses_at_the_top_level() {
-        let mut model = PickerModel::build(&[], &[], &no_activity(), &empty_tails(), 0);
+        let mut model = built(&[], &[], 0);
         assert_eq!(model.handle_key(press(KeyCode::Esc)), Outcome::Dismiss);
     }
 
     #[test]
     fn slash_enters_filter_editing_and_esc_there_only_clears_the_filter() {
-        let mut model = PickerModel::build(&[], &[], &no_activity(), &empty_tails(), 0);
+        let mut model = built(&[], &[], 0);
         model.handle_key(press(KeyCode::Char('/')));
         model.handle_key(press(KeyCode::Char('x')));
         assert_eq!(model.filter, "x");
@@ -1307,7 +1654,7 @@ mod tests {
     fn h_opens_the_horizon_as_a_filtered_list() {
         let mut c = ctx("gone");
         c.demoted_at = Some(9_000);
-        let mut model = PickerModel::build(&[c.clone()], &[], &no_activity(), &empty_tails(), 0);
+        let mut model = built(&[c.clone()], &[], 0);
         assert_eq!(model.horizon.len(), 1);
         model.handle_key(press(KeyCode::Char('h')));
         assert!(model.horizon_open);
@@ -1318,10 +1665,10 @@ mod tests {
     fn promote_targets_the_row_not_the_attached_context() {
         let mut a = ctx("kaijutsu");
         a.promoted_at = None;
-        let mut model = PickerModel::build(std::slice::from_ref(&a), &[], &no_activity(), &empty_tails(), 0);
-        // A never-promoted context lives in RECENT, not ACTIVE — hop there
-        // before pressing the verb.
-        model.handle_key(press(KeyCode::Tab));
+        let mut model = built(std::slice::from_ref(&a), &[], 0);
+        // A never-promoted context lives in RECENT, where the cursor starts
+        // with ACTIVE empty.
+        assert_eq!(model.section, Section::Recent);
         let outcome = model.handle_key(press(KeyCode::Char('p')));
         assert_eq!(
             outcome,
@@ -1335,7 +1682,7 @@ mod tests {
     fn a_ctrl_chord_is_never_a_placement_verb() {
         let mut a = ctx("kaijutsu");
         a.promoted_at = Some(1_000);
-        let mut model = PickerModel::build(std::slice::from_ref(&a), &[], &no_activity(), &empty_tails(), 0);
+        let mut model = built(std::slice::from_ref(&a), &[], 0);
         let ctrl_a = KeyEvent::new(KeyCode::Char('a'), crossterm::event::KeyModifiers::CONTROL);
         assert_eq!(model.handle_key(ctrl_a), Outcome::None);
         assert_eq!(model.handle_key(ctrl_a), Outcome::None);
@@ -1351,7 +1698,7 @@ mod tests {
     fn a_second_press_of_the_same_verb_on_the_same_row_confirms_a_latch() {
         let mut a = ctx("kaijutsu");
         a.promoted_at = Some(1_000);
-        let mut model = PickerModel::build(std::slice::from_ref(&a), &[], &no_activity(), &empty_tails(), 0);
+        let mut model = built(std::slice::from_ref(&a), &[], 0);
         let first = model.handle_key(press(KeyCode::Char('a')));
         assert_eq!(first, Outcome::Placement { context_id: a.id, argv: vec!["context".into(), "archive".into(), a.id.to_hex()] });
         model.latched();
@@ -1372,7 +1719,7 @@ mod tests {
     fn a_repeat_after_a_step_that_ran_does_not_confirm() {
         let mut a = ctx("kaijutsu");
         a.promoted_at = Some(1_000);
-        let mut model = PickerModel::build(std::slice::from_ref(&a), &[], &no_activity(), &empty_tails(), 0);
+        let mut model = built(std::slice::from_ref(&a), &[], 0);
         let demote = Outcome::Placement { context_id: a.id, argv: vec!["context".into(), "demote".into(), a.id.to_hex()] };
         assert_eq!(model.handle_key(press(KeyCode::Char('d'))), demote);
         assert_eq!(model.handle_key(press(KeyCode::Char('d'))), demote);
@@ -1385,7 +1732,7 @@ mod tests {
         a.promoted_at = Some(1_000);
         let mut b = ctx("kaish");
         b.promoted_at = Some(2_000);
-        let mut model = PickerModel::build(&[a.clone(), b.clone()], &[], &no_activity(), &empty_tails(), 0);
+        let mut model = built(&[a.clone(), b.clone()], &[], 0);
         model.handle_key(press(KeyCode::Char('d')));
         model.latched(); // pending confirm on a (index 0)
         model.handle_key(press(KeyCode::Char('j'))); // moves to b (index 1), clears it
@@ -1402,7 +1749,7 @@ mod tests {
         let mut a = ctx("kaijutsu");
         a.promoted_at = Some(1_000);
         a.paused_at = Some(1_000);
-        let mut model = PickerModel::build(std::slice::from_ref(&a), &[], &no_activity(), &empty_tails(), 0);
+        let mut model = built(std::slice::from_ref(&a), &[], 0);
         let outcome = model.handle_key(press(KeyCode::Char('z')));
         assert_eq!(
             outcome,
@@ -1481,49 +1828,561 @@ mod tests {
     }
 
     #[test]
-    fn the_render_grows_with_the_row_count() {
+    fn the_list_grows_with_the_row_count() {
         let palette = Palette::builtin();
-        let empty = PickerModel::build(&[], &[], &no_activity(), &empty_tails(), 0);
-        let mut a = ctx("kaijutsu");
-        a.promoted_at = Some(1_000);
-        let one = PickerModel::build(&[a], &[], &no_activity(), &empty_tails(), 0);
-        assert!(render(&one, 80, &palette).len() > render(&empty, 80, &palette).len());
+        let empty = built(&[], &[], 0);
+        let one = built(&[promoted("kaijutsu", 1_000)], &[], 0);
+        let count = |m: &PickerModel| fullscreen_list_lines(m, None, 80, &palette).0.len();
+        // The one row replaces ACTIVE's `(none)` placeholder and RECENT's stays.
+        assert_eq!(count(&one), count(&empty));
+        let two = built(&[promoted("kaijutsu", 1_000), promoted("kaish", 2_000)], &[], 0);
+        assert!(count(&two) > count(&one));
     }
 
     #[test]
-    fn render_has_no_border_glyphs_and_ends_with_the_key_line() {
-        let mut a = ctx("kaijutsu");
-        a.promoted_at = Some(1_000);
-        let model = PickerModel::build(&[a], &[], &no_activity(), &empty_tails(), 0);
-        let lines = render(&model, 96, &Palette::builtin());
-        for line in &lines {
-            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    fn the_screen_has_no_border_glyphs_and_ends_with_the_key_line() {
+        let model = built(&[promoted("kaijutsu", 1_000)], &[], 0);
+        let screen = drawn(&model, None, None, 150, 14);
+        for text in &screen {
             for glyph in ['│', '╭', '╮', '╰', '╯', '┌', '└'] {
                 assert!(!text.contains(glyph), "{text:?} carries {glyph}");
             }
         }
-        let last: String = lines.last().unwrap().spans.iter().map(|s| s.content.as_ref()).collect();
+        let last = screen.last().unwrap();
         assert!(last.starts_with("j/k move"), "got {last:?}");
+        assert!(last.contains("q close"), "got {last:?}");
     }
 
     #[test]
-    fn a_test_backend_render_shows_flush_left_active_rows() {
-        use ratatui::Terminal;
-        use ratatui::backend::TestBackend;
-        use ratatui::widgets::Paragraph;
-
-        let mut a = ctx("kaijutsu");
-        a.promoted_at = Some(1_000);
+    fn the_screen_shows_flush_left_active_rows() {
+        let mut a = promoted("kaijutsu", 1_000);
         a.live_status = Status::Running;
-        let model = PickerModel::build(&[a.clone()], &[], &no_activity(), &empty_tails(), 1_004_000);
-        let lines = render(&model, 60, &Palette::builtin());
-        let mut terminal = Terminal::new(TestBackend::new(60, u16::try_from(lines.len()).unwrap())).unwrap();
-        terminal.draw(|f| f.render_widget(Paragraph::new(lines), f.area())).unwrap();
-        let buf = terminal.backend().buffer();
-        let row1: String = (0..buf.area.width).map(|x| buf[(x, 1)].symbol()).collect();
-        assert!(row1.starts_with("› 0 kaijutsu"), "got {row1:?}");
-        assert!(row1.trim_end().contains("running"), "got {row1:?}");
+        let model = built(&[a], &[], 1_004_000);
+        let screen = drawn(&model, None, None, 60, 14);
+        assert!(screen[0].contains("CONTEXTS"), "{screen:?}");
+        assert_eq!(screen[1], "ACTIVE");
+        assert!(screen[2].starts_with("› 0 kaijutsu"), "got {:?}", screen[2]);
+        assert!(screen[2].contains("running"), "got {:?}", screen[2]);
     }
+
+    #[test]
+    fn a_recent_row_carries_the_next_seat_digit_after_active() {
+        let model = built(&[promoted("a", 1_000), ctx("r")], &[], 5_000);
+        let screen = drawn(&model, None, None, 80, 14);
+        let recent = screen.iter().position(|r| r == "RECENT").expect("RECENT header");
+        assert!(screen[recent + 1].starts_with("  1 r"), "got {:?}", screen[recent + 1]);
+    }
+
+    #[test]
+    fn recent_digits_are_drawn_dimmer_than_active_digits_unless_selected() {
+        let palette = Palette::builtin();
+        // The cursor starts on ACTIVE's first row; the digits under test are
+        // the rows below it.
+        let model = built(&[promoted("a0", 1_000), promoted("a1", 2_000), ctx("r")], &[], 5_000);
+        let (lines, _) = fullscreen_list_lines(&model, None, 80, &palette);
+        let digit_span = |needle: &str| {
+            let line = lines.iter().find(|l| l.spans.iter().any(|s| s.content.contains(needle))).expect(needle);
+            line.spans[1].clone()
+        };
+        let active = digit_span(" a1 ");
+        let recent = digit_span(" r ");
+        assert_eq!(active.content, "1");
+        assert_eq!(recent.content, "2");
+        assert_eq!(recent.style, palette.divider());
+        assert_eq!(active.style, palette.status().add_modifier(Modifier::BOLD));
+        // The selected row (ACTIVE 0) is one style across the line.
+        let selected = lines.iter().find(|l| l.spans[0].content.starts_with('›')).expect("selected row");
+        assert!(selected.spans.iter().all(|s| s.style == palette.copy_selection()));
+    }
+
+    #[test]
+    fn the_state_column_is_nine_wide_and_follows_precedence() {
+        let mut base = row_from(
+            &ctx("x"),
+            None,
+            &PickerInputs {
+                contexts: &[],
+                tracks: &[],
+                activity: &HashSet::new(),
+                running: &HashSet::new(),
+                asks: &HashSet::new(),
+                tails: &PickerTails::new(),
+                current: None,
+                now_millis: 0,
+            },
+        );
+        assert_eq!(state_label(&base), "idle     ");
+        base.demoted = true;
+        assert_eq!(state_label(&base), "demoted  ");
+        base.concluded = true;
+        assert_eq!(state_label(&base), "concluded");
+        base.paused = true;
+        assert_eq!(state_label(&base), "paused   ");
+        base.running = true;
+        assert_eq!(state_label(&base), "running  ");
+        base.errored = true;
+        assert_eq!(state_label(&base), "error    ");
+        assert!(["error    ", "running  ", "paused   ", "concluded", "demoted  ", "idle     "]
+            .iter()
+            .all(|s| display_width(s) == 9));
+    }
+
+    #[test]
+    fn rows_show_concluded_and_demoted_state_in_the_list() {
+        let mut done = ctx("done");
+        done.concluded_at = Some(2_000);
+        let mut away = ctx("away");
+        away.demoted_at = Some(2_000);
+        // Both leave the rings, so they read from the horizon list.
+        let mut model = built(&[done, away], &[], 5_000);
+        key(&mut model, KeyCode::Char('h'));
+        let screen = drawn(&model, None, None, 100, 16);
+        let row = |label: &str| screen.iter().find(|r| r.contains(label)).unwrap_or_else(|| panic!("{label}: {screen:?}")).clone();
+        assert!(row("done").contains("concluded"), "{screen:?}");
+        assert!(row("away").contains("demoted"), "{screen:?}");
+    }
+
+    #[test]
+    fn running_comes_from_the_kernel_status_or_this_clients_turn_set() {
+        let kernel = {
+            let mut c = promoted("kernel", 1_000);
+            c.live_status = Status::Running;
+            c
+        };
+        let local = promoted("local", 2_000);
+        let idle = promoted("idle", 3_000);
+        let running: HashSet<ContextId> = [local.id].into();
+        let model = built_with(&[kernel.clone(), local.clone(), idle.clone()], &[], None, &running, &HashSet::new(), 5_000);
+        let of = |id| model.active.iter().find(|r| r.context_id == id).unwrap().running;
+        assert!(of(kernel.id));
+        assert!(of(local.id));
+        assert!(!of(idle.id));
+    }
+
+    #[test]
+    fn an_open_ask_shows_a_bang_beside_the_activity_flag() {
+        let a = promoted("asker", 1_000);
+        let b = promoted("quiet", 2_000);
+        let asks: HashSet<ContextId> = [a.id].into();
+        let model = built_with(&[a.clone(), b], &[], None, &HashSet::new(), &asks, 5_000);
+        assert!(model.active.iter().find(|r| r.context_id == a.id).unwrap().ask);
+        assert_eq!(model.active.iter().filter(|r| r.ask).count(), 1);
+        let screen = drawn(&model, None, None, 100, 16);
+        let line = screen.iter().find(|r| r.contains("asker")).unwrap();
+        assert!(line.contains(" ! "), "the ask flag shows: {line:?}");
+        let other = screen.iter().find(|r| r.contains("quiet")).unwrap();
+        assert!(!other.contains('!'), "{other:?}");
+    }
+
+    #[test]
+    fn the_flag_cell_keeps_chatter_and_ask_both_visible() {
+        let palette = Palette::builtin();
+        let mut tails = PickerTails::new();
+        let a = promoted("both", 1_000);
+        tails.observe(
+            &ServerEvent::BlockInserted { context_id: a.id, block: Box::new(block(BlockKind::Text, Role::Model, "hi")) },
+            5_000,
+        );
+        let asks: HashSet<ContextId> = [a.id].into();
+        let model = PickerModel::build(&PickerInputs {
+            contexts: std::slice::from_ref(&a),
+            tracks: &[],
+            activity: &HashSet::new(),
+            running: &HashSet::new(),
+            asks: &asks,
+            tails: &tails,
+            current: None,
+            now_millis: 5_000,
+        });
+        let layout = RowLayout { label_w: 8, performer_w: 6, width: 80, palette: &palette };
+        let line = fullscreen_row_line(&model.active[0], RowBand::Active, false, false, &layout);
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.contains("●!"), "{text:?}");
+    }
+
+    #[test]
+    fn the_detail_pane_names_a_paused_concluded_or_demoted_context() {
+        let palette = Palette::builtin();
+        let mut c = ctx("x");
+        c.paused_at = Some(1);
+        c.demoted_at = Some(1);
+        let model = built(&[], &[], 0);
+        let lines = fullscreen_detail_lines(&model, Some(&c), 120, &palette);
+        let text: String = lines[1].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.contains("paused") && text.contains("demoted"), "{text:?}");
+        c.paused_at = None;
+        c.demoted_at = None;
+        let lines = fullscreen_detail_lines(&model, Some(&c), 120, &palette);
+        let text: String = lines[1].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(!text.contains("paused") && !text.contains("demoted"), "{text:?}");
+    }
+    /// A demoted context sits in the horizon alongside a promoted one in ACTIVE.
+    fn with_one_in_the_horizon() -> (PickerModel, ContextId, ContextId) {
+        let a = promoted("alpha", 1_000);
+        let mut gone = ctx("gone");
+        gone.demoted_at = Some(9_000);
+        let ids = (a.id, gone.id);
+        (built(&[a, gone], &[], 5_000), ids.0, ids.1)
+    }
+
+    #[test]
+    fn h_toggles_the_horizon_on_and_off_and_restores_the_main_cursor() {
+        let a = promoted("a", 1_000);
+        let b = promoted("b", 2_000);
+        let mut gone = ctx("gone");
+        gone.demoted_at = Some(9_000);
+        let mut model = built(&[a, b.clone(), gone], &[], 5_000);
+        key(&mut model, KeyCode::Char('j'));
+        assert_eq!(model.selected_context(), Some(b.id));
+        key(&mut model, KeyCode::Char('h'));
+        assert!(model.horizon_open);
+        assert_eq!(model.index, 0);
+        key(&mut model, KeyCode::Char('h'));
+        assert!(!model.horizon_open, "h closes the horizon it opened");
+        assert_eq!(model.selected_context(), Some(b.id), "the main cursor came back");
+        key(&mut model, KeyCode::Char('h'));
+        assert_eq!(key(&mut model, KeyCode::Esc), Outcome::None);
+        assert!(!model.horizon_open, "Esc leaves the horizon too");
+        assert_eq!(model.selected_context(), Some(b.id));
+    }
+
+    #[test]
+    fn q_dismisses_from_the_horizon_and_from_a_filter() {
+        let (mut model, ..) = with_one_in_the_horizon();
+        key(&mut model, KeyCode::Char('h'));
+        assert_eq!(key(&mut model, KeyCode::Char('q')), Outcome::Dismiss);
+        let (mut model, ..) = with_one_in_the_horizon();
+        key(&mut model, KeyCode::Char('/'));
+        typed(&mut model, "al");
+        key(&mut model, KeyCode::Enter);
+        assert_eq!(key(&mut model, KeyCode::Char('q')), Outcome::Dismiss);
+    }
+
+    #[test]
+    fn placement_verbs_work_on_the_horizon_row() {
+        let (mut model, _, gone) = with_one_in_the_horizon();
+        key(&mut model, KeyCode::Char('h'));
+        for (verb, sub) in [('p', "promote"), ('d', "demote"), ('z', "pause"), ('c', "conclude"), ('a', "archive")] {
+            assert_eq!(
+                key(&mut model, KeyCode::Char(verb)),
+                Outcome::Placement { context_id: gone, argv: vec!["context".into(), sub.into(), gone.to_hex()] },
+                "{verb}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_paused_horizon_row_resumes_and_a_latch_confirms_in_the_horizon() {
+        let mut gone = ctx("gone");
+        gone.demoted_at = Some(9_000);
+        gone.paused_at = Some(9_000);
+        let mut model = built(std::slice::from_ref(&gone), &[], 5_000);
+        key(&mut model, KeyCode::Char('h'));
+        assert_eq!(
+            key(&mut model, KeyCode::Char('z')),
+            Outcome::Placement { context_id: gone.id, argv: vec!["context".into(), "resume".into(), gone.id.to_hex()] }
+        );
+        key(&mut model, KeyCode::Char('a'));
+        model.latched();
+        match key(&mut model, KeyCode::Char('a')) {
+            Outcome::Placement { argv, .. } => assert_eq!(argv.last().map(String::as_str), Some("--confirm")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_placement_verb_on_a_filtered_out_or_empty_list_does_nothing() {
+        let mut model = built(&[], &[], 0);
+        assert_eq!(key(&mut model, KeyCode::Char('p')), Outcome::None);
+        let (mut model, ..) = with_one_in_the_horizon();
+        key(&mut model, KeyCode::Char('h'));
+        key(&mut model, KeyCode::Char('/'));
+        typed(&mut model, "zzz");
+        key(&mut model, KeyCode::Enter);
+        assert_eq!(key(&mut model, KeyCode::Char('d')), Outcome::None);
+    }
+
+    #[test]
+    fn the_filter_matches_label_performer_and_short_id_ignoring_case() {
+        let mut a = promoted("Alpha", 1_000);
+        a.performer = Some("Claude".to_string());
+        let b = promoted("beta", 2_000);
+        let mut model = built(&[a.clone(), b.clone()], &[], 5_000);
+        let visible = |m: &PickerModel| m.visible_active().iter().map(|r| r.context_id).collect::<Vec<_>>();
+        model.filter = "ALPH".into();
+        assert_eq!(visible(&model), [a.id], "label, any case");
+        model.filter = "claud".into();
+        assert_eq!(visible(&model), [a.id], "performer");
+        model.filter = b.id.short().to_uppercase();
+        assert_eq!(visible(&model), [b.id], "short id");
+        model.filter = "nope".into();
+        assert!(visible(&model).is_empty());
+    }
+
+    #[test]
+    fn the_filter_narrows_tracks_by_id_everywhere_they_are_used() {
+        let a = promoted("a", 1_000);
+        let bass = track("bass", a.id);
+        let lead = track("lead", ContextId::new());
+        let mut model = built(&[a], &[bass.clone(), lead.clone()], 5_000);
+        key(&mut model, KeyCode::Char('/'));
+        typed(&mut model, "LEA");
+        key(&mut model, KeyCode::Enter);
+        assert_eq!(model.visible_tracks(), [&lead]);
+        assert!(model.visible_active().is_empty());
+        assert_eq!((model.section, model.index), (Section::Tracks, 0), "the cursor left the emptied ACTIVE");
+        assert_eq!(model.selected_context(), Some(lead.score_context_id));
+        assert_eq!(key(&mut model, KeyCode::Enter), Outcome::Switch(lead.score_context_id));
+        let screen = drawn(&model, None, None, 100, 16);
+        assert!(screen[0].contains("0 active · 0 recent · 0 horizon · 1 tracks"), "{:?}", screen[0]);
+        assert!(screen.iter().any(|r| r.contains("lead")) && !screen.iter().any(|r| r.contains("bass")), "{screen:?}");
+    }
+
+    #[test]
+    fn editing_the_filter_snaps_the_cursor_onto_a_section_with_matches() {
+        let a = promoted("alpha", 1_000);
+        let r = ctx("recent-one");
+        let mut model = built(&[a, r.clone()], &[], 5_000);
+        assert_eq!(model.section, Section::Active);
+        key(&mut model, KeyCode::Char('/'));
+        typed(&mut model, "recent");
+        assert_eq!((model.section, model.index), (Section::Recent, 0));
+        assert_eq!(model.selected_context(), Some(r.id));
+        // Backspacing widens the match; the cursor stays valid on the row it had.
+        for _ in 0..6 {
+            key(&mut model, KeyCode::Backspace);
+        }
+        assert_eq!(model.filter, "");
+        assert_eq!(model.selected_context(), Some(r.id));
+    }
+
+    #[test]
+    fn ctrl_u_clears_and_ctrl_w_deletes_the_last_word_while_editing() {
+        let (mut model, ..) = with_one_in_the_horizon();
+        key(&mut model, KeyCode::Char('/'));
+        typed(&mut model, "foo bar");
+        model.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(model.filter, "foo ");
+        model.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(model.filter, "");
+        typed(&mut model, "abc");
+        model.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(model.filter, "");
+        assert!(model.filter_editing(), "still editing");
+        // Other chords are ignored, not typed.
+        model.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        model.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert_eq!(model.filter, "");
+    }
+
+    #[test]
+    fn filter_editing_swallows_navigation_and_verb_keys_as_text() {
+        let (mut model, ..) = with_one_in_the_horizon();
+        key(&mut model, KeyCode::Char('/'));
+        assert_eq!(key(&mut model, KeyCode::Char('d')), Outcome::None);
+        assert_eq!(key(&mut model, KeyCode::Char('q')), Outcome::None);
+        assert_eq!(model.filter, "dq");
+    }
+
+    #[test]
+    fn esc_clears_an_applied_filter_before_it_leaves_or_dismisses() {
+        let (mut model, a, _) = with_one_in_the_horizon();
+        key(&mut model, KeyCode::Char('/'));
+        typed(&mut model, "alp");
+        assert_eq!(key(&mut model, KeyCode::Enter), Outcome::None);
+        assert!(!model.filter_editing());
+        assert_eq!(model.filter, "alp", "Enter keeps the filter applied");
+        assert_eq!(model.selected_context(), Some(a));
+        assert_eq!(key(&mut model, KeyCode::Esc), Outcome::None);
+        assert_eq!(model.filter, "");
+        assert_eq!(key(&mut model, KeyCode::Esc), Outcome::Dismiss, "a second Esc dismisses at the top level");
+
+        // In the horizon: first Esc clears the filter, the second leaves, the third dismisses.
+        let (mut model, ..) = with_one_in_the_horizon();
+        key(&mut model, KeyCode::Char('h'));
+        key(&mut model, KeyCode::Char('/'));
+        typed(&mut model, "go");
+        key(&mut model, KeyCode::Enter);
+        assert_eq!(key(&mut model, KeyCode::Esc), Outcome::None);
+        assert!(model.horizon_open && model.filter.is_empty());
+        assert_eq!(key(&mut model, KeyCode::Esc), Outcome::None);
+        assert!(!model.horizon_open);
+        assert_eq!(key(&mut model, KeyCode::Esc), Outcome::Dismiss);
+    }
+
+    #[test]
+    fn esc_while_editing_clears_the_filter_and_keeps_a_valid_cursor() {
+        let a = promoted("alpha", 1_000);
+        let r = ctx("beta");
+        let mut model = built(&[a, r], &[], 5_000);
+        key(&mut model, KeyCode::Char('/'));
+        typed(&mut model, "beta");
+        assert_eq!(model.section, Section::Recent);
+        assert_eq!(key(&mut model, KeyCode::Esc), Outcome::None);
+        assert!(!model.filter_editing() && model.filter.is_empty());
+        assert!(model.selected_context().is_some());
+    }
+
+    #[test]
+    fn the_header_counts_follow_the_filter_in_all_four_categories() {
+        let a = promoted("keep-a", 1_000);
+        let r = ctx("keep-r");
+        let mut gone = ctx("keep-h");
+        gone.demoted_at = Some(9_000);
+        let other = promoted("drop", 2_000);
+        let t = track("keep-t", a.id);
+        let mut model = built(&[a, r, gone, other], &[t, track("drop-t", ContextId::new())], 5_000);
+        let header = |m: &PickerModel| fullscreen_header(m, 120, &Palette::builtin()).0.spans.iter().map(|s| s.content.to_string()).collect::<String>();
+        assert!(header(&model).contains("2 active · 1 recent · 1 horizon · 2 tracks"), "{}", header(&model));
+        model.filter = "keep".into();
+        assert!(header(&model).contains("1 active · 1 recent · 1 horizon · 1 tracks"), "{}", header(&model));
+        model.filter = "zzz".into();
+        assert!(header(&model).contains("0 active · 0 recent · 0 horizon · 0 tracks"), "{}", header(&model));
+        let screen = drawn(&model, None, None, 100, 16);
+        assert!(!screen.iter().any(|r| r.contains("beyond the horizon")), "{screen:?}");
+        model.filter = "keep".into();
+        let screen = drawn(&model, None, None, 100, 16);
+        assert!(screen.iter().any(|r| r.contains("+1 beyond the horizon (press h)")), "{screen:?}");
+    }
+
+    #[test]
+    fn the_horizon_title_counts_the_filtered_rows_of_the_whole() {
+        let (mut model, ..) = with_one_in_the_horizon();
+        key(&mut model, KeyCode::Char('h'));
+        let screen = drawn(&model, None, None, 100, 16);
+        assert!(screen[0].contains("HORIZON  1 of 1"), "{:?}", screen[0]);
+        model.filter = "zzz".into();
+        let screen = drawn(&model, None, None, 100, 16);
+        assert!(screen[0].contains("HORIZON  0 of 1"), "{:?}", screen[0]);
+    }
+
+    /// Any key but the confirming verb drops a pending latch.
+    #[test]
+    fn every_other_key_clears_a_pending_confirm() {
+        let a = promoted("alpha", 1_000);
+        let keys = [
+            KeyCode::Char('x'),   // unbound
+            KeyCode::Char('5'),   // empty seat
+            KeyCode::Enter,       // would switch — but the latch is gone either way
+            KeyCode::Char('/'),   // filter
+            KeyCode::Char('h'),   // horizon
+            KeyCode::Home,
+            KeyCode::PageDown,
+            KeyCode::Tab,
+            KeyCode::Esc,
+            KeyCode::Char('g'),
+        ];
+        for code in keys {
+            let mut model = built(std::slice::from_ref(&a), &[], 5_000);
+            key(&mut model, KeyCode::Char('a'));
+            model.latched();
+            assert!(model.pending_confirm.is_some(), "{code:?}: setup");
+            model.handle_key(press(code));
+            assert_eq!(model.pending_confirm, None, "{code:?} left a stale latch");
+        }
+    }
+
+    #[test]
+    fn an_empty_list_enter_or_digit_never_leaks_a_latch() {
+        let a = promoted("alpha", 1_000);
+        let mut model = built(std::slice::from_ref(&a), &[], 5_000);
+        key(&mut model, KeyCode::Char('a'));
+        model.latched();
+        key(&mut model, KeyCode::Char('/'));
+        typed(&mut model, "zzz");
+        key(&mut model, KeyCode::Enter);
+        assert_eq!(model.pending_confirm, None);
+        // The row is hidden, so `a` finds nothing; and no later `a` confirms.
+        key(&mut model, KeyCode::Esc);
+        match key(&mut model, KeyCode::Char('a')) {
+            Outcome::Placement { argv, .. } => assert!(!argv.contains(&"--confirm".to_string()), "{argv:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_confirming_verb_keeps_the_latch_through_to_placement() {
+        let a = promoted("alpha", 1_000);
+        let mut model = built(std::slice::from_ref(&a), &[], 5_000);
+        key(&mut model, KeyCode::Char('a'));
+        model.latched();
+        // A different verb is another press; it does not confirm and does not keep the latch.
+        assert!(matches!(key(&mut model, KeyCode::Char('d')), Outcome::Placement { ref argv, .. } if !argv.contains(&"--confirm".to_string())));
+        assert_eq!(model.pending_confirm, None);
+    }
+
+    #[test]
+    fn the_footer_hints_follow_the_mode() {
+        let (mut model, ..) = with_one_in_the_horizon();
+        let wide = |m: &PickerModel| drawn(m, None, None, 160, 16).last().cloned().unwrap();
+        let narrow = |m: &PickerModel| drawn(m, None, None, 70, 16).last().cloned().unwrap();
+        assert!(wide(&model).starts_with("j/k move  Tab section"), "{:?}", wide(&model));
+        assert!(wide(&model).contains("0-9 seat") && wide(&model).contains("q close"));
+        assert!(narrow(&model).starts_with("j/k move  Enter switch  / filter"), "{:?}", narrow(&model));
+        assert!(narrow(&model).contains("q close"), "{:?}", narrow(&model));
+
+        key(&mut model, KeyCode::Char('h'));
+        assert!(wide(&model).contains("c conclude") && wide(&model).contains("h/Esc back"), "{:?}", wide(&model));
+        assert!(!wide(&model).contains("0-9"), "the horizon has no digits: {:?}", wide(&model));
+        assert_eq!(narrow(&model), KEY_LINE_HORIZON_SHORT);
+        key(&mut model, KeyCode::Char('h'));
+
+        key(&mut model, KeyCode::Char('/'));
+        assert_eq!(wide(&model), KEY_LINE_FILTERING);
+        assert_eq!(narrow(&model), KEY_LINE_FILTERING);
+        typed(&mut model, "al");
+        key(&mut model, KeyCode::Enter);
+        assert!(wide(&model).contains("Esc clear filter") && !wide(&model).contains("Esc dismiss"), "{:?}", wide(&model));
+    }
+
+    #[test]
+    fn a_notice_replaces_the_hints_but_not_the_screen() {
+        let (model, ..) = with_one_in_the_horizon();
+        let screen = drawn(&model, None, Some("placement failed"), 100, 16);
+        assert_eq!(screen.last().unwrap(), "placement failed");
+        let screen = drawn(&model, None, None, 100, 16);
+        assert!(screen.last().unwrap().starts_with("j/k move"));
+    }
+
+    #[test]
+    fn a_refresh_moves_the_cursor_to_a_non_empty_section_when_its_row_leaves() {
+        let a = promoted("a", 1_000);
+        let r = ctx("r");
+        let mut model = built(&[a.clone(), r.clone()], &[], 5_000);
+        assert_eq!(model.selected_context(), Some(a.id));
+        // `a` is archived elsewhere; ACTIVE empties.
+        let mut gone = a.clone();
+        gone.archived = true;
+        model = refresh(&model, &[gone, r.clone()], &[], 5_000);
+        assert_eq!((model.section, model.index), (Section::Recent, 0));
+        assert_eq!(model.selected_context(), Some(r.id));
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_cursor_valid_after_the_filter_hides_its_section() {
+        let a = promoted("alpha", 1_000);
+        let r = ctx("beta");
+        let mut model = built(&[a.clone(), r.clone()], &[], 5_000);
+        model.filter = "beta".into();
+        let model = refresh(&model, &[a, r.clone()], &[], 5_000);
+        assert_eq!(model.selected_context(), Some(r.id));
+    }
+
+    #[test]
+    fn a_refresh_in_the_horizon_keeps_the_main_cursor_for_when_it_closes() {
+        let a = promoted("alpha", 1_000);
+        let mut gone = ctx("gone");
+        gone.demoted_at = Some(9_000);
+        let contexts = [a.clone(), gone.clone()];
+        let mut model = built(&contexts, &[], 5_000);
+        key(&mut model, KeyCode::Char('h'));
+        let mut model = refresh(&model, &contexts, &[], 5_000);
+        assert!(model.horizon_open);
+        assert_eq!(model.selected_context(), Some(gone.id));
+        key(&mut model, KeyCode::Char('h'));
+        assert_eq!(model.selected_context(), Some(a.id), "the main cursor survived the refresh");
+    }
+
     // A roster refresh while the picker is up (`refresh::apply`) rebuilds
     // the rows and keeps the picker's own state: the cursor follows the
     // context it was on, wherever the new roster seats it.
@@ -1533,7 +2392,7 @@ mod tests {
         let mut a = ctx("kaijutsu");
         a.promoted_at = None;
         let b = ctx("kaish");
-        let mut model = PickerModel::build(&[a.clone(), b.clone()], &[], &no_activity(), &empty_tails(), 0);
+        let mut model = built(&[a.clone(), b.clone()], &[], 0);
         model.handle_key(press(KeyCode::Tab)); // RECENT
         model.handle_key(press(KeyCode::Char('j')));
         assert_eq!(model.selected_context(), Some(b.id), "cursor on b in RECENT");
@@ -1541,7 +2400,7 @@ mod tests {
         // The kernel promoted b: it moves to ACTIVE seat 0.
         let mut promoted = b.clone();
         promoted.promoted_at = Some(1_000);
-        let model = model.refreshed(&[a.clone(), promoted], &[], &no_activity(), &empty_tails(), 0);
+        let model = refresh(&model, &[a.clone(), promoted], &[], 0);
         assert_eq!(model.section, Section::Active);
         assert_eq!(model.selected_context(), Some(b.id), "cursor followed b into ACTIVE");
         assert_eq!(model.active[model.index].digit, Some(0));
@@ -1552,7 +2411,7 @@ mod tests {
         let mut a = ctx("kaijutsu");
         a.promoted_at = Some(1_000);
         let b = ctx("kaish");
-        let mut model = PickerModel::build(&[a.clone(), b.clone()], &[], &no_activity(), &empty_tails(), 0);
+        let mut model = built(&[a.clone(), b.clone()], &[], 0);
         model.handle_key(press(KeyCode::Char('/')));
         model.handle_key(press(KeyCode::Char('k')));
         model.handle_key(press(KeyCode::Enter));
@@ -1561,7 +2420,7 @@ mod tests {
         assert!(matches!(model.handle_key(press(KeyCode::Char('a'))), Outcome::Placement { .. }));
         model.latched();
 
-        let model = model.refreshed(&[a.clone(), b.clone()], &[], &no_activity(), &empty_tails(), 0);
+        let model = refresh(&model, &[a.clone(), b.clone()], &[], 0);
         assert_eq!(model.filter, "k");
         assert_eq!(model.pending_confirm, Some(('a', a.id)));
         let mut model = model;
@@ -1577,14 +2436,14 @@ mod tests {
         a.promoted_at = Some(1_000);
         let mut b = ctx("kaish");
         b.promoted_at = Some(2_000);
-        let mut model = PickerModel::build(&[a.clone(), b.clone()], &[], &no_activity(), &empty_tails(), 0);
+        let mut model = built(&[a.clone(), b.clone()], &[], 0);
         model.handle_key(press(KeyCode::Char('j')));
         assert_eq!(model.index, 1);
 
         // b was archived elsewhere: it leaves the roster.
         let mut archived = b.clone();
         archived.archived = true;
-        let model = model.refreshed(&[a.clone(), archived], &[], &no_activity(), &empty_tails(), 0);
+        let model = refresh(&model, &[a.clone(), archived], &[], 0);
         assert_eq!(model.section, Section::Active);
         assert_eq!(model.index, 0, "clamped into the rows that remain");
         assert_eq!(model.selected_context(), Some(a.id));
@@ -1597,13 +2456,13 @@ mod tests {
             c.created_at = 10 + i as u64;
             c.last_activity_at = Some(10 + i as u64);
         }
-        let mut model = PickerModel::build(&overflow, &[], &no_activity(), &empty_tails(), 5_000);
+        let mut model = built(&overflow, &[], 5_000);
         assert!(!model.horizon.is_empty(), "fixture must overflow into the horizon");
         model.handle_key(press(KeyCode::Char('h')));
         model.handle_key(press(KeyCode::Char('j')));
         let on = model.selected_context().expect("a horizon row");
 
-        let model = model.refreshed(&overflow, &[], &no_activity(), &empty_tails(), 5_000);
+        let model = refresh(&model, &overflow, &[], 5_000);
         assert!(model.horizon_open);
         assert_eq!(model.selected_context(), Some(on));
     }
@@ -1612,13 +2471,12 @@ mod tests {
         let mut score = ctx("bass-score");
         score.promoted_at = Some(1_000);
         let track = TrackRow { id: "bass".into(), score_context_id: score.id, playing: true, bpm: Some(120), bar: 1, beat: 1 };
-        let mut model = PickerModel::build(std::slice::from_ref(&score), std::slice::from_ref(&track), &no_activity(), &empty_tails(), 0);
-        model.handle_key(press(KeyCode::Tab));
-        model.handle_key(press(KeyCode::Tab));
+        let mut model = built(std::slice::from_ref(&score), std::slice::from_ref(&track), 0);
+        model.handle_key(press(KeyCode::Tab)); // RECENT is empty: straight to TRACKS
         assert_eq!(model.section, Section::Tracks);
         assert_eq!(model.selected_context(), Some(score.id));
 
-        let model = model.refreshed(&[score.clone()], &[track], &no_activity(), &empty_tails(), 0);
+        let model = refresh(&model, &[score.clone()], &[track], 0);
         assert_eq!(model.section, Section::Tracks, "the cursor did not jump to the ACTIVE row of the same id");
         assert_eq!(model.index, 0);
     }

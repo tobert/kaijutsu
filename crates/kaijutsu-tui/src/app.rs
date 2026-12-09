@@ -396,24 +396,45 @@ impl App {
         self.views.iter().filter(|(_, v)| v.activity).map(|(id, _)| *id).collect()
     }
 
+    /// The contexts with an open approval ask — the picker's `!` flag.
+    pub fn pending_ask_contexts(&self) -> std::collections::HashSet<ContextId> {
+        self.open_asks.values().filter_map(|ask| ask.context_id).collect()
+    }
+
+    /// The picker over what the app holds now.
+    fn picker_over(&self, previous: Option<&crate::picker::PickerModel>, now_millis: u64) -> crate::picker::PickerModel {
+        let activity = self.activity_set();
+        let asks = self.pending_ask_contexts();
+        let inputs = crate::picker::PickerInputs {
+            contexts: &self.contexts,
+            tracks: &self.tracks,
+            activity: &activity,
+            running: &self.turns_running,
+            asks: &asks,
+            tails: &self.tails,
+            current: self.current,
+            now_millis,
+        };
+        match previous {
+            Some(picker) => picker.refreshed(&inputs),
+            None => crate::picker::PickerModel::build(&inputs),
+        }
+    }
+
     /// Open the picker over what the app holds now.
     pub fn open_picker(&mut self, now_millis: u64) {
-        self.overlay = crate::app::Overlay::Picker(crate::picker::PickerModel::build(
-            &self.contexts,
-            &self.tracks,
-            &self.activity_set(),
-            &self.tails,
-            now_millis,
-        ));
+        let picker = self.picker_over(None, now_millis);
+        self.overlay = crate::app::Overlay::Picker(picker);
     }
 
     /// Rebuild an open picker over what the app holds now, keeping its
     /// cursor and filter (`PickerModel::refreshed`). No-op when it is
     /// closed. The refresh calls this after every round so a promote,
-    /// a demote, or an archive from any seat shows without reopening.
+    /// a demote, or an archive from any seat shows without reopening; the
+    /// event loop calls it on live activity, turn, and tail changes.
     pub fn refresh_picker(&mut self, now_millis: u64) {
         if let Some(picker) = self.overlay.picker() {
-            let refreshed = picker.refreshed(&self.contexts, &self.tracks, &self.activity_set(), &self.tails, now_millis);
+            let refreshed = self.picker_over(Some(picker), now_millis);
             self.overlay = Overlay::Picker(refreshed);
         }
     }
@@ -1718,5 +1739,58 @@ mod tests {
         assert!(app.parked_screens.contains_key(&a));
         app.release(a);
         assert!(!app.parked_screens.contains_key(&a));
+    }
+
+    #[test]
+    fn pending_ask_contexts_collects_every_context_with_an_open_ask() {
+        let (mut app, a, b) = app_with_two();
+        assert!(app.pending_ask_contexts().is_empty());
+        app.open_asks.insert("r-1".into(), crate::asks::fixtures::summary("r-1", a, "rm"));
+        app.open_asks.insert("r-2".into(), crate::asks::fixtures::summary("r-2", a, "ls"));
+        let asks = app.pending_ask_contexts();
+        assert_eq!(asks.len(), 1);
+        assert!(asks.contains(&a) && !asks.contains(&b));
+        assert_eq!(asks.contains(&a), app.has_pending_ask(a), "the same fact the status line's seat reads");
+    }
+
+    /// The picker opens on the context on screen and reads this client's live
+    /// turn set and open asks, not only the roster.
+    #[test]
+    fn the_picker_opens_with_the_apps_cursor_turns_and_asks() {
+        let (mut app, a, b) = app_with_two();
+        app.current = Some(b);
+        app.mark_turn_running(a);
+        app.open_asks.insert("r-1".into(), crate::asks::fixtures::summary("r-1", b, "rm"));
+        app.open_picker(5_000);
+        let picker = app.overlay.picker().expect("open");
+        assert_eq!(picker.selected_context(), Some(b), "the cursor starts on the attached context");
+        let row = |id| picker.active.iter().find(|r| r.context_id == id).expect("row");
+        assert!(row(a).running && !row(b).running);
+        assert!(row(b).ask && !row(a).ask);
+
+        // A refresh sees the turn end and keeps the cursor on `b`.
+        app.mark_turn_ended(a);
+        app.refresh_picker(6_000);
+        let picker = app.overlay.picker().expect("still open");
+        assert!(!picker.active.iter().any(|r| r.running));
+        assert_eq!(picker.selected_context(), Some(b));
+    }
+
+    #[test]
+    fn the_picker_digits_match_the_status_lines_seat_digits() {
+        let (mut app, a, b) = app_with_two();
+        let mut r = ctx("recent");
+        r.created_at = 500;
+        let rid = r.id;
+        let mut contexts = app.contexts.clone();
+        contexts.push(r);
+        app.set_contexts(contexts);
+        app.open_picker(5_000);
+        let picker = app.overlay.picker().expect("open");
+        for cell in app.status_model(5_000).seats {
+            let row = picker.active.iter().chain(picker.recent.iter()).find(|r| r.digit == Some(cell.digit)).expect("a row per seat");
+            assert_eq!(Some(row.context_id), app.seats.get(cell.digit).map(|s| s.context_id), "digit {}", cell.digit);
+        }
+        assert!([a, b, rid].iter().all(|id| picker.active.iter().chain(picker.recent.iter()).any(|r| r.context_id == *id)));
     }
 }

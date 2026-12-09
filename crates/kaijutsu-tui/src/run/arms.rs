@@ -229,11 +229,16 @@ pub(super) async fn on_server_event(
         }
         Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
     };
+    // Whether anything the open picker's rows read just moved: the `@`
+    // flag, a turn's liveness, a tail line.
+    let mut picker_stale = false;
     if mark_activity(app, &event) {
         frame.dirty = true;
+        picker_stale = true;
     }
     if mark_turn_liveness(app, &event) {
         frame.dirty = true;
+        picker_stale = true;
         if matches!(event, ServerEvent::TurnCompleted { .. } | ServerEvent::TurnFailed { .. }) {
             refresh.wanted = true;
             refresh.interval.reset_immediately();
@@ -256,6 +261,10 @@ pub(super) async fn on_server_event(
     // Picker tail buffer observes every context, not only watched ones.
     if app.tails.observe(&event, kaijutsu_types::now_millis()) {
         frame.dirty = true;
+        picker_stale = true;
+    }
+    if picker_stale && app.overlay.picker().is_some() {
+        app.refresh_picker(kaijutsu_types::now_millis());
     }
     if let ServerEvent::BeatSync { context_id, beat_ref } = &event {
         observe_beat_sync(app, *context_id, *beat_ref, bridge.actor().kernel_now_ns());
@@ -467,5 +476,107 @@ pub(super) fn on_overlay_landed(app: &mut App, frame: &mut Frame, landed: Overla
     if land_overlay(app, landed) {
         frame.dirty = true;
         frame.answer = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::picker::tests::ctx;
+    use crate::run::draw::Presented;
+    use kaijutsu_types::PrincipalId;
+
+    fn frame() -> Frame {
+        Frame {
+            tick: tokio::time::interval(Duration::from_millis(50)),
+            dirty: false,
+            answer: false,
+            last_strip_frame: Instant::now(),
+            presented: Presented::default(),
+            panic_in_frame: false,
+        }
+    }
+
+    fn refresh_state() -> super::super::Refresh {
+        super::super::Refresh { interval: tokio::time::interval(Duration::from_secs(5)), task: None, wanted: false }
+    }
+
+    /// With the picker up, a kernel event that moves a row's flag redraws
+    /// the rows now, not on the 5s round.
+    #[test]
+    fn a_turn_event_updates_the_open_pickers_rows_live() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("build a runtime");
+        runtime.block_on(async {
+            let bridge = KernelBridge::never_answers_for_test();
+            let mut app = App::new("amy");
+            let mut row = ctx("busy");
+            row.promoted_at = Some(1_000);
+            let id = row.id;
+            app.set_contexts(vec![row]);
+            app.open_picker(5_000);
+            assert!(!app.overlay.picker().unwrap().active[0].running);
+
+            let (mut frame, mut refresh) = (frame(), refresh_state());
+            let started = ServerEvent::TurnStarted { turn_id: kaijutsu_types::TurnId::new(), context_id: id, principal_id: PrincipalId::new() };
+            on_server_event(&bridge, &mut app, &mut frame, &mut refresh, Ok(started)).await;
+            assert!(app.overlay.picker().unwrap().active[0].running, "the `running` flag is live");
+
+            let done = ServerEvent::TurnCompleted {
+                turn_id: kaijutsu_types::TurnId::new(),
+                context_id: id,
+                principal_id: PrincipalId::new(),
+                output_block_id: None,
+                stop_reason: kaijutsu_client::TurnCompletedStopReason::EndTurn,
+                origin: kaijutsu_client::TurnOrigin::Interactive,
+            };
+            on_server_event(&bridge, &mut app, &mut frame, &mut refresh, Ok(done)).await;
+            assert!(!app.overlay.picker().unwrap().active[0].running);
+        });
+    }
+
+    /// A tail line and the `@` flag arrive on the same stream.
+    #[test]
+    fn a_block_event_updates_the_open_pickers_tail_and_activity() {
+        use kaijutsu_types::{BlockId, BlockKind, BlockSnapshotBuilder, Role};
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("build a runtime");
+        runtime.block_on(async {
+            let bridge = KernelBridge::never_answers_for_test();
+            let mut app = App::new("amy");
+            let mut other = ctx("other");
+            other.promoted_at = Some(1_000);
+            let id = other.id;
+            let mut here = ctx("here");
+            here.promoted_at = Some(2_000);
+            app.set_contexts(vec![here.clone(), other]);
+            app.current = Some(here.id);
+            super::super::feeds::tests::watched(&mut app, id);
+            app.open_picker(5_000);
+
+            let block = BlockSnapshotBuilder::new(BlockId::new(id, PrincipalId::new(), 1), BlockKind::Text)
+                .role(Role::Model)
+                .content("hello there")
+                .build();
+            let (mut frame, mut refresh) = (frame(), refresh_state());
+            let event = ServerEvent::BlockInserted { context_id: id, block: Box::new(block) };
+            on_server_event(&bridge, &mut app, &mut frame, &mut refresh, Ok(event)).await;
+            let row = app.overlay.picker().unwrap().active.iter().find(|r| r.context_id == id).unwrap().clone();
+            assert_eq!(row.tail.as_deref(), Some("✦ hello there"));
+            assert!(row.activity, "the `@` flag came with the tail");
+            assert!(frame.dirty);
+        });
+    }
+
+    /// With no picker up, an event does not build one.
+    #[test]
+    fn events_leave_a_closed_picker_closed() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("build a runtime");
+        runtime.block_on(async {
+            let bridge = KernelBridge::never_answers_for_test();
+            let mut app = App::new("amy");
+            let (mut frame, mut refresh) = (frame(), refresh_state());
+            let started = ServerEvent::TurnStarted { turn_id: kaijutsu_types::TurnId::new(), context_id: ContextId::new(), principal_id: PrincipalId::new() };
+            on_server_event(&bridge, &mut app, &mut frame, &mut refresh, Ok(started)).await;
+            assert!(app.overlay.picker().is_none());
+        });
     }
 }
