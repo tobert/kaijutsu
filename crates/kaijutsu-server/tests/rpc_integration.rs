@@ -1459,25 +1459,21 @@ fn test_the_human_places_and_archives_a_coder_card_from_inside_it() {
     });
 }
 
-/// `setLastContext` auto-promotes a context that has never had an explicit
-/// ring placement (design brief's "auto-promote on visit" rule) — but a
-/// context that's been explicitly demoted stays demoted; explicit demotion
-/// is sticky.
+/// `setLastContext` only records the client's view: visiting a fresh,
+/// demoted, or archived context never changes its ring placement.
 #[test]
-fn test_set_last_context_auto_promotes_a_fresh_context_but_not_a_demoted_one() {
+fn test_set_last_context_persists_view_and_never_auto_promotes() {
     run_local(|| async {
         let addr = start_server().await;
         let (_client, kernel) = setup_execute_context(addr).await;
         let client_id = uuid::Uuid::new_v4().to_string();
 
-        let fresh = create_context(&kernel, "auto-promote-me").await.unwrap();
+        let fresh = create_context(&kernel, "visit-stays-unplaced").await.unwrap();
         kernel.set_last_context(&client_id, fresh).await.unwrap();
+        assert_eq!(kernel.get_client_view(&client_id).await.unwrap(), Some(fresh));
         let contexts = kernel.list_contexts().await.unwrap();
         let row = contexts.iter().find(|c| c.id == fresh).unwrap();
-        assert!(
-            row.promoted_at.is_some(),
-            "a never-placed context should auto-promote on visit"
-        );
+        assert!(row.promoted_at.is_none(), "a visit must not promote a fresh context");
 
         let demoted = create_context(&kernel, "stay-demoted").await.unwrap();
         let steward = create_context(&kernel, "steward").await.unwrap();
@@ -1485,6 +1481,7 @@ fn test_set_last_context_auto_promotes_a_fresh_context_but_not_a_demoted_one() {
         let stepped = kernel.execute_kj(steward, &argv).await.unwrap();
         assert_eq!(stepped.exit_code, 0, "{}", stepped.stderr);
         kernel.set_last_context(&client_id, demoted).await.unwrap();
+        assert_eq!(kernel.get_client_view(&client_id).await.unwrap(), Some(demoted));
         let contexts = kernel.list_contexts().await.unwrap();
         let row = contexts.iter().find(|c| c.id == demoted).unwrap();
         assert!(
@@ -1499,6 +1496,7 @@ fn test_set_last_context_auto_promotes_a_fresh_context_but_not_a_demoted_one() {
         let archived = kernel.execute_kj(buried, &argv).await.unwrap();
         assert_eq!(archived.exit_code, 0, "{}", archived.stderr);
         kernel.set_last_context(&client_id, buried).await.unwrap();
+        assert_eq!(kernel.get_client_view(&client_id).await.unwrap(), Some(buried));
         let contexts = kernel.list_contexts().await.unwrap();
         let row = contexts.iter().find(|c| c.id == buried).unwrap();
         assert!(row.archived, "a visit must not resurrect an archived context");
@@ -1507,9 +1505,8 @@ fn test_set_last_context_auto_promotes_a_fresh_context_but_not_a_demoted_one() {
 }
 
 /// The active ring's hard cap (10 seats) is enforced over the real wire:
-/// promoting an 11th context fails loudly, and `setLastContext`'s
-/// auto-promote silently skips (the visit itself must still succeed) rather
-/// than erroring.
+/// promoting an 11th context fails loudly, while `setLastContext` still
+/// succeeds on the full ring because visits never promote.
 #[test]
 fn test_active_ring_cap_enforced_over_rpc() {
     run_local(|| async {
@@ -1530,18 +1527,19 @@ fn test_active_ring_cap_enforced_over_rpc() {
         assert_ne!(refused.exit_code, 0);
         assert!(refused.stderr.contains("active ring full"), "{}", refused.stderr);
 
-        // Auto-promote-on-visit must not fail the visit itself when the ring
-        // is full — it just silently skips the promotion.
+        // Visiting never promotes, so a visit succeeds on a full ring and
+        // leaves the context unplaced.
         let client_id = uuid::Uuid::new_v4().to_string();
         kernel
             .set_last_context(&client_id, overflow)
             .await
-            .expect("set_last_context must succeed even when auto-promote is skipped");
+            .expect("set_last_context must succeed on a full ring: visits never promote");
+        assert_eq!(kernel.get_client_view(&client_id).await.unwrap(), Some(overflow));
         let contexts = kernel.list_contexts().await.unwrap();
         let row = contexts.iter().find(|c| c.id == overflow).unwrap();
         assert!(
             row.promoted_at.is_none(),
-            "auto-promote should have been skipped, not forced through"
+            "a visit must not promote, full ring or not"
         );
     });
 }

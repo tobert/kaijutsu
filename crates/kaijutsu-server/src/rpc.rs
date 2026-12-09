@@ -4758,43 +4758,6 @@ impl kernel::Server for KernelImpl {
                 .map_err(|e| capnp::Error::failed(format!("failed to persist client view: {}", e)))
         );
 
-        // Auto-promote unplaced contexts on visit; sticky demotion/conclusion/archive stay put.
-        // Recording the visit is primary, so auto-promote errors only log.
-        {
-            let db = self.kernel.kernel_db.lock();
-            match db.get_context(context_id) {
-                Ok(Some(row))
-                    if row.promoted_at.is_none()
-                        && row.demoted_at.is_none()
-                        && row.concluded_at.is_none()
-                        && row.archived_at.is_none() =>
-                {
-                    match db.promote_context(context_id) {
-                        Ok(_) => {}
-                        Err(KernelDbError::Validation(_)) => {
-                            log::info!(
-                                "set_last_context: visit auto-promote skipped: active ring full (context={})",
-                                context_id.short()
-                            );
-                        }
-                        Err(e) => {
-                            log::warn!(
-                                "set_last_context: auto-promote failed for context={}: {e}",
-                                context_id.short()
-                            );
-                        }
-                    }
-                }
-                Ok(_) => {} // explicit placement already set, or context unknown
-                Err(e) => {
-                    log::warn!(
-                        "set_last_context: failed to read context={} for auto-promote: {e}",
-                        context_id.short()
-                    );
-                }
-            }
-        }
-
         Promise::ok(())
     }
 

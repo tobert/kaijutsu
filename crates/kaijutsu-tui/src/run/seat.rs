@@ -27,14 +27,15 @@ fn close_confirms(armed: Option<(ContextId, Instant)>, ctx: ContextId, now: Inst
 /// `Ctrl+A q`: run `kj context demote` on `ctx`, then go back to the
 /// previous context. A latched step moves nothing and stays on `ctx`; the
 /// same chord again within [`CLOSE_CONFIRM_WINDOW`] runs it with
-/// `--confirm`. With no previous context the view stays where it is.
+/// `--confirm`. With no previous context the view stays where it is. Runs
+/// quiet: the chord is a UI gesture, not a tool call in `ctx`'s transcript.
 pub(super) async fn close_and_demote(bridge: &KernelBridge, app: &mut App, ctx: ContextId, feeds: &mut Feeds) {
     let now = Instant::now();
     let mut argv = vec!["context".to_string(), "demote".to_string(), ctx.to_hex()];
     if close_confirms(app.close_armed.take(), ctx, now) {
         argv.push("--confirm".to_string());
     }
-    match bridge.execute_kj(ctx, argv).await {
+    match bridge.execute_kj_quiet(ctx, argv).await {
         Ok(result) if result.latch.is_some() => {
             let message = result.latch.map(|l| l.message).unwrap_or_default();
             app.close_armed = Some((ctx, now));

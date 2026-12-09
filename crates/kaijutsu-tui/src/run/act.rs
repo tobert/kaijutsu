@@ -26,7 +26,8 @@ use super::surfaces::act_open_diff;
 use super::terminal::{TermLock, write_osc52};
 
 /// Route one key to the open picker, then act on its [`PickerOutcome`].
-/// A placement verb that ran marks the roster changed (`App::roster_changed`)
+/// Placement verbs run quiet: they are UI gestures, not tool calls in the
+/// row's transcript. One that ran marks the roster changed (`App::roster_changed`)
 /// so the loop starts a refresh round now rather than on the next tick;
 /// the round's `apply` rebuilds the open picker. `armed` is the `Ctrl+A`
 /// prefix's state, for the key trace.
@@ -37,6 +38,14 @@ pub(super) async fn handle_picker_key(
     armed: bool,
     feeds: &mut Feeds,
 ) -> Result<()> {
+    if app.overlay.picker().is_none() {
+        return Ok(());
+    }
+    // A notice from the last key (a placement result) would otherwise sit
+    // over the key hints for as long as the picker stays up.
+    if key.kind != crossterm::event::KeyEventKind::Release {
+        app.clear_notice();
+    }
     let Some(picker) = app.overlay.picker_mut() else {
         return Ok(());
     };
@@ -55,7 +64,7 @@ pub(super) async fn handle_picker_key(
             app.overlay.close();
             switch_seat(bridge, app, id, feeds).await;
         }
-        PickerOutcome::Placement { context_id, argv } => match bridge.execute_kj(context_id, argv).await {
+        PickerOutcome::Placement { context_id, argv } => match bridge.execute_kj_quiet(context_id, argv).await {
             // A latch exits 2; its message is the command that confirms it.
             Ok(result) if result.latch.is_some() => {
                 let message = result.latch.map(|l| l.message).unwrap_or_default();
@@ -351,7 +360,7 @@ pub(super) async fn act(
                 compose_key(bridge, app, key, feeds, term_lock).await?;
             }
         }
-        Intent::TogglePicker => app.open_picker(kaijutsu_types::now_millis()),
+        Intent::TogglePicker => open_picker_now(app),
         Intent::ToggleBoards => open_boards(app),
         Intent::ToggleStage => open_stage(bridge, app, feeds),
         // A local view change: no RPC, and a scrolled view stays where the
@@ -684,6 +693,13 @@ fn chord_over_overlay(intent: &Intent, overlay: &Overlay) -> OverOverlay {
         Intent::ToggleStage if overlay.stage().is_some() => OverOverlay::Close,
         _ => OverOverlay::CloseAndRun,
     }
+}
+
+/// Open the picker (`Ctrl+A "`) and ask for a roster round now, so its rows
+/// are fresh before the next tick, as the stage's are.
+fn open_picker_now(app: &mut App) {
+    app.open_picker(kaijutsu_types::now_millis());
+    app.roster_changed = true;
 }
 
 /// Open the full-screen Live Music / Stage surface (`Ctrl+A m`). The tracks
@@ -1082,5 +1098,56 @@ mod tests {
     #[test]
     fn a_pasted_newline_is_one_newline_whatever_the_terminal_sent() {
         assert_eq!(normalize_paste("a\r\nb\rc\nd"), "a\nb\nc\nd");
+    }
+
+    #[test]
+    fn opening_the_picker_asks_for_a_roster_round() {
+        let mut app = App::new("amy");
+        assert!(!app.roster_changed);
+        open_picker_now(&mut app);
+        assert!(app.overlay.picker().is_some());
+        assert!(app.roster_changed, "the picker's rows read the roster; a round starts now");
+    }
+
+    /// The picker's last placement notice must not sit over the key hints
+    /// while the player keeps navigating.
+    #[test]
+    fn the_next_picker_key_clears_the_last_notice() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().expect("build a runtime");
+        let bridge = KernelBridge::never_answers_for_test();
+        let (mut feeds, _hydrated) = feeds_for_test();
+        let mut app = App::new("amy");
+        app.open_picker(0);
+        let press = |code| KeyEvent::new(code, crossterm::event::KeyModifiers::NONE);
+
+        app.note("the same key again confirms: archive");
+        runtime
+            .block_on(handle_picker_key(&bridge, &mut app, press(crossterm::event::KeyCode::Char('j')), false, &mut feeds))
+            .expect("the key is handled");
+        assert_eq!(app.notice(), None, "navigation clears a stale notice");
+
+        app.note("kept");
+        let mut release = press(crossterm::event::KeyCode::Char('j'));
+        release.kind = crossterm::event::KeyEventKind::Release;
+        runtime.block_on(handle_picker_key(&bridge, &mut app, release, false, &mut feeds)).expect("the key is handled");
+        assert_eq!(app.notice(), Some("kept"), "a key release is not a keystroke");
+    }
+
+    /// A placement key is a UI gesture: it runs quiet, so the target's
+    /// transcript gets no tool-call pair and its activity stays put. The
+    /// real round trip is `terminal_fit`'s; this keeps the loud call out.
+    #[test]
+    fn placement_keys_run_quiet() {
+        let body = |source: &str, name: &str| {
+            let start = source.find(&format!("async fn {name}(")).unwrap_or_else(|| panic!("no `{name}`"));
+            let rest = &source[start..];
+            rest[..rest.find("\n}\n").expect("end of fn")].to_string()
+        };
+        let act = body(include_str!("act.rs"), "handle_picker_key");
+        assert!(act.contains("bridge.execute_kj_quiet("), "{act}");
+        assert!(!act.contains("bridge.execute_kj("), "the picker's placement verbs author no blocks");
+        let seat = body(include_str!("seat.rs"), "close_and_demote");
+        assert!(seat.contains("bridge.execute_kj_quiet("), "{seat}");
+        assert!(!seat.contains("bridge.execute_kj("), "`Ctrl+A q` authors no blocks");
     }
 }

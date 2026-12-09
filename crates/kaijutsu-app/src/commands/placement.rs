@@ -2,8 +2,10 @@
 //! `Ctrl+A q` (`docs/input.md`, "The prefix table" and "Placement keys").
 //!
 //! Each key runs its `kj context promote|demote|conclude|pause|resume|archive
-//! <id>` through `executeKj` against the context it moves, as the tui's
-//! picker does. The verb checks authority, latches each step that archives
+//! <id>` through quiet `executeKj` against the context it moves, as the tui's
+//! picker does. Quiet leaves no tool-call blocks in that context's
+//! transcript and does not bump its `last_activity_at`. The verb checks
+//! authority, latches each step that archives
 //! behind `--confirm`, and runs the archive rc lifecycle, so a key gets the
 //! same checks as a typed line.
 //!
@@ -128,7 +130,7 @@ pub fn run_placements(
         bevy::tasks::IoTaskPool::get()
             .spawn(tracing::Instrument::instrument(
                 async move {
-                    let result = handle.execute_kj(context_id, argv).await.map_err(|e| e.to_string());
+                    let result = handle.execute_kj_quiet(context_id, argv).await.map_err(|e| e.to_string());
                     let _ = tx.send(RpcResultMessage::PlacementFinished { context_id, key, result });
                 },
                 span,

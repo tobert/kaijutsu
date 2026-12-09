@@ -67,9 +67,9 @@ fn compose_row(rows: &[String]) -> Option<usize> {
     rows.iter().position(|l| l.contains('❯'))
 }
 
-/// Row index of the picker's `ACTIVE` header — always the first line the
-/// picker renders (`crates/kaijutsu-tui/src/picker.rs`'s `render`), so this
-/// is the first row of the picker's own reserved band.
+/// Row index of the picker's `ACTIVE` section header, the first line of its
+/// list under the one-row `CONTEXTS` header
+/// (`crates/kaijutsu-tui/src/picker.rs`'s `draw_fullscreen`).
 fn picker_row(rows: &[String]) -> Option<usize> {
     rows.iter().position(|l| l.contains("ACTIVE"))
 }
@@ -1321,13 +1321,9 @@ fn a_placement_verb_moves_the_row_while_the_picker_stays_open() {
             && picker_row_for(&rows, kaijutsu_server::SshServerConfig::EPHEMERAL_ROOT).is_none()
     });
     assert!(filtered, "the filter never narrowed to the fork: {}", session.dump("filter"));
-    for _ in 0..tabs_to_section(&session.screen_text(), "seatme") {
-        session.send("\t");
-    }
-    // The open picker rebuilds on every refresh round, and a rebuild puts
-    // the cursor back on its own section's first row. Press the verb only
-    // once the cursor is seen on the fork's row, or the verb acts on
-    // whatever the rebuild selected — an empty section, under this filter.
+    // Editing the filter snapped the cursor onto the only section with a
+    // match, and a refresh round keeps it on the row it follows. Press the
+    // verb only once the cursor is seen on the fork's row.
     wait_for_cursor_on(&session, "seatme");
 
     // Whichever section the fork starts in, the verb that moves it out.
@@ -1354,6 +1350,40 @@ fn a_placement_verb_moves_the_row_while_the_picker_stays_open() {
         screen_contains_str(screen, "ACTIVE") && in_active(&rows, "seatme") == Some(started_active)
     });
     assert!(back, "the row did not cross back: {}", session.dump("after the second verb"));
+}
+
+/// A placement key is a UI gesture: it runs quiet and authors no tool-call
+/// pair in the row's transcript (`execute_kj_quiet`, not `execute_kj`).
+#[test]
+fn a_picker_placement_verb_authors_no_blocks() {
+    let _serial = serial();
+    let (server, _key_dir, session) = spawn_session(24, 100);
+    wait_for_attach(&session);
+
+    session.send(":kj fork --name quietme\r");
+    session.send("\x01\"");
+    let listed = session.wait_until(Duration::from_secs(20), |screen| {
+        let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
+        picker_row_for(&rows, "quietme").is_some()
+    });
+    assert!(listed, "the fork never reached the open picker: {}", session.dump("picker"));
+    session.send("/quietme\r");
+    wait_for_cursor_on(&session, "quietme");
+
+    let before = support::kernel_block_count(&server);
+    let started_active = in_active(&session.screen_text(), "quietme").expect("the fork is listed");
+    session.send(if started_active { "d" } else { "p" });
+    let moved = session.wait_until(Duration::from_secs(20), |screen| {
+        let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
+        in_active(&rows, "quietme") == Some(!started_active)
+    });
+    assert!(moved, "the row never crossed the divider: {}", session.dump("after the verb"));
+    assert_eq!(
+        support::kernel_block_count(&server),
+        before,
+        "a picker placement key authored blocks: {}",
+        session.dump("after the verb")
+    );
 }
 
 /// `Ctrl+A q` demotes the context on screen with `kj context demote` and
@@ -1383,7 +1413,8 @@ fn ctrl_a_q_demotes_the_context_and_goes_back() {
     let back = session.wait_until(Duration::from_secs(20), |screen| {
         let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
         compose_row(&rows).is_some_and(|i| rows[i].contains("zzhomezz"))
-            // A fork the switch promoted unpromotes; one that was not, demotes.
+            // A visit does not promote, so the never-promoted fork demotes
+            // (a promoted one would report "unpromoted").
             && rows.last().is_some_and(|l| l.contains("unpromoted") || l.contains("demoted"))
     });
     assert!(back, "Ctrl+A q did not demote and go back: {}", session.dump("after Ctrl+A q"));
@@ -1724,19 +1755,23 @@ fn ctrl_z_opens_kernel_kaish_repl_and_fg_returns_to_conversation() {
     });
     assert!(reopened, "second Ctrl+Z did not restore REPL state: {}", session.dump("reopen"));
 
-    // Ctrl+A 1 switches seat while inside the REPL (parking the REPL on the kernel).
-    session.send("\x011");
+    // Ctrl+A <digit> switches seat while inside the REPL (parking the REPL on the kernel).
+    let tester_seat = seat_of(&session, "tester");
+    let mcp_seat = seat_of(&session, "mcp/tester");
+    session.send(&format!("\x01{mcp_seat}"));
+    let want_mcp = format!("{mcp_seat} mcp/tester*");
     let switched = session.wait_until(Duration::from_secs(5), |screen| {
-        !screen_contains_str(screen, "[0]+  Stopped") && screen_contains_str(screen, "1 mcp/tester*")
+        !screen_contains_str(screen, "[0]+  Stopped") && screen_contains_str(screen, &want_mcp)
     });
-    assert!(switched, "Ctrl+A 1 did not switch seat from REPL: {}", session.dump("after Ctrl+A 1"));
+    assert!(switched, "Ctrl+A {mcp_seat} did not switch seat from REPL: {}", session.dump("after seat switch"));
 
-    // Ctrl+A 0 switches back, Ctrl+Z re-opens the REPL, and Ctrl+D returns to conversation.
-    session.send("\x010");
-    let back_to_zero = session.wait_until(Duration::from_secs(5), |screen| {
-        screen_contains_str(screen, "0 tester*")
+    // Switching back, Ctrl+Z re-opens the REPL, and Ctrl+D returns to conversation.
+    session.send(&format!("\x01{tester_seat}"));
+    let want_tester = format!("{tester_seat} tester*");
+    let back_to_tester = session.wait_until(Duration::from_secs(5), |screen| {
+        screen_contains_str(screen, &want_tester)
     });
-    assert!(back_to_zero, "Ctrl+A 0 did not return to seat 0: {}", session.dump("after Ctrl+A 0"));
+    assert!(back_to_tester, "Ctrl+A {tester_seat} did not return to tester: {}", session.dump("after return"));
     session.send("\x1a");
     let reopened2 = session.wait_until(Duration::from_secs(5), |screen| {
         screen_contains_str(screen, "[0]+  Stopped")
@@ -1759,18 +1794,6 @@ fn ctrl_z_opens_kernel_kaish_repl_and_fg_returns_to_conversation() {
 fn picker_row_for(rows: &[String], label: &str) -> Option<usize> {
     let active = picker_row(rows)?;
     rows.iter().enumerate().position(|(i, l)| i > active && l.contains(label))
-}
-
-/// How many `Tab` presses reach the section `label`'s row sits in: the
-/// picker opens on ACTIVE, and `Tab` hops ACTIVE → RECENT → TRACKS
-/// (`crates/kaijutsu-tui/src/picker.rs`'s `Section::next`).
-fn tabs_to_section(rows: &[String], label: &str) -> usize {
-    let row = picker_row_for(rows, label).expect("the label has a picker row");
-    let recent = rows.iter().position(|l| l.trim() == "RECENT");
-    match recent {
-        Some(recent) if row > recent => 1,
-        _ => 0,
-    }
 }
 
 /// Switching through the picker loads the new context's draft via `switch_seat`,
@@ -1800,8 +1823,8 @@ fn switching_through_the_picker_loads_the_new_contexts_draft() {
     });
     assert!(listed, "the fork never reached the picker: {}", session.dump("picker"));
 
-    // Filter to the fork alone, close the filter, hop to its section, and
-    // switch to what is then the only row there.
+    // Filter to the fork alone and close the filter: the cursor has moved
+    // onto the fork's row, whichever section it is in. Switch to it.
     session.send("/altseat\r");
     let filtered = session.wait_until(Duration::from_secs(5), |screen| {
         let rows: Vec<String> = screen.rows(0, screen.size().1).collect();
@@ -1812,9 +1835,7 @@ fn switching_through_the_picker_loads_the_new_contexts_draft() {
             && rows[0].contains("filter: altseat")
     });
     assert!(filtered, "the filter never narrowed to the fork: {}", session.dump("filter"));
-    for _ in 0..tabs_to_section(&session.screen_text(), "altseat") {
-        session.send("\t");
-    }
+    wait_for_cursor_on(&session, "altseat");
     session.send("\r");
 
     let switched = session.wait_until(Duration::from_secs(10), |screen| {

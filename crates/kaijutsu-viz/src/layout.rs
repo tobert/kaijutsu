@@ -64,13 +64,15 @@ pub struct WellPlacement<Id> {
 /// (ascending `promoted_at`, `id` tiebreak, capped at [`RING_SLOTS`]);
 /// remaining open contexts → [`Band::Recent`] (descending `last_activity_at`,
 /// `id` tiebreak, capped at [`RING_SLOTS`]); concluded and overflow → horizon.
+/// The horizon, whatever put a context there, is ordered by descending
+/// `last_activity_at` with an `id` tiebreak, independent of input order.
 pub fn assign_ring_seats<Id>(contexts: &[ContextLifecycle<Id>]) -> WellPlacement<Id>
 where
     Id: Clone + std::fmt::Debug + Eq + Ord,
 {
     let mut active_candidates: Vec<&ContextLifecycle<Id>> = Vec::new();
     let mut auto_pool: Vec<&ContextLifecycle<Id>> = Vec::new();
-    let mut horizon: Vec<Id> = Vec::new();
+    let mut horizon: Vec<&ContextLifecycle<Id>> = Vec::new();
 
     for c in contexts {
         debug_assert!(
@@ -81,7 +83,7 @@ where
         );
         // Rule 1: demoted → past the horizon, unconditionally and first.
         if c.demoted_at.is_some() {
-            horizon.push(c.id.clone());
+            horizon.push(c);
         } else if c.promoted_at.is_some() {
             active_candidates.push(c);
         } else {
@@ -100,7 +102,7 @@ where
         active_candidates.len()
     );
     let (seated, overflow) = seat(active_candidates, RING_SLOTS);
-    rings[Band::Active.index()] = seated;
+    rings[Band::Active.index()] = seated.into_iter().map(|c| c.id.clone()).collect();
     horizon.extend(overflow);
 
     // Rule 3: auto pool, last_activity_at descending, id tiebreak. Walking in
@@ -113,28 +115,31 @@ where
         if c.concluded_at.is_none() && recent.len() < RING_SLOTS {
             recent.push(c);
         } else {
-            horizon.push(c.id.clone());
+            horizon.push(c);
         }
     }
     rings[Band::Recent.index()] = recent.into_iter().map(|c| c.id.clone()).collect();
+
+    horizon.sort_by(|a, b| b.last_activity_at.cmp(&a.last_activity_at).then_with(|| a.id.cmp(&b.id)));
+    let horizon = horizon.into_iter().map(|c| c.id.clone()).collect();
 
     WellPlacement { rings, horizon }
 }
 
 /// Split `candidates` (already ranked in seat order) into the first `n` seated
-/// ids and the rest, spilled to the horizon as ids. Only [`Band::Active`]
+/// and the rest, spilled to the horizon. Only [`Band::Active`]
 /// seats-then-spills now (the kernel should never let it), but the split is
 /// worth its own tested line rather than an inline `split_off` in the rule.
-fn seat<Id: Clone>(mut candidates: Vec<&ContextLifecycle<Id>>, n: usize) -> (Vec<Id>, Vec<Id>) {
+fn seat<Id>(
+    mut candidates: Vec<&ContextLifecycle<Id>>,
+    n: usize,
+) -> (Vec<&ContextLifecycle<Id>>, Vec<&ContextLifecycle<Id>>) {
     let overflow = if candidates.len() > n {
         candidates.split_off(n)
     } else {
         Vec::new()
     };
-    (
-        candidates.into_iter().map(|c| c.id.clone()).collect(),
-        overflow.into_iter().map(|c| c.id.clone()).collect(),
-    )
+    (candidates, overflow)
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
@@ -345,6 +350,26 @@ mod tests {
         let mut horizoned = placement.horizon.clone();
         horizoned.sort();
         assert_eq!(horizoned, vec![1, 2, 3, 4, 5], "the five oldest fall past the horizon");
+    }
+
+    #[test]
+    fn horizon_is_recency_descending_across_demoted_concluded_and_overflow() {
+        // Open 1..=12 (activity 10..=120): ids 3..=12 seat in Recent, 1 and 2 overflow.
+        let mut contexts: Vec<ContextLifecycle<u32>> =
+            (1..=12u32).map(|i| auto_ctx(i, i as i64 * 10, false)).collect();
+        contexts.push(ContextLifecycle { last_activity_at: 5, ..demoted_ctx(22, 1) });
+        contexts.push(auto_ctx(23, 55, true)); // concluded; ties with 20 on activity
+        contexts.push(ContextLifecycle { last_activity_at: 100, ..demoted_ctx(21, 1) });
+        contexts.push(auto_ctx(20, 55, true)); // concluded
+        let forward = assign_ring_seats(&contexts);
+        assert_eq!(
+            forward.horizon,
+            vec![21, 20, 23, 2, 1, 22],
+            "demoted, concluded and overflow interleave by last_activity_at desc, id tiebreak"
+        );
+
+        contexts.reverse();
+        assert_eq!(assign_ring_seats(&contexts), forward, "input order must not change the placement");
     }
 
     // ── Ties ─────────────────────────────────────────────────────────────────
