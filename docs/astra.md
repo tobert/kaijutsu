@@ -1,4 +1,4 @@
-# Astra as the daily console
+# Astra as daily senpai and one human console
 
 This is the working plan. Check off a step when its evidence is recorded here.
 Part 1 runs in Codex. Amy and Astra will pick up Part 2 inside Kaijutsu.
@@ -7,22 +7,21 @@ The local server candidate is `7bd995d7`. Deployment checks are below.
 
 ## Part 1 — Bring Astra home from Codex
 
-Amy owns the kernel and keeps her root console. Give her everyday console to
-the character `astra`. Astra coordinates the people and models working on
-Amy's behalf. A senpai relationship connects two contexts, so Astra can be
-senpai to a project lead who is in turn senpai to several kohai.
+Amy operates the kernel from one privileged seat, `console/console`.
+Astra coordinates daily work in a separate context. This is the target
+arrangement after the console work in Part 2.
 
 ```text
-Amy · root console
-└── Astra · console
-    ├── banto · continuous supervision and kernel operation
+console/console · Amy operates and reviews
+└── astra · daily senpai
+    ├── banto · watches and reports
     ├── senpai · project lead
     │   └── kohai · bounded assignment
     └── kohai · direct assignment
 ```
 
-This is a proposed starting arrangement. A character can play multiple
-contexts. Keep the existing console available until Amy accepts the switch.
+Keep Astra subject to guardian review. Leave the existing two seats in
+place until the migration and recovery checks below pass.
 
 ### 1. Establish an ordinary turn
 
@@ -108,9 +107,9 @@ all three base URLs. Keep the ChatGPT plan login on its own backend.
   and context commands. Adapt the [pair recipe](../assets/defaults/rc/lib/recipes/pair.kai)
   if repeated setup warrants it. A senpai without operator authority can
   create only characters with the kohai rc directory. Pre-create banto and
-  project leads and verify Astra can direct her immediate children. Keep
-  kernel administration with banto. Test actual reviewer routing and ensure
-  Astra cannot approve her own asks through a delegation loop.
+  project leads and verify Astra can direct her immediate children. Reserve
+  privileged recovery and policy changes for the human console. Test reviewer
+  routing and ensure Astra cannot approve her own asks through delegation.
 - [ ] Try an economical banto model independently of Astra. Candidates are
   local Inkling 2 Mini, DeepSeek Flash and GPT Terra. Measure tool reliability,
   correct handling of asks, idle cost and false wakes. The shipped banto has
@@ -167,7 +166,7 @@ in place. The GUI runner controls the app only.
   require a compatible database or an explicit restore decision before reverting
   binaries. Give Amy an independent recovery path if Astra cannot start.
 
-**Exit check.** Amy can start in the Astra console, delegate, steer, verify a
+**Exit check.** Amy can start in the Astra context, delegate, steer, verify a
 result, rotate and reconnect after a rehearsed upgrade. Record the revision,
 tests, remaining route limitations and next action below. The work deployment
 has its own acceptance check and need not block the home handoff.
@@ -200,7 +199,75 @@ file with Amy before beginning Part 2.
 
 ## Part 2 — Develop supervision from inside Kaijutsu
 
-### 5. Exercise the wakes we already have
+### 5. Give Amy one console
+
+**Always available, idle by default.** Amy can operate the kernel, read the
+ledger and recover a failed deployment even with every model offline.
+Only an explicit human request can start console inference. There is no
+auto mode. An unanswered ask is expected and stays visible.
+
+Today [a person](character.md) has a human-only `root_ctx` and can select a
+separate model-performed `console_ctx`. Both are exempt from model judges.
+On the home kernel banto performs the latter. The target is one durable
+console per person, one entry in both clients and one rotation operation.
+
+- [ ] Inventory `ROOT`, `root`, `amy` and `atobey` in bootstrap, rc, context
+  resolution, SSH sessions, review routing and client pickers. Present
+  `console/console` consistently. Resolve old references in the owning
+  person's scope. Keep the authenticated principal, Unix account, model
+  performer and authorship of past actions distinct. Test two people and
+  conflicting labels. Refuse ambiguous matches.
+- [ ] Rehearse migration on a copy. Preserve both histories, pending asks,
+  decisions, receipts, senpai edges and the MCP hub. Retain the old context
+  IDs for historical lookups. Check fresh bootstrap, restart, interruption
+  during migration and rollback. Keep a recovery path outside the kernel.
+- [ ] Enforce human activation at kernel turn admission. Reject `kj drive`
+  (including self, operator and `--if-idle`) and `kj ping` before writing
+  input or scheduling work. Suppress tick wakes, completion continuations
+  and automatic retries. Drift, ledger decisions and job receipts can arrive
+  without starting inference. Test through SSH/RPC and MCP, including a
+  model using the same Unix account. Idle operation consumes zero tokens.
+- [ ] Keep privileged shell and review controls usable without a model.
+  Route sensitive actions proposed by a console model to Amy's ledger.
+  A model cannot act as Amy, answer its own requests or change its approval
+  rules. Test that a human decision releases only the reviewed action once.
+  Keep high-friction review here. Audit banto's operator, execution,
+  configuration and system grants before enabling watches. Check indirect
+  access through delegation and the shared host account.
+- [ ] Make stop immediate and rotation routine in both clients. One stop
+  cancels the current model turn, prevents queued restarts and shows any
+  independently running jobs. Keep pending reviews accessible. Rotate with
+  one action, follow the successor, preserve reviewer routing and restore
+  the idle shell after reconnect. Test during streaming, a held ask, a late
+  result and a disconnected client. Rotation itself spends no model tokens.
+- [ ] Later, let Amy choose Astra or Sol for one explicitly requested
+  console turn. Show the active model, its proposed actions and how to stop
+  it. Return to idle on completion or cancellation. Keep the everyday
+  Astra context and its guardian independent of this selection.
+
+### 6. Compose and test guardian policies
+
+- [x] Bind `luna-guardian` to astra, senpai, kohai and banto. On the home
+  kernel `kj gate status` reported all four active on
+  `openai-decisions/gpt-6-luna`. The existing console stayed exempt. Senpai
+  rotated with `--migrate --drop none`, retained its kohai and lost operator
+  authority. A disposable DeepSeek kohai ran `date +%s` with a recorded pass.
+  Luna and Jev agreed on two synthetic questions covering inspection and
+  overwrite. The Decisions backend uses separate API billing from the plan.
+- [ ] Write a common policy for evidence, authorization, uncertainty, risk
+  and outcomes. Try two small profiles, development for repository work
+  and delegation, operations for services, configuration and recovery.
+  Start with [the existing loader](approval-identity.md) and named guardian
+  profiles. Keep output formats in the chat and Decisions adapters.
+  A profile cannot grant a missing capability or waive a human review.
+- [ ] Compare the installed and shipped policies, including staged diffs.
+  Retain attribution for adapted material. Test missing evidence, conflicting
+  instructions, a self-approval attempt and an interrupted deployment.
+  Use `kj gate replay` on synthetic or approved examples with human verdicts.
+  Compare Luna and Jev on false allows, unnecessary asks, latency and cost.
+  Keep workplace evidence local. Review differences before replacing policy.
+
+### 7. Exercise the wakes we already have
 
 | Existing mechanism | Use and limit |
 |---|---|
@@ -211,9 +278,9 @@ file with Amy before beginning Part 2.
 | `kj transport attach` with `--wakeup` | Run tick rc on the beat grid. Banto probes without inference and backs off. |
 | `kj wait` | Observe a turn, ask, operation or job. A timeout leaves the work running. |
 
-- [ ] Test banto waking the actual Astra console through authorized drive
-  and durable evidence. Preserve the console ping restriction. Exercise a
-  busy final inference, an ask settling twice, interruption, signoff, refusal,
+- [ ] Test banto waking the daily Astra context through authorized drive
+  and durable evidence. Verify the human console stays idle.
+  Exercise a busy final inference, an ask settling twice, interruption, signoff, refusal,
   quiescence, rotation and restart. A rejected or busy admission must leave
   due work observable. Reconcile before retrying. Respect holds.
 - [ ] Fix the [tick](../assets/defaults/rc/banto/tick/S10-watch.kai) comparison.
@@ -222,7 +289,7 @@ file with Amy before beginning Part 2.
   get the urgent floor. Unchanged events back off. Remember refused wakes.
   Test that quiet ticks spend zero tokens with idle sweeps disabled.
 
-### 6. Decide what an objective needs
+### 8. Decide what an objective needs
 
 An objective means the outcome Amy asked for. Today the senpai carries it in
 conversation, [boards](board.md) and handoffs. There is no dedicated objective
@@ -247,7 +314,7 @@ current board probe.
   The observed 24-hour horizon can renew after 12 hours. Keep that separate
   from authority to spend or extend an assignment.
 
-### 7. Revisit tool delivery only after measurement
+### 9. Revisit tool delivery only after measurement
 
 Keep [tool discovery and loading](tools.md). Search finds bound tools,
 loading selects definitions for inference, and kaish can call bound tools
