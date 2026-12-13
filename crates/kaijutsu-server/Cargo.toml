@@ -63,6 +63,7 @@ tempfile = { workspace = true }
 capnpc.workspace = true
 
 [dev-dependencies]
+kaijutsu-council = { workspace = true, features = ["test-util"] }
 gogi-fake = { workspace = true }
 approval-ledger.workspace = true
 kaijutsu-client.workspace = true

@@ -899,6 +899,14 @@ The plan keeps its own sign-in and provider-controlled ceiling. On the plan,
 Astra 6.3 used a regular shell function, waited for approval, and reused the
 result in the next turn. That gave us a baseline before changing tool delivery.
 
+A drift during a shell approval exposed a distinction the Responses request
+builder could see only from the kernel. A new user message can arrive
+inside the same model turn. The runtime now records the history length at
+the first inference and keeps that boundary across tool calls. If a hosted
+reply becomes several messages during translation, its boundary moves with
+it. A full resend keeps the current turn's encrypted reasoning. A WebSocket
+continuation sends just the tool result and the new observation.
+
 ## One Invocation, copied whole (December 4)
 
 Getting the turn id onto MCP calls showed why every such change was

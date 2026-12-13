@@ -680,6 +680,24 @@ mod tests {
         assert_eq!(cont.input, [json!({ "type": "function_call_output", "call_id": "call_1", "output": "ok" })]);
     }
 
+    #[test]
+    fn a_mid_turn_drift_follows_the_tool_output_on_a_continuation() {
+        let mut opts = opts();
+        opts.history_len = Some(1);
+        let first = [Message::user("go")];
+        let last = Exchange::after(&body(&opts, &first), &output("R1", None, Some("call_1")), "resp_1".into());
+        let next = [Message::user("go"), assistant("R1", None, Some("call_1")), result("call_1"), Message::user("drift")];
+        let full = body(&opts, &next);
+        assert!(input(&full).iter().any(|i| i["encrypted_content"] == "R1"));
+        let delta = continuation(&last, &full).expect("the drift extends the exchange");
+        assert_eq!(delta.input, [
+            json!({ "type": "function_call_output", "call_id": "call_1", "output": "ok" }),
+            json!({ "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "drift" }] }),
+        ]);
+        opts.history_len = Some(next.len());
+        assert!(input(&body(&opts, &next)).iter().all(|i| i["type"] != "reasoning"));
+    }
+
     /// A new user turn continues although the builder dropped the last
     /// turn's reasoning from the input.
     ///

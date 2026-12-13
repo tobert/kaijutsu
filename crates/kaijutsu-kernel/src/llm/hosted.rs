@@ -111,6 +111,17 @@ fn is_foreign(block: &ContentBlock, dialect: &str) -> bool {
 pub fn lower_foreign_hosted(opts: &BuildOpts, messages: &[Message], dialect: &str) -> Option<(BuildOpts, Vec<Message>)> {
     let (out, last_of) = lower_messages(messages, dialect)?;
     let mut opts = opts.clone();
+    if let Some(len) = opts.history_len {
+        // A single hosted reply can expand into several messages or disappear.
+        opts.history_len = Some(match len {
+            0 => 0,
+            n if n > last_of.len() => {
+                tracing::warn!(history_len = n, messages = last_of.len(), "turn boundary exceeds history, withholding reasoning");
+                out.len()
+            }
+            n => last_of[n - 1].map_or(0, |last| last + 1),
+        });
+    }
     opts.cache_breakpoints.retain_mut(|target| {
         let CacheTarget::MessageIndex(index, _) = target else { return true };
         match last_of.get(*index) {
@@ -404,6 +415,7 @@ mod tests {
             Message::user("thanks"),
         ];
         let mut opts = BuildOpts::new("m", 1);
+        opts.history_len = Some(2);
         opts.cache_breakpoints = vec![
             CacheTarget::System(CacheTtl::Ephemeral),
             CacheTarget::MessageIndex(1, CacheTtl::Ephemeral),
@@ -411,6 +423,7 @@ mod tests {
         ];
         let (opts, lowered) = lower_foreign_hosted(&opts, &messages, "deepseek").expect("lowered");
         assert_eq!(lowered.len(), 5);
+        assert_eq!(opts.history_len, Some(4));
         assert_eq!(opts.cache_breakpoints, [
             CacheTarget::System(CacheTtl::Ephemeral),
             CacheTarget::MessageIndex(3, CacheTtl::Ephemeral),
@@ -427,9 +440,11 @@ mod tests {
     fn a_breakpoint_on_a_message_that_vanished_is_dropped() {
         let messages = vec![reply(vec![call("s1")]), Message::user("go on")];
         let mut opts = BuildOpts::new("m", 1);
+        opts.history_len = Some(1);
         opts.cache_breakpoints = vec![CacheTarget::MessageIndex(0, CacheTtl::Ephemeral), CacheTarget::MessageIndex(1, CacheTtl::Ephemeral)];
         let (opts, lowered) = lower_foreign_hosted(&opts, &messages, "deepseek").expect("lowered");
         assert_eq!(lowered.len(), 1, "{lowered:?}");
+        assert_eq!(opts.history_len, Some(0));
         assert_eq!(opts.cache_breakpoints, [CacheTarget::MessageIndex(0, CacheTtl::Ephemeral)]);
     }
 }

@@ -2222,6 +2222,7 @@ async fn run_llm_stream(
     // Counts model calls this turn: the step number on request logs. A
     // mid-stream retry keeps its call's number.
     let mut iteration: u32 = 0;
+    let history_len = messages.len();
     // Requests sent for the current step, across startup and mid-stream
     // retries: the attempt number on request logs.
     let mut step_attempt: u32 = 0;
@@ -2380,6 +2381,7 @@ async fn run_llm_stream(
                 .with_ride_vibe(ride_vibe),
             &tunables,
         );
+        build_opts.history_len = Some(history_len);
         if let Some(stats) = live_council {
             build_opts = build_opts.with_live_council(stats);
         }

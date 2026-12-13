@@ -429,28 +429,7 @@ mod tests {
     }
 
     fn opts(max_tokens: u64) -> BuildOpts {
-        BuildOpts {
-            model: "qwen".into(),
-            system: Some("rules".into()),
-            max_tokens: Some(max_tokens),
-            temperature: None,
-            top_p: None,
-            effort: Some("none".into()),
-            thinking_budget: None,
-            thinking_style: None,
-            verbosity: None,
-            reasoning_summary: None, replay_phase: None,
-            tools: Vec::new(),
-            hosted: Vec::new(),
-            cache_breakpoints: Vec::new(),
-            controls: Vec::new(),
-            decide: None,
-            vfs: None,
-            ride_vibe: true,
-            live_council: None,
-            trace: None,
-            origin: None,
-        }
+        BuildOpts::new("qwen", max_tokens).with_system("rules").with_effort("none")
     }
 
     async fn drain(stream: &mut Stream) -> Vec<StreamEvent> {

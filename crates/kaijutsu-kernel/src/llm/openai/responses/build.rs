@@ -42,7 +42,10 @@ fn common_request(opts: &BuildOpts, messages: &[Message]) -> Value {
     // (docs/hosted-tools.md); nothing below sees a hosted block.
     let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, crate::llm::RESPONSES_DIALECT);
     let (opts, messages) = lowered.as_ref().map_or((opts, messages), |(opts, messages)| (opts, messages.as_slice()));
-    let turn_start = messages.iter().rposition(opens_a_turn).unwrap_or(0);
+    // A drift arrives as a user message even during a tool round.
+    let reasoning_start = opts.history_len.unwrap_or_else(|| {
+        messages.iter().rposition(opens_a_turn).unwrap_or(0) + 1
+    });
     let mut input = Vec::with_capacity(messages.len() + 1);
     if let Some(system) = &opts.system {
         input.push(text_message("developer", "input_text", system));
@@ -55,7 +58,7 @@ fn common_request(opts: &BuildOpts, messages: &[Message]) -> Value {
                 if matches!(msg.content, MessageContent::Text(_)) {
                     plain.push(input.len());
                 }
-                translate_assistant(msg, &mut input, i > turn_start)
+                translate_assistant(msg, &mut input, i >= reasoning_start)
             }
             Role::System => input.push(text_message("developer", "input_text", &plain_text(&msg.content))),
         }

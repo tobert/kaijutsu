@@ -6965,6 +6965,7 @@ dependencies = [
  "kaijutsu-audio",
  "kaijutsu-cas",
  "kaijutsu-client",
+ "kaijutsu-council",
  "kaijutsu-hyoushigi",
  "kaijutsu-index",
  "kaijutsu-kernel",

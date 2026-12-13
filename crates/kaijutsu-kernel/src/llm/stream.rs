@@ -346,6 +346,9 @@ pub struct BuildOpts {
     pub reasoning_summary: Option<String>,
     /// ChatGPT plan route assistant `phase` replay (`on` | `off`).
     pub replay_phase: Option<String>,
+    /// Count of messages already present before this turn's first inference.
+    /// Standalone callers can leave the boundary unknown.
+    pub history_len: Option<usize>,
     /// VFS path of a decision program (`council` backend only; refused elsewhere).
     pub decide: Option<String>,
     /// Mount table used to read `decide`.
@@ -385,7 +388,7 @@ impl BuildOpts {
             thinking_budget: None,
             thinking_style: None,
             verbosity: None,
-            reasoning_summary: None, replay_phase: None,
+            reasoning_summary: None, replay_phase: None, history_len: None,
             decide: None,
             vfs: None,
             ride_vibe: true,
