@@ -13,12 +13,18 @@ Environment variables need a service restart, while `kj backend set` and config 
 
 ## Deploy workflow
 
-1. Build: `cargo build -p kaijutsu-server`
-2. Stop: `systemctl --user stop kaijutsu-server.service`
-3. Back up database (`kernel.db`, `-wal`, `-shm`) and `auth.db` (`../auth.db*`) to `~/.local/share/kaijutsu/kernel/backups/`.
-4. Start: `systemctl --user start kaijutsu-server.service`
+Use the [host deployment checklist](../contrib/deploy-check.md) for the
+Linux user unit. Build into a separate target so a test build cannot
+replace the service executable. The staged client can read structured
+results directly, for example `kjc -c 'probe' kj --json system status`.
+The flag goes before the verb. Use an existing context that can inspect
+the kernel.
 
-Reseed rc trees with `kaijutsu-server rc reseed` while stopped (`--force` overwrites defaults or moves retired trees aside).
+Check work and ask counts, establish a named quiesce hold, then stop the
+unit. Verify the stopped database copies and their sidecars before installing
+the candidate. Run `kaijutsu-server rc reseed` while stopped and review
+local differences. After starting, verify the executable, console identity,
+databases, work and hold from outside the kernel before resuming.
 
 ## The macOS LaunchAgent
 

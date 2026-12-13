@@ -1,0 +1,104 @@
+# Check a local deployment from the host
+
+Run these checks outside the kernel being replaced. Use Linux, Python 3.11+
+and the `kaijutsu-server.service` user unit serving the local default SSH
+endpoint. The unit's main process must be the server itself. Container
+launchers have their own staging and recovery procedure. The operator controls service changes, holds and recovery. The
+checker reads structured results with `kjc kj --json`, which leaves command
+receipts in the probe context. It
+runs the staged server's `rc reseed --dir` only in a temporary directory.
+
+## Prepare
+
+Use a trusted, reviewed checkout and an isolated Cargo target. On a shared
+host follow its heavy-work lock protocol. Keep the staged set and recovery
+copies in private directories outside the checkout. Record the full revision
+of the clean source used for the build. The checker pins the declared
+revision and artifacts. It cannot prove where the binaries were built.
+
+```sh
+umask 077
+: "${CARGO_TARGET_DIR:?set the isolated target directory}"
+mkdir -p "${XDG_DATA_HOME:-$HOME/.local/share}/kaijutsu/staging"
+stage="$(mktemp -d "${XDG_DATA_HOME:-$HOME/.local/share}/kaijutsu/staging/candidate.XXXXXXXX")"
+cp "$CARGO_TARGET_DIR/debug/kaijutsu-server" "$CARGO_TARGET_DIR/debug/kjc" "$stage/"
+git rev-parse HEAD > "$stage/COMMIT"
+python3 'contrib/deploy_check.py' prepare "$stage" --context 'probe' \
+  --data "${XDG_DATA_HOME:-$HOME/.local/share}/kaijutsu" \
+  --rc "${XDG_CONFIG_HOME:-$HOME/.config}/kaijutsu/config/rc"
+```
+
+Set `CARGO_TARGET_DIR` to the isolated target before copying. Replace
+`probe` with a dedicated existing context allowed to run the inspections.
+Pass the actual data and rc directories and the label of the console to
+verify (`--console`, default `console`). Add `--client 'kaijutsu-tui'` for
+each additional staged executable to pin. Review `deployment.json`, including
+the running image, client hashes and rc differences. Record the printed
+SHA-256 outside the stage as `pin`. Keep the entire stage for recovery.
+A failed check exits nonzero. Read the error and inspect pending work with
+`kj system status` and `kj system ps`. A turn cannot check its own idleness.
+
+## Check each side of the restart
+
+1. Once authorized and idle, confirm that no other operator holds or is
+   changing the kernel. Use `kj system quiesce --reason '<hold>'` with the
+   exact generated `hold` value. Quiescing again replaces an existing reason.
+   Serialize operators because the kernel has no conditional hold or resume.
+2. Run `python3 'contrib/deploy_check.py' before "$stage" "$pin"`. It requires
+   that hold, zero pending asks and no work except the check itself.
+3. Follow [the operating guide](../docs/operating.md). Save the previous
+   running executable as `server.running` in the private backup before it
+   exits. While stopped, copy both databases and any sidecars into the same
+   directory as `kernel.db*` and `auth.db*`. Back up config separately.
+   Before installing, check the stopped copy against its source with
+   `python3 'contrib/deploy_check.py' seal "$stage" "$pin" "$backup"`.
+   Keep the printed SHA-256 as `backup_pin` outside the backup. The digest
+   includes the databases, WALs and rollback journals. SQLite rebuilds its
+   shared memory index.
+4. Install the verified candidate, reseed without force, inspect the report
+   and start. The rc comparison covers additions and paths that differ from
+   defaults. Review retired and protected entries in the reseed report.
+5. Once reachable, run `python3 'contrib/deploy_check.py' after "$stage" "$pin"`.
+   The running image must now match the candidate. Check the journal for
+   restarts. Verify the hold again before `kj system resume`. Reconnect the
+   clients and try a harmless turn. If ownership changed, leave the hold alone.
+
+## Failed startup or changed schema
+
+Leave the hold in place. Save the journal, stop the unit, and retain both
+the failed installation and a separate copy of its state. Check against
+a working copy of the stopped backup.
+
+```sh
+python3 'contrib/deploy_check.py' recover "$stage" "$pin" "$backup" "$backup_pin"
+```
+
+The check requires a stopped unit, the recorded previous executable and
+the sealed database copies. It
+compares SQLite quick checks, schema definitions, user versions and kernel
+migration names across the baseline, backup and current databases, including
+committed WAL changes. A difference requires an explicit migration or
+restore decision. Matching schemas alone cannot establish data compatibility
+or detect a migration that rewrites data without changing the schema or
+migration list. Review such changes in the candidate source before installing.
+If SQLite cannot open a crashed database read-only, retain the original
+files and investigate recovery on a separate writable copy. SQLite may
+create shared index files even on a read-only connection. Keep the service
+stopped until compatibility or a restore decision is clear.
+
+For a manual restore, move the failed databases and their WAL, SHM and
+journal sidecars out of the destination together. Restore each database
+with its own matching WAL or journal. Leave SHM for SQLite to rebuild.
+Never mix a restored file with a later WAL. Restoring the sealed backup
+discards intervening writes. After a full manual restore and before startup,
+verify the files against the recorded digests using the actual executable
+path from the unit.
+
+```sh
+python3 'contrib/deploy_check.py' restored "$stage" "$pin" "$backup_pin" "$installed_server"
+```
+
+Recheck config and intervening writes before starting. The checker never
+replaces binaries or databases.
+
+Run disposable tests with `python3 'contrib/test_deploy_check.py'`.

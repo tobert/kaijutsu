@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Check a staged Linux user-service deployment from outside Kaijutsu.
+
+Run prepare before a restart, before once held, and after once restarted.
+Seal the stopped backup before installing. Check recovery while stopped. See contrib/deploy-check.md.
+"""
+
+import argparse
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def digest(path):
+    with path.open('rb') as file:
+        return hashlib.file_digest(file, 'sha256').hexdigest()
+
+
+def output(*args):
+    return subprocess.check_output(args, text=True, timeout=30).strip()
+
+
+def running_image():
+    unit = 'kaijutsu-server.service'
+    state = dict(line.split('=', 1) for line in output(
+        'systemctl', '--user', 'show', '-p', 'ActiveState', '-p', 'MainPID', unit
+    ).splitlines())
+    pid = int(state['MainPID'])
+    if state['ActiveState'] in ('inactive', 'failed') and pid == 0:
+        return None
+    require(state['ActiveState'] == 'active' and pid > 0, 'unit is changing state, retry when stable')
+    return Path(f'/proc/{pid}/exe')
+
+
+def schema(path, table):
+    # Read the WAL too. An immutable connection can miss a committed migration.
+    with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+        db.execute('BEGIN')
+        require(db.execute('PRAGMA quick_check').fetchall() == [('ok',)], f'{path} failed quick_check')
+        definitions = db.execute('SELECT type, name, sql FROM sqlite_schema ORDER BY type, name').fetchall()
+        require(any(row[:2] == ('table', table) for row in definitions), f'{path} missing {table}')
+        migrations = []
+        if table == 'kernel_migrations':
+            migrations = db.execute('SELECT name FROM kernel_migrations ORDER BY name').fetchall()
+        version = db.execute('PRAGMA user_version').fetchone()[0]
+        return hashlib.sha256(json.dumps([version, definitions, migrations]).encode()).hexdigest()
+
+
+def schemas(data, backup=False):
+    kernel = data if backup else data / 'kernel'
+    return {'kernel': schema(kernel / 'kernel.db', 'kernel_migrations'),
+            'auth': schema(data / 'auth.db', 'credentials')}
+
+
+def rc_changes(server, rc):
+    require(rc.is_dir(), f'rc directory missing at {rc}')
+    result = {'add': [], 'differ': []}
+    with tempfile.TemporaryDirectory() as temp:
+        output(server, 'rc', 'reseed', '--dir', temp)
+        for source in sorted(Path(temp).rglob('*')):
+            if not source.is_symlink() and source.is_dir():
+                continue
+            name = str(source.relative_to(temp))
+            current = rc / name
+            if not os.path.lexists(current):
+                if not os.path.lexists(str(current) + '.keep'):
+                    result['add'].append(name)
+            elif source.is_symlink() or current.is_symlink():
+                if not (source.is_symlink() and current.is_symlink() and source.readlink() == current.readlink()):
+                    result['differ'].append(name)
+            elif digest(source) != digest(current):
+                result['differ'].append(name)
+    return result
+
+
+def probe(stage, context, console, hold):
+    def kj(*args):
+        return json.loads(output(stage / 'kjc', '--context', context, 'kj', '--json', *args))
+
+    require(re.fullmatch('[A-Za-z0-9_.-]+', console), 'unsupported console label')
+    info = kj('context', 'info', console)
+    require(info['label'] == console and info['context_id'] and info['performer'], 'console identity missing')
+    rows = kj('system', 'ps')
+    require(len(rows) == 1 and rows[0]['kind'] == 'operation' and rows[0]['context'] == context
+            and rows[0]['command'] == 'kj "system" "ps"', 'unexpected operation, inspect kj system ps')
+    status = kj('system', 'status')
+    require(status['quiesced'] is (hold is not None) and status['quiesce_reason'] == hold,
+            'unexpected hold, inspect kj system status')
+    require(status['turns_in_flight'] == 0 and status['asks_pending'] == 0, 'pending turns or asks')
+    return {key: info[key] for key in ('label', 'context_id', 'performer')}
+
+
+def prepare(stage, data, rc, context, console, clients):
+    revision = (stage / 'COMMIT').read_text().strip()
+    require(re.fullmatch('[0-9a-f]{40}', revision), 'COMMIT must name the full Git revision')
+    files = {}
+    for name in ['COMMIT', 'kaijutsu-server', 'kjc', *clients]:
+        path = stage / name
+        require(name == path.name and path.is_file() and not path.is_symlink(), f'bad staged file {name}')
+        require(name == 'COMMIT' or os.access(path, os.X_OK), f'{name} must be executable')
+        files[name] = digest(path)
+    image = running_image()
+    require(image, 'service is not running')
+    record = dict(revision=revision, files=files, previous=digest(image), data=str(data.resolve()), rc_root=str(rc.resolve()),
+                  schemas=schemas(data), rc=rc_changes(stage / 'kaijutsu-server', rc),
+                  context=context, console=probe(stage, context, console, None),
+                  hold='deploy-' + secrets.token_hex(16))
+    require(image == running_image(), 'service restarted during preparation')
+    manifest = stage / 'deployment.json'
+    with manifest.open('x') as out:
+        json.dump(record, out, indent=2, sort_keys=True)
+        out.write('\n')
+    return digest(manifest)
+
+
+def database_pin(data, backup=False):
+    # The WAL carries committed changes. SQLite can regenerate the shared index.
+    files = {}
+    for name in ('kernel.db', 'auth.db'):
+        root = data if backup or name == 'auth.db' else data / 'kernel'
+        path = root / name
+        require(path.is_file() and not path.is_symlink(), f'missing database or link at {path}')
+        files[name] = digest(path)
+        for suffix in ('-wal', '-journal'):
+            side = root / (name + suffix)
+            if os.path.lexists(side):
+                require(side.is_file() and not side.is_symlink(), f'invalid sidecar {side}')
+                files[side.name] = digest(side)
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+
+
+def verify(stage, pin, phase, backup=None, backup_pin=None, installed=None):
+    raw = (stage / 'deployment.json').read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == pin, 'manifest changed')
+    record = json.loads(raw)
+    data = Path(record['data'])
+    image = running_image()
+    if phase == 'restored':
+        require(image is None, 'stop the service before checking a restore')
+        require(os.access(installed, os.X_OK) and digest(installed) == record['previous'], 'installed executable mismatch')
+        require(database_pin(data) == backup_pin, 'restored database or sidecar mismatch')
+        for shm in (data / 'kernel/kernel.db-shm', data / 'auth.db-shm'):
+            require(not os.path.lexists(shm), f'unexpected shared index {shm}')
+        require(running_image() is None, 'service restarted during restore check')
+        return
+    if phase in ('seal', 'recover'):
+        require(image is None, 'stop the service before checking the backup')
+        require(digest(backup / 'server.running') == record['previous'], 'previous image mismatch')
+        actual = database_pin(backup, backup=True)
+        if phase == 'seal':
+            require(actual == database_pin(data), 'stopped backup differs from the databases or sidecars')
+        else:
+            require(actual == backup_pin, 'backup content changed after sealing')
+        require(schemas(backup, backup=True) == record['schemas'], 'backup schema mismatch')
+        require(schemas(data) == record['schemas'], 'schema changed, a restore decision is required')
+        require(running_image() is None, 'service restarted during recovery check')
+        return actual
+    require(image, 'service is not running, inspect the journal and stopped backup')
+    for name, expected in record['files'].items():
+        path = stage / name
+        require(not path.is_symlink() and digest(path) == expected, f'{name} changed')
+        require(name == 'COMMIT' or os.access(path, os.X_OK), f'{name} must be executable')
+    expected = record['files']['kaijutsu-server'] if phase == 'after' else record['previous']
+    require(digest(image) == expected, 'running image mismatch')
+    require(schemas(data) == record['schemas'], 'schema changed, review migrations before proceeding')
+    expected_rc = record['rc']
+    if phase == 'after':
+        expected_rc = {**expected_rc, 'add': []}
+    require(rc_changes(stage / 'kaijutsu-server', Path(record['rc_root'])) == expected_rc,
+            'unexpected rc differences, check the reseed report')
+    console = probe(stage, record['context'], record['console']['label'], record['hold'])
+    require(console == record['console'], 'console identity changed')
+    require(image == running_image(), 'service restarted during verification')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_subparsers(dest='phase', required=True)
+    stage = modes.add_parser('prepare', help='record the idle service and candidate')
+    stage.add_argument('stage', type=Path)
+    stage.add_argument('--data', type=Path, required=True, help='directory containing auth.db and kernel/')
+    stage.add_argument('--rc', type=Path, required=True, help='installed rc directory')
+    stage.add_argument('--context', required=True, help='existing context label for kjc')
+    stage.add_argument('--console', default='console', help='console label to verify')
+    stage.add_argument('--client', action='append', default=[], help='additional staged executable, repeatable')
+    for phase in ['before', 'after', 'seal', 'recover', 'restored']:
+        check = modes.add_parser(phase)
+        check.add_argument('stage', type=Path)
+        check.add_argument('pin', help='manifest SHA-256 printed by prepare')
+        if phase in ('seal', 'recover'):
+            check.add_argument('backup', type=Path)
+        if phase in ('recover', 'restored'):
+            check.add_argument('backup_pin', help='database digest printed by seal')
+        if phase == 'restored':
+            check.add_argument('installed', type=Path, help='server executable configured in the service unit')
+    args = parser.parse_args()
+    if args.phase == 'prepare':
+        print(prepare(args.stage, args.data, args.rc, args.context, args.console, args.client))
+    else:
+        result = verify(args.stage, args.pin, args.phase, getattr(args, 'backup', None),
+                        getattr(args, 'backup_pin', None), getattr(args, 'installed', None))
+        if args.phase == 'seal':
+            print(result)
+        elif args.phase == 'recover':
+            print('Backup verified. Schemas match. Review data-only migrations and intervening writes before rollback.')
+        elif args.phase == 'restored':
+            print('Restored database files and previous executable match. Verify config before starting.')
+        else:
+            print('Checks passed. The kernel remains quiesced.')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as error:
+        sys.exit(f'deploy check failed: {error}')

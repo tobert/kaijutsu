@@ -6696,6 +6696,7 @@ dependencies = [
  "kaijutsu-client",
  "kaijutsu-server",
  "kaijutsu-types",
+ "serde_json",
  "tempfile",
  "tokio",
  "whoami",

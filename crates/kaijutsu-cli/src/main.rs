@@ -68,6 +68,10 @@ struct Cli {
 enum Command {
     /// Run one kj verb, e.g. `kjc kj block list --tail 3`.
     Kj {
+        /// Print the verb's structured result. Place before the verb.
+        /// A successful verb without structured data prints null.
+        #[arg(long)]
+        json: bool,
         /// The verb and its arguments, as at a kj prompt.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         argv: Vec<String>,
@@ -122,7 +126,7 @@ async fn run(cli: Cli) -> Result<u8> {
         None => bind_session(&actor, &cli).await?,
     };
     match cli.command {
-        Command::Kj { argv } => run_kj(&actor, context, argv).await,
+        Command::Kj { argv, json } => run_kj(&actor, context, argv, json).await,
         Command::Sh { code, timeout } => run_sh(&actor, context, &code, timeout).await,
     }
 }
@@ -164,9 +168,15 @@ async fn connected(actor: &ActorHandle, host: &str, port: u16) -> Result<()> {
     }
 }
 
-async fn run_kj(actor: &ActorHandle, context: ContextId, argv: Vec<String>) -> Result<u8> {
+async fn run_kj(actor: &ActorHandle, context: ContextId, argv: Vec<String>, json: bool) -> Result<u8> {
     let result = actor.execute_kj(context, argv).await.context("execute kj")?;
-    print!("{}", result.stdout);
+    if !json {
+        print!("{}", result.stdout);
+    } else if result.exit_code == 0 && result.latch.is_none() {
+        println!("{}", result.data.unwrap_or_default());
+    } else if !result.stdout.is_empty() {
+        eprint!("{}", result.stdout);
+    }
     eprint!("{}", result.stderr);
     if let Some(latch) = result.latch {
         eprintln!("kjc: `{}` on {} needs confirmation: {}", latch.command, latch.target, latch.message);

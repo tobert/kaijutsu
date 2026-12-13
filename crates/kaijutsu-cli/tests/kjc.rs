@@ -108,3 +108,27 @@ fn kjc_without_a_context_funnels_into_its_session() {
     let both = kjc_with(port, &key, &["--context", root, "--session", "x", "kj", "whoami"]);
     assert_eq!(both.status.code(), Some(2), "--context and --session conflict: {}", text(&both.stderr));
 }
+
+#[test]
+fn kjc_json_reads_the_rpc_value_without_reparsing_a_shell_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key");
+    let port = start_kernel(&key);
+    let root = SshServerConfig::EPHEMERAL_ROOT;
+    let json = |args: &[&str]| {
+        let out = kjc(port, &key, root, &[&["kj", "--json"], args].concat());
+        assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let status = json(&["system", "status"]);
+    assert_eq!(status["quiesced"], false);
+    assert_eq!(status["asks_pending"], 0);
+    let ps = json(&["system", "ps"]);
+    assert_eq!(ps.as_array().unwrap().len(), 1);
+    assert_eq!(ps[0]["command"], r#"kj "system" "ps""#);
+    assert_eq!(json(&["context", "info", root])["label"], root);
+    let failed = kjc(port, &key, root, &["kj", "--json", "context", "info", "missing"]);
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty());
+    assert!(!failed.stderr.is_empty());
+}
