@@ -1,0 +1,263 @@
+# Astra as the daily console
+
+This is the working plan. Check off a step when its evidence is recorded here.
+Part 1 runs in Codex. Amy and Astra will pick up Part 2 inside Kaijutsu.
+Research baseline on 2026-12-13 was [Codex ef5c0178b7](https://github.com/openai/codex/tree/ef5c0178b7/codex-rs).
+The local server candidate is `7bd995d7`. Deployment checks are below.
+
+## Part 1 — Bring Astra home from Codex
+
+Amy owns the kernel and keeps her root console. Give her everyday console to
+the character `astra`. Astra coordinates the people and models working on
+Amy's behalf. A senpai relationship connects two contexts, so Astra can be
+senpai to a project lead who is in turn senpai to several kohai.
+
+```text
+Amy · root console
+└── Astra · console
+    ├── banto · continuous supervision and kernel operation
+    ├── senpai · project lead
+    │   └── kohai · bounded assignment
+    └── kohai · direct assignment
+```
+
+This is a proposed starting arrangement. A character can play multiple
+contexts. Keep the existing console available until Amy accepts the switch.
+
+### 1. Establish an ordinary turn
+
+- [ ] Drive an ephemeral kernel through its client with synthetic Responses
+  fixtures. Check a tool call, its result, a follow-up, usage, encrypted
+  reasoning replay, a mid-turn drift, and refusal handling. Exercise HTTP
+  and WebSocket continuation separately. Check the actual request body.
+  The plan transport tests cover HTTP, WebSocket tool continuation, lost
+  responses and rejected continuations. The gateway tests inspect both HTTP
+  bodies. One end-to-end fixture combining drift, refusal and replay remains
+  open. A mid-turn drift currently breaks reasoning retention (see [issues](issues.md)).
+- [x] Run a small live check on `gpt-plan/gpt-6.3-astra` with a synthetic
+  task and a harmless tool. Record the route, result, usage and cache counts.
+  Keep raw prompts, credentials and traces out of the repository.
+  The new Astra character used the existing senpai rc for the baseline.
+  After sign-in, one `date +%s` call waited for its reviewer and returned the
+  exact result. The next turn added 17 correctly without another tool call.
+  The kernel reported 2176 cached tokens of 2360 input, eight output tokens
+  and 0.87% fill on a 272000-token window. Transport was not observed.
+- [x] Configure the standard 272000-token window. Show unknown fill when
+  usage or the window is missing. Check rotation with fresh character slots.
+  The catalog lists 95% effective capacity and an 872000 maximum. Verify
+  route support before offering extended context. The live baseline used
+  272000. A disposable kernel rotated Astra with the same performer, model
+  and senpai. The dock and TUI tests cover an absent denominator.
+
+### 2. Make request behavior explicit
+
+- [x] Keep [backend configuration](../crates/kaijutsu-kernel/src/llm/config.rs)
+  in the existing database. Select the API and dialect independently of the
+  hostname. Reuse the Responses builder and decoder across plan authentication
+  and configurable OpenAI endpoints. Keep Chat Completions available with
+  OpenAI's `max_completion_tokens` and `reasoning_effort` where selected.
+  Test generic endpoints too. Surface a rejected combination without switching
+  routes or dropping a setting. The new backend kinds are `openai-chat`
+  and `openai-responses`. Loopback tests cover the two HTTP request bodies,
+  stream termination and absence of a bearer on a keyless gateway.
+- [ ] Exercise Aperture with synthetic data. Check the allowed model name,
+  authentication policy, streaming, tools, session correlation, cache behavior,
+  errors and replay on the actual deployment before switching at work.
+  [Aperture configuration](https://tailscale.com/docs/aperture/how-to/use-openai)
+  requires explicit Responses support. Start with HTTP. Test WebSockets only
+  where offered. Keep work state, credentials, memory and fixtures local.
+  Preserve an explicit failure if the configured route is unavailable.
+- [ ] Keep capabilities and defaults on the backend model, preferences on the
+  character and resolved settings on context slots. Expose their provenance in
+  `kj`. Start with explicit configuration. Consider catalog refresh only where
+  reliable metadata exists and keep operator overrides intact.
+  Try medium effort, medium verbosity and no reasoning summary. The account
+  default for effort was medium, the bundled default low, and both advertised
+  low verbosity. Check actual behavior with Amy.
+- [x] Guard the two Codex mode names on Responses. Codex resolves `ultra`
+  to xhigh for this model and `persistent` to disabled, with separate runtime
+  behavior. Sending the strings verbatim or just translating them cannot
+  provide delegation or persistence. Tests reject both before network I/O.
+
+For a gateway with network identity, choose the kind the operator enabled.
+These examples use separate backend names so each choice stays visible.
+Only configure the routes the deployment supports.
+
+```sh
+kj backend set 'gateway' --kind 'openai-responses' --base-url 'http://gateway.example/v1' --key-optional
+kj backend set 'gateway-chat' --kind 'openai-chat' --base-url 'http://gateway.example/v1' --key-optional
+kj backend model set 'gateway' 'gpt-6.3-astra' --context-window 272000 --max-tokens 16384
+```
+
+Check both limits against the deployment. For a keyed gateway use HTTPS
+and a key source. The generic `openai` backend also rejects remote HTTP
+with a configured key. Omit user information, queries and fragments from
+all three base URLs. Keep the ChatGPT plan login on its own backend.
+
+### 3. Give Astra a character and a working team
+
+- [ ] Reuse the shared [senpai stance and rc lifecycle](rc.md) in an Astra
+  rc directory. Keep exploration, proposed changes and authorized execution
+  distinguishable. Include kaish, review, steering, progress and handoff
+  conventions. Check gate inheritance, loadout and emitted tool schemas.
+  Binding tests and a disposable bootstrap verified the shared senpai
+  loadout and Astra stance. Existing installations retain their local gate.
+  Compare its `[rc.senpai]` and the shipped `[rc.astra]` before granting
+  automatic approvals.
+- [ ] Create the initial team as the person using the existing character
+  and context commands. Adapt the [pair recipe](../assets/defaults/rc/lib/recipes/pair.kai)
+  if repeated setup warrants it. A senpai without operator authority can
+  create only characters with the kohai rc directory. Pre-create banto and
+  project leads and verify Astra can direct her immediate children. Keep
+  kernel administration with banto. Test actual reviewer routing and ensure
+  Astra cannot approve her own asks through a delegation loop.
+- [ ] Try an economical banto model independently of Astra. Candidates are
+  local Inkling 2 Mini, DeepSeek Flash and GPT Terra. Measure tool reliability,
+  correct handling of asks, idle cost and false wakes. The shipped banto has
+  broad operator, config, system and execution grants. Review those before
+  leaving a small model unattended. Verify the loaded rc and gate on a fresh
+  kernel. A model change should never silently broaden authority.
+  First choice for banto is direct DeepSeek Flash, high effort and a 16384
+  output limit. Leave automatic supervision off until the wake tests pass.
+- [ ] Show the kernel, performer, route, effective effort, context fill and
+  pending work in the TUI and Bevy app. Reuse existing RPC facts such as
+  `context_used_pct`, shared presentation and [input actions](input.md).
+  Distinguish a running turn, a pending ask and a verified wait. Test steering,
+  interruption, reconnect and rotation from the client Amy uses.
+
+For the local plan route, sign in with `kj backend login 'gpt-plan'` first.
+Create Astra only if bootstrap did not already create the character.
+Inspect the current slot before replacing it. The last command runs from
+the person's root console and leaves the current console selected.
+
+```sh
+kj backend model set 'gpt-plan' 'gpt-6.3-astra' --context-window 272000
+kj character create 'astra' --rc 'astra'
+kj character model set 'astra' 'gpt-plan/gpt-6.3-astra' --effort 'medium' --verbosity 'medium' --reasoning-summary 'none'
+kj context create 'astra' --name 'astra'
+```
+
+### 4. Rehearse deployment and the handoff
+
+The [operating guide](operating.md) covers systemd, launchd and containers.
+The inspected Linux user unit runs the debug server directly. A build in
+that location can change the next restart. The development container's
+[launcher](../contrib/agent-dev/kaijutsu-run) already promotes staged binaries,
+records hashes and restores the previous set after repeated early crashes.
+That wrapper is specific to the container. Its rollback leaves the database
+in place. The GUI runner controls the app only.
+
+- [ ] Have Astra prepare and review a candidate from a known revision in an
+  isolated target. Stage a manifest with hashes, required clients, schema
+  compatibility and rc differences. Check active work with `kj system status`
+  and `kj system ps`, including the requesting turn. Inspect receipts and
+  outstanding asks. Defer a disruptive restart while another player is busy.
+- [x] Use a host service manager or independent launcher for the approved
+  restart. Let the requesting turn finish after writing the handoff. A shell
+  job owned by the stopping kernel cannot reliably verify its replacement.
+  Rehearse on disposable state first. Preserve the original quiesce state.
+  `kj system quiesce` prevents new turns across restarts while allowing writes.
+  Drain existing work, stop, back up kernel and auth databases with sidecars
+  and affected config, then install. Review `kaijutsu-server rc reseed`
+  differences while stopped. Keep local overrides.
+- [ ] Verify revision, SSH/RPC connectivity, database health, console identity
+  and pending work from outside the restarted kernel. Resume only a hold this
+  deployment owns. Check a harmless turn and reconnect both clients. Exercise
+  failed startup and an incompatible migration. Retain recovery evidence and
+  require a compatible database or an explicit restore decision before reverting
+  binaries. Give Amy an independent recovery path if Astra cannot start.
+
+**Exit check.** Amy can start in the Astra console, delegate, steer, verify a
+result, rotate and reconnect after a rehearsed upgrade. Record the revision,
+tests, remaining route limitations and next action below. The work deployment
+has its own acceptance check and need not block the home handoff.
+
+### Home handoff · 2026-12-13
+
+Open `kaijutsu-tui --context astra` to try the new context. Amy's existing
+console remains selected on her character. Run `kj context info astra --json`
+and check `kohai` for banto. The fork count describes provenance. Read this
+file with Amy before beginning Part 2.
+
+- The workspace run passed 11217 tests with 35 ignored. It began before the
+  final gateway review fixes. The focused run after those fixes passed 283
+  tests with two ignored. The normal server build followed the test build.
+- A disposable bootstrap and rotation preceded local deployment. The external
+  client found no active turns or asks, quiesced the kernel and verified the
+  same hold through SSH after the service restart. Both stopped database
+  backups passed SQLite quick checks with their WALs. The gate was unchanged.
+  Reseeding installed 30 files. Two environment prompts still matching old
+  defaults were updated separately. Other differences stayed in place.
+- Both new contexts ran 13 create scripts successfully. Astra used the plan
+  route and sent a single `kj drive banto --if-idle`. The installed gate
+  routed it to Amy. Check the ledger before retrying. Banto answers to Astra
+  and returned 71 for 83 minus 12 on an independent direct DeepSeek Flash
+  turn. Neither context has a scheduled wake.
+- Next, verify the reviewed delegation result, try steering and reconnecting
+  from the clients, and agree on the local Astra gate. Test the work gateway
+  separately. Automated promotion, failed-start recovery and incompatible
+  migrations remain untested.
+
+## Part 2 — Develop supervision from inside Kaijutsu
+
+### 5. Exercise the wakes we already have
+
+| Existing mechanism | Use and limit |
+|---|---|
+| `kj ping '<ctx>'` | Coalescing worker wake. Consoles and characters refusing pings reject it. |
+| `kj drive '<ctx>' --if-idle` | Admit one turn when idle. A busy target gets no queued prompt. |
+| Drift and kohai `done` | Carry the report durably. The shipped kohai also tries to drive its senpai. Drift alone does not extend a turn. |
+| Shell and approval completion notices | Deliver a receipt or decision. Automatic resumption has its own eligibility checks. The [continuation window](approval-identity.md) defaults to 30 minutes for a yielded turn. |
+| `kj transport attach` with `--wakeup` | Run tick rc on the beat grid. Banto probes without inference and backs off. |
+| `kj wait` | Observe a turn, ask, operation or job. A timeout leaves the work running. |
+
+- [ ] Test banto waking the actual Astra console through authorized drive
+  and durable evidence. Preserve the console ping restriction. Exercise a
+  busy final inference, an ask settling twice, interruption, signoff, refusal,
+  quiescence, rotation and restart. A rejected or busy admission must leave
+  due work observable. Reconcile before retrying. Respect holds.
+- [ ] Fix the [tick](../assets/defaults/rc/banto/tick/S10-watch.kai) comparison.
+  Replace an ask with another at equal count, then post twice to one topic.
+  Compare stable ask IDs and topic activity, excluding display age. New events
+  get the urgent floor. Unchanged events back off. Remember refused wakes.
+  Test that quiet ticks spend zero tokens with idle sweeps disabled.
+
+### 6. Decide what an objective needs
+
+An objective means the outcome Amy asked for. Today the senpai carries it in
+conversation, [boards](board.md) and handoffs. There is no dedicated objective
+record with automatic scheduling. First try one character-owned topic per
+explicitly supervised outcome. Keep the brief, authority, owner, evidence,
+receipt, last observation, next due check and stopping condition together.
+A topic by itself never starts a turn. Banto's own posts are excluded by its
+current board probe.
+
+- [ ] Run a real assignment through rotation and restart. Distinguish progress,
+  a verified wait on a live handle and repeated lack of progress. Prefer
+  completion notices. Reconcile missed events on the existing tick. Never
+  relaunch a job just because observation timed out.
+- [ ] If due checks or cancellation need atomic state, add only the missing
+  structured fields linked to the topic. Recheck owner, authorization, current
+  revision, pause, cancellation and budget at admission. Keep human deadlines
+  and spending limits independent of model time reminders. Show evidence,
+  blockers, pause, resume and cancellation in both clients. Test a late
+  completion after cancellation and concurrent supervisors.
+- [ ] Compare with Codex [persistent instructions](https://github.com/openai/codex/blob/ef5c0178b7/codex-rs/prompts/templates/persistent_mode.md)
+  and [goal continuation](https://github.com/openai/codex/blob/ef5c0178b7/codex-rs/ext/goal/templates/goals/continuation.md).
+  The observed 24-hour horizon can renew after 12 hours. Keep that separate
+  from authority to spend or extend an assignment.
+
+### 7. Revisit tool delivery only after measurement
+
+Keep [tool discovery and loading](tools.md). Search finds bound tools,
+loading selects definitions for inference, and kaish can call bound tools
+directly. Codex's Responses Lite changes how definitions reach the model.
+Code mode changes how it composes calls.
+
+- [ ] Use 300+ synthetic MCP tools to measure top-five recall, collisions,
+  initial prompt size, cache reuse after loading and successful execution.
+  Check unavailable tools stay unavailable. Avoid importing workplace schemas.
+- [ ] Follow the S5 probe in the tools plan if cache churn or compatibility
+  warrants it. Check `additional_tools` with HTTP, WebSocket replay and
+  changing loadouts. Consider reranking only for demonstrated recall gaps.
+  Compare kaish composition with code mode only if tasks expose a shortfall.

@@ -68,10 +68,18 @@ kj context set 'senpai-lane' --guardian 'oss-guardian'    # or bind on a senpai 
 | Guardian character's backend | Judge | It answers | Recorded spec |
 |---|---|---|---|
 | `council` | The council (above) | Pooled probabilities from council contexts | the council spec's name |
-| A chat kind: `anthropic`, `deepseek`, `openai`, `chatgpt`, `alibaba`, `gemini` | The guardian | One JSON object: outcome, risk, authorization, rationale | `guardian` |
+| A chat kind: `anthropic`, `deepseek`, `openai`, `openai-chat`, `openai-responses`, `chatgpt`, `alibaba`, `gemini` | The guardian | One JSON object: outcome, risk, authorization, rationale | `guardian` |
 | `decisions` | The decisions judge | p(allow), p(ask), p(report) for one `verdict` question | `decisions` |
 
 Both model judges read the same evidence and share the `[guardian]` provider settings. The gate acts on outcomes from any judge. A miss never allows.
+
+The [guardian stance](../assets/defaults/rc/guardian/create/S00-stance.md)
+describes the role to a context played by that character. For each judgment,
+the [kernel](../crates/kaijutsu-kernel/src/council/guardian.rs) reads the
+policy directly and removes the leading attribution comment. The shipped
+[policy](../assets/defaults/council/guardian.md) credits its Codex source in
+[NOTICE](../NOTICE). An rc reseed leaves the installed policy alone. Check
+`kj config show council/guardian.md` against the shipped file before a reset.
 
 - **Bumper policy.** Set `[judge] mode = "bumper"` to refuse a bump without an ask and give the model guidance from `/config/kernel/council/bump.md`. After `bump_limit` refusals of the same submission (default 1), its next bump opens an ask: the first deny tells the model to try another way, and the reviewer decides the next. `mode = "gatekeeper"` asks instead of bumping. `mode = "bump-only"` removes the per-submission limit. Council specs in bump-only mode also use their existing fallback bumps for unread cases and control text; model-judge reports and misses still take their own paths.
 - **Bump streak.** Set `escalate = { bumps = 2, minutes = 30 }` under `[judge]` to ask on the second would-be bump within 30 minutes, including bumps of different submissions. Only refused bumps count (`seat_bump` in the ledger); the ask ends the streak. History survives a restart and the judge keeps judging. Without `[judge]`, these are the model judges' defaults, and the Council v2 default is gatekeeper. An explicit `[judge]` applies to all judges; omit `escalate` there to disable streak escalation.

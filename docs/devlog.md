@@ -889,6 +889,16 @@ rmcp sends from its own task. The kernel's tests check propagation with
 `kaijutsu_telemetry::test_tracer`, a thread-local OpenTelemetry subscriber that
 exports nothing.
 
+The gateway also decouples the API from its hostname. A GPT model behind it
+rejected the generic Chat Completions token limit. On December 13 we gave
+the existing backend kind two explicit choices. `openai-chat` uses OpenAI's
+Chat Completions fields at the configured URL. `openai-responses` shares the
+plan client's request builder and stream decoder over HTTP, uses the
+backend's own authentication and carries the slot limit as `max_output_tokens`.
+The plan keeps its own sign-in and provider-controlled ceiling. On the plan,
+Astra 6.3 used a regular shell function, waited for approval, and reused the
+result in the next turn. That gave us a baseline before changing tool delivery.
+
 ## One Invocation, copied whole (December 4)
 
 Getting the turn id onto MCP calls showed why every such change was
