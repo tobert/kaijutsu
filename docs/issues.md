@@ -400,6 +400,7 @@ An Aperture gateway (e.g. `http://gateway.example.ts.net`) authenticates by Tail
 - **System calls mint identity.** `CallContext::system()` and `system_for_context()` take a fresh `SessionId` and `KernelId` per call; nothing keys on them yet.
 - **The RPC fabricates a context.** `kaijutsu-server/src/rpc.rs` falls back to `ContextId::new()` when a connection has none, and the broker caches an empty binding for it: the nil-sentinel pattern `Option` replaced in the kernel.
 - **Untested crossings.** Nothing pins `trace` across any hand-off, or the rc depth across the kaish→MCP bridge.
+- **Pre-existing `SHELL_VARS` exports are not filtered on read.** `kernel_db::validate_env_key` rejects new exports of `KJ_RC_DEPTH` and `KJ_TURN`, but `runtime/context_shell.rs` loads stored `context_env` rows verbatim; a row persisted before this check would bleed through wherever `shell_vars()` omits it (`KJ_TURN` outside a turn).
 
 ## Embedding model: what `kj embedding` leaves open (2026-11-19)
 
