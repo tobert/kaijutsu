@@ -104,6 +104,21 @@ pub fn arg_position_label(index: usize, count: usize) -> Option<String> {
     (count > 1).then(|| format!("({} of {count})", index + 1))
 }
 
+/// The text every "unknown editor session" error starts with. Editor errors
+/// cross the wire as strings, so a client matches it with [`is_no_such_session`]
+/// to tell a kernel that lost the session (a restart) from a transient failure.
+pub const NO_SUCH_SESSION: &str = "editor: no such session";
+
+/// The kernel's "unknown editor session" error for session `id`.
+pub fn no_such_session(id: u64) -> String {
+    format!("{NO_SUCH_SESSION} {id}")
+}
+
+/// Does `err` carry the lost-session verdict, possibly wrapped by the RPC layer?
+pub fn is_no_such_session(err: &str) -> bool {
+    err.contains(NO_SUCH_SESSION)
+}
+
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)] // a span list holding one `Range` is the intended value
 mod tests {
@@ -136,5 +151,12 @@ mod tests {
             serde_json::to_value(&sel).unwrap(),
             serde_json::json!({"shape": "linewise", "spans": [{"start": 0, "end": 4}]})
         );
+    }
+
+    #[test]
+    fn no_such_session_round_trips_through_the_helper() {
+        assert!(is_no_such_session(&no_such_session(7)));
+        assert!(is_no_such_session(&format!("remote exception: Failed: {}", no_such_session(7))));
+        assert!(!is_no_such_session("editor: timed out"));
     }
 }

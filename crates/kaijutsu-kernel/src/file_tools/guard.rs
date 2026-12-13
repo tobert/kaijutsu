@@ -30,6 +30,7 @@ impl WorkspaceGuard {
 
     /// Check if a read operation is allowed on this path for the caller's context.
     /// Returns Ok(()) if allowed, or an ExecResult::failure if denied.
+    #[allow(clippy::result_large_err)] // ExecResult is the kernel tool error type; callers propagate directly
     pub fn check_read(&self, ctx: &CallContext, path: &str) -> Result<(), ExecResult> {
         let Some(context) = ctx.inv.context_id else {
             return Err(ExecResult::failure(1, "workspace: this call was made for no context"));
@@ -48,6 +49,7 @@ impl WorkspaceGuard {
 
     /// Check if a write operation is allowed on this path for the caller's context.
     /// Returns Ok(()) if allowed, or an ExecResult::failure if denied.
+    #[allow(clippy::result_large_err)] // ExecResult is the kernel tool error type; callers propagate directly
     pub fn check_write(&self, ctx: &CallContext, path: &str) -> Result<(), ExecResult> {
         let Some(context) = ctx.inv.context_id else {
             return Err(ExecResult::failure(1, "workspace: this call was made for no context"));

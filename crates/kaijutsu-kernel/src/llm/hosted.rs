@@ -126,6 +126,29 @@ pub fn lower_foreign_hosted(opts: &BuildOpts, messages: &[Message], dialect: &st
     Some((opts, out))
 }
 
+/// Refuse hosted blocks still in `messages` after lowering, for a builder
+/// that cannot send them: one in a user message, which lowering leaves
+/// alone, or one the builder's own dialect claims. A builder that read them
+/// as nothing would drop them silently.
+pub fn refuse_unlowered(messages: &[Message], builder: &str) -> Result<(), crate::LlmError> {
+    for (index, message) in messages.iter().enumerate() {
+        let MessageContent::Blocks(blocks) = &message.content else { continue };
+        if let Some(block) = blocks.iter().find(|b| matches!(b, ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. })) {
+            let (kind, dialect) = match block {
+                ContentBlock::HostedCall { raw, .. } => ("call", &raw.dialect),
+                ContentBlock::HostedResult { raw, .. } => ("result", &raw.dialect),
+                _ => unreachable!(),
+            };
+            return Err(crate::LlmError::InvalidRequest(format!(
+                "{builder}: message {index} ({:?}) holds a hosted {kind} ({dialect} dialect) it cannot send; \
+                 hosted blocks belong inside an assistant reply",
+                message.role
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// [`lower_foreign_hosted`] for a builder that places no cache breakpoints.
 pub fn lower_foreign_hosted_messages(messages: &[Message], dialect: &str) -> Option<Vec<Message>> {
     lower_messages(messages, dialect).map(|(out, _)| out)

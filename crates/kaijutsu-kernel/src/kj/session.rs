@@ -515,7 +515,7 @@ fn place_subagent(
     caller_ctx: ContextId,
 ) -> Result<Placement, String> {
     let no_session = || {
-        format!("{agent} session {session} has no live context; run `kj session attach --agent {agent} --session {session}` first")
+        format!("{agent} session {session} has no live context; run `kj session attach --agent '{agent}' --session '{session}'` first")
     };
     let bound = db.get_agent_session(agent, session, "").map_err(|e| e.to_string())?.ok_or_else(no_session)?;
     let parent_row = db
@@ -818,6 +818,34 @@ mod tests {
         let unknown = attach(&d, &caller, &["--character", "nobody-at-all"]).await;
         assert!(!unknown.is_ok() && unknown.message().contains("no character named"), "{}", unknown.message());
         assert!(d.kernel_db().lock().list_agent_sessions(None).unwrap().is_empty());
+    }
+
+    /// `session attach` creates through `context_create`, so a seat without
+    /// `operator` cannot reach a banto that way; a live root character can.
+    #[tokio::test]
+    async fn attach_follows_the_senpai_create_rule() {
+        let d = test_dispatcher().await;
+        let (console, amy) = console(&d);
+        let mut sheet = |name: &str| crate::kernel_db::CharacterRow { rc_dir: Some("banto".into()), console_ctx: None, mcp_hub_ctx: None,
+            principal_id: kaijutsu_types::PrincipalId::new(), name: name.into(), created_at: 1, retired_at: None,
+            handoff_ctx: None, root_ctx: None, root: false };
+        d.kernel_db().lock().insert_character(&sheet("some-banto")).unwrap();
+        let mut senpai = crate::mcp::ContextToolBinding::new();
+        senpai.grant(crate::mcp::Capability::Senpai);
+        let lead = register_context(&d, Some("lead"), Some(console), test_reviewer_principal());
+        d.kernel_db().lock().upsert_context_binding(lead, &senpai).unwrap();
+        let mut seat = caller_with_context(lead);
+        seat.inv.actor_id = kaijutsu_types::PrincipalId::new();
+        seat.inv.principal_id = kaijutsu_types::PrincipalId::new();
+        crate::kj::test_helpers::give_character(&d, &seat);
+        let refused = attach(&d, &seat, &["--character", "some-banto"]).await;
+        assert!(!refused.is_ok() && refused.message().contains("only kohai"), "{}", refused.message());
+        assert!(d.kernel_db().lock().list_agent_sessions(None).unwrap().is_empty());
+        let _ = &mut sheet;
+
+        d.kernel_db().lock().upsert_context_binding(console, &senpai).unwrap();
+        let root = attach(&d, &amy, &["--character", "some-banto"]).await;
+        assert!(!root.message().contains("only kohai"), "a live root is not narrowed: {}", root.message());
     }
 
     /// A non-root caller performs the new context itself.

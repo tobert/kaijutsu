@@ -18,10 +18,10 @@ use crate::vfs::VfsOps;
     after_help = "\
 Setup:
   1. Create a guardian character:
-     kj character create oss-guardian --rc guardian --model <backend>/<model>
+     kj character create oss-guardian --rc guardian --model '<backend>/<model>'
   2. Bind it (takes effect immediately, no rotation needed):
-     kj character set <character> --guardian oss-guardian
-     kj context set <ctx> --guardian oss-guardian
+     kj character set '<character>' --guardian oss-guardian
+     kj context set '<ctx>' --guardian oss-guardian
      or in /config/kernel/gate.toml:
        [guardian]
        character = \"oss-guardian\"
@@ -272,7 +272,12 @@ impl KjDispatcher {
                             } else if let Some(section) = cfg.guardian_disabled_by(performer.as_ref()) {
                                 format!("opted out by {}", section.header())
                             } else if g.backend_kind == crate::llm::BackendKind::Decisions {
-                                "active (decisions)".to_string()
+                                match cfg.guardian_for(performer.as_ref()).map(|gc| gc.allow_at) {
+                                    Some(a) if (a - cfg.guardian_config().allow_at).abs() > f64::EPSILON => {
+                                        format!("active (decisions, allow_at={a})")
+                                    }
+                                    _ => "active (decisions)".to_string(),
+                                }
                             } else {
                                 "active (guardian)".to_string()
                             }

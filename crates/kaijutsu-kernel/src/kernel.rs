@@ -124,6 +124,8 @@ pub struct Kernel {
     endpoints: crate::llm::endpoint::Endpoints,
     /// Signed-in model credentials (`chatgpt` backends).
     credentials: Arc<crate::llm::chatgpt::credentials::Credentials>,
+    /// Signed-in MCP server grants (`oauth` servers in mcp.toml).
+    mcp_oauth: Arc<crate::mcp::McpOAuthRegistry>,
     /// Open in-app editor sessions. Sync mutex because `!Send` `EditorCore` cannot cross an await.
     editor_sessions: parking_lot::Mutex<crate::editor::SendSessions>,
     /// Board-backed editor sessions that commit to the board on `:w` instead of `file_cache`.
@@ -213,8 +215,8 @@ fn flush_error_message(
         }
         FlushError::UnacknowledgedSwap { .. } => format!(
             "{path}: a recovered unsaved buffer is waiting at {}/{}{path} \
-             (docs/file-buffers.md) — `kj swap ack {path}` keeps it and allows \
-             the write, or `kj swap discard {path}` drops it",
+             (docs/file-buffers.md) — `kj swap ack '{path}'` keeps it and allows \
+             the write, or `kj swap discard '{path}'` drops it",
             kaijutsu_types::paths::SWAP_ROOT,
             kernel_id.to_hex(),
         ),
@@ -352,6 +354,7 @@ impl Kernel {
             council_sync: crate::council::sync::CouncilSync::default(),
             endpoints: crate::llm::endpoint::Endpoints::default(),
             credentials: Arc::new(crate::llm::chatgpt::credentials::Credentials::at(data_dir.join("credentials"))),
+            mcp_oauth: Arc::new(crate::mcp::McpOAuthRegistry::at(data_dir.join("credentials").join("mcp"))),
             editor_sessions: parking_lot::Mutex::new(crate::editor::SendSessions({
                 let mut sessions = crate::editor::EditorSessions::new();
                 sessions.set_register_loader(Self::register_loader(db.clone()));
@@ -855,6 +858,13 @@ impl Kernel {
             .register_silently(shell_readonly_server, InstancePolicy::for_shell(self))
             .await?;
 
+        let shell_check_server = Arc::new(
+            crate::mcp::servers::ShellCheckServer::new(Arc::downgrade(&self.broker)),
+        );
+        self.broker
+            .register_silently(shell_check_server, InstancePolicy::for_kernel(self))
+            .await?;
+
         let background_server = Arc::new(
             crate::mcp::servers::ShellOperationsServer::new(Arc::downgrade(&self.broker)),
         );
@@ -1175,6 +1185,10 @@ impl Kernel {
 
     pub fn credentials(&self) -> &Arc<crate::llm::chatgpt::credentials::Credentials> {
         &self.credentials
+    }
+
+    pub fn mcp_oauth(&self) -> &Arc<crate::mcp::McpOAuthRegistry> {
+        &self.mcp_oauth
     }
 
     pub(crate) fn council_sync(&self) -> &crate::council::sync::CouncilSync {
@@ -1676,7 +1690,7 @@ impl Kernel {
                 // Fetch errors report on the status line; hard errors stay reserved for session/infra failures.
                 if let Some(io) = io {
                     let (index, at) = io_cursor.ok_or_else(|| {
-                        format!("{}: lost during ':r'", crate::editor::NO_SUCH_SESSION)
+                        format!("{}: lost during ':r'", kaijutsu_types::editor::NO_SUCH_SESSION)
                     })?;
                     match self.fetch_editor_io(io, io_opener).await {
                         Ok(content) => {
@@ -2150,7 +2164,7 @@ impl Kernel {
         if targets.is_empty() {
             tracing::warn!(
                 "open_editor: no app peer to signal for session {} (headless?) — \
-                 the session is open; drive it with `kj vi keys {0} …`",
+                 the session is open; drive it with `kj vi keys '{0}' …`",
                 session.as_u64()
             );
             return;

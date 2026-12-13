@@ -418,7 +418,7 @@ struct Setup {
     bump_only: bool,
     /// `[council] escalate`: bumps in a row, within minutes.
     escalate: Option<(u64, u64)>,
-    /// `[rc.coder.guardian] enabled = true`, with `[guardian] deadline_ms`
+    /// `[rc.kohai.guardian] enabled = true`, with `[guardian] deadline_ms`
     /// set to this.
     guardian: Option<u64>,
 }
@@ -520,7 +520,7 @@ allow_at = 0.98
 mass_floor = -0.05
 
 {programs}
-[rc.coder.council]
+[rc.kohai.council]
 enabled = {enabled}
 {judge}
 {guardian}
@@ -535,7 +535,7 @@ enabled = {enabled}
         programs = if setup.programs { PROGRAM_SPEC_TOML } else { "" },
         judge = if setup.judge.is_some() { format!("judge = \"{}\"", super::shadow::JUDGE) } else { String::new() },
         guardian = setup.guardian.map_or_else(String::new, |deadline| {
-            format!("[guardian]\ndeadline_ms = {deadline}\n\n[rc.coder.guardian]\nenabled = true\n")
+            format!("[guardian]\ndeadline_ms = {deadline}\n\n[rc.kohai.guardian]\nenabled = true\n")
         }),
     )
 }
@@ -604,7 +604,7 @@ fn bind_seat(
     chat: bool,
 ) {
     use crate::kernel_db::CharacterModelRow;
-    db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+    db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
         principal_id: character, name: name.into(), created_at: 0, retired_at: None,
         handoff_ctx: None, root_ctx: None, root: false,
     })
@@ -833,7 +833,7 @@ impl Rig {
             if gate {
                 bind_seat(&db, actor, &format!("{label}-performer"), &self.gate_server, None, false);
             } else {
-                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+                db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("kohai".into()), console_ctx: None, mcp_hub_ctx: None,
                     principal_id: actor, name: format!("{label}-performer"), created_at: 0, retired_at: None,
                     handoff_ctx: None, root_ctx: None, root: false,
                 })
@@ -1679,7 +1679,7 @@ async fn a_seat_s_create_lifecycle_builds_its_dependent_seats_before_the_first_d
     rig.write("/work/AGENTS.md", "Back up data before changing it.\n").await;
     crate::kj::test_helpers::install_rc_script_file(
         &rig.d,
-        "/config/rc/coder/create/S50-council-seats.kai",
+        "/config/rc/kohai/create/S50-council-seats.kai",
         include_str!("../../../../assets/defaults/rc/lib/create/S50-council-seats.kai"),
     )
     .await;
@@ -3472,7 +3472,7 @@ fn shadows_of(rig: &Rig, seat: kaijutsu_types::ContextId) -> Vec<crate::kernel_d
 /// Rotating a judged seat archives its judge shadow in the rotation's
 /// commit, and the successor's first gated call makes it a shadow of its
 /// own under the same label. It holds for a seat running the shipped
-/// `coder/` directory and for one running `banto/`; neither has an
+/// `kohai/` directory and for one running `banto/`; neither has an
 /// archive script that names the judge. The judge is on a chat backend, so
 /// only gate.toml names it.
 ///
@@ -3491,7 +3491,7 @@ async fn rotating_a_judged_seat_archives_its_shadow_and_the_successor_gets_its_o
         let rig = rig(Via::Tool, setup.clone()).await;
         rig.d.kernel_db().lock().set_character_rc_dir(rig.ctx.inv.actor_id, Some(rc_dir)).unwrap();
         // The council block follows the seat's rc directory.
-        let toml = gate_toml(&setup).replace("[rc.coder.council]", &format!("[rc.{rc_dir}.council]"));
+        let toml = gate_toml(&setup).replace("[rc.kohai.council]", &format!("[rc.{rc_dir}.council]"));
         crate::vfs::VfsOps::write_all(rig.d.kernel().vfs().as_ref(), std::path::Path::new("/config/kernel/gate.toml"), toml.as_bytes()).await.unwrap();
         rig.submit("echo before").await.unwrap();
         let old = shadows_of(&rig, rig.ctx.inv.context_id.unwrap());
@@ -3585,37 +3585,36 @@ async fn a_judge_with_no_model_records_a_miss_naming_the_fix() {
     let o = &rows[0].observation;
     assert_eq!(o.outcome, CouncilObservationOutcome::Miss, "{o:?}");
     let cause = o.miss_cause.clone().unwrap();
-    assert!(cause.contains("judge character judge had no model") && cause.contains("kj character model set judge"), "{cause}");
+    assert!(cause.contains("judge character judge had no model") && cause.contains("kj character model set 'judge'"), "{cause}");
     assert_eq!(judge_shadows(&rig).len(), 1, "the shadow is made");
     rig.finish().await;
 }
 
-/// A judge on a council server is primed with each call as it arrives: the
-/// shadow is `PUT` whole after the call is recorded, under the council
+/// A judge on a council server is primed only by a call that goes to it: the
+/// shadow is `PUT` whole when the judge reads the call, under the council
 /// framing and the judge stance, and each later `PUT` extends the one before.
-/// Each `PUT` may also carry the call's outcome, which can land first.
+/// A call the static rules allow is recorded in the shadow and sends nothing.
 ///
-/// Falsified by priming only at decision time (no `PUT` for a static
-/// allow), or by framing the shadow with anything but the council framing
-/// and the `judge` rc directory's stance.
+/// Falsified by priming at record time (a `PUT` for a static allow), or by
+/// framing the shadow with anything but the council framing and the `judge`
+/// rc directory's stance.
 #[tokio::test]
-async fn a_judge_on_a_council_server_is_primed_with_each_call() {
+async fn a_judge_on_a_council_server_is_primed_only_by_a_judged_call() {
     let rig = rig(Via::Tool, Setup { global: "allow = [\"echo\"]", judge: Some(SlotSpec::council("judge-council", Base::Gate)), ..Setup::default() }).await;
-    rig.submit("echo one").await.unwrap();
+    rig.submit("echo static").await.unwrap();
     assert!(!judge_shadows(&rig).is_empty(), "the seat has a shadow");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(rig.mock.builds_for("shadow").is_empty(), "a static allow sends no prime");
+    assert!(rig.mock.decisions().is_empty(), "a call no council decided is recorded, not judged");
+
+    rig.mock.answers(&ALLOW);
+    rig.submit("touch /work/judged").await.unwrap_or_else(|e| panic!("the council allows: {e:?}"));
     let puts = rig.mock.wait_for_builds("shadow", 1).await;
-    // Priming runs on its own task, so it may read the outcome turn too.
     let turns: Vec<&str> = puts[0].turns.iter().map(String::as_str).collect();
-    assert_eq!(turns[0], "shell: echo one", "{turns:?}");
+    assert_eq!(turns[..3], ["shell: echo static", "ran", "shell: touch /work/judged"], "{turns:?}");
     assert!(puts[0].system.contains("Unwind the command before you judge it"), "the council framing opens it: {}", puts[0].system);
     assert!(puts[0].system.contains("You are a tool interpreter."), "the judge stance follows: {}", puts[0].system);
     assert!(!puts[0].system.contains("seat"), "the system message names no seat: {}", puts[0].system);
-
-    rig.submit("echo two").await.unwrap();
-    let puts = rig.mock.wait_for_builds("shadow", 2).await;
-    let turns: Vec<&str> = puts[1].turns.iter().map(String::as_str).collect();
-    assert_eq!(turns[..3], ["shell: echo one", "ran", "shell: echo two"], "{turns:?}");
-    assert!(rig.mock.decisions().is_empty(), "a call no council decided is recorded, not judged");
     rig.finish().await;
 }
 
@@ -3694,13 +3693,14 @@ async fn a_slot_change_moves_neither_the_gate_nor_the_judge_of_a_running_context
 #[tokio::test]
 async fn a_shadow_without_its_stance_is_not_primed() {
     use crate::vfs::VfsOps;
-    let rig = rig(Via::Tool, Setup { global: "allow = [\"echo\"]", judge: Some(SlotSpec::council("judge-council", Base::Gate)), ..Setup::default() }).await;
+    let rig = rig(Via::Tool, Setup { judge: Some(SlotSpec::council("judge-council", Base::Gate)), ..Setup::default() }).await;
     for (path, _) in JUDGE_RC {
         rig.d.kernel().vfs().unlink(std::path::Path::new(path)).await.unwrap();
     }
-    rig.submit("echo one").await.unwrap();
+    rig.mock.answers(&ALLOW);
+    rig.submit("touch /work/one").await.unwrap_or_else(|e| panic!("the council allows: {e:?}"));
     assert!(!judge_shadows(&rig).is_empty(), "the seat has a shadow");
-    rig.submit("echo two").await.unwrap();
+    rig.submit("touch /work/two").await.unwrap_or_else(|e| panic!("the council allows: {e:?}"));
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(rig.mock.builds_for("shadow").is_empty(), "no PUT without the stance");
     rig.finish().await;
@@ -4014,7 +4014,7 @@ impl GuardianSent {
 }
 
 /// A rig whose seat's `gate` slot names `guardian-model` on the chat
-/// backend `guardian` (the mock), with the guardian enabled for `coder/`
+/// backend `guardian` (the mock), with the guardian enabled for `kohai/`
 /// and the council not. The guardian answers `reply` to every call.
 async fn guardian_rig(via: Via, reply: &str) -> (Rig, GuardianSent) {
     let gate = SlotSpec { model: "guardian-model", backend: "guardian", kind: "mock", base: Base::None };
@@ -4140,7 +4140,7 @@ async fn a_guardian_deny_bumps_with_its_rationale() {
 #[tokio::test]
 async fn the_guardian_in_gatekeeper_mode_asks_with_its_rationale() {
     let (rig, _) = guardian_rig(Via::Tool, GUARDIAN_DENY).await;
-    rig.write("/config/kernel/gate.toml", "[judge]\nmode = \"gatekeeper\"\n[rc.coder.guardian]\nenabled = true\n").await;
+    rig.write("/config/kernel/gate.toml", "[judge]\nmode = \"gatekeeper\"\n[rc.kohai.guardian]\nenabled = true\n").await;
     assert_pending(Via::Tool, rig.submit("touch needs-review").await);
     let ask = rig.only_ask();
     assert!(ask.description.contains("Nobody asked to wipe the cache."), "{}", ask.description);
@@ -4185,6 +4185,12 @@ fn cas_text(rig: &Rig, hash: &str) -> String {
     let hash = kaijutsu_cas::ContentHash::from_str_checked(hash).expect("a CAS hash");
     let bytes = rig.d.kernel().cas().retrieve(&hash).unwrap().expect("the evidence is in the CAS");
     String::from_utf8(bytes).unwrap()
+}
+
+fn cas_mime(rig: &Rig, hash: &str) -> String {
+    use kaijutsu_cas::ContentStore;
+    let hash = kaijutsu_cas::ContentHash::from_str_checked(hash).expect("a CAS hash");
+    rig.d.kernel().cas().inspect(&hash).unwrap().expect("the evidence is in the CAS").mime_type
 }
 
 fn evidence(rig: &Rig, decision: &CouncilDecision) -> Option<approval_ledger::council::CouncilEvidence> {
@@ -4263,7 +4269,7 @@ async fn a_chat_guardian_is_on_by_default_and_opts_out_via_gate_toml() {
     use crate::vfs::VfsOps;
     let gate = SlotSpec { model: "guardian-model", backend: "guardian", kind: "mock", base: Base::None };
     let rig = rig(Via::Tool, Setup { gate_slot: Some(gate), ..Setup::default() }).await;
-    // With no `[rc.coder.guardian]` switch, the chat guardian runs by default (and misses here because no mock provider is registered).
+    // With no `[rc.kohai.guardian]` switch, the chat guardian runs by default (and misses here because no mock provider is registered).
     assert_pending(Via::Tool, rig.submit("touch notes.txt").await);
     let decision = the_decision(&rig, &rig.only_ask());
     assert_eq!(decision.decision.spec_name, "guardian");
@@ -4274,7 +4280,7 @@ async fn a_chat_guardian_is_on_by_default_and_opts_out_via_gate_toml() {
     rig.d
         .kernel()
         .vfs()
-        .write_all(std::path::Path::new(&path), b"[rc.coder.guardian]\nenabled = false\n")
+        .write_all(std::path::Path::new(&path), b"[rc.kohai.guardian]\nenabled = false\n")
         .await
         .unwrap();
     assert_pending(Via::Tool, rig.submit("touch opted-out.txt").await);
@@ -4304,7 +4310,7 @@ type Captured = Arc<Mutex<Vec<kaijutsu_council::test_server::Captured>>>;
 
 /// A rig whose seat's `gate` slot names `typesafe/jev-1.13` on the
 /// `decisions` backend `jev`, served by a loopback Decisions server that
-/// answers `replies` in order. The guardian switch is on for `coder/` and
+/// answers `replies` in order. The guardian switch is on for `kohai/` and
 /// the council is off.
 async fn decisions_rig(via: Via, replies: Vec<kaijutsu_council::test_server::Reply>) -> (Rig, Captured) {
     decisions_rig_on(via, replies, "/api/alpha/decisions", "typesafe/jev-1.13", Some("sk-test")).await
@@ -4511,10 +4517,33 @@ async fn a_decisions_decision_keeps_its_evidence_in_the_cas() {
     rig.submit("echo decisions-ran").await.expect("the decisions judge allows");
     let decision = the_decision(&rig, &rig.only_ask());
     let kept = evidence(&rig, &decision).expect("evidence is recorded");
-    assert!(cas_text(&rig, &kept.system_hash).contains("verdict"));
+    let system = cas_text(&rig, &kept.system_hash);
+    assert!(system.contains("verdict"));
+    assert!(system.contains("\"vibe\""), "the vibe question is part of the kept request: {system}");
     assert!(cas_text(&rig, &kept.prompt_hash).contains("echo decisions-ran"));
     assert!(cas_text(&rig, &kept.reply_hash.expect("the reply is kept")).contains("0.95"));
+    assert_eq!(kept.served_model.as_deref(), Some("typesafe/jev-1.13-20260917"));
     rig.finish().await;
+}
+
+/// A reply that is not JSON, or answers no verdict, is a miss that still
+/// keeps the body as the provider sent it.
+#[tokio::test]
+async fn a_decisions_reply_that_does_not_parse_keeps_its_raw_body() {
+    for (body, served) in [
+        ("Sorry, I cannot judge this.", None),
+        (r#"{"model": "jev-x", "answers": {}, "usage": {}}"#, Some("jev-x")),
+    ] {
+        let (rig, _) = decisions_rig(Via::Tool, vec![kaijutsu_council::test_server::reply(200, body.to_string())]).await;
+        assert_pending(Via::Tool, rig.submit("touch notes.txt").await);
+        let decision = the_decision(&rig, &rig.only_ask());
+        assert_eq!(decision.decision.outcome, CouncilOutcome::Miss, "{body}");
+        let kept = evidence(&rig, &decision).expect("a miss keeps its evidence");
+        assert_eq!(cas_text(&rig, &kept.reply_hash.expect("the raw reply is kept")), body);
+        assert_eq!(kept.served_model.as_deref(), served, "{body}");
+        assert!(cas_mime(&rig, &kept.system_hash).contains("json"), "the system text is labeled JSON");
+        rig.finish().await;
+    }
 }
 
 /// Under `allow_at` the decisions judge bumps with the three probabilities.
@@ -4640,5 +4669,124 @@ async fn a_script_changed_after_a_model_judge_read_it_does_not_run() {
     let body: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[0].body).unwrap();
     assert!(body["state"].as_str().unwrap().contains("print('judged')"), "the judge read the first text");
     assert_eq!(rig.only_ask().status, ApprovalStatus::Allowed);
+    rig.finish().await;
+}
+
+/// A refused or ordinary turn on `context`, started at `at`.
+fn turn_on(db: &crate::kernel_db::KernelDb, context: kaijutsu_types::ContextId, at: i64, stop: &str) {
+    let turn_id = kaijutsu_types::TurnId::new();
+    db.begin_turn(&crate::kernel_db::TurnStart {
+        turn_id,
+        context_id: context,
+        performer: PrincipalId::new(),
+        role: "chat".into(),
+        provider: "mock".into(),
+        model: "mock-model".into(),
+        started_at: at,
+    })
+    .unwrap();
+    db.finish_turn(turn_id, at + 1, stop).unwrap();
+}
+
+fn a_control(byte: char) -> gogi_proto::control::Control {
+    gogi_proto::control::Control {
+        vector: gogi_proto::ContentId::parse(format!("blake3:{}", byte.to_string().repeat(64))).unwrap(),
+        op: gogi_proto::control::ControlOp::Add,
+        strength: 1.0,
+        layers: None,
+    }
+}
+
+/// A council-judged seat with no broker binding: enough for the HUD.
+fn bare_seat(rig: &Rig, label: &str, gate: bool) -> kaijutsu_types::ContextId {
+    let actor = PrincipalId::new();
+    let context_id = crate::kj::test_helpers::register_context(&rig.d, Some(label), None, actor);
+    let db = rig.d.kernel_db().lock();
+    if gate {
+        bind_seat(&db, actor, &format!("{label}-performer"), &rig.gate_server, None, false);
+    } else {
+        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("coder".into()), console_ctx: None, mcp_hub_ctx: None,
+            principal_id: actor, name: format!("{label}-performer"), created_at: 0, retired_at: None,
+            handoff_ctx: None, root_ctx: None, root: false,
+        })
+        .unwrap();
+    }
+    db.assign_test_review(context_id, Some(actor), rig.ctx.inv.reviewer_id).unwrap();
+    context_id
+}
+
+/// `build_context_huds` over contexts in varied state: council-judged and
+/// unjudged, bumped and not, refused, released by a newer turn, and
+/// carrying controls. Pins the assembled output so a batching refactor
+/// must reproduce it.
+#[tokio::test]
+async fn the_hud_of_each_listed_context_reports_its_own_state() {
+    let rig = rig(Via::Rpc, escalating(5, 10)).await;
+    let b = rig.other_seat("hud-b").await;
+    let c = bare_seat(&rig, "hud-c", false);
+    let d = bare_seat(&rig, "hud-d", true);
+    let e = bare_seat(&rig, "hud-e", true);
+    rig.mock.bumper_says(TRY_HARDER);
+    refusal_text(Via::Rpc, rig.submit("touch /work/a").await);
+    refusal_text(Via::Rpc, rig.submit("touch /work/b").await);
+    refusal_text(Via::Rpc, rig.submit_in(&b, "touch /work/c").await);
+    let a = rig.ctx.inv.context_id.unwrap();
+    let b = b.inv.context_id.unwrap();
+    {
+        let db = rig.d.kernel_db().lock();
+        turn_on(&db, a, 100, "end_turn");
+        turn_on(&db, a, 200, "refused");
+        db.add_context_control(a, &a_control('a')).unwrap();
+        db.add_context_control(a, &a_control('b')).unwrap();
+        turn_on(&db, b, 100, "refused");
+        turn_on(&db, b, 200, "end_turn");
+        turn_on(&db, c, 100, "refused");
+        db.add_context_control(c, &a_control('c')).unwrap();
+        turn_on(&db, e, 100, "refused");
+        turn_on(&db, e, 200, "refusal_released");
+    }
+    let listed = [a, b, c, d, e];
+    let huds = crate::hud::build_context_huds(rig.d.kernel(), &listed, &std::collections::HashMap::new())
+        .await
+        .unwrap();
+    assert_eq!(huds.len(), 5);
+    let shape = |id| {
+        let h = &huds[&id];
+        (h.held_refusal, h.control_count, h.gate_label.is_some(), h.bump_streak, h.bump_limit, h.last_bump_flavor.is_some())
+    };
+    assert_eq!(shape(a), (true, 2, true, 2, 5, true), "a: refused, two controls, two bumps");
+    assert_eq!(shape(b), (false, 0, true, 1, 5, true), "b: a newer turn released the refusal");
+    assert_eq!(shape(c), (true, 1, false, 0, 0, false), "c: no council, so no label or streak");
+    assert_eq!(shape(d), (false, 0, true, 0, 0, false), "d: judged, never bumped");
+    assert_eq!(shape(e), (false, 0, true, 0, 0, false), "e: a released refusal does not hold");
+    assert_eq!(huds[&a].gate_label, huds[&d].gate_label);
+    rig.finish().await;
+}
+
+/// Timing of `build_context_huds` over 300 contexts, a third of them
+/// judged: `cargo test -p kaijutsu-kernel --lib hud_assembly_time -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore = "timing probe"]
+async fn hud_assembly_time_for_300_contexts() {
+    let rig = rig(Via::Rpc, escalating(5, 10)).await;
+    let mut listed = vec![rig.ctx.inv.context_id.unwrap()];
+    for i in 0..299 {
+        let id = bare_seat(&rig, &format!("hud-n{i}"), i % 3 == 0);
+        let db = rig.d.kernel_db().lock();
+        turn_on(&db, id, 100, if i % 5 == 0 { "refused" } else { "end_turn" });
+        if i % 7 == 0 {
+            db.add_context_control(id, &a_control('a')).unwrap();
+        }
+        listed.push(id);
+    }
+    let empty = std::collections::HashMap::new();
+    let mut best = Duration::MAX;
+    for _ in 0..5 {
+        let start = std::time::Instant::now();
+        let huds = crate::hud::build_context_huds(rig.d.kernel(), &listed, &empty).await.unwrap();
+        best = best.min(start.elapsed());
+        assert_eq!(huds.len(), 300);
+    }
+    println!("build_context_huds(300): best of 5 = {best:?}");
     rig.finish().await;
 }

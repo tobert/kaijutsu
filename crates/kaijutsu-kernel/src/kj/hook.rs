@@ -137,10 +137,10 @@ impl KjDispatcher {
         let hooks = self.kernel().broker().hooks().read().await;
         let mut rows: Vec<(McpHookPhase, &HookEntry)> = Vec::new();
         for (phase, table) in phase_tables(&hooks) {
-            if let Some(f) = filter {
-                if f != phase {
-                    continue;
-                }
+            if let Some(f) = filter
+                && f != phase
+            {
+                continue;
             }
             for entry in &table.entries {
                 rows.push((phase, entry));
@@ -287,17 +287,18 @@ impl KjDispatcher {
         // to a no-op or a clean replace.
         let mut hooks_w = broker.hooks().write().await;
         let existing = find_entry_by_id(&hooks_w, &id).map(|(p, e)| (p, e.clone()));
-        if let Some((existing_phase, existing_entry)) = &existing {
-            if *existing_phase == phase && hook_entry_equivalent(existing_entry, &entry) {
-                let data = serde_json::json!({ "hook_id": id, "replaced": false });
-                return KjResult::ok_with_data(
-                    format!(
-                        "hook '{id}' already present on phase {phase_str} with the same \
-                         shape (no-op)"
-                    ),
-                    data,
-                );
-            }
+        if let Some((existing_phase, existing_entry)) = &existing
+            && *existing_phase == phase
+            && hook_entry_equivalent(existing_entry, &entry)
+        {
+            let data = serde_json::json!({ "hook_id": id, "replaced": false });
+            return KjResult::ok_with_data(
+                format!(
+                    "hook '{id}' already present on phase {phase_str} with the same \
+                     shape (no-op)"
+                ),
+                data,
+            );
         }
         let replaced = existing.is_some();
 

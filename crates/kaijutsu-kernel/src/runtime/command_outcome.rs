@@ -10,6 +10,7 @@ use super::command_result::{block_output_data, shell_hook_result_text, shell_res
 
 /// What execution produced before result hooks or persistence handling.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)] // Public serialized enum; Completed(ExecResult) is the common happy-path variant
 pub enum CommandExecution {
     NotRun,
     Completed(ExecResult),

@@ -350,7 +350,7 @@ impl UncoveredTier {
 }
 
 /// One tier table: one [`Section`], keys normalized to canonical names.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct TierTable {
     /// `(normalized key, verdict)`; a key may appear under more than one
     /// verdict, and the higher rank wins.
@@ -364,12 +364,13 @@ struct TierTable {
     guardian: Option<GuardianBlock>,
 }
 
-/// One section's guardian block, `[<section>.guardian]`: opt-out/opt-in switch
-/// and/or default guardian character name.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One section's guardian block, `[<section>.guardian]`: opt-out/opt-in switch,
+/// default guardian character name, and/or per-section decisions `allow_at`.
+#[derive(Clone, Debug, PartialEq)]
 struct GuardianBlock {
     enabled: Option<bool>,
     character: Option<String>,
+    allow_at: Option<f64>,
 }
 
 /// One section's council block, `[<section>.council]`: the keys it states.
@@ -680,6 +681,7 @@ struct GuardianToml {
 struct GuardianSwitchToml {
     enabled: Option<bool>,
     character: Option<String>,
+    allow_at: Option<f64>,
 }
 
 fn default_true() -> bool {
@@ -745,7 +747,7 @@ impl std::fmt::Display for GateConfigError {
         write!(
             f,
             "/config/kernel/{GATE_CONFIG_FILE} {what}: {detail} — every gated shell submission \
-             is refused until it is fixed; `kj config reset {GATE_CONFIG_FILE}` restores the \
+             is refused until it is fixed; `kj config reset '{GATE_CONFIG_FILE}'` restores the \
              shipped default"
         )
     }
@@ -840,10 +842,8 @@ impl GateConfig {
                     Some("labels must be non-empty".to_string())
                 } else if contexts[..i].contains(label) {
                     Some(format!("`{label}` is listed twice"))
-                } else if let Some(spec) = council.specs.iter().find(|s| s.contexts.contains(label)) {
-                    Some(format!("`{label}` is already in spec {} contexts", spec.name))
                 } else {
-                    None
+                    council.specs.iter().find(|s| s.contexts.contains(label)).map(|spec| format!("`{label}` is already in spec {} contexts", spec.name))
                 };
                 if let Some(why) = why {
                     return Err(GateConfigError::Parse(format!("{section} contexts: {why}")));
@@ -896,9 +896,9 @@ impl GateConfig {
         section: &Section,
     ) -> Result<GuardianBlock, GateConfigError> {
         let header = format!("{}.guardian]", section.header().trim_end_matches(']'));
-        if raw.enabled.is_none() && raw.character.is_none() {
+        if raw.enabled.is_none() && raw.character.is_none() && raw.allow_at.is_none() {
             return Err(GateConfigError::Parse(format!(
-                "{header}: specify `enabled` or `character` (or remove the empty section)"
+                "{header}: specify `enabled`, `character`, or `allow_at` (or remove the empty section)"
             )));
         }
         let character = match &raw.character {
@@ -908,12 +908,21 @@ impl GateConfig {
             Some(name) => Some(name.trim().to_string()),
             None => None,
         };
-        if raw.enabled == Some(false) && character.is_some() {
+        let allow_at = match raw.allow_at {
+            None => None,
+            Some(v) if v.is_finite() && v > 0.0 && v <= 1.0 => Some(v),
+            Some(v) => {
+                return Err(GateConfigError::Parse(format!(
+                    "{header} allow_at: {v} must satisfy 0 < allow_at <= 1"
+                )));
+            }
+        };
+        if raw.enabled == Some(false) && (character.is_some() || allow_at.is_some()) {
             return Err(GateConfigError::Parse(format!(
-                "{header}: guardian is enabled = false, so `character` would do nothing; remove it or omit enabled = false"
+                "{header}: guardian is enabled = false, so `character` and `allow_at` would do nothing; remove them or omit enabled = false"
             )));
         }
-        Ok(GuardianBlock { enabled: raw.enabled, character })
+        Ok(GuardianBlock { enabled: raw.enabled, character, allow_at })
     }
 
     fn judge_policy(
@@ -1193,9 +1202,21 @@ impl GateConfig {
     /// The guardian settings for a context `performer` plays. Model judges are
     /// on by default whenever a guardian is bound; a `[<section>.guardian]`
     /// block with `enabled = false` opts out, and a later section's
-    /// `enabled = true` re-enables it.
+    /// `enabled = true` (or `character` / `allow_at`) re-enables it. Any
+    /// per-section `allow_at` layers over `[guardian] allow_at`, narrowest wins.
     pub(crate) fn guardian_for(&self, performer: Option<&GatePerformer>) -> Option<GuardianConfig> {
-        self.guardian_disabled_by(performer).is_none().then_some(self.guardian)
+        if self.guardian_disabled_by(performer).is_some() {
+            return None;
+        }
+        let mut cfg = self.guardian;
+        if let Some(performer) = performer {
+            for section in performer.sections() {
+                if let Some(allow_at) = self.table(&section).and_then(|t| t.guardian.as_ref()).and_then(|b| b.allow_at) {
+                    cfg.allow_at = allow_at;
+                }
+            }
+        }
+        Some(cfg)
     }
 
     /// The narrowest section that opted `performer` out of the guardian
@@ -1207,8 +1228,8 @@ impl GateConfig {
                 if let Some(block) = self.table(&section).and_then(|t| t.guardian.as_ref()) {
                     if let Some(enabled) = block.enabled {
                         disabled_by = if enabled { None } else { Some(section) };
-                    } else if block.character.is_some() {
-                        // Naming a guardian character in a narrower section re-enables it.
+                    } else if block.character.is_some() || block.allow_at.is_some() {
+                        // Configuring a guardian character or threshold in a narrower section re-enables it.
                         disabled_by = None;
                     }
                 }
@@ -3185,7 +3206,7 @@ deny = ["kj context create"]
     fn the_error_text_names_the_file_and_the_remedy() {
         let text = GateConfigError::Parse("x".into()).to_string();
         assert!(
-            text.contains("/config/kernel/gate.toml") && text.contains("kj config reset gate.toml"),
+            text.contains("/config/kernel/gate.toml") && text.contains("kj config reset 'gate.toml'"),
             "{text}"
         );
     }
@@ -3197,7 +3218,7 @@ deny = ["kj context create"]
     fn a_classifier_section_fails_the_load_as_an_unknown_section() {
         let err = GateConfig::parse("[classifier]\nurl = \"http://127.0.0.1:8088\"\n").unwrap_err();
         assert!(matches!(err, GateConfigError::Parse(ref m) if m.contains("classifier")), "{err:?}");
-        assert!(err.to_string().contains("kj config reset gate.toml"), "{err}");
+        assert!(err.to_string().contains("kj config reset 'gate.toml'"), "{err}");
     }
 
     // ── config layers ───────────────────────────────────────────────
@@ -4285,10 +4306,41 @@ enabled = false
         assert_eq!(cfg.guardian_character_for(Some(&strict)), Some(("strict-g".into(), "[character.strict-kohai.guardian]".into())));
         assert!(cfg.guardian_for(Some(&dir("toolie"))).is_none());
 
-        // Validation: empty character, empty table, or enabled = false with character are refused.
+        // Validation: empty character, empty table, or enabled = false with character/allow_at are refused.
         assert!(council_err("[guardian]\ncharacter = \"\"\n").contains("name a guardian character"));
-        assert!(council_err("[rc.kohai.guardian]\n").contains("specify `enabled` or `character`"));
+        assert!(council_err("[rc.kohai.guardian]\n").contains("specify `enabled`, `character`, or `allow_at`"));
         assert!(council_err("[rc.kohai.guardian]\nenabled = false\ncharacter = \"oss-g\"\n").contains("enabled = false"));
+        assert!(council_err("[rc.kohai.guardian]\nenabled = false\nallow_at = 0.7\n").contains("enabled = false"));
+    }
+
+    #[test]
+    fn guardian_allow_at_layers_from_global_to_rc_to_character() {
+        let cfg = config(
+            "[guardian]\nallow_at = 0.85\n\
+             [rc.genba.guardian]\nallow_at = 0.75\n\
+             [character.genba.guardian]\nallow_at = 0.7\n\
+             [rc.toolie.guardian]\nenabled = false\n\
+             [character.special-toolie.guardian]\nallow_at = 0.65\n",
+        );
+        let other = GatePerformer { name: "kohai".into(), rc_dir: Some("kohai".into()), root: false };
+        let genba_rc = GatePerformer { name: "other-genba".into(), rc_dir: Some("genba".into()), root: false };
+        let genba = GatePerformer { name: "genba".into(), rc_dir: Some("genba".into()), root: false };
+        let toolie = GatePerformer { name: "toolie".into(), rc_dir: Some("toolie".into()), root: false };
+        let special_toolie = GatePerformer { name: "special-toolie".into(), rc_dir: Some("toolie".into()), root: false };
+
+        assert_eq!(cfg.guardian_for(Some(&other)).unwrap().allow_at, 0.85);
+        assert_eq!(cfg.guardian_for(Some(&genba_rc)).unwrap().allow_at, 0.75);
+        assert_eq!(cfg.guardian_for(Some(&genba)).unwrap().allow_at, 0.7);
+        assert!(cfg.guardian_for(Some(&toolie)).is_none());
+        assert_eq!(cfg.guardian_for(Some(&special_toolie)).unwrap().allow_at, 0.65);
+
+        for bad in ["0", "-0.1", "1.1", "nan"] {
+            let m = council_err(&format!("[character.genba.guardian]\nallow_at = {bad}\n"));
+            assert!(
+                m.contains("[character.genba.guardian] allow_at") && m.contains("0 < allow_at <= 1"),
+                "{bad}: {m}"
+            );
+        }
     }
 
     #[test]

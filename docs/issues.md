@@ -9,36 +9,51 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 ## Tool loading: what S0, S1, and S1b leave open (2026-12-03)
 
 `docs/tools.md` owns the design; S2 onward are its slices.
-- **`kj context create` and `rotate` read back the binding, not the loads.**
-  `has_usable_loadout` (`kj/mod.rs`) checks only for a non-empty binding, so a
-  create whose `kj tool load` line failed reports success, and every turn then
-  refuses. The read-back should warn when the context is bound to tools and
-  has none loaded (kaibo review).
+- **The loaded read-back evaluates with the caller's principal.**
+  `bound_with_nothing_loaded` and `kj tool list` list bound tools as the
+  caller, while turns list them as the requester, so a `ListTools` hook with
+  `match_principal` could make them disagree.
+- **Loads on a not-yet-running instance pass create and rotate.** They refuse
+  at turn time (naming the instance), by design for externals that start
+  later.
 - **Only kohai loads `done`.** senpai, banto, and person bind no
   `builtin.turn`, so an autonomous turn there still ends on a text reply. If
   turns there should close with `done`, bind and load it in their rc.
-- **`request_dump` log-capture tests retry.** The tracing interest cache races
-  under parallel tests; `capture_log` rebuilds the cache and retries up to 50
-  times. A serialized subscriber would make the tests deterministic.
 - **`session_scenario` silences the kohai `done` lifecycle.** The shipped
   `kohai/done/S10-notify.kai` wakes the senpai when a lane's turn ends, which
   spent banto's scripted mock turns at a racy moment, so the scenario writes
   a no-op over it. The senpai wake is not covered there; a scripted banto
   turn for the wake would restore it.
-- **Stale `coder` names.** Tests that pass still say `coder` in places:
-  `council/gate_e2e.rs` fixtures and `[rc.coder.*]` gate text,
-  `kaijutsu-server/tests/{cli_init,cli_keyring,approval_identity_wire}.rs`,
-  and strings in `kj/rc.rs`, `kj/shadow.rs`, `kj/drift.rs`.
 - **Deploy.** `rc reseed` leaves live rc files that differ from the seed
-  alone, and a context created from a live `S10-binding.kai` without its
-  `kj tool load` lines refuses every turn. Contexts made before this change
-  also refuse until rotated or archived.
+  alone. A context created from a live `S10-binding.kai` without its
+  `kj tool load` lines now warns at create and refuses rotation, but
+  `reseed` itself does not name the differing binding. Contexts made before
+  this change refuse until rotated or archived.
 - **`rc reseed --force` retires a directory characters still run.** On zorak
   the `kohai` and `coder` characters still named rc dir `coder` after the
   rename to `kohai`, and `--force` moved `coder/` aside, so `kj context
   create kohai` refused until `kj character set kohai --rc kohai`. The rename
   left no `rc_dir_renamed` migration as `director`→`banto` did; reseed could
   refuse or name the characters before moving a directory they run.
+
+- **A live root in a worker seat cannot `kj context create`.** The dispatch
+  gate's live-root arm covers Archive and Rotate, not Create
+  (`kj/context.rs` `dispatch_context`), so the exemption in `context_create`
+  is reachable only from a senpai seat or `kj session attach`. Drive scope
+  has no live-root arm either.
+- **`kj session attach`'s committed-context fallback can bind a foreign
+  context** when a create is refused before its insert and another writer
+  took the label in between (`kj/session.rs`); the attach lock does not
+  serialize `kj context create` (kaibo review).
+- **Characters left on rc dir `coder`: migrate or not? (needs Amy).**
+  `RC_DIR_RENAMES` (`kernel_db/migrate_rc_dir.rs`) still maps
+  `default`→`coder`, a directory that no longer ships, and nothing moves a
+  character off `coder`. A `coder`→`kohai` migration at database open was
+  tried and dropped: `contrib/agent-dev/bootstrap.sh` creates
+  `$project-coder --rc coder` on purpose with its own overlay and
+  `[rc.coder]` gate layer, which a rename would silently break, and it would
+  run before the reseed guard could see the character. A host's `[rc.coder]`
+  gate sections apply to nobody once contexts run `kohai` (only a warning).
 
 ## kaijutsu-mcp stdio bridge: what deleting service mode leaves open (2026-11-27)
 - `tests/mrtr_tasks.rs` `on_cancelled_cancels_matching_inflight_token` seeds
@@ -64,14 +79,9 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   Advertise it again when a responder routes the request to a person or the
   ledger (`handle_elicitation` in `mcp/servers/external.rs` stays for
   in-task requests).
-- A legacy `resources/subscribe` subscription is not tracked, so it is not
-  re-established after a reconnect; only `subscriptions/listen` streams are.
-- `shutdown`'s bounded `service.cancel()` has no test; a test server that
-  never finishes its close would pin it.
-- The broker's per-context subscription teardown on unbind
-  (`mcp/broker.rs`) awaits `server.unsubscribe` sequentially and unbounded;
-  give it the concurrent, bounded teardown `teardown_subscriptions_for_instance`
-  uses.
+- External MCP servers never reconnect: a `Down` server stays down
+  (`mcp/servers/external.rs`, `mark_down`). A `subscriptions/listen` stream
+  re-opens only on the same live peer; a reconnect must re-open them all.
 - `subscribe` racing `shutdown` (the `closed` flag) has no deterministic
   test; only a multi-thread interleave between `open_listen` returning and
   the insert exposes it.
@@ -80,21 +90,19 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 
 From reviews of the board slices (`docs/board.md`):
 
-- A topic and its first post are still two writes. A slug race (concurrent posts colliding on `idx_board_topics_slug`) cleans up its orphan `DocKind::Topic` document, but the loser errors; a failed `open_board_post_ask` after `create_document_with_held_block` can still leave the orphan (`kj/board.rs`). Atomic creation needs a `BlockStore` entry point built on `accept_locked_recorded`. The held path opens the ask after the block is held. A denied topic's only post keeps its slug.
-- `board_search_semantic` does not filter hits through
-  `topic_has_visible_posts`; the index drops an emptied topic, so this is a
-  second guard.
-- Split `kj/board.rs` (about 3k lines) into read, write, moderation, and
-  settle modules beside `board/policy.rs`.
+- A topic and its first post are still two writes. A slug race (concurrent posts colliding on `idx_board_topics_slug`) cleans up its orphan `DocKind::Topic` document, but the loser errors; a failed `open_board_post_ask` after `create_document_with_held_block` can still leave the orphan (`kj/board/write.rs`, `kj/board/settle.rs`). Atomic creation needs a `BlockStore` entry point built on `accept_locked_recorded`. The held path opens the ask after the block is held. A denied topic's only post keeps its slug.
 - **Slice 4 (`kj handoff` migration).** Intentionally deferred until `kj board` has live mileage: route `<char>/handoff` through boards, update `S16-handoff.kai`, move continuation close to `kj context signoff`, migrate `handoff_ctx` rows, and delete `kj/handoff.rs`.
 - **Plain `kj context archive <senpai>` archives the context board** when no other live context holds `board_id`, even if live kohai still address it via `.senpai` (rotation is safe because the successor receives `board_id` first).
-- **`kj board read --include-hidden` and `kj ledger list` previews** show pending held posts to non-moderators (`kj/board.rs`); gate `--include-hidden` or split `--include-held` for moderators/authors if stricter visibility is wanted.
+- **`kj board read --include-hidden` and `kj ledger list` previews** show pending held posts to non-moderators (`kj/board/read.rs`); gate `--include-hidden` or split `--include-held` for moderators/authors if stricter visibility is wanted.
 - **Neo Boards guide.** The app can jump to Chomosuke’s recent notes and return to the post the player was reading. A guide that points to another board needs a way to name the source topic and post in its note. Heroic could then lead a player from a selected performer to the relevant handoff or observation. An “enhance” action would need the same source reference.
 
 ## Rotation and the deferred signoff
 
 A rotation asked for inside a context's own running turn now defers its archive to that turn's end: the turn takes one more inference with only `done` offered, then the `archive` lifecycle runs and one transaction archives the predecessor and moves its label, ring seat, and handoff pointer (`docs/contexts.md`, "Rotation, handoffs, and archive"). A cold review of that change raised nine findings; its three blockers are fixed. Open:
 
+- **The unsettled-rotation abandon can skip** (kaibo, 2026-12-06). `abandon_unsettled_rotation` (`kj/rotate.rs`) returns when the context's rotation slot is busy or the recorded successor differs (two orphan rows; `pending_rotation_successor` returns the oldest), and the channel message is gone: the successor stays live and unlabeled, with no notice, until the next rotation or start. It also runs its SQLite and block writes on a tokio worker while holding the slot, so a concurrent `kj context rotate` refuses meanwhile.
+- **Only `kj wait` counts a settling rotation as in flight.** The ACP quiet poll, `kj drive --if-idle`, and `kj context info` read `turn_in_flight` alone; and a `Reserved` rotation on the immediate path (create and archive lifecycles running) reads as idle to `kj wait` too.
+- **`take_rotation` writes `Settling` before it matches** (`runtime/turn_state.rs`), so a `Reserved` or `Settling` arm would leave a `Settling` entry no guard clears. Unreachable today: only `Pending` carries an owner.
 - A crash between `--migrate`/`--compact` copying the successor document and
   the row transaction leaves an orphan Conversation document. The error paths
   delete it, but no boot sweep covers the crash window; row-first needs
@@ -107,64 +115,50 @@ A rotation asked for inside a context's own running turn now defers its archive 
   transport variables (`beat.rs` `fire_lifecycle`).
 - The deferred settlement path's re-attach (`settle_rotation_steps` with
   `detached = true`) has no beat-wired test.
-- A deferred rotation has no recovery pass. A turn that ends without settling it (`TurnLease::drop`), or a kernel restart between the rotate result and the turn's end, leaves the successor live or unlabeled and the predecessor live and off its tracks until that context's next `kj context rotate`. The kernel logs this when a lease ends holding a rotation it never settled. Give the lease a kernel-owned abandon channel.
 - **A prompt that lands during the signoff call rides it.** The kernel instruction that asks for the signoff delivers with any pending input, so a person's submit becomes part of the farewell and its wake is spent. Only a rotation with `--migrate` carries a conversation forward, so that prompt is not answered by the successor. Decide whether the signoff should deliver no input, leaving the submit to fail loudly instead.
 - **A rotation aimed at another context still archives mid-turn.** A senpai rotating a busy kohai, or a person rotating another context, keeps the immediate path: the target's turn sees an archived context and its next tool call is refused. Deferring those rotations would put the signoff call in a turn whose caller is not the rotation's caller.
 - **Who asked is read from the context lock, not the call's origin.** A shell in the rotating context that is not the turn's own tool call (a person attached to the same context) also asks the running turn for a signoff. `CallContext.tool_call` is `Some` only for a model tool call, and `ShellIdentity` and `KjBuiltin` discard it; threading it through would make the origin exact.
 - **The `done` verb and the archive lifecycle can overlap.** The `done` verb is queued while the predecessor is still live and the archive lifecycle then runs inline, so the worker pool may run both scripts for the same context at once. Ordering within each is unchanged.
 - **The signoff's `done` answers from the registered `builtin.turn` server directly,** not through the broker, so a loadout that omits the instance cannot refuse it and a colliding `done` cannot intercept it. Broker hooks do not run for that call.
 - **A deferral can arrive at a turn that is already stopping**, or after the signoff decision but before ingress closes, so the settlement archives with no signoff call even though the command reported one would happen (`src/runtime/turn_state.rs`, `src/runtime/llm_stream.rs`).
-- **Completion is published before the settlement.** The turn drops its liveness lease and publishes completion before the archive lifecycle and the commit, so `kj wait` can return while the predecessor still owns the label, or before a settlement failure is known (`src/runtime/llm_stream.rs`).
-- **A rename or retag during the signoff can disagree with the commit.** The live router keeps the label captured when the rotation began while the transaction transfers the predecessor's current label (`src/kj/context.rs`).
-- **The held-call test does not assert the whole transfer.** It checks the label but not the handoff pointer or the live seat while the signoff call is held, and `ROTATED_HANDOFF` is a flag rather than evidence of the pointer (`src/rc/tests.rs`).
-
-## Client feeds: what the recovery pass leaves open (2026-11-27)
-- `FlowBusStatusReceiver` (`rpc.rs`) rescans every context after an
-  overflow. On a large store the rescan can overflow the subscriber again
-  and repeat. Page the rescan, or coalesce the contexts to refresh before
-  sending them.
 
 ## Tui: what is left open
 
-- A `BufferOverflow` while a rehydrate is in flight clears the mirror's
-  buffer, and the running round's snapshot may predate the dropped
-  deliveries. Re-run the rehydrate when the round lands (`run/feeds.rs`
-  `apply_delivery`, `land_rehydrate`).
-- The stage's `bpm_from_period` falls back to 120 when `period_us == 0`, and
-  `track_row_from` falls back to 0; both hard-code `BEATS_PER_BAR` instead of
-  `TrackInfo.beats_per_phrase`. Use one helper, show `--`, and leave the tempo
-  keys inert.
-- `ensure_svg` does not cache a failed rasterization, so a bad SVG re-parses
-  every frame.
-- A hydrate failure for the stage's score context is only logged.
+- The server's `FlowBusStatusReceiver` resubscribe loop is uncapped, though
+  unreachable in practice (`rpc.rs`; kaibo). The tui's own rehydrate reruns
+  are capped at three in a row (`run/feeds.rs`).
+- **`land_rehydrate` serves two paths.** The reconnect path and the
+  rejected-delivery path share it, so a mirror that rejects one delivery with
+  no connection loss still posts "reconnected; ... turn liveness reset" and
+  `forget_turn_liveness` clears every context's running flag.
+- **A hot context whose hydrate always fails** is retried on every 5 s refresh
+  forever, re-posting "cannot watch X".
+- **`Feeds::stop` does not remove the id from `hydrating`**, so a context
+  released mid-round cannot be re-hydrated until that answer lands (self-heals
+  within 5 s).
+- **`StageModel::hydrate_error` is one slot**; a second failure overwrites the
+  first.
+- The stage and picker hard-code `BEATS_PER_BAR` (4) for bar.beat.
+  `TrackInfo.beats_per_phrase` is phrase length, not beats per bar, so it
+  cannot stand in; a real beats-per-bar needs the kernel to report it.
 - Lane L6 items not taken today: F6.9, F6.10, F6.13, F6.15, and blank-line
   drift in `run/terminal.rs` and `signals.rs`.
 - **The picker failure is unexplained.** After Enter on the picker row, `switch_seat` never reached the kernel.
 - **A draft that survives a shell submit is hidden from its submitter.**
-
-## Overdue splits and duplicate dependencies (2026-11-27)
-- `kj/context.rs` is about 11k lines; the rotation machinery
-  (`context_rotate`, `RotationAttempt`, `settle_rotation_steps`,
-  `abandon_rotation`, detach/attach helpers) belongs in `kj/rotate.rs`.
-- `runtime/llm_stream.rs` is about 11k lines; split the write-point,
-  instruction, and lifetime pieces from the stream loop.
 - The kernel carries OpenTelemetry 0.31 (`kaish-opentelemetry`, for kaish
   0.19's context bridge) beside the workspace's 0.33. Drop the second copy
   when kaish moves to 0.33.
 
 ## Context HUD and streaming: what the review pass leaves open (2026-11-27)
-- listContexts runs `last_turn_was_refused`, `performer_of`, `hud_gate_info`,
-  and a ledger query per context under the KernelDb mutex
-  (`hud.rs` `build_context_huds`). Batch `held_refusal` like
-  `control_counts` (one grouped query) and compute streaks only for contexts
-  with a council judge. Measure with several hundred contexts.
-- `KernelHudStore.by_context` is never pruned. Add `KernelHudStore::forget`
-  and call it from the kernel-side archive step (`kernel_db/context_ring.rs`
-  `archive_context`, `archive_with_shadows`); decay `last_vibe`, `last_tps`,
-  and `last_entropy` too.
-- `advance_past_non_history_blocks` clones every block snapshot at each
-  Thinking, Text, and Tool start (`llm_stream.rs`). It needs a borrowing
-  `BlockStore` accessor such as `with_blocks_after(anchor, f)`.
+- listContexts still resolves each context's gate judge one at a time
+  (`hud.rs` `build_context_huds`: `performer_of`, then `gate_judge` through
+  `resolve_guardian_with_config`, several queries each). Measured at about
+  160us per context in a debug build (49ms for 300); batching `held_refusal`
+  did not move it. Fixing it means batching guardian resolution itself.
+  Probe: `hud_assembly_time_for_300_contexts` (ignored).
+- `KernelHudStore` keeps `last_vibe`, `last_tps`, and `last_entropy` for a
+  live context until it archives; decay them if they should not outlast a
+  quiet context.
 
 ## Approval UX and `gate.toml` ergonomics (2026-11-24)
 
@@ -204,10 +198,7 @@ Layout, rendering, and client-boundary follow-ups.
   layout policy.
 - **Pending ask receipt status.** The desktop's open `shell` ask `01a20b2c` had a receipt displayed as `Error` after app restart, while the ask remained pending. Audit the durable status and server repair path; `runtime/command.rs` already tests replacement of a `Waiting` placeholder. The app must use the live ledger association for waiting presentation. Today five client sites join the ask ledger to override the block status with `Waiting`: `view/surface/chrome.rs:380`, `view/surface/content.rs:380`, `ui/dock.rs:3070`, `input/systems.rs:290`, and `view/neo/mod.rs:165`. Once the kernel carries a durable waiting status, delete `waiting_on_asks`, `pending_tool_ask`, and the five joins. `sync_block_chrome` also rebuilds the map every frame with no `ledger.is_changed()` gate.
 - **The kernel should stamp artifact provenance** (`crates/kaijutsu-app/src/view/neo/model.rs:109-130`). The Workbench-to-History link still finds the creating call by parsing kaish source with `kaish_kernel::parser::parse` and matching creator tool names in `creator_type` (`diff_block`, `svg_block`, `abc_block`, `img_block*`), and it reparses each shell row on every Records rebuild. Stamp the creating call on the artifact block, as command diffs already do through `parent_id`, read that, then delete `created_artifact`, `creator_type`, and the app's `kaish-kernel` dependency (`crates/kaijutsu-app/Cargo.toml:38`). This is the only app use of `kaish_kernel`.
-- **Dead heroic candidate bars and constellation.** Nothing writes `HeroicPerformer.candidates` or `recent_picks` (`view/heroic/live.rs:506-507` set them empty), yet `view/heroic/text.rs:351-439` spawns four hidden bars and materials per performer and `view/heroic/selection.rs:413-457` formats a candidates block. `state.constellation` is rebuilt every frame (`live.rs:529-548`) and no visual system reads it (`environment.rs:245` always sets `is_constellation: false`). Delete both with `CandidateChoice`, `ConstellationStar`, `recent_picks`, and the `allow(dead_code)` markers in `view/heroic/state.rs:12-18,74,96`; add them back when a producer exists.
-- **The round ring draws placeholder data** (`view/heroic/road.rs:348-366`, `state.rs:121-122,143-144`). Nothing writes `round_beats` or `round_shares` outside `HeroicState::default()`, so every 64 beats a ring in the `"default"` color approaches the viewer. Gate it until the kernel carries a round clock and credit.
 - **Heroic still rebuilds per frame what the review named.** The mesh and material writes now skip assets whose values are unchanged, but `sync_heroic_state` (`view/heroic/live.rs:331-515`) still clones every performer's state each frame, the road, notes, and glider meshes are still built on the CPU each frame before the comparison, and the sun, fire, and hill materials (`environment.rs:325-400`) are still written each frame. Derive the roster on `is_changed()` and key the glass mesh on layout, selection, and camera distance.
-- **The app depends on the whole `kaijutsu-kernel` crate for one string** (`crates/kaijutsu-app/Cargo.toml:25`). It uses `kaijutsu_kernel::editor::NO_SUCH_SESSION` at `view/editor/mod.rs:204` and in a test at `:600`, matched with `err.contains(..)` on a wire error string, plus a doc comment at `view/render_store.rs:6`. Move it to a typed error code in `kaijutsu-types`, then drop the dependency (rmcp, kaish, sqlite, and the provider stack leave the GUI build).
 
 ## Heroic view follow-ups
 
@@ -216,7 +207,7 @@ Layout, rendering, and client-boundary follow-ups.
 - Work records identify the performer by principal. When two contexts on a track share a performer, Heroic shows both lanes and leaves their work unassigned. Context-level attribution needs the originating context on the record.
 - Audio spectrum hills currently derive 16-band energy from beat crossings and `RenderCue` onsets rather than FFT of mixed audio frames.
 - Heroic demo/test scenarios should be driven via a kernel/fixture script that creates and plays real tracks over RPC rather than a client-side fake driver (`view/heroic/fake.rs` removed).
-- Council `/decide` turns currently emit only the final chosen ABC text block without persisting per-slot pooled option probability distributions on the block or `WorkStatus`, so live 3D candidate probability bars (`HeroicPerformer.candidates`) remain unpopulated until decision weights cross the wire.
+- Council `/decide` turns currently emit only the final chosen ABC text block without persisting per-slot pooled option probability distributions on the block or `WorkStatus`, so Heroic has no candidate probability bars; the unwritten `HeroicPerformer.candidates` scaffold was deleted (2026-12-06) and comes back with a producer once decision weights cross the wire.
 
 ## Shell output a model reads: what the preview-limit change leaves open (2026-11-19)
 
@@ -234,8 +225,6 @@ Layout, rendering, and client-boundary follow-ups.
 - **Simultaneous misses both call the model.** Two requests for one key that both miss the index each pay for a description. The second one is linked and not indexed, so its shadow holds a rendition the key does not name.
 - **A failed commit stops the shadow's document.** A rendition whose link or index row cannot be written fails the request and leaves no block, and the shadow's document refuses writes until the kernel restarts (the rule of `BlockStore::append_block_recorded`).
 - **A reused copy names no original.** The copy has its own link to its source block and no row that names the rendition it was copied from. The index keeps naming the original rendition after its shadow is archived; it still serves, since archive keeps blocks. If the indexed rendition block itself is deleted (`BlockStore::delete_block` / document deletion), `rendition_text` fails rather than recomputing because `shadow_renditions`/`rendition_index` are not pruned on block deletion.
-- **Shadows assume the store's default workspace.** `create_document` writes the store's `default_workspace_id` while `shadow_row` copies `seat.workspace_id`, so creating a shadow for a context moved to a non-default workspace triggers `DocumentDiverged` (`shadow_row` in `council/shadow.rs`).
-- **Static-allowed gate calls still prime the judge.** `council::shadow::record_call` spawns `spawn_prime` before `council::gate` consults the static rules, so calls allowed without judging still send a `POST /council/v2/contexts` prime.
 - **Presets and spans have no writer.** `preset` in `rendition_index` is empty, and `span_start` and `span_end` are NULL.
 - **`kj shadow describe` reads `image/*` only;** Claude and the OpenAI-compatible providers send images only (`video` and `audio` slot routing works on turns for Gemini and council backends). Media-role slots also enforce `requires_slot_output_limit` when copying onto every newly created context (`kernel_db/context_characters.rs`, `requires_slot_output_limit`), even text-only turns that never invoke `kj shadow describe`.
 - **The turn path guards one kind.** `chat_turn_refusal` refuses a description shadow's chat turn; a judge shadow still relies on its slot having no `max_tokens`.
@@ -257,8 +246,6 @@ From kaibo (deepseek) on `kaijutsu-council`:
 
 - **Object reads are whole.** `get_object` sends no `Range` and buffers the whole object, while `object_bytes` on the nagaya is 8 GiB. Media for omni turns is small; a large object needs ranged or streamed reads.
 - **A HEAD 404 has no body.** `has_object` cannot tell a server without the objects route from an absent object; its caller checks the identity's `objects` capability first.
-- **`send` panics on a capitalized header name.** It uses `HeaderName::from_static`; callers pass lowercase names today.
-- **`refuses_thinking` misses `context.thinking`.** It matches `thinking` and `contexts[i].thinking`; a generation names its one context `context`. Unverified which name the nagaya sends.
 - **Media blocks: producers still make images only.** `ContentType::Media` holds a CAS hash of an image, audio, or video object, and the turn path takes its real type from the CAS record (`resolve_media_blocks_from_cas`). The attach paths validate image bytes by magic number; no producer sniffs audio or video bytes. `kj block create --content-type audio/*|video/*` takes a hash whose CAS record has that type, and is the only way an audio block reaches a model today. A derived sibling of an `audio/*` timeline cell (including `audio/midi`) is a `Media` block, but it is stamped ephemeral, so hydration never shows it to a model.
 - **No byte limit on audio or video blocks.** The 5 MiB cap lives only in the image attach path (`MAX_ATTACHED_IMAGE_BYTES`, `mcp/servers/block.rs`); `kj block create --content-type video/mp4` checks the CAS record and no size, and the resolver encodes the whole object.
 - **Audio and video bytes sit base64 in memory per turn.** The resolver fills `data_base64` for every media block, and `MediaBase64Cache` is bounded by entry count, not bytes, so a few long clips can hold far more than a few screenshots.
@@ -330,7 +317,10 @@ The footer line grows leftward over the badge cluster when a request is pending 
 
 Folds and the reader's block landed in both clients (`docs/input.md`). Left from the survey:
 - **`render.rs`, `app.rs` and `present.rs` have smaller splits.**
-- **Four tui tests read the `run` module's source as text.**
+- **Four tui tests read the `run` module's source as text.** They are
+  structural lints (every switch goes through `switch_seat`; the loop never
+  awaits the kernel; key paths record overlay work). Asserting behavior
+  needs `event_loop` driven against a stub kernel, which does not exist yet.
 - **Logic both clients carry.** Ask-to-tool join, short age/count formatting, picker head/tail lines.
 - **Two layouts of tool output** (`compute_output_layout` vs `layout_output`).
 - **`Ctrl+O` in the tui's draft is the fold toggle.**
@@ -403,7 +393,7 @@ An Aperture gateway (e.g. `http://gateway.example.ts.net`) authenticates by Tail
 
 `Invocation` (`invocation.rs`) is copied whole at the broker, `kj`, and shell hand-offs. Open, from kaibo's review:
 
-- **Projections that drop fields.** `ShellIdentity` (built at `kj/context.rs` `check_cwd`, `kj/fork.rs`, `rc/mod.rs`, `mcp/broker.rs` hook bodies, `mcp/servers/shell.rs`) keeps no `tool_call` or `trace`; turn and rc depth cross by `shell_vars`. `PendingRotation` (`runtime/turn_state.rs`) drops turn and trace. Approval resume (`runtime/approval_resume.rs`) rebuilds a `CallContext` from the ask row, which has no trace column, so an approved command's MCP calls carry no `traceparent`. `EditorOpener` is built from invocation fields twice (`kj/vi.rs`, `kj/board.rs`).
+- **Projections that drop fields.** `ShellIdentity` (built at `kj/context.rs` `check_cwd`, `kj/fork.rs`, `rc/mod.rs`, `mcp/broker.rs` hook bodies, `mcp/servers/shell.rs`) keeps no `tool_call` or `trace`; turn and rc depth cross by `shell_vars`. `PendingRotation` (`runtime/turn_state.rs`) drops turn and trace. Approval resume (`runtime/approval_resume.rs`) rebuilds a `CallContext` from the ask row, which has no trace column, so an approved command's MCP calls carry no `traceparent`. `EditorOpener` is built from invocation fields twice (`kj/vi.rs`, `kj/board/write.rs`).
 - **The editor's `:r !kj`** (`runtime/editor_read.rs`) seeds no `shell_vars`, so a read inside a turn carries no turn.
 - **A missing context erased to empty bytes.** `kj/gate.rs` `caller_context_bytes` and `kj/gate_policy.rs` `rule_match` turn `None` into `[]` rather than branching. Guarded today by `run_gate` refusing a call made for no context before any row is written (`kj cc send` from an unjoined shell reaches it).
 - **The resource flush bypasses `Broker::read_resource`.** `mcp/broker.rs` re-reads with `server.read_resource(uri, &CallContext::system())`; a resource server that calls `require_context()` would turn every flush into a logged failure.
@@ -452,26 +442,23 @@ Six `cyber_policy` refusals landed on one `gpt-6.2-sol` senpai context in a day 
 - **Tool delivery.** The catalog says `use_responses_lite` and `tool_mode: code_mode_only` with a freeform `apply_patch`; we send a classic `tools` array of our own function tools. Lite delivery (tools as a developer item) is a contained change in `llm/openai/responses/build.rs`; `code_mode_only` is not. Read Codex's lite format before building, and do not try it on the live account without a reason. The catalog's freeform `apply_patch` tool shape is likewise unused.
 - **A refusal logs the request's shape (`llm.refusal`) and the server's metadata is logged (`llm.server_metadata`).** Shape and sizes only, never text. Read them with `journalctl --user -u kaijutsu | grep -E 'llm.refusal|llm.server_metadata'` after the next refusal. Compare the refused request with the turns before it.
 - **Server signals still not acted on.** Codex reads `openai_verification_recommendation` (`trusted_access_for_cyber`) and `openai_chatgpt_moderation_metadata` from `response.metadata`, the `OpenAI-Model` reroute header, and the safety-buffering headers. We log the metadata only.
-- **A refusal should raise an ask.** A refused turn now stops: its error block leaves the model's history, the notice tells the model to carry on from the last result, and the continuation closes to automatic resume until a new drive or prompt. That stop should also be a decision a person sees: a ledger ask (`Origin::Refusal`, like `Origin::Drift` an ask that never executes source) whose approval opens a new epoch and resumes the context, and whose denial leaves it stopped. Its text names the provider's decision and says that sending again may be refused again, and that `kj context rotate` continues from a handoff. Needs the origin in `approval-ledger`, the reviewer routing for the refused context, `kj ledger` rendering, and the approval worker's resume.
-- **The senpai's tool surface** includes `admin`, `config-write`, `house`, `system`, `builtin.bindings`, and the ledger verbs, which Codex's agent never has. Moving context operations to a banto supervisor would shrink it. A seat that holds `drive` without `operator` reaches only itself and its senpai (`kj drive`), so a senpai without `operator` could not drive its own kohai until that rule also covers the contexts that answer to it.
+- **The senpai's tool surface** includes `admin`, `config-write`, `house`, `system`, `builtin.bindings`, and the ledger verbs, which Codex's agent never has. Moving context operations to a banto supervisor would shrink it. A seat that holds `drive` with `senpai` but without `operator` reaches itself, its senpai, and its direct kohai (`kj drive`, `kj interrupt`).
 
-## Stale banto prompt tests (2026-11-30)
-
-`3ae20cdf` rewrote banto's rc prompt; three `kj::context` tests still assert the old text and fail on `main`: `banto_stance_names_its_senpai_from_the_kernel_fact` (expects "In this context we are banto, the operator…"), `context_create_as_preserves_character_names_in_rc_and_handoff_advice`, and `context_create_as_records_performer_and_loads_director_handoff`. Decide whether the stance line was meant to go, then update the prompt or the tests.
+- **A senpai's `kj context rotate` of a direct kohai that is not a `kohai` character** re-runs that character's create lifecycle: another path around the create rule (`senpai_allowed` admits rotate).
+- **The RPC `interruptContext` is unscoped.** It serves a person's client, which is probably intended.
 
 ## Guardian evidence: what the first capture leaves open (2026-11-30)
 
 Each model-judge judgment keeps its system text, prompt, and reply in the CAS under a `council_evidence` row (`docs/approval-identity.md`, "Record"). From kaibo (deepseek) on the capture:
 
 - **The corpus has few labels.** A guardian allow auto-decides its ask (`decided_by` NULL, `kj/gate.rs` ask path), so no person ever answers an allow, and false allows cannot be measured from people's answers. In the default `Bumper` mode a deny is a bump recorded with no ask, so only escalated, reported, and missed judgments carry a label. A replay must also skip auto-decided asks and `prompt_cancelled`, and read `council_assessments`/`council_pooled` rather than `outcome`, which is the gate's action. People's labels are not blind: the ask shows the judge's rationale.
-- **The decisions judge records part of its request.** The `vibe` question is added after `keep_evidence` and its answer is never kept; `policy_digest` does not cover it. `Client::decide` parses the body itself, so a reply that does not parse, or has no verdict, is lost. The served model (`DecisionResponse.model`) is not recorded.
 - **Request settings are not recorded.** `max_tokens`, temperature, top_p, effort, thinking settings, and the reply's stop reason are on no row, so a replay cannot repeat the request exactly.
-- **The stored system is composed.** It is the policy plus `ANSWER_FORMAT` (or the verdict mapping); replay under a new policy has to strip the suffix. Store the policy as its own object.
-- **Evidence blobs are unprotected.** `kj cas get` and `ls` need no capability, so any context can read another context's judged transcript; `kj cas rm` does not check `council_evidence`. Nothing collects unreferenced blobs, and a judgment that is never recorded (a bump dropped because the rules changed, `kj/gate.rs`) leaves its blobs behind.
+- **The stored system is composed.** The guardian's is the policy plus `ANSWER_FORMAT`; replay under a new policy has to strip the suffix. The decisions judge's is JSON keyed by question id (`application/json`), which replay ignores, rebuilding the questions from the current policy. Store the policy as its own object.
+- **Evidence blobs are readable and uncollected.** `kj cas get` and `ls` need no capability, so any context can read another context's judged transcript. Nothing collects unreferenced blobs, and a judgment that is never recorded (a bump dropped because the rules changed, `kj/gate.rs`) leaves its blobs behind. (`kj cas rm` refuses an object a `council_evidence` row names.)
 - **Secrets now persist.** The prompt holds the transcript tail and tool output with no redaction (see "No secret redaction" below), and it is now kept, not only sent.
 - **Size.** Each prompt carries the whole `AGENTS.md`; keeping the house rules as their own object would store them once.
 - **`insert_within` writes evidence only for the shell decision.** A program decision gets none, which is harmless while model judges make no program decisions.
-- **Untested:** evidence on the unlinked bump path, on reports, with `vibe.json` present, and when the CAS store fails.
+- **Untested:** evidence on the unlinked bump path, on reports, with a custom `vibe.json`, and when the CAS store fails.
 
 ## The guardian: what the first pass leaves open (2026-11-18)
 
@@ -507,7 +494,6 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
 
 - **Every read asks.** `[rc.coder.council] enabled = false` and the global allow list has only `rg` and `wc`, so each `grep`, `ls`, `help`, `glob`, and `git status` waits on the reviewer. For a GPT seat in an auto mode, this is the load a council or an OpenAI-style reviewer would carry (see the auto-review notes under the ChatGPT plan backend).
 - **`source FILE` is approved blind.** The ask shows the path, not the file, and the file can change between approval and execution. The reviewer had to read it from outside the kernel.
-- **The shell guard's parse-error advice does not name kaish's parse check.** kaish ships `kaish-validate script.kai` (and `-e 'code'`), which checks a script without running it; the writable shell tool's description now says so. The guard's blocked-command text (`rc/lib/hooks/shell-guard.kai`) still tells the model to run the file with `bash FILE`, which cannot validate kaish syntax, and `contrib/kai-parse-check.sh` wants a standalone `kaish` binary. Sol wrapped each script in `if false; then … fi` and sourced it instead. Point the guard's advice and the rc docs at `kaish-validate`.
 - **No effect metadata for kaish builtins.** kj verbs declare Read and the gate allows them; kaish tools declare nothing, so a read-only allow list is kept by hand (`[rc.sol]` in spaceghost's gate.toml). Proposal: an effect declaration on kaish's tool trait (Read, Write, Exec, Network), reported per command by `plan --json`, so the gate allows statements made only of Read builtins. A kaish change, under its compatibility promises.
 - **`${var#prefix}` fails indirectly.** The gate reported that it could not restore an invalid environment name rather than naming the unsupported expansion.
 - **No git identity in the container.** HOME is a tmpfs, so git has no `user.name`; Sol supplied its own identity per command and the reviewer denied it. Container env does not help: kaish clears the environment for host commands. It does pass `HOME`, so spaceghost's quadlet now mounts an identity-only gitconfig (`~/kj-dev/kaijutsu/gitconfig`, `[user]` and `[init]`) read-only at `~/.gitconfig`. Next: the writable kaish-extras `git` (`commit` feature, `WritableGitConfig::with_identity`) with the author from the lineage root's sheet and the committer from the performer.
@@ -544,11 +530,7 @@ Sol (gpt-6.2-sol on `gpt-plan`, coder rc) wrote its own rc directory (`sol-chara
 ## Server-side tools & Alibaba backend (2026-11-06)
 
 - **Hosted tools.** Provider-run tools (Alibaba web search, Anthropic server tool use) are in progress: `docs/hosted-tools.md`.
-- **Hosted-tool review leftovers (kaibo, 2026-12-02).** (a) A hosted result whose call is in an earlier message fails the live turn but is dropped with a warning by hydration (`runtime/llm_stream.rs` hosted result arm vs `llm/hydrate.rs`); unreachable today, align them. (b) `lower_messages` rewrites only assistant messages, so a hosted block elsewhere reaches a builder that panics (`openai/build.rs`, `council/build.rs`); refuse instead. (c) A turn that ends still paused leaves its open hosted call `Running`, and `fail_running_blocks` marks it `Error` though the provider ran it.
-- **`main` e6862b85 broke about 165 kernel tests.** It retired `assets/defaults/rc/coder/` while the `kj` test seed still creates a `coder`, and changed prose the runtime tests assert on (`a_refusal_shows_people…`, `a_note_accepted_by_a_failing_turn…`). Found from the hosted-tools rebase; not fixed there.
-- **The Gemini decoder drops a trailing signature.** After text, Gemini ends a reply with an empty text part carrying a `thoughtSignature`; `gemini/stream.rs` keeps it only while a thinking block is open, so a text reply's signature never goes back. Gemini calls returning it recommended, not required (a hosted-search replay was accepted without it, 2026-12-02).
-- **A context's hosted tools are not shown.** `kj character show` lists a character's; nothing lists the copy in a context's `model` slot (`context_slot_hosted_tools`). `kj context info` is the natural home.
-- **Five kernel tests fail on main 218f0f5a.** `migrate_slot_roles::a_character_s_type_slot_becomes_its_model_and_the_rest_are_reported`, `kj::context::banto_stance_names_its_senpai_from_the_kernel_fact`, `context_create_as_preserves_character_names_in_rc_and_handoff_advice`, `context_create_as_records_performer_and_loads_director_handoff`, and `house_verb_tests::help_fits_the_model_preview_for_every_seat` (house `kj help` is 4173 bytes, over 4096). Found 2026-12-02 from the hosted-tools worktree; uncommitted work on main touched the same files.
+- **Gemini's trailing text signature is fixture-verified only.** The empty signed part that ends a text reply is kept as an empty signed block after the text and replayed as an empty, non-thought text part with the signature (`gemini/stream.rs`, `gemini/build.rs`). No live replay has confirmed Gemini accepts that shape or that it matters.
 - **Alibaba backend.** Cache write details and Token Plan credit billing need live validation against captured responses.
 
 ## Type melt M2–M8 remaining items (2026-11-05)
@@ -687,7 +669,9 @@ Feedback retains its original source anchor when available and retries missing a
 - **4.7b Hydration Splitting:** Notification, Resource, Task, Error, and Drift blocks inside open model batches flush during hydration.
 - **2.2 File Caching:** Clean cached files keep serving after delete or rename; `MountBackend` never invalidates caches.
 - **5.3c Block Copying:** `cherry_pick_block` drops metadata; correct copying requires dedicated block-store minting APIs.
-- **3.1 Council Synchronization:** Council shadow's `CREATE` lock drops before `run_create_lifecycle`, priming shadows twice per call.
+- **3.1 Council Synchronization:** Council shadow's `CREATE` lock drops before `run_create_lifecycle`, so a second concurrent call can find the shadow and judge it before its stance is written, recording a miss (`council/shadow.rs`). The double prime is gone.
+- **Shadow priming spends the judge's window.** The prime now runs inside the judge read's 30 s deadline, so a cold judge server's slow create can time the ask out. An eager prime started from `consult` once a council will judge would restore the head start.
+- **A fork of a shadow lands its document in the default workspace.** `publish_fork` writes the document row with the store's default workspace (`block_store.rs`), and `kj workspace bind` moves only the context row, not its document or its shadows' documents.
 - **6.3 MIDI Cues:** CAS-backed ABC cues do not play because `dispatch_midi_cue` has no prefetch path.
 - **7.2 App Rpc Actors:** App spawns new `RpcActor` on every cache-miss context switch, losing collapse state.
 - **7.3 UI Layout Handling:** App input/scroll handlers fire on every screen; split panes draw main cells; shell dock misses cursor/selection tracking.
@@ -725,6 +709,17 @@ sees the update, and a failed write there can leave the file truncated. A
 durable alias update needs a different mechanism (e.g. one canonical name per
 inode, with the aliases as symlinks).
 
+### A forked child can hold a test's `kernel.lock`
+`KernelLock` is an `flock` on an open file description. `bootstrap` takes and
+drops it, then the in-process server takes it again; a child forked by
+another test in the same process between those steps (the acp e2e tests spawn
+`kaijutsu-acp`) holds a copy until it execs, so the server's non-blocking
+acquire refuses. Seen once in a loaded full-suite run
+(`a_person_s_session_with_no_character_is_refused_and_names_the_option`,
+`kaijutsu-acp/tests/kernel_e2e.rs`); it passed 3/3 alone. A short bounded
+retry in the in-process acquire, or `bootstrap` handing its lock to the
+server, would close it.
+
 ### Test stacks: the kaish-sized test thread
 Every test that hosts a kernel runs its runtime on a 16 MiB thread through
 `kaijutsu_kernel::run_test_on_kaish_thread` (server tests reach it through
@@ -755,13 +750,13 @@ wire suites on 2 MiB and keep a sensor that fails when a nest outgrows it
 - **Lossy text round-trips:** `EditorCore::insert_at` normalizes text and strips trailing newlines, leaving buffers short of final newlines until hydration.
 
 ### Retries & Rate Limits
-- **Error classification:** Catch-all HTTP statuses and JSON parse failures map to retriable `ApiError`, risking infinite retry loops on permanent failures.
+- **Error classification:** Statuses now share `LlmError::from_http_status` (4xx other than 408/409/425/429 and unreadable replies are permanent, and the Decisions API retry list shares that table through `http_status_is_transient`; retries stop at `MAX_LLM_RETRIES`, 2). Still open: a 2xx body that fails to parse in a non-streaming call, and 503 bodies outside OpenAI's error shape, were not checked against live providers; `CompletionError` and `LlmError::ApiError` raised from stream-start `Unknown` kinds remain retriable. OpenAI billing codes other than `insufficient_quota` and `billing_error` (e.g. `billing_hard_limit_reached`) still read as a retried 429, and the chat path checks `code` and `type` while Responses takes `code` first.
 - **Lock contention & burst limits:** Concurrency limits and queue timeouts need tuning under heavy load, and SQLite locking across editor sessions and council megakernels stalls concurrent work.
 - **Deadlines and timeouts:** Endpoints give free slots regardless of elapsed caller deadlines; long-running shell calls need robust timeout policy enforcement.
 
 ## The `done` verb and the senpai wake: what is left (2026-11-22)
 
-The `done` rc verb, `kj drive --if-idle`, and the rule that a seat holding `drive` without `operator` reaches only itself and its senpai are in (`rc/mod.rs`, `kj/drive.rs`, `docs/rc.md`, "The `done` verb"). Tested on the mock provider; not yet run on the live kernel. Open:
+The `done` rc verb, `kj drive --if-idle`, and the rule that a seat holding `drive` without `operator` reaches only itself, its senpai, and (with `senpai`) its direct kohai are in (`rc/mod.rs`, `kj/drive.rs`, `docs/rc.md`, "The `done` verb"). Tested on the mock provider; not yet run on the live kernel. Open:
 
 - **Deploy.** A host made before this has no `kohai/done/S10-notify.kai`, and its `kohai/create/S10-binding.kai` lacks `drive`; `kaijutsu-server rc reseed` leaves a differing binding alone, so a live kohai needs `--force` or a hand edit, then a new context (a loadout is copied at create).
 - **A drive into a busy senpai can still leave a seed.** `kj drive --if-idle --prompt …` checks for a running turn before it writes the prompt, but a turn that starts between that check and admission leaves the prompt block in the log with no turn of its own. The atomic admission prevents a second turn.
@@ -773,17 +768,12 @@ The `done` rc verb, `kj drive --if-idle`, and the rule that a seat holding `driv
 
 Findings from an Opus review of `8b346f61..HEAD` (Claude's own findings, the refusal stop and `declined` through `done`, are fixed; these belong to the other two authors or are small) and a second Opus review of `d80a29ad..HEAD` (the ask's races and the default-on `phase` are being fixed on their branches; these are the rest).
 
-- **A senpai can create a banto.** `senpai_allowed` in `kj/context.rs` covers any `kj context create`, whatever the character, and a created banto runs its create rc with house, operator, admin, and config-write. Limit the senpai's create to the characters it supervises.
-- **`kj interrupt` has no target scope.** It checks only `drive`, and it moved from the house verbs to the senpai's, so a senpai can interrupt any context. Scope it like `kj drive`.
 - **`rotate --handoff` beside `kj handoff note`.** S16 still injects the character's notes when a `--handoff` brief is given, so the successor reads both. Prefer one mechanism, and say in `S17-predecessor.kai` what `ROTATED_HANDOFF` does.
 - **The narrowed senpai loses verbs a signoff may plan on:** `kj transport`, `kj context set`, `kj context hydrate --clear`, `kj context conclude|promote`, `kj system`. It applies to a new or rotated senpai only.
-- **`kj drive` help, its denial text, and `docs/contexts.md`** still say a seat without `operator` drives "itself and its senpai", and omit its direct kohai.
 - **Banto's tick writes a trace block per tick** (about 1,440 a day in a console's log) and a model-visible error block on every failed tick.
 - **A bare `senpai drift banto`** resolves a label; where a banto is the console, the drift is held for a person and the wake script runs before the release. Use `.senpai` or the real label.
 - **File cache: a window remains where a reload can overwrite an edit.** A reload now checks, under the cache lock and before replacing the text, that the entry is still clean with the same marks, and a `getattr` error other than not-found no longer evicts. Editors still edit the block first and call `mark_dirty` afterward, so a reload that snapshots and replaces between those two steps sees a clean entry and clobbers the edit. Closing it means making the edit and `mark_dirty` one step, or comparing block text. The cold-load path can still race a concurrent insert, and the cache lock is now held across the block store's synchronous calls (no deadlock found; the store's internal locks were not audited).
 - **One corrupt `context_id` row disables the whole index** (`kaijutsu-index/metadata.rs`): loud as intended, but the only repair is deleting `index_meta.db`.
-- **The guardian's whole-file check** reads one byte past the budget, so a multibyte character that straddles it can leave a cut file reading as whole; the repository's own `AGENTS.md` is far below it.
-- **`beat.rs`** keeps a comment and a test doc stating the crash-loop invariant that the change made opt-in, plus a dead `let _ = tail;`.
 - **A refusal whose ask cannot open leaves a held context with nothing to answer.** No performer, a failed reviewer route (retired senpai, no reviewer above, a cycle), or a failed error-block write is only logged. A prompt or `kj context rotate` still moves the context; nothing tells the senpai.
 - **A plain `kj drive` can queue behind a person's prompt.** If an allow settles while that prompt's turn is admitted but has not reached `begin_turn`, the latest turn still reads `refused`, the release succeeds, and the non-idle drive queues a second turn.
 - **Derived `phase` differs from the model's own.** A text-only reply with no reasoning hydrates as plain text and is never tagged, so the same position is `final_answer` or nothing depending on whether reasoning preceded it; an autonomous text-only reply followed by a kernel nudge and more tool calls is tagged `commentary`; `partial_answer` is never produced. Whether the server tokenizes `phase` into its cached prefix is unknown. A continuation over the WebSocket is unaffected (it compares role and content).
@@ -792,10 +782,17 @@ Findings from an Opus review of `8b346f61..HEAD` (Claude's own findings, the ref
 
 ## Orientation, quoting, and `kj context info`: what is left (2026-11-22)
 
-- **Quote the ids the kernel prints.** About two dozen command hints built in Rust strings (for example the next step a verb prints after an ask) still show an unquoted id; the rule is in `docs/writing.md`, "Commands in examples", and the rc text now follows it. A test could scan hint strings the way one now could scan the rc text.
-- **Two rc scripts keep unquoted ids because Rust tests pin their text:** `lib/create/S35-orient.kai` and `kohai/done/S10-notify.kai`. Quote them and update those tests together.
-- **`kj help` is at its size limit.** `crates/kaijutsu-kernel/docs/help/kj.md` is 4,095 of 4,096 bytes, so its `<command>` placeholders are unquoted. Raising the budget, or moving the verb groups out, would let them be.
+- **`kj help` is at its size limit.** `crates/kaijutsu-kernel/docs/help/kj.md` is 4,066 of 4,096 bytes, so its `<command>` placeholders are unquoted. Raising the budget, or moving the verb groups out, would let them be.
+- **A label or path containing `'` still breaks a single-quoted hint.** The hints quote an interpolated id, label, or path with plain single quotes and do not escape an embedded `'`; the scanner in `kj/hint_quoting_tests.rs` checks the template, not the value. Escape in the hint builder or restrict labels.
+- **The hint scanner reads one source line at a time.** A command split across string-literal lines, or a placeholder inside a multi-word single-quoted argument, is not checked.
 - **`kj ledger list` has no reviewer filter,** so the arrival card says "Asks pending on this kernel", not "waiting on you". `kj ledger bumps --context` still resolves only live contexts.
-- **A context id made only of digits breaks `editor_recovery::a_corrupt_record_refuses_reopen_*`** once in a while; it is the same class of problem as an unquoted id read as a number.
 - **`kj context info` has no drift-queue count:** the router's `staged_len` is not per context. Its gate-judge line is tested only for the no-judge case.
 - **The rc layout** (88 link files, an `S` prefix nothing reads) and the console and banto roles are written up for a decision: layering the shared scripts with per-directory overrides, a phase letter in place of `S`, a sleepy `console` rc, and a banto context created by bootstrap and left unattached.
+
+## MCP resource subscriptions: what is left
+
+- **The binding cache has no single writer** (kaibo, 2026-12-06; predates the URI lock). `binding()`, `binding_checked`, and `list_visible_tools` read a binding, await, then insert it into `bindings` unconditionally, unordered against `set_binding` and `clear_binding` (which are not ordered against each other either). A read that started before `kj binding reset` can put the old grants back in the cache, and `list_visible_tools` re-persists a binding whose `name_map` grew, undoing the reset durably. That also defeats the subscribe insert check. One per-context binding lock (or a generation number checked at every cache write) would order them. A DB read fault at a subscribe's start reads as unbound and skips the check.
+- **A release removes a row by key, not by identity.** A clear or narrowing release queued behind a same-key re-subscribe (the binding restored mid-subscribe) removes the new row and stops its stream; `rollback_subscribe` checks ownership, `release_subscription` does not. A release made with no server resolves the instance when it runs, so after an unregister and a re-register of the same id it can unsubscribe the new server. A background release waits on the URI lock without bound.
+- **Narrowing a `*` binding tears nothing down.** `set_binding` computes departures from `candidate_instances()`, which does not expand `*` (`mcp/binding.rs`), so `kj binding revoke '*'` leaves rows and streams for instances the new binding no longer allows.
+- **Subscribe does not gate the target on the caller's binding (needs Amy).** `builtin.resources` `subscribe`/`read`/`list` reach any registered instance, bound or not; the insert check refuses only a binding revoked during the subscribe. A subscription to an unbound instance therefore survives `clear_binding`, which sweeps only the instances the context bound. Gating the target would make bindings narrow resources too.
+- **A hung server read stalls its URI's unsubscribe.** `subscribe` holds the `(instance, uri)` lock across `server.subscribe` and the first `read_resource`, neither bounded by the subscribe itself, so a hung read holds the lock until the caller's own tool-call timeout cancels it. A direct `unsubscribe` of that URI waits behind it; teardown paths (unregister, unbind, `clear_binding`) return within their window and finish the queued release in the background once the lock frees. Bounding the subscribe's own upstream calls would close it.

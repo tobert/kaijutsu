@@ -176,12 +176,13 @@ impl Client {
                 let req_ref = request.clone();
                 async move {
                     let mut opened = client_ref.client.generate_stream(&req_ref, client_ref.timeout).await;
-                    if opened.as_ref().is_err_and(|e| e.status() == Some(404)) && !req_ref.decisions.is_empty() {
-                        if let Some(spec) = &spec_ref {
-                            client_ref.specs.lock().remove(&spec.id());
-                            if client_ref.ensure_spec(&turn_ref, spec).await.is_ok() {
-                                opened = client_ref.client.generate_stream(&req_ref, client_ref.timeout).await;
-                            }
+                    if opened.as_ref().is_err_and(|e| e.status() == Some(404))
+                        && !req_ref.decisions.is_empty()
+                        && let Some(spec) = &spec_ref
+                    {
+                        client_ref.specs.lock().remove(&spec.id());
+                        if client_ref.ensure_spec(&turn_ref, spec).await.is_ok() {
+                            opened = client_ref.client.generate_stream(&req_ref, client_ref.timeout).await;
                         }
                     }
                     if opened.as_ref().is_err_and(CouncilError::refuses_thinking) {

@@ -275,7 +275,8 @@ impl KernelDb {
         now: i64,
         window_ms: i64,
     ) -> KernelDbResult<bool> {
-        let row: Option<(i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>)> = self.conn.query_row(
+        type ResumeRow = (i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+        let row: Option<ResumeRow> = self.conn.query_row(
             "SELECT epoch, last_request_at, yielded_at, signed_off_at, interrupted_at FROM context_continuations WHERE context_id = ?1",
             params![blob_param(context_id.as_bytes())],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),

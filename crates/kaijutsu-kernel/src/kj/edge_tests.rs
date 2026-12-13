@@ -429,7 +429,7 @@ async fn drift_push_senpai_drifts_the_text_to_the_senpai_and_needs_no_id() {
     assert!(!archived.is_ok());
     assert!(archived.message().contains("archived"), "{}", archived.message());
     assert!(
-        archived.message().contains("kj context promote") && archived.message().contains("kj context set <ctx> --senpai"),
+        archived.message().contains("kj context promote") && archived.message().contains("kj context set '<ctx>' --senpai"),
         "names both ways out: {}", archived.message()
     );
     assert_eq!(drifts(h.seat).len(), 1, "a refused push lands nothing");
@@ -513,7 +513,7 @@ async fn an_archived_senpai_refuses_pushes_and_sets_until_promoted() {
 
     let report = d.dispatch(&[s("drift"), s("push"), s(".senpai"), s("anyone there?")], &caller(h.coder, h.lane)).await;
     assert!(!report.is_ok() && report.message().contains("is archived"), "{}", report.message());
-    assert!(report.message().contains("kj context promote") && report.message().contains("kj context set <ctx> --senpai"), "{}", report.message());
+    assert!(report.message().contains("kj context promote") && report.message().contains("kj context set '<ctx>' --senpai"), "{}", report.message());
     assert_eq!(drifts(h.seat), 0, "a refused report lands nothing");
     let onto = d.dispatch(&[s("context"), s("set"), s("other-lane"), s("--senpai"), h.seat.to_hex()], &caller(h.amy, h.root)).await;
     assert!(!onto.is_ok() && onto.message().contains("is archived"), "{}", onto.message());

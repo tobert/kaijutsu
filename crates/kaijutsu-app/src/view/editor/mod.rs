@@ -195,13 +195,13 @@ fn handle_editor_events(
 
 /// Does an `editor_keys` failure mean the kernel session is gone (as opposed to
 /// a transient timeout or a dropped connection)? The kernel returns
-/// `editor: no such session N` (see `kaijutsu-kernel/src/editor.rs`) when the
+/// `editor: no such session N` (see `kaijutsu_types::editor`) when the
 /// session id isn't in `EditorSessions` — which is exactly what a kernel restart
 /// produces: the sessions are in-memory and don't survive it, while the persisted
 /// `kernel_id` is unchanged, so the reconnect looks ordinary. Match that verdict
 /// (and not a generic error) so a momentary RPC hiccup never evicts a live editor.
 fn is_session_lost_error(err: &str) -> bool {
-    err.contains(kaijutsu_kernel::editor::NO_SUCH_SESSION)
+    kaijutsu_types::editor::is_no_such_session(err)
 }
 
 /// What a failed [`Landed`] means for the editor.
@@ -597,7 +597,7 @@ mod tests {
     use bevy::state::app::StatesPlugin;
     use kaijutsu_client::editor_outbox::{EditorSink, WRITER_STOPPED};
     use kaijutsu_client::{EditorKeysReply, EditorYank};
-    use kaijutsu_kernel::editor::NO_SUCH_SESSION;
+    use kaijutsu_types::editor::NO_SUCH_SESSION;
     use std::future::Future;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

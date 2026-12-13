@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use kaijutsu_types::{ContextHud, ContextId};
 
 use crate::llm::stream::{CouncilUsageExtra, LiveCouncilStats};
@@ -19,6 +19,9 @@ use crate::llm::stream::{CouncilUsageExtra, LiveCouncilStats};
 #[derive(Debug, Default)]
 pub struct KernelHudStore {
     by_context: DashMap<ContextId, ContextLiveHud>,
+    /// Archived contexts; writers skip them so a turn admitted before the
+    /// archive cannot recreate the entry. Cleared by [`Self::restore`].
+    archived: DashSet<ContextId>,
     next_token: AtomicU64,
 }
 
@@ -95,13 +98,10 @@ impl KernelHudStore {
     pub fn begin_judging(&self, context_id: ContextId, tool: impl Into<String>) -> JudgingGuard<'_> {
         let token = self.next_token.fetch_add(1, Ordering::Relaxed) + 1;
         let started_at_ms = kaijutsu_types::now_millis();
-        let mut entry = self.by_context.entry(context_id).or_default();
-        entry.judging = Some(JudgingInFlight {
-            token,
-            tool: tool.into(),
-            started_at_ms,
+        let tool = tool.into();
+        self.write(context_id, |entry| {
+            entry.judging = Some(JudgingInFlight { token, tool, started_at_ms });
         });
-        drop(entry);
         JudgingGuard { store: self, context_id, token }
     }
 
@@ -111,15 +111,13 @@ impl KernelHudStore {
         context_id: ContextId,
         stats: Arc<LiveCouncilStats>,
     ) -> CouncilStreamGuard<'a> {
-        let mut entry = self.by_context.entry(context_id).or_default();
-        entry.live_council = Some(stats.clone());
-        drop(entry);
+        self.write(context_id, |entry| entry.live_council = Some(stats.clone()));
         CouncilStreamGuard { store: self, context_id, stats }
     }
 
     /// Record completed `council` generation telemetry for `context_id`.
     pub fn record_council_done(&self, context_id: ContextId, extra: &CouncilUsageExtra) {
-        let mut entry = self.by_context.entry(context_id).or_default();
+        self.write(context_id, |entry| {
         if let Some(vibe) = extra.vibe.as_deref().filter(|s| !s.is_empty()) {
             entry.last_vibe = Some(vibe.to_string());
         }
@@ -136,6 +134,7 @@ impl KernelHudStore {
         } else if let Some(milli) = extra.mean_entropy_milli {
             entry.last_entropy = Some(format!("{:.2}", milli as f32 / 1000.0));
         }
+        });
     }
 
     /// Record operational weather glyphs from a gate decision (`decisions` judge).
@@ -143,7 +142,32 @@ impl KernelHudStore {
         let Some(vibe) = vibe.filter(|s| !s.is_empty()) else {
             return;
         };
-        self.by_context.entry(context_id).or_default().last_vibe = Some(vibe.to_string());
+        self.write(context_id, |entry| entry.last_vibe = Some(vibe.to_string()));
+    }
+
+    /// Drop everything held for `context_id`, once it is archived, and refuse
+    /// further writes until [`Self::restore`]. An in-flight guard that drops
+    /// later finds no entry and does nothing.
+    pub fn forget(&self, context_id: ContextId) {
+        self.archived.insert(context_id);
+        self.by_context.remove(&context_id);
+    }
+
+    /// Accept telemetry for `context_id` again, once it is promoted out of the archive.
+    pub fn restore(&self, context_id: ContextId) {
+        self.archived.remove(&context_id);
+    }
+
+    /// Apply `f` to `context_id`'s entry unless it is archived. The recheck
+    /// after the write closes the race with a concurrent `forget`.
+    fn write(&self, context_id: ContextId, f: impl FnOnce(&mut ContextLiveHud)) {
+        if self.archived.contains(&context_id) {
+            return;
+        }
+        f(&mut self.by_context.entry(context_id).or_default());
+        if self.archived.contains(&context_id) {
+            self.by_context.remove(&context_id);
+        }
     }
 
     /// Read the current ephemeral telemetry for `context_id`.
@@ -305,15 +329,17 @@ pub async fn build_context_huds(
             map
         };
 
+        let refused = db
+            .contexts_with_refused_latest_turn()
+            .map_err(|e| format!("hud: refusal holds unreadable: {e}"))?;
+
         for &id in listed {
             let mut hud = ContextHud::default();
             if let Some(crate::ContextModelLookup::Model(m)) = bound_by_ctx.get(&id) {
                 hud.is_council_backend = council_backends.contains(&m.backend);
                 hud.decide_program = m.tunables.decide.as_deref().and_then(short_decide_program);
             }
-            hud.held_refusal = db
-                .last_turn_was_refused(id)
-                .map_err(|e| format!("hud: refusal hold of context {} unreadable: {e}", id.short()))?;
+            hud.held_refusal = refused.contains(&id);
             hud.control_count = control_counts.get(&id).copied().unwrap_or(0);
 
             if let Some(cfg) = &gate_config {
@@ -362,6 +388,39 @@ mod tests {
         assert_eq!(store.snapshot(ctx).judging_tool.as_deref(), Some("shell"));
         drop(g2);
         assert_eq!(store.snapshot(ctx).judging_tool, None);
+    }
+
+    #[test]
+    fn forget_drops_a_contexts_telemetry_and_a_late_guard_is_harmless() {
+        let store = KernelHudStore::new();
+        let ctx = ContextId::new();
+        let guard = store.begin_judging(ctx, "shell");
+        store.record_vibe(ctx, Some("🌊"));
+        store.forget(ctx);
+        assert_eq!(store.snapshot(ctx), LiveHudSnapshot::default());
+        drop(guard);
+        assert!(store.by_context.is_empty());
+    }
+
+    #[test]
+    fn writes_after_forget_do_not_recreate_until_restore() {
+        let store = KernelHudStore::new();
+        let ctx = ContextId::new();
+        store.forget(ctx);
+        let _judging = store.begin_judging(ctx, "shell");
+        let stats = Arc::new(LiveCouncilStats::default());
+        let _stream = store.begin_council_stream(ctx, stats);
+        store.record_vibe(ctx, Some("🌊"));
+        store.record_council_done(
+            ctx,
+            &CouncilUsageExtra { vibe: Some("🌊".into()), tps_tenths: Some(300), ..Default::default() },
+        );
+        assert!(store.by_context.is_empty());
+        assert_eq!(store.snapshot(ctx), LiveHudSnapshot::default());
+
+        store.restore(ctx);
+        store.record_vibe(ctx, Some("🔥"));
+        assert_eq!(store.snapshot(ctx).vibe.as_deref(), Some("🔥"));
     }
 
     #[test]

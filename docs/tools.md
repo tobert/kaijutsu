@@ -44,6 +44,19 @@ which the provider runs itself, are a separate mechanism
   shell quoting. banto, senpai, kohai, and person load file `read` and `edit`
   on one line of their `create/S10-binding.kai`; deleting that line moves
   their edits to the shell.
+- **`shell_check` rides with the writable shell facade.** `facade:shell`
+  binds it (`builtin.shell_check`); `facade:shell_readonly` does not, so a
+  read-only seat such as the toolie stays one tool. A bare `*`
+  covers it as it covers the shells. It validates kaish source (`command`, or
+  a UTF-8 `file` up to 256 KiB), reports parse and builtin-catalog errors and
+  the warnings an agent is shown, and echoes the plan and parse-error context
+  from the source, so it reads the file's text. `file` must stay under the
+  context's working directory (no absolute path, no `..` out of it; the check
+  is lexical, so a symlink inside the cwd is followed by its mount) and
+  passes the workspace guard `read` uses. It runs nothing, asks nothing, and
+  authorizes no later run; context tools and gate policy are not checked. No
+  rc directory loads it: it costs a schema, and `tool_search` finds it and
+  the shell guard's refusals name it.
 - **Who may load into a context follows the senpai rule.** The context's
   performer and its rc lifecycle may load into it (joining a context with
   `kj context switch` does not count); so may its senpai's performer
@@ -57,7 +70,7 @@ which the provider runs itself, are a separate mechanism
   running, naming them. Contexts created before this
   design have bindings and no `ToolLoaded` blocks, so they stop here instead of
   running without tools; they are rotated or archived, not migrated. A context
-  bound to no tools at all is unaffected.
+  bound to no tools at all is unaffected. `kj context create` warns when its new context is bound with nothing loaded, and `rotate` refuses such a successor and leaves the predecessor live.
 - **A load applies to the next request in the same turn.** After a step whose
   new blocks include a `ToolLoaded`, the runtime rebuilds the tool list before
   sending the next request. The prefix sensor records the rebuild as an

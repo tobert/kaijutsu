@@ -485,7 +485,7 @@ mod tests {
         let KjResult::Ok { message, data, .. } = &r else { panic!("{r:?}") };
         assert_eq!(data.as_ref().unwrap(), &serde_json::json!(["read"]), "{message}");
         let r = d.dispatch(&argv(&["tool", "list"]), &me).await;
-        assert!(r.message().starts_with(&format!("context {}: 9 bound, 1 loaded", ctx.short())), "{}", r.message());
+        assert!(r.message().starts_with(&format!("context {}: 10 bound, 1 loaded", ctx.short())), "{}", r.message());
     }
 
     /// A senpai's performer loads into its kohai, within the kohai's binding.

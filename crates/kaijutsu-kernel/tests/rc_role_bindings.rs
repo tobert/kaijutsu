@@ -191,8 +191,8 @@ async fn toolie_role_seeds_one_read_only_shell_and_refuses_writes_body() {
     let file = InstanceId::new("builtin.file");
     let block = InstanceId::new("builtin.block");
 
-    // The toolie is an explorer modeled on kaibo's: one tool, the read-only
-    // `shell`. Files, blocks, and kernel search are all reached through it.
+    // The toolie is an explorer modeled on kaibo's: one read-only `shell`.
+    // File, block, and kernel-search access go through it.
     let call_ctx = CallContext::new(h.creator, ctx, SessionId::new(), KernelId::new());
     let visible: Vec<String> = h
         .kernel

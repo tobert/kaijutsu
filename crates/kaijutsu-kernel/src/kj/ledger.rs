@@ -674,9 +674,9 @@ impl KjDispatcher {
             lines.push(String::new());
         }
         if newest_first {
-            lines.push("see full detail with: kj ledger show <request-id>".into());
+            lines.push("see full detail with: kj ledger show '<request-id>'".into());
         } else {
-            lines.push("answer with: kj ledger allow <request-id>  |  kj ledger deny <request-id>".into());
+            lines.push("answer with: kj ledger allow '<request-id>'  |  kj ledger deny '<request-id>'".into());
         }
         KjResult::ok_with_data(lines.join("\n"), data)
     }
@@ -1123,7 +1123,7 @@ impl KjDispatcher {
                 )
             }))
             .collect();
-        learned.sort_by(|a, b| b.3.cmp(&a.3));
+        learned.sort_by_key(|r| std::cmp::Reverse(r.3));
         learned.truncate(limit as usize);
         let data = serde_json::Value::Array(
             learned.iter().map(|r| serde_json::json!(r.4.clone())).collect(),
@@ -1181,7 +1181,7 @@ impl KjDispatcher {
             "builtin: every kj verb declaring Read, kj ledger, and kj … --help are allowed beneath these"
                 .to_string(),
         );
-        lines.push("forget with: kj ledger forget <rule-id>".into());
+        lines.push("forget with: kj ledger forget '<rule-id>'".into());
         KjResult::ok_with_data(lines.join("\n"), data)
     }
 
@@ -1288,7 +1288,7 @@ impl KjDispatcher {
             lines.push(notice);
             lines.push(String::new());
         }
-        lines.push("see one run's scripts with: kj ledger runs <run-id>".into());
+        lines.push("see one run's scripts with: kj ledger runs '<run-id>'".into());
         KjResult::ok_with_data(lines.join("\n"), data)
     }
 
@@ -1405,7 +1405,7 @@ impl KjDispatcher {
         lines.push(format!(
             "STREAK is bumps in a row since the seat's last submission that was not bumped (it ran or asked); window {since}."
         ));
-        lines.push("see one seat's submissions with: kj ledger bumps --context <context>".into());
+        lines.push("see one seat's submissions with: kj ledger bumps --context '<context>'".into());
         KjResult::ok_with_data(lines.join("\n"), data)
     }
 
@@ -1558,7 +1558,7 @@ impl KjDispatcher {
             (false, None) => {
                 return KjResult::Err(
                     "kj ledger signal add: give --auto-allow (create a new advisory ask) or \
-                     --request-id <id> (attach to an existing one)"
+                     --request-id '<id>' (attach to an existing one)"
                         .to_string(),
                 );
             }
@@ -1786,14 +1786,13 @@ fn decide_ask_with_reason(
     };
     if let Ok(ref answered) = result
         && answered.summary.origin == AskOrigin::Board
+        && let Err(e) = crate::kj::board::settle_board_post_answer(kernel, request_id, allow)
     {
-        if let Err(e) = crate::kj::board::settle_board_post_answer(kernel, request_id, allow) {
-            crate::kj::gate::announce_ledger_change(db_handle, kernel.ledger_flows());
-            return Err(failure(
-                AskAnswerFailureKind::Refused,
-                format!("ask {request_id} was decided, but settling the held board post failed: {e}"),
-            ));
-        }
+        crate::kj::gate::announce_ledger_change(db_handle, kernel.ledger_flows());
+        return Err(failure(
+            AskAnswerFailureKind::Refused,
+            format!("ask {request_id} was decided, but settling the held board post failed: {e}"),
+        ));
     }
     crate::kj::gate::announce_ledger_change(db_handle, kernel.ledger_flows());
     result
@@ -2118,9 +2117,6 @@ fn learn_family_for_ask(
     tx.commit().map_err(|e| e.to_string())?;
     Ok(keys)
 }
-
-/// A key or label on one listing line.
-
 /// The `gate.toml` sections a context `performer` plays reads, earliest
 /// first, each later one reading over the ones before it; a section the
 /// file does not have is marked.

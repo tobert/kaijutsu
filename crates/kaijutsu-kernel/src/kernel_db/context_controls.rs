@@ -110,7 +110,7 @@ impl KernelDb {
                     context_id.short()
                 ))
             };
-            let vector = ContentId::parse(vector).map_err(|e| corrupt(e))?;
+            let vector = ContentId::parse(vector).map_err(corrupt)?;
             let op = parse_op(&op).ok_or_else(|| corrupt(format!("op {op:?} is not add, ablate, or clamp")))?;
             if !strength.is_finite() {
                 return Err(corrupt(format!("strength is {strength}")));

@@ -112,7 +112,7 @@ pub(crate) fn move_missing_cwd(
 pub fn root_cwd_line(context: ContextId, cwd: &str) -> Option<String> {
     kaijutsu_types::shell_envelope::is_root_cwd(std::path::Path::new(cwd)).then(|| format!(
         "warning: context {short} has cwd /, which is almost always a mistake; \
-         set its work tree with `kj context set {short} --cwd DIR`",
+         set its work tree with `kj context set '{short}' --cwd DIR`",
         short = context.short(),
     ))
 }
@@ -146,10 +146,10 @@ pub async fn check_shell_cwd(
 }
 
 pub(crate) fn validate_cwd(cwd: Option<&std::path::Path>) -> Result<(), String> {
-    if let Some(path) = cwd {
-        if !path.is_absolute() {
-            return Err(format!("cwd '{}' must be absolute; set a valid cwd before executing", path.display()));
-        }
+    if let Some(path) = cwd
+        && !path.is_absolute()
+    {
+        return Err(format!("cwd '{}' must be absolute; set a valid cwd before executing", path.display()));
     }
     Ok(())
 }

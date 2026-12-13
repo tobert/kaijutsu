@@ -50,7 +50,7 @@ impl Resolver for ModelOutput {
     fn id(&self) -> ResolverId { ResolverId::new("model_output") }
     fn estimate_cost(&self, _: &serde_json::Value, _: &dyn ResolverCtx) -> Duration { self.estimate }
     fn can_respeculate(&self) -> bool { false }
-    fn source_block(&self) -> Option<BlockId> { Some(self.seed.clone()) }
+    fn source_block(&self) -> Option<BlockId> { Some(self.seed) }
 
     fn compute_basis(&self, _: &serde_json::Value, ctx: &dyn ResolverCtx) -> ContextHash {
         // This is an in-memory read. Missing/unreadable input is a distinct
@@ -103,7 +103,7 @@ impl OutputDelivery {
         let turn_timing = || since_admission(admitted.elapsed(), None);
         let block = match event {
             TurnFlow::Completed { output_block_id: Some(block), reason, origin: TurnOrigin::Autonomous, .. }
-                if reason.output_is_complete() => block.clone(),
+                if reason.output_is_complete() => *block,
             TurnFlow::Failed { error, .. } => {
                 let _ = self.sender.send(Err(ResolveError::failed(error.clone()).with_timing(turn_timing())));
                 return;

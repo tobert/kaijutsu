@@ -51,8 +51,78 @@ fn clean_visible_tool_name(raw: &str) -> String {
 /// Default notification channel capacity.
 const NOTIF_CAPACITY: usize = 256;
 
-/// Bound on the `unsubscribe` calls made when an instance is unregistered.
+/// Bound on one teardown's `unsubscribe` calls (unregister, unbind, binding reset).
 const SUBSCRIPTION_TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Holds one `(instance, uri)` subscription lock, pruning its map entry once idle.
+///
+/// Lock order: URI lock, then `subscriptions`, then `instances` (read), then `bindings`
+/// (read, only at a subscribe's row insert). Nothing takes the URI lock while holding
+/// any of the others, nothing holds `bindings` while awaiting `subscriptions` or a URI
+/// lock, and `resource_parents` is never held across a URI lock or an upstream call.
+type UriLockMap = std::sync::Mutex<HashMap<(InstanceId, String), Arc<tokio::sync::Mutex<()>>>>;
+
+struct UriLock<'a> {
+    map: &'a UriLockMap,
+    key: (InstanceId, String),
+    lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for UriLock<'_> {
+    fn drop(&mut self) {
+        // Cloning from the map happens under this mutex, so a count of one (the map's,
+        // once our guard and clone are gone) means no holder and no waiter.
+        let mut map = self.map.lock().unwrap();
+        self.guard = None;
+        self.lock = None;
+        if map.get(&self.key).is_some_and(|l| Arc::strong_count(l) == 1) {
+            map.remove(&self.key);
+        }
+    }
+}
+
+/// Armed while `subscribe` holds a URI lock: dropped without `disarm` (the future was
+/// cancelled), it stops a stream nobody holds a row for.
+struct SubscribeCompensation {
+    broker: Arc<Broker>,
+    instance: InstanceId,
+    uri: String,
+    server: Arc<dyn McpServerLike>,
+    ctx_id: ContextId,
+    armed: bool,
+}
+
+impl Drop for SubscribeCompensation {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            tracing::warn!(
+                instance = %self.instance,
+                uri = %self.uri,
+                "cancelled subscribe with no runtime to compensate; its stream may have no watcher",
+            );
+            return;
+        };
+        let broker = self.broker.clone();
+        let (instance, uri, server, ctx_id) =
+            (self.instance.clone(), self.uri.clone(), self.server.clone(), self.ctx_id);
+        runtime.spawn(async move {
+            let work = async {
+                let _lock = broker.lock_uri(&instance, &uri).await;
+                broker.rollback_subscribe(&server, &instance, &uri, ctx_id).await;
+            };
+            if tokio::time::timeout(SUBSCRIPTION_TEARDOWN_TIMEOUT, work).await.is_err() {
+                tracing::warn!(
+                    instance = %instance, uri = %uri,
+                    "compensating a cancelled subscribe did not finish in time; abandoning it",
+                );
+            }
+        });
+    }
+}
 
 /// Max `HookAction::Invoke` depth per Tokio task. A drop guard restores the
 /// count on unwind. Further recursion returns `McpError::HookRecursionLimit`.
@@ -147,6 +217,9 @@ pub struct Broker {
     parked_snapshots: Mutex<HashMap<InstanceId, Vec<KernelTool>>>,
     /// Live resource subscriptions per context, unsubscribed on `clear_binding` / `unregister`.
     subscriptions: Mutex<HashMap<ContextId, HashSet<(InstanceId, String)>>>,
+    /// One lock per `(instance, uri)` orders "does anyone else watch?" before the upstream
+    /// call; entries disappear when idle (see `UriLock`).
+    uri_locks: UriLockMap,
     /// Parent block id for each subscribed resource, used to thread `ResourceUpdated` re-reads.
     resource_parents: Mutex<HashMap<(ContextId, InstanceId, String), BlockId>>,
     /// Builtin hook registry looked up by name (wire omits `Arc<dyn Hook>`).
@@ -289,6 +362,7 @@ impl Broker {
             tool_snapshots: Mutex::new(HashMap::new()),
             parked_snapshots: Mutex::new(HashMap::new()),
             subscriptions: Mutex::new(HashMap::new()),
+            uri_locks: std::sync::Mutex::new(HashMap::new()),
             resource_parents: Mutex::new(HashMap::new()),
             builtin_hooks: BuiltinHookRegistry::new(),
             db: RwLock::new(None),
@@ -608,66 +682,31 @@ impl Broker {
         Ok(())
     }
 
-    /// Walk `subscriptions` and call `server.unsubscribe` on every entry
-    /// that points at `instance`. Tolerates errors — the server
-    /// may already be down. Also drops matching rows from `resource_parents`.
+    /// Release every context's rows for `instance` and stop their upstream streams, bounded
+    /// by `window`. Tolerates errors: the server may already be down.
     async fn teardown_subscriptions_for_instance(
         self: &Arc<Self>,
         instance: &InstanceId,
         server: Option<&Arc<dyn McpServerLike>>,
+        window: std::time::Duration,
     ) {
-        // Collect (context_id, uri) pairs we need to tear down, then drop
-        // the lock before awaiting on the server.
-        let to_teardown: Vec<(ContextId, String)> = {
-            let mut subs = self.subscriptions.lock().await;
-            let mut hits = Vec::new();
-            for (ctx, set) in subs.iter_mut() {
-                let matching: Vec<String> = set
-                    .iter()
+        let items: Vec<(ContextId, InstanceId, String)> = self
+            .subscriptions
+            .lock()
+            .await
+            .iter()
+            .flat_map(|(ctx, set)| {
+                set.iter()
                     .filter(|(i, _)| i == instance)
-                    .map(|(_, uri)| uri.clone())
-                    .collect();
-                for uri in &matching {
-                    hits.push((*ctx, uri.clone()));
-                }
-                set.retain(|(i, _)| i != instance);
-            }
-            subs.retain(|_, set| !set.is_empty());
-            hits
-        };
-        // Drop parent-block entries regardless of whether unsubscribe succeeds.
+                    .map(|(_, uri)| (*ctx, instance.clone(), uri.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        self.release_bounded(items, server, "unregister", window).await;
         self.resource_parents
             .lock()
             .await
             .retain(|(_, i, _), _| i != instance);
-        if let Some(server) = server {
-            // Together, under one bound: N unresponsive subscriptions must not
-            // cost N waits.
-            let unsubscribe_all = futures::future::join_all(to_teardown.into_iter().map(
-                |(ctx_id, uri)| async move {
-                    let sys = CallContext::system_for_context(ctx_id);
-                    if let Err(e) = server.unsubscribe(&uri, &sys).await {
-                        tracing::debug!(
-                            context_id = %ctx_id,
-                            instance = %instance,
-                            uri = %uri,
-                            error = ?e,
-                            "unsubscribe during unregister failed (best-effort)",
-                        );
-                    }
-                },
-            ));
-            if tokio::time::timeout(SUBSCRIPTION_TEARDOWN_TIMEOUT, unsubscribe_all)
-                .await
-                .is_err()
-            {
-                tracing::warn!(
-                    instance = %instance,
-                    "unsubscribing during unregister did not finish within \
-                     {SUBSCRIPTION_TEARDOWN_TIMEOUT:?}; abandoning the rest",
-                );
-            }
-        }
     }
 
     pub async fn unregister(self: &Arc<Self>, id: &InstanceId) -> McpResult<()> {
@@ -715,10 +754,8 @@ impl Broker {
         let server_arc = self.instances.write().await.remove(id);
         self.policies.write().await.remove(id);
         self.semaphores.write().await.remove(id);
-        self.teardown_subscriptions_for_instance(id, server_arc.as_ref())
-            .await;
-        // Second sweep for any in-flight `subscribe()` that finished `server.subscribe` after remove.
-        self.teardown_subscriptions_for_instance(id, server_arc.as_ref())
+        // A subscribe that outlives this removal fails its row insert and rolls itself back.
+        self.teardown_subscriptions_for_instance(id, server_arc.as_ref(), SUBSCRIPTION_TEARDOWN_TIMEOUT)
             .await;
 
         // Shut down the server directly (external subprocesses may not exit on transport EOF alone).
@@ -838,73 +875,131 @@ impl Broker {
             .await;
 
         // Tear down subscriptions after updating the binding map.
-        for instance in &departed {
-            self.teardown_subscriptions_for_context(context_id, instance)
-                .await;
-        }
+        self.teardown_subscriptions_for_context(context_id, &departed).await;
         Ok(())
     }
 
-    /// Keep only `uris` on `instance` that no remaining context in `subs` watches.
-    fn unwatched_only(
-        subs: &HashMap<ContextId, HashSet<(InstanceId, String)>>,
-        instance: &InstanceId,
-        uris: Vec<String>,
-    ) -> Vec<String> {
-        uris.into_iter()
-            .filter(|uri| {
-                !subs
-                    .values()
-                    .any(|set| set.contains(&(instance.clone(), uri.clone())))
-            })
-            .collect()
-    }
-
-    /// Drop one context's resource subscriptions to `instance`, unsubscribing upstream only when no sibling watches.
+    /// Drop one context's resource subscriptions to `departed` instances, unsubscribing
+    /// upstream only where no sibling watches; all of them share one window.
     async fn teardown_subscriptions_for_context(
-        &self,
+        self: &Arc<Self>,
         context_id: ContextId,
-        instance: &InstanceId,
+        departed: &[InstanceId],
     ) {
-        let uris: Vec<String> = {
-            let mut subs = self.subscriptions.lock().await;
-            let Some(set) = subs.get_mut(&context_id) else {
-                return;
-            };
-            let hits: Vec<String> = set
-                .iter()
-                .filter(|(i, _)| i == instance)
-                .map(|(_, uri)| uri.clone())
-                .collect();
-            set.retain(|(i, _)| i != instance);
-            if set.is_empty() {
-                subs.remove(&context_id);
-            }
-            // Upstream `unsubscribe` is per-(instance, uri) without context identity.
-            Self::unwatched_only(&subs, instance, hits)
-        };
-        if uris.is_empty() {
+        if departed.is_empty() {
             return;
         }
+        let items: Vec<(ContextId, InstanceId, String)> = self
+            .subscriptions
+            .lock()
+            .await
+            .get(&context_id)
+            .map(|set| {
+                set.iter()
+                    .filter(|(i, _)| departed.contains(i))
+                    .map(|(i, uri)| (context_id, i.clone(), uri.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.release_bounded(items, None, "binding narrowing", SUBSCRIPTION_TEARDOWN_TIMEOUT)
+            .await;
         self.resource_parents
             .lock()
             .await
-            .retain(|(c, i, _), _| !(*c == context_id && i == instance));
+            .retain(|(c, i, _), _| !(*c == context_id && departed.contains(i)));
+    }
 
-        let server = self.instances.read().await.get(instance).cloned();
-        if let Some(server) = server {
-            let sys = CallContext::system_for_context(context_id);
-            for uri in uris {
-                if let Err(e) = server.unsubscribe(&uri, &sys).await {
-                    tracing::debug!(
-                        context_id = %context_id,
-                        instance = %instance,
-                        uri = %uri,
-                        error = ?e,
-                        "unsubscribe while narrowing a binding failed (best-effort)",
-                    );
+    /// Take the lock for `(instance, uri)`; hold it across the watcher check and the upstream call.
+    async fn lock_uri(&self, instance: &InstanceId, uri: &str) -> UriLock<'_> {
+        let key = (instance.clone(), uri.to_string());
+        let lock = self.uri_locks.lock().unwrap().entry(key.clone()).or_default().clone();
+        // Built before the await so a cancelled wait still prunes.
+        let mut held = UriLock { map: &self.uri_locks, key, lock: Some(lock.clone()), guard: None };
+        held.guard = Some(lock.lock_owned().await);
+        held
+    }
+
+    /// Under `(instance, uri)`'s lock: drop `ctx_id`'s row and parent block, and call the
+    /// server's `unsubscribe` only if no context still watches. `None` means no upstream call.
+    /// `server` is looked up when not given; a vanished instance has nothing to stop.
+    async fn release_subscription(
+        &self,
+        context: ContextId,
+        call: &CallContext,
+        instance: &InstanceId,
+        uri: &str,
+        server: Option<&Arc<dyn McpServerLike>>,
+    ) -> Option<McpResult<()>> {
+        let _lock = self.lock_uri(instance, uri).await;
+        let want = (instance.clone(), uri.to_string());
+        let watched = {
+            let mut subs = self.subscriptions.lock().await;
+            if let Some(set) = subs.get_mut(&context) {
+                set.remove(&want);
+                if set.is_empty() {
+                    subs.remove(&context);
                 }
             }
+            subs.values().any(|set| set.contains(&want))
+        };
+        self.resource_parents
+            .lock()
+            .await
+            .remove(&(context, instance.clone(), uri.to_string()));
+        if watched {
+            return None;
+        }
+        let server = match server {
+            Some(s) => s.clone(),
+            None => self.instances.read().await.get(instance).cloned()?,
+        };
+        // Bounded on its own: the row and parent are already gone, and the URI lock must free.
+        Some(
+            match tokio::time::timeout(SUBSCRIPTION_TEARDOWN_TIMEOUT, server.unsubscribe(uri, call)).await {
+                Ok(result) => result,
+                Err(_) => Err(McpError::Protocol(format!(
+                    "unsubscribe {uri} on {instance} did not answer within {SUBSCRIPTION_TEARDOWN_TIMEOUT:?}"
+                ))),
+            },
+        )
+    }
+
+    /// `release_subscription` for every `(context, instance, uri)` at once, best-effort. Each
+    /// runs as its own task, so work still queued or in flight when `window` (lock waits
+    /// included) ends completes in the background; each bounds its own server call. Rows only
+    /// ever change under their URI lock.
+    async fn release_bounded(
+        self: &Arc<Self>,
+        items: Vec<(ContextId, InstanceId, String)>,
+        server: Option<&Arc<dyn McpServerLike>>,
+        during: &str,
+        window: std::time::Duration,
+    ) {
+        let tasks: Vec<_> = items
+            .into_iter()
+            .map(|(ctx_id, instance, uri)| {
+                let (broker, server, during) = (self.clone(), server.cloned(), during.to_string());
+                tokio::spawn(async move {
+                    let sys = CallContext::system_for_context(ctx_id);
+                    if let Some(Err(e)) =
+                        broker.release_subscription(ctx_id, &sys, &instance, &uri, server.as_ref()).await
+                    {
+                        tracing::debug!(
+                            context_id = %ctx_id,
+                            instance = %instance,
+                            uri = %uri,
+                            error = ?e,
+                            "unsubscribe during {during} failed (best-effort)",
+                        );
+                    }
+                })
+            })
+            .collect();
+        if tokio::time::timeout(window, futures::future::join_all(tasks)).await.is_err() {
+            tracing::warn!(
+                "unsubscribing during {during} did not finish within \
+                 {window:?}; the rest completes in the background",
+            );
         }
     }
 
@@ -1114,45 +1209,29 @@ impl Broker {
     }
 
     /// Drop a context's binding and best-effort unsubscribe on each server when no sibling watches.
-    pub async fn clear_binding(&self, context_id: &ContextId) -> McpResult<()> {
-        // Drain this context's set, then keep only what nobody else watches.
-        let pending = {
-            let mut subs = self.subscriptions.lock().await;
-            subs.remove(context_id).map(|set| {
-                set.into_iter()
-                    .filter(|(instance, uri)| {
-                        !subs
-                            .values()
-                            .any(|other| other.contains(&(instance.clone(), uri.clone())))
-                    })
-                    .collect::<HashSet<(InstanceId, String)>>()
+    pub async fn clear_binding(self: &Arc<Self>, context_id: &ContextId) -> McpResult<()> {
+        // Durable row first: a failed delete leaves the binding and its subscriptions live.
+        self.forget_persisted_binding(context_id).await?;
+        // Before the sweep: a subscribe bound at its start whose row lands later rolls back.
+        self.bindings.write().await.remove(context_id);
+        let items: Vec<(ContextId, InstanceId, String)> = self
+            .subscriptions
+            .lock()
+            .await
+            .get(context_id)
+            .map(|set| {
+                set.iter()
+                    .map(|(i, uri)| (*context_id, i.clone(), uri.clone()))
+                    .collect()
             })
-        };
-        if let Some(set) = pending {
-            let system_ctx = CallContext::system_for_context(*context_id);
-            for (instance, uri) in set {
-                let server = self.instances.read().await.get(&instance).cloned();
-                if let Some(server) = server
-                    && let Err(e) = server.unsubscribe(&uri, &system_ctx).await
-                {
-                    tracing::debug!(
-                        context_id = %context_id,
-                        instance = %instance,
-                        uri = %uri,
-                        error = ?e,
-                        "unsubscribe during clear_binding failed (best-effort)",
-                    );
-                }
-            }
-        }
+            .unwrap_or_default();
+        self.release_bounded(items, None, "clear_binding", SUBSCRIPTION_TEARDOWN_TIMEOUT)
+            .await;
         // Drop any parent-block entries for this context.
         self.resource_parents
             .lock()
             .await
             .retain(|(ctx, _, _), _| ctx != context_id);
-        // Durable row first, cache second, as in `set_binding`.
-        self.forget_persisted_binding(context_id).await?;
-        self.bindings.write().await.remove(context_id);
         Ok(())
     }
 
@@ -1911,6 +1990,7 @@ impl Broker {
     }
 
     /// Open the chain's ask or collect an existing answer (`Continue` = allowed).
+    #[allow(clippy::too_many_arguments)]
     async fn settle_escalation(
         &self,
         hook_id: HookId,
@@ -2129,6 +2209,7 @@ impl Broker {
     /// Exposes `KJ_HOOK_PHASE`, `KJ_HOOK_INSTANCE`, `KJ_HOOK_TOOL`, `KJ_PRINCIPAL`,
     /// `KJ_CONTEXT`, `KJ_TOOL_ARGS`, plus `KJ_TOOL_RESULT` (PostCall), `KJ_TOOL_ERROR`
     /// (OnError), and `KJ_TOOL_PLAN`/`KJ_TOOL_PLAN_ERROR` (shell tools).
+    #[allow(clippy::too_many_arguments)]
     async fn run_kaish_hook(
         &self,
         phase: McpHookPhase,
@@ -2256,9 +2337,10 @@ impl Broker {
 
         // Populate `KJ_TOOL_PLAN` (or `KJ_TOOL_PLAN_ERROR` on parse failure) for shell calls.
         // Commands are annotated with `kj_readonly`, `clause`, `interpreter`, and `tier`.
-        if matches!(params.tool.as_str(), "shell" | "shell_readonly") {
-            if let Some(command) = params.arguments.get("command").and_then(|v| v.as_str()) {
-                match kaish_kernel::ast::plan::plan_program(command) {
+        if matches!(params.tool.as_str(), "shell" | "shell_readonly")
+            && let Some(command) = params.arguments.get("command").and_then(|v| v.as_str())
+        {
+            match kaish_kernel::ast::plan::plan_program(command) {
                     Ok(statements) => {
                         let gate_config = match &gate_config_load {
                             Ok(config) => config.clone(),
@@ -2371,7 +2453,6 @@ impl Broker {
                             kaish_kernel::ast::Value::String(msg),
                         );
                     }
-                }
             }
         }
 
@@ -2783,36 +2864,150 @@ impl Broker {
 
     /// Subscribe this context to `uri` updates on `instance`, seeding a root resource block if missing.
     pub async fn subscribe(
-        &self,
+        self: &Arc<Self>,
         instance: &InstanceId,
         uri: &str,
         ctx: &CallContext,
     ) -> McpResult<()> {
         let context = ctx.require_context()?;
         let server = self.resolve_instance(instance).await?;
-
-        let has_parent = {
-            self.resource_parents.lock().await.contains_key(&(
-                context,
-                instance.clone(),
-                uri.to_string(),
-            ))
+        let _lock = self.lock_uri(instance, uri).await;
+        // A cancelled subscribe may have started the stream; the guard checks for a watcher.
+        let mut compensation = SubscribeCompensation {
+            broker: self.clone(),
+            instance: instance.clone(),
+            uri: uri.to_string(),
+            server: server.clone(),
+            ctx_id: context,
+            armed: true,
         };
-        if !has_parent {
-            self.read_resource(instance, uri, ctx).await?;
+        let result = self.subscribe_locked(&server, instance, uri, context, ctx).await;
+        compensation.armed = false;
+        result
+    }
+
+    /// The body of `subscribe`, run under the URI lock.
+    async fn subscribe_locked(
+        &self,
+        server: &Arc<dyn McpServerLike>,
+        instance: &InstanceId,
+        uri: &str,
+        context: ContextId,
+        ctx: &CallContext,
+    ) -> McpResult<()> {
+        let key = (context, instance.clone(), uri.to_string());
+        // Loads and caches the binding, so the insert check below reads a warm cache.
+        let bound_at_start = self.binding(&context).await.is_some_and(|b| b.is_allowed(instance));
+
+        // Subscribe first: a refused subscribe must leave no block or parent row.
+        server.subscribe(uri, ctx).await?;
+
+        let has_parent = self.resource_parents.lock().await.contains_key(&key);
+        let seeded = if has_parent {
+            Ok(())
+        } else {
+            // `read_resource` logs a failed block insert and answers Ok; updates need the parent.
+            match self.read_resource(instance, uri, ctx).await {
+                Ok(_) if self.documents.read().await.is_some()
+                    && !self.resource_parents.lock().await.contains_key(&key) =>
+                {
+                    Err(McpError::Protocol(format!(
+                        "subscribe {uri}: the root resource block could not be written"
+                    )))
+                }
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            }
+        };
+        if let Err(e) = seeded {
+            self.rollback_subscribe(server, instance, uri, context).await;
+            return Err(e);
         }
 
-        server.subscribe(uri, ctx).await?;
-        self.subscriptions
-            .lock()
-            .await
-            .entry(context)
-            .or_default()
-            .insert((instance.clone(), uri.to_string()));
+        // The instance check and the row share the `subscriptions` lock, and `unregister`
+        // removes the instance before it collects rows: a row never outlives its instance.
+        let (live, allowed) = {
+            let mut subs = self.subscriptions.lock().await;
+            let live = self
+                .instances
+                .read()
+                .await
+                .get(instance)
+                .is_some_and(|s| Arc::ptr_eq(s, server));
+            // `clear_binding` and `set_binding` install the new binding before they sweep
+            // rows, so a row that lands after the sweep's snapshot sees the revocation here.
+            // Only a revocation during this subscribe refuses; an unbound target is not gated.
+            let allowed = live
+                && (!bound_at_start
+                    || self
+                        .bindings
+                        .read()
+                        .await
+                        .get(&context)
+                        .is_some_and(|b| b.is_allowed(instance)));
+            if live && allowed {
+                subs.entry(context)
+                    .or_default()
+                    .insert((instance.clone(), uri.to_string()));
+            }
+            (live, allowed)
+        };
+        if !live || !allowed {
+            self.rollback_subscribe(server, instance, uri, context).await;
+            return Err(if live {
+                McpError::Protocol(format!(
+                    "subscribe {uri}: the binding for context {} no longer allows {instance}",
+                    context,
+                ))
+            } else {
+                McpError::InstanceNotFound(instance.clone())
+            });
+        }
         Ok(())
     }
 
-    /// Tear down a subscription (idempotent).
+    /// Undo a failed subscribe under the URI lock: drop its parent block entry (unless an
+    /// earlier subscribe of this context owns the row) and stop the stream if nobody watches.
+    async fn rollback_subscribe(
+        &self,
+        server: &Arc<dyn McpServerLike>,
+        instance: &InstanceId,
+        uri: &str,
+        context: ContextId,
+    ) {
+        let want = (instance.clone(), uri.to_string());
+        let (own_row, any_row) = {
+            let subs = self.subscriptions.lock().await;
+            (
+                subs.get(&context).is_some_and(|set| set.contains(&want)),
+                subs.values().any(|set| set.contains(&want)),
+            )
+        };
+        if !own_row {
+            self.resource_parents
+                .lock()
+                .await
+                .remove(&(context, instance.clone(), uri.to_string()));
+        }
+        if any_row {
+            return;
+        }
+        let sys = CallContext::system_for_context(context);
+        match tokio::time::timeout(SUBSCRIPTION_TEARDOWN_TIMEOUT, server.unsubscribe(uri, &sys)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::debug!(
+                instance = %instance, uri = %uri, error = ?e,
+                "unsubscribe during subscribe rollback failed (best-effort)",
+            ),
+            Err(_) => tracing::warn!(
+                instance = %instance, uri = %uri,
+                "unsubscribe during subscribe rollback did not finish in time; abandoning it",
+            ),
+        }
+    }
+
+    /// Tear down this context's subscription (idempotent); the upstream stream
+    /// stops only when no other context watches the URI.
     pub async fn unsubscribe(
         &self,
         instance: &InstanceId,
@@ -2821,17 +3016,12 @@ impl Broker {
     ) -> McpResult<()> {
         let context = ctx.require_context()?;
         let server = self.resolve_instance(instance).await?;
-        let result = server.unsubscribe(uri, ctx).await;
-        // The context no longer wants updates whether or not the server
-        // could be told: a down server must not keep the row and the parent
-        // block alive.
-        if let Some(set) = self.subscriptions.lock().await.get_mut(&context) {
-            set.remove(&(instance.clone(), uri.to_string()));
-        }
-        self.resource_parents
-            .lock()
+        // The row goes whether or not the server can be told: a down server must not
+        // keep the row and the parent block alive.
+        let result = self
+            .release_subscription(context, ctx, instance, uri, Some(&server))
             .await
-            .remove(&(context, instance.clone(), uri.to_string()));
+            .unwrap_or(Ok(()));
         if let Err(e) = &result {
             tracing::warn!(
                 context_id = ctx.inv.context_id.map(tracing::field::display),
@@ -3874,11 +4064,12 @@ pub(crate) fn truncate_result_to_budget(result: &mut KernelToolResult, budget: u
     use super::types::ToolContent;
 
     // Keep lone JSON object bodies parseable by shrinking inner strings in place.
-    if let [ToolContent::Json(v)] = result.content.as_mut_slice() {
-        if v.is_object() && shrink_json_to_budget(v, budget) {
-            result.structured = Some(v.clone());
-            return;
-        }
+    if let [ToolContent::Json(v)] = result.content.as_mut_slice()
+        && v.is_object()
+        && shrink_json_to_budget(v, budget)
+    {
+        result.structured = Some(v.clone());
+        return;
     }
 
     result.structured = None;
@@ -5526,6 +5717,7 @@ mod tests {
                 tool_snapshots: Mutex::new(HashMap::new()),
             parked_snapshots: Mutex::new(HashMap::new()),
                 subscriptions: Mutex::new(HashMap::new()),
+                uri_locks: std::sync::Mutex::new(HashMap::new()),
                 resource_parents: Mutex::new(HashMap::new()),
                 builtin_hooks: BuiltinHookRegistry::new(),
                 kernel: RwLock::new(None),
@@ -5805,6 +5997,7 @@ mod tests {
                 tool_snapshots: Mutex::new(HashMap::new()),
             parked_snapshots: Mutex::new(HashMap::new()),
                 subscriptions: Mutex::new(HashMap::new()),
+                uri_locks: std::sync::Mutex::new(HashMap::new()),
                 resource_parents: Mutex::new(HashMap::new()),
                 builtin_hooks: BuiltinHookRegistry::new(),
                 kernel: RwLock::new(None),
@@ -5883,10 +6076,22 @@ mod tests {
         /// Incremented every time `read_resource` is called. Used by the
         /// N+1-reads regression test to assert flush-side fan-out.
         read_count: std::sync::atomic::AtomicUsize,
+        /// `subscribe` answers with an error while set.
+        subscribe_refuses: std::sync::atomic::AtomicBool,
+        /// `read_resource` waits on this before answering, when set.
+        read_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
         /// `unsubscribe` answers with an error while set.
         unsubscribe_fails: std::sync::atomic::AtomicBool,
         /// `unsubscribe` never answers while set.
         unsubscribe_hangs: std::sync::atomic::AtomicBool,
+        /// Every `unsubscribe` call, counted before it hangs or fails.
+        unsubscribe_attempts: std::sync::atomic::AtomicUsize,
+        /// The next `subscribe` waits on this, then fails if the flag says so (one-shot).
+        subscribe_gate: std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, bool)>>,
+        /// Every `subscribe` call, counted on entry.
+        subscribe_calls: std::sync::atomic::AtomicUsize,
+        /// The next `unsubscribe` waits on this after it is counted (one-shot).
+        unsubscribe_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
         notif_tx: broadcast::Sender<ServerNotification>,
     }
 
@@ -5901,8 +6106,14 @@ mod tests {
                 unsubscribed: std::sync::Mutex::new(Vec::new()),
                 read_fails: std::sync::Mutex::new(false),
                 read_count: std::sync::atomic::AtomicUsize::new(0),
+                subscribe_refuses: std::sync::atomic::AtomicBool::new(false),
+                read_gate: std::sync::Mutex::new(None),
                 unsubscribe_fails: std::sync::atomic::AtomicBool::new(false),
                 unsubscribe_hangs: std::sync::atomic::AtomicBool::new(false),
+                unsubscribe_attempts: std::sync::atomic::AtomicUsize::new(0),
+                subscribe_gate: std::sync::Mutex::new(None),
+                subscribe_calls: std::sync::atomic::AtomicUsize::new(0),
+                unsubscribe_gate: std::sync::Mutex::new(None),
                 notif_tx,
             }
         }
@@ -5979,6 +6190,10 @@ mod tests {
         ) -> McpResult<KernelReadResource> {
             self.read_count
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let gate = self.read_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
             if *self.read_fails.lock().unwrap() {
                 return Err(McpError::Protocol("simulated re-read failure".to_string()));
             }
@@ -5988,11 +6203,27 @@ mod tests {
             }
         }
         async fn subscribe(&self, uri: &str, _ctx: &CallContext) -> McpResult<()> {
+            self.subscribe_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let gate = self.subscribe_gate.lock().unwrap().take();
+            if let Some((gate, fails)) = gate {
+                gate.notified().await;
+                if fails {
+                    return Err(McpError::Protocol("simulated gated refusal".to_string()));
+                }
+            }
+            if self.subscribe_refuses.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(McpError::Protocol("simulated subscribe refusal".to_string()));
+            }
             self.subscribed.lock().unwrap().insert(uri.to_string());
             Ok(())
         }
         async fn unsubscribe(&self, uri: &str, _ctx: &CallContext) -> McpResult<()> {
             use std::sync::atomic::Ordering::SeqCst;
+            self.unsubscribe_attempts.fetch_add(1, SeqCst);
+            let gate = self.unsubscribe_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
             if self.unsubscribe_hangs.load(SeqCst) {
                 std::future::pending::<()>().await;
             }
@@ -6057,6 +6288,140 @@ mod tests {
             .await
             .expect("unregister must bound the wait on unsubscribes")
             .unwrap();
+    }
+
+    /// A `subscribe` that outlives `unregister`'s removal fails and rolls itself back, and
+    /// `unregister` stays inside one window while an unsubscribe hangs.
+    #[tokio::test(start_paused = true)]
+    async fn unregister_bounds_to_one_window_and_a_racing_subscribe_rolls_itself_back() {
+        let (broker, _store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "res").await;
+        let server = Arc::new(
+            ResourceMock::new("res")
+                .with_text_resource("file:///a", "A")
+                .with_text_resource("file:///b", "B"),
+        );
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let mut call_ctx = CallContext::test();
+        call_ctx.inv.context_id = Some(ctx);
+        let id = InstanceId::new("res");
+        broker.subscribe(&id, "file:///a", &call_ctx).await.unwrap();
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *server.read_gate.lock().unwrap() = Some(gate.clone());
+        let racing = {
+            let (broker, id, call_ctx) = (broker.clone(), id.clone(), call_ctx.clone());
+            tokio::spawn(async move { broker.subscribe(&id, "file:///b", &call_ctx).await })
+        };
+        while server.read_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+        server.unsubscribe_hangs.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let start = tokio::time::Instant::now();
+        let unregister = {
+            let (broker, id) = (broker.clone(), id.clone());
+            tokio::spawn(async move { broker.unregister(&id).await })
+        };
+        sleep(Duration::from_secs(1)).await;
+        gate.notify_one();
+        assert!(racing.await.unwrap().is_err(), "the instance was gone before the row");
+        unregister.await.unwrap().unwrap();
+
+        assert_eq!(
+            server.unsubscribe_attempts.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the sweep reached a; the racing subscribe undid its own stream",
+        );
+        assert!(broker.subscriptions.lock().await.is_empty());
+        assert!(
+            start.elapsed() < SUBSCRIPTION_TEARDOWN_TIMEOUT + SUBSCRIPTION_TEARDOWN_TIMEOUT / 2 + Duration::from_secs(1),
+            "took {:?}",
+            start.elapsed(),
+        );
+    }
+
+    /// Idle URIs leave nothing in the lock map, even when a waiter is cancelled.
+    #[tokio::test]
+    async fn the_uri_lock_map_does_not_keep_idle_entries() {
+        let (broker, _store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "res").await;
+        let server = Arc::new(
+            ResourceMock::new("res")
+                .with_text_resource("file:///a", "A")
+                .with_text_resource("file:///b", "B"),
+        );
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let id = InstanceId::new("res");
+        for uri in ["file:///a", "file:///b"] {
+            broker.subscribe(&id, uri, &call_for(ctx)).await.unwrap();
+        }
+        broker.unsubscribe(&id, "file:///a", &call_for(ctx)).await.unwrap();
+        broker.clear_binding(&ctx).await.unwrap();
+        assert!(broker.uri_locks.lock().unwrap().is_empty());
+
+        let held = broker.lock_uri(&id, "file:///a").await;
+        let waiter = {
+            let (broker, id) = (broker.clone(), id.clone());
+            tokio::spawn(async move { drop(broker.lock_uri(&id, "file:///a").await) })
+        };
+        settle().await;
+        waiter.abort();
+        let _ = waiter.await;
+        drop(held);
+        assert!(broker.uri_locks.lock().unwrap().is_empty(), "a cancelled waiter must not pin the entry");
+    }
+
+    /// Unbinding a context whose servers never answer `unsubscribe` waits once.
+    #[tokio::test(start_paused = true)]
+    async fn clear_binding_bounds_the_wait_on_unresponsive_unsubscribes() {
+        let (broker, _store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "res").await;
+        let mut mock = ResourceMock::new("res");
+        for n in 0..4 {
+            mock = mock.with_text_resource(&format!("file:///{n}"), "x");
+        }
+        let server = Arc::new(mock);
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let mut call_ctx = CallContext::test();
+        call_ctx.inv.context_id = Some(ctx);
+        let id = InstanceId::new("res");
+        for n in 0..4 {
+            broker.subscribe(&id, &format!("file:///{n}"), &call_ctx).await.unwrap();
+        }
+
+        server.unsubscribe_hangs.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(SUBSCRIPTION_TEARDOWN_TIMEOUT + Duration::from_secs(1), broker.clear_binding(&ctx))
+            .await
+            .expect("clear_binding must bound the wait on unsubscribes")
+            .unwrap();
+        assert_eq!(server.unsubscribe_attempts.load(std::sync::atomic::Ordering::SeqCst), 4, "every uri is unsubscribed");
+    }
+
+    /// Narrowing a binding away from a server that never answers `unsubscribe` waits once.
+    #[tokio::test(start_paused = true)]
+    async fn unbind_bounds_the_wait_on_unresponsive_unsubscribes() {
+        let (broker, _store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "res").await;
+        let mut mock = ResourceMock::new("res");
+        for n in 0..4 {
+            mock = mock.with_text_resource(&format!("file:///{n}"), "x");
+        }
+        let server = Arc::new(mock);
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let mut call_ctx = CallContext::test();
+        call_ctx.inv.context_id = Some(ctx);
+        let id = InstanceId::new("res");
+        for n in 0..4 {
+            broker.subscribe(&id, &format!("file:///{n}"), &call_ctx).await.unwrap();
+        }
+
+        server.unsubscribe_hangs.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(SUBSCRIPTION_TEARDOWN_TIMEOUT + Duration::from_secs(1), broker.unbind(ctx, &id))
+            .await
+            .expect("unbind must bound the wait on unsubscribes")
+            .unwrap();
+        assert_eq!(server.unsubscribe_attempts.load(std::sync::atomic::Ordering::SeqCst), 4, "every uri is unsubscribed");
     }
 
     /// An external server whose tool list the test can change.
@@ -6401,6 +6766,607 @@ mod tests {
         assert!(!server_handle.was_subscribed("file:///c"));
         let unsubs = server_handle.unsubscribed_uris();
         assert_eq!(unsubs.len(), 3, "each uri unsubscribed once");
+    }
+
+    /// A server that refuses the subscribe leaves no root block or parent row.
+    #[tokio::test]
+    async fn a_refused_subscribe_leaves_nothing_behind() {
+        let (broker, store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        server.subscribe_refuses.store(true, std::sync::atomic::Ordering::SeqCst);
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let mut call_ctx = CallContext::test();
+        call_ctx.inv.context_id = Some(ctx);
+
+        broker
+            .subscribe(&InstanceId::new("res"), "file:///a", &call_ctx)
+            .await
+            .expect_err("the server refused");
+
+        assert!(resource_blocks_in(&store, ctx).is_empty(), "no root block");
+        assert!(broker.resource_parents.lock().await.is_empty(), "no parent row");
+        assert!(broker.subscriptions.lock().await.is_empty(), "no subscription row");
+    }
+
+    /// A subscribe whose first read fails does not leave the server streaming for nobody.
+    #[tokio::test]
+    async fn a_subscribe_whose_read_fails_is_rolled_back_upstream() {
+        let (broker, _store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        server.make_read_fail(true);
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let mut call_ctx = CallContext::test();
+        call_ctx.inv.context_id = Some(ctx);
+
+        broker
+            .subscribe(&InstanceId::new("res"), "file:///a", &call_ctx)
+            .await
+            .expect_err("the read failed");
+
+        assert!(!server.was_subscribed("file:///a"), "the upstream subscription is undone");
+        assert!(broker.subscriptions.lock().await.is_empty());
+    }
+
+    /// A subscribe still reading its first block counts as a watcher: another
+    /// context's unsubscribe must not stop the shared stream under it.
+    #[tokio::test]
+    async fn an_in_flight_subscribe_keeps_the_stream_alive() {
+        let (broker, store, ctx_a) = wired_broker().await;
+        let ctx_c = ContextId::new();
+        store.create_document(ctx_c, DocumentKind::File, Some("rust".into())).unwrap();
+        bind(&broker, ctx_a, "res").await;
+        bind(&broker, ctx_c, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let id = InstanceId::new("res");
+        let mut call_a = CallContext::test();
+        call_a.inv.context_id = Some(ctx_a);
+        let mut call_c = CallContext::test();
+        call_c.inv.context_id = Some(ctx_c);
+        broker.subscribe(&id, "file:///a", &call_a).await.unwrap();
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *server.read_gate.lock().unwrap() = Some(gate.clone());
+        let racing = {
+            let (broker, id, call_c) = (broker.clone(), id.clone(), call_c.clone());
+            tokio::spawn(async move { broker.subscribe(&id, "file:///a", &call_c).await })
+        };
+        while server.read_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+
+        // The URI lock queues a's unsubscribe behind c's subscribe.
+        let unsub = {
+            let (broker, id, call_a) = (broker.clone(), id.clone(), call_a.clone());
+            tokio::spawn(async move { broker.unsubscribe(&id, "file:///a", &call_a).await })
+        };
+        settle().await;
+        assert!(!unsub.is_finished(), "a waits for c's subscribe");
+        assert!(server.was_subscribed("file:///a"));
+
+        gate.notify_one();
+        racing.await.unwrap().unwrap();
+        unsub.await.unwrap().unwrap();
+        assert!(server.was_subscribed("file:///a"), "c's subscribe completed with a live stream");
+    }
+
+    /// A subscribe cancelled mid-read stops counting as a watcher: the last
+    /// real watcher's unsubscribe still stops the stream.
+    #[tokio::test]
+    async fn a_cancelled_subscribe_does_not_keep_the_stream_alive() {
+        let (broker, store, ctx_a) = wired_broker().await;
+        let ctx_c = ContextId::new();
+        store.create_document(ctx_c, DocumentKind::File, Some("rust".into())).unwrap();
+        bind(&broker, ctx_a, "res").await;
+        bind(&broker, ctx_c, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let id = InstanceId::new("res");
+        let mut call_a = CallContext::test();
+        call_a.inv.context_id = Some(ctx_a);
+        let mut call_c = CallContext::test();
+        call_c.inv.context_id = Some(ctx_c);
+        broker.subscribe(&id, "file:///a", &call_a).await.unwrap();
+
+        *server.read_gate.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
+        let racing = {
+            let (broker, id, call_c) = (broker.clone(), id.clone(), call_c.clone());
+            tokio::spawn(async move { broker.subscribe(&id, "file:///a", &call_c).await })
+        };
+        while server.read_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+        racing.abort();
+        let _ = racing.await;
+
+        broker.unsubscribe(&id, "file:///a", &call_a).await.unwrap();
+        assert!(!server.was_subscribed("file:///a"), "no watcher is left, so the stream stops");
+    }
+
+    /// Let spawned tasks run to their next await without a clock.
+    async fn settle() {
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn call_for(ctx: ContextId) -> CallContext {
+        let mut c = CallContext::test();
+        c.inv.context_id = Some(ctx);
+        c
+    }
+
+    /// A rollback that deferred to a sibling's subscribe must not strand the stream when
+    /// that subscribe then fails.
+    #[tokio::test]
+    async fn a_rollback_beside_a_failing_sibling_still_stops_the_stream() {
+        let (broker, store, ctx_a) = wired_broker().await;
+        let ctx_b = ContextId::new();
+        store.create_document(ctx_b, DocumentKind::File, Some("rust".into())).unwrap();
+        bind(&broker, ctx_a, "res").await;
+        bind(&broker, ctx_b, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let id = InstanceId::new("res");
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *server.subscribe_gate.lock().unwrap() = Some((gate.clone(), true));
+        let b = {
+            let (broker, id, call) = (broker.clone(), id.clone(), call_for(ctx_b));
+            tokio::spawn(async move { broker.subscribe(&id, "file:///a", &call).await })
+        };
+        while server.subscribe_calls.load(std::sync::atomic::Ordering::SeqCst) < 1 {
+            tokio::task::yield_now().await;
+        }
+        server.make_read_fail(true);
+        let a = {
+            let (broker, id, call) = (broker.clone(), id.clone(), call_for(ctx_a));
+            tokio::spawn(async move { broker.subscribe(&id, "file:///a", &call).await })
+        };
+        settle().await;
+        gate.notify_one();
+        b.await.unwrap().expect_err("b's subscribe was refused");
+        a.await.unwrap().expect_err("a's read failed");
+
+        assert!(!server.was_subscribed("file:///a"), "nobody watches; the stream must stop");
+        assert!(broker.subscriptions.lock().await.is_empty());
+    }
+
+    /// `clear_binding` must not stop a stream a concurrent subscribe from another context joined.
+    #[tokio::test]
+    async fn clear_binding_leaves_a_stream_an_in_flight_subscribe_joined() {
+        let (broker, store, ctx_a) = wired_broker().await;
+        let ctx_c = ContextId::new();
+        store.create_document(ctx_c, DocumentKind::File, Some("rust".into())).unwrap();
+        bind(&broker, ctx_a, "res").await;
+        bind(&broker, ctx_c, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let id = InstanceId::new("res");
+        broker.subscribe(&id, "file:///a", &call_for(ctx_a)).await.unwrap();
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *server.read_gate.lock().unwrap() = Some(gate.clone());
+        let c = {
+            let (broker, id, call) = (broker.clone(), id.clone(), call_for(ctx_c));
+            tokio::spawn(async move { broker.subscribe(&id, "file:///a", &call).await })
+        };
+        while server.read_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+        let clear = {
+            let (broker, ctx_a) = (broker.clone(), ctx_a);
+            tokio::spawn(async move { broker.clear_binding(&ctx_a).await })
+        };
+        settle().await;
+        gate.notify_one();
+        c.await.unwrap().unwrap();
+        clear.await.unwrap().unwrap();
+
+        assert!(server.was_subscribed("file:///a"), "c ended subscribed, so the stream is live");
+        assert!(broker.subscriptions.lock().await.get(&ctx_c).is_some());
+    }
+
+    /// An unsubscribe whose check passed must not stop a stream a subscribe joins before
+    /// the upstream call lands.
+    #[tokio::test]
+    async fn an_unsubscribe_does_not_stop_a_stream_a_subscribe_joins() {
+        let (broker, store, ctx_a) = wired_broker().await;
+        let ctx_c = ContextId::new();
+        store.create_document(ctx_c, DocumentKind::File, Some("rust".into())).unwrap();
+        bind(&broker, ctx_a, "res").await;
+        bind(&broker, ctx_c, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let id = InstanceId::new("res");
+        broker.subscribe(&id, "file:///a", &call_for(ctx_a)).await.unwrap();
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *server.unsubscribe_gate.lock().unwrap() = Some(gate.clone());
+        let a = {
+            let (broker, id, call) = (broker.clone(), id.clone(), call_for(ctx_a));
+            tokio::spawn(async move { broker.unsubscribe(&id, "file:///a", &call).await })
+        };
+        while server.unsubscribe_attempts.load(std::sync::atomic::Ordering::SeqCst) < 1 {
+            tokio::task::yield_now().await;
+        }
+        let c = {
+            let (broker, id, call) = (broker.clone(), id.clone(), call_for(ctx_c));
+            tokio::spawn(async move { broker.subscribe(&id, "file:///a", &call).await })
+        };
+        settle().await;
+        gate.notify_one();
+        a.await.unwrap().unwrap();
+        c.await.unwrap().unwrap();
+
+        assert!(server.was_subscribed("file:///a"), "c's subscribe came last; its stream is live");
+    }
+
+    /// A subscribe that lands after `unregister` removed the instance leaves no row behind,
+    /// and the id is usable again once re-registered.
+    #[tokio::test]
+    async fn a_subscribe_racing_unregister_leaves_no_row() {
+        let (broker, _store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let id = InstanceId::new("res");
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *server.read_gate.lock().unwrap() = Some(gate.clone());
+        let racing = {
+            let (broker, id, call) = (broker.clone(), id.clone(), call_for(ctx));
+            tokio::spawn(async move { broker.subscribe(&id, "file:///a", &call).await })
+        };
+        while server.read_count() < 1 {
+            tokio::task::yield_now().await;
+        }
+        broker.unregister(&id).await.unwrap();
+        gate.notify_one();
+        let raced = racing.await.unwrap();
+
+        assert!(raced.is_err(), "the instance was gone before the row; got {raced:?}");
+        assert!(
+            broker.subscriptions.lock().await.values().all(|set| set.is_empty()),
+            "no row for the removed instance",
+        );
+
+        let again = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(again.clone(), InstancePolicy::default()).await.unwrap();
+        broker.subscribe(&id, "file:///a", &call_for(ctx)).await.unwrap();
+        assert!(again.was_subscribed("file:///a"));
+        broker.unsubscribe(&id, "file:///a", &call_for(ctx)).await.unwrap();
+        assert!(!again.was_subscribed("file:///a"), "no phantom watcher keeps the stream");
+    }
+
+    /// Dropping several hung instances from a binding costs one window, not one each.
+    #[tokio::test(start_paused = true)]
+    async fn set_binding_bounds_all_departed_instances_to_one_window() {
+        let (broker, _store, ctx) = wired_broker().await;
+        let names = ["r1", "r2", "r3"];
+        let binding = ContextToolBinding::with_instances(names.iter().map(|n| InstanceId::new(*n)).collect());
+        broker.set_binding(ctx, binding).await.unwrap();
+        let mut servers = Vec::new();
+        for n in names {
+            let s = Arc::new(ResourceMock::new(n).with_text_resource("file:///a", "A"));
+            broker.register(s.clone(), InstancePolicy::default()).await.unwrap();
+            broker.subscribe(&InstanceId::new(n), "file:///a", &call_for(ctx)).await.unwrap();
+            s.unsubscribe_hangs.store(true, std::sync::atomic::Ordering::SeqCst);
+            servers.push(s);
+        }
+
+        let start = tokio::time::Instant::now();
+        broker.set_binding(ctx, ContextToolBinding::new()).await.unwrap();
+
+        assert!(
+            start.elapsed() < SUBSCRIPTION_TEARDOWN_TIMEOUT + Duration::from_secs(1),
+            "three hung instances share one window; took {:?}",
+            start.elapsed(),
+        );
+        for s in &servers {
+            assert_eq!(s.unsubscribe_attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+    }
+
+    /// A subscribe dropped between the upstream call and its row leaves no stream behind.
+    #[tokio::test]
+    async fn a_cancelled_subscribe_stops_the_stream_it_started() {
+        let (broker, _store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let id = InstanceId::new("res");
+
+        *server.read_gate.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
+        let racing = {
+            let (broker, id, call) = (broker.clone(), id.clone(), call_for(ctx));
+            tokio::spawn(async move { broker.subscribe(&id, "file:///a", &call).await })
+        };
+        while server.read_count() < 1 {
+            tokio::task::yield_now().await;
+        }
+        assert!(server.was_subscribed("file:///a"));
+        racing.abort();
+        let _ = racing.await;
+        settle().await;
+
+        assert!(!server.was_subscribed("file:///a"), "no watcher exists, so the stream stops");
+    }
+
+    /// A subscribe whose root block cannot be written has no parent for updates to
+    /// thread under; it fails and stops the stream rather than recording a dead row.
+    #[tokio::test]
+    async fn a_subscribe_whose_block_insert_fails_is_rolled_back() {
+        let (broker, _store, _ctx) = wired_broker().await;
+        let orphan = ContextId::new(); // no document: the block insert errors
+        bind(&broker, orphan, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let mut call_ctx = CallContext::test();
+        call_ctx.inv.context_id = Some(orphan);
+
+        broker
+            .subscribe(&InstanceId::new("res"), "file:///a", &call_ctx)
+            .await
+            .expect_err("no parent block exists");
+
+        assert!(!server.was_subscribed("file:///a"), "the upstream subscription is undone");
+        assert!(broker.subscriptions.lock().await.is_empty(), "no subscription row");
+    }
+
+    /// One context's unsubscribe must not stop a sibling's stream for the same URI.
+    #[tokio::test]
+    async fn unsubscribe_keeps_the_upstream_stream_while_a_sibling_watches() {
+        let (broker, store, ctx_a) = wired_broker().await;
+        let ctx_b = ContextId::new();
+        store.create_document(ctx_b, DocumentKind::File, Some("rust".into())).unwrap();
+        bind(&broker, ctx_a, "res").await;
+        bind(&broker, ctx_b, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let id = InstanceId::new("res");
+        let mut call_a = CallContext::test();
+        call_a.inv.context_id = Some(ctx_a);
+        let mut call_b = CallContext::test();
+        call_b.inv.context_id = Some(ctx_b);
+        broker.subscribe(&id, "file:///a", &call_a).await.unwrap();
+        broker.subscribe(&id, "file:///a", &call_b).await.unwrap();
+
+        broker.unsubscribe(&id, "file:///a", &call_a).await.unwrap();
+        assert!(server.was_subscribed("file:///a"), "context b still watches");
+        assert!(server.unsubscribed_uris().is_empty());
+
+        broker.unsubscribe(&id, "file:///a", &call_b).await.unwrap();
+        assert!(!server.was_subscribed("file:///a"), "the last watcher stops the stream");
+    }
+
+    /// A failed durable delete leaves the binding and its subscriptions live.
+    #[tokio::test]
+    async fn a_failed_binding_delete_leaves_subscriptions_live() {
+        let (broker, _store, _unused) = wired_broker().await;
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        broker.set_db(d.kernel_db().clone()).await;
+        let ctx = crate::kj::test_helpers::register_context(
+            &d,
+            Some("poisoned-binding"),
+            None,
+            PrincipalId::system(),
+        );
+        let store = broker.documents.read().await.clone().unwrap();
+        store.create_document(ctx, DocumentKind::File, Some("rust".into())).unwrap();
+        bind(&broker, ctx, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let id = InstanceId::new("res");
+        let mut call_ctx = CallContext::test();
+        call_ctx.inv.context_id = Some(ctx);
+        broker.subscribe(&id, "file:///a", &call_ctx).await.unwrap();
+
+        d.kernel_db().lock().fail_context_binding_deletes_for_test().unwrap();
+        let err = broker.clear_binding(&ctx).await.expect_err("the durable delete fails");
+        assert!(matches!(err, McpError::BindingNotPersisted { .. }), "{err:?}");
+
+        assert!(server.was_subscribed("file:///a"), "no upstream unsubscribe");
+        assert!(broker.subscriptions.lock().await.contains_key(&ctx));
+        assert!(!broker.resource_parents.lock().await.is_empty());
+        assert!(broker.bindings.read().await.contains_key(&ctx), "cached binding stays");
+    }
+
+    /// The insert check refuses only a revocation during the subscribe: a context may
+    /// subscribe to an instance it is not bound to, as before (whether it should is a
+    /// capability question of its own).
+    #[tokio::test]
+    async fn a_subscribe_to_an_unbound_instance_is_not_refused_as_revoked() {
+        let (broker, _store, ctx) = wired_broker().await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let mut call_ctx = CallContext::test();
+        call_ctx.inv.context_id = Some(ctx);
+        broker
+            .subscribe(&InstanceId::new("res"), "file:///a", &call_ctx)
+            .await
+            .expect("no binding changed during the subscribe");
+        assert!(server.was_subscribed("file:///a"));
+    }
+
+    /// A subscribe whose row would land after `clear_binding` swept must fail and leave nothing.
+    #[tokio::test]
+    async fn a_subscribe_in_flight_during_clear_binding_leaves_nothing_behind() {
+        let (broker, _store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let id = InstanceId::new("res");
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *server.read_gate.lock().unwrap() = Some(gate.clone());
+        let racing = {
+            let (broker, id, call) = (broker.clone(), id.clone(), call_for(ctx));
+            tokio::spawn(async move { broker.subscribe(&id, "file:///a", &call).await })
+        };
+        while server.read_count() < 1 {
+            tokio::task::yield_now().await;
+        }
+        broker.clear_binding(&ctx).await.unwrap();
+        gate.notify_one();
+        let raced = racing.await.unwrap();
+
+        assert!(raced.is_err(), "the binding was revoked before the row; got {raced:?}");
+        assert!(broker.subscriptions.lock().await.is_empty(), "no row for the revoked context");
+        assert!(broker.resource_parents.lock().await.is_empty(), "no parent for the revoked context");
+        assert!(!server.was_subscribed("file:///a"), "nobody watches; the stream must stop");
+    }
+
+    /// Same, for a `set_binding` that narrows the instance away.
+    #[tokio::test]
+    async fn a_subscribe_in_flight_during_a_narrowing_leaves_nothing_behind() {
+        let (broker, _store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let id = InstanceId::new("res");
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *server.read_gate.lock().unwrap() = Some(gate.clone());
+        let racing = {
+            let (broker, id, call) = (broker.clone(), id.clone(), call_for(ctx));
+            tokio::spawn(async move { broker.subscribe(&id, "file:///a", &call).await })
+        };
+        while server.read_count() < 1 {
+            tokio::task::yield_now().await;
+        }
+        broker.set_binding(ctx, ContextToolBinding::new()).await.unwrap();
+        gate.notify_one();
+        let raced = racing.await.unwrap();
+
+        assert!(raced.is_err(), "the binding was narrowed before the row; got {raced:?}");
+        assert!(broker.subscriptions.lock().await.is_empty(), "no row for the narrowed context");
+        assert!(broker.resource_parents.lock().await.is_empty(), "no parent for the narrowed context");
+        assert!(!server.was_subscribed("file:///a"), "nobody watches; the stream must stop");
+    }
+
+    /// A subscribe cancelled after its read succeeded leaves no parent entry behind.
+    #[tokio::test]
+    async fn a_cancelled_subscribe_after_its_read_leaves_no_parent() {
+        let (broker, _store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let id = InstanceId::new("res");
+
+        // Holding `subscriptions` parks the subscribe between its read and its row.
+        let held = broker.subscriptions.lock().await;
+        let racing = {
+            let (broker, id, call) = (broker.clone(), id.clone(), call_for(ctx));
+            tokio::spawn(async move { broker.subscribe(&id, "file:///a", &call).await })
+        };
+        while server.read_count() < 1 {
+            tokio::task::yield_now().await;
+        }
+        settle().await;
+        assert!(!broker.resource_parents.lock().await.is_empty(), "the read seeded a parent");
+        racing.abort();
+        let _ = racing.await;
+        drop(held);
+        settle().await;
+
+        assert!(!server.was_subscribed("file:///a"), "the stream stops");
+        assert!(broker.resource_parents.lock().await.is_empty(), "the compensation drops the parent");
+    }
+
+    /// An abandoned teardown must not remove a row a later subscribe re-created.
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_release_leaves_a_row_a_later_subscribe_made() {
+        let (broker, _store, ctx) = wired_broker().await;
+        let (fine_id, hung_id) = (InstanceId::new("fine"), InstanceId::new("hung"));
+        broker
+            .set_binding(ctx, ContextToolBinding::with_instances(vec![fine_id.clone(), hung_id.clone()]))
+            .await
+            .unwrap();
+        let fine = Arc::new(ResourceMock::new("fine").with_text_resource("file:///a", "A"));
+        let hung = Arc::new(ResourceMock::new("hung").with_text_resource("file:///b", "B"));
+        broker.register(fine.clone(), InstancePolicy::default()).await.unwrap();
+        broker.register(hung.clone(), InstancePolicy::default()).await.unwrap();
+        broker.subscribe(&fine_id, "file:///a", &call_for(ctx)).await.unwrap();
+        broker.subscribe(&hung_id, "file:///b", &call_for(ctx)).await.unwrap();
+        hung.unsubscribe_hangs.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let items = vec![
+            (ctx, fine_id.clone(), "file:///a".to_string()),
+            (ctx, hung_id.clone(), "file:///b".to_string()),
+        ];
+        let window = Duration::from_secs(2);
+        let release = {
+            let broker = broker.clone();
+            tokio::spawn(async move { broker.release_bounded(items, None, "test", window).await })
+        };
+        settle().await;
+        assert!(!fine.was_subscribed("file:///a"), "the first release finished");
+        broker.subscribe(&fine_id, "file:///a", &call_for(ctx)).await.unwrap();
+        release.await.unwrap();
+
+        assert!(fine.was_subscribed("file:///a"), "the re-subscribed stream is live");
+        assert!(
+            broker.subscriptions.lock().await.get(&ctx).is_some_and(|s| s.contains(&(fine_id, "file:///a".to_string()))),
+            "the re-created row survives the abandonment",
+        );
+    }
+
+    /// A hung `unsubscribe` is bounded on its own: the caller gets an error, the row is gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_unsubscribe_call_times_out_and_still_drops_the_row() {
+        let (broker, _store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let id = InstanceId::new("res");
+        broker.subscribe(&id, "file:///a", &call_for(ctx)).await.unwrap();
+        server.unsubscribe_hangs.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let res = tokio::time::timeout(
+            SUBSCRIPTION_TEARDOWN_TIMEOUT + Duration::from_secs(1),
+            broker.unsubscribe(&id, "file:///a", &call_for(ctx)),
+        )
+        .await
+        .expect("the server call must be bounded on its own");
+
+        assert!(res.is_err(), "the timeout is reported");
+        assert!(broker.subscriptions.lock().await.is_empty());
+        assert!(broker.resource_parents.lock().await.is_empty());
+        assert!(broker.uri_locks.lock().unwrap().is_empty());
+    }
+
+    /// A short window returns on time; the background release finishes after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_past_its_window_finishes_in_the_background() {
+        let (broker, _store, ctx) = wired_broker().await;
+        bind(&broker, ctx, "res").await;
+        let server = Arc::new(ResourceMock::new("res").with_text_resource("file:///a", "A"));
+        broker.register(server.clone(), InstancePolicy::default()).await.unwrap();
+        let id = InstanceId::new("res");
+        broker.subscribe(&id, "file:///a", &call_for(ctx)).await.unwrap();
+
+        // The lock is busy, so the release queues behind it past the window.
+        let held = broker.lock_uri(&id, "file:///a").await;
+        let start = tokio::time::Instant::now();
+        broker
+            .release_bounded(
+                vec![(ctx, id.clone(), "file:///a".to_string())],
+                None,
+                "test",
+                Duration::from_secs(1),
+            )
+            .await;
+        assert!(start.elapsed() < Duration::from_secs(2), "returned within the window");
+        assert!(broker.subscriptions.lock().await.contains_key(&ctx), "the row waits for the lock");
+
+        drop(held);
+        settle().await;
+        assert!(broker.subscriptions.lock().await.is_empty(), "the background release dropped the row");
+        assert!(broker.resource_parents.lock().await.is_empty());
+        assert!(!server.was_subscribed("file:///a"));
     }
 
     /// `unbind` sweeps `subscriptions` and `resource_parents` for this context.
@@ -7514,6 +8480,7 @@ mod tests {
                 tool_snapshots: Mutex::new(HashMap::new()),
             parked_snapshots: Mutex::new(HashMap::new()),
                 subscriptions: Mutex::new(HashMap::new()),
+                uri_locks: std::sync::Mutex::new(HashMap::new()),
                 resource_parents: Mutex::new(HashMap::new()),
                 builtin_hooks: BuiltinHookRegistry::new(),
                 kernel: RwLock::new(None),
@@ -8897,14 +9864,14 @@ mod tests {
         assert!(text.contains("script file") && text.contains("`./<file>`"), "the denial names the fix: {text}");
 
         // A command kaish cannot parse is a syntax error, not a policy
-        // denial: say so, carry kaish's message, and name both fixes.
+        // denial: say so, carry kaish's message, and name the check.
         let mut call = params("svc", "shell");
         call.arguments = serde_json::json!({ "command": "for x in a b; do echo $x; done | (cat)" });
         let err = broker.call_tool(call, &ctx, CancellationToken::new()).await
             .expect_err("an unparseable command is denied");
         let text = format!("{err}");
         assert!(text.contains("kaish cannot parse this command") && text.contains("help syntax")
-            && text.contains("script file"), "the parse denial names its cause and fixes: {text}");
+            && text.contains("shell_check"), "the parse denial names its cause and fixes: {text}");
         assert!(!text.contains("no execution plan"), "{text}");
 
         // kaish's error quotes the command, and the broker keeps only the
@@ -8916,7 +9883,7 @@ mod tests {
         let err = broker.call_tool(call, &ctx, CancellationToken::new()).await
             .expect_err("an unparseable command is denied");
         let text = format!("{err}");
-        assert!(text.contains("kaish cannot parse this command") && text.contains("script file"),
+        assert!(text.contains("kaish cannot parse this command") && text.contains("shell_check"),
             "a long command keeps the cause and the fix: {text}");
 
         // Data-position occurrences of `sh -c` must not be blocked (a regex
@@ -10308,7 +11275,7 @@ mod tests {
             .await
             .expect_err("a broken gate.toml refuses even a read");
         let text = err.to_string();
-        assert!(text.contains("gate.toml") && text.contains("kj config reset gate.toml"), "{text}");
+        assert!(text.contains("gate.toml") && text.contains("kj config reset 'gate.toml'"), "{text}");
         assert!(text.contains("nope"), "the message names the bad key: {text}");
     }
 

@@ -345,7 +345,9 @@ impl KjDispatcher {
                 Err(e) => return KjResult::Err(format!("kj wait: {e}")),
             }
 
-            let in_flight = self.kernel().turn_in_flight(target);
+            // A deferred rotation still settling holds the label after its turn
+            // is gone: the wait is not over until the label has moved.
+            let in_flight = self.kernel().turn_in_flight(target) || self.kernel().turns().rotation_settling(target);
             if !in_flight && let Some((status, detail, output)) = &terminal {
                 return self.wait_report(target, &blocks, since_idx, &parsed, status,
                     Some(detail.clone()), output.clone(), "event", started);
@@ -488,7 +490,7 @@ impl KjDispatcher {
         let mut data = data.expect("wait_report always carries data");
         data["ask"] = serde_json::json!({ "request_id": id, "description": ask.description });
         KjResult::Ok {
-            message: format!("{message}\nask for you: kj ledger show {id}, then kj ledger allow {id} or kj ledger deny {id}"),
+            message: format!("{message}\nask for you: kj ledger show '{id}', then kj ledger allow '{id}' or kj ledger deny '{id}'"),
             content_type, ephemeral, data: Some(data),
         }
     }
@@ -995,6 +997,48 @@ mod tests {
         }
     }
 
+    /// A turn's completion is published before its deferred rotation settles.
+    /// `kj wait` returns only once the settlement is over and the label moved.
+    ///
+    /// Falsified by a wait that looks only at the turn registry.
+    #[tokio::test]
+    async fn wait_does_not_return_while_a_deferred_rotation_settles() {
+        use crate::runtime::turn_state::{PendingRotation, SignoffAsk};
+        let d = std::sync::Arc::new(test_dispatcher().await);
+        let principal = PrincipalId::new();
+        let context = register_context(&d, Some("rotating"), None, principal);
+        seed(&d, context, principal, &[(Role::User, BlockKind::Text, Status::Done, "go")]);
+        let turns = d.kernel().turns();
+        let lease = turns.begin(context);
+        turns.open_ingress(context, lease.id(), lease.interrupt());
+        let reservation = turns.try_reserve_rotation(context).expect("reserve");
+        let rotation = PendingRotation {
+            predecessor: context, successor: ContextId::new(), name: "rotating".into(),
+            principal, actor: principal, reviewer: None, session: kaijutsu_types::SessionId::new(),
+        };
+        assert!(matches!(turns.begin_rotation_signoff(context, reservation, rotation), SignoffAsk::Taken));
+        let (_taken, settlement) = lease.take_rotation().expect("the turn takes its rotation");
+        let completed = |lease_id| crate::flows::TurnFlow::Completed {
+            turn_id: lease_id, context_id: context, principal_id: principal,
+            output_block_id: None, reason: crate::flows::TurnStopReason::EndTurn, origin: Default::default(),
+        };
+        let event = completed(lease.id());
+        drop(lease);
+
+        let waiting = d.clone();
+        let waiter = tokio::spawn(async move {
+            waiting.dispatch(&[s("wait"), s("--timeout"), s("30")], &caller_with_context(context)).await
+        });
+        await_subscriber(&d, "turn.completed").await;
+        d.kernel().turn_flows().publish(event);
+        let mut waiter = waiter;
+        let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut waiter).await;
+        assert!(early.is_err(), "the wait returned while the rotation was still settling");
+        drop(settlement);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await.unwrap().unwrap();
+        assert_eq!(data_of(&result)["status"], "completed");
+    }
+
     #[tokio::test]
     async fn a_failed_turn_is_reported_as_failed_with_its_error() {
         let d = std::sync::Arc::new(test_dispatcher().await);
@@ -1097,7 +1141,7 @@ mod tests {
         assert_eq!(data["resolved_by"], "ledger");
         assert_eq!(data["ask"]["request_id"], request_id);
         assert_eq!(data["ask"]["description"], "shell_write: cargo check");
-        assert!(r.message().contains(&format!("kj ledger show {request_id}")), "{}", r.message());
+        assert!(r.message().contains(&format!("kj ledger show '{request_id}'")), "{}", r.message());
     }
 
     /// An ask the waiter cannot answer does not end its wait.

@@ -9,11 +9,13 @@
 //!   `Down` server stays down (`kj mcp reload` leaves a registered server
 //!   untouched), and subscribing to the resource again replaces a given-up
 //!   stream
+//! - resource subscriptions only over `subscriptions/listen`: a server that
+//!   negotiates a version before 2026-07-28 still serves tools and reads, but
+//!   `subscribe` refuses it
 //! - `tools/list_changed` marks the cached tool list stale; the next
 //!   `list_tools` fetches it again from the server
 //! - minimal `ClientHandler` that surfaces rmcp notifications as
-//!   `ServerNotification` on the broker-visible broadcast channel (nothing
-//!   subscribes yet — D-32)
+//!   `ServerNotification` on the broadcast channel the broker pumps
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -28,14 +30,14 @@ use rmcp::model::{
     ClientConfig, ContentBlock, CreateTaskResult, DEFAULT_MRTR_MAX_ROUNDS, ElicitRequestParams,
     ElicitResult, ElicitationAction, GetTaskParams, InputRequest, InputRequests, InputResponses,
     ProgressNotificationParam, ProtocolVersion, ReadResourceRequestParams, RequestMetaObject,
-    ResourceContents, SubscribeRequestParams, SubscriptionFilter, TaskPayload,
-    UnsubscribeRequestParams, UpdateTaskParams,
+    ResourceContents, SubscriptionFilter, TaskPayload,
+    UpdateTaskParams,
 };
 // Logging and roots are deprecated by SEP-2577 (rmcp 1.8.0+) — kept for now,
 // see the `enable_roots` comment on `BrokerClientHandler::with_responder`.
 #[allow(deprecated)]
 use rmcp::model::{ListRootsResult, LoggingLevel, LoggingMessageNotificationParam};
-use rmcp::service::{NotificationContext, Peer, RequestContext, RunningService};
+use rmcp::service::{ClientInitializeError, NotificationContext, Peer, RequestContext, RunningService};
 use rmcp::transport::TokioChildProcess;
 use rmcp::{ClientHandler, ClientLifecycleMode, ClientServiceExt, RoleClient};
 use tokio::process::Command;
@@ -43,6 +45,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use super::super::context::CallContext;
+use super::super::oauth::{McpOAuthConfig, McpOAuthConnectError, McpOAuthRegistry};
 use super::http_origin::{CONTEXT_META, OriginHeaders, TRACE_META, TURN_META};
 use super::super::error::{McpError, McpResult};
 use super::super::server_like::{McpServerLike, ServerNotification};
@@ -87,6 +90,9 @@ pub struct McpServerConfig {
     /// mcp.toml's `call_timeout_ms`. `None` falls back to
     /// `TimeoutPolicy::mcp_call_timeout_default`.
     pub call_timeout: Option<std::time::Duration>,
+    /// OAuth sign-in for an HTTP server, from mcp.toml's `oauth`. `None`
+    /// leaves the server unauthenticated (or on its static `headers`).
+    pub oauth: Option<crate::mcp::oauth::McpOAuthConfig>,
 }
 
 /// Async callback that answers MCP elicitation requests for an external server.
@@ -103,9 +109,8 @@ pub type ElicitationResponder = Arc<
 >;
 
 /// Minimal `ClientHandler` that translates rmcp notifications onto a
-/// broadcast channel of `ServerNotification`. Phase 1 subscribers: none
-/// (D-32). Unlike the legacy `KaijutsuClientHandler`, this one carries no
-/// FlowBus references.
+/// broadcast channel of `ServerNotification`, which the broker pumps. It
+/// carries no FlowBus references.
 #[derive(Clone)]
 struct BrokerClientHandler {
     info: ClientConfig,
@@ -146,6 +151,14 @@ impl BrokerClientHandler {
             elicitation_responder,
             tools_dirty: Arc::default(),
         }
+    }
+
+    /// Clone this handler with a different advertised `protocol_version`, used
+    /// when falling back to a legacy `initialize` handshake.
+    fn with_protocol_version(&self, protocol_version: ProtocolVersion) -> Self {
+        let mut handler = self.clone();
+        handler.info.protocol_version = protocol_version;
+        handler
     }
 }
 
@@ -280,15 +293,16 @@ impl ClientHandler for BrokerClientHandler {
         }
     }
 
+    /// Resource updates arrive on `subscriptions/listen` streams; one on the
+    /// main session answers no subscription of ours, so it is logged, not
+    /// forwarded.
     fn on_resource_updated(
         &self,
         params: rmcp::model::ResourceUpdatedNotificationParam,
         _context: NotificationContext<RoleClient>,
     ) -> impl std::future::Future<Output = ()> + Send + '_ {
-        let tx = self.tx.clone();
-        async move {
-            let _ = tx.send(ServerNotification::ResourceUpdated { uri: params.uri });
-        }
+        tracing::debug!(uri = %params.uri, "dropping resources/updated sent outside a subscriptions/listen stream");
+        std::future::ready(())
     }
 
     fn on_prompt_list_changed(
@@ -346,6 +360,45 @@ fn http_transport(
             .custom_headers(headers);
     let client = OriginHeaders::reqwest()
         .map_err(|e| McpError::Protocol(format!("could not build an HTTP client: {e}")))?;
+    Ok(rmcp::transport::StreamableHttpClientTransport::with_client(client, transport_config))
+}
+
+/// Build the streamable-HTTP transport for an `oauth` server: [`http_transport`]'s
+/// URL and headers, with each request carrying the bearer token of the stored
+/// sign-in. rmcp refreshes it through the file store when the server rejects it.
+///
+/// Built per handshake attempt, so a protocol fallback gets a fresh manager
+/// from the same stored grant.
+async fn oauth_http_transport(
+    config: &McpServerConfig,
+    oauth_config: &McpOAuthConfig,
+    registry: &McpOAuthRegistry,
+) -> McpResult<
+    rmcp::transport::StreamableHttpClientTransport<
+        rmcp::transport::AuthClient<OriginHeaders<reqwest::Client>>,
+    >,
+> {
+    let url = config
+        .url
+        .as_deref()
+        .ok_or_else(|| McpError::Protocol("StreamableHttp transport requires url".to_string()))?;
+    let headers = http_headers(config)?;
+    let manager = registry
+        .build_auth_manager(&config.name, url, oauth_config)
+        .await
+        .map_err(|e| match e {
+            McpOAuthConnectError::NotSignedIn { .. } => McpError::Protocol(format!(
+                "MCP server '{0}' is not signed in; run kj mcp login '{0}'",
+                config.name
+            )),
+            other => McpError::Protocol(format!("{other}; run kj mcp login '{}'", config.name)),
+        })?;
+    let transport_config =
+        rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig::with_uri(url)
+            .custom_headers(headers);
+    let origin = OriginHeaders::reqwest()
+        .map_err(|e| McpError::Protocol(format!("could not build an HTTP client: {e}")))?;
+    let client = rmcp::transport::AuthClient::new(origin, manager);
     Ok(rmcp::transport::StreamableHttpClientTransport::with_client(client, transport_config))
 }
 
@@ -436,12 +489,54 @@ fn init_error(e: impl std::fmt::Display) -> McpError {
     McpError::Protocol(format!("init: {e}"))
 }
 
-/// Open the connection `config.transport` names and run the MCP handshake
-/// over it.
-async fn serve_transport(
+enum ServeAttemptError {
+    Setup(McpError),
+    Init(Box<ClientInitializeError>),
+}
+
+impl ServeAttemptError {
+    fn into_mcp_error(self, config: &McpServerConfig) -> McpError {
+        match self {
+            Self::Setup(err) => err,
+            Self::Init(err) => init_failure(config, *err),
+        }
+    }
+}
+
+/// Actionable message when an HTTP MCP server rejects an unauthenticated or
+/// expired connect attempt (`initialize` or initial `tools/list`).
+fn connect_auth_error(config: &McpServerConfig) -> McpError {
+    if config.oauth.is_some() {
+        McpError::Protocol(format!(
+            "OAuth authorization expired or revoked for MCP server '{0}'; run kj mcp login '{0}'",
+            config.name
+        ))
+    } else {
+        McpError::Protocol(format!(
+            "MCP server '{0}' answered 401 Unauthorized; if it uses OAuth, add `oauth = true` (or \
+             a [servers.{0}.oauth] table) to mcp.toml and run kj mcp login '{0}'",
+            config.name
+        ))
+    }
+}
+
+/// A failed handshake. A 401 is named for what the player can do about it:
+/// sign in (an `oauth` server whose grant was rejected) or configure `oauth`
+/// (a plain HTTP server that wants one).
+fn init_failure(config: &McpServerConfig, err: ClientInitializeError) -> McpError {
+    if config.transport == McpTransport::StreamableHttp && err.is_authorization_required() {
+        return connect_auth_error(config);
+    }
+    init_error(err)
+}
+
+/// Open the connection `config.transport` names and run one MCP handshake attempt.
+async fn serve_transport_once(
     config: &McpServerConfig,
     handler: BrokerClientHandler,
-) -> McpResult<RunningService<RoleClient, BrokerClientHandler>> {
+    lifecycle: ClientLifecycleMode,
+    oauth: Option<&Arc<McpOAuthRegistry>>,
+) -> Result<RunningService<RoleClient, BrokerClientHandler>, ServeAttemptError> {
     match config.transport {
         McpTransport::Stdio => {
             let mut cmd = Command::new(&config.command);
@@ -455,32 +550,116 @@ async fn serve_transport(
             }
             harden_child_command(&mut cmd);
             let transport = TokioChildProcess::new(cmd)
-                .map_err(|e| McpError::Protocol(format!("spawn: {e}")))?;
+                .map_err(|e| ServeAttemptError::Setup(McpError::Protocol(format!("spawn: {e}"))))?;
             handler
-                .serve_with_lifecycle(transport, client_lifecycle_mode())
+                .serve_with_lifecycle(transport, lifecycle)
                 .await
-                .map_err(init_error)
+                .map_err(|e| ServeAttemptError::Init(Box::new(e)))
         }
-        McpTransport::StreamableHttp => {
-            let transport = http_transport(config)?;
-            handler
-                .serve_with_lifecycle(transport, client_lifecycle_mode())
-                .await
-                .map_err(init_error)
-        }
+        McpTransport::StreamableHttp => match &config.oauth {
+            Some(oauth_config) => {
+                let registry = oauth.ok_or_else(|| {
+                    ServeAttemptError::Setup(McpError::Protocol(format!(
+                        "MCP server '{}' is configured for oauth, but this connection has no OAuth \
+                         registry",
+                        config.name
+                    )))
+                })?;
+                let transport = oauth_http_transport(config, oauth_config, registry)
+                    .await
+                    .map_err(ServeAttemptError::Setup)?;
+                handler
+                    .serve_with_lifecycle(transport, lifecycle)
+                    .await
+                    .map_err(|e| ServeAttemptError::Init(Box::new(e)))
+            }
+            None => {
+                let transport = http_transport(config).map_err(ServeAttemptError::Setup)?;
+                handler
+                    .serve_with_lifecycle(transport, lifecycle)
+                    .await
+                    .map_err(|e| ServeAttemptError::Init(Box::new(e)))
+            }
+        },
         #[cfg(unix)]
         McpTransport::UnixSocket => {
-            let transport = unix_socket_transport(config)?;
+            let transport = unix_socket_transport(config).map_err(ServeAttemptError::Setup)?;
             handler
-                .serve_with_lifecycle(transport, client_lifecycle_mode())
+                .serve_with_lifecycle(transport, lifecycle)
                 .await
-                .map_err(init_error)
+                .map_err(|e| ServeAttemptError::Init(Box::new(e)))
         }
         #[cfg(not(unix))]
-        McpTransport::UnixSocket => Err(McpError::Protocol(
+        McpTransport::UnixSocket => Err(ServeAttemptError::Setup(McpError::Protocol(
             "UnixSocket transport is only supported on Unix platforms".to_string(),
-        )),
+        ))),
     }
+}
+
+/// Open the connection `config.transport` names and run the MCP handshake
+/// over it.
+///
+/// Starts with [`ClientLifecycleMode::Auto`] probing `2026-07-28`. Servers
+/// that reject `2026-07-28` on `server/discover` with
+/// `UNSUPPORTED_PROTOCOL_VERSION` (or return a `DiscoverResult` listing only
+/// pre-`2026-07-28` revisions) surface
+/// [`ClientInitializeError::NoCompatibleProtocolVersion`] out of rmcp's
+/// `Auto` mode without falling back; when `server_supported` includes a known
+/// legacy `initialize`-era version (or is empty), retry on a fresh transport
+/// with [`ClientLifecycleMode::Initialize`] at the newest compatible legacy
+/// version.
+async fn serve_transport(
+    config: &McpServerConfig,
+    handler: BrokerClientHandler,
+    oauth: Option<&Arc<McpOAuthRegistry>>,
+) -> McpResult<RunningService<RoleClient, BrokerClientHandler>> {
+    match serve_transport_once(config, handler.clone(), client_lifecycle_mode(), oauth).await {
+        Ok(service) => Ok(service),
+        Err(ServeAttemptError::Setup(err)) => Err(err),
+        Err(ServeAttemptError::Init(err)) => {
+            if let ClientInitializeError::NoCompatibleProtocolVersion {
+                ref server_supported,
+                ..
+            } = *err
+                && let Some(legacy_version) = legacy_fallback_version(server_supported)
+            {
+                tracing::info!(
+                    server = %config.name,
+                    %legacy_version,
+                    ?server_supported,
+                    "external MCP server does not support 2026-07-28; retrying with legacy initialize"
+                );
+                return serve_transport_once(
+                    config,
+                    handler.with_protocol_version(legacy_version),
+                    ClientLifecycleMode::Initialize,
+                    oauth,
+                )
+                .await
+                .map_err(|e| e.into_mcp_error(config));
+            }
+            Err(init_failure(config, *err))
+        }
+    }
+}
+
+/// Pick the newest protocol version supported by both `rmcp` and the server
+/// that uses the legacy `initialize` handshake (`has_initialize()`).
+///
+/// When the server rejected `2026-07-28` without advertising a `supported`
+/// list (`server_supported` is empty), falls back to
+/// [`ProtocolVersion::LATEST_WITH_INITIALIZE`] (`2025-11-25`) so the server
+/// can negotiate down in its `InitializeResult`. Returns `None` when the
+/// server advertised versions none of which is a known legacy revision.
+fn legacy_fallback_version(server_supported: &[ProtocolVersion]) -> Option<ProtocolVersion> {
+    if server_supported.is_empty() {
+        return Some(ProtocolVersion::LATEST_WITH_INITIALIZE);
+    }
+    ProtocolVersion::KNOWN_VERSIONS
+        .iter()
+        .rev()
+        .find(|v| v.has_initialize() && server_supported.contains(v))
+        .cloned()
 }
 
 /// Lifecycle mode for external MCP client connections: probe `server/discover`
@@ -526,13 +705,6 @@ struct SubscriptionHandle {
     /// Why the stream is gone while the task re-establishes it or after it
     /// gave up; `None` while the stream is live.
     lost: Arc<PlRwLock<Option<String>>>,
-}
-
-/// Returns true when the connected peer negotiated a protocol version that
-/// uses `subscriptions/listen` instead of legacy `resources/subscribe`.
-fn uses_subscriptions_listen(peer: &Peer<RoleClient>) -> bool {
-    peer.peer_info()
-        .is_some_and(|info| info.protocol_version >= ProtocolVersion::V_2026_07_28)
 }
 
 /// Forward a notification delivered on a `subscriptions/listen` stream onto
@@ -632,6 +804,18 @@ impl ExternalMcpServer {
         instance_id: InstanceId,
         connect_timeout: std::time::Duration,
     ) -> McpResult<Self> {
+        Self::connect_with_oauth(config, instance_id, connect_timeout, None).await
+    }
+
+    /// [`Self::connect`] for a server that may be configured with `oauth`: its
+    /// stored sign-in comes from `oauth`. An `oauth` server connected without a
+    /// registry fails rather than going out unauthenticated.
+    pub async fn connect_with_oauth(
+        config: McpServerConfig,
+        instance_id: InstanceId,
+        connect_timeout: std::time::Duration,
+        oauth: Option<&Arc<McpOAuthRegistry>>,
+    ) -> McpResult<Self> {
         let (notif_tx, _) = broadcast::channel(256);
         let elicitation_responder = Arc::new(PlRwLock::new(None));
         let handler =
@@ -639,12 +823,20 @@ impl ExternalMcpServer {
         let tools_dirty = handler.tools_dirty.clone();
 
         let init = async {
-            let service = serve_transport(&config, handler).await?;
+            let service = serve_transport(&config, handler, oauth).await?;
             let tools = service
                 .peer()
                 .list_all_tools()
                 .await
-                .map_err(|e| McpError::Protocol(format!("list_tools: {e}")))?;
+                .map_err(|e| {
+                    if config.transport == McpTransport::StreamableHttp
+                        && e.is_authorization_required()
+                    {
+                        connect_auth_error(&config)
+                    } else {
+                        McpError::Protocol(format!("list_tools: {e}"))
+                    }
+                })?;
             McpResult::Ok((service, tools))
         };
 
@@ -870,12 +1062,46 @@ fn map_rmcp_service_error(
                 reason.as_deref().unwrap_or("<unknown>")
             ))
         }
+        // A 401 the token could not answer: the server rejected the access
+        // token and the stored refresh token could not replace it. Only a new
+        // sign-in helps, so say so rather than echoing the transport error.
+        e if e.is_authorization_required() => {
+            let server = instance.as_str().strip_prefix("external.").unwrap_or(instance.as_str());
+            let msg = format!(
+                "OAuth authorization expired or revoked for {instance}; run kj mcp login '{server}'"
+            );
+            mark_down(msg.clone());
+            McpError::Protocol(msg)
+        }
+        // A refresh that failed without a verdict (network, provider outage,
+        // token store I/O) says nothing about the grant. Like a timeout, it
+        // fails this call and leaves the next one to refresh again.
+        e if is_transient_auth_failure(&e) => McpError::Protocol(format!(
+            "OAuth token refresh for {instance} failed and will be retried on the next call: {e}"
+        )),
         other => {
             let msg = other.to_string();
             mark_down(msg.clone());
             McpError::Protocol(msg)
         }
     }
+}
+
+/// Whether `err`'s source chain holds a refresh failure rmcp documents as
+/// retryable, or a credential store failure.
+fn is_transient_auth_failure(err: &(dyn std::error::Error + 'static)) -> bool {
+    use rmcp::transport::auth::AuthError;
+    let mut current = Some(err);
+    while let Some(e) = current {
+        if matches!(
+            e.downcast_ref::<AuthError>(),
+            Some(AuthError::TokenRefreshFailed(_) | AuthError::CredentialStoreError(_))
+        ) {
+            return true;
+        }
+        current = e.source();
+    }
+    false
 }
 
 /// Translate an MCP tool result for the kernel. An image is handed to
@@ -1515,175 +1741,145 @@ impl McpServerLike for ExternalMcpServer {
             }
         };
 
-        if uses_subscriptions_listen(&peer) {
-            {
-                let guard = self.subscriptions.read();
-                if let Some(existing) = guard.get(uri)
-                    && !existing.task.is_finished()
-                {
-                    return Ok(());
-                }
-            }
-
-            let filter = SubscriptionFilter::builder()
-                .resource_subscription(uri)
-                .build();
-            let mut sub = open_listen(&peer, filter.clone()).await.map_err(|e| {
-                map_rmcp_service_error(e, &self.instance_id, |reason| {
-                    self.mark_down(reason);
-                })
-            })?;
-
-            let cancel = CancellationToken::new();
-            let task_cancel = cancel.clone();
-            let tx = self.notif_tx.clone();
-            let uri_for_log = uri.to_string();
-            let lost: Arc<PlRwLock<Option<String>>> = Arc::default();
-            let task_lost = lost.clone();
-            let task_tools_dirty = self.tools_dirty.clone();
-            let task = tokio::spawn(async move {
-                // Streams lost without having stayed up for
-                // `LISTEN_STABLE_AFTER`. Past `LISTEN_REESTABLISH_ATTEMPTS`
-                // the task gives up and the server stays degraded until the
-                // resource is subscribed again.
-                let mut failures = 0u32;
-                let mut up_since = tokio::time::Instant::now();
-                loop {
-                    let ended = loop {
-                        tokio::select! {
-                            biased;
-                            _ = task_cancel.cancelled() => {
-                                let _ = sub.cancel().await;
-                                return;
-                            }
-                            item = sub.next() => match item {
-                                Ok(Some(notif)) => {
-                                    forward_subscription_notification(&tx, &task_tools_dirty, notif);
-                                }
-                                Ok(None) => break "the server ended the stream".to_string(),
-                                Err(err) => break format!("stream error: {err}"),
-                            }
-                        }
-                    };
-                    if up_since.elapsed() >= LISTEN_STABLE_AFTER {
-                        failures = 0;
-                    }
-                    let lost_reason = format!("subscriptions/listen stream lost: {ended}");
-                    *task_lost.write() = Some(lost_reason.clone());
-                    sub = loop {
-                        failures += 1;
-                        if failures > LISTEN_REESTABLISH_ATTEMPTS {
-                            tracing::warn!(
-                                uri = %uri_for_log,
-                                "{lost_reason}; gave up after {LISTEN_REESTABLISH_ATTEMPTS} attempts"
-                            );
-                            *task_lost.write() = Some(format!(
-                                "{lost_reason}; not re-established after {LISTEN_REESTABLISH_ATTEMPTS} attempts; subscribe to the resource again to retry"
-                            ));
-                            return;
-                        }
-                        let backoff = LISTEN_BACKOFF_BASE * (1 << (failures - 1).min(3));
-                        tracing::warn!(
-                            uri = %uri_for_log,
-                            "{lost_reason}; re-establishing in {backoff:?} (attempt {failures} of {LISTEN_REESTABLISH_ATTEMPTS})"
-                        );
-                        tokio::select! {
-                            biased;
-                            _ = task_cancel.cancelled() => return,
-                            _ = tokio::time::sleep(backoff) => {}
-                        }
-                        let opened = tokio::select! {
-                            biased;
-                            _ = task_cancel.cancelled() => return,
-                            opened = open_listen(&peer, filter.clone()) => opened,
-                        };
-                        match opened {
-                            Ok(new_sub) => break new_sub,
-                            Err(err) => tracing::warn!(
-                                uri = %uri_for_log,
-                                "subscriptions/listen re-establish failed: {err}"
-                            ),
-                        }
-                    };
-                    if task_cancel.is_cancelled() {
-                        let _ = sub.cancel().await;
-                        return;
-                    }
-                    up_since = tokio::time::Instant::now();
-                    *task_lost.write() = None;
-                    tracing::info!(uri = %uri_for_log, "subscriptions/listen stream re-established");
-                    // Updates sent while the stream was gone are lost; tell
-                    // the context to read the resource again.
-                    let _ = tx.send(ServerNotification::ResourceUpdated {
-                        uri: uri_for_log.clone(),
-                    });
-                }
-            });
-
-            // `shutdown` sets `closed` before it drains; checking under the
-            // same lock the drain takes means a stream is either drained or
-            // never installed.
-            let displaced = {
-                let mut guard = self.subscriptions.write();
-                if self.closed.load(Ordering::SeqCst) {
-                    None
-                } else {
-                    Some(guard.insert(uri.to_string(), SubscriptionHandle { cancel: cancel.clone(), task, lost }))
-                }
-            };
-            match displaced {
-                Some(Some(old)) => stop_subscription(uri, old).await,
-                Some(None) => {}
-                None => {
-                    cancel.cancel();
-                    return Err(self.instance_down_error());
-                }
-            }
-            return Ok(());
+        let version = peer.peer_info().map(|info| info.protocol_version.clone());
+        if version.as_ref().is_none_or(|v| *v < ProtocolVersion::V_2026_07_28) {
+            let negotiated = version.map_or_else(|| "no version".to_string(), |v| v.to_string());
+            return Err(McpError::Protocol(format!(
+                "instance {} negotiated MCP {negotiated}; resource subscriptions need 2026-07-28 (subscriptions/listen)",
+                self.instance_id
+            )));
         }
 
-        // Legacy protocol versions (< 2026-07-28) use resources/subscribe.
-        #[allow(deprecated)]
         {
-            let params = SubscribeRequestParams::new(uri);
-            peer.subscribe(params).await.map_err(|e| {
-                map_rmcp_service_error(e, &self.instance_id, |reason| {
-                    self.mark_down(reason);
-                })
-            })?;
+            let guard = self.subscriptions.read();
+            if let Some(existing) = guard.get(uri)
+                && !existing.task.is_finished()
+            {
+                return Ok(());
+            }
+        }
+
+        let filter = SubscriptionFilter::builder()
+            .resource_subscription(uri)
+            .build();
+        let mut sub = open_listen(&peer, filter.clone()).await.map_err(|e| {
+            map_rmcp_service_error(e, &self.instance_id, |reason| {
+                self.mark_down(reason);
+            })
+        })?;
+
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let tx = self.notif_tx.clone();
+        let uri_for_log = uri.to_string();
+        let lost: Arc<PlRwLock<Option<String>>> = Arc::default();
+        let task_lost = lost.clone();
+        let task_tools_dirty = self.tools_dirty.clone();
+        let task = tokio::spawn(async move {
+            // Streams lost without having stayed up for
+            // `LISTEN_STABLE_AFTER`. Past `LISTEN_REESTABLISH_ATTEMPTS`
+            // the task gives up and the server stays degraded until the
+            // resource is subscribed again.
+            let mut failures = 0u32;
+            let mut up_since = tokio::time::Instant::now();
+            loop {
+                let ended = loop {
+                    tokio::select! {
+                        biased;
+                        _ = task_cancel.cancelled() => {
+                            let _ = sub.cancel().await;
+                            return;
+                        }
+                        item = sub.next() => match item {
+                            Ok(Some(notif)) => {
+                                forward_subscription_notification(&tx, &task_tools_dirty, notif);
+                            }
+                            Ok(None) => break "the server ended the stream".to_string(),
+                            Err(err) => break format!("stream error: {err}"),
+                        }
+                    }
+                };
+                if up_since.elapsed() >= LISTEN_STABLE_AFTER {
+                    failures = 0;
+                }
+                let lost_reason = format!("subscriptions/listen stream lost: {ended}");
+                *task_lost.write() = Some(lost_reason.clone());
+                sub = loop {
+                    failures += 1;
+                    if failures > LISTEN_REESTABLISH_ATTEMPTS {
+                        tracing::warn!(
+                            uri = %uri_for_log,
+                            "{lost_reason}; gave up after {LISTEN_REESTABLISH_ATTEMPTS} attempts"
+                        );
+                        *task_lost.write() = Some(format!(
+                            "{lost_reason}; not re-established after {LISTEN_REESTABLISH_ATTEMPTS} attempts; subscribe to the resource again to retry"
+                        ));
+                        return;
+                    }
+                    let backoff = LISTEN_BACKOFF_BASE * (1 << (failures - 1).min(3));
+                    tracing::warn!(
+                        uri = %uri_for_log,
+                        "{lost_reason}; re-establishing in {backoff:?} (attempt {failures} of {LISTEN_REESTABLISH_ATTEMPTS})"
+                    );
+                    tokio::select! {
+                        biased;
+                        _ = task_cancel.cancelled() => return,
+                        _ = tokio::time::sleep(backoff) => {}
+                    }
+                    let opened = tokio::select! {
+                        biased;
+                        _ = task_cancel.cancelled() => return,
+                        opened = open_listen(&peer, filter.clone()) => opened,
+                    };
+                    match opened {
+                        Ok(new_sub) => break new_sub,
+                        Err(err) => tracing::warn!(
+                            uri = %uri_for_log,
+                            "subscriptions/listen re-establish failed: {err}"
+                        ),
+                    }
+                };
+                if task_cancel.is_cancelled() {
+                    let _ = sub.cancel().await;
+                    return;
+                }
+                up_since = tokio::time::Instant::now();
+                *task_lost.write() = None;
+                tracing::info!(uri = %uri_for_log, "subscriptions/listen stream re-established");
+                // Updates sent while the stream was gone are lost; tell
+                // the context to read the resource again.
+                let _ = tx.send(ServerNotification::ResourceUpdated {
+                    uri: uri_for_log.clone(),
+                });
+            }
+        });
+
+        // `shutdown` sets `closed` before it drains; checking under the
+        // same lock the drain takes means a stream is either drained or
+        // never installed.
+        let displaced = {
+            let mut guard = self.subscriptions.write();
+            if self.closed.load(Ordering::SeqCst) {
+                None
+            } else {
+                Some(guard.insert(uri.to_string(), SubscriptionHandle { cancel: cancel.clone(), task, lost }))
+            }
+        };
+        match displaced {
+            Some(Some(old)) => stop_subscription(uri, old).await,
+            Some(None) => {}
+            None => {
+                cancel.cancel();
+                return Err(self.instance_down_error());
+            }
         }
         Ok(())
     }
 
     async fn unsubscribe(&self, uri: &str, _ctx: &CallContext) -> McpResult<()> {
-        if self.down.load(Ordering::Relaxed) {
-            return Err(self.instance_down_error());
-        }
-        let peer = {
-            let guard = self.service.read();
-            match guard.as_ref() {
-                Some(s) => s.peer().clone(),
-                None => return Err(self.instance_down_error()),
-            }
-        };
-
-        if uses_subscriptions_listen(&peer) {
-            let removed = self.subscriptions.write().remove(uri);
-            if let Some(handle) = removed {
-                stop_subscription(uri, handle).await;
-            }
-            return Ok(());
-        }
-
-        // Legacy protocol versions (< 2026-07-28) use resources/unsubscribe.
-        #[allow(deprecated)]
-        {
-            let params = UnsubscribeRequestParams::new(uri);
-            peer.unsubscribe(params).await.map_err(|e| {
-                map_rmcp_service_error(e, &self.instance_id, |reason| {
-                    self.mark_down(reason);
-                })
-            })?;
+        let removed = self.subscriptions.write().remove(uri);
+        if let Some(handle) = removed {
+            stop_subscription(uri, handle).await;
         }
         Ok(())
     }
@@ -1733,11 +1929,337 @@ impl McpServerLike for ExternalMcpServer {
     }
 }
 
+/// A local MCP server behind OAuth: an authorization server and a
+/// streamable-HTTP MCP endpoint on one origin, for the sign-in, refresh, and
+/// revocation tests here and in `kj mcp`.
+///
+/// `/mcp` answers 401 with a challenge unless the bearer token is one the
+/// token endpoint issued and has not since been revoked. `/token` issues
+/// `at-N`/`rt-N`, rotating the refresh token on each refresh.
+#[cfg(test)]
+pub(crate) mod oauth_test_server {
+    use std::collections::{HashMap, HashSet};
+    use std::convert::Infallible;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+
+    use parking_lot::Mutex;
+    use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ProtocolVersion};
+
+    use super::{McpServerConfig, McpTransport};
+    use crate::mcp::oauth::{McpOAuthConfig, McpOAuthRegistry};
+
+    /// How `/token` answers a `refresh_token` grant.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum RefreshMode {
+        /// Issue the next token pair if the refresh token is the current one.
+        Rotate,
+        /// 400 `invalid_grant`: the refresh token is dead.
+        InvalidGrant,
+        /// 503: the authorization server is down, which says nothing about the grant.
+        Unavailable,
+    }
+
+    /// One request to `/mcp`.
+    #[derive(Clone, Debug)]
+    pub(crate) struct McpRequest {
+        pub authorization: Option<String>,
+        pub session: Option<String>,
+        pub context: Option<String>,
+    }
+
+    pub(crate) struct State {
+        /// Access tokens `/mcp` accepts.
+        pub accepted: Mutex<HashSet<String>>,
+        pub requests: Mutex<Vec<McpRequest>>,
+        /// Each form posted to `/token`.
+        pub token_forms: Mutex<Vec<HashMap<String, String>>>,
+        pub refresh: Mutex<RefreshMode>,
+        /// Answer every `/mcp` request 401, whatever token it carries.
+        pub reject_all: Mutex<bool>,
+        issued: Mutex<u32>,
+    }
+
+    impl State {
+        /// `/mcp` requests that carried `Authorization: Bearer <token>`.
+        pub(crate) fn requests_with(&self, token: &str) -> Vec<McpRequest> {
+            let want = format!("Bearer {token}");
+            self.requests.lock().iter().filter(|r| r.authorization.as_deref() == Some(want.as_str())).cloned().collect()
+        }
+    }
+
+    pub(crate) struct OAuthMcpServer {
+        pub url: String,
+        pub state: Arc<State>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for OAuthMcpServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Echo;
+
+    impl rmcp::ServerHandler for Echo {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            let mut info = rmcp::model::ServerConfig::default();
+            info.protocol_version = ProtocolVersion::V_2026_07_28;
+            info.capabilities = rmcp::model::ServerCapabilities::builder().enable_tools().build();
+            info
+        }
+
+        fn list_tools(
+            &self,
+            _request: Option<rmcp::model::PaginatedRequestParams>,
+            _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> impl std::future::Future<Output = Result<rmcp::model::ListToolsResult, rmcp::ErrorData>> + Send + '_ {
+            let schema = serde_json::json!({"type": "object", "properties": {"msg": {"type": "string"}}});
+            let tool = rmcp::model::Tool::new("echo", "Echo back msg", schema.as_object().cloned().unwrap());
+            std::future::ready(Ok(rmcp::model::ListToolsResult::with_all_items(vec![tool])))
+        }
+
+        fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> impl std::future::Future<Output = Result<rmcp::model::CallToolResponse, rmcp::ErrorData>> + Send + '_ {
+            let msg = request
+                .arguments
+                .as_ref()
+                .and_then(|a| a.get("msg"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            std::future::ready(Ok(CallToolResult::success(vec![ContentBlock::text(format!("echo:{msg}"))]).into()))
+        }
+    }
+
+    /// rmcp's boxed body or a small text one, so a handler can answer either.
+    enum Body {
+        Mcp(Pin<Box<dyn hyper::body::Body<Data = bytes::Bytes, Error = Infallible> + Send>>),
+        Text(Option<bytes::Bytes>),
+    }
+
+    impl hyper::body::Body for Body {
+        type Data = bytes::Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<hyper::body::Frame<bytes::Bytes>, Infallible>>> {
+            match &mut *self {
+                Body::Mcp(inner) => inner.as_mut().poll_frame(cx),
+                Body::Text(text) => Poll::Ready(text.take().map(|b| Ok(hyper::body::Frame::data(b)))),
+            }
+        }
+    }
+
+    async fn read_body(mut body: hyper::body::Incoming) -> String {
+        use hyper::body::Body as _;
+        let mut out = Vec::new();
+        while let Some(Ok(frame)) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
+            if let Ok(data) = frame.into_data() {
+                out.extend_from_slice(&data);
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    fn token_json(n: u32) -> String {
+        serde_json::json!({
+            "access_token": format!("at-{n}"), "token_type": "Bearer", "expires_in": 3600,
+            "refresh_token": format!("rt-{n}"), "scope": "read",
+        })
+        .to_string()
+    }
+
+    impl OAuthMcpServer {
+        pub(crate) async fn start() -> Self {
+            use rmcp::transport::streamable_http_server::{
+                StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let state = Arc::new(State {
+                accepted: Mutex::default(),
+                requests: Mutex::default(),
+                token_forms: Mutex::default(),
+                refresh: Mutex::new(RefreshMode::Rotate),
+                reject_all: Mutex::new(false),
+                issued: Mutex::new(0),
+            });
+            let mcp = Arc::new(StreamableHttpService::new(
+                || Ok(Echo),
+                LocalSessionManager::default().into(),
+                StreamableHttpServerConfig::default(),
+            ));
+            let (task_state, task_base) = (state.clone(), base.clone());
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else { return };
+                    let (mcp, state, base) = (mcp.clone(), task_state.clone(), task_base.clone());
+                    tokio::spawn(async move {
+                        let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                            let (mcp, state, base) = (mcp.clone(), state.clone(), base.clone());
+                            async move { Ok::<_, Infallible>(handle(&mcp, &state, &base, req).await) }
+                        });
+                        let io = hyper_util::rt::TokioIo::new(stream);
+                        let _ = hyper::server::conn::http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            });
+            let url = format!("{base}/mcp");
+            Self { url, state, task }
+        }
+
+        /// An `oauth = true` entry for this server.
+        pub(crate) fn config(&self, name: &str) -> McpServerConfig {
+            McpServerConfig {
+                name: name.into(),
+                transport: McpTransport::StreamableHttp,
+                url: Some(self.url.clone()),
+                oauth: Some(McpOAuthConfig::default()),
+                ..Default::default()
+            }
+        }
+
+        /// Sign `name` in the way a player does: begin, then paste the callback.
+        pub(crate) async fn sign_in(&self, registry: &McpOAuthRegistry, name: &str) {
+            let begun = registry.begin_login(name, &self.url, &McpOAuthConfig::default()).await.expect("begin_login");
+            let state = url::Url::parse(&begun.authorize_url)
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "state")
+                .map(|(_, v)| v.into_owned())
+                .expect("the authorize URL carries a state");
+            registry
+                .finish_login(name, &format!("{}?code=CODE&state={state}", begun.redirect_uri))
+                .await
+                .expect("finish_login");
+            // The login's unauthenticated probe is not part of what a test observes.
+            self.state.requests.lock().clear();
+        }
+    }
+
+    async fn handle(
+        mcp: &rmcp::transport::streamable_http_server::StreamableHttpService<
+            Echo,
+            rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
+        >,
+        state: &State,
+        base: &str,
+        req: hyper::Request<hyper::body::Incoming>,
+    ) -> hyper::Response<Body> {
+        let text = |status: u16, body: String| {
+            hyper::Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(Body::Text(Some(bytes::Bytes::from(body))))
+                .unwrap()
+        };
+        let header = |req: &hyper::Request<hyper::body::Incoming>, name: &str| {
+            req.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
+        };
+        let path = req.uri().path().to_string();
+        let method = req.method().clone();
+
+        match (method.as_str(), path.as_str()) {
+            (_, "/mcp") => {
+                let authorization = header(&req, "authorization");
+                state.requests.lock().push(McpRequest {
+                    authorization: authorization.clone(),
+                    session: header(&req, "x-session-id"),
+                    context: header(&req, "x-kaijutsu-context"),
+                });
+                let token = authorization.as_deref().and_then(|a| a.strip_prefix("Bearer "));
+                if !*state.reject_all.lock() && token.is_some_and(|t| state.accepted.lock().contains(t)) {
+                    let (parts, body) = mcp.handle(req).await.into_parts();
+                    hyper::Response::from_parts(parts, Body::Mcp(Box::pin(body)))
+                } else {
+                    let mut r = text(401, "{}".into());
+                    r.headers_mut().insert(
+                        "www-authenticate",
+                        format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\"")
+                            .parse()
+                            .unwrap(),
+                    );
+                    r
+                }
+            }
+            ("GET", "/.well-known/oauth-protected-resource/mcp") => text(
+                200,
+                serde_json::json!({
+                    "resource": format!("{base}/mcp"), "authorization_servers": [base], "scopes_supported": ["read"],
+                })
+                .to_string(),
+            ),
+            ("GET", "/.well-known/oauth-authorization-server" | "/.well-known/openid-configuration") => text(
+                200,
+                serde_json::json!({
+                    "issuer": base,
+                    "authorization_endpoint": format!("{base}/authorize"),
+                    "token_endpoint": format!("{base}/token"),
+                    "registration_endpoint": format!("{base}/register"),
+                    "response_types_supported": ["code"],
+                    "code_challenge_methods_supported": ["S256"],
+                    "scopes_supported": ["read", "offline_access"],
+                    "token_endpoint_auth_methods_supported": ["client_secret_basic"],
+                })
+                .to_string(),
+            ),
+            ("POST", "/register") => {
+                let body: serde_json::Value = serde_json::from_str(&read_body(req.into_body()).await).unwrap_or_default();
+                text(
+                    201,
+                    serde_json::json!({
+                        "client_id": "dcr-client-1", "client_secret": "dcr-secret-1", "redirect_uris": body["redirect_uris"],
+                    })
+                    .to_string(),
+                )
+            }
+            ("POST", "/token") => {
+                let form: HashMap<String, String> =
+                    url::form_urlencoded::parse(read_body(req.into_body()).await.as_bytes()).into_owned().collect();
+                state.token_forms.lock().push(form.clone());
+                match form.get("grant_type").map(String::as_str) {
+                    Some("authorization_code") => {
+                        *state.issued.lock() = 1;
+                        state.accepted.lock().insert("at-1".into());
+                        text(200, token_json(1))
+                    }
+                    Some("refresh_token") => match *state.refresh.lock() {
+                        RefreshMode::Unavailable => text(503, "the authorization server is unavailable".into()),
+                        RefreshMode::InvalidGrant => text(400, r#"{"error":"invalid_grant"}"#.into()),
+                        RefreshMode::Rotate => {
+                            let mut issued = state.issued.lock();
+                            if form.get("refresh_token").map(String::as_str) == Some(format!("rt-{}", *issued).as_str()) {
+                                *issued += 1;
+                                state.accepted.lock().insert(format!("at-{}", *issued));
+                                text(200, token_json(*issued))
+                            } else {
+                                text(400, r#"{"error":"invalid_grant"}"#.into())
+                            }
+                        }
+                    },
+                    _ => text(400, r#"{"error":"unsupported_grant_type"}"#.into()),
+                }
+            }
+            _ => text(404, "{}".into()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use super::super::super::context::TraceContext;
     use kaijutsu_types::{ContextId, KernelId, PrincipalId, SessionId};
+    use rmcp::model::{SubscribeRequestParams, UnsubscribeRequestParams};
 
     /// Build a fake ExternalMcpServer without spawning a real subprocess to
     /// test `_meta` construction. We construct the fields manually because
@@ -2356,7 +2878,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subscribe_uses_legacy_resources_subscribe_before_2026_07_28() {
+    async fn subscribe_refuses_servers_before_2026_07_28() {
         let subscribed = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
         let unsubscribed = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
         let server_handler = LegacySubscriptionServer {
@@ -2394,17 +2916,22 @@ mod tests {
         };
 
         let ctx = CallContext::test();
-        external
+        let err = external
             .subscribe("file:///legacy", &ctx)
             .await
-            .expect("legacy subscribe must succeed");
+            .expect_err("subscribe must refuse a server without subscriptions/listen");
+        assert!(
+            err.to_string().contains("2026-07-28"),
+            "refusal must name the needed protocol version: {err}"
+        );
+        assert!(!external.down.load(Ordering::Relaxed), "a refusal is not an outage");
         external
             .unsubscribe("file:///legacy", &ctx)
             .await
-            .expect("legacy unsubscribe must succeed");
+            .expect("unsubscribe of nothing is a no-op");
 
-        assert_eq!(subscribed.lock().as_slice(), &["file:///legacy"]);
-        assert_eq!(unsubscribed.lock().as_slice(), &["file:///legacy"]);
+        assert!(subscribed.lock().is_empty(), "no resources/subscribe may be sent");
+        assert!(unsubscribed.lock().is_empty(), "no resources/unsubscribe may be sent");
 
         external.shutdown().await.expect("shutdown");
         server_task.abort();
@@ -2650,6 +3177,259 @@ mod tests {
         list_and_call_naming_the_session(&external, "external.http_echo", &seen).await;
 
         external.shutdown().await.expect("shutdown");
+        server_task.abort();
+    }
+
+    #[test]
+    fn legacy_fallback_version_picks_newest_supported_legacy_revision() {
+        let future: ProtocolVersion =
+            serde_json::from_value(serde_json::json!("2099-01-01")).expect("parse future version");
+
+        // Exact legacy server list (newest-first, no 2026-07-28).
+        assert_eq!(
+            legacy_fallback_version(&[
+                ProtocolVersion::V_2025_11_25,
+                ProtocolVersion::V_2025_06_18,
+                ProtocolVersion::V_2025_03_26,
+                ProtocolVersion::V_2024_11_05,
+            ]),
+            Some(ProtocolVersion::V_2025_11_25)
+        );
+        // Older legacy ceiling without 2025-11-25.
+        assert_eq!(
+            legacy_fallback_version(&[
+                ProtocolVersion::V_2025_06_18,
+                ProtocolVersion::V_2025_03_26,
+                ProtocolVersion::V_2024_11_05,
+            ]),
+            Some(ProtocolVersion::V_2025_06_18)
+        );
+        // Oldest legacy revision only.
+        assert_eq!(
+            legacy_fallback_version(&[ProtocolVersion::V_2024_11_05]),
+            Some(ProtocolVersion::V_2024_11_05)
+        );
+        // Server omitted `supported` in its error payload -> try latest legacy handshake.
+        assert_eq!(
+            legacy_fallback_version(&[]),
+            Some(ProtocolVersion::LATEST_WITH_INITIALIZE)
+        );
+        // Only unknown/future or non-initialize revisions -> do not silently fall back.
+        assert_eq!(legacy_fallback_version(&[future]), None);
+        assert_eq!(legacy_fallback_version(&[ProtocolVersion::V_2026_07_28]), None);
+    }
+
+    #[derive(Clone)]
+    struct VersionCappedEchoServer {
+        supported: Vec<ProtocolVersion>,
+    }
+
+    impl rmcp::ServerHandler for VersionCappedEchoServer {
+        fn get_info(&self) -> rmcp::model::ServerConfig {
+            let mut info = EchoServer.get_info();
+            if let Some(newest) = self.supported.iter().max_by(|a, b| a.as_str().cmp(b.as_str())) {
+                info.protocol_version = newest.clone();
+            }
+            info
+        }
+
+        fn supported_protocol_versions(&self) -> std::borrow::Cow<'static, [ProtocolVersion]> {
+            std::borrow::Cow::Owned(self.supported.clone())
+        }
+
+        fn list_tools(
+            &self,
+            request: Option<rmcp::model::PaginatedRequestParams>,
+            context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> impl std::future::Future<Output = Result<rmcp::model::ListToolsResult, rmcp::ErrorData>>
+        + Send
+        + '_ {
+            EchoServer.list_tools(request, context)
+        }
+
+        fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        ) -> impl std::future::Future<Output = Result<rmcp::model::CallToolResponse, rmcp::ErrorData>>
+        + Send
+        + '_ {
+            EchoServer.call_tool(request, context)
+        }
+    }
+
+    fn serve_version_capped_http(
+        listener: std::sync::Arc<tokio::net::TcpListener>,
+        supported: Vec<ProtocolVersion>,
+        seen: EchoSeen,
+    ) -> tokio::task::JoinHandle<()> {
+        use rmcp::transport::streamable_http_server::{
+            StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+        };
+        let mcp_service = std::sync::Arc::new(StreamableHttpService::new(
+            move || {
+                Ok(VersionCappedEchoServer {
+                    supported: supported.clone(),
+                })
+            },
+            LocalSessionManager::default().into(),
+            StreamableHttpServerConfig::default(),
+        ));
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let svc = mcp_service.clone();
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    let hyper_svc = hyper::service::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            let svc = svc.clone();
+                            let seen = seen.clone();
+                            async move {
+                                seen.paths.lock().push(req.uri().path().to_string());
+                                let header = |name: &str| {
+                                    req.headers()
+                                        .get(name)
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(str::to_string)
+                                };
+                                if req.method() == hyper::Method::POST {
+                                    seen.sessions.lock().push(header("x-session-id"));
+                                }
+                                if let Some(v) = header("x-test-client") {
+                                    *seen.header.lock() = Some(v);
+                                }
+                                Ok::<_, std::convert::Infallible>(svc.handle(req).await)
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, hyper_svc)
+                        .await;
+                });
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn streamable_http_falls_back_to_legacy_2025_11_25_when_discover_rejects_2026_07_28() {
+        let listener =
+            std::sync::Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind"));
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let seen = EchoSeen::default();
+        // Exact legacy version list advertised by a 2025-11-25 server (no 2026-07-28).
+        let server_task = serve_version_capped_http(
+            listener,
+            vec![
+                ProtocolVersion::V_2025_11_25,
+                ProtocolVersion::V_2025_06_18,
+                ProtocolVersion::V_2025_03_26,
+                ProtocolVersion::V_2024_11_05,
+            ],
+            seen.clone(),
+        );
+
+        let config = McpServerConfig {
+            name: "http-legacy-2025-11-25".into(),
+            transport: McpTransport::StreamableHttp,
+            url: Some(url),
+            headers: HashMap::from([("x-test-client".to_string(), "kaijutsu-test".to_string())]),
+            ..Default::default()
+        };
+        let external = ExternalMcpServer::connect(
+            config,
+            InstanceId::new("external.http_legacy"),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("connect must fall back to legacy initialize on 2025-11-25");
+
+        {
+            let guard = external.service.read();
+            let peer = guard.as_ref().expect("live service").peer();
+            let negotiated = &peer.peer_info().expect("peer info").protocol_version;
+            assert_eq!(negotiated, &ProtocolVersion::V_2025_11_25);
+        }
+
+        list_and_call_naming_the_session(&external, "external.http_legacy", &seen).await;
+
+        external.shutdown().await.expect("shutdown");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn streamable_http_falls_back_to_older_legacy_version_when_2025_11_25_is_absent() {
+        let listener =
+            std::sync::Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind"));
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let seen = EchoSeen::default();
+        let server_task = serve_version_capped_http(
+            listener,
+            vec![
+                ProtocolVersion::V_2025_06_18,
+                ProtocolVersion::V_2025_03_26,
+                ProtocolVersion::V_2024_11_05,
+            ],
+            seen.clone(),
+        );
+
+        let config = McpServerConfig {
+            name: "http-legacy-2025-06-18".into(),
+            transport: McpTransport::StreamableHttp,
+            url: Some(url),
+            headers: HashMap::from([("x-test-client".to_string(), "kaijutsu-test".to_string())]),
+            ..Default::default()
+        };
+        let external = ExternalMcpServer::connect(
+            config,
+            InstanceId::new("external.http_legacy_older"),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("connect must fall back to legacy initialize on 2025-06-18");
+
+        {
+            let guard = external.service.read();
+            let peer = guard.as_ref().expect("live service").peer();
+            let negotiated = &peer.peer_info().expect("peer info").protocol_version;
+            assert_eq!(negotiated, &ProtocolVersion::V_2025_06_18);
+        }
+
+        list_and_call_naming_the_session(&external, "external.http_legacy_older", &seen).await;
+
+        external.shutdown().await.expect("shutdown");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn streamable_http_does_not_fall_back_for_future_only_protocol_version() {
+        let listener =
+            std::sync::Arc::new(tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind"));
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let seen = EchoSeen::default();
+        let future: ProtocolVersion =
+            serde_json::from_value(serde_json::json!("2099-01-01")).expect("parse future version");
+        let server_task = serve_version_capped_http(listener, vec![future], seen);
+
+        let config = McpServerConfig {
+            name: "http-future-only".into(),
+            transport: McpTransport::StreamableHttp,
+            url: Some(url),
+            ..Default::default()
+        };
+        let err = ExternalMcpServer::connect(
+            config,
+            InstanceId::new("external.http_future"),
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .err()
+        .expect("future-only server must fail with no compatible protocol version");
+        assert!(
+            err.to_string().contains("no compatible protocol version"),
+            "unexpected error: {err}"
+        );
+
         server_task.abort();
     }
 
@@ -3271,6 +4051,64 @@ mod tests {
         (external, server_task)
     }
 
+    /// A client transport whose close never finishes.
+    struct StuckClose<T>(T);
+
+    impl<T: rmcp::transport::Transport<rmcp::RoleClient>> rmcp::transport::Transport<rmcp::RoleClient>
+        for StuckClose<T>
+    {
+        type Error = T::Error;
+        fn send(
+            &mut self,
+            item: rmcp::service::TxJsonRpcMessage<rmcp::RoleClient>,
+        ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
+            self.0.send(item)
+        }
+        fn receive(
+            &mut self,
+        ) -> impl std::future::Future<Output = Option<rmcp::service::RxJsonRpcMessage<rmcp::RoleClient>>> + Send
+        {
+            self.0.receive()
+        }
+        fn close(&mut self) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+            std::future::pending()
+        }
+    }
+
+    /// `shutdown` abandons a service whose close never finishes after one teardown window.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_does_not_wait_on_a_close_that_never_finishes() {
+        let (update_tx, _) = tokio::sync::broadcast::channel::<String>(16);
+        let (client_io, server_io) = tokio::io::duplex(65536);
+        let server_task = tokio::spawn(async move {
+            let handler = SubscriptionTestServer {
+                update_tx,
+                cancelled_tx: Arc::new(tokio::sync::Notify::new()),
+            };
+            let running = rmcp::serve_server(handler, server_io).await.expect("serve_server");
+            let _ = running.waiting().await;
+        });
+        let (notif_tx, _) = broadcast::channel(64);
+        let (read, write) = tokio::io::split(client_io);
+        let transport = StuckClose(rmcp::transport::async_rw::AsyncRwTransport::new_client(read, write));
+        let running_client = BrokerClientHandler::new(notif_tx.clone())
+            .serve_with_lifecycle(transport, client_lifecycle_mode())
+            .await
+            .expect("serve_with_lifecycle");
+        let external = ExternalMcpServer {
+            service: PlRwLock::new(Some(running_client)),
+            notif_tx,
+            ..fake_server("test.stuck-close")
+        };
+
+        tokio::time::timeout(REMOTE_TEARDOWN_TIMEOUT + std::time::Duration::from_secs(1), external.shutdown())
+            .await
+            .expect("shutdown must bound the wait on the service's close")
+            .expect("shutdown");
+        assert!(external.service.read().is_none(), "the service is taken");
+        server_task.abort();
+    }
+
     /// A listen stream the server ends is opened again; the context is told to
     /// re-read the resource, and later updates arrive.
     #[tokio::test(start_paused = true)]
@@ -3744,5 +4582,207 @@ mod tests {
 
         external.shutdown().await.expect("shutdown");
         server_task.abort();
+    }
+
+    // ---- OAuth over streamable HTTP ----------------------------------------
+
+    use super::oauth_test_server::{OAuthMcpServer, RefreshMode};
+    use crate::mcp::oauth::{McpOAuthRegistry, McpOAuthStatus};
+
+    const OAUTH_NAME: &str = "oauthsrv";
+    const OAUTH_INSTANCE: &str = "external.oauthsrv";
+
+    fn oauth_registry(dir: &tempfile::TempDir) -> Arc<McpOAuthRegistry> {
+        Arc::new(McpOAuthRegistry::at(dir.path().join("mcp")))
+    }
+
+    async fn connect_oauth(server: &OAuthMcpServer, registry: &Arc<McpOAuthRegistry>) -> McpResult<ExternalMcpServer> {
+        ExternalMcpServer::connect_with_oauth(
+            server.config(OAUTH_NAME),
+            InstanceId::new(OAUTH_INSTANCE),
+            std::time::Duration::from_secs(10),
+            Some(registry),
+        )
+        .await
+    }
+
+    async fn call_echo(external: &ExternalMcpServer, ctx: &CallContext) -> McpResult<KernelToolResult> {
+        external
+            .call_tool(
+                KernelCallParams {
+                    instance: InstanceId::new(OAUTH_INSTANCE),
+                    tool: "echo".to_string(),
+                    arguments: serde_json::json!({ "msg": "hi" }),
+                },
+                ctx,
+                CancellationToken::new(),
+            )
+            .await
+    }
+
+    fn protocol_message<T>(result: McpResult<T>) -> String {
+        match result {
+            Err(McpError::Protocol(m)) => m,
+            Err(other) => panic!("expected a Protocol error, got {other:?}"),
+            Ok(_) => panic!("expected a Protocol error, got Ok"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oauth_server_without_a_grant_fails_fast_naming_the_login() {
+        let server = OAuthMcpServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = oauth_registry(&dir);
+
+        let msg = protocol_message(connect_oauth(&server, &registry).await);
+        assert!(msg.contains("not signed in") && msg.contains("kj mcp login 'oauthsrv'"), "{msg}");
+        assert!(server.state.requests.lock().is_empty(), "no request goes out unauthenticated");
+
+        // Without a registry an oauth server is refused rather than connected bare.
+        let msg = protocol_message(
+            ExternalMcpServer::connect(
+                server.config(OAUTH_NAME),
+                InstanceId::new(OAUTH_INSTANCE),
+                std::time::Duration::from_secs(10),
+            )
+            .await,
+        );
+        assert!(msg.contains("no OAuth registry"), "{msg}");
+        assert!(server.state.requests.lock().is_empty());
+    }
+
+    /// The bearer token rides every request, and the origin headers a call
+    /// names its context with survive the wrapping.
+    #[tokio::test]
+    async fn a_stored_grant_attaches_the_bearer_and_keeps_the_origin_headers() {
+        let server = OAuthMcpServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = oauth_registry(&dir);
+        server.sign_in(&registry, OAUTH_NAME).await;
+
+        let external = connect_oauth(&server, &registry).await.expect("connect with a stored grant");
+        let ctx = CallContext::test();
+        let result = call_echo(&external, &ctx).await.expect("call_tool");
+        assert_eq!(texts(&result), vec!["echo:hi"]);
+
+        let requests = server.state.requests.lock().clone();
+        assert!(!requests.is_empty());
+        assert!(
+            requests.iter().all(|r| r.authorization.as_deref() == Some("Bearer at-1")),
+            "every request is authenticated: {requests:?}"
+        );
+        let context = ctx.inv.context_id.unwrap().to_string();
+        let named: Vec<_> = requests.iter().filter(|r| r.context.is_some()).collect();
+        assert_eq!(named.len(), 1, "only the call names a context: {requests:?}");
+        assert_eq!(named[0].context.as_deref(), Some(context.as_str()));
+        assert!(named[0].session.is_some(), "the call carries x-session-id: {named:?}");
+        assert!(server.state.token_forms.lock().iter().all(|f| f["grant_type"] != "refresh_token"));
+        assert!(matches!(external.health().await, Health::Ready));
+
+        external.shutdown().await.expect("shutdown");
+    }
+
+    /// A token the server stops accepting is refreshed under the call, the
+    /// rotated refresh token is stored, and the server stays up.
+    #[tokio::test]
+    async fn a_rejected_token_is_refreshed_silently_and_the_refresh_token_rotates() {
+        let server = OAuthMcpServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = oauth_registry(&dir);
+        server.sign_in(&registry, OAUTH_NAME).await;
+        let external = connect_oauth(&server, &registry).await.expect("connect");
+
+        server.state.accepted.lock().clear();
+        let result = call_echo(&external, &CallContext::test()).await.expect("the call survives a revoked token");
+        assert_eq!(texts(&result), vec!["echo:hi"]);
+
+        let forms = server.state.token_forms.lock().clone();
+        let refresh = forms.iter().filter(|f| f["grant_type"] == "refresh_token").collect::<Vec<_>>();
+        assert_eq!(refresh.len(), 1, "{forms:?}");
+        assert_eq!(refresh[0]["refresh_token"], "rt-1");
+        assert!(!server.state.requests_with("at-2").is_empty(), "the retry used the refreshed token");
+        assert!(matches!(external.health().await, Health::Ready), "a refresh is not a health event");
+
+        let stored = crate::mcp::oauth_store::FileCredentialStore::new(dir.path().join("mcp"), OAUTH_NAME)
+            .unwrap()
+            .load_envelope()
+            .unwrap()
+            .expect("the grant is still stored");
+        let rotated = stored.credentials.token_response.as_ref().and_then(|t| {
+            use oauth2::TokenResponse as _;
+            t.refresh_token().map(|r| r.secret().clone())
+        });
+        assert_eq!(rotated.as_deref(), Some("rt-2"), "the rotated refresh token is the one kept");
+
+        external.shutdown().await.expect("shutdown");
+    }
+
+    /// A refresh token the server refuses for good needs a new sign-in: the
+    /// instance goes Down and the message names the command.
+    #[tokio::test]
+    async fn a_dead_refresh_token_takes_the_server_down_naming_the_login() {
+        let server = OAuthMcpServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = oauth_registry(&dir);
+        server.sign_in(&registry, OAUTH_NAME).await;
+        let external = connect_oauth(&server, &registry).await.expect("connect");
+
+        server.state.accepted.lock().clear();
+        *server.state.refresh.lock() = RefreshMode::InvalidGrant;
+        let msg = protocol_message(call_echo(&external, &CallContext::test()).await);
+        let want = "OAuth authorization expired or revoked for external.oauthsrv; run kj mcp login 'oauthsrv'";
+        assert_eq!(msg, want);
+        let Health::Down { reason } = external.health().await else {
+            panic!("a dead grant must mark the instance Down");
+        };
+        assert_eq!(reason, want);
+
+        external.shutdown().await.expect("shutdown");
+    }
+
+    /// A token endpoint that is merely down fails the call, not the server:
+    /// the next call refreshes again.
+    #[tokio::test]
+    async fn a_refresh_that_hits_an_outage_fails_the_call_but_not_the_server() {
+        let server = OAuthMcpServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = oauth_registry(&dir);
+        server.sign_in(&registry, OAUTH_NAME).await;
+        let external = connect_oauth(&server, &registry).await.expect("connect");
+
+        server.state.accepted.lock().clear();
+        *server.state.refresh.lock() = RefreshMode::Unavailable;
+        let msg = protocol_message(call_echo(&external, &CallContext::test()).await);
+        assert!(msg.contains("will be retried on the next call"), "{msg}");
+        assert!(matches!(external.health().await, Health::Ready), "an outage is not a dead grant");
+        assert!(
+            matches!(registry.status(OAUTH_NAME, &server.url), McpOAuthStatus::SignedIn { has_refresh_token: true, .. }
+                | McpOAuthStatus::Expired { has_refresh_token: true }),
+            "the grant is untouched: {:?}",
+            registry.status(OAUTH_NAME, &server.url)
+        );
+
+        *server.state.refresh.lock() = RefreshMode::Rotate;
+        let result = call_echo(&external, &CallContext::test()).await.expect("the next call refreshes and succeeds");
+        assert_eq!(texts(&result), vec!["echo:hi"]);
+        assert!(matches!(external.health().await, Health::Ready));
+
+        external.shutdown().await.expect("shutdown");
+    }
+
+    /// A 401 on connect from a server not configured for OAuth says what to add.
+    #[tokio::test]
+    async fn a_401_from_a_server_without_oauth_hints_at_the_config() {
+        let server = OAuthMcpServer::start().await;
+        let config = McpServerConfig { oauth: None, ..server.config("plain") };
+
+        let msg = protocol_message(
+            ExternalMcpServer::connect(config, InstanceId::new("external.plain"), std::time::Duration::from_secs(10))
+                .await,
+        );
+        assert!(
+            msg.contains("401 Unauthorized") && msg.contains("oauth = true") && msg.contains("kj mcp login 'plain'"),
+            "{msg}"
+        );
     }
 }

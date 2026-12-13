@@ -62,6 +62,8 @@ pub struct RotationCommit {
     pub handoffs_moved: usize,
     /// The predecessor's shadows, archived with it.
     pub shadows: Vec<ContextId>,
+    /// The label the successor took: the predecessor's at the commit.
+    pub label: Option<String>,
 }
 
 /// What [`KernelDb::retire_with_contexts`] changed.
@@ -145,7 +147,7 @@ impl KernelDb {
         let asks = held.iter().map(|id| id.split('-').next().unwrap_or(id)).collect::<Vec<_>>().join(", ");
         Ok(Some(format!(
             "context {} holds {} drift(s) waiting for its human (ask {asks}); answer each with \
-             `kj ledger allow <id>` or `kj ledger deny <id>`, then run the verb again",
+             `kj ledger allow '<id>'` or `kj ledger deny '<id>'`, then run the verb again",
             id.short(), held.len()
         )))
     }
@@ -161,7 +163,7 @@ impl KernelDb {
         if self.is_root_console(id)? {
             return Ok(Some(format!(
                 "{label} is a root console, and archiving it would leave its character with none; \
-                 `kj context rotate {label}` replaces it"
+                 `kj context rotate '{label}'` replaces it"
             )));
         }
         let sessions = self.live_mcp_sessions(id)?;
@@ -169,7 +171,7 @@ impl KernelDb {
             let names = sessions.iter().map(|id| self.context_name(*id)).collect::<Vec<_>>().join(", ");
             return Ok(Some(format!(
                 "{label} is an MCP hub, and its live sessions {names} have it as their parent; \
-                 end them first (`kj context archive <session> --confirm`)"
+                 end them first (`kj context archive '<session>' --confirm`)"
             )));
         }
         Ok(None)
@@ -389,7 +391,7 @@ impl KernelDb {
                 "DELETE FROM context_rotations WHERE successor_id = ?1",
                 params![blob_param(successor.as_bytes())],
             )?;
-            Ok(RotationCommit { handoffs_moved: moved, shadows: archived.shadows })
+            Ok(RotationCommit { handoffs_moved: moved, shadows: archived.shadows, label: row.label })
         })
     }
 
@@ -399,7 +401,7 @@ impl KernelDb {
     pub(crate) fn record_rotation_start(&self, predecessor: ContextId, successor: ContextId) -> KernelDbResult<()> {
         self.conn.execute(
             "INSERT INTO context_rotations (successor_id, predecessor_id, started_at) VALUES (?1, ?2, ?3)",
-            params![blob_param(successor.as_bytes()), blob_param(predecessor.as_bytes()), now_millis() as i64],
+            params![blob_param(successor.as_bytes()), blob_param(predecessor.as_bytes()), now_millis()],
         )?;
         Ok(())
     }
@@ -516,7 +518,7 @@ impl KernelDb {
                 let names = sessions.iter().map(|ctx| self.context_name(*ctx)).collect::<Vec<_>>().join(", ");
                 return Ok(Some(format!(
                     "{name}'s MCP hub {} has the live sessions {names}; end them first \
-                     (`kj context archive <session> --confirm`)",
+                     (`kj context archive '<session>' --confirm`)",
                     self.context_name(hub)
                 )));
             }
@@ -547,7 +549,7 @@ impl KernelDb {
             .any(|other| other.root && other.principal_id != sheet.principal_id);
         Ok((!another).then(|| format!(
             "{} is the last live person, and a kernel keeps one to answer its asks; \
-             make another with `kj character create <name> --root` first",
+             make another with `kj character create '<name>' --root` first",
             sheet.name
         )))
     }
@@ -704,7 +706,7 @@ impl KernelDb {
                 if let Some(sheet) = former {
                     return Err(KernelDbError::Validation(format!(
                         "context {} has no senpai: it was {name}'s root console while {name} was a person, and \
-                         promote does not make a root console; `kj character set {name} --root` makes {name} a \
+                         promote does not make a root console; `kj character set '{name}' --root` makes {name} a \
                          person again, with a new root console",
                         self.context_name(id),
                         name = sheet.name,
@@ -712,7 +714,7 @@ impl KernelDb {
                 }
                 return Err(KernelDbError::Validation(format!(
                     "context {} has no senpai, and a live context answers to one; \
-                     give it one with `kj context set <ctx> --senpai <ctx>` before promoting it",
+                     give it one with `kj context set '<ctx>' --senpai '<ctx>'` before promoting it",
                     self.context_name(id)
                 )));
             }
@@ -725,8 +727,8 @@ impl KernelDb {
             {
                 return Err(KernelDbError::Validation(format!(
                     "context {name} answers to {senpai_name}, which is archived, and a live context answers to a \
-                     live senpai; bring {senpai_name} back first with `kj context promote {senpai_id}`, or move \
-                     {name} under a live one with `kj context set {id_hex} --senpai <ctx>`",
+                     live senpai; bring {senpai_name} back first with `kj context promote '{senpai_id}'`, or move \
+                     {name} under a live one with `kj context set '{id_hex}' --senpai '<ctx>'`",
                     name = self.context_name(id),
                     senpai_name = self.context_name(senpai),
                     senpai_id = senpai.to_hex(),
@@ -825,12 +827,12 @@ impl KernelDb {
             return Err(KernelDbError::Validation(if archives {
                 format!(
                     "context {name} is no longer demoted, so its next step does not archive it; \
-                     run `kj context demote <ctx>` again"
+                     run `kj context demote '<ctx>'` again"
                 )
             } else {
                 format!(
                     "context {name} was demoted while this demote ran, so its next step archives it; \
-                     run `kj context demote <ctx> --confirm` to archive it"
+                     run `kj context demote '<ctx>' --confirm` to archive it"
                 )
             }));
         }

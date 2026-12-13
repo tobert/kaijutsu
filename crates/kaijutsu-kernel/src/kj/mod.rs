@@ -28,6 +28,7 @@ pub mod reflect;
 pub mod cp;
 pub mod config;
 pub mod context;
+mod rotate;
 mod context_control;
 mod context_info;
 pub mod council;
@@ -73,6 +74,8 @@ pub mod search;
 mod edge_tests;
 #[cfg(test)]
 mod retire_tests;
+#[cfg(test)]
+mod hint_quoting_tests;
 pub mod shell_gate;
 pub mod system;
 pub mod stage;
@@ -226,7 +229,7 @@ impl KjCaller {
     pub(crate) fn require_context(&self) -> Result<ContextId, KjResult> {
         self.inv.context_id.ok_or_else(|| {
             KjResult::Err(
-                "no active context joined. Use 'kj context switch <label>' to join one."
+                "no active context joined. Use `kj context switch '<label>'` to join one."
                     .to_string(),
             )
         })
@@ -505,6 +508,19 @@ impl KjDispatcher {
     /// (which needs `Arc<KjDispatcher>`). Call once after `Arc::new`.
     pub fn set_self_arc(self: &Arc<Self>) {
         *self.weak_self.write() = Some(Arc::downgrade(self));
+        // A turn that ends without settling its deferred rotation reports it
+        // here; this is the kernel-owned task that abandons it.
+        if tokio::runtime::Handle::try_current().is_err() {
+            tracing::warn!("no tokio runtime at set_self_arc: an unsettled rotation waits for the next rotation or restart");
+        } else if let Some(mut unsettled) = self.kernel().turns().take_unsettled_rotations() {
+            let dispatcher = Arc::downgrade(self);
+            tokio::spawn(async move {
+                while let Some(rotation) = unsettled.recv().await {
+                    let Some(dispatcher) = dispatcher.upgrade() else { break };
+                    dispatcher.abandon_unsettled_rotation(&rotation);
+                }
+            });
+        }
     }
 
     /// Install the host's service-backed semantic index at bootstrap.
@@ -575,10 +591,10 @@ impl KjDispatcher {
             if let Err(refusal) = self.require_house(caller, cmd) {
                 return refusal;
             }
-        } else if house::is_senpai_verb(cmd) {
-            if let Err(refusal) = self.require_senpai_or_house(caller, cmd) {
-                return refusal;
-            }
+        } else if house::is_senpai_verb(cmd)
+            && let Err(refusal) = self.require_senpai_or_house(caller, cmd)
+        {
+            return refusal;
         }
 
         // Verb class: kj/effect.rs. A Destroy verb latches here,
@@ -735,7 +751,7 @@ impl KjDispatcher {
 
         // Everything else requires an active context
         if caller.inv.context_id.is_none() {
-            return KjResult::Err("no active context joined. Use 'kj context switch <label>' to join one.".to_string());
+            return KjResult::Err("no active context joined. Use `kj context switch '<label>'` to join one.".to_string());
         }
 
         match cmd {
@@ -813,15 +829,15 @@ impl KjDispatcher {
     }
 
     /// Refuse a senpai orchestration verb to a context without `senpai` or
-    /// `house`. For `drive`, a seat that explicitly holds `drive` (such as a
-    /// kohai waking `.senpai`) is also allowed through to `dispatch_drive`'s
+    /// `house`. For `drive` and `interrupt`, a seat that explicitly holds `drive` (such as a
+    /// kohai waking `.senpai`) is also allowed through to the verb's
     /// own scope check.
     fn require_senpai_or_house(&self, caller: &KjCaller, verb: &str) -> Result<(), KjResult> {
         let allowed = match self.holds_house(caller) {
             Ok(true) => Ok(true),
             Ok(false) => match self.holds_senpai(caller) {
                 Ok(true) => Ok(true),
-                Ok(false) if verb == "drive" => {
+                Ok(false) if matches!(verb, "drive" | "interrupt") => {
                     self.holds_seat_cap(caller, &crate::mcp::Capability::Drive)
                 }
                 other => other,
@@ -898,7 +914,7 @@ impl KjDispatcher {
             Ok(Some(_)) => Err(KjResult::Err(format!(
                 "kj {verb}: denied — context {ctx_short} lacks the '{label}' capability. \
                  A context cannot widen its own loadout: grant it from a binding-admin \
-                 context with `kj binding allow \"{label}\" {ctx_short}`.",
+                 context with `kj binding allow '{label}' '{ctx_short}'`.",
                 ctx_short = ctx.short()
             ))),
         }
@@ -911,6 +927,25 @@ impl KjDispatcher {
             .get_context_binding(ctx)
             .map(|b| b.is_some_and(|b| !b.is_empty()))
             .map_err(|e| e.to_string())
+    }
+
+    /// How many tools `ctx` is bound to when none of them is loaded: the
+    /// "bound, none loaded" refusal of a turn (`docs/tools.md`), not the
+    /// "loaded but instance not running" one. `None` when it has no bound
+    /// tools or has loaded one. `has_usable_loadout` reads only the binding.
+    pub(crate) async fn bound_with_nothing_loaded(
+        &self,
+        ctx: ContextId,
+        principal: PrincipalId,
+    ) -> Result<Option<usize>, String> {
+        let bound = self.kernel().list_bound_tools(ctx, principal).await.map_err(|e| e.to_string())?;
+        if bound.is_empty() {
+            return Ok(None);
+        }
+        let blocks = self.block_store().block_snapshots(ctx).map_err(|e| e.to_string())?;
+        let loaded = crate::mcp::loaded::loaded_set(&blocks);
+        let any = bound.iter().any(|(_, kt)| loaded.contains(&(kt.instance.clone(), kt.name.clone())));
+        Ok((!any).then_some(bound.len()))
     }
 
     /// The context's `model` slot, for provenance. `None` when the context
@@ -1095,7 +1130,7 @@ impl KjDispatcher {
         let provider = self.kernel.llm().read().await.get(&provider_name).ok_or_else(|| {
             format!(
                 "distillation: backend '{provider_name}' of the distill slot is not registered \
-                 (missing key? see `kj backend show {provider_name}`)"
+                 (missing key? see `kj backend show '{provider_name}'`)"
             )
         })?;
 
@@ -1201,7 +1236,7 @@ fn unbound_denial(verb: &str, ctx: ContextId, state: &str, label: &str) -> KjRes
          Read this context's Error blocks for why it failed. \
          Repair: `kj context rebind`. Or leave it: `kj context scratch` \
          then `kj context switch scratch` (both ungated), and \
-         `kj context archive {ctx_short}` from there.",
+         `kj context archive '{ctx_short}'` from there.",
         ctx_short = ctx.short()
     ))
 }

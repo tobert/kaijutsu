@@ -106,7 +106,7 @@ impl KjDispatcher {
                 Ok(None) => {
                     return KjResult::ok_with_data(
                         "No embedding model is set, so the semantic index is off. Set one with \
-                         `kj embedding set <backend>/<model> --dimensions <n>`."
+                         `kj embedding set '<backend>/<model>' --dimensions '<n>'`."
                             .to_string(),
                         serde_json::Value::Null,
                     );

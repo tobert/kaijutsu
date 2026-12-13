@@ -119,11 +119,10 @@ fn tag_phases(input: &mut [Value], plain: &[usize]) {
         };
         let last_call = turn.iter().rposition(|item| item["type"] == "function_call");
         let last_message = turn.iter().enumerate().rposition(|(i, item)| tagged(i, item));
-        for i in 0..turn.len() {
-            if !tagged(i, &turn[i]) {
+        for (i, item) in turn.iter_mut().enumerate() {
+            if !tagged(i, item) {
                 continue;
             }
-            let item = &mut turn[i];
             if last_call.is_some_and(|call| i < call) {
                 item["phase"] = Value::String("commentary".into());
             } else if closed && Some(i) == last_message {

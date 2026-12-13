@@ -494,7 +494,7 @@ impl KernelDb {
         let Some(profile) = self.embedding_profile(row.backend_id, &row.model)? else {
             return Err(KernelDbError::Validation(format!(
                 "{}/{} has no embedding profile, so the index cannot prompt it; record one with \
-                 `kj backend model set {} {} --embedding-profile <plain|qwen3|embeddinggemma>`",
+                 `kj backend model set '{}' '{}' --embedding-profile '<plain|qwen3|embeddinggemma>'`",
                 backend.name, row.model, backend.name, row.model
             )));
         };

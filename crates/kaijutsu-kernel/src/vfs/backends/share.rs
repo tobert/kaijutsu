@@ -200,7 +200,7 @@ impl ShareRegistry {
     /// The authenticated principal behind a live client-id, for display
     /// (`kj share ls`, future `/v/session` rows).
     pub async fn principal_of(&self, client_id: &str) -> Option<PrincipalId> {
-        self.clients.read().await.get(client_id).map(|e| e.principal.clone())
+        self.clients.read().await.get(client_id).map(|e| e.principal)
     }
 
     async fn share_row(&self, client_id: &str, share: &str) -> VfsResult<ShareRow> {

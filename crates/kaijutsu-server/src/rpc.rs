@@ -382,6 +382,8 @@ impl DisconnectToken {
     }
 }
 
+type PeerAttachments = (Arc<Kernel>, Vec<(String, u64)>);
+
 pub struct ConnectionState {
     pub principal: PrincipalId,
     pub session_id: SessionId,
@@ -414,7 +416,7 @@ pub struct ConnectionState {
     midi_exchange: Option<Arc<kaijutsu_kernel::midi_exchange::MidiExchangeRegistry>>,
     /// `(registry key, attach token)` pairs detached by `Drop` (the bridge task on
     /// `LocalSet` is dropped when the session returns without running tail code).
-    peer_attachments: Option<(Arc<Kernel>, Vec<(String, u64)>)>,
+    peer_attachments: Option<PeerAttachments>,
     /// Kernel where this connection declared context MCP servers; withdrawn on `Drop`.
     context_mcp: Option<Arc<Kernel>>,
 }
@@ -934,11 +936,17 @@ fn index_event_of(flow: &BlockFlow) -> Option<kaijutsu_index::StatusEvent> {
 /// subscription; the receiver then resubscribes and reports every context
 /// `all_contexts` names as changed, so the watcher rescans what the gap hid
 /// instead of exiting for the life of the process.
+///
+/// The rescan is a coalesced set: while it drains, each call first moves the
+/// subscription's pending events into the set (a context already queued is
+/// not queued twice). The queue therefore stays empty however slowly the
+/// consumer works through a large store, and one overflow costs one pass.
 struct FlowBusStatusReceiver {
     flows: kaijutsu_kernel::flows::SharedBlockFlowBus,
     sub: kaijutsu_kernel::flows::Subscription<BlockFlow>,
     all_contexts: Box<dyn Fn() -> Vec<ContextId> + Send + Sync>,
     rescan: std::collections::VecDeque<ContextId>,
+    queued: std::collections::HashSet<ContextId>,
 }
 
 impl FlowBusStatusReceiver {
@@ -951,6 +959,7 @@ impl FlowBusStatusReceiver {
             sub: Self::subscribe(flows),
             all_contexts: Box::new(all_contexts),
             rescan: std::collections::VecDeque::new(),
+            queued: std::collections::HashSet::new(),
         }
     }
 
@@ -958,6 +967,42 @@ impl FlowBusStatusReceiver {
         flows: &kaijutsu_kernel::flows::SharedBlockFlowBus,
     ) -> kaijutsu_kernel::flows::Subscription<BlockFlow> {
         flows.subscribe_filtered("block.*", |flow| index_event_of(flow).is_some())
+    }
+
+    fn enqueue(&mut self, context_id: ContextId) {
+        if self.queued.insert(context_id) {
+            self.rescan.push_back(context_id);
+        }
+    }
+
+    fn resubscribe_and_rescan(&mut self, info: &kaijutsu_kernel::flows::FlowTermination) {
+        tracing::error!(
+            topic = info.topic,
+            delivered = info.delivered,
+            capacity = info.capacity,
+            "semantic index status subscription overflowed; \
+             resubscribing and rescanning every context"
+        );
+        self.sub = Self::subscribe(&self.flows);
+        for context_id in (self.all_contexts)() {
+            self.enqueue(context_id);
+        }
+    }
+
+    /// Fold whatever the subscription already holds into the rescan set.
+    fn absorb_pending(&mut self) {
+        while let Some(recv) = self.sub.try_recv_event() {
+            match recv {
+                kaijutsu_kernel::flows::FlowRecv::Message(msg) => {
+                    if let Some(event) = index_event_of(&msg.payload) {
+                        self.enqueue(event.context_id);
+                    }
+                }
+                kaijutsu_kernel::flows::FlowRecv::Terminated(info) => {
+                    self.resubscribe_and_rescan(&info);
+                }
+            }
+        }
     }
 }
 
@@ -969,7 +1014,11 @@ impl kaijutsu_index::StatusReceiver for FlowBusStatusReceiver {
     > {
         Box::pin(async {
             loop {
+                if !self.rescan.is_empty() {
+                    self.absorb_pending();
+                }
                 if let Some(context_id) = self.rescan.pop_front() {
+                    self.queued.remove(&context_id);
                     return Some(kaijutsu_index::StatusEvent {
                         context_id,
                         status: kaijutsu_types::Status::Done,
@@ -982,15 +1031,7 @@ impl kaijutsu_index::StatusReceiver for FlowBusStatusReceiver {
                         }
                     }
                     kaijutsu_kernel::flows::FlowRecv::Terminated(info) => {
-                        tracing::error!(
-                            topic = info.topic,
-                            delivered = info.delivered,
-                            capacity = info.capacity,
-                            "semantic index status subscription overflowed; \
-                             resubscribing and rescanning every context"
-                        );
-                        self.sub = Self::subscribe(&self.flows);
-                        self.rescan = (self.all_contexts)().into();
+                        self.resubscribe_and_rescan(&info);
                     }
                 }
             }
@@ -3051,7 +3092,7 @@ impl kernel::Server for KernelImpl {
                     user_principal_id, session_id,
                     kaijutsu_kernel::runtime::prompt::PromptSource::Text { content })
                     .await.map_err(|error| capnp::Error::failed(error.to_string()))?;
-                results.get().set_prompt_id(&uuid::Uuid::new_v4().to_string());
+                results.get().set_prompt_id(uuid::Uuid::new_v4().to_string());
                 Ok(())
             }
             .instrument(trace_span),
@@ -4716,43 +4757,6 @@ impl kernel::Server for KernelImpl {
                 .set_client_view(&client_id, context_id)
                 .map_err(|e| capnp::Error::failed(format!("failed to persist client view: {}", e)))
         );
-
-        // Auto-promote unplaced contexts on visit; sticky demotion/conclusion/archive stay put.
-        // Recording the visit is primary, so auto-promote errors only log.
-        {
-            let db = self.kernel.kernel_db.lock();
-            match db.get_context(context_id) {
-                Ok(Some(row))
-                    if row.promoted_at.is_none()
-                        && row.demoted_at.is_none()
-                        && row.concluded_at.is_none()
-                        && row.archived_at.is_none() =>
-                {
-                    match db.promote_context(context_id) {
-                        Ok(_) => {}
-                        Err(KernelDbError::Validation(_)) => {
-                            log::info!(
-                                "set_last_context: visit auto-promote skipped: active ring full (context={})",
-                                context_id.short()
-                            );
-                        }
-                        Err(e) => {
-                            log::warn!(
-                                "set_last_context: auto-promote failed for context={}: {e}",
-                                context_id.short()
-                            );
-                        }
-                    }
-                }
-                Ok(_) => {} // explicit placement already set, or context unknown
-                Err(e) => {
-                    log::warn!(
-                        "set_last_context: failed to read context={} for auto-promote: {e}",
-                        context_id.short()
-                    );
-                }
-            }
-        }
 
         Promise::ok(())
     }
@@ -7849,6 +7853,8 @@ async fn run_block_bridge(
             // Which bus woke us. Cancel-safe because we always drain before
             // parking: a lost `Notify` permit can only ever correspond to an
             // event we have already taken.
+            // Local stack-only select result; avoid heap allocation on hot block bridge loop.
+            #[allow(clippy::large_enum_variant)]
             enum Woke {
                 Block(FlowRecv<BlockFlow>),
                 Closed,
@@ -9390,6 +9396,11 @@ mod rc_thread_stack_tests {
              touches no kaish state (rpc.rs, spawn_editor_reconciler)",
         ),
         (
+            "pin-interest",
+            "test-only: parks holding a scoped tracing subscriber; runs no kaish \
+             (kaijutsu-kernel test_logs.rs, pin_interest)",
+        ),
+        (
             "beat-scheduler",
             "advances the clock and serves transport commands; lifecycle scripts \
              are queued on the kernel runtime (beat.rs, spawn_beat_scheduler)",
@@ -9641,6 +9652,55 @@ mod semantic_search_tests {
                 break;
             }
         }
+    }
+
+    /// While the rescan drains, live events keep arriving. They must be
+    /// folded into the rescan, not left to pile up in the subscription: a
+    /// large store otherwise overflows the queue again before the rescan
+    /// ends and the receiver rescans everything a second time.
+    #[tokio::test]
+    async fn flow_bus_status_receiver_rescan_does_not_overflow_again() {
+        use std::time::Duration;
+        use kaijutsu_index::StatusReceiver;
+        use kaijutsu_kernel::flows::OpSource;
+        use kaijutsu_types::{BlockId, Status};
+
+        let bus = shared_block_flow_bus(4);
+        let known: Vec<ContextId> = (0..50).map(|_| ContextId::new()).collect();
+        let known_for_rx = known.clone();
+        let mut rx = FlowBusStatusReceiver::new(&bus, move || known_for_rx.clone());
+        let author = PrincipalId::new();
+        let done = |ctx: ContextId, version: u64| BlockFlow::StatusChanged {
+            context_id: ctx,
+            block_id: BlockId::new(ctx, author, 1),
+            status: Status::Done,
+            version,
+            source: OpSource::Local,
+        };
+        let busy = ContextId::new();
+        for i in 0..32u64 {
+            bus.publish(done(busy, i + 1));
+        }
+
+        let mut counts = std::collections::HashMap::<ContextId, usize>::new();
+        let mut live = 0u64;
+        loop {
+            let Ok(ev) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await else {
+                break;
+            };
+            let ev = ev.expect("receiver ended");
+            *counts.entry(ev.context_id).or_default() += 1;
+            // Live traffic while the consumer is busy with the rescan.
+            if live < 60 {
+                for _ in 0..3 {
+                    live += 1;
+                    bus.publish(done(ContextId::new(), 1000 + live));
+                }
+            }
+        }
+        assert!(known.iter().all(|c| counts.get(c) == Some(&1)), "every known context is reported exactly once");
+        assert!(counts.values().all(|n| *n == 1), "a second overflow rescanned contexts again: {counts:?}");
+        assert_eq!(counts.len(), known.len() + live as usize, "live events during the rescan are not lost");
     }
 
     #[tokio::test]

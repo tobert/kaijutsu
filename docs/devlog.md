@@ -800,6 +800,11 @@ one kernel connection per agent session, and nothing configured it. Amy's
 word was "ewww". Stdio is the one path. The kernel's MCP client keeps its
 Unix-socket transport.
 
+On December 5 the kernel's client dropped legacy `resources/subscribe`. It
+kept no record of those subscriptions, so a reconnect would have silently lost
+them, and two mechanisms meant two failure modes. Subscribing now needs a
+2026-07-28 server; older servers still serve tools and reads.
+
 ## A session mirror the kernel binds (November 28)
 
 Amy wanted each Claude Code session to feed its context "almost as a
@@ -913,3 +918,20 @@ moved to `.inv.` by a script driven by rustc's E0609 spans, and Haiku lanes on
 disjoint files rewrote some 150 test literals and Option reads; the judgment
 sites (about 80 production reads of a context that might be absent) were done
 by hand.
+
+## Hydration repairs; the live stream refuses (December 6)
+
+A hosted result whose call is not in its reply is handled two ways on
+purpose. On the live stream it is a provider protocol break and fails the
+turn. In hydration it is curated history: a person may have excluded the
+call with `kj stage exclude`, so the result is dropped with a warning, as an
+orphaned `tool_result` is, and an unanswered call is left out. A change that
+kept the orphan and refused it in pairing validation made one exclude
+refuse every later turn; a second that let a later turn's result bind to an
+earlier reply's open call wrote a result the next hydration dropped. Both
+were reverted. If the provider ever needs an earlier call answered, the
+answer belongs in the reply that holds the call.
+
+Parallel lanes that each delete fixed entries from `docs/issues.md` merged
+cleanly twice while bringing deleted entries back. After merging lanes,
+check every entry line deleted that day against the file.

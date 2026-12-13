@@ -174,7 +174,9 @@ fn options(question: &Question) -> Result<Vec<(String, String)>, String> {
 
 /// The spec's questions sorted by id, the order the server reads a queue
 /// seat's answers in, each with its options.
-fn questions(spec: &Spec) -> Result<Vec<(&Question, Vec<(String, String)>)>, String> {
+type QuestionOptions<'a> = (&'a Question, Vec<(String, String)>);
+
+fn questions(spec: &Spec) -> Result<Vec<QuestionOptions<'_>>, String> {
     let mut out = Vec::with_capacity(spec.questions.len());
     for q in &spec.questions {
         let opts = options(q)?;

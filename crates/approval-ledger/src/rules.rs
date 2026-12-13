@@ -342,7 +342,7 @@ pub fn list_family_rules_filtered(conn: &Connection, filter: &RuleListFilter) ->
     select_params.push(Value::Integer(filter.limit));
     let mut stmt = conn.prepare(&select_sql)?;
     let rows = stmt
-        .query_map(rusqlite::params_from_iter(select_params.into_iter()), row_to_family_rule)?
+        .query_map(rusqlite::params_from_iter(select_params), row_to_family_rule)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok((rows, total))
 }
@@ -422,7 +422,7 @@ pub fn list_rules_filtered(conn: &Connection, filter: &RuleListFilter) -> Result
     select_params.push(Value::Integer(filter.limit));
     let mut stmt = conn.prepare(&select_sql)?;
     let rows = stmt
-        .query_map(rusqlite::params_from_iter(select_params.into_iter()), row_to_rule)?
+        .query_map(rusqlite::params_from_iter(select_params), row_to_rule)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok((rows, total))
 }

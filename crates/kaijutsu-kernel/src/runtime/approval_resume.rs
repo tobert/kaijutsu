@@ -626,10 +626,10 @@ async fn act_on_executable_answer(
 
     if performer_changed {
         let reason = "The context's performer changed after this ask was raised; nothing was run.".to_string();
-        if let Some((_, output, _)) = linked {
-            if let Err(error) = settle_operation_error(kernel, receipt.as_ref().expect("linked ask has a receipt"), reason.clone(), None) {
-                return ExecAction::Tell(format!("{reason} Its result could not be persisted: {error}. Inspect block {}.", output.to_key()));
-            }
+        if let Some((_, output, _)) = linked
+            && let Err(error) = settle_operation_error(kernel, receipt.as_ref().expect("linked ask has a receipt"), reason.clone(), None)
+        {
+            return ExecAction::Tell(format!("{reason} Its result could not be persisted: {error}. Inspect block {}.", output.to_key()));
         }
         tracing::error!("gate-resume: ask {}: {reason}", answer.request_id);
         if held.is_some() {
@@ -677,11 +677,15 @@ async fn act_on_executable_answer(
                  approval is spent and nothing ran",
                 answer.request_id
             );
-            if let Some((_, output_block_id, _owner)) = linked {
-                if let Err(error) = settle_operation_error(kernel, receipt.as_ref().expect("linked ask has a receipt"),
-                    format!("approved, but no shell could be built to run it: {e}"), None) {
-                    return ExecAction::Tell(format!("The approved action did not run because no shell could be built: {e}. Its result could not be persisted: {error}. Inspect block {}.", output_block_id.to_key()));
-                }
+            if let Some((_, output_block_id, _owner)) = linked
+                && let Err(error) = settle_operation_error(
+                    kernel,
+                    receipt.as_ref().expect("linked ask has a receipt"),
+                    format!("approved, but no shell could be built to run it: {e}"),
+                    None,
+                )
+            {
+                return ExecAction::Tell(format!("The approved action did not run because no shell could be built: {e}. Its result could not be persisted: {error}. Inspect block {}.", output_block_id.to_key()));
             }
             if held.is_some() {
                 kernel.held_asks().release(&answer.request_id);
@@ -846,7 +850,7 @@ async fn act_on_executable_answer(
         // model turn's own pair that its cached mailbox will not re-read on
         // its own (`PairOwner::Turn`); either way the seed names that block
         // and carries only what the outcome needs.
-        ExecAction::Tell(executed_turn_seed(&who, source, &outcome.envelope(), &output_block_id))
+        ExecAction::Tell(executed_turn_seed(who, source, &outcome.envelope(), &output_block_id))
     } else {
         ExecAction::Settled
     }

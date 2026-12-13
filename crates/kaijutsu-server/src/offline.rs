@@ -35,6 +35,7 @@ impl KernelLock {
         let file = OpenOptions::new()
             .create(true)
             .write(true)
+            .truncate(false)
             .open(&path)
             .map_err(|e| format!("open {}: {e}", path.display()))?;
         // SAFETY: `file` owns a valid, open file descriptor for the duration

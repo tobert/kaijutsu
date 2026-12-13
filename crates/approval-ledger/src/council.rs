@@ -775,6 +775,10 @@ pub struct CouncilEvidence {
     pub system_hash: String,
     pub prompt_hash: String,
     pub reply_hash: Option<String>,
+    /// The model the provider reports having served. A Decisions reply that
+    /// names none (Gemini's) falls back to the model asked for; `None` when
+    /// no reply named a model.
+    pub served_model: Option<String>,
 }
 
 /// Record `evidence` under `decision_id`, inside the caller's
@@ -785,8 +789,8 @@ pub fn insert_council_evidence_within(conn: &Connection, decision_id: &[u8], evi
         return Err(invalid("evidence carries a system hash and a prompt hash, and a reply hash when it has one"));
     }
     conn.execute(
-        "INSERT INTO council_evidence (decision_id, system_hash, prompt_hash, reply_hash) VALUES (?1, ?2, ?3, ?4)",
-        params![decision_id, e.system_hash, e.prompt_hash, e.reply_hash],
+        "INSERT INTO council_evidence (decision_id, system_hash, prompt_hash, reply_hash, served_model) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![decision_id, e.system_hash, e.prompt_hash, e.reply_hash, e.served_model],
     )?;
     Ok(())
 }
@@ -795,9 +799,29 @@ pub fn insert_council_evidence_within(conn: &Connection, decision_id: &[u8], evi
 pub fn load_council_evidence(conn: &Connection, decision_id: &[u8]) -> Result<Option<CouncilEvidence>> {
     Ok(conn
         .query_row(
-            "SELECT system_hash, prompt_hash, reply_hash FROM council_evidence WHERE decision_id = ?1",
+            "SELECT system_hash, prompt_hash, reply_hash, served_model FROM council_evidence WHERE decision_id = ?1",
             [decision_id],
-            |row| Ok(CouncilEvidence { system_hash: row.get(0)?, prompt_hash: row.get(1)?, reply_hash: row.get(2)? }),
+            |row| {
+                Ok(CouncilEvidence {
+                    system_hash: row.get(0)?,
+                    prompt_hash: row.get(1)?,
+                    reply_hash: row.get(2)?,
+                    served_model: row.get(3)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// The decision whose evidence names the CAS object `hash`, if any.
+pub fn council_evidence_naming(conn: &Connection, hash: &str) -> Result<Option<Vec<u8>>> {
+    Ok(conn
+        .query_row(
+            "SELECT decision_id FROM council_evidence
+              WHERE system_hash = ?1 OR prompt_hash = ?1 OR reply_hash = ?1
+              ORDER BY decision_id LIMIT 1",
+            [hash],
+            |row| row.get(0),
         )
         .optional()?)
 }
@@ -830,7 +854,7 @@ pub fn list_replay_evidence(
     let mut stmt = conn.prepare(
         "SELECT d.decision_id, d.request_id, d.spec_name, d.engine, d.server_model,
                 d.outcome, d.created_at,
-                e.system_hash, e.prompt_hash, e.reply_hash,
+                e.system_hash, e.prompt_hash, e.reply_hash, e.served_model,
                 a.status
            FROM council_evidence e
            JOIN council_decisions d ON d.decision_id = e.decision_id
@@ -856,8 +880,9 @@ pub fn list_replay_evidence(
                     system_hash: row.get(7)?,
                     prompt_hash: row.get(8)?,
                     reply_hash: row.get(9)?,
+                    served_model: row.get(10)?,
                 },
-                human_status: row.get(10)?,
+                human_status: row.get(11)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1471,7 +1496,12 @@ mod tests {
         input.agreement = None;
         input.outcome = CouncilOutcome::Ask;
         let id = insert_council_decision(&conn, &input).unwrap();
-        let evidence = CouncilEvidence { system_hash: "sys".into(), prompt_hash: "prompt".into(), reply_hash: Some("reply".into()) };
+        let evidence = CouncilEvidence {
+            system_hash: "sys".into(),
+            prompt_hash: "prompt".into(),
+            reply_hash: Some("reply".into()),
+            served_model: Some("jev-1.13-20260917".into()),
+        };
         insert_council_evidence_within(&conn, &id, &evidence).unwrap();
         assert_eq!(load_council_evidence(&conn, &id).unwrap(), Some(evidence.clone()));
 
@@ -1479,7 +1509,7 @@ mod tests {
         assert_eq!(load_council_evidence(&conn, &other).unwrap(), None);
         let empty = CouncilEvidence { prompt_hash: " ".into(), ..evidence.clone() };
         assert!(insert_council_evidence_within(&conn, &other, &empty).is_err(), "a prompt hash is required");
-        let no_reply = CouncilEvidence { reply_hash: None, ..evidence };
+        let no_reply = CouncilEvidence { reply_hash: None, served_model: None, ..evidence };
         insert_council_evidence_within(&conn, &other, &no_reply).unwrap();
         assert_eq!(load_council_evidence(&conn, &other).unwrap(), Some(no_reply));
     }

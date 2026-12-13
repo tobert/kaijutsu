@@ -93,7 +93,10 @@ separate batch before using relative paths in that directory.
   deleted, and the predecessor stays live and is attached to its tracks
   again. `context_rotations` records each rotation until it commits or is
   abandoned, and the kernel's start abandons any it still records, with a
-  notice in the predecessor's log.
+  notice in the predecessor's log. A turn that ends without settling a
+  deferred rotation has it abandoned the same way as its lease ends. The
+  turn's completion is published before the settlement, but `kj wait` on the
+  context does not return until the settlement has finished.
 - **Archive (`kj context archive '<id>' --confirm`) and promote
   (`kj context promote '<id>'`).** Contexts are never deleted. Archiving runs the
   performer's `archive` rc lifecycle, abandons pending asks for that context,
@@ -129,8 +132,11 @@ blocks:
 - **Driving, pinging, and waiting.** `kj drive '<ctx>' --prompt '<brief>'` starts one
   autonomous turn on a target context. Without `--prompt`, the turn runs against the
   context's existing block log. A context that holds `drive` without `operator` (a kohai)
-  may drive only itself and its senpai (`.senpai`); `operator` reaches any
-  context. `--if-idle` starts the turn only when the target has none running,
+  may drive only itself and its senpai (`.senpai`); with `senpai` it also
+  reaches its direct kohai, and `operator` reaches any context. `kj interrupt`
+  has the same reach. A senpai without `operator` creates only kohai (`kj
+  context create kohai --name <lane>`): any create path refuses a character whose
+  rc directory is not `kohai`, unless a live root character acts. `--if-idle` starts the turn only when the target has none running,
   and a busy target is left alone with nothing written. `kj ping '<ctx>'` is an
   opaque worker-level wake signal with no sender-authored message: the kernel
   writes a trusted notice naming the sender and any recent shared board

@@ -182,7 +182,7 @@ impl KernelDb {
                         senpai: console.context_id,
                         note: Some(format!(
                             "its {source} named {who}, who holds nothing above it: mapped to {who}'s root console; \
-                             set its senpai again with `kj context set <ctx> --senpai <ctx>`"
+                             set its senpai again with `kj context set '<ctx>' --senpai '<ctx>'`"
                         )),
                         old_reviewer: Some(reviewer),
                     };
@@ -195,7 +195,7 @@ impl KernelDb {
                         senpai: recent.context_id,
                         note: Some(format!(
                             "its {source} named {who}, who holds nothing above it: mapped to {who}'s most recent live context; \
-                             set its senpai again with `kj context set <ctx> --senpai <ctx>`"
+                             set its senpai again with `kj context set '<ctx>' --senpai '<ctx>'`"
                         )),
                         old_reviewer: Some(reviewer),
                     },
@@ -259,7 +259,7 @@ impl KernelDb {
             )));
         }
 
-        let now = now_millis() as i64;
+        let now = now_millis();
         for (context, senpai) in &assigned {
             tx.execute(
                 "UPDATE contexts SET senpai_ctx = ?1 WHERE context_id = ?2",

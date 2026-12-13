@@ -51,6 +51,7 @@ pub(super) fn messages(system: Option<&str>, history: &[Message], objects: &Obje
     // (docs/hosted-tools.md); nothing below sees a hosted block.
     let lowered = crate::llm::hosted::lower_foreign_hosted_messages(history, "council");
     let history = lowered.as_deref().unwrap_or(history);
+    crate::llm::hosted::refuse_unlowered(history, "council")?;
     let mut out: Vec<CouncilMessage> = walk(system, history, objects)?
         .into_iter()
         .map(|m| -> LlmResult<CouncilMessage> { Ok(match m {
@@ -164,9 +165,8 @@ fn assistant(index: usize, content: &MessageContent) -> LlmResult<(Walked, Vec<S
                         ids.push(id.clone());
                     }
                     ContentBlock::ToolResult { .. } | ContentBlock::Media { .. } => {}
-                    ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => {
-                        unreachable!("messages lowers hosted content first")
-                    }
+                    // `messages` refuses hosted content the lowering left.
+                    ContentBlock::HostedCall { .. } | ContentBlock::HostedResult { .. } => {}
                 }
             }
             Walked::Assistant { content: Some(text), reasoning: (!reasoning.is_empty()).then_some(reasoning), calls }
@@ -399,6 +399,27 @@ mod tests {
         assert_eq!(w[3]["role"], json!("user"));
         let text = w[3]["content"].as_str().unwrap();
         assert!(text.contains("[media h1 (image/png) omitted") && text.ends_with("\nand look"), "{text}");
+    }
+
+    /// A hosted block the lowering leaves in place (one in a user message, or
+    /// one this dialect claims) is refused, not dropped and not a panic.
+    ///
+    /// Falsified by a panic, or `Ok` with the block gone from the wire.
+    #[test]
+    fn a_hosted_block_the_lowering_leaves_is_refused() {
+        use crate::llm::ProviderRaw;
+        let hosted = |dialect: &str| ContentBlock::HostedCall {
+            id: "h1".into(),
+            name: "web_search".into(),
+            input: json!({}),
+            raw: ProviderRaw { dialect: dialect.into(), block: json!({}) },
+        };
+        let in_user = Message { role: Role::User, content: MessageContent::Blocks(vec![hosted("anthropic")]), turn_scoped: false };
+        let own = said(vec![hosted("council")]);
+        for history in [vec![Message::user("x"), in_user], vec![Message::user("x"), own]] {
+            let refused = messages(None, &history, &Objects::new());
+            assert!(matches!(&refused, Err(LlmError::InvalidRequest(why)) if why.contains("hosted")), "{refused:?}");
+        }
     }
 
     #[test]

@@ -260,10 +260,10 @@ impl Credentials {
             let pending = self.pending.lock();
             let p = pending
                 .get(backend)
-                .ok_or_else(|| format!("no sign-in is waiting for {backend}; run `kj backend login {backend}` first"))?;
+                .ok_or_else(|| format!("no sign-in is waiting for {backend}; run `kj backend login '{backend}'` first"))?;
             if p.started.elapsed() > SIGN_IN_TIMEOUT {
                 return Err(format!(
-                    "the sign-in for {backend} started more than {} minutes ago; run `kj backend login {backend}` again",
+                    "the sign-in for {backend} started more than {} minutes ago; run `kj backend login '{backend}'` again",
                     SIGN_IN_TIMEOUT.as_secs() / 60
                 ));
             }
@@ -304,7 +304,7 @@ impl Credentials {
         let grant = self
             .grant(backend)
             .map_err(LlmError::Unavailable)?
-            .ok_or_else(|| LlmError::AuthError(format!("{backend} is not signed in; run `kj backend login {backend}`")))?;
+            .ok_or_else(|| LlmError::AuthError(format!("{backend} is not signed in; run `kj backend login '{backend}'`")))?;
         let refused = stale.is_some_and(|s| s == grant.access_token);
         if !refused && grant.expires_at - now() >= REFRESH_MARGIN_SECS {
             return Ok(grant.access_token);
@@ -325,14 +325,14 @@ impl Credentials {
             Err(TokenError::Dead(message)) => {
                 let _ = self.drop_grant(backend);
                 Err(LlmError::AuthError(format!(
-                    "{backend}'s sign-in can no longer be refreshed ({message}); run `kj backend login {backend}`"
+                    "{backend}'s sign-in can no longer be refreshed ({message}); run `kj backend login '{backend}'`"
                 )))
             }
             Err(TokenError::Uncertain(message)) => {
                 let _ = self.drop_grant(backend);
                 Err(LlmError::AuthError(format!(
                     "{backend}'s token refresh got no usable answer ({message}), so its refresh token may be \
-                     spent and was not kept; run `kj backend login {backend}`"
+                     spent and was not kept; run `kj backend login '{backend}'`"
                 )))
             }
             Err(TokenError::Refused(message)) => Err(LlmError::AuthError(message)),
@@ -446,7 +446,7 @@ mod tests {
         let (base, seen) = serve(vec![reply(400, r#"{"error":"refresh_token_reused"}"#)]).await;
         let creds = Arc::new(Credentials::with_issuer(tmp.path(), issuer(&base)));
         let err = creds.bearer("gpt", None).await.unwrap_err();
-        assert!(matches!(&err, LlmError::AuthError(m) if m.contains("kj backend login gpt")), "{err:?}");
+        assert!(matches!(&err, LlmError::AuthError(m) if m.contains("kj backend login 'gpt'")), "{err:?}");
         assert!(seen.lock().unwrap().is_empty());
         creds.put_grant("gpt", &grant(&format!("{base}/token"), 0)).unwrap();
         let err = creds.bearer("gpt", None).await.unwrap_err();

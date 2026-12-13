@@ -262,7 +262,7 @@ impl McpError {
                 reason: self.to_string(),
                 subject: tool.clone(),
                 ask: None,
-                remedy: Some(format!("kj binding allow {tool}")),
+                remedy: Some(format!("kj binding allow '{tool}'")),
             }),
             _ => None,
         }
@@ -313,7 +313,7 @@ impl McpError {
         let remedy = ask
             .as_ref()
             .filter(|_| kind.is_pending())
-            .map(|a| format!("kj ledger allow {} — or deny it", a.request_id));
+            .map(|a| format!("kj ledger allow '{}' — or deny it", a.request_id));
         McpError::Refused(Refusal {
             kind,
             reason,
@@ -553,7 +553,7 @@ mod tests {
         let refusal = loadout.as_refusal().expect("loadout denial is a refusal");
         assert_eq!(
             refusal.remedy.as_deref(),
-            Some("kj binding allow block_edit"),
+            Some("kj binding allow 'block_edit'"),
             "names the grant that would fix it",
         );
 

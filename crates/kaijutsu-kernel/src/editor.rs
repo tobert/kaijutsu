@@ -744,6 +744,7 @@ impl EditorSessions {
     /// text. The session carries `recovery`, the id of the record it reopens,
     /// so its writes update that record; a live session already carrying it
     /// refuses the open.
+    #[allow(clippy::too_many_arguments)]
     pub fn open_recovered(
         &mut self,
         files: &[RecoveryFile],
@@ -1787,6 +1788,7 @@ fn state_of(
 /// One rule, one place: `keys_checked` (typed keys, including Enter),
 /// `insert_at_cursor` (paste), and `insert_text` (`:r`'s fetch-then-insert)
 /// all call this instead of splicing ops onto the raw block themselves.
+#[allow(clippy::too_many_arguments)]
 fn mirror_ops(
     ops: &[kaijutsu_editor::EditOp],
     target: &EditorTarget,
@@ -1843,13 +1845,8 @@ fn mirror_ops(
     Ok(())
 }
 
-/// The text every "unknown editor session" error starts with. A client
-/// matches it to tell a kernel that lost the session (a restart) from a
-/// transient failure.
-pub const NO_SUCH_SESSION: &str = "editor: no such session";
-
 fn no_session(id: EditorSessionId) -> String {
-    format!("{NO_SUCH_SESSION} {}", id.0)
+    kaijutsu_types::editor::no_such_session(id.0)
 }
 
 /// Read the current text of a specific `(context, block)`.

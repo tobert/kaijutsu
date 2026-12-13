@@ -325,10 +325,9 @@ fn sampling_rate(name: &str) -> f64 {
         || name.starts_with("council.")
     {
         1.0 // 100% — high-value, low-volume namespaces (sftp control/metadata ops)
-    } else if name.starts_with("rpc") {
-        0.1 // 10% — rpc, rpc.request, rpc_client.* (high-volume Cap'n Proto)
     } else {
-        0.1 // 10% default
+        // 10% default (including `rpc`, `rpc.request`, `rpc_client.*`)
+        0.1
     }
 }
 

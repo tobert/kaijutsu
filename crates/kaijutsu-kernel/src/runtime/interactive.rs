@@ -143,10 +143,10 @@ async fn prepare(
                 return Err(reason.clone());
             }
         }
-        if submission.refusal.is_none() {
-            if let ShellSource::Draft(draft) = &source {
-                documents.consume_draft(draft).map_err(|e| format!("clear draft: {e}"))?;
-            }
+        if submission.refusal.is_none()
+            && let ShellSource::Draft(draft) = &source
+        {
+            documents.consume_draft(draft).map_err(|e| format!("clear draft: {e}"))?;
         }
         Ok(execute)
     }).catch_unwind().await;

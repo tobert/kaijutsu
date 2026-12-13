@@ -890,7 +890,7 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
             retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
         };
         let error = performer_rc_dir(&sheet(Some(""))).unwrap_err();
-        assert!(error.contains("kj character set blank --rc <dir>"), "{error}");
+        assert!(error.contains("kj character set 'blank' --rc '<dir>'"), "{error}");
         assert_eq!(performer_rc_dir(&sheet(Some("coder"))).unwrap(), "coder");
     }
 
@@ -912,10 +912,10 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
         let admission = admit(&d, ctx);
         let error = crate::rc::run(&d, test_invocation("create", &admission), &caller_with_context(ctx)).await.unwrap_err();
 
-        assert!(error.contains("dirless") && error.contains("kj character set dirless --rc <dir>"), "{error}");
+        assert!(error.contains("dirless") && error.contains("kj character set 'dirless' --rc '<dir>'"), "{error}");
         let errors: Vec<_> = d.block_store().block_snapshots(ctx).unwrap().into_iter()
             .filter(|b| b.kind == BlockKind::Error).map(|b| b.content).collect();
-        assert!(errors.iter().any(|e| e.contains("kj character set dirless --rc <dir>")), "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("kj character set 'dirless' --rc '<dir>'")), "{errors:?}");
         let run = find_run_for_context(&d, ctx, "create").unwrap();
         assert_eq!(run.outcome, Some(RcOutcome::Failed));
     }
@@ -3263,6 +3263,9 @@ esac
         use crate::llm::StreamEvent;
         let (d, console, mid, rot) = rotate_fixture(true).await;
         seat_on_track(&d, rot);
+        let character = d.kernel_db().lock().get_context(rot).unwrap().unwrap().performer
+            .expect("the seat has a performer");
+        d.kernel_db().lock().set_character_handoff_ctx(character, Some(rot)).unwrap();
         let script = vec![
             vec![
                 StreamEvent::ToolUse {
@@ -3308,6 +3311,11 @@ esac
         let successor = successor_of(&d, rot);
         assert_eq!(d.kernel_db().lock().get_context(successor).unwrap().unwrap().label, None,
             "the successor takes no label until the signoff call ends");
+        assert_eq!(d.kernel_db().lock().get_character(character).unwrap().unwrap().handoff_ctx, Some(rot),
+            "the handoff pointer stays on the predecessor until the signoff call ends");
+        assert!(d.kernel_db().lock().list_attachments_for_context(rot).unwrap().iter()
+                .any(|attachment| attachment.track_id == "kaiten"),
+            "the predecessor keeps its ring seat while the signoff call is held");
 
         hold.release.notify_one();
         wait_for("the rotation to settle", || {
@@ -3336,6 +3344,8 @@ esac
         let env = context_env(&d, successor);
         assert_eq!(env.get("ROTATED_FROM"), Some(&rot.to_hex()), "the successor names its predecessor");
         assert_eq!(env.get("ROTATED_HANDOFF"), Some(&"1".to_string()), "the handoff flag carried");
+        assert_eq!(d.kernel_db().lock().get_character(character).unwrap().unwrap().handoff_ctx, Some(successor),
+            "the character's handoff pointer moved to the successor");
         let attachments = d.kernel_db().lock().list_attachments_for_context(successor).unwrap();
         assert!(attachments.iter().any(|attachment| attachment.track_id == "kaiten"),
             "the successor keeps the predecessor's ring seat: {attachments:?}");
@@ -4843,8 +4853,8 @@ esac
                     let text = &notes[0].content;
                     assert!(text.starts_with(NO_CWD_MARKER), "{text}");
                     assert!(
-                        text.contains("`cd DIR`")
-                            && text.contains("From an operator context, `kj context set orient --cwd DIR`"),
+                        text.contains("`cd '<dir>'`")
+                            && text.contains("From an operator context, `kj context set 'orient' --cwd '<dir>'`"),
                         "{text}"
                     );
                     assert_eq!(notes[0].role, kaijutsu_types::Role::System, "{text}");
@@ -4869,8 +4879,8 @@ esac
                     assert!(text.starts_with(ROOT_CWD_MARKER), "{text}");
                     assert!(
                         text.contains("almost always a mistake")
-                            && text.contains("`cd DIR`")
-                            && text.contains("From an operator context, `kj context set orient --cwd DIR`"),
+                            && text.contains("`cd '<dir>'`")
+                            && text.contains("From an operator context, `kj context set 'orient' --cwd '<dir>'`"),
                         "{text}"
                     );
                     assert_eq!(notes[0].role, kaijutsu_types::Role::System, "{text}");

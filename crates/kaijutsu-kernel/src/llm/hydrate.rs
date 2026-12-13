@@ -373,6 +373,8 @@ impl HydrationState {
                     ContentBlock::HostedCall { id, name, .. } if *id == call_id => Some(name.clone()),
                     _ => None,
                 });
+                // Repaired, as an orphaned tool_result is: excluding the call
+                // (`kj stage exclude`) must not refuse every later turn.
                 let Some(name) = name else {
                     tracing::warn!(block_id = %block.id.to_key(), call = %call_id,
                         "dropping a hosted result whose call is not in its reply from hydration");

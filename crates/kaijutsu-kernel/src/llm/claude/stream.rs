@@ -17,6 +17,7 @@ pub const REDACTED_THINKING_PREFIX: &str = "anthropic:redacted_thinking:";
 
 /// `Ok` when the `stop_reason` completes a reply, `Err` with the error for a
 /// reply that did not complete.
+#[allow(clippy::result_large_err)] // StreamError is the shared LLM stream error type
 pub(super) fn check_stop_reason(stop_reason: Option<&str>) -> Result<(), StreamError> {
     let truncated = |reason: &str, message: &str| {
         Err(StreamError::new(StreamErrorKind::Truncated(reason.to_string()), message))

@@ -569,6 +569,19 @@ impl BlockStore {
         kind: DocKind,
         language: Option<String>,
     ) -> BlockStoreResult<()> {
+        self.create_document_in_workspace(context_id, kind, language, None)
+    }
+
+    /// [`create_document`](Self::create_document) in `workspace`, or in the
+    /// store's default workspace when `None`. A context row that names a
+    /// workspace must create its document there, or the two diverge.
+    pub fn create_document_in_workspace(
+        &self,
+        context_id: ContextId,
+        kind: DocKind,
+        language: Option<String>,
+        workspace: Option<WorkspaceId>,
+    ) -> BlockStoreResult<()> {
         use dashmap::mapref::entry::Entry;
 
         match self.documents.entry(context_id) {
@@ -581,7 +594,7 @@ impl BlockStore {
                     let db_guard = db.lock();
                     let row = DocumentRow {
                         document_id: context_id,
-                                                workspace_id: self.default_workspace_id.unwrap_or_default(),
+                        workspace_id: workspace.or(self.default_workspace_id).unwrap_or_default(),
                         doc_kind: kind,
                         language: language.clone(),
                         path: None,
@@ -615,6 +628,7 @@ impl BlockStore {
     /// not-in-memory recovery and the block is journaled onto it, while a
     /// divergent one is `DocumentDiverged` and nothing is written.
     /// `DocumentAlreadyExists` means the document is already resident.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_document_with_block(
         &self,
         context_id: ContextId,
@@ -644,6 +658,7 @@ impl BlockStore {
     /// Create a new document whose opening block is held for review (`Status::Pending`
     /// and `excluded = true`) in the same accepted creation, so no reader or index
     /// sees it visible before `settle_held_board_post` releases it.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_document_with_held_block(
         &self,
         context_id: ContextId,
@@ -690,7 +705,7 @@ impl BlockStore {
         const FIRST_SEQ: i64 = 1;
 
         match self.documents.entry(context_id) {
-            Entry::Occupied(_) => return Err(BlockStoreError::DocumentAlreadyExists(context_id)),
+            Entry::Occupied(_) => Err(BlockStoreError::DocumentAlreadyExists(context_id)),
             Entry::Vacant(vacant) => {
                 let mut entry = DocumentEntry::new(context_id, kind, language.clone(), principal_id);
                 entry.doc.set_principal_id(principal_id);
@@ -1243,6 +1258,7 @@ impl BlockStore {
     /// * `role` - Role of the block author (Human, Agent, System, Tool)
     /// * `kind` - Content type (Text, Thinking, ToolCall, ToolResult)
     /// * `content` - Initial text content
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_block(
         &self,
         context_id: ContextId,
@@ -1263,6 +1279,7 @@ impl BlockStore {
     ///
     /// If `principal_id` is `Some`, the block will be stamped with that principal.
     /// If `None`, the store's default principal_id is used (backwards compat).
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_block_as(
         &self,
         context_id: ContextId,
@@ -1642,6 +1659,7 @@ impl BlockStore {
     ///
     /// `role` overrides the block role (default: `Role::Model`). Pass `Some(Role::User)`
     /// for human-initiated shell commands.
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_tool_call_as(
         &self,
         context_id: ContextId,
@@ -1742,6 +1760,7 @@ impl BlockStore {
     }
 
     /// Insert a tool result block into a document.
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_tool_result(
         &self,
         context_id: ContextId,
@@ -1769,6 +1788,7 @@ impl BlockStore {
     ///
     /// `tool_use_id` is the LLM-assigned tool invocation ID for correlating
     /// tool calls with results during hydration.
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_tool_result_as(
         &self,
         context_id: ContextId,
@@ -1830,6 +1850,7 @@ impl BlockStore {
     /// Commit a model tool result and both statuses, linking its ask and
     /// execution receipt before publishing Waiting. A failed ownership
     /// transfer rolls back the result acceptance.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn settle_tool_result_as(
         &self, context_id: ContextId, call: &BlockId, result: &BlockId,
         content: &str, model: ModelRecord<'_>, status: Status, is_error: bool, author: PrincipalId,
@@ -2175,6 +2196,7 @@ impl BlockStore {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_text_edit(
         &self,
         entry: &mut DocumentEntry,
@@ -3081,6 +3103,23 @@ impl BlockStore {
         Ok(entry.doc.blocks_ordered())
     }
 
+    /// Visit blocks after `anchor` in document order under the document's read
+    /// guard, building each snapshot only as `f` visits it; `f` returns `false`
+    /// to stop. `f` runs with a shard lock held, so it must not call back into
+    /// this store or take other locks (`KernelDb`).
+    pub fn with_blocks_after(
+        &self,
+        context_id: ContextId,
+        anchor: &BlockId,
+        f: impl FnMut(&BlockSnapshot) -> bool,
+    ) -> BlockStoreResult<()> {
+        let entry = self
+            .get(context_id)
+            .ok_or(BlockStoreError::DocumentNotFound(context_id))?;
+        entry.doc.for_each_after(anchor, f);
+        Ok(())
+    }
+
     /// Answer a block query and return the context version read under the same guard
     /// so change-feed subscribers can discard deliveries at or below `version`.
     pub fn query_versioned(
@@ -3384,6 +3423,12 @@ impl BlockStore {
 
     /// Hydrate one document from the DB. Returns `false` if already loaded or missing;
     /// errors on corrupt snapshots or oplog entries (leaving DB rows untouched).
+    /// Drop a loaded document from memory so a test can exercise the lazy load.
+    #[cfg(test)]
+    pub(crate) fn evict_for_test(&self, context_id: ContextId) {
+        self.documents.remove(&context_id);
+    }
+
     pub fn load_one_from_db(&self, context_id: ContextId) -> BlockStoreResult<bool> {
         use dashmap::mapref::entry::Entry;
 
@@ -3610,6 +3655,7 @@ impl BlockStore {
     }
 
     /// Insert a drift block with an explicit author (`None` falls back to store principal).
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_drift_block_as(
         &self,
         context_id: ContextId,
@@ -3629,6 +3675,7 @@ impl BlockStore {
     /// same accepted insert, so no reader sees it included first. A held
     /// drift reaches no model until [`Self::settle_held_drift`] releases it
     /// (`docs/character.md`, "The root console and its shell").
+    #[allow(clippy::too_many_arguments)]
     pub fn insert_held_drift_block_as(
         &self,
         context_id: ContextId,
@@ -4286,6 +4333,35 @@ mod tests {
 
     fn test_agent() -> PrincipalId {
         PrincipalId::new()
+    }
+
+    #[test]
+    fn with_blocks_after_visits_tail_in_order_and_stops() {
+        let store = BlockStore::new(test_agent());
+        let ctx = ContextId::new();
+        store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        let mut ids = Vec::new();
+        for text in ["a", "b", "c", "d"] {
+            let after = ids.last().copied();
+            ids.push(
+                store
+                    .insert_block(ctx, None, after.as_ref(), Role::User, BlockKind::Text, text,
+                        Status::Done, ContentType::Plain)
+                    .unwrap(),
+            );
+        }
+        let mut seen = Vec::new();
+        store.with_blocks_after(ctx, &ids[0], |b| { seen.push(b.content.clone()); true }).unwrap();
+        assert_eq!(seen, ["b", "c", "d"]);
+
+        let mut seen = Vec::new();
+        store.with_blocks_after(ctx, &ids[0], |b| { seen.push(b.content.clone()); b.content != "c" }).unwrap();
+        assert_eq!(seen, ["b", "c"], "false stops the visit");
+
+        let mut calls = 0;
+        store.with_blocks_after(ctx, &BlockId::new(ctx, PrincipalId::new(), 999), |_| { calls += 1; true }).unwrap();
+        assert_eq!(calls, 0, "unknown anchor visits nothing");
+        assert!(store.with_blocks_after(ContextId::new(), &ids[0], |_| true).is_err());
     }
 
     // Incremental live_status cache tests

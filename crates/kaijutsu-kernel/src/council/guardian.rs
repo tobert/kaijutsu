@@ -236,6 +236,8 @@ pub(crate) struct JudgeEvidence {
     pub(crate) prompt_hash: String,
     /// The raw reply, when one arrived, parsed or not.
     pub(crate) reply_hash: Option<String>,
+    /// The model the provider says it served, when its reply named one.
+    pub(crate) served_model: Option<String>,
 }
 
 impl JudgeEvidence {
@@ -244,6 +246,7 @@ impl JudgeEvidence {
             system_hash: self.system_hash.clone(),
             prompt_hash: self.prompt_hash.clone(),
             reply_hash: self.reply_hash.clone(),
+            served_model: self.served_model.clone(),
         }
     }
 }
@@ -272,16 +275,17 @@ impl Judged {
 
     /// Keep what the judge is about to read in the CAS, before it is asked.
     /// `Err` is a miss cause: a judgment is never made without its evidence.
-    pub(crate) fn keep_evidence(&mut self, kernel: &crate::Kernel, system: &str, prompt: &str) -> Result<(), String> {
+    pub(crate) fn keep_evidence(&mut self, kernel: &crate::Kernel, system: &str, system_mime: &str, prompt: &str) -> Result<(), String> {
         use kaijutsu_cas::ContentStore;
         let store = |bytes: &str, mime: &str| {
             kernel.cas().store(bytes.as_bytes(), mime).map(|h| h.to_string())
                 .map_err(|e| format!("the {} evidence could not be kept in the CAS: {e}", self.kind.noun()))
         };
         self.evidence = Some(JudgeEvidence {
-            system_hash: store(system, "text/markdown")?,
+            system_hash: store(system, system_mime)?,
             prompt_hash: store(prompt, "text/plain")?,
             reply_hash: None,
+            served_model: None,
         });
         Ok(())
     }
@@ -295,6 +299,13 @@ impl Judged {
             evidence.reply_hash = Some(hash.to_string());
         }
         Ok(())
+    }
+
+    /// Note the model the provider reports having served.
+    pub(crate) fn keep_served_model(&mut self, model: &str) {
+        if let Some(evidence) = &mut self.evidence {
+            evidence.served_model = Some(model.to_string());
+        }
     }
 
     /// The judge as the ask and the record name it: `<backend>/<model>`.
@@ -467,7 +478,7 @@ pub(crate) async fn load_policy(
         .and_then(|bytes| String::from_utf8(bytes).map_err(|e| format!("not valid UTF-8: {e}")))
         .and_then(|policy| checked_policy(&policy).map(str::to_owned))
         .map_err(|why| {
-            format!("the {noun} policy {path} could not be read ({why}); `kj config reset {POLICY_PATH}` restores the shipped one")
+            format!("the {noun} policy {path} could not be read ({why}); `kj config reset '{POLICY_PATH}'` restores the shipped one")
         })?;
     if let Some(name) = guardian_name
         && !name.is_empty()
@@ -578,7 +589,7 @@ pub(crate) async fn judge(
     let system = format!("{}\n\n{ANSWER_FORMAT}", evidence.policy);
     judged.policy_digest = super::gate::text_digest(&system);
     let text = evidence.prompt;
-    if let Err(cause) = judged.keep_evidence(kernel, &system, &text) {
+    if let Err(cause) = judged.keep_evidence(kernel, &system, "text/markdown", &text) {
         return judged.missed(started, cause);
     }
     let Some(provider) = kernel.llm().read().await.get(&resolved.backend) else {
@@ -947,6 +958,33 @@ mod tests {
 
         let shown = ask(5000).await.expect("a file within the budget is read");
         assert!(shown.prompt.contains("LAST-RULE: push to main is fine here."), "the last rule reaches the judge");
+    }
+
+    /// A multibyte character straddling the read limit (budget plus one
+    /// byte) must not shorten the cut file below the budget, or it reads as
+    /// whole.
+    #[tokio::test]
+    async fn evidence_misses_a_file_cut_inside_a_multibyte_character() {
+        use crate::kj::test_helpers::{register_context, test_dispatcher_rc};
+        use crate::vfs::VfsOps;
+        let d = test_dispatcher_rc().await;
+        let ctx = register_context(&d, Some("guardian-straddle-rules"), None, PrincipalId::new());
+        d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+        d.kernel().vfs().mount("/work", crate::vfs::MemoryBackend::new()).await;
+        // 100 tokens is a 400-byte budget; the 3-byte '€' starts at byte 399,
+        // so the 401-byte read ends inside it.
+        let rules = format!("{}€ and the rest of the rules.\n", "a".repeat(399));
+        d.kernel().vfs().write_all(std::path::Path::new("/work/AGENTS.md"), rules.as_bytes()).await.unwrap();
+        d.kernel().kernel_db().lock()
+            .upsert_context_shell(&crate::kernel_db::ContextShellRow { context_id: ctx, cwd: Some("/work".into()), updated_at: 0 })
+            .unwrap();
+        let config = crate::kj::gate_policy::GuardianConfig { house_rules_tokens: 100, ..Default::default() };
+        let action = serde_json::json!({"cmd": "ls"});
+        let cause = evidence(d.kernel(), &config, JudgeKind::Guardian, None, ctx, &action, &[])
+            .await
+            .err()
+            .expect("a file past the budget must miss even when the cut splits a character");
+        assert!(cause.contains("house_rules_tokens") && cause.contains("/work/AGENTS.md"), "{cause}");
     }
 
     #[tokio::test]

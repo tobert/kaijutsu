@@ -83,7 +83,7 @@ impl KernelDb {
         }
         Ok(Some(format!(
             "{} is a description shadow: it holds descriptions of {}'s media and takes no chat turn. \
-             `kj shadow describe <block>` asks for a description",
+             `kj shadow describe '<block>'` asks for a description",
             self.context_name(context_id),
             self.context_name(row.forked_from.unwrap_or(context_id)),
         )))

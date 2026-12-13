@@ -3,7 +3,7 @@
 //!
 //! `sync_main_cell_to_conversation` (`view/sync.rs`) rebuilds this from
 //! `ContextMirror::blocks()` on every sync — never wire-fed, never persisted.
-//! It used to be `kaijutsu_kernel::blocks::BlockDocument`, which carries a
+//! It used to be `BlockDocument` in the kernel crate, which carries a
 //! Lamport clock, fractional-index ordering, and DAG-reference validation for
 //! multi-writer ordering. None of that applies here: this store has exactly one
 //! writer (the sync system), and it is thrown away and rebuilt on every

@@ -241,8 +241,9 @@ impl EmbeddedKaish {
 
         kaish.export_env_vars(&inputs.exports).await?;
         // Validate the initial directory without changing its scope after seeding.
-        if let Some(path) = &inputs.cwd {
-            if !kaish.try_set_cwd(path.clone()).await {
+        if let Some(path) = &inputs.cwd
+            && !kaish.try_set_cwd(path.clone()).await
+        {
                 kaijutsu_telemetry::record_cwd_restore_failed();
                 if matches!(cwd, ShellCwd::Captured(_)) {
                     anyhow::bail!("approved cwd '{}' no longer resolves to a directory; nothing was run", path.display());
@@ -284,7 +285,6 @@ impl EmbeddedKaish {
                 return Err(RemovedContextCwd(format!(
                     "context cwd '{}' no longer exists; nothing was run. The working directory is now '{}'; run the command again",
                     path.display(), now.display())).into());
-            }
         }
 
         Ok(kaish)
