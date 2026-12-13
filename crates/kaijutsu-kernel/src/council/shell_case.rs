@@ -42,6 +42,9 @@ const MAX_RENDERED: usize = 4096;
 const SHORT_RENDERED: usize = 256;
 /// Paths [`gather`] checks for existence, per submission.
 const MAX_CHECKED: usize = 256;
+/// Bytes shown of each git diff preview (`staged_diff` / `unstaged_diff`) in
+/// a shell case.
+const MAX_GIT_DIFF: usize = 8 * 1024;
 
 /// Mounts the context shell adds over the kernel mount table, with whether
 /// each is read-only, as `EmbeddedKaish` mounts them in a writable shell.
@@ -96,6 +99,40 @@ impl Runs {
     }
 }
 
+/// One configured git remote (`name -> url`), read from `.git/config`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct GitRemote {
+    pub(crate) name: String,
+    pub(crate) url: String,
+}
+
+/// Read-only repository context attached to a shell case when a submission
+/// plans a `git commit` or `git push`. Read in-process via `kaish-tools-git`
+/// (`gix`) and `.git/config` — never spawns host `git` or runs repo hooks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct GitContext {
+    /// Repository directory resolved from `cwd` and any literal `git -C <dir>`.
+    pub(crate) repo: String,
+    /// Current branch name or detached HEAD description, when readable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) head: Option<String>,
+    /// Configured remotes, when any exist.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) remotes: Vec<GitRemote>,
+    /// Bounded preview of `git diff --staged --patch`, when committing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) staged_diff: Option<String>,
+    /// True when `git commit -a` / `--all` will also stage modified tracked files.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) stages_tracked_changes: bool,
+    /// Bounded preview of `git diff --patch` when `-a` / `--all` is passed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) unstaged_diff: Option<String>,
+    /// Why repository context was partial or unavailable, when applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) note: Option<String>,
+}
+
 /// What the kernel knows about a submission before it runs.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Facts {
@@ -107,6 +144,8 @@ pub(crate) struct Facts {
     pub(crate) names: HashMap<String, Runs>,
     /// The checked absolute paths that exist.
     pub(crate) existing: HashSet<String>,
+    /// Read-only git context when the submission plans a `git commit` or `git push`.
+    pub(crate) git: Option<GitContext>,
 }
 
 impl Facts {
@@ -254,7 +293,345 @@ pub(crate) async fn gather(
             existing.insert(path);
         }
     }
-    Facts { cwd: cwd.to_string(), mounts, names, existing }
+    let git = match detect_git_action(planned, cwd) {
+        Some(action) => Some(gather_git_context(kernel, &mounts, &action).await),
+        None => None,
+    };
+    Facts { cwd: cwd.to_string(), mounts, names, existing, git }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GitVerb {
+    Commit,
+    Push,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GitAction {
+    verb: GitVerb,
+    repo: String,
+    stages_tracked_changes: bool,
+}
+
+const WRAPPER_COMMANDS: &[&str] = &["sudo", "env", "nice", "timeout", "nohup", "stdbuf", "xargs", "exec"];
+
+fn command_basename(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+fn plain_word(value: &PlannedValue) -> String {
+    match value {
+        PlannedValue::Literal { value, .. } => value.clone(),
+        PlannedValue::Plain(raw) => {
+            if raw.len() >= 2
+                && ((raw.starts_with('\'') && raw.ends_with('\''))
+                    || (raw.starts_with('"') && raw.ends_with('"')))
+            {
+                raw[1..raw.len() - 1].to_string()
+            } else {
+                raw.clone()
+            }
+        }
+        _ => value.display().to_string(),
+    }
+}
+
+/// Detect the first `git commit` or `git push` in `planned` (preferring
+/// `commit` if both appear in one submission), resolving any literal `-C <dir>`
+/// against `cwd`.
+fn detect_git_action(planned: &[PlannedStatement], cwd: &str) -> Option<GitAction> {
+    let mut found: Option<GitAction> = None;
+    for cmd in all_commands(planned) {
+        let name = command_basename(&cmd.name);
+        let words: Vec<String> = cmd.args.iter().map(plain_word).collect();
+        let argv: &[String] = if name == "git" {
+            &words
+        } else if WRAPPER_COMMANDS.contains(&name) {
+            let Some(pos) = words.iter().position(|w| command_basename(w) == "git") else {
+                continue;
+            };
+            &words[pos + 1..]
+        } else {
+            continue;
+        };
+
+        let mut i = 0;
+        let mut repo = cwd.to_string();
+        let verb = loop {
+            if i >= argv.len() {
+                break None;
+            }
+            let w = argv[i].as_str();
+            if w == "-C" {
+                if let Some(dir) = argv.get(i + 1) {
+                    repo = resolve(&repo, dir);
+                }
+                i += 2;
+            } else if let Some(dir) = w.strip_prefix("-C") {
+                if !dir.is_empty() {
+                    repo = resolve(&repo, dir);
+                }
+                i += 1;
+            } else if matches!(
+                w,
+                "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env"
+            ) {
+                i += 2;
+            } else if w.starts_with('-') {
+                i += 1;
+            } else {
+                i += 1;
+                break match w {
+                    "commit" => Some(GitVerb::Commit),
+                    "push" => Some(GitVerb::Push),
+                    _ => None,
+                };
+            }
+        };
+
+        let Some(verb) = verb else { continue };
+        let mut stages_tracked_changes = false;
+        if verb == GitVerb::Commit {
+            let mut j = i;
+            while j < argv.len() {
+                let w = argv[j].as_str();
+                if w == "--" {
+                    break;
+                } else if w == "--all" {
+                    stages_tracked_changes = true;
+                    j += 1;
+                } else if matches!(
+                    w,
+                    "-m" | "--message"
+                        | "-F"
+                        | "--file"
+                        | "-C"
+                        | "-c"
+                        | "-t"
+                        | "-u"
+                        | "-S"
+                        | "--author"
+                        | "--date"
+                        | "--cleanup"
+                        | "--fixup"
+                        | "--squash"
+                        | "--reuse-message"
+                        | "--reedit-message"
+                        | "--template"
+                        | "--trailer"
+                        | "--pathspec-from-file"
+                ) {
+                    j += 2;
+                } else if w.starts_with('-') && !w.starts_with("--") && w.len() > 1 {
+                    let flags = &w[1..];
+                    if flags.bytes().all(|b| b.is_ascii_alphabetic()) {
+                        if flags.contains('a') {
+                            stages_tracked_changes = true;
+                        }
+                        if flags.ends_with('m') || flags.ends_with('F') {
+                            j += 2;
+                            continue;
+                        }
+                    }
+                    j += 1;
+                } else {
+                    j += 1;
+                }
+            }
+        }
+
+        let action = GitAction { verb, repo, stages_tracked_changes };
+        if verb == GitVerb::Commit {
+            return Some(action);
+        }
+        if found.is_none() {
+            found = Some(action);
+        }
+    }
+    found
+}
+
+/// Extract `[remote "<name>"]` URLs from a `.git/config` file.
+fn parse_git_config_remotes(config: &str) -> Vec<GitRemote> {
+    let mut remotes = Vec::new();
+    let mut current: Option<String> = None;
+    for raw in config.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let inner = &line[1..line.len() - 1];
+            current = inner
+                .strip_prefix("remote ")
+                .map(str::trim)
+                .and_then(|rest| rest.strip_prefix('"')?.strip_suffix('"'))
+                .map(str::to_string);
+            continue;
+        }
+        if let Some(name) = &current
+            && let Some((key, val)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("url")
+        {
+            let url = val.trim().trim_matches('"').to_string();
+            if !url.is_empty() {
+                remotes.push(GitRemote { name: name.clone(), url });
+            }
+        }
+    }
+    remotes
+}
+
+fn read_remotes_from_git_dir(git_dir: &Path) -> Vec<GitRemote> {
+    let config_path = match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(rel) if !rel.trim().is_empty() => git_dir.join(rel.trim()).join("config"),
+        _ => git_dir.join("config"),
+    };
+    match std::fs::read_to_string(config_path) {
+        Ok(text) => parse_git_config_remotes(&text),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn format_head(head: &serde_json::Value) -> Option<String> {
+    let branch = head.get("branch").and_then(|v| v.as_str());
+    let oid = head.get("oid").and_then(|v| v.as_str());
+    let detached = head.get("detached").and_then(|v| v.as_bool()).unwrap_or(false);
+    match (branch, oid, detached) {
+        (Some(b), Some(_), false) => Some(b.to_string()),
+        (Some(b), None, false) => Some(format!("{b} (unborn)")),
+        (_, Some(o), true) => Some(format!("detached at {}", &o[..o.len().min(12)])),
+        _ => None,
+    }
+}
+
+/// Gather read-only git context (`head`, `remotes`, bounded staged/unstaged
+/// diff) in-process via `kaish-tools-git` (`gix`). Never spawns host `git`.
+async fn gather_git_context(
+    kernel: &crate::Kernel,
+    mounts: &[(String, bool)],
+    action: &GitAction,
+) -> GitContext {
+    use crate::runtime::read_only_fs::ReadOnlyFs;
+    use crate::vfs::VfsOps;
+
+    let mut out = GitContext {
+        repo: action.repo.clone(),
+        head: None,
+        remotes: Vec::new(),
+        staged_diff: None,
+        stages_tracked_changes: action.stages_tracked_changes,
+        unstaged_diff: None,
+        note: None,
+    };
+
+    // Mount the kernel's longest-prefix local mount read-only so `gix`
+    // discovery stays within the same mount boundary as the context shell.
+    let mount_point = mounts
+        .iter()
+        .map(|(p, _)| p.as_str())
+        .filter(|point| {
+            *point == "/"
+                || action.repo == *point
+                || action.repo.strip_prefix(*point).is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|p| p.len())
+        .unwrap_or("/");
+    let real_mount = match kernel.vfs().real_path(Path::new(mount_point)).await {
+        Ok(Some(path)) => path,
+        Ok(None) => return out,
+        Err(e) => {
+            out.note = Some(format!("could not resolve repository mount: {e}"));
+            return out;
+        }
+    };
+
+    let mut router = kaish_kernel::vfs::VfsRouter::new();
+    let ro: std::sync::Arc<dyn kaish_kernel::vfs::Filesystem> =
+        std::sync::Arc::new(ReadOnlyFs::new(std::sync::Arc::new(
+            kaish_kernel::vfs::LocalFs::new(real_mount),
+        )));
+    router.mount_arc(mount_point, ro);
+    let backend = std::sync::Arc::new(kaish_kernel::LocalBackend::new(std::sync::Arc::new(router)));
+    let config = kaish_kernel::KernelConfig::named("shell-case-git")
+        .with_cwd(std::path::PathBuf::from(&action.repo))
+        .with_allow_unwrapped_commands(false);
+    let kaish = match kaish_kernel::Kernel::with_backend(
+        backend,
+        config,
+        |_| {},
+        |tools| {
+            tools.register(crate::runtime::git_tool::git_tool());
+        },
+    ) {
+        Ok(k) => k,
+        Err(e) => {
+            out.note = Some(format!("could not inspect git repository: {e}"));
+            return out;
+        }
+    };
+
+    let opts = || kaish_kernel::ExecuteOptions::default();
+    let info = match kaish.execute_with_options("git info --json", opts()).await {
+        Ok(r) if r.ok() => r.text_out().into_owned(),
+        Ok(r) => {
+            let err = r.err.trim();
+            if !err.is_empty() {
+                out.note = Some(clip(err, 256));
+            }
+            return out;
+        }
+        Err(e) => {
+            out.note = Some(format!("git info failed: {e}"));
+            return out;
+        }
+    };
+
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&info) {
+        if let Some(root) = parsed.get("repo_root_vfs").and_then(|v| v.as_str()) {
+            out.repo = root.to_string();
+        }
+        if let Some(head) = parsed.get("head") {
+            out.head = format_head(head);
+        }
+        if let Some(git_dir) = parsed.get("git_dir").and_then(|v| v.as_str()) {
+            let dir = std::path::PathBuf::from(git_dir);
+            if let Ok(remotes) = tokio::task::spawn_blocking(move || read_remotes_from_git_dir(&dir)).await {
+                out.remotes = remotes;
+            }
+        }
+    }
+
+    if action.verb == GitVerb::Commit {
+        match kaish.execute_with_options("git diff --staged --patch", opts()).await {
+            Ok(r) if r.ok() => {
+                let text = r.text_out();
+                let trimmed = text.trim();
+                out.staged_diff = Some(if trimmed.is_empty() {
+                    "(no staged changes)".to_string()
+                } else {
+                    clip(trimmed, MAX_GIT_DIFF)
+                });
+            }
+            Ok(r) if !r.err.trim().is_empty() => {
+                out.note = Some(clip(r.err.trim(), 256));
+            }
+            _ => {}
+        }
+
+        if action.stages_tracked_changes
+            && let Ok(r) = kaish.execute_with_options("git diff --patch", opts()).await
+            && r.ok()
+        {
+            let text = r.text_out();
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                out.unstaged_diff = Some(clip(trimmed, MAX_GIT_DIFF));
+            }
+        }
+    }
+
+    out
 }
 
 /// The kaijutsu tools the context's commands can call, mapped to each tool's
@@ -689,6 +1066,7 @@ impl Facts {
             mounts: mounts.iter().map(|(p, ro)| (p.to_string(), *ro)).collect(),
             names,
             existing: existing.iter().map(|p| p.to_string()).collect(),
+            git: None,
         }
     }
 }
@@ -716,5 +1094,123 @@ mod tests {
         assert_eq!(cmds[1]["name"], "jq");
         assert_eq!(cmds[1]["runs"], "host program");
         assert!(cmds[1].get("instance").is_none());
+    }
+
+    #[test]
+    fn git_action_detection_parses_commit_push_flags_and_repo_dir() {
+        let plan = |cmd: &str| kaish_kernel::plan_program(cmd).unwrap();
+        assert_eq!(detect_git_action(&plan("git status"), "/work"), None);
+        assert_eq!(
+            detect_git_action(&plan("git commit -m 'hello'"), "/work"),
+            Some(GitAction { verb: GitVerb::Commit, repo: "/work".into(), stages_tracked_changes: false }),
+        );
+        assert_eq!(
+            detect_git_action(&plan("git -C sub commit -am 'hello'"), "/work"),
+            Some(GitAction { verb: GitVerb::Commit, repo: "/work/sub".into(), stages_tracked_changes: true }),
+        );
+        assert_eq!(
+            detect_git_action(&plan("env git push origin main"), "/work"),
+            Some(GitAction { verb: GitVerb::Push, repo: "/work".into(), stages_tracked_changes: false }),
+        );
+    }
+
+    #[test]
+    fn parse_git_config_remotes_reads_origin_and_upstream() {
+        let cfg = r#"
+[core]
+	bare = false
+[remote "origin"]
+	url = git@github.com:player/kaijutsu.git
+	fetch = +refs/heads/*:refs/remotes/origin/*
+[remote "upstream"]
+	url = https://github.com/org/repo.git
+"#;
+        assert_eq!(
+            parse_git_config_remotes(cfg),
+            vec![
+                GitRemote { name: "origin".into(), url: "git@github.com:player/kaijutsu.git".into() },
+                GitRemote { name: "upstream".into(), url: "https://github.com/org/repo.git".into() },
+            ]
+        );
+    }
+
+    /// `gather` attaches read-only `git` context (head, remotes, staged diff,
+    /// and unstaged diff for `-a`) when a submission plans `git commit` or
+    /// `git push`, and omits it for unrelated commands.
+    #[tokio::test]
+    async fn gather_populates_git_context_for_commit_and_omits_it_for_non_git() {
+        let kernel = std::sync::Arc::new(crate::Kernel::new_ephemeral("shell-case-git-test").await);
+        let repo = tempfile::tempdir().unwrap();
+        let git_run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(repo.path())
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        };
+        git_run(&["init", "-b", "feat/check"]);
+        git_run(&["config", "user.name", "Player"]);
+        git_run(&["config", "user.email", "player@example.com"]);
+        git_run(&["remote", "add", "origin", "git@github.com:player/public-repo.git"]);
+        std::fs::write(repo.path().join("a.txt"), "one\n").unwrap();
+        git_run(&["add", "a.txt"]);
+        git_run(&["commit", "-m", "initial"]);
+
+        std::fs::write(repo.path().join("staged.txt"), "staged-sentinel-line\n").unwrap();
+        git_run(&["add", "staged.txt"]);
+        std::fs::write(repo.path().join("a.txt"), "one\nunstaged-sentinel-line\n").unwrap();
+
+        let mount_path = "/work/repo";
+        kernel
+            .mount(mount_path, crate::vfs::backends::LocalBackend::new(repo.path()))
+            .await;
+
+        let ctx_id = kaijutsu_types::ContextId::new();
+        let caller = crate::kj::KjCaller::new(crate::invocation::Invocation::new(
+            kaijutsu_types::PrincipalId::new(),
+            Some(ctx_id),
+            kaijutsu_types::SessionId::new(),
+        ));
+
+        let non_git = kaish_kernel::plan_program("echo hi").unwrap();
+        let facts = gather(&kernel, &caller, ctx_id, "echo hi", &non_git, mount_path).await;
+        assert!(facts.git.is_none(), "non-git command must carry no git context");
+
+        let commit = kaish_kernel::plan_program("git commit -m 'add staged'").unwrap();
+        let facts = gather(&kernel, &caller, ctx_id, "git commit -m 'add staged'", &commit, mount_path).await;
+        let git = facts.git.as_ref().expect("git commit must populate git context");
+        assert_eq!(git.head.as_deref(), Some("feat/check"));
+        assert_eq!(
+            git.remotes,
+            vec![GitRemote { name: "origin".into(), url: "git@github.com:player/public-repo.git".into() }]
+        );
+        assert!(
+            git.staged_diff.as_deref().is_some_and(|d| d.contains("staged-sentinel-line")),
+            "staged diff should show staged addition: {git:?}"
+        );
+        assert!(!git.stages_tracked_changes);
+        assert!(git.unstaged_diff.is_none());
+
+        let commit_all = kaish_kernel::plan_program("git commit -am 'all'").unwrap();
+        let facts_all = gather(&kernel, &caller, ctx_id, "git commit -am 'all'", &commit_all, mount_path).await;
+        let git_all = facts_all.git.as_ref().expect("git commit -am must populate git context");
+        assert!(git_all.stages_tracked_changes);
+        assert!(
+            git_all.unstaged_diff.as_deref().is_some_and(|d| d.contains("unstaged-sentinel-line")),
+            "commit -a must show unstaged tracked changes: {git_all:?}"
+        );
+
+        // `case_state` serializes `git` into the guardian's JSON action payload.
+        let sub = super::super::gate::Submission {
+            command: "git commit -m 'add staged'",
+            planned: &commit,
+            character: Some("kohai"),
+            cwd: Some(mount_path),
+            facts: &facts,
+        };
+        let state = super::super::gate::case_state(&sub, &[], &[]);
+        assert_eq!(state["git"]["head"], "feat/check");
+        assert_eq!(state["git"]["remotes"][0]["url"], "git@github.com:player/public-repo.git");
     }
 }

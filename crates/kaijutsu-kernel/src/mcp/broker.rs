@@ -9931,6 +9931,207 @@ mod tests {
         assert!(blocked.is_empty(), "the guard denied benign shapes:\n{}", blocked.join("\n"));
     }
 
+    const COMMIT_GUARD_SEED: &str =
+        include_str!("../../../../assets/defaults/rc/lib/create/S46-commit-guard.kai");
+
+    /// End-to-end test of the real `S46-commit-guard.kai` + `commit-guard.kai`
+    /// hook: fast-paths non-commits, denies `--no-verify`, credentials, real
+    /// `$HOME` paths, and non-example `*.ts.net` hostnames (while allowing
+    /// `*.example.ts.net` and default author emails), and honors machine-local
+    /// `/config/kernel/commit-guard.kai` private patterns, internal-remote
+    /// scoping, and optional attribution checks over both commit messages and
+    /// real staged git diffs.
+    #[tokio::test]
+    async fn commit_guard_denies_leaks_and_honors_local_kaish_config() {
+        let (broker, kernel, kj) = wired_kaish_broker("commit-guard-falsify").await;
+        let ctx = approval_call_context(&kj, "commit_guard_falsify");
+        let ctx_id = ctx.inv.context_id.unwrap();
+
+        let mut binding = ContextToolBinding::new();
+        binding.grant(crate::mcp::Capability::AllInstances);
+        binding.grant(crate::mcp::Capability::Exec);
+        broker.set_binding(ctx_id, binding).await.unwrap();
+
+        let rc_dir = tempfile::tempdir().expect("create rc test dir");
+        crate::seed_scripts::ensure_rc_seed_files(rc_dir.path()).expect("seed rc test files");
+        kernel
+            .mount(
+                kaijutsu_types::paths::RC_ROOT,
+                crate::vfs::backends::LocalBackend::new(rc_dir.path()),
+            )
+            .await;
+        let kernel_cfg = tempfile::tempdir().expect("create kernel config dir");
+        kernel
+            .mount(
+                kaijutsu_types::paths::CONFIG_ROOT,
+                crate::vfs::backends::LocalBackend::new(kernel_cfg.path()),
+            )
+            .await;
+
+        let svc = Arc::new(MockServer::new("svc").with_tool("shell"));
+        broker.register_silently(svc, InstancePolicy::default()).await.unwrap();
+
+        let principal = PrincipalId::new();
+        let rc_kaish = EmbeddedKaish::for_context(
+            &kj,
+            "rc",
+            ShellIdentity {
+                requester: principal, performer: principal, reviewer: None,
+                context: kaijutsu_types::ContextId::new(), session: kaijutsu_types::SessionId::new(),
+            },
+            ShellPolicy::Rc(crate::rc::RcAuthority::for_test()), ShellCwd::Context,
+            None,
+            Arc::new(crate::runtime::synthesis::NoopBlockSource),
+        )
+        .await
+        .expect("materialize rc kaish");
+        let install = rc_kaish
+            .execute_with_options(COMMIT_GUARD_SEED, kaish_kernel::ExecuteOptions::default())
+            .await
+            .expect("S46-commit-guard.kai must not fault");
+        assert_eq!(install.code, 0, "S46-commit-guard.kai install failed: {}", install.err);
+        assert!(
+            broker.hooks().read().await.pre_call.entries.iter().any(|e| e.id.0 == "commit-guard"),
+            "S46-commit-guard.kai must register commit-guard"
+        );
+
+        // Set up a real temporary git repo mounted at its own host path so
+        // host `git` and VFS paths agree.
+        let repo = tempfile::tempdir().expect("temp git repo");
+        let repo_path = repo.path().to_string_lossy().to_string();
+        kernel
+            .mount(
+                repo_path.as_str(),
+                crate::vfs::backends::LocalBackend::new(repo.path()),
+            )
+            .await;
+        let git_cmd = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(repo.path())
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_cmd(&["init", "-b", "main"]);
+        git_cmd(&["config", "user.name", "Test Player"]);
+        git_cmd(&["config", "user.email", "player@work.example"]);
+        git_cmd(&["remote", "add", "origin", "git@github.com:player/public-oss.git"]);
+        std::fs::write(repo.path().join("README.md"), "hello\n").unwrap();
+        git_cmd(&["add", "README.md"]);
+        git_cmd(&["commit", "-m", "initial"]);
+
+        kj.kernel_db()
+            .lock()
+            .upsert_context_shell(&crate::kernel_db::ContextShellRow {
+                context_id: ctx_id,
+                cwd: Some(repo_path.clone()),
+                updated_at: 0,
+            })
+            .unwrap();
+
+        let run = |cmd: &str| {
+            let broker = broker.clone();
+            let ctx = ctx.clone();
+            let mut call = params("svc", "shell");
+            call.arguments = serde_json::json!({ "command": cmd });
+            async move { broker.call_tool(call, &ctx, CancellationToken::new()).await }
+        };
+
+        // 1. Non-commit commands fast-path cleanly.
+        for ok in ["echo hi", "git status", "git log -n 1"] {
+            assert!(run(ok).await.is_ok(), "non-commit should pass: {ok}");
+        }
+
+        // 2. Clean commit with work email and RFC 2606 example host is allowed by default.
+        std::fs::write(repo.path().join("ok.txt"), "http://gateway.example.ts.net\n").unwrap();
+        git_cmd(&["add", "ok.txt"]);
+        assert!(
+            run("git commit -m 'docs: use gateway.example.ts.net'").await.is_ok(),
+            "clean commit with example.ts.net and work email should pass by default"
+        );
+
+        // 3. --no-verify / -n / bundled -anm are denied.
+        for bad in [
+            "git commit --no-verify -m 'skip'",
+            "git commit -n -m 'skip'",
+            "git commit -anm 'skip'",
+        ] {
+            let err = run(bad).await.expect_err(&format!("expected deny for {bad}"));
+            assert!(err.is_refusal(RefusalKind::Denied) && format!("{err}").contains("--no-verify"), "{bad}: {err}");
+        }
+
+        // 4. Built-in zero-config checks catch secrets and non-example *.ts.net in staged diff.
+        std::fs::write(repo.path().join("leak.txt"), "url = http://ai.private-corp.ts.net/v1\n").unwrap();
+        git_cmd(&["add", "leak.txt"]);
+        let err = run("git commit -m 'add url'").await.expect_err("non-example ts.net must be denied");
+        assert!(format!("{err}").contains("ai.private-corp.ts.net"), "{err}");
+
+        let fake_pat = format!("token = {}_{}", "ghp", "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
+        std::fs::write(repo.path().join("leak.txt"), format!("{fake_pat}\n")).unwrap();
+        git_cmd(&["add", "leak.txt"]);
+        let err = run("git commit -m 'add token'").await.expect_err("PAT must be denied");
+        assert!(format!("{err}").contains("GitHub personal access token"), "{err}");
+
+        // 5. Real $HOME path (when under /Users/ or /home/) is denied in staged diff.
+        if let Ok(home) = std::env::var("HOME")
+            && (home.starts_with("/Users/") || home.starts_with("/home/"))
+        {
+            std::fs::write(repo.path().join("leak.txt"), format!("source {home}/notes/brief.kai\n")).unwrap();
+            git_cmd(&["add", "leak.txt"]);
+            let err = run("git commit -m 'add test'").await.expect_err("real HOME path must be denied");
+            assert!(format!("{err}").contains("local home path"), "{err}");
+        }
+
+        // 6. Machine-local `/config/kernel/commit-guard.kai` adds private org patterns,
+        //    internal-remote exemptions, and optional attribution checks.
+        std::fs::write(
+            kernel_cfg.path().join("commit-guard.kai"),
+            r#"
+KJ_COMMIT_INTERNAL_REMOTES="github.com[:/]acme-corp/"
+KJ_COMMIT_PRIVATE_PATTERNS="AcmeInternalDocs"
+KJ_COMMIT_REQUIRE_ATTRIBUTION="true"
+KJ_COMMIT_ATTRIBUTION_HINT="Add the Kaijutsu tagline and Co-Authored-By trailer."
+"#,
+        )
+        .unwrap();
+
+        std::fs::write(repo.path().join("leak.txt"), "AcmeInternalDocs_fetch\n").unwrap();
+        git_cmd(&["add", "leak.txt"]);
+        let err = run("git commit -m 'add tool\n\nCo-Authored-By: Gemini <noreply@google.com>'")
+            .await
+            .expect_err("private pattern on public remote must be denied");
+        assert!(format!("{err}").contains("AcmeInternalDocs"), "{err}");
+
+        // On an internal remote, private patterns are allowed (while secrets still fail).
+        git_cmd(&["remote", "set-url", "origin", "git@github.com:acme-corp/internal-tool.git"]);
+        // Missing attribution is still refused when KJ_COMMIT_REQUIRE_ATTRIBUTION="true".
+        let err = run("git commit -m 'internal update'")
+            .await
+            .expect_err("missing attribution must be denied when configured");
+        assert!(format!("{err}").contains("Kaijutsu tagline"), "{err}");
+
+        assert!(
+            run("git commit -m 'internal update\n\nCo-Authored-By: Gemini <noreply@google.com>'")
+                .await
+                .is_ok(),
+            "internal remote with attribution should allow org pattern"
+        );
+
+        // Secrets remain blocked even on an internal remote.
+        std::fs::write(repo.path().join("leak.txt"), format!("{fake_pat}\n")).unwrap();
+        git_cmd(&["add", "leak.txt"]);
+        let err = run("git commit -m 'oops\n\nCo-Authored-By: Gemini <noreply@google.com>'")
+            .await
+            .expect_err("secrets must stay blocked even on internal remotes");
+        assert!(format!("{err}").contains("GitHub personal access token"), "{err}");
+    }
+
     /// `kj` is callable from inside a kaish hook body once
     /// `set_kj_dispatcher` is wired. The script invokes `kj context list`
     /// — exits 0 only if the kj builtin is registered in the hook

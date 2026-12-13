@@ -1,0 +1,352 @@
+# Hook body payload, read fresh from `/config/rc/lib/hooks/commit-guard.kai`
+# at every pre_call fire (installed by S46-commit-guard.kai as hook_id
+# `commit-guard`, match_tool `shell`).
+#
+# Guards `git commit` invocations found in `KJ_TOOL_PLAN` against:
+#   - `--no-verify` / `-n` bypassing repository hooks
+#   - high-signal credentials (PEM private keys, common API/PAT token prefixes)
+#   - the current user's real home path (`$HOME`, when under `/Users/` or `/home/`)
+#   - non-example Tailscale hostnames (`*.ts.net` outside `*.example.ts.net`)
+#     on non-internal repositories
+#   - machine-local private patterns and optional attribution/email policies
+#
+# Customize per host by creating `/config/kernel/commit-guard.kai` (outside
+# `/config/rc`, never touched by `rc reseed`, never committed to a project):
+#
+#   # Newline-separated regexes matching internal/work remotes (`git remote -v`).
+#   # Non-matching repos are treated as public and get the strict checks.
+#   KJ_COMMIT_INTERNAL_REMOTES="github.com[:/]my-org/"
+#
+#   # Newline-separated case-insensitive regexes blocked on non-internal repos.
+#   KJ_COMMIT_PRIVATE_PATTERNS="InternalToolPrefix|internal-codename"
+#
+#   # Set "true" to require `Co-Authored-By:` or `Assisted-by:` in commit messages.
+#   KJ_COMMIT_REQUIRE_ATTRIBUTION="false"
+#   KJ_COMMIT_ATTRIBUTION_HINT="Include the Kaijutsu tagline and Co-Authored-By trailer."
+#
+#   # Optional newline-separated regexes of author emails refused on non-internal
+#   # repos. Empty by default so signing with any configured git email works.
+#   KJ_COMMIT_DENY_EMAILS=""
+#
+#   # Set "true" to allow `git commit --no-verify`.
+#   KJ_COMMIT_ALLOW_NO_VERIFY="false"
+#
+# Non-commit commands exit 0 immediately after one `jq` pass over KJ_TOOL_PLAN.
+
+set +e
+
+if test -z "${KJ_TOOL_PLAN:-}"; then
+  # Parse failures belong to shell-escape-guard; nothing for commit-guard to inspect.
+  exit 0
+fi
+
+# Extract every `git commit` command in KJ_TOOL_PLAN (unwrapping wrappers and
+# skipping git global flags before the subcommand). Emits `[]` when no commit
+# is planned.
+extract_filter=$(cat <<'COMMIT_EXTRACT_EOF'
+def wrapper_class: ["sudo","env","nice","timeout","nohup","stdbuf","xargs","exec"];
+def base: split("/") | last;
+def destrip:
+  if (type == "string") and (length >= 2) and
+     ( (.[0:1] == "'" and .[-1:] == "'") or (.[0:1] == "\"" and .[-1:] == "\"") )
+  then .[1:-1] else . end;
+def all_commands:
+  [ (.statements // empty)[]?.plan.commands[]? ];
+
+# Unwrap leading wrapper commands to reach `git` and its argv.
+def unwrap_git:
+  . as $c
+  | ($c.name | base) as $name
+  | ($c.args // [] | map(.literal.value // (.plain | destrip))) as $argv
+  | if $name == "git" then $argv
+    elif (wrapper_class | index($name)) then
+      ( [ $argv | to_entries[] | select((.value | base) == "git") ] | first ) as $at
+      | if $at then $argv[($at.key + 1):] else null end
+    else null
+    end;
+
+# Walk git global flags before the subcommand; track `-C <dir>`.
+def parse_git:
+  def walk($i; $repo):
+    if $i >= length then null
+    else .[$i] as $w
+      | if $w == "-C" then walk($i + 2; (.[$i + 1] // ""))
+        elif ($w | test("^-C.+")) then walk($i + 1; $w[2:])
+        elif ($w == "-c" or $w == "--git-dir" or $w == "--work-tree" or $w == "--namespace" or $w == "--super-prefix" or $w == "--config-env") then
+          walk($i + 2; $repo)
+        elif ($w | test("^-")) then walk($i + 1; $repo)
+        elif $w == "commit" then { repo: $repo, args: .[($i + 1):] }
+        else null
+        end
+    end;
+  walk(0; "");
+
+# Parse `git commit` flags: --no-verify/-n, --all/-a, -m/--message, -F/--file.
+def parse_commit:
+  .repo as $repo
+  | .args as $a
+  | def walk($i; $nv; $all; $msgs; $files):
+      if $i >= ($a | length) then
+        { repo: $repo, no_verify: $nv, all: $all, messages: $msgs, message_files: $files }
+      else $a[$i] as $w
+        | if $w == "--" then
+            { repo: $repo, no_verify: $nv, all: $all, messages: $msgs, message_files: $files }
+          elif $w == "--no-verify" then
+            walk($i + 1; true; $all; $msgs; $files)
+          elif $w == "--all" then
+            walk($i + 1; $nv; true; $msgs; $files)
+          elif ($w == "-m" or $w == "--message") then
+            walk($i + 2; $nv; $all; ($msgs + [($a[$i + 1] // "")]); $files)
+          elif ($w | startswith("--message=")) then
+            walk($i + 1; $nv; $all; ($msgs + [$w[10:]]); $files)
+          elif ($w == "-F" or $w == "--file") then
+            walk($i + 2; $nv; $all; $msgs; ($files + [($a[$i + 1] // "")]))
+          elif ($w | startswith("--file=")) then
+            walk($i + 1; $nv; $all; $msgs; ($files + [$w[7:]]))
+          elif ($w == "-C" or $w == "-c" or $w == "-t" or $w == "-u" or $w == "-S" or
+                $w == "--author" or $w == "--date" or $w == "--cleanup" or
+                $w == "--fixup" or $w == "--squash" or $w == "--reuse-message" or
+                $w == "--reedit-message" or $w == "--template" or $w == "--trailer" or
+                $w == "--pathspec-from-file") then
+            walk($i + 2; $nv; $all; $msgs; $files)
+          elif ($w | test("^-[A-Za-z]+$")) then
+            ($w[1:]) as $flags
+            | ($nv or ($flags | contains("n"))) as $nv2
+            | ($all or ($flags | contains("a"))) as $all2
+            | if ($flags | endswith("m")) then
+                walk($i + 2; $nv2; $all2; ($msgs + [($a[$i + 1] // "")]); $files)
+              elif ($flags | endswith("F")) then
+                walk($i + 2; $nv2; $all2; $msgs; ($files + [($a[$i + 1] // "")]))
+              else
+                walk($i + 1; $nv2; $all2; $msgs; $files)
+              end
+          else
+            walk($i + 1; $nv; $all; $msgs; $files)
+          end
+      end;
+    walk(0; false; false; []; []);
+
+[ all_commands[] | unwrap_git | select(. != null) | parse_git | select(. != null) | parse_commit ]
+COMMIT_EXTRACT_EOF
+)
+
+commits_json="$(echo $KJ_TOOL_PLAN | jq -c $extract_filter 2>/dev/null)"
+jq_rc=$?
+if [[ "$jq_rc" -ne 0 ]]; then
+  exit 0
+fi
+
+commit_count="$(echo $commits_json | jq -r 'length' 2>/dev/null)"
+if [[ "$commit_count" == "0" ]] || [[ -z "$commit_count" ]]; then
+  exit 0
+fi
+
+# Defaults; override in `/config/kernel/commit-guard.kai` (machine-local kaish).
+KJ_COMMIT_INTERNAL_REMOTES=""
+KJ_COMMIT_PRIVATE_PATTERNS=""
+KJ_COMMIT_REQUIRE_ATTRIBUTION="false"
+KJ_COMMIT_ATTRIBUTION_HINT=""
+KJ_COMMIT_DENY_EMAILS=""
+KJ_COMMIT_ALLOW_NO_VERIFY="false"
+
+if test -f /config/kernel/commit-guard.kai; then
+  . /config/kernel/commit-guard.kai
+fi
+
+# Scan one commit's metadata, message text, and added diff lines.
+scan_filter=$(cat <<'COMMIT_SCAN_EOF'
+def lines:
+  split("\n") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0 and (startswith("#") | not)));
+
+def escape_re:
+  gsub("(?<c>[\\\\.^$|?*+()\\[\\]{}])"; "\\\(.c)");
+
+def added_lines($diff):
+  [ ($diff | split("\n")[]) | select(startswith("+") and (startswith("+++") | not)) | .[1:] ];
+
+def secret_patterns:
+  [
+    { label: "PEM private key header", re: "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----" },
+    { label: "GitHub personal access token", re: "ghp_[A-Za-z0-9]{20,}" },
+    { label: "GitHub fine-grained PAT", re: "github_pat_[A-Za-z0-9_]{20,}" },
+    { label: "Anthropic API key", re: "sk-ant-[A-Za-z0-9_-]{20,}" },
+    { label: "OpenAI project API key", re: "sk-proj-[A-Za-z0-9_-]{20,}" },
+    { label: "Slack token", re: "xox[bpoas]-[A-Za-z0-9-]{10,}" },
+    { label: "AWS access key id", re: "AKIA[0-9A-Z]{16}" }
+  ];
+
+def home_re($home):
+  if ($home | test("^/(Users|home)/[^/]+$")) then
+    ($home | escape_re) + "(/|$|[\\s\"'`])"
+  else null
+  end;
+
+def find_secret($texts; $where):
+  [ secret_patterns[] as $p
+    | $texts[]
+    | select(test($p.re))
+    | "potential \($p.label) in \($where); remove credentials before committing"
+  ] | first;
+
+def find_home($texts; $where; $home):
+  home_re($home) as $re
+  | if $re == null then null
+    else
+      ( [ $texts[] | select(test($re)) ] | first ) as $hit
+      | if $hit != null then
+          "local home path `\($home)` in \($where); replace with a synthetic path such as `/work/...` or `/home/player/...`"
+        else null
+        end
+    end;
+
+def find_tailscale($texts; $where):
+  [ $texts[]
+    | scan("[A-Za-z0-9_.-]+\\.ts\\.net")
+    | select((ascii_downcase | endswith(".example.ts.net")) | not)
+  ] | first as $host
+  | if $host != null then
+      "non-example Tailscale hostname `\($host)` in \($where); use an RFC 2606 example host like `gateway.example.ts.net` (or mark this remote internal in /config/kernel/commit-guard.kai)"
+    else null
+    end;
+
+def find_private($texts; $where; $pats):
+  [ ($pats | lines)[] as $re
+    | $texts[]
+    | select(test($re; "i"))
+    | "matches private pattern `\($re)` in \($where); anonymize before committing (or add this remote to KJ_COMMIT_INTERNAL_REMOTES in /config/kernel/commit-guard.kai)"
+  ] | first;
+
+def is_internal($remotes; $internal_pats):
+  ($internal_pats | lines) as $pats
+  | if ($pats | length) == 0 then false
+    else any($pats[]; . as $re | ($remotes | test($re; "i")))
+    end;
+
+def check_email($email; $deny_pats):
+  ($deny_pats | lines) as $pats
+  | if ($email | length) == 0 or ($pats | length) == 0 then null
+    else
+      [ $pats[] | select(. as $re | ($email | test($re; "i"))) ] | first as $hit
+      | if $hit != null then
+          "git author email `\($email)` matches KJ_COMMIT_DENY_EMAILS (`\($hit)`); set a repo-local user.email or add this remote to KJ_COMMIT_INTERNAL_REMOTES"
+        else null
+        end
+    end;
+
+def check_attribution($msg; $req; $hint):
+  if $req != "true" or ($msg | length) == 0 then null
+  elif ($msg | test("(^|\\n)(Co-Authored-By|Assisted-by):"; "i")) then null
+  else
+    if ($hint | length) > 0 then $hint
+    else "commit message is missing a `Co-Authored-By:` or `Assisted-by:` trailer (KJ_COMMIT_REQUIRE_ATTRIBUTION=true)"
+    end
+  end;
+
+is_internal($remotes; $internal_pats) as $internal
+| added_lines($diff) as $diff_lines
+| (if ($msg | length) > 0 then [$msg] else [] end) as $msg_lines
+| (
+    if ($no_verify == "true") and ($allow_no_verify != "true") then
+      "git commit --no-verify (-n) skips repository hooks; run git commit without --no-verify"
+    else
+      find_secret($diff_lines; "staged diff")
+      // find_secret($msg_lines; "commit message")
+      // find_home($diff_lines; "staged diff"; $home)
+      // find_home($msg_lines; "commit message"; $home)
+      // (if $internal then null else
+            find_tailscale($diff_lines; "staged diff")
+            // find_tailscale($msg_lines; "commit message")
+            // find_private($diff_lines; "staged diff"; $private_pats)
+            // find_private($msg_lines; "commit message"; $private_pats)
+            // check_email($email; $deny_emails)
+          end)
+      // check_attribution($msg; $req_attr; $attr_hint)
+    end
+  ) // ""
+COMMIT_SCAN_EOF
+)
+
+idx=0
+while [[ "$idx" -lt "$commit_count" ]]; do
+  entry="$(echo $commits_json | jq -c --argjson i $idx '.[$i]' 2>/dev/null)"
+  repo="$(echo $entry | jq -r '.repo // ""' 2>/dev/null)"
+  no_verify="$(echo $entry | jq -r '.no_verify' 2>/dev/null)"
+  stage_all="$(echo $entry | jq -r '.all' 2>/dev/null)"
+  msg="$(echo $entry | jq -r '.messages | join("\n\n")' 2>/dev/null)"
+
+  # Append literal `-F <file>` message bodies when readable.
+  fcount="$(echo $entry | jq -r '.message_files | length' 2>/dev/null)"
+  fidx=0
+  while [[ "$fidx" -lt "$fcount" ]]; do
+    mfile="$(echo $entry | jq -r --argjson j $fidx '.message_files[$j]' 2>/dev/null)"
+    if [[ -n "$mfile" ]] && test -f "$mfile"; then
+      fbody="$(cat "$mfile" 2>/dev/null)"
+      if [[ -n "$fbody" ]]; then
+        if [[ -n "$msg" ]]; then
+          msg="${msg}
+${fbody}"
+        else
+          msg="$fbody"
+        fi
+      fi
+    fi
+    fidx=$((fidx + 1))
+  done
+
+  if [[ -n "$repo" ]]; then
+    remotes="$(git -C "$repo" remote -v 2>/dev/null)"
+    author_email="$(git -C "$repo" config user.email 2>/dev/null)"
+    diff_text="$(git -C "$repo" diff --cached --no-color -U0 2>/dev/null)"
+    if [[ "$stage_all" == "true" ]]; then
+      unstaged="$(git -C "$repo" diff --no-color -U0 2>/dev/null)"
+      if [[ -n "$unstaged" ]]; then
+        diff_text="${diff_text}
+${unstaged}"
+      fi
+    fi
+  else
+    remotes="$(git remote -v 2>/dev/null)"
+    author_email="$(git config user.email 2>/dev/null)"
+    diff_text="$(git diff --cached --no-color -U0 2>/dev/null)"
+    if [[ "$stage_all" == "true" ]]; then
+      unstaged="$(git diff --no-color -U0 2>/dev/null)"
+      if [[ -n "$unstaged" ]]; then
+        diff_text="${diff_text}
+${unstaged}"
+      fi
+    fi
+  fi
+
+  reason="$(jq -rn \
+    --arg no_verify "$no_verify" \
+    --arg allow_no_verify "${KJ_COMMIT_ALLOW_NO_VERIFY:-false}" \
+    --arg diff "$diff_text" \
+    --arg msg "$msg" \
+    --arg home "${HOME:-}" \
+    --arg remotes "$remotes" \
+    --arg email "$author_email" \
+    --arg internal_pats "${KJ_COMMIT_INTERNAL_REMOTES:-}" \
+    --arg private_pats "${KJ_COMMIT_PRIVATE_PATTERNS:-}" \
+    --arg deny_emails "${KJ_COMMIT_DENY_EMAILS:-}" \
+    --arg req_attr "${KJ_COMMIT_REQUIRE_ATTRIBUTION:-false}" \
+    --arg attr_hint "${KJ_COMMIT_ATTRIBUTION_HINT:-}" \
+    "$scan_filter" 2>/dev/null)"
+  scan_rc=$?
+  if [[ "$scan_rc" -ne 0 ]]; then
+    echo "blocked: commit-guard failed to inspect this commit (jq exit $scan_rc) — denying rather than committing unchecked" >&2
+    exit 1
+  fi
+
+  case "$reason" in
+    ""|null)
+      ;;
+    *)
+      echo "blocked: commit-guard: $reason" >&2
+      exit 1
+      ;;
+  esac
+
+  idx=$((idx + 1))
+done
+
+exit 0

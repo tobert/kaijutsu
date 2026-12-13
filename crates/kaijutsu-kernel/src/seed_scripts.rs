@@ -1225,11 +1225,13 @@ mod tests {
                 None => body,
             };
             let grants_exec = EXEC_GRANTS.iter().any(|g| resolved.contains(g));
-            let guard = format!("{RC_VFS_ROOT}/{ty}/create/S45-shell-guard.kai");
-            match (grants_exec, by_path.contains_key(guard.as_str())) {
-                (true, false) => missing.push(guard),
-                (false, true) => unneeded.push(guard),
-                _ => {}
+            for script in ["S45-shell-guard.kai", "S46-commit-guard.kai"] {
+                let guard = format!("{RC_VFS_ROOT}/{ty}/create/{script}");
+                match (grants_exec, by_path.contains_key(guard.as_str())) {
+                    (true, false) => missing.push(guard),
+                    (false, true) => unneeded.push(guard),
+                    _ => {}
+                }
             }
         }
 

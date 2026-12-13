@@ -167,10 +167,13 @@ Keep project notes current:
 
 Keep large media assets outside the repo. Stage files by name. Do not run
 `cargo fmt` or reformat by hand; match surrounding style (see `README.md`,
-"Code Style"). Commit and PR bodies explain decisions and validation; credit
-contributing models with `Co-Authored-By`. Commits authored from Kaijutsu
-sessions also carry a tagline above `Co-Authored-By` naming the character(s)
-and model(s), e.g.
+"Code Style"). Never copy real local home paths (`/Users/...`, `/home/...`),
+non-example `*.ts.net` hostnames, or private/employer-specific tool or org
+names into code, tests, comments, or docs — use `/work/...`, RFC 2606
+`.example` hosts, and generic fixtures. Commit and PR bodies explain decisions
+and validation; credit contributing models with `Co-Authored-By`. Commits
+authored from Kaijutsu sessions also carry a tagline above `Co-Authored-By`
+naming the character(s) and model(s), e.g.
 `🦖 ╰(°▽°)╯ 会術 · kj-senpai (Gemini 4 Neon) + kohai (Claude Sonnet)`.
 
 The standard we walk by is the standard we accept — 改善（かいぜん）.

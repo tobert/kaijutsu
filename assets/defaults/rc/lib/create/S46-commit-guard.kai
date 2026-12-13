@@ -1,0 +1,19 @@
+# The commit guard. Installs a global `pre_call` hook on `shell` that inspects
+# planned `git commit` invocations for `--no-verify`, credentials, real local
+# home paths, non-example Tailscale hostnames, and optional machine-local rules
+# from `/config/kernel/commit-guard.kai`.
+#
+# `kj hook add` is idempotent on `hook_id`, and `HookBody::KaishPath` reads
+# `/config/rc/lib/hooks/commit-guard.kai` fresh on every fire. Symlinked into
+# every exec-granting seat's `create/` directory alongside `S45-shell-guard.kai`.
+
+set -e
+
+mt="shell"
+hid="commit-guard"
+t="kaish_path"
+p="/config/rc/lib/hooks/commit-guard.kai"
+match_json="$(jq -cn --arg mt $mt --arg hid $hid '{match_tool: $mt, hook_id: $hid}')"
+action_json="$(jq -cn --arg t $t --arg p $p '{type: $t, path: $p}')"
+
+kj hook add pre_call "$match_json" "$action_json"

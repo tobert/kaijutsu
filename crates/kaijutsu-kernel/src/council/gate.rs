@@ -113,6 +113,8 @@ struct CaseState<'a> {
     statements_not_shown: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     mount_access: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git: Option<&'a super::shell_case::GitContext>,
     #[serde(skip_serializing_if = "<[ProgramOutcome]>::is_empty")]
     programs: &'a [ProgramOutcome],
 }
@@ -214,6 +216,7 @@ pub(crate) fn case_state(submission: &Submission<'_>, judged: &[&str], programs:
         statements: statements.shown,
         statements_not_shown: statements.not_shown,
         mount_access: statements.names_a_mount.then_some(super::shell_case::MOUNT_ACCESS),
+        git: submission.facts.git.as_ref(),
         programs,
     };
     // A struct serializes its fields in declaration order, and serde_json's
