@@ -3,7 +3,8 @@
 This is the working plan. Check off a step when its evidence is recorded here.
 Part 1 runs in Codex. Amy and Astra will pick up Part 2 inside Kaijutsu.
 Research baseline on 2026-12-13 was [Codex ef5c0178b7](https://github.com/openai/codex/tree/ef5c0178b7/codex-rs).
-The local server candidate is `7bd995d7`. Deployment checks are below.
+The installed server is `7bd995d7`. The staged server, CLI and TUI are
+from `e1f39588`. Deployment checks are below.
 
 ## Part 1 — Bring Astra home from Codex
 
@@ -25,14 +26,17 @@ place until the migration and recovery checks below pass.
 
 ### 1. Establish an ordinary turn
 
-- [ ] Drive an ephemeral kernel through its client with synthetic Responses
+- [x] Drive an ephemeral kernel through its client with synthetic Responses
   fixtures. Check a tool call, its result, a follow-up, usage, encrypted
   reasoning replay, a mid-turn drift, and refusal handling. Exercise HTTP
   and WebSocket continuation separately. Check the actual request body.
   The plan transport tests cover HTTP, WebSocket tool continuation, lost
   responses and rejected continuations. The gateway tests inspect both HTTP
-  bodies. One end-to-end fixture combining drift, refusal and replay remains
-  open. A mid-turn drift currently breaks reasoning retention (see [issues](issues.md)).
+  bodies. The [SSH fixture](../crates/kaijutsu-server/tests/astra_responses_wire.rs)
+  holds a shell call for review, pushes a drift, then releases the tool.
+  The next HTTP request retained encrypted reasoning and included the
+  result and drift. The following turn dropped that reasoning and displayed
+  a scripted refusal. The WebSocket test checks the continuation delta.
 - [x] Run a small live check on `gpt-plan/gpt-6.3-astra` with a synthetic
   task and a harmless tool. Record the route, result, usage and cache counts.
   Keep raw prompts, credentials and traces out of the repository.
@@ -66,13 +70,19 @@ place until the migration and recovery checks below pass.
   requires explicit Responses support. Start with HTTP. Test WebSockets only
   where offered. Keep work state, credentials, memory and fixtures local.
   Preserve an explicit failure if the configured route is unavailable.
-- [ ] Keep capabilities and defaults on the backend model, preferences on the
+- [x] Keep capabilities and defaults on the backend model, preferences on the
   character and resolved settings on context slots. Expose their provenance in
   `kj`. Start with explicit configuration. Consider catalog refresh only where
   reliable metadata exists and keep operator overrides intact.
   Try medium effort, medium verbosity and no reasoning summary. The account
   default for effort was medium, the bundled default low, and both advertised
   low verbosity. Check actual behavior with Amy.
+  `kj backend show gpt-plan` shows the model window. `kj character show astra`
+  shows preferences. `kj context info astra` shows the copied settings.
+  Comparing them explains current differences. A slot retains resolved
+  values through later config edits, with no historical record of which
+  layer supplied each value. The client test covers inherited and explicit
+  effort on separate contexts.
 - [x] Guard the two Codex mode names on Responses. Codex resolves `ultra`
   to xhigh for this model and `persistent` to disabled, with separate runtime
   behavior. Sending the strings verbatim or just translating them cannot
@@ -95,14 +105,15 @@ all three base URLs. Keep the ChatGPT plan login on its own backend.
 
 ### 3. Give Astra a character and a working team
 
-- [ ] Reuse the shared [senpai stance and rc lifecycle](rc.md) in an Astra
+- [x] Reuse the shared [senpai stance and rc lifecycle](rc.md) in an Astra
   rc directory. Keep exploration, proposed changes and authorized execution
   distinguishable. Include kaish, review, steering, progress and handoff
   conventions. Check gate inheritance, loadout and emitted tool schemas.
   Binding tests and a disposable bootstrap verified the shared senpai
   loadout and Astra stance. Existing installations retain their local gate.
   Compare its `[rc.senpai]` and the shipped `[rc.astra]` before granting
-  automatic approvals.
+  automatic approvals. The SSH fixture checks the shell definition on
+  the wire and drives a child through the shipped gate.
 - [ ] Create the initial team as the person using the existing character
   and context commands. Adapt the [pair recipe](../assets/defaults/rc/lib/recipes/pair.kai)
   if repeated setup warrants it. A senpai without operator authority can
@@ -110,6 +121,10 @@ all three base URLs. Keep the ChatGPT plan login on its own backend.
   project leads and verify Astra can direct her immediate children. Reserve
   privileged recovery and policy changes for the human console. Test reviewer
   routing and ensure Astra cannot approve her own asks through delegation.
+  A disposable kernel completed one Astra-to-banto drive and kept the
+  reviewer relationship through rotation and reconnect. The live drive
+  predates Luna and still needs Amy's review. Check indirect review loops
+  before enabling continuous operation.
 - [ ] Try an economical banto model independently of Astra. Candidates are
   local Inkling 2 Mini, DeepSeek Flash and GPT Terra. Measure tool reliability,
   correct handling of asks, idle cost and false wakes. The shipped banto has
@@ -118,11 +133,21 @@ all three base URLs. Keep the ChatGPT plan login on its own backend.
   kernel. A model change should never silently broaden authority.
   First choice for banto is direct DeepSeek Flash, high effort and a 16384
   output limit. Leave automatic supervision off until the wake tests pass.
+  In a disposable live banto context Flash reported both counts from
+  `kj system status` exactly. A second check stopped after a single Luna
+  bump on `date +%s`. Flash correctly said nothing ran but called the
+  bump a report. The ledger showed 0.79 allow against a 0.90 threshold.
+  Both turns together used four calls, 19688 input tokens (14848 cached)
+  and 251 output. No wake track was attached. Check idle cost in Part 2.
 - [ ] Show the kernel, performer, route, effective effort, context fill and
   pending work in the TUI and Bevy app. Reuse existing RPC facts such as
   `context_used_pct`, shared presentation and [input actions](input.md).
   Distinguish a running turn, a pending ask and a verified wait. Test steering,
   interruption, reconnect and rotation from the client Amy uses.
+  The RPC now carries resolved effort and turn liveness. The focused client
+  run passed 110 tests including a PTY attach during a turn, Ctrl+C with
+  no start event, and Bevy dock layout under width pressure. Verify both
+  displays on the next staged upgrade. A live Bevy session is still due.
 
 For the local plan route, sign in with `kj backend login 'gpt-plan'` first.
 Create Astra only if bootstrap did not already create the character.
@@ -151,6 +176,17 @@ in place. The GUI runner controls the app only.
   compatibility and rc differences. Check active work with `kj system status`
   and `kj system ps`, including the requesting turn. Inspect receipts and
   outstanding asks. Defer a disruptive restart while another player is busy.
+  Use the [external verifier](../contrib/deploy-check.md) from an independent
+  session. The first home deployment preceded this tool. The next candidate
+  stays staged while an ask is open. The verifier refused to prepare a
+  manifest on the live kernel. `kj system ps` confirmed the outstanding
+  Astra drive. Repeat preparation after the reviewer settles it and the
+  turn finishes.
+
+  The workspace run passed 11236 tests and ignored 35. Its one failure
+  exposed a race when two Ctrl+Z presses arrived before kaish opened.
+  After the fix all 63 terminal tests passed, including a single write
+  containing both presses. All 11 deployment checker tests passed.
 - [x] Use a host service manager or independent launcher for the approved
   restart. Let the requesting turn finish after writing the handoff. A shell
   job owned by the stopping kernel cannot reliably verify its replacement.
@@ -165,6 +201,9 @@ in place. The GUI runner controls the app only.
   failed startup and an incompatible migration. Retain recovery evidence and
   require a compatible database or an explicit restore decision before reverting
   binaries. Give Amy an independent recovery path if Astra cannot start.
+  Disposable verifier tests cover a stopped service after startup failure,
+  WAL-only migration, missing sidecars, modified backup, incorrect holds,
+  unmatched console, and a manual restore. No real failure was induced.
 
 **Exit check.** Amy can start in the Astra context, delegate, steer, verify a
 result, rotate and reconnect after a rehearsed upgrade. Record the revision,
@@ -194,8 +233,7 @@ file with Amy before beginning Part 2.
   turn. Neither context has a scheduled wake.
 - Next, verify the reviewed delegation result, try steering and reconnecting
   from the clients, and agree on the local Astra gate. Test the work gateway
-  separately. Automated promotion, failed-start recovery and incompatible
-  migrations remain untested.
+  separately. Promotion and rollback remain human decisions.
 
 ## Part 2 — Develop supervision from inside Kaijutsu
 

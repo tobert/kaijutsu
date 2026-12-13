@@ -6,6 +6,19 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 
 ---
 
+## Client status and deployment checks (2026-12-13)
+
+- **Turn liveness is sampled.** The Bevy dock can trail a completed turn by
+  one refresh or longer after a failed poll. The TUI clears its snapshot
+  on a terminal event. A delayed listing can still race that event. Keep
+  the quit warning scoped to observed starts until the client can distinguish
+  the user's turns from unrelated work elsewhere in the kernel.
+- **Narrow review cards.** Check the Bevy block border with a held shell call
+  and a long caption. Clip the caption before it can obscure the bottom stroke.
+- **Deployment holds.** Quiesce replaces an existing reason and resume is
+  unconditional. The external verifier checks the hold before each step.
+  Serialize operators until the kernel supports conditional changes.
+
 ## Tool loading: what S0, S1, and S1b leave open (2026-12-03)
 
 `docs/tools.md` owns the design; S2 onward are its slices.
@@ -453,6 +466,10 @@ Six `cyber_policy` refusals landed on one `gpt-6.2-sol` senpai context in a day 
 
 Each model-judge judgment keeps its system text, prompt, and reply in the CAS under a `council_evidence` row (`docs/approval-identity.md`, "Record"). From kaibo (deepseek) on the capture:
 
+- **Explain bumps explicitly.** In a read-only banto probe the judge scored
+  0.79 allow, 0.19 ask and 0.02 report. The 0.90 threshold caused a bump.
+  Flash stopped correctly but called it a report. Check the rendered tool
+  result and profile against the ledger before enabling unattended retries.
 - **The corpus has few labels.** A guardian allow auto-decides its ask (`decided_by` NULL, `kj/gate.rs` ask path), so no person ever answers an allow, and false allows cannot be measured from people's answers. In the default `Bumper` mode a deny is a bump recorded with no ask, so only escalated, reported, and missed judgments carry a label. A replay must also skip auto-decided asks and `prompt_cancelled`, and read `council_assessments`/`council_pooled` rather than `outcome`, which is the gate's action. People's labels are not blind: the ask shows the judge's rationale.
 - **Request settings are not recorded.** `max_tokens`, temperature, top_p, effort, thinking settings, and the reply's stop reason are on no row, so a replay cannot repeat the request exactly.
 - **The stored system is composed.** The guardian's is the policy plus `ANSWER_FORMAT`; replay under a new policy has to strip the suffix. The decisions judge's is JSON keyed by question id (`application/json`), which replay ignores, rebuilding the questions from the current policy. Store the policy as its own object.
@@ -779,7 +796,6 @@ Findings from an Opus review of `8b346f61..HEAD` (Claude's own findings, the ref
 - **A refusal whose ask cannot open leaves a held context with nothing to answer.** No performer, a failed reviewer route (retired senpai, no reviewer above, a cycle), or a failed error-block write is only logged. A prompt or `kj context rotate` still moves the context; nothing tells the senpai.
 - **A plain `kj drive` can queue behind a person's prompt.** If an allow settles while that prompt's turn is admitted but has not reached `begin_turn`, the latest turn still reads `refused`, the release succeeds, and the non-idle drive queues a second turn.
 - **Derived `phase` differs from the model's own.** A text-only reply with no reasoning hydrates as plain text and is never tagged, so the same position is `final_answer` or nothing depending on whether reasoning preceded it; an autonomous text-only reply followed by a kernel nudge and more tool calls is tagged `commentary`; `partial_answer` is never produced. Whether the server tokenizes `phase` into its cached prefix is unknown. A continuation over the WebSocket is unaffected (it compares role and content).
-- **A mid-turn drift opens a turn in the Responses builder.** A drift is now a user message, and `opens_a_turn` (`responses/build.rs`) treats any user message with more than tool results as a turn start, so encrypted reasoning from earlier in the same turn is dropped from later requests and the prefix changes once. Notifications and resources already do this. Decide whether a drift should open a turn for reasoning retention.
 - **New work can inherit banto's backoff.** `banto/tick/S10-watch.kai` compares counts. Replace one pending ask with another or post again to one topic after a wake and the counts can stay equal. Compare ask IDs and board activity (`document_id`, `last_post_at`, `post_count`). Test after the urgent floor but before the old backoff expires. New work should wake once, while an unchanged ask should wait.
 - **A held banto retries its wake every tick.** `banto/tick/S10-watch.kai` catches a refused `kj drive` and leaves the signal pending, but records nothing about the hold, so once the urgent floor or backoff passes each tick asks again and logs "nothing started". Record the hold in the tick's state.
 
