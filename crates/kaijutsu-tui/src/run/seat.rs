@@ -232,28 +232,36 @@ pub(super) async fn handle_colon_line(bridge: &KernelBridge, app: &mut App, ctx:
     }
 }
 
-/// `Ctrl+C` escalation ladder (best-effort RPC; the notice reports what was sent).
+/// `Ctrl+C` escalation ladder. An idle interrupt would close the continuation window.
 pub(super) async fn interrupt_ctrl_c(bridge: &KernelBridge, app: &mut App, ladder: &mut interrupt::Ladder) {
     let Some(ctx) = app.current else {
         app.note("no context attached");
         return;
     };
-    let running = app.turn_running(ctx);
-    match ladder.press(std::time::Instant::now(), running) {
-        InterruptStep::Nothing => app.note("nothing to interrupt — :q quits"),
-        InterruptStep::Soft => {
-            let _ = bridge.interrupt_context(ctx, false).await;
-            app.note("interrupting after this tool call — Ctrl+C again to abort");
+    let now = Instant::now();
+    let mut step = ladder.press(now, app.turn_running(ctx));
+    if step == InterruptStep::Nothing {
+        // An attach mid-turn missed TurnStarted. The listing may be a few seconds old.
+        match bridge.actor().turn_in_flight(ctx).await {
+            Ok(true) => step = ladder.press(now, true),
+            Ok(false) => return app.note("nothing to interrupt — :q quits"),
+            Err(e) => return app.note(format!("cannot check turn before interrupt: {e}")),
         }
-        InterruptStep::Hard => {
-            let _ = bridge.interrupt_context(ctx, true).await;
-            app.note("aborted");
-        }
-        InterruptStep::HardAndClear => {
-            let _ = bridge.interrupt_context(ctx, true).await;
-            clear_draft(app, ctx);
-            app.note("aborted, draft cleared");
-        }
+    }
+    let immediate = step != InterruptStep::Soft;
+    let accepted = match bridge.interrupt_context(ctx, immediate).await {
+        Ok(accepted) => accepted,
+        Err(e) => return app.note(format!("interrupt failed: {e:#}")),
+    };
+    if step == InterruptStep::HardAndClear {
+        clear_draft(app, ctx);
+        app.note(if accepted { "aborted, draft cleared" } else { "nothing to interrupt, draft cleared" });
+    } else if !accepted {
+        app.note("nothing to interrupt — :q quits");
+    } else if immediate {
+        app.note("aborted");
+    } else {
+        app.note("interrupting after this tool call — Ctrl+C again to abort");
     }
 }
 

@@ -3421,6 +3421,8 @@ fn parse_context_info(
             let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_string());
             let tps = reader.get_council_tps();
             kaijutsu_types::ContextHud {
+                turn_in_flight: reader.get_turn_in_flight(),
+                model_effort: non_empty(reader.get_model_effort()?.to_str()?),
                 is_council_backend: reader.get_is_council_backend(),
                 held_refusal: reader.get_held_refusal(),
                 control_count: reader.get_control_count(),
@@ -5948,6 +5950,8 @@ mod tests {
         let mut message = MessageBuilder::new_default();
         let mut builder = message.init_root::<crate::kaijutsu_capnp::context_handle_info::Builder>();
         builder.set_id(&[8u8; 16]);
+        builder.set_model_effort("none");
+        builder.set_turn_in_flight(true);
         builder.set_is_council_backend(true);
         builder.set_held_refusal(true);
         builder.set_control_count(2);
@@ -5967,6 +5971,8 @@ mod tests {
             .get_root_as_reader::<crate::kaijutsu_capnp::context_handle_info::Reader>()
             .unwrap();
         let full = parse_context_info(&reader).unwrap();
+        assert_eq!(full.hud.model_effort.as_deref(), Some("none"));
+        assert!(full.hud.turn_in_flight);
         assert!(full.hud.is_council_backend);
         assert!(full.hud.held_refusal);
         assert_eq!(full.hud.control_count, 2);

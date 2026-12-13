@@ -49,6 +49,49 @@ fn a_context_created_through_kj_is_parented_by_the_context_it_runs_from() {
 }
 
 #[test]
+fn list_contexts_tracks_an_accepted_turn_without_a_running_block() {
+    run_local(|| async {
+        let (addr, kernel) = start_server_with_mock_llm_kernel_handle().await;
+        let client = connect_client(addr).await;
+        let (kj, _) = client.bind_kernel().await.unwrap();
+        let context = create_context(&kj, "active-turn").await.unwrap();
+        let lease = kernel.kernel.turns().begin(context);
+        let in_flight = || async {
+            kj.list_contexts().await.unwrap().iter().find(|c| c.id == context).unwrap().hud.turn_in_flight
+        };
+        assert!(in_flight().await);
+        drop(lease);
+        assert!(!in_flight().await);
+    });
+}
+
+#[test]
+fn list_contexts_reports_effort_copied_into_each_model_slot() {
+    run_local(|| async {
+        let addr = start_server_with_mock_llm().await;
+        let client = connect_client(addr).await;
+        let (kj, _) = client.bind_kernel().await.unwrap();
+        let root = choose_parent(None, &kj.list_contexts().await.unwrap()).unwrap().context_id;
+        let unset = create_context(&kj, "unset").await.unwrap();
+        let defaults = ["backend", "model", "set", "mock", "mock-model", "--effort", "low"].map(String::from);
+        let result = kj.execute_kj_quiet(root, &defaults).await.unwrap();
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        let inherited = create_context(&kj, "inherited").await.unwrap();
+        let config = ["character", "model", "set", PERFORMER, "mock/mock-model", "--max-tokens", "4096", "--effort", "high"].map(String::from);
+        let result = kj.execute_kj_quiet(root, &config).await.unwrap();
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        let explicit = create_context(&kj, "explicit").await.unwrap();
+
+        let contexts = kj.list_contexts().await.unwrap();
+        let effort = |id| contexts.iter().find(|c| c.id == id).unwrap().hud.model_effort.as_deref();
+        assert_eq!(effort(root), None);
+        assert_eq!(effort(unset), None);
+        assert_eq!(effort(inherited), Some("low"));
+        assert_eq!(effort(explicit), Some("high"));
+    });
+}
+
+#[test]
 fn only_backends_that_send_an_output_limit_require_max_tokens() {
     use kaijutsu_kernel::kernel_db::BackendRow;
     use kaijutsu_types::{BackendId, PrincipalId};

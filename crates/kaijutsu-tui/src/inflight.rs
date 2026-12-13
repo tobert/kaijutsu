@@ -39,7 +39,7 @@ pub fn takes_from_stream(block: &BlockSnapshot) -> bool {
     }
     match block.kind {
         BlockKind::ToolCall => true,
-        BlockKind::ToolResult => matches!(block.status, Status::Waiting | Status::Pending),
+        BlockKind::ToolResult => block.status == Status::Waiting,
         _ => false,
     }
 }
@@ -82,7 +82,11 @@ pub fn entries<'a>(
                 Entry {
                     tool: tool_label(block),
                     arg: short_arg(block.tool_input.as_deref().unwrap_or("")),
-                    doing: Doing::Running,
+                    doing: if block.status == Status::Waiting || asks.contains_key(&block.id) {
+                        Doing::Waiting { ask: asks.get(&block.id).cloned() }
+                    } else {
+                        Doing::Running
+                    },
                     age,
                 },
             )),
@@ -129,8 +133,10 @@ pub fn animating(entries: &[Entry]) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct StripHud<'a> {
     pub hud: Option<&'a kaijutsu_types::ContextHud>,
-    /// Chat model leaf for the current context (e.g. `gemini-4-neon`), shown on
-    /// the right side of the separator strip immediately left of the gate judge.
+    pub kernel: Option<kaijutsu_types::KernelId>,
+    pub performer: Option<&'a str>,
+    /// Full slot route, with the model leaf retained for narrow terminals.
+    pub route: Option<&'a str>,
     pub chat_model: Option<&'a str>,
     /// Streaming phase observed on the open block in `ContextMirror`
     /// (`"thinking"` or `"writing"`), ahead of the next `listContexts` poll.
@@ -209,6 +215,17 @@ pub fn strip_line_with_hud(
         });
     }
     let has_judging = hud.is_some_and(|h| h.judging_tool.is_some());
+    // A listing can observe an admitted turn from before this client subscribed.
+    // No stream event means we cannot yet say which phase it is in.
+    if entries.is_empty() && !has_judging && !streaming
+        && strip_hud.kernel.is_some() && hud.is_some_and(|h| h.turn_in_flight)
+    {
+        left.push(Chip {
+            text: " turn active ".into(),
+            style: palette.status(),
+            lead_rule: false,
+        });
+    }
     if entries.is_empty() && !has_judging && streaming {
         let is_council = hud.is_some_and(|h| h.is_council_backend);
         let text = if is_council {
@@ -312,8 +329,15 @@ pub fn strip_line_with_hud(
     // position `(order, priority, text, style)` so low-priority items drop first
     // on narrow terminals while survivors stay in reading order.
     let mut right_candidates: Vec<(u8, u8, String, Style)> = Vec::new();
-    if let Some(model) = strip_hud.chat_model.filter(|m| !m.is_empty()) {
-        right_candidates.push((3, 3, model.to_string(), palette.divider()));
+    if let Some(kernel) = strip_hud.kernel {
+        right_candidates.push((3, 7, kaijutsu_present::context::kernel_label(kernel), palette.divider()));
+    }
+    if let Some(name) = strip_hud.performer.filter(|s| !s.is_empty()) {
+        right_candidates.push((4, 6, name.to_string(), palette.divider()));
+    }
+    // Candidates with the same position are alternatives, most specific first.
+    for model in [strip_hud.route, strip_hud.chat_model].into_iter().flatten().filter(|m| !m.is_empty()) {
+        right_candidates.push((5, 3, model.to_string(), palette.divider()));
     }
     if let Some(h) = hud {
         if h.bump_streak > 0 {
@@ -338,7 +362,7 @@ pub fn strip_line_with_hud(
         if h.judging_tool.is_none()
             && let Some(gate) = h.gate_label.as_deref()
         {
-            right_candidates.push((4, 4, format!("⚖ {gate}"), palette.divider()));
+            right_candidates.push((6, 4, format!("⚖ {gate}"), palette.divider()));
         }
         let mut council_tail: Vec<String> = Vec::new();
         if let Some(vibe) = h.vibe.as_deref() {
@@ -364,29 +388,24 @@ pub fn strip_line_with_hud(
                 (true, n) if n > 1 => format!("{} {}", council_tail[0], council_tail[1..].join(" · ")),
                 _ => council_tail.join(" · "),
             };
-            right_candidates.push((5, 1, joined, palette.status()));
+            right_candidates.push((7, 1, joined, palette.status()));
         }
     }
 
     if !right_candidates.is_empty() && used + 4 < width {
         right_candidates.sort_by_key(|c| c.1);
         let mut kept: Vec<(u8, String, Style)> = Vec::new();
-        for (order, _prio, text, style) in right_candidates {
-            let mut trial = kept.clone();
-            trial.push((order, text, style));
-            trial.sort_by_key(|c| c.0);
-            let trial_w: usize = 3 // leading `" "` + trailing `" ─"`
-                + trial.iter().map(|(_, t, _)| display_width(t)).sum::<usize>()
-                + trial.len().saturating_sub(1) * 3; // `" · "`
-            if used + 2 + trial_w <= width {
-                kept = trial;
+        // Three columns per badge for the framing spaces and rule, or the separator.
+        let mut rule_w = width - used;
+        for (order, _, text, style) in right_candidates {
+            let cost = display_width(&text) + 3;
+            if cost + 2 <= rule_w && !kept.iter().any(|c| c.0 == order) {
+                rule_w -= cost;
+                kept.push((order, text, style));
             }
         }
         if !kept.is_empty() {
-            let right_w: usize = 3
-                + kept.iter().map(|(_, t, _)| display_width(t)).sum::<usize>()
-                + kept.len().saturating_sub(1) * 3;
-            let rule_w = width - used - right_w;
+            kept.sort_by_key(|c| c.0);
             spans.push(Span::styled("─".repeat(rule_w), palette.divider()));
             spans.push(Span::styled(" ".to_string(), palette.divider()));
             for (idx, (_, text, style)) in kept.into_iter().enumerate() {
@@ -515,6 +534,27 @@ mod tests {
             text(&strip_line(&entries, 80, &Palette::builtin(), 0, false)).trim_end_matches('─'),
             " ◐ shell cargo test -p kaijutsu-kernel · 4s "
         );
+    }
+
+    #[test]
+    fn active_route_waits_for_a_gate_even_before_the_result_arrives() {
+        let ctx = ContextId::new();
+        let call = call(ctx, 1, Status::Waiting, "shell", "{}", 0);
+        let held = entries([&call].into_iter(), 0, &NoAsks::new());
+        assert_eq!(held[0].doing, Doing::Waiting { ask: None });
+        let asks = BTreeMap::from([(call.id, "01a0686d-895e".to_string())]);
+        let held = entries([&call].into_iter(), 0, &asks);
+        assert_eq!(held[0].doing, Doing::Waiting { ask: Some("01a0686d-895e".to_string()) });
+        assert!(!animating(&held));
+    }
+
+    #[test]
+    fn active_route_pending_result_alone_is_not_a_verified_wait() {
+        let ctx = ContextId::new();
+        let call = call(ctx, 1, Status::Running, "shell", "{}", 0);
+        let pending = result(ctx, 2, Status::Pending, call.id, "", 0);
+        let strip = entries([&call, &pending].into_iter(), 0, &NoAsks::new());
+        assert_eq!(strip[0].doing, Doing::Running);
     }
 
     /// A gate's result refines its call's entry: `waiting on ask <id>`,
@@ -698,6 +738,7 @@ mod tests {
             council_tps: Some(58.4),
             council_ttft_ms: Some(140),
             council_entropy: Some("▂▃▅▂".into()),
+            ..Default::default()
         };
         let strip_hud = StripHud {
             hud: Some(&hud),
@@ -707,6 +748,7 @@ mod tests {
             bg_oldest_age: Some(Duration::from_secs(12)),
             bg_failed_code: None,
             now_millis: 50_000,
+            ..Default::default()
         };
         let wide = text(&strip_line_with_hud(&[], 150, &Palette::builtin(), 0, false, &strip_hud));
         assert_eq!(UnicodeWidthStr::width(wide.as_str()), 150);

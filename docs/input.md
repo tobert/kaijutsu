@@ -79,6 +79,23 @@ History names shell calls and results by command. Its markers show the
 selected record and linked call or result. Each panel indexes up to 48
 records from the latest 1,024 blocks in the active context.
 
+## Reading a turn and stopping it
+
+The TUI separator and Bevy dock show the connected kernel, performer,
+backend and model. An effort in parentheses comes from the context slot.
+A provider may apply its own defaults. At narrow widths, work and review
+indicators take priority. Check `kj context info` for the full slot.
+
+`turn active` means the kernel saw an admitted turn at the last refresh.
+The TUI can show a more specific phase from the stream or a running block.
+An ask identifies a wait for review. A running tool does not tell us
+whether the underlying job has finished.
+
+In TUI conversation mode press `Ctrl+C` once to stop after the current
+step. Press again to abort. A third press in the same sequence also clears
+the draft. If you attached mid-turn, the first press checks the kernel
+when the start event was missed. An idle press leaves the draft alone.
+
 ## TUI prefix chords
 
 The TUI reads `Ctrl+A` as a prefix and the next key as its chord

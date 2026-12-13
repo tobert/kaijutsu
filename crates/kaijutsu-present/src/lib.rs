@@ -6,6 +6,7 @@
 pub mod action;
 pub mod beats;
 pub mod board;
+pub mod context;
 pub mod fold;
 pub mod format;
 pub mod kaish;

@@ -390,11 +390,21 @@ pub fn connection_figure(status: Option<&ConnectionStatus>) -> Figure {
 pub fn status_line(model: &StatusModel, width: u16, palette: &Palette) -> Line<'static> {
     let width = usize::from(width.max(1));
     let mut left = model.left_figures();
-    let right = model.right_figures();
+    let mut right = model.right_figures();
+    // Keep the ledger count beside the mode even as labels fall away.
+    let show_asks = model.notice.is_none() && model.pending_asks > 0;
+    if show_asks && let Some(asks) = left.pop() {
+        right.insert(0, asks);
+        if join_width(&right) + 2 > width {
+            right.truncate(1);
+        }
+    }
     let right_w = join_width(&right);
 
     if right_w + 2 > width {
-        // No room for the facts; the rank alone gets the line.
+        if show_asks {
+            return Line::styled(crate::width::clip_cols(&right[0].text, width), palette.status_warning());
+        }
         let mut spans: Vec<Span<'static>> = Vec::new();
         push_left_joined(&mut spans, &left, model, palette);
         return Line::from(spans);
@@ -404,7 +414,7 @@ pub fn status_line(model: &StatusModel, width: u16, palette: &Palette) -> Line<'
         // it to what fits instead. Seats drop from the end.
         if model.notice.is_some() && left.len() == 1 {
             let room = width - right_w - 2;
-            left[0].text = left[0].text.chars().take(room.saturating_sub(1)).collect::<String>() + "…";
+            left[0].text = crate::width::ellipsize(&left[0].text, room);
             break;
         }
         left.pop();
@@ -445,7 +455,7 @@ fn join_width(figures: &[Figure]) -> usize {
     }
     figures
         .iter()
-        .map(|f| f.text.chars().count())
+        .map(|f| crate::width::display_width(&f.text))
         .sum::<usize>()
         + 2 * (figures.len() - 1)
 }
@@ -694,6 +704,22 @@ mod tests {
         let figures = model.left_figures();
         assert_eq!(figures.last().unwrap().text, "!2");
         assert_eq!(figures.last().unwrap().severity, Severity::Warning);
+    }
+
+    #[test]
+    fn active_route_keeps_the_ask_count_when_the_rank_is_full() {
+        let model = StatusModel {
+            pending_asks: 2,
+            seats: (0..10).map(|digit| SeatCell {
+                digit, label: "会術会術会術".into(), current: digit == 0, activity: false, ask: false,
+            }).collect(),
+            ..Default::default()
+        };
+        for width in [20, 80] {
+            let line = status_line(&model, width, &Palette::builtin());
+            assert!(text(&line).contains("!2"), "{line:?}");
+            assert!(line.width() <= usize::from(width));
+        }
     }
 
     /// A healthy connection earns no figure; only trouble does. The right

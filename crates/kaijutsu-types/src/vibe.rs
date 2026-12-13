@@ -82,6 +82,11 @@ pub fn format_entropy_spark(entropies: &[f32], max_bars: usize) -> Option<String
 /// per-context RPC loops. Every field defaults to its empty/off state.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContextHud {
+    /// Effort configured on the context's model slot, including inherited defaults.
+    pub model_effort: Option<String>,
+    /// An accepted turn was queued or running when the kernel took this snapshot.
+    #[serde(default)]
+    pub turn_in_flight: bool,
     /// Bound model's backend speaks Council v2 (`BackendKind::Council`).
     pub is_council_backend: bool,
     /// Last recorded turn was a policy refusal (`HELD`).

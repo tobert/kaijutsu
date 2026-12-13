@@ -1972,6 +1972,8 @@ fn set_context_facts(mut info: context_handle_info::Builder<'_>, facts: &kaijuts
 }
 
 fn set_context_hud(mut info: context_handle_info::Builder<'_>, hud: &kaijutsu_types::ContextHud) {
+    info.set_turn_in_flight(hud.turn_in_flight);
+    info.set_model_effort(hud.model_effort.as_deref().unwrap_or(""));
     info.set_is_council_backend(hud.is_council_backend);
     info.set_held_refusal(hud.held_refusal);
     info.set_control_count(hud.control_count);

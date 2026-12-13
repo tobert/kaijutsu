@@ -32,7 +32,7 @@ pub struct DriftState {
     /// Our own context ID (for determining push direction).
     pub local_context_id: Option<ContextId>,
     /// Last poll timestamp (from `Time::elapsed_secs_f64()`).
-    pub last_poll: f64,
+    pub last_poll: Option<f64>,
     /// Whether we've received at least one successful poll.
     pub loaded: bool,
     /// Transient notification for incoming drift (auto-dismisses).
@@ -40,6 +40,13 @@ pub struct DriftState {
 }
 
 impl DriftState {
+
+    fn poll_due(&self, elapsed: f64) -> bool {
+        match self.last_poll {
+            Some(last) => elapsed - last >= DRIFT_POLL_INTERVAL,
+            None => self.local_context_id.is_some() || elapsed >= DRIFT_POLL_INTERVAL,
+        }
+    }
 
     /// Count of staged drifts.
     pub fn staged_count(&self) -> usize {
@@ -99,12 +106,12 @@ fn poll_drift_state(
     let elapsed = time.elapsed_secs_f64();
 
     // Throttle: only poll every DRIFT_POLL_INTERVAL seconds
-    if elapsed - drift_state.last_poll < DRIFT_POLL_INTERVAL {
+    if !drift_state.poll_due(elapsed) {
         return;
     }
 
     // Set last_poll immediately to prevent stacking concurrent requests
-    drift_state.last_poll = elapsed;
+    drift_state.last_poll = Some(elapsed);
 
     // Spawn async task to fetch both context list and drift queue
     let handle = actor.handle.clone();
@@ -159,6 +166,10 @@ fn update_drift_state(
             }
             RpcResultMessage::ContextJoined { membership, .. } => {
                 drift_state.local_context_id = Some(membership.context_id);
+                // A direct attach hydrates the document without listing contexts.
+                if !drift_state.contexts.iter().any(|ctx| ctx.id == membership.context_id) {
+                    drift_state.last_poll = None;
+                }
                 log::info!("DriftState: joined context = {}", membership.context_id);
             }
             _ => {}
@@ -199,5 +210,27 @@ fn dismiss_stale_notifications(mut drift_state: ResMut<DriftState>, time: Res<Ti
         && time.elapsed_secs_f64() - notif.created_at > NOTIFICATION_DURATION
     {
         drift_state.notification = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_route_cold_join_needs_an_immediate_context_listing() {
+        let context_id = ContextId::new();
+        let mut app = App::new();
+        app.init_resource::<DriftState>().add_message::<RpcResultMessage>()
+            .add_systems(Update, update_drift_state);
+        app.world_mut().write_message(RpcResultMessage::ContextJoined {
+            membership: kaijutsu_client::ContextMembership {
+                context_id, kernel_id: kaijutsu_types::KernelId::new(), nick: "player".into(), instance: "test".into(),
+            },
+        });
+        app.update();
+        let state = app.world().resource::<DriftState>();
+        assert_eq!(state.local_context_id, Some(context_id));
+        assert!(state.poll_due(0.1));
     }
 }

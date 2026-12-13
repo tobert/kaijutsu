@@ -1176,7 +1176,8 @@ fn fullscreen_detail_lines(
     };
     let label = if info.label.is_empty() { info.id.short() } else { info.label.clone() };
     let performer = info.performer.as_deref().unwrap_or(crate::app::NO_PERFORMER);
-    let model_name = if info.model.is_empty() { "-" } else { info.model.as_str() };
+    let model_name = kaijutsu_present::context::model_route(&info.provider, &info.model, info.hud.model_effort.as_deref())
+        .unwrap_or_else(|| "-".into());
     let tokens = info
         .context_used_tokens
         .map(|used| {

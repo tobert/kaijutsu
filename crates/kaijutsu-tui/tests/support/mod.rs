@@ -82,8 +82,13 @@ pub struct EphemeralServer {
 impl EphemeralServer {
     /// Start the server and block until it has actually bound a port.
     pub fn start() -> Self {
+        Self::start_with_kernel_handle().0
+    }
+
+    pub fn start_with_kernel_handle() -> (Self, tokio::sync::oneshot::Receiver<kaijutsu_server::SharedKernel>) {
         raise_open_file_limit();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (kernel_tx, kernel_rx) = tokio::sync::oneshot::channel();
         let cancel = Arc::new(tokio::sync::Notify::new());
         let cancel_task = cancel.clone();
 
@@ -103,7 +108,7 @@ impl EphemeralServer {
                 ready_tx.send((bound, config.root_key(), tokio::runtime::Handle::current())).expect("report bound addr + key");
                 let server = kaijutsu_server::SshServer::new(config);
                 tokio::select! {
-                    res = server.run_on_listener(listener) => {
+                    res = server.run_on_listener_with_kernel_sink(listener, kernel_tx) => {
                         if let Err(e) = res {
                             eprintln!("ephemeral kaijutsu-server exited: {e}");
                         }
@@ -116,7 +121,7 @@ impl EphemeralServer {
         let (addr, root_key, runtime) = ready_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("ephemeral server bound a port");
-        Self { addr, root_key, cancel, runtime, join: Some(join) }
+        (Self { addr, root_key, cancel, runtime, join: Some(join) }, kernel_rx)
     }
 
     /// Hold this isolated server's single-thread runtime until the guard drops.

@@ -336,6 +336,7 @@ pub async fn build_context_huds(
         for &id in listed {
             let mut hud = ContextHud::default();
             if let Some(crate::ContextModelLookup::Model(m)) = bound_by_ctx.get(&id) {
+                hud.model_effort = m.tunables.effort.clone();
                 hud.is_council_backend = council_backends.contains(&m.backend);
                 hud.decide_program = m.tunables.decide.as_deref().and_then(short_decide_program);
             }
@@ -368,6 +369,7 @@ pub async fn build_context_huds(
         }
     }
     for (&id, hud) in &mut out {
+        hud.turn_in_flight = kernel.turn_in_flight(id);
         kernel.hud().fill_hud(id, hud);
     }
     Ok(out)

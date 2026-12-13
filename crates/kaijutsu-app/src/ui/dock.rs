@@ -614,7 +614,7 @@ pub fn render_north_dock(
 
 /// Render the South dock scene.
 ///
-/// Layout: `[mode] [model] ... [activity] [block_activity] ... [contexts] ... [context_usage] [hints]`
+/// Layout: `[mode] [activity] [model] [contexts] [presence] [context_usage] [hints]`
 pub fn render_south_dock(
     dock_state: Res<DockState>,
     theme: Res<Theme>,
@@ -652,7 +652,7 @@ pub fn render_south_dock(
     let pad_v = 4.0_f64;
     let gap = 12.0_f64;
 
-    // === Left group: mode + model ===
+    // === Left group: mode ===
     let mut x = pad_h;
 
     let mode_brush = bevy_color_to_brush(dock_state.mode.color);
@@ -669,77 +669,25 @@ pub fn render_south_dock(
     );
     x += mode_w + gap;
 
-    // Context-bound widgets (model badge, activity counts, background jobs,
-    // context badges, context usage) all skip rendering while the HUD is
-    // detached (`DockState::detached`) — the footer carries only the mode
-    // slot and hints on the fleet/world screens.
-    if !dock_state.detached && !dock_state.model_badge.text.is_empty() {
-        let model_brush = bevy_color_to_brush(dock_state.model_badge.color);
-        let model_w = collect_dock_text_glyphs(
-            &mut glyphs,
-            &dock_state.model_badge.text,
-            x,
-            pad_v,
-            dock_state.model_badge.font_size,
-            font,
-            &model_brush,
-            atlas,
-            &mut font_data_map,
-        );
-        x += model_w + gap;
-    }
-
-    // === Right group: context_usage + hints (right-aligned) ===
+    // Reserve ledger hints first. Context badges and their click targets must
+    // stop together before reaching the right group.
     let hints_brush = bevy_color_to_brush(theme.fg_dim);
     let hints_w = measure_text(&dock_state.hints.text, dock_state.hints.font_size, font);
-    let hints_x = (width - pad_h - hints_w).max(x + gap);
-
-    // context_usage sits immediately left of hints, in the same right-aligned group.
+    let hints_x = (width - pad_h - hints_w).max(x);
     let mut right_x = hints_x;
-    if !dock_state.detached {
-        let usage_brush = bevy_color_to_brush(dock_state.context_usage.color);
-        let usage_w = measure_text(
-            &dock_state.context_usage.text,
-            dock_state.context_usage.font_size,
-            font,
-        );
-        let usage_x = (hints_x - gap - usage_w).max(x + gap);
-
+    for item in [
+        (!dock_state.detached).then_some(&dock_state.context_usage),
+        Some(&dock_state.presence),
+    ].into_iter().flatten().filter(|item| !item.text.is_empty()) {
+        let start = right_x - gap - measure_text(&item.text, item.font_size, font);
+        if start < x {
+            continue;
+        }
         collect_dock_text_glyphs(
-            &mut glyphs,
-            &dock_state.context_usage.text,
-            usage_x,
-            pad_v,
-            dock_state.context_usage.font_size,
-            font,
-            &usage_brush,
-            atlas,
-            &mut font_data_map,
+            &mut glyphs, &item.text, start, pad_v, item.font_size, font,
+            &bevy_color_to_brush(item.color), atlas, &mut font_data_map,
         );
-        right_x = usage_x;
-    }
-
-    // Presence rides in the same right-aligned group but survives
-    // `detached`: who is around is a fleet fact, not this context's.
-    if !dock_state.presence.text.is_empty() {
-        let presence_brush = bevy_color_to_brush(dock_state.presence.color);
-        let presence_w = measure_text(
-            &dock_state.presence.text,
-            dock_state.presence.font_size,
-            font,
-        );
-        let presence_x = (right_x - gap - presence_w).max(x + gap);
-        collect_dock_text_glyphs(
-            &mut glyphs,
-            &dock_state.presence.text,
-            presence_x,
-            pad_v,
-            dock_state.presence.font_size,
-            font,
-            &presence_brush,
-            atlas,
-            &mut font_data_map,
-        );
+        right_x = start;
     }
 
     collect_dock_text_glyphs(
@@ -754,113 +702,46 @@ pub fn render_south_dock(
         &mut font_data_map,
     );
 
-    // === Middle area: activity + block_activity + contexts ===
-    // Activity items go left-to-right from current x
-    if !dock_state.detached && !dock_state.agent_activity.text.is_empty() {
-        let brush = bevy_color_to_brush(dock_state.agent_activity.color);
-        let w = collect_dock_text_glyphs(
-            &mut glyphs,
-            &dock_state.agent_activity.text,
-            x,
-            pad_v,
-            dock_state.agent_activity.font_size,
-            font,
-            &brush,
-            atlas,
-            &mut font_data_map,
-        );
-        x += w + gap;
-    }
-
-    if !dock_state.detached && !dock_state.block_activity.text.is_empty() {
-        let brush = bevy_color_to_brush(dock_state.block_activity.color);
-        let w = collect_dock_text_glyphs(
-            &mut glyphs,
-            &dock_state.block_activity.text,
-            x,
-            pad_v,
-            dock_state.block_activity.font_size,
-            font,
-            &brush,
-            atlas,
-            &mut font_data_map,
-        );
-        x += w + gap;
-    }
-
-    if !dock_state.detached && !dock_state.background_jobs.text.is_empty() {
-        let brush = bevy_color_to_brush(dock_state.background_jobs.color);
-        let w = collect_dock_text_glyphs(
-            &mut glyphs,
-            &dock_state.background_jobs.text,
-            x,
-            pad_v,
-            dock_state.background_jobs.font_size,
-            font,
-            &brush,
-            atlas,
-            &mut font_data_map,
-        );
-        x += w + gap;
-    }
-
-    // Context badges — between activity and hints
-    let ctx = &dock_state.contexts;
-    if dock_state.detached {
-        // No badges while detached — and `south_regions` stays cleared, so
-        // even if the click handler's Conversation gate ever loosened,
-        // there'd be nothing stale to hit.
-    } else if let Some((ref source, ref preview)) = ctx.notification {
-        // Notification mode: single text
-        let notif_text = format!("\u{2190} @{}: \"{}\"", source, preview);
-        let brush = bevy_color_to_brush(theme.accent);
-        let w = collect_dock_text_glyphs(
-            &mut glyphs, &notif_text, x, pad_v, 11.0, font, &brush, atlas, &mut font_data_map,
-        );
-        let _ = w; // advance x not needed — notification is a single item
-    } else if !ctx.badges.is_empty() {
-        let badge_gap = 8.0_f64;
-        for badge in &ctx.badges {
-            let label = if badge.is_active {
-                format!("[{}]", badge.label)
-            } else {
-                badge.label.clone()
-            };
-            let color = if badge.is_active {
-                theme.accent
-            } else {
-                theme.fg_dim
-            };
-            let brush = bevy_color_to_brush(color);
-
-            let x_start = x as f32;
+    if !dock_state.detached {
+        let mut draw = |text: &str, start: f64, size: f32, color: Color| {
+            if text.is_empty() || start + gap + measure_text(text, size, font) > right_x {
+                return None;
+            }
             let w = collect_dock_text_glyphs(
-                &mut glyphs, &label, x, pad_v, 11.0, font, &brush, atlas, &mut font_data_map,
+                &mut glyphs, text, start, pad_v, size, font,
+                &bevy_color_to_brush(color), atlas, &mut font_data_map,
             );
-            let x_end = (x + w) as f32;
-            hit_regions
-                .south_regions
-                .push((x_start, x_end, badge.context_id));
-            x += w + badge_gap;
+            Some(start + w)
+        };
+        for item in [&dock_state.agent_activity, &dock_state.block_activity, &dock_state.background_jobs, &dock_state.model_badge] {
+            if let Some(end) = draw(&item.text, x, item.font_size, item.color) {
+                x = end + gap;
+            }
         }
 
-        if ctx.overflow_count > 0 {
-            let overflow_text = format!("+{}", ctx.overflow_count);
-            let brush = bevy_color_to_brush(theme.fg_dim);
-            let w = collect_dock_text_glyphs(
-                &mut glyphs, &overflow_text, x, pad_v, 11.0, font, &brush, atlas,
-                &mut font_data_map,
-            );
-            x += w + badge_gap;
-        }
-
-        if ctx.staged_count > 0 {
-            let staged_text = format!("\u{00b7}{} staged", ctx.staged_count);
-            let brush = bevy_color_to_brush(theme.fg_dim);
-            collect_dock_text_glyphs(
-                &mut glyphs, &staged_text, x, pad_v, 11.0, font, &brush, atlas,
-                &mut font_data_map,
-            );
+        let ctx = &dock_state.contexts;
+        if let Some((source, preview)) = &ctx.notification {
+            let notice = format!("← @{source}: \"{preview}\"");
+            draw(&notice, x, 11.0, theme.accent);
+        } else {
+            let badge_gap = 8.0_f64;
+            for badge in &ctx.badges {
+                let (label, color) = if badge.is_active {
+                    (format!("[{}]", badge.label), theme.accent)
+                } else {
+                    (badge.label.clone(), theme.fg_dim)
+                };
+                let Some(end) = draw(&label, x, 11.0, color) else { break };
+                hit_regions.south_regions.push((x as f32, end as f32, badge.context_id));
+                x = end + badge_gap;
+            }
+            let overflow = ctx.overflow_count + ctx.badges.len() - hit_regions.south_regions.len();
+            if overflow > 0 && let Some(end) = draw(&format!("+{overflow}"), x, 11.0, theme.fg_dim) {
+                x = end + badge_gap;
+            }
+            if ctx.staged_count > 0 {
+                draw(&format!("·{} staged", ctx.staged_count), x, 11.0, theme.fg_dim);
+            }
         }
     }
 
@@ -1087,7 +968,11 @@ pub fn update_connection(
             .as_ref()
             .map(|i| format!("\u{2713} @{}", i.username))
             .unwrap_or_else(|| "\u{2713} Connected".to_string());
-        (status, theme.success)
+        let text = match conn_state.kernel_id {
+            Some(id) => format!("{status} · {}", kaijutsu_present::context::kernel_label(id)),
+            None => status,
+        };
+        (text, theme.success)
     } else if let Some(label) = conn_state
         .last_error
         .as_deref()
@@ -1334,6 +1219,91 @@ mod tests {
             .connection
             .text
             .contains("AGENT CONTROL"));
+    }
+
+    #[test]
+    fn active_route_never_leaves_context_hit_targets_under_ledger_hints() {
+        use bevy::prelude::*;
+        let mut fonts = Assets::<super::VelloFont>::default();
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/NotoMono-Regular.ttf")).unwrap();
+        let mono = fonts.add(crate::text::shaping::load_into_font_context(bytes));
+        let mut dock = super::DockState::default();
+        dock.model_badge.text = "gateway/org/model-1 (medium)".into();
+        dock.agent_activity.text = "turn active".into();
+        dock.hints.text = "!2 │ open ledger".into();
+        dock.contexts.badges.push(super::ContextBadgeData {
+            context_id: kaijutsu_types::ContextId::new(), label: "project-lead".into(), is_active: true,
+        });
+        let mut app = App::new();
+        let mut images = Assets::<Image>::default();
+        app.insert_resource(super::MsdfAtlas::new(&mut images, 64, 64))
+            .insert_resource(super::ShapingFonts { mono, ..default() }).insert_resource(fonts)
+            .insert_resource(dock).init_resource::<super::DockHitRegions>()
+            .init_resource::<Theme>().init_resource::<super::FontDataMap>()
+            .add_systems(Update, super::render_south_dock);
+        let bar = app.world_mut().spawn((
+            super::SouthDock, super::UiRttTexture::default(), super::MsdfBlockGlyphs::default(),
+            ComputedNode { size: Vec2::new(2000.0, 80.0), inverse_scale_factor: 0.5, ..default() },
+        )).id();
+        app.update();
+        assert_eq!(app.world().resource::<super::DockHitRegions>().south_regions.len(), 1);
+        app.world_mut().get_mut::<ComputedNode>(bar).unwrap().size.x = 520.0;
+        app.update();
+        assert!(app.world().resource::<super::DockHitRegions>().south_regions.is_empty());
+    }
+
+    #[test]
+    fn active_route_context_badges_clip_by_columns_without_splitting_a_character() {
+        use bevy::prelude::*;
+        let id = kaijutsu_types::ContextId::new();
+        let mut docs = crate::cell::DocumentCache::default();
+        docs.install(id, ContextMirror::new(id), None, || "a会術会術会術".into());
+        docs.set_active(id);
+        let mut app = App::new();
+        app.insert_resource(docs).init_resource::<super::DriftState>()
+            .init_resource::<Theme>().init_resource::<super::DockState>()
+            .add_systems(Update, super::update_contexts);
+        app.update();
+        let badges = &app.world().resource::<super::DockState>().contexts.badges;
+        assert_eq!(badges[0].label, "a会術会術会…");
+    }
+
+    #[test]
+    fn active_route_dock_shows_the_bound_kernel_and_exact_model() {
+        use bevy::prelude::*;
+        use crate::connection::{RpcConnectionState, drift::DriftState};
+        let id = kaijutsu_types::ContextId::new();
+        let mut context = crate::view::time_well::scene::tests::minimal_ctx(id);
+        context.provider = "gateway".into();
+        context.model = "org/model-1".into();
+        context.hud.model_effort = Some("medium".into());
+        context.hud.turn_in_flight = true;
+        let mut docs = crate::cell::DocumentCache::default();
+        docs.install(id, ContextMirror::new(id), None, || "test".into());
+        docs.set_active(id);
+        let mut connection = RpcConnectionState::default();
+        let kernel = kaijutsu_types::KernelId::new();
+        connection.kernel_id = Some(kernel);
+        connection.connected = true;
+        let mut app = App::new();
+        app.insert_resource(docs).insert_resource(connection)
+            .insert_resource(DriftState { contexts: vec![context], ..Default::default() })
+            .insert_resource(crate::agent_control::AgentControl::new(false))
+            .init_resource::<Theme>().init_resource::<super::DockState>()
+            .add_systems(Update, (super::update_connection, super::update_model_badge));
+        app.update();
+        let dock = app.world().resource::<super::DockState>();
+        assert_eq!(dock.model_badge.text, "gateway/org/model-1 (medium)");
+        assert!(dock.connection.text.contains(&format!("kernel {}", kernel.short())));
+        assert_eq!(dock.agent_activity.text, "turn active");
+        app.world_mut().resource_mut::<RpcConnectionState>().connected = false;
+        app.update();
+        assert!(app.world().resource::<super::DockState>().agent_activity.text.is_empty());
+        app.world_mut().resource_mut::<DriftState>().contexts.clear();
+        app.update();
+        let dock = app.world().resource::<super::DockState>();
+        assert!(!dock.connection.text.contains(&kernel.short()));
+        assert_eq!(dock.model_badge.text, "—");
     }
 
     /// The hints line carries the waiting-ask count on every screen: a
@@ -2144,14 +2114,9 @@ pub fn update_contexts(
                     .map(|c| c.context_name.clone())
                     .unwrap_or_else(|| "?".to_string());
                 let is_active = active_id == Some(*doc_id);
-                let short = if ctx_name.len() > 12 {
-                    ctx_name[..12].to_string()
-                } else {
-                    ctx_name.clone()
-                };
                 ContextBadgeData {
                     context_id: *doc_id,
-                    label: short,
+                    label: clip_to_width(&ctx_name, 12),
                     is_active,
                 }
             })
@@ -2440,37 +2405,35 @@ pub fn update_event_pulse(
     }
 }
 
-/// Update model badge — shows active context's model name.
+/// The active context's model slot. Keep namespace and version spelling intact.
 pub fn update_model_badge(
     drift_state: Res<DriftState>,
     doc_cache: Res<crate::cell::DocumentCache>,
+    connection: Res<RpcConnectionState>,
     theme: Res<Theme>,
     mut dock: ResMut<DockState>,
 ) {
-    if !drift_state.is_changed() && !doc_cache.is_changed() {
+    if !drift_state.is_changed() && !doc_cache.is_changed() && !connection.is_changed() {
         return;
     }
 
-    let model_text = if let Some(active_id) = doc_cache.active_id() {
-        drift_state
-            .contexts
-            .iter()
-            .find(|ctx| ctx.id == active_id)
-            .map(|ctx| {
-                if ctx.model.is_empty() {
-                    "\u{2014}".to_string()
-                } else {
-                    shorten_model_name(&ctx.model)
-                }
-            })
-            .unwrap_or_else(|| "\u{2014}".to_string())
-    } else {
-        "\u{2014}".to_string()
-    };
+    let active = doc_cache.active_id().and_then(|id| drift_state.contexts.iter().find(|ctx| ctx.id == id));
+    let model_text = active.and_then(|ctx| kaijutsu_present::context::model_route(
+        &ctx.provider, &ctx.model, ctx.hud.model_effort.as_deref(),
+    )).unwrap_or_else(|| "—".into());
 
     if dock.model_badge.text != model_text {
         dock.model_badge.text = model_text;
         dock.model_badge.color = theme.fg_dim;
+    }
+    let activity = if connection.connected && active.is_some_and(|ctx| ctx.hud.turn_in_flight) {
+        "turn active"
+    } else {
+        ""
+    };
+    if dock.agent_activity.text != activity {
+        dock.agent_activity.text = activity.into();
+        dock.agent_activity.color = theme.accent;
     }
 }
 
@@ -2496,18 +2459,6 @@ pub fn update_performer_badge(
     if dock.performer.name != want.name || dock.performer.mark != want.mark {
         dock.performer = want;
     }
-}
-
-/// Shorten a model name for display (e.g. "claude-opus-4-6" -> "opus-4.6").
-fn shorten_model_name(model: &str) -> String {
-    let m = model.strip_prefix("claude-").unwrap_or(model);
-    if let Some(pos) = m.rfind('-')
-        && pos > 0
-        && m[pos + 1..].chars().all(|c| c.is_ascii_digit())
-    {
-        return format!("{}.{}", &m[..pos], &m[pos + 1..]);
-    }
-    m.to_string()
 }
 
 pub fn update_context_usage_badge(
@@ -2548,7 +2499,7 @@ fn format_context_usage(used_tokens: Option<u64>, window: Option<u64>) -> String
 /// Abbreviate a token count for the dock's tight horizontal budget:
 /// `999` -> `"999"`, `234_000` -> `"234k"`, `1_000_000` -> `"1M"`.
 /// Not locale-aware, not exact for display — a legible-at-a-glance
-/// approximation, same spirit as `shorten_model_name`.
+/// approximation.
 fn format_token_count(n: u64) -> String {
     const K: f64 = 1_000.0;
     const M: f64 = 1_000_000.0;

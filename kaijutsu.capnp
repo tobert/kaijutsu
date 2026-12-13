@@ -1421,6 +1421,8 @@ struct ContextHandleInfo {
   councilTps @56 :Float32 = -1.0;
   councilTtftMs @57 :UInt32;
   councilEntropy @58 :Text;
+  modelEffort @59 :Text;  # Effort configured on the context's model slot. Empty when unset.
+  turnInFlight @60 :Bool;  # An accepted turn is queued or running.
 }
 
 struct PresetInfo {

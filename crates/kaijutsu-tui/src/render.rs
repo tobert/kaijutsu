@@ -640,8 +640,14 @@ pub fn band_frame(app: &mut App, width: u16, now_millis: u64, armed: bool) -> Ba
         Some(view) => crate::inflight::entries(view.mirror.blocks().iter(), now_millis, &crate::inflight::ask_index(&app.open_asks)),
         None => Vec::new(),
     };
-    let streaming = app.current.is_some_and(|id| app.turn_running(id));
-    let open_phase = if streaming {
+    let current_info = app.current_info();
+    let kernel = match app.connection.as_ref() {
+        Some(kaijutsu_client::ConnectionStatus::Connected { kernel_id, .. }) => Some(*kernel_id),
+        _ => None,
+    };
+    let started = app.current.is_some_and(|id| app.turn_running(id));
+    let listed = kernel.is_some() && current_info.is_some_and(|c| c.hud.turn_in_flight);
+    let open_phase = if started || listed {
         app.current_view().and_then(|view| {
             view.mirror.blocks().iter().rev().find_map(|b| {
                 if b.status != Status::Running {
@@ -657,9 +663,15 @@ pub fn band_frame(app: &mut App, width: u16, now_millis: u64, armed: bool) -> Ba
     } else {
         None
     };
-    let current_info = app.current.and_then(|id| app.info(id));
+    let streaming = started || open_phase.is_some();
+    let route = current_info.and_then(|c| kaijutsu_present::context::model_route(
+        &c.provider, &c.model, c.hud.model_effort.as_deref(),
+    ));
     let strip_hud = crate::inflight::StripHud {
         hud: current_info.map(|c| &c.hud),
+        kernel,
+        performer: current_info.and_then(|c| c.performer.as_deref()),
+        route: route.as_deref(),
         chat_model: app.model_for(current_info),
         open_phase,
         bg_running: current_info.map_or(0, |c| c.background_running_count),
@@ -1063,6 +1075,61 @@ mod tests {
 
     fn band_text(app: &mut App, width: u16) -> Vec<String> {
         text_of(&band_lines(app, width, 0, false))
+    }
+
+    #[test]
+    fn active_route_turn_completion_supersedes_the_attach_snapshot() {
+        let (mut app, id) = fixture();
+        app.connection = Some(kaijutsu_client::ConnectionStatus::Connected {
+            kernel_id: kaijutsu_types::KernelId::new(), context_id: Some(id), since_ms: 0,
+        });
+        app.contexts[0].hud.turn_in_flight = true;
+        assert!(band_text(&mut app, 100)[0].contains("turn active"));
+        assert!(app.mark_turn_ended(id), "an attach without a start still needs a redraw");
+        assert!(!band_text(&mut app, 100)[0].contains("turn active"));
+    }
+
+    #[test]
+    fn active_route_attach_uses_the_open_reasoning_block() {
+        let (mut app, id) = fixture();
+        app.connection = Some(kaijutsu_client::ConnectionStatus::Connected {
+            kernel_id: kaijutsu_types::KernelId::new(), context_id: Some(id), since_ms: 0,
+        });
+        app.contexts[0].hud.turn_in_flight = true;
+        snapshot(&mut app, id, vec![reasoning(id, 1, Status::Running, 1)]);
+        assert!(band_text(&mut app, 100)[0].contains("thinking"));
+        app.forget_turn_liveness();
+        assert!(!band_text(&mut app, 100)[0].contains("thinking"));
+    }
+
+    #[test]
+    fn active_route_strip_tracks_kernel_and_performer_without_displacing_a_call() {
+        let (mut app, id) = fixture();
+        let kernel = kaijutsu_types::KernelId::new();
+        app.connection = Some(kaijutsu_client::ConnectionStatus::Connected {
+            kernel_id: kernel, context_id: Some(id), since_ms: 0,
+        });
+        let info = &mut app.contexts[0];
+        info.provider = "gateway".into();
+        info.model = "org/model".into();
+        info.performer = Some("astra".into());
+        info.hud.model_effort = Some("medium".into());
+        let strip = &band_text(&mut app, 100)[0];
+        assert!(strip.contains(&format!("kernel {}", kernel.short())), "{strip}");
+        assert!(strip.contains("astra · gateway/org/model (medium)"), "{strip}");
+        assert!(band_text(&mut app, 14)[0].ends_with(" model ─"));
+        app.contexts[0].hud.turn_in_flight = true;
+        assert!(band_text(&mut app, 100)[0].contains("turn active"));
+        app.connection = None;
+        assert!(!band_text(&mut app, 100)[0].contains(&kernel.short()));
+        assert!(!band_text(&mut app, 100)[0].contains("turn active"));
+        snapshot(&mut app, id, vec![
+            BlockSnapshotBuilder::new(BlockId::new(id, PrincipalId::new(), 1), BlockKind::ToolCall)
+                .status(Status::Running).tool_name("shell").build(),
+        ]);
+        let narrow = &band_text(&mut app, 24)[0];
+        assert!(narrow.contains("shell"), "{narrow}");
+        assert_eq!(crate::width::display_width(narrow), 24);
     }
 
     /// Regression bound for warm frame cost over 5,000 blocks: the plan pass is
@@ -1573,7 +1640,7 @@ mod tests {
         let strip = &band[prompt - 1];
         let text: String = strip.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text.chars().count(), 40);
-        assert!(text.starts_with("───") && text.ends_with(" deepseek-v4 ─"), "got {text:?}");
+        assert!(text.starts_with("───") && text.ends_with(" coder · deepseek/deepseek-v4 ─"), "got {text:?}");
     }
 
     /// A tool call and its result render under a single pair header, with the

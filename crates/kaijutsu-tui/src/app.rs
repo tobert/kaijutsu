@@ -723,9 +723,11 @@ impl App {
         self.turns_running.insert(context_id)
     }
 
-    /// Mark `context_id`'s turn as ended. Returns whether the set changed.
+    /// A terminal event supersedes the listing even if attach missed the start.
     pub fn mark_turn_ended(&mut self, context_id: ContextId) -> bool {
-        self.turns_running.remove(&context_id)
+        let listed = self.contexts.iter_mut().find(|c| c.id == context_id)
+            .is_some_and(|c| std::mem::take(&mut c.hud.turn_in_flight));
+        self.turns_running.remove(&context_id) || listed
     }
 
     /// Forget every turn this client believed was running. The event stream
@@ -734,14 +736,15 @@ impl App {
     /// never clear and `:q` would refuse forever. Returns whether anything
     /// was forgotten.
     pub fn forget_turn_liveness(&mut self) -> bool {
-        let had = !self.turns_running.is_empty();
+        let mut had = !self.turns_running.is_empty();
+        for context in &mut self.contexts {
+            had |= std::mem::take(&mut context.hud.turn_in_flight);
+        }
         self.turns_running.clear();
         had
     }
 
-    /// Whether this client believes `context_id` has a turn running right
-    /// now — the ladder's own gate for whether a fresh `Ctrl+C` press starts
-    /// interrupting or just says there is nothing to interrupt.
+    /// Whether this client observed a start without a matching end.
     pub fn turn_running(&self, context_id: ContextId) -> bool {
         self.turns_running.contains(&context_id)
     }

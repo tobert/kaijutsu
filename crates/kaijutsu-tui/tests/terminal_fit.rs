@@ -1136,6 +1136,28 @@ fn colon_q_bang_exits_cleanly() {
 // k. `Ctrl+C` interrupts rather than quitting
 
 #[test]
+fn ctrl_c_can_interrupt_a_turn_without_a_start_event() {
+    let _serial = serial();
+    let (server, kernel) = EphemeralServer::start_with_kernel_handle();
+    let key_dir = tempfile::tempdir().unwrap();
+    let key = write_ephemeral_key(&server, key_dir.path());
+    let session = TuiSession::spawn(server.addr, &key, 24, 100);
+    wait_for_attach(&session);
+    let context = support::live_context_ids(&server, "probe")[0];
+    let kernel = kernel.blocking_recv().unwrap();
+    // No TurnStarted reaches the client, just as when joining mid-turn.
+    let lease = kernel.kernel.turns().begin(context);
+    assert!(session.wait_until(CONNECT, |screen| screen_contains_str(screen, "turn active")),
+        "{}", session.dump("after admission"));
+    session.send("\x03");
+    assert!(session.wait_until(Duration::from_secs(5), |screen| screen_contains_str(screen, "interrupting")),
+        "{}", session.dump("after Ctrl+C"));
+    drop(lease);
+    assert!(session.wait_until(CONNECT, |screen| !screen_contains_str(screen, "turn active")),
+        "{}", session.dump("after release"));
+}
+
+#[test]
 fn ctrl_c_alone_neither_interrupts_nor_quits() {
     let _serial = serial();
     let (_server, _key_dir, mut session) = spawn_session(24, 80);
