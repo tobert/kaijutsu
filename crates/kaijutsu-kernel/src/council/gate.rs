@@ -2109,6 +2109,8 @@ fn model_judge(kind: crate::llm::BackendKind) -> Option<super::guardian::JudgeKi
         | BackendKind::DeepSeek
         | BackendKind::Alibaba
         | BackendKind::OpenAi
+        | BackendKind::OpenAiChat
+        | BackendKind::OpenAiResponses
         | BackendKind::ChatGpt
         | BackendKind::Gemini => Some(JudgeKind::Guardian),
         #[cfg(any(test, feature = "test-mock"))]

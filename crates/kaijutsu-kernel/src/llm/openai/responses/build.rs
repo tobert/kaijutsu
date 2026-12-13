@@ -19,6 +19,25 @@ pub const REASONING_SIGNATURE_PREFIX: &str = "openai-responses:";
 /// Build a plan-contract `/v1/responses` body. `backend_label` names the
 /// backend in the warnings for knobs this route drops.
 pub fn build_request(opts: &BuildOpts, messages: &[Message], backend_label: &str) -> Value {
+    warn_dropped(opts, backend_label);
+    common_request(opts, messages)
+}
+
+/// A configurable Responses endpoint honors explicit output and sampling limits.
+pub(in crate::llm::openai) fn api_request(opts: &BuildOpts, messages: &[Message], backend_label: &str) -> crate::llm::LlmResult<Value> {
+    if opts.thinking_budget.is_some() {
+        return Err(crate::llm::LlmError::InvalidRequest(format!(
+            "backend '{backend_label}' cannot send a thinking budget on the Responses API"
+        )));
+    }
+    let mut body = common_request(opts, messages);
+    body["max_output_tokens"] = opts.required_max_tokens()?.into();
+    if let Some(value) = opts.temperature { body["temperature"] = value.into(); }
+    if let Some(value) = opts.top_p { body["top_p"] = value.into(); }
+    Ok(body)
+}
+
+fn common_request(opts: &BuildOpts, messages: &[Message]) -> Value {
     // Hosted content another dialect wrote arrives as ordinary tool calls
     // (docs/hosted-tools.md); nothing below sees a hosted block.
     let lowered = crate::llm::hosted::lower_foreign_hosted(opts, messages, crate::llm::RESPONSES_DIALECT);
@@ -45,7 +64,6 @@ pub fn build_request(opts: &BuildOpts, messages: &[Message], backend_label: &str
     if opts.replay_phase.as_deref() == Some("on") {
         tag_phases(&mut input, &plain);
     }
-    warn_dropped(opts, backend_label);
 
     let mut body = json!({
         "model": opts.model,

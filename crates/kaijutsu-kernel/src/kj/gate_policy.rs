@@ -3603,9 +3603,9 @@ uncovered = "allow"
             ("kj board resolve alice/notes/hi", &["kohai", "senpai", "banto", "coder", "root"], &[]),
             ("kj board reopen alice/notes/hi", &["kohai", "senpai", "banto", "coder", "root"], &[]),
             ("kj ping lane", &["kohai", "senpai", "banto", "coder", "root"], &[]),
-            ("kj context rotate", &["senpai", "banto"], &["kohai", "coder", "root"]),
+            ("kj context rotate", &["senpai", "astra", "banto"], &["kohai", "coder", "root"]),
             ("kj board archive alice/notes/hi", &["senpai", "banto", "root"], &["kohai", "coder"]),
-            ("kj board set alice/notes --policy locked", &["banto", "root"], &["senpai", "kohai", "coder"]),
+            ("kj board set alice/notes --policy locked", &["banto", "root"], &["senpai", "astra", "kohai", "coder"]),
             ("kj context archive lane", &["mcp"], &["senpai", "banto", "kohai", "coder", "root"]),
         ];
         for (source, may, may_not) in table {

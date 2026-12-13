@@ -204,6 +204,20 @@ allow = [
   "kj board unpin",
 ]
 
+[rc.astra]
+allow = [
+  "kj context create",
+  "kj context rotate",
+  "kj fork",
+  "kj drive",
+  "kj drift push",
+  "kj board create",
+  "kj board archive",
+  "kj board promote",
+  "kj board pin",
+  "kj board unpin",
+]
+
 [root]
 allow = [
   "kj board create",       # console / root manages boards directly

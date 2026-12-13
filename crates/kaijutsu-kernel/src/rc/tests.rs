@@ -113,7 +113,7 @@
 
     async fn shipped_instruction_scripts_preserve_order_and_rendered_prompt_body() {
         use crate::vfs::VfsOps;
-        for dir in ["banto", "toolie", "musician", "council", "senpai", "kohai", "companion"] {
+        for dir in ["astra", "banto", "toolie", "musician", "council", "senpai", "kohai", "companion"] {
             let d = std::sync::Arc::new(test_dispatcher_rc().await);
             d.set_self_arc();
             let prefix = format!("/config/rc/{dir}/create/");

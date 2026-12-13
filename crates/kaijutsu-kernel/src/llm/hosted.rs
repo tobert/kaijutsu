@@ -43,7 +43,7 @@ pub fn offers(kind: BackendKind) -> &'static [HostedOffer] {
             ];
             ANTHROPIC
         }
-        BackendKind::ChatGpt => &[HostedOffer {
+        BackendKind::ChatGpt | BackendKind::OpenAiResponses => &[HostedOffer {
             name: "web_search",
             wire_types: &["web_search"],
             max_uses: false,

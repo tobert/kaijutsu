@@ -141,19 +141,19 @@ pub(super) enum CharacterModelCommand {
         /// copies this when it is made or rotated
         #[arg(long = "preview-kib", value_parser = clap::value_parser!(u32).range(PREVIEW_KIB_RANGE))]
         preview_kib: Option<u32>,
-        /// Answer length the ChatGPT plan route asks for (`text.verbosity`).
+        /// Answer length the Responses API asks for (`text.verbosity`).
         /// Without it the request carries no length setting. Other backends
         /// ignore it. Setting the model without `--verbosity` clears it. A
         /// context copies this when it is made or rotated
         #[arg(long, value_parser = crate::kernel_db::VERBOSITIES)]
         verbosity: Option<String>,
-        /// Reasoning summary the ChatGPT plan route asks for. Without it the
+        /// Reasoning summary the Responses API asks for. Without it the
         /// route asks for `auto`; `none` asks for no summary. Other backends
         /// ignore it. Setting the model without `--reasoning-summary` clears
         /// it. A context copies this when it is made or rotated
         #[arg(long = "reasoning-summary", value_parser = crate::kernel_db::REASONING_SUMMARIES)]
         reasoning_summary: Option<String>,
-        /// Whether the ChatGPT plan route replays a `phase` on assistant
+        /// Whether the Responses API replays a `phase` on assistant
         /// messages: `commentary` before a tool call, `final_answer` on a
         /// finished turn's last message. Without it, or `off`, no `phase` is
         /// sent. Other backends ignore it. Setting the model without

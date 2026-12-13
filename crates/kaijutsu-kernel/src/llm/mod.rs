@@ -696,6 +696,8 @@ pub enum Provider {
     /// lemonade / llama.cpp server, Ollama, or OpenAI itself (see
     /// `llm/openai/`). Auth is optional; the provider name is config-driven.
     OpenAi(openai::Client),
+    OpenAiChat(openai::Client),
+    OpenAiResponses(openai::Client),
     /// OpenAI's Responses API on a signed-in ChatGPT plan (see
     /// `llm/chatgpt/`).
     ChatGpt(chatgpt::Client),
@@ -792,26 +794,24 @@ impl Provider {
                     .with_endpoint(endpoint()?);
                 Ok(Self::Alibaba(client))
             }
-            // Any OpenAI-compatible `/chat/completions` server. Auth is
-            // optional — a local server needs no key — so a missing key is
-            // not an error here. A missing `base_url` is: the row names no
-            // server, and the client's own default is api.openai.com.
-            BackendKind::OpenAi => {
-                let url = config.base_url.as_deref().filter(|url| !url.trim().is_empty()).ok_or_else(|| {
-                    LlmError::InvalidRequest(format!(
-                        "backend '{}' has kind 'openai', which requires --base-url \
-                         (which OpenAI-compatible server it is)",
-                        config.name
-                    ))
-                })?;
+            // The plan's OAuth grant stays on the separate ChatGpt client.
+            BackendKind::OpenAi | BackendKind::OpenAiChat | BackendKind::OpenAiResponses => {
+                config.validate().map_err(LlmError::InvalidRequest)?;
+                let url = config.base_url.as_deref().expect("validated OpenAI endpoint");
                 let mut client = openai::Client::new(config.name.clone())
                     .with_request_timeout(resolve_request_timeout(config))
                     .with_endpoint(endpoint()?)
-                    .with_base_url(url);
+                    .with_base_url(url.trim_end_matches('/'));
                 if let Some(key) = config.resolve_api_key() {
                     client = client.with_api_key(key);
+                } else if config.kind != BackendKind::OpenAi && !config.key_optional {
+                    return Err(LlmError::AuthError(format!("no API key for backend '{}'", config.name)));
                 }
-                Ok(Self::OpenAi(client))
+                Ok(match config.kind {
+                    BackendKind::OpenAiChat => Self::OpenAiChat(client.with_dialect(openai::build::Dialect::HostedOpenAi)),
+                    BackendKind::OpenAiResponses => Self::OpenAiResponses(client),
+                    _ => Self::OpenAi(client),
+                })
             }
             // Signed in, not keyed: a backend that is not signed in still
             // builds, and its first request names `kj backend login`.
@@ -884,7 +884,7 @@ impl Provider {
             Self::Claude(_) => "anthropic",
             Self::DeepSeek(_) => "deepseek",
             Self::Alibaba(c) => c.provider_name(),
-            Self::OpenAi(c) => c.provider_name(),
+            Self::OpenAi(c) | Self::OpenAiChat(c) | Self::OpenAiResponses(c) => c.provider_name(),
             Self::ChatGpt(c) => c.provider_name(),
             Self::Council(c) => c.provider_name(),
             Self::Gemini(c) => c.provider_name(),
@@ -901,7 +901,7 @@ impl Provider {
             Self::Claude(c) => c.endpoint(),
             Self::DeepSeek(c) => c.endpoint(),
             Self::Alibaba(c) => c.endpoint(),
-            Self::OpenAi(c) => c.endpoint(),
+            Self::OpenAi(c) | Self::OpenAiChat(c) | Self::OpenAiResponses(c) => c.endpoint(),
             Self::ChatGpt(c) => c.endpoint(),
             Self::Council(c) => c.endpoint(),
             Self::Gemini(c) => c.endpoint(),
@@ -1004,8 +1004,8 @@ impl Provider {
             Self::Claude(client) => client.one_shot_opts(opts),
             Self::DeepSeek(client) => client.one_shot_opts(opts),
             Self::Alibaba(client) => client.one_shot_opts(opts),
-            Self::OpenAi(client) => client.one_shot_opts(opts),
-            Self::ChatGpt(_) | Self::Decisions(_) => opts,
+            Self::OpenAi(client) | Self::OpenAiChat(client) => client.one_shot_opts(opts),
+            Self::ChatGpt(_) | Self::OpenAiResponses(_) | Self::Decisions(_) => opts,
             Self::Council(client) => client.one_shot_opts(opts),
             Self::Gemini(client) => client.one_shot_opts(opts),
             #[cfg(any(test, feature = "test-mock"))]
@@ -1039,7 +1039,7 @@ impl Provider {
                 opts.controls.len()
             )));
         }
-        if !opts.hosted.is_empty() && !matches!(self, Self::Claude(c) if c.dialect() == claude::Dialect::Anthropic) && !matches!(self, Self::ChatGpt(_) | Self::Gemini(_)) {
+        if !opts.hosted.is_empty() && !matches!(self, Self::Claude(c) if c.dialect() == claude::Dialect::Anthropic) && !matches!(self, Self::ChatGpt(_) | Self::OpenAiResponses(_) | Self::Gemini(_)) {
             let names: Vec<&str> = opts.hosted.iter().map(|tool| tool.name.as_str()).collect();
             return Err(LlmError::InvalidRequest(format!(
                 "provider '{}' runs no hosted tools, and this request offers {}; \
@@ -1072,10 +1072,11 @@ impl Provider {
                 let stream = client.stream(opts, messages).await?;
                 Ok(ProviderStream::OpenAi(stream))
             }
-            Self::OpenAi(client) => {
+            Self::OpenAi(client) | Self::OpenAiChat(client) => {
                 let stream = client.stream(opts, messages).await?;
                 Ok(ProviderStream::OpenAi(stream))
             }
+            Self::OpenAiResponses(client) => Ok(ProviderStream::Responses(client.stream_api_responses(opts, messages).await?)),
             Self::ChatGpt(client) => Ok(ProviderStream::Responses(client.stream(opts, messages).await?)),
             Self::Council(client) => Ok(ProviderStream::Council(client.stream(opts, messages).await?)),
             Self::Gemini(client) => Ok(ProviderStream::Gemini(client.stream(opts, messages).await?)),
@@ -1179,6 +1180,8 @@ impl Provider {
             Self::DeepSeek(_) => BackendKind::DeepSeek,
             Self::Alibaba(_) => BackendKind::Alibaba,
             Self::OpenAi(_) => BackendKind::OpenAi,
+            Self::OpenAiChat(_) => BackendKind::OpenAiChat,
+            Self::OpenAiResponses(_) => BackendKind::OpenAiResponses,
             Self::ChatGpt(_) => BackendKind::ChatGpt,
             Self::Council(_) => BackendKind::Council,
             Self::Gemini(_) => BackendKind::Gemini,
@@ -1194,7 +1197,7 @@ impl Provider {
             Self::Claude(c) => c.available_models(),
             Self::DeepSeek(c) => c.available_models(),
             Self::Alibaba(c) => c.available_models(),
-            Self::OpenAi(c) => c.available_models(),
+            Self::OpenAi(c) | Self::OpenAiChat(c) | Self::OpenAiResponses(c) => c.available_models(),
             Self::Gemini(c) => c.available_models(),
             Self::Decisions(c) => c.wire().models(),
             Self::ChatGpt(_) | Self::Council(_) => Vec::new(),

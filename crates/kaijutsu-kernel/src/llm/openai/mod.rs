@@ -188,6 +188,9 @@ impl Client {
     /// Start a streaming completion. POSTs `stream: true` and wraps the
     /// `text/event-stream` response in a [`Stream`].
     pub async fn stream(&self, opts: BuildOpts, messages: Vec<Message>) -> LlmResult<Stream> {
+        if self.wire_dialect() == Dialect::HostedOpenAi {
+            Self::check_effort(&opts)?;
+        }
         let body = build::build_request(&opts, &messages, true, self.wire_dialect(), &self.provider_name)?;
         let slot = crate::llm::endpoint::take_for_request(self.endpoint.as_ref(), self.slot_wait()).await?;
         let mut request = self
@@ -214,6 +217,22 @@ impl Client {
         Ok(Stream::from_response(response, slot))
     }
 
+    fn check_effort(opts: &BuildOpts) -> LlmResult<()> {
+        if let Some(mode @ ("persistent" | "ultra")) = opts.effort.as_deref() {
+            return Err(LlmError::InvalidRequest(format!(
+                "'{mode}' is a Codex execution mode, not an OpenAI reasoning effort"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn stream_api_responses(&self, opts: BuildOpts, messages: Vec<Message>) -> LlmResult<responses::Stream> {
+        let model = opts.model.clone();
+        self.open_responses(opts, messages, None, None).await
+            .map(|stream| stream.observed_as(self.provider_name(), &model))
+            .map_err(responses::OpenError::into_llm)
+    }
+
     /// Start a streaming `/v1/responses` request under the ChatGPT plan
     /// contract, authorized by `bearer` rather than this client's key.
     ///
@@ -228,8 +247,20 @@ impl Client {
         bearer: &str,
         websockets: Option<&Arc<responses::ws::Pool>>,
     ) -> Result<responses::Stream, responses::OpenError> {
+        self.open_responses(opts, messages, Some(bearer), websockets).await
+    }
+
+    async fn open_responses(
+        &self, opts: BuildOpts, messages: Vec<Message>, plan_token: Option<&str>, websockets: Option<&Arc<responses::ws::Pool>>,
+    ) -> Result<responses::Stream, responses::OpenError> {
         use responses::OpenError;
-        let body = responses::build::build_request(&opts, &messages, &self.provider_name);
+        Self::check_effort(&opts).map_err(OpenError::Other)?;
+        let body = if plan_token.is_some() {
+            responses::build::build_request(&opts, &messages, &self.provider_name)
+        } else {
+            responses::build::api_request(&opts, &messages, &self.provider_name).map_err(OpenError::Other)?
+        };
+        let bearer = plan_token.or(self.api_key.as_deref()).unwrap_or_default();
         let slot = crate::llm::endpoint::take_for_request(self.endpoint.as_ref(), self.slot_wait())
             .await
             .map_err(OpenError::Other)?;
@@ -252,10 +283,13 @@ impl Client {
         let mut request = self
             .http
             .post(format!("{}/responses", self.base_url))
-            .bearer_auth(bearer)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .json(&body);
+        request = match plan_token {
+            Some(token) => request.bearer_auth(token),
+            None => self.auth(request),
+        };
         for (name, value) in &self.headers {
             request = request.header(*name, *value);
         }
@@ -293,6 +327,10 @@ impl Client {
             .text()
             .await
             .unwrap_or_else(|e| format!("(failed to read body: {e})"));
+        let body = match self.api_key.as_deref() {
+            Some(key) => responses::redact(&body, key),
+            None => body,
+        };
         Err(error_from_body(status, body))
     }
 }
@@ -703,6 +741,113 @@ mod tests {
         assert_eq!(seen[2].header("x-session-id"), Some(context.to_string().as_str()));
         assert_eq!(seen[2].header("x-kaijutsu-context"), Some(context.to_string().as_str()));
         assert_eq!(seen[2].header("x-kaijutsu-turn"), None);
+    }
+
+    #[tokio::test]
+    async fn astra_gateway_uses_the_selected_api_without_plan_credentials() {
+        use crate::llm::{BackendConfig, BackendKind, Provider, endpoint::Endpoints, test_credentials};
+        use kaijutsu_council::test_server::{serve, sse};
+        let completed = "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
+        for (kind, path, response) in [
+            ("openai-responses", "/v1/responses", completed),
+            ("openai-chat", "/v1/chat/completions", SIMPLE),
+        ] {
+            let (base, seen) = serve(vec![sse(response)]).await;
+            let config = BackendConfig::new("gateway", BackendKind::parse(kind).unwrap())
+                .with_base_url(format!("{base}/v1")).with_key_optional(true);
+            config.validate().unwrap();
+            let provider = Provider::from_backend(&config, &Endpoints::default(), &test_credentials()).unwrap();
+            assert_eq!(provider.kind().as_str(), kind);
+            let opts = BuildOpts::new("gpt-6.3-astra", 1024).with_effort("medium")
+                .with_reasoning_summary("none").with_verbosity("medium");
+            let mut stream = provider.stream(opts, vec![Message::user("hello")]).await.unwrap();
+            loop {
+                match stream.next_event().await {
+                    Some(StreamEvent::Done { .. }) => break,
+                    Some(StreamEvent::Error(e)) => panic!("{e:?}"),
+                    None => panic!("missing Done"),
+                    _ => {}
+                }
+            }
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].path, path);
+            assert_eq!(seen[0].header("authorization"), None);
+            let body: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
+            assert_eq!(body["model"], "gpt-6.3-astra");
+            assert!(body.get("max_tokens").is_none());
+            if kind == "openai-responses" {
+                assert_eq!(body["store"], false);
+                assert_eq!(body["reasoning"], serde_json::json!({"effort": "medium"}));
+                assert_eq!(body["text"]["verbosity"], "medium");
+                assert_eq!(body["max_output_tokens"], 1024);
+            } else {
+                assert_eq!(body["max_completion_tokens"], 1024);
+                assert_eq!(body["reasoning_effort"], "medium");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn astra_gateway_redacts_echoed_keys_and_honors_explicit_sampling_settings() {
+        use crate::llm::{BackendConfig, BackendKind, Provider, endpoint::Endpoints, test_credentials};
+        use kaijutsu_council::test_server::{serve, reply};
+        let key = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(key.path(), "synthetic-bearer").unwrap();
+        for kind in [BackendKind::OpenAiChat, BackendKind::OpenAiResponses] {
+            let (base, seen) = serve(vec![reply(403, r#"{"error":{"message":"denied synthetic-bearer"}}"#)]).await;
+            let config = BackendConfig::new("gateway", kind).with_base_url(format!("{base}/v1/"))
+                .with_api_key_file(key.path().to_str().unwrap());
+            let provider = Provider::from_backend(&config, &Endpoints::default(), &test_credentials()).unwrap();
+            let opts = BuildOpts::new("sample", 1024).with_temperature(0.5).with_top_p(0.75);
+            let error = provider.stream(opts, vec![Message::user("hello")]).await.err().unwrap().to_string();
+            assert!(error.contains("denied") && !error.contains("synthetic-bearer"), "{error}");
+            let requests = seen.lock().unwrap();
+            assert_eq!(requests[0].header("authorization"), Some("Bearer synthetic-bearer"));
+            if kind == BackendKind::OpenAiResponses {
+                let body: serde_json::Value = serde_json::from_str(&requests[0].body).unwrap();
+                assert_eq!(body["temperature"], 0.5);
+                assert_eq!(body["top_p"], 0.75);
+            }
+        }
+    }
+
+    #[test]
+    fn astra_gateway_generic_rejects_remote_cleartext_with_a_key() {
+        use crate::llm::{BackendConfig, BackendKind};
+        let config = BackendConfig::new("legacy", BackendKind::OpenAi).with_base_url("http://gateway.example/v1");
+        config.validate().unwrap();
+        assert!(config.with_api_key_env("EXAMPLE_KEY").validate().is_err());
+    }
+
+    #[test]
+    fn astra_gateway_requires_explicit_keyless_access_and_keeps_keys_off_remote_http() {
+        use crate::llm::{BackendConfig, BackendKind, Provider, endpoint::Endpoints, test_credentials};
+        for kind in [BackendKind::OpenAiChat, BackendKind::OpenAiResponses] {
+            let gateway = BackendConfig::new("gateway", kind).with_base_url("http://gateway.example/v1");
+            assert!(gateway.validate().is_err());
+            let keyless = gateway.with_key_optional(true);
+            keyless.validate().unwrap();
+            assert!(keyless.clone().with_api_key_env("EXAMPLE_KEY").validate().is_err());
+            assert!(keyless.clone().with_api_key_file("/example/key").validate().is_err());
+            assert!(keyless.clone().with_base_url("http://api.openai.com/v1").validate().is_err());
+            let missing = keyless.with_base_url("https://gateway.example/v1").with_key_optional(false);
+            let result = Provider::from_backend(&missing, &Endpoints::default(), &test_credentials());
+            assert!(matches!(result, Err(LlmError::AuthError(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn astra_modes_are_rejected_before_contacting_the_server() {
+        let client = Client::new("test").with_base_url("http://127.0.0.1:0/v1");
+        for mode in ["persistent", "ultra"] {
+            let opts = BuildOpts::new("gpt-6.3-astra", 1024).with_effort(mode);
+            let chat = client.clone().with_dialect(Dialect::HostedOpenAi);
+            let err = chat.stream(opts.clone(), vec![]).await.err().unwrap();
+            assert!(matches!(err, LlmError::InvalidRequest(ref message) if message.contains(mode)), "{err}");
+            let err = client.stream_responses(opts, vec![], "fake", None).await.err().unwrap().into_llm();
+            assert!(matches!(err, LlmError::InvalidRequest(ref message) if message.contains(mode)), "{err}");
+        }
     }
 
     const SIMPLE: &str = "\

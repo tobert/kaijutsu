@@ -56,7 +56,11 @@ enum BackendCommand {
     Set {
         /// Backend name — free-form, unique (e.g. anthropic, gpt, zorak)
         name: String,
-        /// Wire dialect: anthropic | deepseek | openai | chatgpt | alibaba | council | gemini | decisions.
+        /// Wire dialect. Use openai for compatible Chat Completions servers,
+        /// openai-chat for OpenAI Chat Completions rules at a gateway, or
+        /// openai-responses for Responses over HTTP. The latter two require
+        /// a key or --key-optional. A remote HTTP gateway must be keyless.
+        /// Other kinds include anthropic and deepseek.
         /// chatgpt is OpenAI's Responses API on a ChatGPT Plus or Pro plan; it
         /// takes no key and no --base-url, and `kj backend login` signs it in.
         /// alibaba is Alibaba Model Studio; its key defaults to
@@ -69,7 +73,7 @@ enum BackendCommand {
         /// `kj character set '<name>' --guardian '<guardian>'`.
         #[arg(long)]
         kind: String,
-        /// Endpoint URL. REQUIRED for --kind openai (it says WHICH
+        /// Endpoint URL. REQUIRED for openai, openai-chat and openai-responses (it says WHICH
         /// OpenAI-compatible server) and for alibaba (the Token Plan,
         /// https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1,
         /// or a workspace endpoint); optional gateway override for anthropic;
@@ -93,9 +97,9 @@ enum BackendCommand {
         /// Tried before the env var.
         #[arg(long = "api-key-file")]
         api_key_file: Option<String>,
-        /// Register even with no resolvable key, using a placeholder — for
-        /// gateways where auth is network identity, not a bearer token. A
-        /// decisions backend with no resolved key sends no auth header.
+        /// Allow a gateway that authenticates by network identity.
+        /// A keyless openai-chat, openai-responses or decisions backend
+        /// sends no auth header. Omit both key sources for keyless use.
         #[arg(long = "key-optional")]
         key_optional: bool,
         /// Total seconds one call may take, HTTP and stream alike. Unset
@@ -1276,6 +1280,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         for needle in [
+            "openai-chat", "openai-responses",
             "OpenRouter, Gemini, or OpenAI",
             "https://api.openai.com/v1/decisions",
             "OPENAI_API_KEY",

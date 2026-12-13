@@ -22,6 +22,12 @@ pub enum BackendKind {
     Alibaba,
     /// OpenAI-compatible `/chat/completions` endpoint (requires `base_url`).
     OpenAi,
+    /// OpenAI Chat Completions semantics at a configured endpoint.
+    #[serde(rename = "openai-chat")]
+    OpenAiChat,
+    /// OpenAI Responses over HTTP at a configured endpoint.
+    #[serde(rename = "openai-responses")]
+    OpenAiResponses,
     /// OpenAI Responses API on a signed-in ChatGPT plan (no key or `base_url`).
     #[serde(rename = "chatgpt")]
     ChatGpt,
@@ -36,7 +42,7 @@ pub enum BackendKind {
 }
 
 /// Supported operator-configurable kinds in error display order (`mock` omitted).
-pub const SUPPORTED_BACKEND_KINDS: &[&str] = &["anthropic", "deepseek", "openai", "chatgpt", "alibaba", "council", "gemini", "decisions"];
+pub const SUPPORTED_BACKEND_KINDS: &[&str] = &["anthropic", "deepseek", "openai", "openai-chat", "openai-responses", "chatgpt", "alibaba", "council", "gemini", "decisions"];
 
 impl BackendKind {
     /// Whether generation requests carry the slot's output limit.
@@ -64,6 +70,8 @@ impl BackendKind {
             Self::DeepSeek => "deepseek",
             Self::Alibaba => "alibaba",
             Self::OpenAi => "openai",
+            Self::OpenAiChat => "openai-chat",
+            Self::OpenAiResponses => "openai-responses",
             Self::ChatGpt => "chatgpt",
             Self::Council => "council",
             Self::Gemini => "gemini",
@@ -80,6 +88,8 @@ impl BackendKind {
             "deepseek" => Ok(Self::DeepSeek),
             "alibaba" => Ok(Self::Alibaba),
             "openai" => Ok(Self::OpenAi),
+            "openai-chat" => Ok(Self::OpenAiChat),
+            "openai-responses" => Ok(Self::OpenAiResponses),
             "chatgpt" => Ok(Self::ChatGpt),
             "council" => Ok(Self::Council),
             "gemini" => Ok(Self::Gemini),
@@ -97,7 +107,7 @@ impl BackendKind {
             Self::DeepSeek => Some("DEEPSEEK_API_KEY"),
             Self::Alibaba => Some("ALIBABA_API_KEY"),
             Self::Gemini => Some("GEMINI_API_KEY"),
-            Self::OpenAi => base_url
+            Self::OpenAi | Self::OpenAiChat | Self::OpenAiResponses => base_url
                 .is_some_and(crate::llm::openai::is_hosted_openai)
                 .then_some("OPENAI_API_KEY"),
             Self::Decisions => base_url.and_then(crate::llm::decisions::Wire::hosted_key_env),
@@ -109,7 +119,7 @@ impl BackendKind {
 
     /// Whether this kind requires an explicit `base_url`.
     pub fn requires_base_url(&self) -> bool {
-        matches!(self, Self::OpenAi | Self::Alibaba | Self::Council | Self::Decisions)
+        matches!(self, Self::OpenAi | Self::OpenAiChat | Self::OpenAiResponses | Self::Alibaba | Self::Council | Self::Decisions)
     }
 }
 
@@ -148,7 +158,7 @@ pub struct BackendConfig {
     pub api_key_env: Option<String>,
     /// Key file path (`~` expanded, trimmed contents).
     pub api_key_file: Option<String>,
-    /// Allow registration with a placeholder key (for network-auth gateways).
+    /// Allow registration without a resolved key for network-auth gateways.
     pub key_optional: bool,
     /// Per-request HTTP and total stream timeout (`None` uses `TimeoutPolicy::llm_request_timeout`).
     pub request_timeout_secs: Option<u64>,
@@ -260,6 +270,26 @@ impl BackendConfig {
                 self.name,
                 self.kind.as_str(),
             ));
+        }
+        if matches!(self.kind, BackendKind::OpenAi | BackendKind::OpenAiChat | BackendKind::OpenAiResponses) {
+            let url = reqwest::Url::parse(self.base_url.as_deref().unwrap_or_default())
+                .map_err(|e| format!("invalid --base-url: {e}"))?;
+            let loopback = match url.host() {
+                Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+            if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+                return Err("OpenAI --base-url must omit credentials, query and fragment".into());
+            }
+            // Generic local servers have always allowed an omitted key.
+            let keyless = (self.kind == BackendKind::OpenAi || self.key_optional)
+                && self.api_key_env.is_none() && self.api_key_file.is_none()
+                && self.kind.standard_env_var(Some(url.as_str())).is_none();
+            if !(url.scheme() == "https" || url.scheme() == "http" && (loopback || keyless)) {
+                return Err("use HTTPS or a keyless HTTP gateway with --key-optional and no key source".into());
+            }
         }
         if self.kind == BackendKind::ChatGpt {
             if self.base_url.is_some() {

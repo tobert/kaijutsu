@@ -638,7 +638,7 @@ mod tests {
     #[test]
     fn each_character_directory_ships_a_character() {
         let shipped = shipped_characters();
-        for name in ["senpai", "kohai", "banto", "judge", "toolie"] {
+        for name in ["astra", "senpai", "kohai", "banto", "judge", "toolie"] {
             assert!(shipped.contains(&name), "{name} ships: {shipped:?}");
         }
         assert!(!shipped.contains(&"coder"), "coder is retired: {shipped:?}");
@@ -698,10 +698,10 @@ mod tests {
         );
     }
 
-    /// Each context type owns its whole instruction text. No shared base is
-    /// linked into several types, and no kernel-wide prompt layer supplies one.
+    /// Characters compose their own instructions. Astra explicitly shares
+    /// the senpai stance and adds its own instructions.
     #[test]
-    fn rc_ships_no_shared_base_and_each_role_owns_its_stance() {
+    fn rc_ships_no_shared_base_and_each_character_selects_a_stance() {
         let seeds = seed_files();
         let shared: Vec<&String> = seeds.iter().map(|(path, _)| path)
             .filter(|path| path.contains("S00-base")).collect();
@@ -715,6 +715,9 @@ mod tests {
         for dir in shipped_characters() {
             let path = format!("/config/rc/{dir}/create/S00-stance.md");
             let stance = seed_body(&path).unwrap_or_else(|| panic!("missing {path}"));
+            if dir == "astra" {
+                assert_eq!(stance.trim(), "/config/rc/senpai/create/S00-stance.md");
+            }
             assert!(
                 !stance.trim().is_empty(),
                 "{dir} owns a non-empty stance"
@@ -727,7 +730,7 @@ mod tests {
     /// contexts created for it have a loadout.
     #[test]
     fn every_shipped_character_directory_binds_a_loadout_except_judge() {
-        for dir in ["banto", "companion", "kohai", "musician", "senpai", "storyteller", "toolie", "assistant", "council", "person", "mcp"] {
+        for dir in ["astra", "banto", "companion", "kohai", "musician", "senpai", "storyteller", "toolie", "assistant", "council", "person", "mcp"] {
             let path = format!("/config/rc/{dir}/create/S10-binding.kai");
             assert!(
                 seed_body(&path).is_some(),
@@ -1349,7 +1352,7 @@ mod tests {
         }
         let shared_input = seed_body("/config/rc/lib/create/S11-person-input.kai").expect("shared person input");
         assert!(shared_input.contains("kj binding allow \"facade:submit_input\"\n"));
-        for dir in ["assistant", "banto", "companion", "council", "kohai", "person", "senpai", "storyteller", "toolie"] {
+        for dir in ["assistant", "astra", "banto", "companion", "council", "kohai", "person", "senpai", "storyteller", "toolie"] {
             let link = seed_body(&format!("/config/rc/{dir}/create/S11-person-input.kai"))
                 .unwrap_or_else(|| panic!("{dir}/create/S11-person-input.kai missing"));
             if dir == "toolie" {

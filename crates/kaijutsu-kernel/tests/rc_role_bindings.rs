@@ -641,3 +641,25 @@ async fn senpai_loadout_is_a_narrow_orchestration_loadout_body() {
     }
     assert!(!binding.is_admin(), "senpai must not hold binding-admin");
 }
+
+#[test]
+fn astra_uses_the_senpai_loadout_and_adds_console_instructions() {
+    run_on_rc_stack(|| {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let h = harness().await;
+            let ctx = create_typed(&h, "astra-seat", "astra").await;
+            let binding = h.kernel.broker().binding(&ctx).await.expect("Astra binding");
+            assert!(binding.allows(&Capability::Senpai));
+            assert!(binding.allows(&Capability::Drive));
+            assert!(!binding.allows(&Capability::Operator));
+            assert!(!binding.is_admin());
+            let blocks = h.store.block_snapshots(ctx).unwrap();
+            let instructions = blocks.iter()
+                .filter(|block| block.role == kaijutsu_types::Role::System && block.kind == kaijutsu_types::BlockKind::Text)
+                .map(|block| block.content.as_str()).collect::<Vec<_>>();
+            for phrase in ["You are the senpai", "You are Astra", "kj wait"] {
+                assert_eq!(instructions.iter().filter(|s| s.contains(phrase)).count(), 1, "{phrase}: {instructions:?}");
+            }
+        });
+    });
+}
