@@ -277,9 +277,7 @@ mod tests {
     }
 
 
-    /// `Ctrl+Z` is never compose text. It is the root and shell toggle, and
-    /// the caller's double tap turns the second press into a suspend
-    /// (`crate::ctrl_z`).
+    /// The event loop handles a second press during the REPL attach.
     #[test]
     fn ctrl_z_is_the_toggle_intent() {
         let mut keys = Keys::new();

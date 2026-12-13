@@ -1652,9 +1652,8 @@ fn ctrl_z_suspends_and_sigcont_resumes_a_responsive_client() {
     wait_for_attach(&session);
     let pid = session.pid().expect("pid available on Linux");
 
-    session.send("\x1a"); // Ctrl+Z toggles; a second press within the window suspends
-    std::thread::sleep(Duration::from_millis(50));
-    session.send("\x1a");
+    // The second key can arrive while the first one's REPL attach is pending.
+    session.send("\x1a\x1a");
     let stopped = wait_for_proc_state(pid, 'T', Duration::from_secs(2));
     if !stopped {
         eprintln!(
@@ -1672,6 +1671,8 @@ fn ctrl_z_suspends_and_sigcont_resumes_a_responsive_client() {
         libc::kill(pid as i32, libc::SIGCONT);
     }
 
+    assert!(session.wait_until(CONNECT, |screen| screen_contains_str(screen, "kaish")),
+        "REPL did not attach on resume: {}", session.dump("after SIGCONT"));
     session.send("ix"); // `i`: a fresh draft rests in normal mode
     let responsive = session.wait_until(Duration::from_secs(5), |screen| {
         screen.rows(0, screen.size().1).any(|line| line.contains('❯') && line.contains('x'))

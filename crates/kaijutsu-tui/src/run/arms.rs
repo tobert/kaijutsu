@@ -29,7 +29,7 @@ use super::draw::{observe_beat_sync, present, rearm_beat_wake};
 use super::feeds::{Feeds, note_hydrate_failure, HydrateOutcome, abandon_rehydrate, adopt, land_rehydrate, rerun_if_stale, mark_activity, mark_turn_liveness, release_cold, start_hydrate};
 use super::probe::ProbePanic;
 use super::seat::hydrating_notice;
-use super::signals::suspend;
+use super::suspend_client;
 use super::surfaces::observe_editor_event;
 use super::terminal::TermLock;
 
@@ -109,14 +109,7 @@ pub(super) async fn on_input(
                         app.clear_notice();
                     }
                     crate::repl::ReplKeyOutcome::HostSuspend => {
-                        suspend(terminal, term_lock)?;
-                        ls.frame.presented.cursor_shape = None;
-                        ls.frame.presented.title = None;
-                        if app.kitty.enabled {
-                            app.kitty.cell_px = crate::kitty::query_cell_pixels();
-                            app.kitty.clear();
-                        }
-                        app.saw_input();
+                        suspend_client(terminal, term_lock, app, &mut ls.frame)?;
                     }
                     crate::repl::ReplKeyOutcome::Notice(msg) => {
                         app.note(msg);
@@ -127,7 +120,10 @@ pub(super) async fn on_input(
                 match act(bridge, app, &mut ls.key_state, key, feeds, term_lock, width).await? {
                     Acted::Continue => {}
                     Acted::OpenRepl => {
-                        if let Some(ctx) = app.current {
+                        if app.current.is_some_and(|ctx| ls.repl.opening.contains(&ctx)) {
+                            suspend_client(terminal, term_lock, app, &mut ls.frame)?;
+                        } else if let Some(ctx) = app.current {
+                            ls.repl.opening.insert(ctx);
                             let label = format!("kaijutsu-tui ({})", app.label_for(ctx));
                             let actor = bridge.actor().clone();
                             let tx = ls.repl.tx.clone();

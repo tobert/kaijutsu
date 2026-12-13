@@ -267,8 +267,27 @@ pub(super) enum ReplLanded {
 }
 
 struct ReplPlumbing {
+    /// A second Ctrl+Z suspends even while the attach RPC is pending.
+    opening: std::collections::HashSet<kaijutsu_types::ContextId>,
     tx: mpsc::UnboundedSender<ReplLanded>,
     landed: mpsc::UnboundedReceiver<ReplLanded>,
+}
+
+fn suspend_client(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    term_lock: &TermLock,
+    app: &mut App,
+    frame: &mut Frame,
+) -> Result<()> {
+    signals::suspend(terminal, term_lock)?;
+    frame.presented.cursor_shape = None;
+    frame.presented.title = None;
+    if app.kitty.enabled {
+        app.kitty.cell_px = crate::kitty::query_cell_pixels();
+        app.kitty.clear();
+    }
+    app.saw_input();
+    Ok(())
 }
 
 /// The background refresh round: the cadence, the round in flight and
@@ -311,7 +330,7 @@ impl LoopState {
             ledger,
             asks: AskPlumbing { read_tx, landed, card_read: None },
             overlay: OverlayPlumbing { tx: overlay_tx, landed: overlay_landed },
-            repl: ReplPlumbing { tx: repl_tx, landed: repl_landed },
+            repl: ReplPlumbing { opening: Default::default(), tx: repl_tx, landed: repl_landed },
             stop_signals: StopSignals::listen().context("listen for SIGTERM and SIGHUP")?,
             refresh: Refresh { interval: tokio::time::interval(REFRESH), task: None, wanted: false },
             frame: Frame {
@@ -381,6 +400,7 @@ async fn event_loop(
             Some(landed) = ls.repl.landed.recv() => {
                 match landed {
                     ReplLanded::Attached { context_id, client_label, result } => {
+                        ls.repl.opening.remove(&context_id);
                         if app.current == Some(context_id) {
                             match result {
                                 Ok(snap) => {
@@ -408,14 +428,7 @@ async fn event_loop(
                                         app.clear_notice();
                                     }
                                     if host_suspend {
-                                        signals::suspend(terminal, &wires.term_lock)?;
-                                        ls.frame.presented.cursor_shape = None;
-                                        ls.frame.presented.title = None;
-                                        if app.kitty.enabled {
-                                            app.kitty.cell_px = crate::kitty::query_cell_pixels();
-                                            app.kitty.clear();
-                                        }
-                                        app.saw_input();
+                                        suspend_client(terminal, &wires.term_lock, app, &mut ls.frame)?;
                                     }
                                 }
                                 Err(err) => {

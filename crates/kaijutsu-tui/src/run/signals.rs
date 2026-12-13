@@ -60,9 +60,7 @@ impl StopSignals {
 
 /// Hand the terminal back to the host shell: give the screen back, leave raw
 /// mode, stop ourselves the way a shell job does, and take the screen again
-/// when `SIGCONT` brings us back — vim's `stoptermcap`/`starttermcap` order
-/// (`docs/tui.md`, "The `:` line": `Ctrl+Z` is a single suspend, not a
-/// toggle).
+/// when `SIGCONT` brings us back — vim's `stoptermcap`/`starttermcap` order.
 pub(super) fn suspend(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     term_lock: &TermLock,

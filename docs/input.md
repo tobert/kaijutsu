@@ -96,6 +96,10 @@ step. Press again to abort. A third press in the same sequence also clears
 the draft. If you attached mid-turn, the first press checks the kernel
 when the start event was missed. An idle press leaves the draft alone.
 
+Press `Ctrl+Z` to open the context's kaish REPL. A second press suspends
+the TUI even if the kernel is still opening the REPL. Run `fg` in the host
+shell to resume the TUI. Inside kaish, `fg` returns to the conversation.
+
 ## TUI prefix chords
 
 The TUI reads `Ctrl+A` as a prefix and the next key as its chord
