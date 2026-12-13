@@ -5,13 +5,18 @@
 
 use std::collections::HashMap;
 
-use kaijutsu_types::{BlockId, ContextId, PrincipalId, SessionId};
+use kaijutsu_types::{BlockId, ContextId, PrincipalId, SessionId, TurnId};
 use kaish_kernel::ast::Value;
 
 use crate::runtime::context_shell::ShellIdentity;
 
 /// The shell variable carrying the rc recursion depth.
 pub const RC_DEPTH_VAR: &str = "KJ_RC_DEPTH";
+/// The shell variable naming the turn a command runs in; unset outside one.
+pub const TURN_VAR: &str = "KJ_TURN";
+/// The variables [`Invocation::shell_vars`] owns. A context's durable exports
+/// share the scope [`Invocation::from_shell`] reads, so they may not use these.
+pub const SHELL_VARS: [&str; 2] = [RC_DEPTH_VAR, TURN_VAR];
 
 /// W3C trace context (§5.2, D-23). Thin wrapper around the traceparent +
 /// tracestate pair produced by `kaijutsu_telemetry::inject_trace_context()`.
@@ -60,6 +65,10 @@ pub struct Invocation {
     /// The model's ToolCall block this work answers. An ask it raises
     /// records it.
     pub tool_call: Option<BlockId>,
+    /// The turn this work is part of; `None` outside a turn (a person's own
+    /// shell, an rc lifecycle, a broker-internal call). Work a turn started
+    /// in the background keeps its turn after the turn ends.
+    pub turn: Option<TurnId>,
     pub trace: TraceContext,
     /// Recursion depth from rc lifecycle dispatch (capped at `MAX_RC_DEPTH`
     /// in `rc/mod.rs`).
@@ -76,6 +85,7 @@ impl Invocation {
             context_id,
             session_id,
             tool_call: None,
+            turn: None,
             trace: TraceContext::empty(),
             rc_depth: 0,
         }
@@ -97,7 +107,11 @@ impl Invocation {
     /// context itself; these are the per-command facts it does not.
     /// [`Self::from_shell`] reads them back.
     pub fn shell_vars(&self) -> HashMap<String, Value> {
-        HashMap::from([(RC_DEPTH_VAR.to_string(), Value::String(self.rc_depth.to_string()))])
+        let mut vars = HashMap::from([(RC_DEPTH_VAR.to_string(), Value::String(self.rc_depth.to_string()))]);
+        if let Some(turn) = self.turn {
+            vars.insert(TURN_VAR.to_string(), Value::String(turn.to_string()));
+        }
+        vars
     }
 
     /// The invocation a command runs under, on the far side of the shell:
@@ -122,6 +136,12 @@ impl Invocation {
                      refusing to guess — the rc recursion guard depends on this value"
                 )
             })?;
+        }
+        if let Some(value) = var(TURN_VAR) {
+            let raw = kaish_kernel::interpreter::value_to_string(&value);
+            inv.turn = Some(TurnId::parse(raw.trim()).map_err(|e| {
+                format!("{TURN_VAR} is set but does not name a turn (got {raw:?}): {e}")
+            })?);
         }
         Ok(inv)
     }
@@ -148,12 +168,26 @@ mod tests {
         let mut sent = Invocation::new(identity.requester, Some(context), identity.session)
             .with_actor(identity.performer, identity.reviewer);
         sent.rc_depth = 3;
+        sent.turn = Some(TurnId::new());
         let vars = sent.shell_vars();
         let got = Invocation::from_shell(&identity, Some(context), |name| vars.get(name).cloned()).unwrap();
         assert_eq!(
-            (got.principal_id, got.actor_id, got.reviewer_id, got.context_id, got.session_id, got.rc_depth),
-            (sent.principal_id, sent.actor_id, sent.reviewer_id, sent.context_id, sent.session_id, sent.rc_depth),
+            (got.principal_id, got.actor_id, got.reviewer_id, got.context_id, got.session_id, got.rc_depth, got.turn),
+            (sent.principal_id, sent.actor_id, sent.reviewer_id, sent.context_id, sent.session_id, sent.rc_depth, sent.turn),
         );
+    }
+
+    /// Outside a turn, `KJ_TURN` stays unset rather than naming nothing; a
+    /// value that names no turn is an error.
+    #[test]
+    fn a_turn_is_named_only_inside_one() {
+        let identity = identity();
+        let outside = Invocation::new(identity.requester, None, identity.session);
+        assert!(!outside.shell_vars().contains_key(TURN_VAR));
+        let bad = Value::String("not-a-turn".into());
+        let err = Invocation::from_shell(&identity, None, |name| (name == TURN_VAR).then(|| bad.clone()))
+            .expect_err("a garbage turn must not parse");
+        assert!(err.contains(TURN_VAR), "{err}");
     }
 
     /// Absent → 0 (an ordinary shell), a string or an Int propagates

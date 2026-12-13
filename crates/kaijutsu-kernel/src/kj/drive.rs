@@ -670,6 +670,7 @@ mod tests {
         let call = seen.lock()[0].clone();
         assert_eq!(call.inv.principal_id, banto, "the driving performer is the driven turn's requester");
         assert_eq!(call.inv.actor_id, coder, "the lane's performer performs its turn");
+        assert!(call.inv.turn.is_some(), "a turn's tool call names its turn");
         assert_eq!(call.inv.reviewer_id, Some(judge), "the lane's own reviewer reviews it");
     }
 

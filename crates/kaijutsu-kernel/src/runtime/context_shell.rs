@@ -653,7 +653,10 @@ mod tests {
                 if read_only { ShellPolicy::ReadOnly } else { ShellPolicy::Agent },
                 ShellCwd::Context, None, Arc::new(NoopBlockSource)).await.unwrap();
             kaish.set_context_id(switched);
-            let result = kaish.execute_with_options("identity-probe", ExecuteOptions::default()).await.unwrap();
+            let mut sent = crate::invocation::Invocation::new(requester, Some(switched), identity.session);
+            sent.turn = Some(kaijutsu_types::TurnId::new());
+            let result = kaish.execute_with_options("identity-probe", ExecuteOptions::new().with_vars(sent.shell_vars()))
+                .await.unwrap();
             if read_only {
                 assert!(!result.ok() && result.err.contains("read-only"), "{result:?}");
                 assert!(calls.lock().is_empty(), "read-only refusal happens before MCP dispatch");
@@ -668,6 +671,7 @@ mod tests {
             assert_eq!(observed.inv.reviewer_id, identity.reviewer);
             assert_eq!(observed.inv.session_id, identity.session);
             assert_eq!(observed.inv.context_id, Some(switched));
+            assert_eq!(observed.inv.turn, sent.turn, "the command's turn reaches the MCP call it makes");
         }
     }
 

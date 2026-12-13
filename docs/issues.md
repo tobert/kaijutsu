@@ -390,7 +390,6 @@ An Aperture gateway (e.g. `http://gateway.example.ts.net`) authenticates by Tail
 - **Gateway embeddings.** `/v1/models` lists `text-embedding-3-small`, but `POST /v1/embeddings` answers 405. A local Ollama serves embeddings instead (`contrib/install-ollama-embed-macos.sh`).
 - **Session titles are the first user message.** Aperture titles a session with its first user text, which for a rotated context is S17's `=== Rotated from context …` note. rc create notes (`kj block create --role system --kind notification` from S16/S17) are neither kernel-authored nor turn-scoped, so they hydrate as plain user messages at the head of the conversation (`llm/hydrate.rs`, `is_kernel_instruction`) instead of in the context's system-message form. Decide whether create-time notes hydrate as system instructions.
 - **Requests for a context that still name no session or trace.** Turns, one-shots, decisions calls, council generation and decisions, and MCP calls and resource reads over HTTP send `x-session-id` and the caller's W3C `traceparent` (`llm/session.rs`, `edge_headers`; `mcp/servers/http_origin.rs`). Still bare:
-  - **MCP calls name no turn.** `CallContext` and `ExecContext` carry no turn id, though the turn loop holds one (`runtime/llm_stream.rs`, `turn_lease.id()`); `origin_of` can only build `Origin::context`.
   - **MCP task polls** (`get_task`, `update_task`, `cancel_task` in `mcp/servers/external.rs`) run inside one context's call but send no `_meta`, so no session or trace. `subscriptions/listen` is shared by every context and rightly names none.
   - **Query embeddings** (`kj board search`, the `searchSimilar` RPC) go out bare; the `Embedder` trait carries no context. Moot on an Aperture gateway while it answers `/v1/embeddings` with 405.
   - **Responses WebSocket messages.** The upgrade names the session; each `response.create` sent over a pooled connection carries no `traceparent`, since a socket outlives one span.
@@ -399,6 +398,18 @@ An Aperture gateway (e.g. `http://gateway.example.ts.net`) authenticates by Tail
   - **`llm/council/decide.rs` builds its origin from the trace alone**, ignoring `opts.origin`. Unreachable today (a decision turn always has a trace; council one-shots clear `decide`); use `session::origin(&opts)` if that changes.
   - **MCP `_meta` spells trace context its own way** (`io.kaijutsu.v1.trace`); servers that follow the OpenTelemetry MCP convention read `_meta.traceparent`. The HTTP header covers HTTP servers; stdio servers get only the namespaced form.
 - **The kernel suite on macOS.** With `RUST_MIN_STACK=16777216` (two council and context tests overflow 2 MB test threads otherwise), 9 macOS-observed failures remain to triage (`kj::cc` (4), `kj::audio_capture` staging, `runtime::context_shell` git (2), and `runtime::python_tool` (2)); `kj::reflect::every_live_leaf_classifies` and `kj::db::db_backup_help_documents_the_no_restore_verb_stance` are fixed on `main`.
+
+## Invocation: what it does not carry yet (2026-12-04)
+
+`Invocation` (`invocation.rs`) is copied whole at the broker, `kj`, and shell hand-offs. Open, from kaibo's review:
+
+- **Projections that drop fields.** `ShellIdentity` (built at `kj/context.rs` `check_cwd`, `kj/fork.rs`, `rc/mod.rs`, `mcp/broker.rs` hook bodies, `mcp/servers/shell.rs`) keeps no `tool_call` or `trace`; turn and rc depth cross by `shell_vars`. `PendingRotation` (`runtime/turn_state.rs`) drops turn and trace. Approval resume (`runtime/approval_resume.rs`) rebuilds a `CallContext` from the ask row, which has no trace column, so an approved command's MCP calls carry no `traceparent`. `EditorOpener` is built from invocation fields twice (`kj/vi.rs`, `kj/board.rs`).
+- **The editor's `:r !kj`** (`runtime/editor_read.rs`) seeds no `shell_vars`, so a read inside a turn carries no turn.
+- **A missing context erased to empty bytes.** `kj/gate.rs` `caller_context_bytes` and `kj/gate_policy.rs` `rule_match` turn `None` into `[]` rather than branching. Guarded today by `run_gate` refusing a call made for no context before any row is written (`kj cc send` from an unjoined shell reaches it).
+- **The resource flush bypasses `Broker::read_resource`.** `mcp/broker.rs` re-reads with `server.read_resource(uri, &CallContext::system())`; a resource server that calls `require_context()` would turn every flush into a logged failure.
+- **System calls mint identity.** `CallContext::system()` and `system_for_context()` take a fresh `SessionId` and `KernelId` per call; nothing keys on them yet.
+- **The RPC fabricates a context.** `kaijutsu-server/src/rpc.rs` falls back to `ContextId::new()` when a connection has none, and the broker caches an empty binding for it: the nil-sentinel pattern `Option` replaced in the kernel.
+- **Untested crossings.** Nothing pins `trace` across any hand-off, or the rc depth across the kaish→MCP bridge.
 
 ## Embedding model: what `kj embedding` leaves open (2026-11-19)
 

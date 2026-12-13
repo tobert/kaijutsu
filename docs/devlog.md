@@ -868,7 +868,7 @@ rmcp's private same-origin redirect policy to do it. MCP calls send no turn,
 which `CallContext` does not carry. Kaibo's review and ours both found the
 broker's resource-flush re-read under `CallContext::system()`, whose fresh
 random context id would have opened a phantom gateway session per flush; a
-system call's context is now `ContextId::nil()`, and its `_meta` names none.
+system call is now made for no context, and its `_meta` names none.
 
 Then the council and the trace. Council backends had sent no session, and
 only council decisions carried a `traceparent`; model, decisions, and MCP
@@ -883,3 +883,33 @@ call, since the spawned task has no span. MCP calls take theirs from the
 rmcp sends from its own task. The kernel's tests check propagation with
 `kaijutsu_telemetry::test_tracer`, a thread-local OpenTelemetry subscriber that
 exports nothing.
+
+## One Invocation, copied whole (December 4)
+
+Getting the turn id onto MCP calls showed why every such change was
+expensive. Who asked, who performs, the context, the session, the tool call,
+and the trace lived in `ExecContext`, `CallContext`, `KjCaller`, and
+`ShellIdentity`, and each hand-off copied them field by field; a field reached
+only the layers someone remembered to copy it through (`tool_call` never
+crossed into kaish). Now they live in one `Invocation` (`invocation.rs`) that
+`CallContext` and `KjCaller` hold as `inv` and every hand-off clones whole.
+`ExecContext` was `CallContext` under another name and is gone.
+
+Amy chose explicit `ctx.inv.x` access over `Deref`, and `Option<ContextId>`
+over the nil id that meant "made for no context". Readers that need a context
+call `require_context()` and fail loudly; listings stay total. The shell is
+crossed in one place: `Invocation::shell_vars` writes the per-command facts
+into kaish's per-call variables and `Invocation::from_shell` reads them back,
+for `kj` and for MCP calls a script makes alike. `KJ_RC_DEPTH` moved into it,
+and a context may not export the names it owns, since its durable exports
+share the scope the reader looks in.
+
+The second pass was the test of the first: `KJ_TURN` in a turn's shell and
+the turn on MCP calls (`_meta` `io.kaijutsu.v1.turn_id`, `x-kaijutsu-turn`)
+took about 35 production lines in five files: the field, the crossing, one
+line where the turn loop takes its id, the model shell's variables, and the
+MCP meta and header. The refactor itself was mostly mechanical: field reads
+moved to `.inv.` by a script driven by rustc's E0609 spans, and Haiku lanes on
+disjoint files rewrote some 150 test literals and Option reads; the judgment
+sites (about 80 production reads of a context that might be absent) were done
+by hand.

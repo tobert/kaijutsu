@@ -360,3 +360,19 @@ fn context_egress_table_appears_on_a_db_opened_without_it() {
     // ran the current SCHEMA against it.
     assert!(db.list_context_egress(ContextId::new()).unwrap().is_empty());
 }
+
+/// A context cannot export a name the kernel sets for each command: the
+/// export would show through wherever the kernel leaves it unset (`KJ_TURN`
+/// outside a turn) and be read as the command's own.
+#[test]
+fn a_context_cannot_export_a_name_the_kernel_sets_per_command() {
+    let db = KernelDb::temporary().unwrap();
+    let ws_id = setup_test_db(&db);
+    let ctx = make_context_row(Some("reserved-env"));
+    insert_context_with_doc(&db, &ctx, ws_id);
+    for key in crate::invocation::SHELL_VARS {
+        let err = db.set_context_env(ctx.context_id, key, "1").unwrap_err();
+        assert!(matches!(err, KernelDbError::InvalidEnvKey(_)), "{key}: {err}");
+    }
+    assert!(db.get_context_env(ctx.context_id).unwrap().is_empty());
+}

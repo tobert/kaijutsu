@@ -2242,14 +2242,12 @@ async fn answer_signoff_done(
     cancel: tokio_util::sync::CancellationToken,
     call: kaijutsu_types::BlockId, result: kaijutsu_types::BlockId,
 ) -> crate::block_store::BlockStoreResult<(ToolAnswer, kaijutsu_types::BlockId)> {
-    use crate::mcp::{CallContext, InstanceId, KernelCallParams, ToolContent};
+    use crate::mcp::{InstanceId, KernelCallParams, ToolContent};
     debug_assert_eq!(tool_name, DONE_TOOL, "only `done` skips the binding for a signoff");
-    let mut ctx = CallContext::new(
-        tool_ctx.inv.principal_id, context_id, tool_ctx.inv.session_id, tool_ctx.kernel_id,
-    )
-    .with_actor(tool_ctx.inv.actor_id, tool_ctx.inv.reviewer_id);
-    ctx.publishes_pair = true;
+    let mut ctx = tool_ctx.clone();
+    ctx.inv.context_id = Some(context_id);
     ctx.inv.tool_call = Some(call);
+    ctx.publishes_pair = true;
     let params = KernelCallParams {
         instance: InstanceId::new(crate::mcp::servers::BuiltinTurnServer::INSTANCE),
         tool: DONE_TOOL.to_string(),
@@ -3093,7 +3091,7 @@ async fn run_llm_stream(
     // CallContext, but character names belong on the turn span only: no
     // per-tool character database reads.
     provenance: Option<TurnProvenance>,
-    tool_ctx: crate::mcp::CallContext,
+    mut tool_ctx: crate::mcp::CallContext,
     interrupt: Arc<ContextInterruptState>,
     // Who asked for the turn (see `spawn_llm_for_prompt`). Rides onto every
     // terminal `TurnFlow` this stream publishes; the publish itself is
@@ -3105,6 +3103,7 @@ async fn run_llm_stream(
     turn_lease: &TurnLease,
 ) -> Result<TurnFlow, StreamFailure> {
     let turn_id = turn_lease.id();
+    tool_ctx.inv.turn = Some(turn_id);
     // A turn started by `spawn_admitted_turn` has a `turns` row; the
     // calls it makes are added to it.
     let records_turn = provenance.is_some();

@@ -43,7 +43,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use super::super::context::CallContext;
-use super::http_origin::{CONTEXT_META, OriginHeaders, TRACE_META};
+use super::http_origin::{CONTEXT_META, OriginHeaders, TRACE_META, TURN_META};
 use super::super::error::{McpError, McpResult};
 use super::super::server_like::{McpServerLike, ServerNotification};
 use super::super::types::{
@@ -774,6 +774,9 @@ impl ExternalMcpServer {
         // A broker-internal call (`CallContext::system`) is made for no context.
         if let Some(context) = ctx.inv.context_id {
             obj.insert(CONTEXT_META.to_string(), serde_json::Value::String(context.to_hex()));
+        }
+        if let Some(turn) = ctx.inv.turn {
+            obj.insert(TURN_META.to_string(), serde_json::Value::String(turn.to_hex()));
         }
         if !ctx.inv.trace.is_empty() {
             obj.insert(
@@ -1915,24 +1918,7 @@ mod tests {
     #[test]
     fn requests_carry_a_self_describing_progress_token() {
         let server = fake_server("test.ext");
-        let ctx = CallContext {
-            inv: crate::invocation::Invocation {
-                principal_id: PrincipalId::new(),
-                actor_id: PrincipalId::new(),
-                reviewer_id: None,
-                context_id: Some(ContextId::new()),
-                session_id: SessionId::new(),
-                tool_call: None,
-                trace: TraceContext {
-                    traceparent: String::new(),
-                    tracestate: String::new(),
-                },
-                rc_depth: 0,
-            },
-            kernel_id: KernelId::new(),
-            cwd: None,
-            publishes_pair: false,
-        };
+        let ctx = CallContext::new(PrincipalId::new(), ContextId::new(), SessionId::new(), KernelId::new());
 
         let meta = server.build_meta(&ctx);
         let token = meta
@@ -1959,24 +1945,9 @@ mod tests {
     #[test]
     fn meta_carries_kaijutsu_v1_fields() {
         let server = fake_server("test.ext");
-        let ctx = CallContext {
-            inv: crate::invocation::Invocation {
-                principal_id: PrincipalId::new(),
-                actor_id: PrincipalId::new(),
-                reviewer_id: None,
-                context_id: Some(ContextId::new()),
-                session_id: SessionId::new(),
-                tool_call: None,
-                trace: TraceContext {
-                    traceparent: "00-abc-def-01".to_string(),
-                    tracestate: String::new(),
-                },
-                rc_depth: 0,
-            },
-            kernel_id: KernelId::new(),
-            cwd: None,
-            publishes_pair: false,
-        };
+        let mut ctx = CallContext::new(PrincipalId::new(), ContextId::new(), SessionId::new(), KernelId::new())
+            .with_trace(TraceContext { traceparent: "00-abc-def-01".to_string(), tracestate: String::new() });
+        ctx.inv.turn = Some(kaijutsu_types::TurnId::new());
         let meta = server.build_meta(&ctx);
         assert_eq!(
             meta.0.get("io.kaijutsu.v1.principal_id"),
@@ -1988,6 +1959,10 @@ mod tests {
         );
         let trace = meta.0.get("io.kaijutsu.v1.trace").expect("trace present");
         assert_eq!(trace["traceparent"], "00-abc-def-01");
+        assert_eq!(
+            meta.0.get("io.kaijutsu.v1.turn_id"),
+            Some(&serde_json::Value::String(ctx.inv.turn.unwrap().to_hex()))
+        );
     }
 
     /// A broker-internal call is made for no context, so its `_meta` names

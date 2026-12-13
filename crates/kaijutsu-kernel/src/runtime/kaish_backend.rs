@@ -79,7 +79,7 @@ pub struct KaijutsuBackend {
     blocks: SharedBlockStore,
     /// The kaijutsu kernel for tool dispatch.
     kernel: Arc<KaijutsuKernel>,
-    /// Identity fields for bridging kaish ExecContext → kaijutsu ToolContext.
+    /// The shell's identity; `Invocation::from_shell` builds each MCP call's invocation from it.
     identity: ShellIdentity,
     /// Shared mutable context tracking map.
     session_contexts: SessionContextMap,
@@ -614,7 +614,7 @@ impl KernelBackend for KaijutsuBackend {
         let params_str =
             serde_json::to_string(&params_json).map_err(|e| BackendError::Io(e.to_string()))?;
 
-        // Bridge kaish ExecContext → kaijutsu ToolContext.
+        // The call's invocation crosses the shell (`Invocation::from_shell`).
         // Uses kaish's cwd so file-relative operations (glob, grep) scope correctly.
         // context_id is read from the session map so context switches propagate.
         let context_id = self

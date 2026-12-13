@@ -646,6 +646,31 @@ mod tests {
         assert!(out.contains("hello-shell"), "stdout missing, got: {out:?}");
     }
 
+    /// A model's shell command sees the turn it runs in as `KJ_TURN`, and
+    /// a command outside a turn sees it unset.
+    #[tokio::test]
+    async fn a_turns_shell_sees_its_turn() {
+        let (broker, d) = wired().await;
+        let principal = PrincipalId::new();
+        let ctx_id = register_context(&d, Some("sh"), None, principal);
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Facade("shell_readonly".into()));
+        broker.set_binding(ctx_id, binding).await.unwrap();
+        let turn = kaijutsu_types::TurnId::new();
+        for named in [Some(turn), None] {
+            let mut cc = CallContext::new(principal, ctx_id, SessionId::new(), d.kernel_id())
+                .with_actor(principal, Some(PrincipalId::new()));
+            cc.inv.turn = named;
+            let result = broker
+                .call_tool(call("echo \"turn=${KJ_TURN:-none}\""), &cc, CancellationToken::new())
+                .await
+                .expect("shell call should succeed");
+            let out = body_of(&result)["stdout"].as_str().unwrap_or_default().to_string();
+            let want = named.map_or("turn=none".to_string(), |t| format!("turn={t}"));
+            assert!(out.contains(&want), "want {want:?}, got {out:?}");
+        }
+    }
+
     /// A foreground command that outlives its `timeout_ms` is killed, and
     /// the model reads what it printed before that, with a line naming the
     /// limit and how to ask for more.

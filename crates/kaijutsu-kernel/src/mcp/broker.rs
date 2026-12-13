@@ -2204,7 +2204,9 @@ impl Broker {
         let args_json = serde_json::to_string(&params.arguments)
             .unwrap_or_else(|_| "{}".to_string());
 
-        let mut vars: HashMap<String, kaish_kernel::ast::Value> = HashMap::new();
+        // The hook body runs inside the call it guards: its own `kj` and tool
+        // calls carry that call's turn and rc depth.
+        let mut vars: HashMap<String, kaish_kernel::ast::Value> = ctx.inv.shell_vars();
         vars.insert(
             "KJ_HOOK_PHASE".into(),
             kaish_kernel::ast::Value::String(phase_str.to_string()),
@@ -9006,10 +9008,15 @@ mod tests {
             .await
             .unwrap();
 
-        // The hook body invokes `kj` AND inspects an overlay env var.
-        // Fails with non-zero exit (and thus a Deny outcome) if either
-        // the var is missing or `kj` isn't callable.
-        let body = "[[ -n \"$KJ_HOOK_TOOL\" ]] && [[ -n \"$KJ_HOOK_PHASE\" ]] && kj context list";
+        // The hook body invokes `kj` AND inspects the overlay env vars,
+        // including the turn of the call it guards. Fails with non-zero exit
+        // (and thus a Deny outcome) if a var is missing or `kj` isn't callable.
+        let mut ctx = CallContext::test();
+        let turn = kaijutsu_types::TurnId::new();
+        ctx.inv.turn = Some(turn);
+        let body = format!(
+            "[[ -n \"$KJ_HOOK_TOOL\" ]] && [[ -n \"$KJ_HOOK_PHASE\" ]] && [[ \"$KJ_TURN\" == \"{turn}\" ]] && kj context list"
+        );
 
         broker.hooks().write().await.pre_call.entries.push(HookEntry {
             id: hook_id("kaish-kj"),
@@ -9017,7 +9024,7 @@ mod tests {
             match_tool: Some(GlobPattern("t".into())),
             match_context: None,
             match_principal: None,
-            action: HookAction::Invoke(HookBody::Kaish(body.into())),
+            action: HookAction::Invoke(HookBody::Kaish(body)),
             priority: 0,
             kaish_script_id: None,
         });
@@ -9025,7 +9032,7 @@ mod tests {
         let result = broker
             .call_tool(
                 params("svc", "t"),
-                &CallContext::test(),
+                &ctx,
                 CancellationToken::new(),
             )
             .await

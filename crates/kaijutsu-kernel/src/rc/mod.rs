@@ -708,6 +708,9 @@ async fn run_kai_script(
     );
     let mut child = caller.inv.clone();
     child.rc_depth = child_depth;
+    // An rc lifecycle runs outside any turn (often on a different context),
+    // so never carry the triggering caller's turn into it.
+    child.turn = None;
     vars.extend(child.shell_vars());
     if let Some(pid) = parent_id {
         vars.insert(

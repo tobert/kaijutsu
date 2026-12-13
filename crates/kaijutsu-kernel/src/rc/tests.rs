@@ -1039,6 +1039,32 @@ fn console_caller(d: &KjDispatcher) -> KjCaller {
         );
     }
 
+    /// An rc lifecycle runs outside any turn (`invocation.rs`), so even when
+    /// triggered from inside a turn it must not leak the caller's `KJ_TURN`.
+    #[tokio::test]
+    async fn an_rc_lifecycle_clears_the_callers_turn() {
+        let d = std::sync::Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        install_rc_script_file(&d, "/config/rc/test/create/S00-turn.kai", "echo \"turn=${KJ_TURN:-none}\"").await;
+        let mut caller = console_caller(&d);
+        caller.inv.turn = Some(kaijutsu_types::TurnId::new());
+        let result = d
+            .dispatch(&argv(&["context", "create", rc_performer(&d, "test").as_str(), "--name", "ctx-rc-turn"]), &caller)
+            .await;
+        assert!(result.is_ok(), "create failed: {}", result.message());
+        let new_id = lookup_context_id(&d, "ctx-rc-turn");
+        let snapshots = d.block_store().block_snapshots(new_id).expect("snapshots");
+        let trace = snapshots
+            .iter()
+            .find(|b| b.kind == kaijutsu_types::BlockKind::Trace)
+            .expect("the echoing create script produced a trace block");
+        assert!(
+            trace.content.contains("turn=none"),
+            "rc lifecycle must not carry the caller's turn, got: {}",
+            trace.content
+        );
+    }
+
     /// Non-vacuity guard for the seam above: with NO extra vars, the same script
     /// sees empty `$TICK`/`$PHRASE`/`$TEMPO` — proving the assertion pins the
     /// seeding, not an always-populated env.

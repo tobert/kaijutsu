@@ -344,7 +344,7 @@ pub async fn run_into_blocks(
     // Let other accepted work make progress before entering the interpreter.
     tokio::task::yield_now().await;
     let context = receipt.context_id;
-    let mut options = kaish_kernel::ExecuteOptions::default();
+    let mut options = kaish_kernel::ExecuteOptions::default().with_vars(call_ctx.inv.shell_vars());
     options.cancel_token = run.cancel.clone();
     if let Some(stdin) = run.stdin.take() { options = options.with_stdin(stdin); }
     let manager = kernel.context_job_manager(context);
@@ -355,7 +355,7 @@ pub async fn run_into_blocks(
     options.cancel_token = Some(cancel);
     let prepared = async {
         kernel.shell_operations().attach_job(&receipt.operation_id, job, manager.clone())?;
-        if call_ctx.inv.context_id != Some(context) {
+        if call_ctx.require_context().map_err(|e| e.to_string())? != context {
             return Err("command invocation context does not match its admission receipt".to_string());
         }
         if matches!(run.job_output, CommandJobOutput::LiveExecution) {
@@ -416,7 +416,7 @@ pub async fn run_without_blocks(
     call_ctx: &crate::mcp::CallContext,
     mut run: CommandRunOptions<'_>,
 ) -> Result<CommandOutcome, String> {
-    let mut options = kaish_kernel::ExecuteOptions::default();
+    let mut options = kaish_kernel::ExecuteOptions::default().with_vars(call_ctx.inv.shell_vars());
     if let Some(stdin) = run.stdin.take() { options = options.with_stdin(stdin); }
     if let Some(cancel) = run.cancel.clone() { options.cancel_token = Some(cancel); }
     let context = call_ctx.require_context().map_err(|e| e.to_string())?;

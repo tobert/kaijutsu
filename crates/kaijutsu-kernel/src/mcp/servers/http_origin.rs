@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use futures::stream::BoxStream;
 use http::{HeaderName, HeaderValue};
-use kaijutsu_types::ContextId;
+use kaijutsu_types::{ContextId, TurnId};
 use rmcp::model::{ClientJsonRpcMessage, ClientRequest, GetMeta, JsonRpcMessage, RequestMetaObject};
 use rmcp::transport::streamable_http_client::{
     SseError, StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse, StreamableHttpResponseLimits,
@@ -29,6 +29,8 @@ pub(crate) const CONTEXT_META: &str = "io.kaijutsu.v1.context_id";
 /// The `_meta` key a call carries its caller's W3C trace context under, as
 /// `{traceparent, tracestate}`.
 pub(crate) const TRACE_META: &str = "io.kaijutsu.v1.trace";
+/// The `_meta` key naming the turn a call was made in.
+pub(crate) const TURN_META: &str = "io.kaijutsu.v1.turn_id";
 
 /// The longest same-origin redirect chain followed.
 const MAX_REDIRECTS: usize = 10;
@@ -85,11 +87,18 @@ fn trace_of(meta: &RequestMetaObject) -> Vec<(&'static str, String)> {
         .collect()
 }
 
-/// The context `meta` names.
+/// The context `meta` names, and its turn when it names one.
 fn origin_of(meta: &RequestMetaObject) -> Option<Origin> {
     let id = meta.get(CONTEXT_META)?.as_str()?;
+    let turn = meta.get(TURN_META).and_then(|v| v.as_str()).and_then(|t| match TurnId::parse(t) {
+        Ok(turn) => Some(turn),
+        Err(e) => {
+            tracing::warn!(target: "kaijutsu::mcp", turn = %t, error = %e, "an MCP call's turn id does not parse; it goes without a turn header");
+            None
+        }
+    });
     match ContextId::parse(id) {
-        Ok(context) => Some(Origin::context(context)),
+        Ok(context) => Some(Origin { context, turn }),
         Err(e) => {
             tracing::warn!(target: "kaijutsu::mcp", %id, error = %e, "an MCP call's context id does not parse; it goes without session headers");
             None
@@ -247,6 +256,18 @@ mod tests {
             assert_eq!(header(&headers, "x-kaijutsu-context"), Some(context.to_string()));
             assert_eq!(header(&headers, "x-kaijutsu-turn"), None);
         }
+    }
+
+    /// A call made in a turn names it, in the form the LLM requests use.
+    /// Falsified by `origin_of` dropping the turn.
+    #[test]
+    fn a_call_in_a_turn_names_it() {
+        let (context, turn) = (ContextId::new(), TurnId::new());
+        let mut meta = meta(&context.to_hex());
+        meta.0.insert(TURN_META.to_string(), serde_json::Value::String(turn.to_hex()));
+        let headers = with_origin(&call(Some(meta)), HashMap::new());
+        assert_eq!(header(&headers, "x-kaijutsu-turn"), Some(turn.to_string()));
+        assert_eq!(header(&headers, "x-session-id"), Some(context.to_string()));
     }
 
     /// A request naming no context, or one that does not parse, leaves the

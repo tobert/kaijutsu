@@ -414,6 +414,11 @@ fn validate_env_key(key: &str) -> KernelDbResult<()> {
              letter or underscore, and contain only ASCII letters, digits, or underscores"
         )));
     }
+    if crate::invocation::SHELL_VARS.contains(&key) {
+        return Err(KernelDbError::InvalidEnvKey(format!(
+            "env key {key:?} is set by the kernel for each command; a context cannot export it"
+        )));
+    }
     Ok(())
 }
 
