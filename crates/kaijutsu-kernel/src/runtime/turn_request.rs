@@ -95,11 +95,30 @@ impl Kernel {
         }
     }
 
+    /// `Err` when an external client drives the context (its stored
+    /// placement is `client`): the kernel runs no turns there, whoever asks.
+    /// A failure to read the placement also refuses.
+    pub(crate) fn client_placement_hold(&self, context: ContextId) -> Result<(), String> {
+        let db = self.kernel_db().lock();
+        match db.context_placement(context) {
+            Ok(crate::kernel_db::ContextPlacement::Kernel) => Ok(()),
+            Ok(crate::kernel_db::ContextPlacement::Client) => {
+                let name = db.get_context(context).ok().flatten().and_then(|row| row.label).unwrap_or_else(|| context.short());
+                Err(format!(
+                    "context '{name}' is driven by an external client and runs no kernel turns; \
+                     send content with `kj drift push '{name}' '<text>'`"
+                ))
+            }
+            Err(error) => Err(format!("could not read the placement of context {}: {error}", context.short())),
+        }
+    }
+
     fn admit_turn(
         self: &Arc<Self>, request: TurnRequest, slot: crate::runtime::RuntimeSlot,
         admission: super::admission::ContextAdmission, idle_only: bool,
     ) -> Result<TurnAdmission, String> {
         assert_eq!(admission.context(), request.context_id, "admission belongs to its request");
+        self.client_placement_hold(request.context_id)?;
         self.refusal_hold(request.context_id)?;
         // The lease begins under the database guard, as the admission mint
         // does in `prompt::submit`, so both stay ordered against archive.
@@ -156,6 +175,9 @@ pub(crate) fn queue_startup(
     ready: Option<tokio::sync::oneshot::Receiver<()>>,
     slot: crate::runtime::RuntimeSlot,
 ) -> Result<tokio::sync::oneshot::Receiver<Result<(), String>>, String> {
+    // Every turn start passes here, so no path runs a turn in a
+    // client-driven context.
+    kernel.client_placement_hold(accepted.request.context_id)?;
     // Recorded before the startup task runs, so the turn's origin is known
     // for as long as it is accepted.
     accepted.lease.set_origin(accepted.origin);

@@ -131,6 +131,14 @@ impl KjDispatcher {
             ));
         }
 
+        // An external client drives the context: no turn starts and nothing
+        // is written, and the reply says so rather than claim delivery.
+        match self.kernel_db().lock().context_placement(target) {
+            Ok(crate::kernel_db::ContextPlacement::Client) => return Self::client_driven_ack(target, &target_name),
+            Ok(crate::kernel_db::ContextPlacement::Kernel) => {}
+            Err(e) => return KjResult::Err(format!("kj ping: {e}")),
+        }
+
         // Contexts that cannot run turns (archived, concluded, staging, person,
         // no performer, refusal-held, or empty) accept the ping as a no-op
         // without leaking their state to the caller.
@@ -256,6 +264,22 @@ impl KjDispatcher {
             ephemeral: false,
             data: Some(serde_json::json!({
                 "context_id": target.to_hex(),
+            })),
+        }
+    }
+
+    fn client_driven_ack(target: ContextId, target_name: &str) -> KjResult {
+        KjResult::Ok {
+            message: format!(
+                "'{target_name}' is driven by an external client: no turn started and nothing was written; \
+                 send content with `kj drift push '{target_name}' '<text>'`"
+            ),
+            content_type: ContentType::Plain,
+            ephemeral: false,
+            data: Some(serde_json::json!({
+                "context_id": target.to_hex(),
+                "client_driven": true,
+                "turn": "none",
             })),
         }
     }

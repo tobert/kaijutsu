@@ -21,7 +21,8 @@ use super::context::{ContextConfigArgs, first_free_label};
 use super::effect::{Classify, Effect};
 use super::refs;
 use super::{KjCaller, KjDispatcher, KjResult};
-use crate::kernel_db::{AgentSessionRow, ContextRow, KernelDb};
+use crate::kernel_db::{AgentSessionRow, ContextPlacement, ContextRow, KernelDb};
+use crate::rc::rc_toml::SessionPlacement;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -148,6 +149,9 @@ struct Placement {
     senpai_ctx: ContextId,
     label: String,
     character: String,
+    /// A subagent's session placement, which it takes; `None` for a session,
+    /// whose placement its performer's rc.toml declares.
+    inherited: Option<ContextPlacement>,
 }
 
 struct Attached {
@@ -250,18 +254,24 @@ impl KjDispatcher {
             };
             (existing, placement)
         };
+        // A session's placement comes from its performer's rc.toml, read
+        // now; a subagent's from its session's stored placement, so a later
+        // rc.toml edit never splits a session.
+        let client = match placement.inherited {
+            Some(placement) => placement == ContextPlacement::Client,
+            None => {
+                let rc_dir = {
+                    let db = self.kernel_db().lock();
+                    let sheet = db
+                        .get_character_by_name(&placement.character)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("no character named '{}'", placement.character))?;
+                    crate::rc::performer_rc_dir(&sheet)?
+                };
+                crate::rc::rc_toml::session_placement(self, &rc_dir).await? == SessionPlacement::Client
+            }
+        };
 
-        let result = self
-            .context_create(
-                Some(&placement.label),
-                Some(&placement.parent.to_hex()),
-                placement.senpai.map(|s| s.to_hex()).as_deref(),
-                &placement.character,
-                cwd.is_some(),
-                ContextConfigArgs::with_cwd(cwd.map(str::to_owned)),
-                caller,
-            )
-            .await;
         let row = |context| AgentSessionRow {
             agent: agent.to_string(),
             session_id: session.to_string(),
@@ -270,6 +280,21 @@ impl KjDispatcher {
             context_id: context,
             created_at: now_millis() as i64,
         };
+        // A client-driven context is bound in the transaction that inserts it;
+        // `context_create` replaces the placeholder id.
+        let client_binding = client.then(|| row(ContextId::nil()));
+        let result = self
+            .context_create(
+                Some(&placement.label),
+                Some(&placement.parent.to_hex()),
+                placement.senpai.map(|s| s.to_hex()).as_deref(),
+                &placement.character,
+                cwd.is_some(),
+                ContextConfigArgs::with_cwd(cwd.map(str::to_owned)),
+                client_binding.as_ref(),
+                caller,
+            )
+            .await;
         let KjResult::Ok { data: Some(data), .. } = &result else {
             // A create can commit its context and fail afterwards (rc
             // lifecycle, config). The label was free under the attach lock, so
@@ -294,8 +319,10 @@ impl KjDispatcher {
         let cwd_refused = data["cwd_refused"].as_str().map(str::to_owned);
 
         let db = self.kernel_db().lock();
-        db.upsert_agent_session(&row(context))
-        .map_err(|e| format!("context '{}' ({}) was created, but binding it failed: {e}", placement.label, context.short()))?;
+        if !client {
+            db.upsert_agent_session(&row(context))
+                .map_err(|e| format!("context '{}' ({}) was created, but binding it failed: {e}", placement.label, context.short()))?;
+        }
         if let Some(host) = host.filter(|h| !h.is_empty()) {
             db.set_origin_host(context, Some(host)).map_err(|e| {
                 format!("context '{}' ({}) was created and bound, but recording its origin host failed: {e}", placement.label, context.short())
@@ -500,7 +527,7 @@ fn place_session(
     let character = performer_name(db, character, caller)?;
     let parent = live_hub_of_console(db, caller_ctx)?.unwrap_or(caller_ctx);
     let label = free_label(db, &session_label(agent, session, cwd))?;
-    Ok(Placement { parent, senpai: None, senpai_ctx: caller_ctx, label, character })
+    Ok(Placement { parent, senpai: None, senpai_ctx: caller_ctx, label, character, inherited: None })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -535,7 +562,8 @@ fn place_subagent(
     let parent_label = parent_row.label.clone().unwrap_or_else(|| parent.short());
     let label = free_label(db, &subagent_label(&parent_label, subagent_type, subagent))?;
     let senpai = (caller_ctx != parent).then_some(parent);
-    Ok(Placement { parent, senpai, senpai_ctx: parent, label, character })
+    let inherited = Some(db.context_placement(parent).map_err(|e| e.to_string())?);
+    Ok(Placement { parent, senpai, senpai_ctx: parent, label, character, inherited })
 }
 
 #[cfg(test)]
@@ -543,6 +571,7 @@ mod tests {
     use kaijutsu_types::{ContextId, PrincipalId};
 
     use super::{session_label, subagent_label};
+    use crate::kernel_db::ContextPlacement;
     use crate::kj::test_helpers::*;
     use crate::kj::{KjCaller, KjDispatcher, KjResult};
 
@@ -971,6 +1000,378 @@ mod tests {
         assert_eq!(by_context["subagent_id"], "agent-1");
         let missing = d.dispatch(&argv(&["session", "show", "nothing-here"]), &amy).await;
         assert!(!missing.is_ok());
+    }
+
+    // ── Client-driven sessions (`rc.toml` declares `[sessions] placement = "client"`) ──
+
+    /// A dispatcher whose rc scripts can run `kj`.
+    async fn rc_dispatcher() -> std::sync::Arc<KjDispatcher> {
+        let d = std::sync::Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        d.kernel().broker().set_kj_dispatcher(&d).await;
+        d
+    }
+
+    const CLIENT_TOML: &str = "[sessions]\nplacement = \"client\"\n";
+
+    /// A character `<dir>-tester` with a model and an `image` slot, performing
+    /// under rc directory `<dir>`, whose create bucket records `KJ_PLACEMENT`
+    /// and grants `exec` only when `kj binding profile` accepts a forged
+    /// `native`. `rc_toml` is the directory's `rc.toml`, if any.
+    async fn performer_under(d: &KjDispatcher, dir: &str, rc_toml: Option<&str>) -> (PrincipalId, String) {
+        install_rc_script_file(d, &format!("/config/rc/{dir}/create/S10-record.kai"),
+            "kj context set . --env \"SEEN_PLACEMENT=${KJ_PLACEMENT:-none}\"\nkj binding allow 'drift'\n").await;
+        install_rc_script_file(d, &format!("/config/rc/{dir}/create/S20-forged.kai"),
+            "KJ_PLACEMENT='native'\nkj binding profile \"$KJ_PLACEMENT\" && kj binding allow 'exec'\n").await;
+        if let Some(text) = rc_toml {
+            install_rc_script_file(d, &format!("/config/rc/{dir}/rc.toml"), text).await;
+        }
+        let name = format!("{dir}-tester");
+        let db = d.kernel_db().lock();
+        let principal = PrincipalId::new();
+        db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some(dir.into()), console_ctx: None, mcp_hub_ctx: None,
+            principal_id: principal, name: name.clone(), created_at: 1, retired_at: None,
+            handoff_ctx: None, root_ctx: None, root: false }).unwrap();
+        db.seed_test_slot_entries(principal, &[("model", "mock", "mock-model"), ("image", "mock", "mock-image")]).unwrap();
+        (principal, name)
+    }
+
+    async fn attach_as(d: &KjDispatcher, caller: &KjCaller, name: &str, extra: &[&str]) -> KjResult {
+        let mut parts = vec!["session", "attach", "--agent", "agy", "--session", "dual-0001", "--character", name];
+        parts.extend_from_slice(extra);
+        d.dispatch(&argv(&parts), caller).await
+    }
+
+    async fn attached_as(d: &KjDispatcher, caller: &KjCaller, name: &str, extra: &[&str]) -> serde_json::Value {
+        let result = attach_as(d, caller, name, extra).await;
+        assert!(result.is_ok(), "{}", result.message());
+        data(&result)
+    }
+
+    fn roles(d: &KjDispatcher, ctx: ContextId) -> Vec<String> {
+        let mut roles: Vec<String> = d.kernel_db().lock().list_context_slots(ctx).unwrap().into_iter().map(|s| s.role).collect();
+        roles.sort();
+        roles
+    }
+
+    fn env(d: &KjDispatcher, ctx: ContextId, key: &str) -> Option<String> {
+        d.kernel_db().lock().get_context_env(ctx).unwrap().into_iter().find(|row| row.key == key).map(|row| row.value)
+    }
+
+    fn placement(d: &KjDispatcher, ctx: ContextId) -> ContextPlacement {
+        d.kernel_db().lock().context_placement(ctx).unwrap()
+    }
+
+    fn privileged(caller: &KjCaller) -> KjCaller {
+        KjCaller { privileged: true, ..caller.clone() }
+    }
+
+    /// One block in `ctx`, so a turn has an anchor.
+    fn seed_block(d: &KjDispatcher, ctx: ContextId, author: PrincipalId) {
+        // The rc lifecycle may have made the document already.
+        let _ = d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None);
+        d.block_store().insert_block_as(ctx, None, d.block_store().last_block_id(ctx).as_ref(), kaijutsu_types::Role::User,
+            kaijutsu_types::BlockKind::Text, "seed", kaijutsu_types::Status::Done, kaijutsu_types::ContentType::Plain,
+            Some(author)).unwrap();
+    }
+
+    /// The client context of an attached `dual` session, with one block to
+    /// anchor a turn after, and a console caller that may drive it.
+    async fn client_session(d: &KjDispatcher) -> (ContextId, KjCaller, PrincipalId) {
+        let (_, amy) = console(d);
+        let (performer, name) = performer_under(d, "dual", Some(CLIENT_TOML)).await;
+        let ctx = id(&attached_as(d, &amy, &name, &[]).await["context_id"]);
+        seed_block(d, ctx, performer);
+        (ctx, privileged(&amy), performer)
+    }
+
+    /// Falsified by copying `model` or `distill` into a session context, by
+    /// storing no placement, or by not telling the scripts.
+    #[tokio::test]
+    async fn a_declared_session_is_client_placed_without_model_slots() {
+        let d = rc_dispatcher().await;
+        let (_, amy) = console(&d);
+        let (_, name) = performer_under(&d, "dual", Some(CLIENT_TOML)).await;
+        let reply = attached_as(&d, &amy, &name, &[]).await;
+        let client = id(&reply["context_id"]);
+        assert_eq!(placement(&d, client), ContextPlacement::Client);
+        assert_eq!(roles(&d, client), vec!["image".to_string()], "no model or distill slot");
+        assert_eq!(env(&d, client, "SEEN_PLACEMENT").as_deref(), Some("session"));
+        assert_eq!(d.kernel_db().lock().get_agent_session("agy", "dual-0001", "").unwrap().unwrap().context_id, client);
+
+        let native = d.dispatch(&argv(&["context", "create", &name, "--name", "dual-native"]), &privileged(&amy)).await;
+        assert!(native.is_ok(), "{}", native.message());
+        let native = id(&data(&native)["context_id"]);
+        assert_eq!(placement(&d, native), ContextPlacement::Kernel);
+        assert_eq!(roles(&d, native), vec!["distill".to_string(), "image".into(), "model".into()]);
+        assert_eq!(env(&d, native, "SEEN_PLACEMENT").as_deref(), Some("none"));
+    }
+
+    /// The stored placement decides the profile. A script that forges
+    /// `KJ_PLACEMENT=native` in a client context gets no native grant, while
+    /// a native context of the same character does.
+    ///
+    /// Falsified by a profile check that reads the environment.
+    #[tokio::test]
+    async fn a_forged_placement_grants_nothing() {
+        let d = rc_dispatcher().await;
+        let (client, amy, _) = client_session(&d).await;
+        let binding = d.kernel().broker().binding(&client).await.expect("bound");
+        assert!(binding.has_authority("drift"), "the create bucket ran");
+        assert!(!binding.has_authority("exec"), "a forged native profile granted exec");
+
+        let native = d.dispatch(&argv(&["context", "create", "dual-tester", "--name", "dual-native"]), &amy).await;
+        let native = id(&data(&native)["context_id"]);
+        assert!(d.kernel().broker().binding(&native).await.expect("bound").has_authority("exec"));
+
+        let in_client = KjCaller { privileged: true, ..caller_with_context(client) };
+        let refused = d.dispatch(&argv(&["binding", "profile", "native"]), &in_client).await;
+        assert!(!refused.is_ok(), "{}", refused.message());
+        assert!(refused.message().contains("kj binding profile 'session'"), "names the fix: {}", refused.message());
+        let fits = d.dispatch(&argv(&["binding", "profile", "session"]), &in_client).await;
+        assert!(fits.is_ok(), "{}", fits.message());
+        let in_native = KjCaller { privileged: true, ..caller_with_context(native) };
+        assert!(!d.dispatch(&argv(&["binding", "profile", "session"]), &in_native).await.is_ok());
+    }
+
+    /// Falsified by reading a missing rc.toml, a non-file, or a bad
+    /// declaration as kernel placement, or by creating before reading it.
+    #[tokio::test]
+    async fn a_bad_rc_toml_refuses_and_creates_nothing() {
+        let d = rc_dispatcher().await;
+        let (_, amy) = console(&d);
+        let (_, bad) = performer_under(&d, "badtoml", Some("[sessions]\nplacement = \"native\"\n")).await;
+        let refused = attach_as(&d, &amy, &bad, &[]).await;
+        assert!(!refused.is_ok(), "{}", refused.message());
+        assert!(refused.message().contains("/config/rc/badtoml/rc.toml"), "{}", refused.message());
+        assert!(refused.message().contains("sessions.placement"), "{}", refused.message());
+
+        // rc.toml is a directory: an I/O failure, not a missing file.
+        let (_, odd) = performer_under(&d, "oddtoml", None).await;
+        install_rc_script_file(&d, "/config/rc/oddtoml/rc.toml/inner", "x").await;
+        let unreadable = attach_as(&d, &amy, &odd, &[]).await;
+        assert!(!unreadable.is_ok(), "{}", unreadable.message());
+        assert!(unreadable.message().contains("rc.toml"), "{}", unreadable.message());
+
+        let db = d.kernel_db().lock();
+        assert!(db.list_agent_sessions(None).unwrap().is_empty());
+        assert!(db.find_context_by_label("agy-dual-0001").unwrap().is_none());
+    }
+
+    /// rc/mcp declares nothing, so its sessions keep their model slot, grants,
+    /// and ping behavior. Falsified by placing an undeclared directory on the
+    /// client.
+    #[tokio::test]
+    async fn an_undeclared_rc_directory_keeps_kernel_sessions() {
+        let d = rc_dispatcher().await;
+        let (_, amy) = console(&d);
+        let mcp = PrincipalId::new();
+        {
+            let db = d.kernel_db().lock();
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("mcp".into()), console_ctx: None, mcp_hub_ctx: None,
+                principal_id: mcp, name: "bridge".into(), created_at: 1, retired_at: None,
+                handoff_ctx: None, root_ctx: None, root: false }).unwrap();
+            db.seed_test_slot_entries(mcp, &[("model", "mock", "mock-model")]).unwrap();
+        }
+        let ctx = id(&attached_as(&d, &amy, "bridge", &[]).await["context_id"]);
+        assert_eq!(placement(&d, ctx), ContextPlacement::Kernel);
+        assert_eq!(roles(&d, ctx), vec!["distill".to_string(), "model".into()]);
+        let binding = d.kernel().broker().binding(&ctx).await.expect("bound");
+        assert!(binding.has_authority("operator") && binding.has_authority("house"), "the mcp loadout is unchanged");
+
+        seed_block(&d, ctx, mcp);
+        let mut requested = d.kernel().turn_flows().subscribe("turn.requested");
+        let ping = d.dispatch(&argv(&["ping", &ctx.to_hex()]), &privileged(&amy)).await;
+        assert!(ping.is_ok(), "{}", ping.message());
+        assert!(data(&ping).get("client_driven").is_none());
+        assert!(requested.try_recv().is_some(), "a ping wakes a kernel session");
+    }
+
+    /// Falsified by a create per attach, by a resurrected context, or by a
+    /// replacement that is not client-placed.
+    #[tokio::test]
+    async fn a_client_session_reattaches_and_is_replaced_once() {
+        let d = rc_dispatcher().await;
+        let (_, amy) = console(&d);
+        let (performer, name) = performer_under(&d, "dual", Some(CLIENT_TOML)).await;
+        let first = attached_as(&d, &amy, &name, &[]).await;
+        let again = attached_as(&d, &amy, &name, &[]).await;
+        assert_eq!((again["created"].as_bool(), &again["context_id"]), (Some(false), &first["context_id"]));
+
+        let first_id = id(&first["context_id"]);
+        end(&d, &amy, "archive", first_id).await;
+        let second = attached_as(&d, &amy, &name, &[]).await;
+        assert_eq!(second["created"], true);
+        assert_eq!(id(&second["previous_context"]), first_id);
+        let second_id = id(&second["context_id"]);
+        assert_eq!(placement(&d, second_id), ContextPlacement::Client);
+        let db = d.kernel_db().lock();
+        let performed: Vec<_> = db.list_all_contexts().unwrap().into_iter().filter(|c| c.performer == Some(performer)).collect();
+        assert_eq!(performed.len(), 2, "one context, then exactly one replacement");
+        assert_eq!(db.get_agent_session("agy", "dual-0001", "").unwrap().unwrap().context_id, second_id);
+    }
+
+    /// A subagent takes its session's stored placement, not the rc.toml of
+    /// the moment, and a reattach keeps the session's context.
+    ///
+    /// Falsified by reading rc.toml for a subagent or on reattach.
+    #[tokio::test]
+    async fn subagents_inherit_the_session_placement_after_rc_changes() {
+        let d = rc_dispatcher().await;
+        let (_, amy) = console(&d);
+        let (_, name) = performer_under(&d, "dual", Some(CLIENT_TOML)).await;
+        let session = id(&attached_as(&d, &amy, &name, &[]).await["context_id"]);
+        // The directory stops declaring client sessions, and then declares nonsense.
+        install_rc_script_file(&d, "/config/rc/dual/rc.toml", "").await;
+        let child = id(&attached_as(&d, &amy, &name, &["--subagent", "sub-1"]).await["context_id"]);
+        assert_eq!(placement(&d, child), ContextPlacement::Client);
+        assert_eq!(roles(&d, child), vec!["image".to_string()]);
+        install_rc_script_file(&d, "/config/rc/dual/rc.toml", "[sessions]\nplacement = 7\n").await;
+        let again = attached_as(&d, &amy, &name, &[]).await;
+        assert_eq!((again["created"].as_bool(), id(&again["context_id"])), (Some(false), session));
+        let child2 = id(&attached_as(&d, &amy, &name, &["--subagent", "sub-2"]).await["context_id"]);
+        assert_eq!(placement(&d, child2), ContextPlacement::Client);
+
+        // The converse: a kernel session's subagent stays on the kernel when
+        // the directory later declares client sessions.
+        let (_, plain) = performer_under(&d, "plain", None).await;
+        let kernel = attach_as_session(&d, &amy, &plain, "plain-1", &[]).await;
+        install_rc_script_file(&d, "/config/rc/plain/rc.toml", CLIENT_TOML).await;
+        let kernel_child = attach_as_session(&d, &amy, &plain, "plain-1", &["--subagent", "sub-1"]).await;
+        assert_eq!(placement(&d, kernel), ContextPlacement::Kernel);
+        assert_eq!(placement(&d, kernel_child), ContextPlacement::Kernel);
+    }
+
+    async fn attach_as_session(d: &KjDispatcher, caller: &KjCaller, name: &str, session: &str, extra: &[&str]) -> ContextId {
+        let mut parts = vec!["session", "attach", "--agent", "agy", "--session", session, "--character", name];
+        parts.extend_from_slice(extra);
+        let result = d.dispatch(&argv(&parts), caller).await;
+        assert!(result.is_ok(), "{}", result.message());
+        id(&data(&result)["context_id"])
+    }
+
+    /// The context and its binding are one write: when it fails, neither
+    /// exists, and a retry makes exactly one context. A create script that
+    /// fails leaves the context bound, so a retry attaches to it.
+    ///
+    /// Falsified by writing the binding outside the insert's transaction.
+    #[tokio::test]
+    async fn a_failed_client_create_leaves_nothing_and_a_retry_makes_one() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let d = rc_dispatcher().await;
+        let (_, amy) = console(&d);
+        let (performer, name) = performer_under(&d, "dual", Some(CLIENT_TOML)).await;
+        d.kernel_db().lock().conn_for_test_mut().authorizer(Some(|auth: AuthContext<'_>| match auth.action {
+            AuthAction::Insert { table_name: "agent_sessions" } => Authorization::Deny,
+            _ => Authorization::Allow,
+        })).unwrap();
+        let failed = attach_as(&d, &amy, &name, &[]).await;
+        d.kernel_db().lock().conn_for_test_mut().authorizer(None::<fn(AuthContext<'_>) -> Authorization>).unwrap();
+        assert!(!failed.is_ok(), "{}", failed.message());
+        let count = |d: &KjDispatcher| d.kernel_db().lock().list_all_contexts().unwrap().into_iter().filter(|c| c.performer == Some(performer)).count();
+        assert_eq!(count(&d), 0, "no context row");
+        assert!(d.kernel_db().lock().list_agent_sessions(None).unwrap().is_empty(), "no binding row");
+
+        let retry = attached_as(&d, &amy, &name, &[]).await;
+        assert_eq!(retry["created"], true);
+        assert_eq!(count(&d), 1);
+
+        // A failing create script: the context stays, bound, and is reattached.
+        install_rc_script_file(&d, "/config/rc/dual/create/S30-fail.kai", "false\n").await;
+        let other = attach_as_session(&d, &amy, &name, "dual-0002", &[]).await;
+        let reattached = attach_as_session(&d, &amy, &name, "dual-0002", &[]).await;
+        assert_eq!(other, reattached);
+        assert_eq!(count(&d), 2);
+    }
+
+    /// Drive, a kohai's `done` wake, a drift wake script, a direct request,
+    /// and a person's prompt each start no turn in a client context whose
+    /// performer has a model.
+    ///
+    /// Falsified by removing the turn-start hold.
+    #[tokio::test]
+    async fn no_kernel_turn_starts_in_a_client_context() {
+        let d = rc_dispatcher().await;
+        let (ctx, amy, performer) = client_session(&d).await;
+        let mut requested = d.kernel().turn_flows().subscribe("turn.requested");
+        let blocks = |d: &KjDispatcher| d.block_store().block_snapshots(ctx).unwrap().len();
+        let before = blocks(&d);
+
+        let hex = ctx.to_hex();
+        for parts in [vec!["drive", hex.as_str()], vec!["drive", hex.as_str(), "--if-idle"], vec!["drive", hex.as_str(), "--prompt", "work"]] {
+            let refused = d.dispatch(&argv(&parts), &amy).await;
+            assert!(!refused.is_ok(), "{parts:?}: {}", refused.message());
+            assert!(refused.message().contains("driven by an external client"), "{}", refused.message());
+            assert!(refused.message().contains("kj drift push"), "names the fix: {}", refused.message());
+        }
+        assert_eq!(blocks(&d), before, "a refused drive writes no seed");
+
+        // A kohai under the client context: its `done` script drives `.senpai --if-idle`.
+        let as_session = KjCaller { privileged: true, inv: crate::invocation::Invocation { principal_id: performer, actor_id: performer,
+            ..caller_with_context(ctx).inv }, ..caller_with_context(ctx) };
+        let kohai = d.dispatch(&argv(&["context", "create", "kohai-tester", "--name", "client-kohai"]), &as_session).await;
+        assert!(kohai.is_ok(), "{}", kohai.message());
+        let kohai = id(&data(&kohai)["context_id"]);
+        assert_eq!(d.kernel_db().lock().senpai_of(kohai).unwrap(), Some(ctx));
+        let done = d.dispatch(&argv(&["drive", ".senpai", "--if-idle"]), &KjCaller { privileged: true, ..caller_with_context(kohai) }).await;
+        assert!(!done.is_ok() && done.message().contains("external client"), "{}", done.message());
+
+        // A drift wake script runs `kj drive --if-idle` in the target.
+        install_rc_script_file(&d, "/config/rc/dual/drift/S50-wake.kai", "kj drive --if-idle\n").await;
+        let pushed = d.dispatch(&argv(&["drift", "push", &ctx.to_hex(), "note"]), &amy).await;
+        assert!(pushed.is_ok(), "{}", pushed.message());
+
+        let direct = d.kernel().request_turn(crate::runtime::turn_request::TurnRequest {
+            context_id: ctx, after_block_id: d.block_store().last_block_id(ctx).unwrap(), content: String::new(),
+            principal_id: amy.inv.actor_id, continuation_epoch: None, score: None,
+        });
+        assert!(direct.is_err_and(|e| e.contains("external client")));
+
+        let prompt_blocks = blocks(&d);
+        let prompt = crate::runtime::prompt::submit(d.kernel(), ctx, amy.inv.principal_id, kaijutsu_types::SessionId::new(),
+            crate::runtime::prompt::PromptSource::Text { content: "hello".into() }).await;
+        assert!(prompt.is_err(), "a person's prompt starts no kernel turn here");
+        assert_eq!(blocks(&d), prompt_blocks, "a refused prompt commits no block");
+
+        assert!(requested.try_recv().is_none(), "no turn was requested");
+        assert!(!d.kernel().turn_in_flight(ctx));
+    }
+
+    /// Falsified by waking the context, writing a notice, or claiming delivery.
+    #[tokio::test]
+    async fn ping_to_a_client_context_starts_no_turn_and_writes_nothing() {
+        let d = rc_dispatcher().await;
+        let (ctx, amy, _) = client_session(&d).await;
+        let mut requested = d.kernel().turn_flows().subscribe("turn.requested");
+        let before = d.block_store().block_snapshots(ctx).unwrap().len();
+        let ping = d.dispatch(&argv(&["ping", &ctx.to_hex()]), &amy).await;
+        assert!(ping.is_ok(), "{}", ping.message());
+        let reply = data(&ping);
+        assert_eq!((reply["client_driven"].as_bool(), reply["turn"].as_str()), (Some(true), Some("none")));
+        assert!(!ping.message().contains("pinged"), "no delivery claim: {}", ping.message());
+        assert_eq!(d.block_store().block_snapshots(ctx).unwrap().len(), before, "nothing written");
+        assert!(requested.try_recv().is_none());
+    }
+
+    /// Falsified by letting the rotation reach its successor: the context,
+    /// its slots, and its binding would change.
+    #[tokio::test]
+    async fn rotate_refuses_a_client_context_before_any_write() {
+        let d = rc_dispatcher().await;
+        let (ctx, amy, _) = client_session(&d).await;
+        let snapshot = |d: &KjDispatcher| {
+            let db = d.kernel_db().lock();
+            let row = db.get_context(ctx).unwrap().unwrap();
+            (format!("{row:?}"), format!("{:?}", db.list_context_slots(ctx).unwrap()),
+                db.list_all_contexts().unwrap().len(), db.get_agent_session("agy", "dual-0001", "").unwrap())
+        };
+        let before = snapshot(&d);
+        let binding_before = format!("{:?}", d.kernel().broker().binding(&ctx).await.expect("bound"));
+        let refused = d.dispatch(&argv(&["context", "rotate", &ctx.to_hex()]), &KjCaller { confirmed: true, ..amy.clone() }).await;
+        assert!(!refused.is_ok(), "{}", refused.message());
+        assert!(refused.message().contains("attach again"), "names the fix: {}", refused.message());
+        assert_eq!(snapshot(&d), before);
+        assert_eq!(format!("{:?}", d.kernel().broker().binding(&ctx).await.expect("still bound")), binding_before);
     }
 
     #[test]

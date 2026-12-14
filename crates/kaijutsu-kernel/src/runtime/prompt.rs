@@ -72,8 +72,10 @@ pub async fn submit(
         let turn_live = kernel.turn_in_flight(context);
         (admission, kernel.turns().begin(context), turn_live)
     };
-    // A turn with no performer or reviewer cannot start, so the input is
-    // refused before it commits. Startup checks again for the race.
+    // A turn with no performer or reviewer cannot start, nor one in a
+    // client-driven context, so the input is refused before it commits.
+    // Startup checks again for the race.
+    kernel.client_placement_hold(context)?;
     super::turn_identity::resolve_for_context(kernel, context).await?;
     let documents = kernel.blocks();
     let (after_block_id, tool_ctx, submit) = match source {

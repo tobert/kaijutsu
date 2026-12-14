@@ -11,6 +11,7 @@
 //! kj binding allow  <cap> [<ctx>]
 //! kj binding revoke <cap> [<ctx>]
 //! kj binding reset  [<ctx>]          # clear → deny-all (deny-by-default)
+//! kj binding profile <session|native> [<ctx>]
 //! ```
 //!
 //! A `<cap>` is one of:
@@ -85,6 +86,19 @@ enum BindingCommand {
     /// Clear the binding → deny-all (deny-by-default).
     #[command(alias = "clear")]
     Reset {
+        /// Target context: . (default) | .parent | <label> | <hex prefix>
+        ctx: Option<String>,
+    },
+    /// Check that a grant profile fits the context's stored placement: exit 0
+    /// when it fits, exit 1 when it does not. `session` fits a context an
+    /// external client drives; `native` fits a context the kernel runs. It
+    /// grants nothing itself: run it first under `set -e`, then the profile's
+    /// `kj binding allow` lines. It reads the stored placement, never
+    /// `KJ_PLACEMENT`.
+    Profile {
+        /// Profile: session | native
+        #[arg(value_parser = ["session", "native"])]
+        profile: String,
         /// Target context: . (default) | .parent | <label> | <hex prefix>
         ctx: Option<String>,
     },
@@ -167,7 +181,39 @@ impl KjDispatcher {
                 self.binding_mutate(&cap, ctx.as_deref(), caller, false).await
             }
             BindingCommand::Reset { ctx } => self.binding_reset(ctx.as_deref(), caller).await,
+            BindingCommand::Profile { profile, ctx } => self.binding_profile(&profile, ctx.as_deref(), caller),
         }
+    }
+
+    /// `kj binding profile`: refuse a profile that does not fit the stored
+    /// placement, so a forged environment cannot select another profile.
+    fn binding_profile(&self, profile: &str, ctx: Option<&str>, caller: &KjCaller) -> KjResult {
+        use crate::kernel_db::ContextPlacement;
+        let db = self.kernel_db().lock();
+        let ctx_id = match resolve_context_arg(ctx, caller, &db) {
+            Ok(id) => id,
+            Err(e) => return KjResult::Err(format!("kj binding profile: {e}")),
+        };
+        let placement = match db.context_placement(ctx_id) {
+            Ok(placement) => placement,
+            Err(e) => return KjResult::Err(format!("kj binding profile: {e}")),
+        };
+        let fits = match placement {
+            ContextPlacement::Client => "session",
+            ContextPlacement::Kernel => "native",
+        };
+        let name = db.context_name(ctx_id);
+        if profile != fits {
+            return KjResult::Err(format!(
+                "kj binding profile: context {name} has placement {}, which fits the `{fits}` profile, not `{profile}`; \
+                 nothing was granted. Request `kj binding profile '{fits}'`",
+                placement.as_str()
+            ));
+        }
+        KjResult::ok_with_data(
+            format!("context {name} has placement {}; the `{profile}` profile fits", placement.as_str()),
+            serde_json::json!({ "context_id": ctx_id.to_hex(), "profile": profile, "placement": placement.as_str() }),
+        )
     }
 
     async fn binding_show(&self, ctx: Option<&str>, caller: &KjCaller) -> KjResult {
@@ -421,7 +467,7 @@ impl Classify for BindingArgs {
 impl Classify for BindingCommand {
     fn effect(&self) -> Effect {
         match self {
-            BindingCommand::Show { .. } => Effect::Read,
+            BindingCommand::Show { .. } | BindingCommand::Profile { .. } => Effect::Read,
             BindingCommand::Allow { .. }
             | BindingCommand::Revoke { .. }
             | BindingCommand::Reset { .. } => Effect::Write,

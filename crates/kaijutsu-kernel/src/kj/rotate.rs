@@ -432,6 +432,15 @@ impl KjDispatcher {
         if predecessor.is_archived() {
             return KjResult::Err(format!("kj context rotate: {name} is archived; rotate a live context"));
         }
+        // A successor would re-copy the character's current model; refuse
+        // before anything is written.
+        match self.kernel_db().lock().context_placement(predecessor.context_id) {
+            Ok(crate::kernel_db::ContextPlacement::Kernel) => {}
+            Ok(crate::kernel_db::ContextPlacement::Client) => {
+                return KjResult::Err(format!("kj context rotate: {}", super::context::client_rotation_refusal(&name)));
+            }
+            Err(e) => return KjResult::Err(format!("kj context rotate: {e}")),
+        }
         // Rotation archives the predecessor at its last step; refuse before
         // the successor and its lifecycle run.
         match self.kernel_db().lock().held_drift_refusal(predecessor.context_id) {

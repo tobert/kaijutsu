@@ -150,6 +150,11 @@ impl KjDispatcher {
             return KjResult::Err(format!("kj drive: {why}"));
         }
 
+        // A client-driven context runs no kernel turn; refuse before the seed.
+        if let Err(why) = self.kernel().client_placement_hold(target) {
+            return KjResult::Err(format!("kj drive: {why}"));
+        }
+
         // A wake leaves a busy context alone before it writes anything. The
         // admission below settles the race with a turn that starts meanwhile.
         if parsed.if_idle && self.kernel().turn_in_flight(target) {

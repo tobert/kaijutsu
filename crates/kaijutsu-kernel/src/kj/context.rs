@@ -402,7 +402,21 @@ pub(crate) enum CharacterPlacement {
     Shadow { performer: kaijutsu_types::PrincipalId, senpai: ContextId, model_role: &'static str },
     /// The context is the successor of `predecessor`: its character, with
     /// the character's model and slots copied fresh and the predecessor's senpai.
+    /// A client-driven predecessor refuses.
     Rotate { predecessor: ContextId },
+    /// The context mirrors an external agent session that drives it, performed
+    /// by `performer` under `senpai`: the character's slots are copied except
+    /// `model` and `distill`, and its placement is `client` for its life.
+    Session { performer: kaijutsu_types::PrincipalId, senpai: ContextId },
+}
+
+/// The refusal for rotating a client-driven context, which would re-copy the
+/// character's current model into a successor.
+pub(crate) fn client_rotation_refusal(name: &str) -> String {
+    format!(
+        "{name} is driven by an external client, and rotating it would start a context the kernel runs; \
+         nothing changed. End the client session, then attach again for a fresh context"
+    )
 }
 
 /// Insert a new context only while its model approval assignment is valid.
@@ -457,7 +471,14 @@ pub(crate) fn insert_new_context_rows(db: &KernelDb, row: &ContextRow, placement
             Some(performer)
         }
         CharacterPlacement::Rotate { predecessor } => {
+            if db.context_placement(predecessor)? == crate::kernel_db::ContextPlacement::Client {
+                return Err(KernelDbError::Validation(client_rotation_refusal(&db.context_name(predecessor))));
+            }
             let performer = db.require_context_character(predecessor)?.principal_id;
+            live_character(performer)?;
+            Some(performer)
+        }
+        CharacterPlacement::Session { performer, .. } => {
             live_character(performer)?;
             Some(performer)
         }
@@ -474,6 +495,9 @@ pub(crate) fn insert_new_context_rows(db: &KernelDb, row: &ContextRow, placement
         }
         CharacterPlacement::Shadow { performer, senpai, model_role } => {
             db.write_context_character_modeled(row.context_id, performer, Some(senpai), None, Some(model_role))?;
+        }
+        CharacterPlacement::Session { performer, senpai } => {
+            db.write_context_character_client(row.context_id, performer, Some(senpai))?;
         }
         CharacterPlacement::Rotate { predecessor } => {
             // The successor rides the predecessor's beat tracks, as a fork does.
@@ -746,6 +770,7 @@ impl KjDispatcher {
                     &character,
                     cwd_optional,
                     *config,
+                    None,
                     caller,
                 ))
                 .await
@@ -1128,6 +1153,11 @@ impl KjDispatcher {
     /// `kj context create`: makes a new context performed by `character`,
     /// answering to the caller's context (or `--senpai` if authorized).
     /// `--parent` is provenance only and defaults to the caller's context.
+    ///
+    /// With `client_session`, the context is client-driven
+    /// ([`CharacterPlacement::Session`]) and the session's binding is written
+    /// for it in the transaction that inserts it, before any rc script runs;
+    /// the create scripts see `KJ_PLACEMENT=session`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn context_create(
         &self,
@@ -1137,6 +1167,7 @@ impl KjDispatcher {
         character: &str,
         cwd_optional: bool,
         config: ContextConfigArgs,
+        client_session: Option<&crate::kernel_db::AgentSessionRow>,
         caller: &KjCaller,
     ) -> KjResult {
         let mut cfg: ContextConfig = config.into();
@@ -1394,7 +1425,14 @@ impl KjDispatcher {
                     Err(e) => return KjResult::Err(format!("kj context create: {e}")),
                 }
             }
-            if let Err(e) = insert_new_context_checked(&db, &row, CharacterPlacement::Start { performer, senpai: Some(senpai_ctx) }) {
+            let inserted = match client_session {
+                None => insert_new_context_checked(&db, &row, CharacterPlacement::Start { performer, senpai: Some(senpai_ctx) }),
+                Some(binding) => db.in_transaction(|db| {
+                    insert_new_context_rows(db, &row, CharacterPlacement::Session { performer, senpai: senpai_ctx })?;
+                    db.upsert_agent_session(&crate::kernel_db::AgentSessionRow { context_id: new_id, ..binding.clone() })
+                }),
+            };
+            if let Err(e) = inserted {
                 return KjResult::Err(format!("kj context create: {e}"));
             }
             crate::runtime::admission::ContextAdmission::for_inserted(&row)
@@ -1420,10 +1458,16 @@ impl KjDispatcher {
         // failures retain their Error blocks. Lifecycle bookkeeping faults
         // report the committed state; retained settlement retries without
         // running source. Rebind only repairs a missing loadout.
+        // Information for the scripts only: grants follow the stored placement.
+        let vars = match client_session {
+            Some(_) => std::collections::HashMap::from([("KJ_PLACEMENT".to_string(), "session".to_string())]),
+            None => std::collections::HashMap::new(),
+        };
         let lifecycle = crate::rc::run(
             self,
             crate::rc::RcInvocation {
                 parent: parent_id,
+                vars,
                 ..crate::rc::RcInvocation::new("create", &admission, &caller.cancel)
             },
             caller,
