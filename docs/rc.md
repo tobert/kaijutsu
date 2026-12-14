@@ -79,6 +79,34 @@ The kernel runs `/config/rc/<rc_dir>/<verb>/SXX-name.kai` in lexical order
 | `archive` | Before `kj context archive` or `kj character retire` commits | Conclude and archive child contexts answered to this context (`S90-children.kai`). |
 | `done` | After an autonomous turn ends | Tell the senpai how it ended and wake it (kohai `S10-notify.kai`). |
 
+### `rc.toml`: what a directory declares
+
+An rc directory may declare client-driven sessions in `rc.toml` at its root:
+
+```toml
+[sessions]
+placement = "client"
+```
+
+`kj session attach` reads `/config/rc/<rc_dir>/rc.toml` when it creates a
+session's context. With the declaration, the context is client-driven: it
+gets the character's slots except `model` and `distill`, its placement is
+stored as `client` for its life, and its session binding is written in the
+same transaction, before the create scripts run. The kernel runs no turns in
+it (`docs/contexts.md`, "Agent sessions"). A subagent takes its session's
+stored placement. No `rc.toml`, or none with `[sessions]`, keeps kernel
+placement. An unknown key, a `placement` other than `"client"`, or a file the
+kernel cannot read refuses the attach with exit 1, names the file and the
+key, and creates nothing. No shipped directory declares it.
+
+`kj binding profile 'session'|'native'` exits 1 when the profile does not fit
+the stored placement, so a create script grants a profile only after the
+kernel accepts it:
+
+```sh
+kj binding profile "${KJ_PLACEMENT:-native}" && kj binding allow 'exec'
+```
+
 ### `.kai` scripts vs. `.md` companion data
 - Only `SXX-name.kai` files are executed. Before running a verb, the kernel
   snapshots the `.kai` programs and records a durable run in `rc_runs` and
@@ -88,7 +116,9 @@ The kernel runs `/config/rc/<rc_dir>/<verb>/SXX-name.kai` in lexical order
   ```sh
   cat "${0%.kai}.md" | kj context instruction add
   ```
-- Scripts receive `KJ_CHARACTER` (performer name), `KJ_RC_DIR`, context
+- Scripts receive `KJ_CHARACTER` (performer name), `KJ_RC_DIR`,
+  `KJ_PLACEMENT=session` on `create` for a client-driven session (information
+  only; `kj binding profile` reads the stored placement), context
   environment variables (`kj context env`), `ROTATED_FROM` (on rotation), and
   verb-specific variables (`KJ_PARENT_BLOCK_COUNT` on `fork`, submit/tick
   facts, `KJ_DONE_STATUS`, `KJ_DONE_FEEDBACK`, `KJ_TURN_ID`, `KJ_INPUT_BLOCK`,

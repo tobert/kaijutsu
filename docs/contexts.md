@@ -188,6 +188,14 @@ the app. The kernel owns the binding: table `agent_sessions` keys
   parent and senpai are the live session's context.
 - **`kj session list|show`** read the bindings. A context is an MCP session
   (`is_mcp_session`) when a binding names it.
+- **Client-driven sessions.** When the performer's rc directory declares
+  `[sessions] placement = "client"` in `rc.toml` (`docs/rc.md`, "`rc.toml`:
+  what a directory declares"), the new context is client-placed: no `model`
+  or `distill` slot, and no kernel turn ever. `kj drive`, a kohai's `done`
+  wake, and drift wake scripts refuse with exit 1 and name `kj drift push`.
+  `kj ping` starts no turn, writes nothing, and returns `{"client_driven":
+  true, "turn": "none"}` with exit 0. `kj context rotate` refuses before any
+  write; end the client session and attach again for a fresh context.
 
 `kaijutsu-mcp`, the stdio MCP server each Claude Code session starts, binds
 lazily: the first hook event or tool call that names a session runs
