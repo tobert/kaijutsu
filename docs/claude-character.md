@@ -32,6 +32,26 @@ every other bridge character keep today's behavior exactly. Extending the
 placement to `mcp` is a separate change, brought to review with compatibility
 evidence.
 
+### Declaring client-driven sessions
+
+An rc directory declares client-driven sessions in `rc.toml` at its root,
+`/config/rc/<rc_dir>/rc.toml`:
+
+```toml
+[sessions]
+placement = "client"
+```
+
+`kj session attach` reads the performer's `rc.toml` from the live rc tree
+when it creates a context. With no `rc.toml`, or no `[sessions]` table, the
+session keeps today's behavior. An unknown table, an unknown key, or a
+`placement` other than `"client"` refuses the attach with exit 1, names the
+file and the key, and creates no context and no `agent_sessions` row. The
+declaration is generic to agent sessions: any agent host (`claude-code`,
+`codex`, an Antigravity bridge) gets the placement when its performer's rc
+directory declares it. `rc.toml` holds rc-directory behavior only; bootstrap
+metadata such as the model lives in `character.toml`.
+
 ## Kernel change: persisted placement decides inference
 
 1. **Persisted placement.** Add `CharacterPlacement::Session { performer,
@@ -69,11 +89,6 @@ evidence.
   adds; it is never inherited from a bridged session.
 - **`gate.toml`:** `[rc.claude]` starts from `[rc.mcp]` with `uncovered =
   "ask"` instead of `"allow"`.
-- **No privileged native identity.** `kj character model set` refuses a
-  character whose rc directory is `mcp`, or any rc directory without a native
-  profile, and names the fix: `kj character set '<name>' --rc 'claude'`
-  first. Without this, an `mcp` character given a model would perform native
-  contexts with the `mcp` loadout, which includes `operator`.
 
 ## The shipped rc directory: `assets/defaults/rc/claude/`
 
@@ -81,7 +96,8 @@ evidence.
   outside agent has its own system prompt.
 - `create/S10-binding.kai`: requests the profile matching its placement.
 - `S45-shell-guard` and `S50-council-seats`, as the seed tests require.
-- `character.toml`: `model = "none"` and `client_sessions = true`.
+- `rc.toml`: `[sessions] placement = "client"`.
+- `character.toml`: `model = "none"`.
 - No keys, host names, paths, or credentials in any seed file.
 
 ## Model choice
@@ -110,8 +126,8 @@ the unset. Existing contexts keep the model slot they were created with.
   content over local edits, so an installation with a customized
   `rc/claude/` runs it without `--force`. Bootstrap and `kj character
   create` leave an existing `claude` row unchanged. An existing `claude` with
-  rc `mcp` keeps working as a bridge character and cannot take a model until
-  it moves to rc `claude`.
+  rc `mcp` keeps working as a bridge character. Give it a model only after it
+  moves to rc `claude`; see "Open questions" for the proposed guard.
 
 ## Activation order
 
@@ -153,13 +169,22 @@ Each test fails when the guarantee it names is removed.
   row, and a retry creates exactly one context.
 - `rc/mcp/` sessions are unchanged: same slots, grants, and ping behavior as
   before the change.
-- `model set` refuses an rc `mcp` character.
+- `kj session attach` with no `rc.toml` or no `[sessions]` table behaves as
+  before; a valid declaration places the session on the client; a malformed
+  one refuses and creates no context and no `agent_sessions` row.
 - Bootstrap fails closed on an unknown `character.toml` key or a bad model
   value, and creates `claude` with no model from a good one.
 - Seed tests pass with `rc/claude/`; reseed without `--force` leaves a
   modified `claude/create/S00-stance.md` unchanged.
 
-## Open question
+## Open questions
 
 - Should a native `claude` context drift to a bridged context of the same
   character directly, or only through its senpai?
+- **A guard against a privileged native identity.** Proposal: `kj character
+  model set` refuses a character whose rc directory is `mcp`, or any rc
+  directory without a native profile, and names the fix: `kj character set
+  '<name>' --rc 'claude'` first. Without it, an `mcp` character given a model
+  performs native contexts with the `mcp` loadout, which includes `operator`.
+  The guard changes existing behavior, so it goes to a separate review with
+  compatibility evidence.
