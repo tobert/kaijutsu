@@ -46,6 +46,13 @@ Each track is an isolated clock domain and execution lane.
 - **RenderCue wire contract:** Cues on the beat wire are MIME-keyed and carry CAS hashes; raw media bytes stay out-of-band in CAS.
 - **Transport control:** `kj transport` and `kj play` manage playhead state, sync, and track arming.
 
+To give a context clock control, run `kj binding allow transport '<context>'`
+from the console. For future contexts, add `kj binding allow transport` to
+the performer's `create` lifecycle. The grant exposes `kj transport` in
+`kj help` without giving the context `house` or `kj play`. The shell gate
+still evaluates each submission. `kj transport repeat` also needs `drive`
+and a track attachment.
+
 To watch a musician in Bevy, run `kj transport list` and open the context
 in the SCORE column with `kj context switch '<score-id>'`. Conversation
 engraves the ABC source inline. Scripts can read the full score context ID and

@@ -587,14 +587,16 @@ impl KjDispatcher {
 
         // House and senpai verbs are refused here, before any handler (or the
         // destructive-verb latch) runs.
-        if house::is_house_verb(cmd) {
-            if let Err(refusal) = self.require_house(caller, cmd) {
-                return refusal;
+        if house::is_house_verb(cmd) || house::is_senpai_verb(cmd) {
+            match self.verb_restrictions(caller) {
+                Ok(Some(binding)) if !house::allows(&binding, cmd) => return KjResult::Err(format!(
+                    "kj {cmd}: not part of this context's work. `kj help` lists the commands this context uses."
+                )),
+                Err(e) => return KjResult::Err(format!(
+                    "kj {cmd}: authorization unavailable: {e}. The loadout could not be read, so the verb is refused."
+                )),
+                _ => {}
             }
-        } else if house::is_senpai_verb(cmd)
-            && let Err(refusal) = self.require_senpai_or_house(caller, cmd)
-        {
-            return refusal;
         }
 
         // Verb class: kj/effect.rs. A Destroy verb latches here,
@@ -775,85 +777,31 @@ impl KjDispatcher {
         }
     }
 
-    /// The `kj help` text for `caller`: house seats see all verbs, senpai seats
-    /// see worker + senpai verbs, and workers see worker verbs only.
     fn help_for(&self, caller: &KjCaller) -> String {
         let full = include_str!("../../docs/help/kj.md");
-        let has_house = self.holds_house(caller).unwrap_or(false);
-        let has_senpai = has_house || self.holds_senpai(caller).unwrap_or(false);
-        house::filter_help(full, has_house, has_senpai)
-    }
-
-    /// Whether `caller` holds `house` (privileged callers, unjoined shells, and
-    /// live root actors hold it in any context; DB read failure returns `Err`).
-    fn holds_house(&self, caller: &KjCaller) -> Result<bool, String> {
-        self.holds_seat_cap(caller, &crate::mcp::Capability::House)
-    }
-
-    /// Whether `caller` holds the `senpai` capability (or is privileged / root / bare shell).
-    fn holds_senpai(&self, caller: &KjCaller) -> Result<bool, String> {
-        self.holds_seat_cap(caller, &crate::mcp::Capability::Senpai)
-    }
-
-    fn holds_seat_cap(&self, caller: &KjCaller, cap: &crate::mcp::Capability) -> Result<bool, String> {
-        if caller.privileged {
-            return Ok(true);
+        match self.verb_restrictions(caller) {
+            Ok(None) => full.to_string(),
+            Ok(Some(binding)) => house::filter_help(full, &binding),
+            Err(_) => house::filter_help(full, &crate::mcp::ContextToolBinding::default()),
         }
+    }
+
+    /// Only privileged callers, bare shells and live root actors bypass the
+    /// top-level filter. A missing binding grants no restricted verbs.
+    fn verb_restrictions(&self, caller: &KjCaller) -> Result<Option<crate::mcp::ContextToolBinding>, String> {
         let Some(ctx) = caller.inv.context_id else {
-            return Ok(true);
+            return Ok(None);
         };
-        let db = self.kernel_db();
-        let db = db.lock();
+        if caller.privileged {
+            return Ok(None);
+        }
+        let db = self.kernel_db().lock();
         if db.get_character(caller.inv.actor_id).map_err(|e| e.to_string())?.is_some_and(|c| c.is_live_root()) {
-            return Ok(true);
+            return Ok(None);
         }
         db.get_context_binding(ctx)
-            .map(|b| b.is_some_and(|b| b.allows(cap)))
+            .map(|binding| Some(binding.unwrap_or_default()))
             .map_err(|e| e.to_string())
-    }
-
-    /// Refuse a house verb to a context without the `house` capability. The
-    /// message says the verb is outside this context's work and does not say
-    /// how to widen the loadout: a worker is not meant to go looking.
-    fn require_house(&self, caller: &KjCaller, verb: &str) -> Result<(), KjResult> {
-        match self.holds_house(caller) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(KjResult::Err(format!(
-                "kj {verb}: not part of this context's work. `kj help` lists the commands this context uses."
-            ))),
-            Err(e) => Err(KjResult::Err(format!(
-                "kj {verb}: authorization unavailable: {e}. The loadout could not be read, \
-                 so the verb is refused."
-            ))),
-        }
-    }
-
-    /// Refuse a senpai orchestration verb to a context without `senpai` or
-    /// `house`. For `drive` and `interrupt`, a seat that explicitly holds `drive` (such as a
-    /// kohai waking `.senpai`) is also allowed through to the verb's
-    /// own scope check.
-    fn require_senpai_or_house(&self, caller: &KjCaller, verb: &str) -> Result<(), KjResult> {
-        let allowed = match self.holds_house(caller) {
-            Ok(true) => Ok(true),
-            Ok(false) => match self.holds_senpai(caller) {
-                Ok(true) => Ok(true),
-                Ok(false) if matches!(verb, "drive" | "interrupt") => {
-                    self.holds_seat_cap(caller, &crate::mcp::Capability::Drive)
-                }
-                other => other,
-            },
-            Err(e) => Err(e),
-        };
-        match allowed {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(KjResult::Err(format!(
-                "kj {verb}: not part of this context's work. `kj help` lists the commands this context uses."
-            ))),
-            Err(e) => Err(KjResult::Err(format!(
-                "kj {verb}: authorization unavailable: {e}. The loadout could not be read, \
-                 so the verb is refused."
-            ))),
-        }
     }
 
     // Accessors for subcommand modules
@@ -2674,6 +2622,45 @@ mod house_verb_tests {
         let listed = verbs_listed(d.dispatch(&[s("help")], &caller).await.message());
         for verb in house::HOUSE_VERBS.iter().chain(&["ledger", "rc", "binding"]) {
             assert!(listed.iter().any(|v| v == verb), "house help lacks {verb}: {listed:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_grant_exposes_only_transport_without_house() {
+        let d = test_dispatcher().await;
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Transport);
+        let caller = caller_bound(&d, "conductor", &binding);
+        let tempo = d.dispatch(&[s("transport"), s("tempo"), s("0")], &caller).await;
+        assert!(tempo.message().contains("positive BPM"), "{}", tempo.message());
+        let listed = verbs_listed(d.dispatch(&[s("help")], &caller).await.message());
+        assert!(listed.iter().any(|v| v == "transport"));
+        for verb in ["audio", "play", "system", "backend", "ledger", "drive", "interrupt"] {
+            assert!(!listed.iter().any(|v| v == verb), "{verb}");
+            assert!(d.dispatch(&[s(verb), s("--help")], &caller).await.message().contains(REFUSAL), "{verb}");
+        }
+    }
+
+    #[tokio::test]
+    async fn house_visibility_does_not_grant_transport_control() {
+        let d = test_dispatcher().await;
+        let caller = caller_bound(&d, "house", &house_binding());
+        let tempo = d.dispatch(&[s("transport"), s("tempo"), s("0")], &caller).await;
+        assert!(tempo.message().contains("lacks the 'transport' capability"), "{}", tempo.message());
+    }
+
+    #[tokio::test]
+    async fn drive_alone_exposes_drive_and_interrupt_but_not_transport() {
+        let d = test_dispatcher().await;
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Drive);
+        let caller = caller_bound(&d, "driver", &binding);
+        let listed = verbs_listed(d.dispatch(&[s("help")], &caller).await.message());
+        for verb in ["drive", "interrupt", "transport", "ledger"] {
+            let visible = matches!(verb, "drive" | "interrupt");
+            assert_eq!(listed.iter().any(|v| v == verb), visible, "{verb}");
+            let result = d.dispatch(&[s(verb), s("--help")], &caller).await;
+            assert_eq!(!result.message().contains(REFUSAL), visible, "{verb}");
         }
     }
 

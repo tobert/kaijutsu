@@ -1,16 +1,16 @@
 //! The house verbs: the `kj` verbs that run the kaijutsu house itself.
 //!
-//! A worker context (coder, toolie, musician) does its task and does not need
-//! to administer the kernel. Its loadout leaves out the `house` capability, so
-//! these verbs are refused and left out of `kj help`. This narrows focus; it
-//! is not a security boundary (`docs/instrument-design.md`, "Many hands, one
-//! trust boundary"). The verb's own capability (`operator`, `drive`, ...)
-//! still applies on top.
+//! Workers see the verbs their loadout exposes. A dedicated grant can
+//! expose one verb without exposing the rest of the house. Handlers still
+//! check their own capabilities and targets. See `docs/instrument-design.md`,
+//! "Many hands, one trust boundary".
 //!
 //! Every top-level verb is in exactly one table. A test walks the verbs the
 //! command tree reflects, so a new verb fails until it is classified here.
 
-/// Top-level verbs that need the `house` capability (kernel administration).
+use crate::mcp::{Capability, ContextToolBinding};
+
+/// House verbs. A dedicated transport grant also exposes `kj transport`.
 pub(crate) const HOUSE_VERBS: &[&str] = &[
     "alias", "attach", "audio", "backend", "binding", "cc", "config", "council", "cp",
     "db", "doc", "embedding", "gate", "hook", "mcp", "midi", "play", "policy",
@@ -43,7 +43,7 @@ fn canonical(word: &str) -> &str {
         .map_or(word, |(_, verb)| verb)
 }
 
-/// True if `word` names a house-only verb.
+/// True if `word` names a house verb.
 pub(crate) fn is_house_verb(word: &str) -> bool {
     HOUSE_VERBS.contains(&canonical(word))
 }
@@ -53,14 +53,21 @@ pub(crate) fn is_senpai_verb(word: &str) -> bool {
     SENPAI_VERBS.contains(&canonical(word))
 }
 
-/// `kj help` text filtered for a seat's capabilities:
-/// - `has_house`: keeps all verbs.
-/// - `has_senpai` (without `has_house`): keeps worker + senpai verbs, drops house verbs.
-/// - neither: keeps worker verbs only, drops both house and senpai verbs.
-pub(crate) fn filter_help(help: &str, has_house: bool, has_senpai: bool) -> String {
-    if has_house {
-        return help.to_string();
+/// Top-level visibility and dispatch share this check. Handlers still enforce
+/// their own capability and target constraints.
+pub(crate) fn allows(binding: &ContextToolBinding, word: &str) -> bool {
+    let verb = canonical(word);
+    if binding.allows(&Capability::House) {
+        return true;
     }
+    if is_house_verb(verb) {
+        return verb == "transport" && binding.allows(&Capability::Transport);
+    }
+    !is_senpai_verb(verb) || binding.allows(&Capability::Senpai)
+        || (matches!(verb, "drive" | "interrupt") && binding.allows(&Capability::Drive))
+}
+
+pub(crate) fn filter_help(help: &str, binding: &ContextToolBinding) -> String {
     let mut out = String::with_capacity(help.len());
     let mut group = Group::default();
     let mut in_commands_section = false;
@@ -80,7 +87,7 @@ pub(crate) fn filter_help(help: &str, has_house: bool, has_senpai: bool) -> Stri
         } else if in_commands_section && in_fence {
             if !line.starts_with([' ', '\t']) && !line.trim().is_empty() {
                 let verb = line.split_whitespace().next().unwrap_or("");
-                dropping = is_house_verb(verb) || (!has_senpai && is_senpai_verb(verb));
+                dropping = !allows(binding, verb);
                 group.entries += 1;
                 group.kept += usize::from(!dropping);
             }
@@ -101,7 +108,7 @@ pub(crate) fn filter_help(help: &str, has_house: bool, has_senpai: bool) -> Stri
 /// `kj help` text without house or senpai verbs (worker view).
 #[cfg(test)]
 pub(crate) fn without_house_verbs(help: &str) -> String {
-    filter_help(help, false, false)
+    filter_help(help, &ContextToolBinding::default())
 }
 
 /// One `### ` group of the command list, held until its end decides
