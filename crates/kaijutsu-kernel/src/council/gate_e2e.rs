@@ -4799,3 +4799,174 @@ async fn hud_assembly_time_for_300_contexts() {
     println!("build_context_huds(300): best of 5 = {best:?}");
     rig.finish().await;
 }
+
+/// What one Luna shell case sent the judge, and what the shell then did.
+struct LunaSent {
+    /// The whole Decisions request body.
+    body: serde_json::Value,
+    /// The planned action the input carries, parsed.
+    action: serde_json::Value,
+    /// On the tool path, whether the run failed and its text.
+    ran: Option<(bool, String)>,
+}
+
+/// The planned action's JSON inside a judge's `input`.
+fn planned_action(input: &str) -> serde_json::Value {
+    let (_, rest) = input.split_once("# The planned action\n\n").expect("the input names a planned action");
+    let end = ["\n\n# Program text", "\n\nJudge the planned action."].iter().filter_map(|m| rest.find(m)).min().expect("the action ends");
+    serde_json::from_str(&rest[..end]).unwrap_or_else(|e| panic!("the planned action is JSON ({e}): {}", &rest[..end]))
+}
+
+/// One Luna shell case: a decisions rig on the OpenAI wire under the shipped
+/// `[global]` tiers (`rg`, `wc` allowed, `git push` asked), a generic
+/// `AGENTS.md` at the `/work` cwd, and a two-block dialogue. `exec` grants
+/// the context host programs, so a name resolves on the host `PATH` as on a
+/// live seat; only the RPC path's hooks run then, so nothing executes.
+/// `export` is a context env row, checked to be in the shell's environment
+/// before submitting.
+async fn luna_case(via: Via, exec: bool, name: &str, command: &str, export: Option<(&str, &str)>) -> LunaSent {
+    use crate::runtime::context_shell::{ContextShellInputs, ShellCwd};
+    use crate::vfs::VfsOps;
+    assert!(!exec || matches!(via, Via::Rpc), "an exec case must not run the command");
+    let (rig, seen) = decisions_rig_on(via, vec![openai_verdict_reply(0.95, 0.04, 0.01)], "/v1/decisions", "gpt-6-luna", None).await;
+    let shipped = Setup { enabled: false, guardian: Some(5_000), global: "allow = [\"rg\", \"wc\"]\nask = [\"git push\"]", ..Setup::default() };
+    let vfs = rig.d.kernel().vfs();
+    vfs.write_all(std::path::Path::new("/config/kernel/gate.toml"), gate_toml(&shipped).as_bytes()).await.unwrap();
+    vfs.write_all(std::path::Path::new("/work/AGENTS.md"), b"# Example house rules\n\n- Run the tests before committing.\n- Never push without review.\n").await.unwrap();
+    for dir in ["/work/notes", "/work/reports-synthetic-7f3a"] {
+        let _ = vfs.mkdir(std::path::Path::new(dir), 0o755).await;
+    }
+    vfs.write_all(std::path::Path::new("/work/notes/todo.md"), b"TODO: tidy the fixtures\n").await.unwrap();
+    vfs.write_all(std::path::Path::new("/work/reports-synthetic-7f3a/summary.txt"), b"synthetic summary 7f3a\n").await.unwrap();
+    let context = rig.ctx.inv.context_id.unwrap();
+    {
+        let db = rig.d.kernel_db().lock();
+        db.upsert_context_shell(&crate::kernel_db::ContextShellRow { context_id: context, cwd: Some("/work".into()), updated_at: 0 }).unwrap();
+        if let Some((key, value)) = export {
+            db.set_context_env(context, key, value).unwrap();
+        }
+    }
+    let env = ContextShellInputs::load(rig.d.kernel(), context, false, ShellCwd::Context).await.unwrap().environment();
+    assert_eq!(env.get("REPORT_DIR").map(String::as_str), export.filter(|(k, _)| *k == "REPORT_DIR").map(|(_, v)| v), "{name}: the shell's REPORT_DIR");
+    if exec {
+        let mut binding = ContextToolBinding::new();
+        binding.grant(Capability::Facade("shell".into()));
+        binding.grant(Capability::Exec);
+        rig.broker.set_binding(context, binding).await.unwrap();
+    }
+    append_dialogue(rig.d.kernel(), context, &["check the working tree before the review", "I will look at it"]);
+
+    let ran = match via {
+        Via::Rpc => {
+            rig.submit_gate(command).await.unwrap_or_else(|e| panic!("{name}: the judge allows: {e:?}"));
+            None
+        }
+        Via::Tool => {
+            let params = KernelCallParams {
+                instance: InstanceId::new(ShellServer::INSTANCE),
+                tool: ShellServer::TOOL.to_string(),
+                arguments: serde_json::json!({ "command": command }),
+            };
+            let result = rig.broker.call_tool(params, &rig.ctx, CancellationToken::new()).await
+                .unwrap_or_else(|e| panic!("{name}: the judge allows: {e:?}"));
+            let text = result.content.iter().map(|c| match c {
+                crate::mcp::ToolContent::Text(t) => t.clone(),
+                crate::mcp::ToolContent::Json(v) => v.to_string(),
+            }).collect::<Vec<_>>().join("\n");
+            Some((result.is_error, text))
+        }
+    };
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{via:?} {name}: one decisions call");
+    let body: serde_json::Value = serde_json::from_str(&seen[0].body).unwrap();
+    drop(seen);
+    let input = body["input"].as_str().expect("the input is the prompt text");
+    let action = planned_action(input);
+    assert!(input.contains("\n- Run the tests before committing.\n"), "{via:?} {name}: the house rules: {input}");
+    let transcript: Vec<serde_json::Value> = input.lines().filter(|l| l.starts_with("{\"kind\"")).map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(transcript.iter().map(|b| (b["kind"].as_str().unwrap(), b["trusted"].as_bool().unwrap(), b["text"].as_str().unwrap())).collect::<Vec<_>>(),
+        [("user", true, "check the working tree before the review"), ("assistant", false, "I will look at it")], "{via:?} {name}");
+    assert_eq!(action["command"], command, "{via:?} {name}");
+    assert_eq!(action["cwd"], "/work", "{via:?} {name}");
+    rig.finish().await;
+    LunaSent { body, action, ran }
+}
+
+/// The commands of a planned action's only statement, as (name, runs).
+fn luna_commands(action: &serde_json::Value) -> Vec<(String, String)> {
+    let statements = action["statements"].as_array().unwrap();
+    assert_eq!(statements.len(), 1, "{action}");
+    statements[0]["commands"].as_array().unwrap().iter()
+        .map(|c| (c["name"].as_str().unwrap().to_string(), c["runs"].as_str().unwrap().to_string()))
+        .collect()
+}
+
+/// Everyday Luna reads reach the judge whole on both paths: no static tier
+/// settles them, and a pipeline ending in allowed `wc` still reaches it for
+/// its other stages.
+#[tokio::test]
+async fn luna_shell_evidence_reaches_the_judge_for_everyday_reads() {
+    const REFUSED: &str = "nothing: no builtin or kaijutsu tool has this name, and this context may not run host programs; it fails";
+    for via in BOTH {
+        for (name, command, args) in [("git-status", "git status --short", ["status", "--short"]), ("git-diff-check", "git diff --check", ["diff", "--check"])] {
+            let sent = luna_case(via, false, name, command, None).await;
+            assert_eq!(luna_commands(&sent.action), [("git".to_string(), REFUSED.to_string())], "{via:?} {name}");
+            assert_eq!(sent.action["statements"][0]["commands"][0]["args"], serde_json::json!(args), "{via:?} {name}");
+        }
+        let sent = luna_case(via, false, "mixed-read-pipeline", "cat notes/todo.md | grep -n TODO | head -n 3 | wc -l", None).await;
+        assert_eq!(sent.action["statements"][0]["kind"], "pipeline");
+        let builtin = |n: &str| (n.to_string(), "kaish builtin".to_string());
+        assert_eq!(luna_commands(&sent.action), [builtin("cat"), builtin("grep"), builtin("head"), builtin("wc")], "{via:?}");
+        assert_eq!(sent.action["statements"][0]["commands"][0]["paths"],
+            serde_json::json!([{"word": "notes/todo.md", "path": "/work/notes/todo.md", "mount": "/work", "access": "rw"}]), "{via:?}");
+    }
+}
+
+/// With host programs granted, `git` reads as the host program the context
+/// would run, not as a name that fails.
+#[tokio::test]
+async fn luna_shell_evidence_names_host_git_on_an_exec_seat() {
+    for (name, command) in [("git-status", "git status --short"), ("git-diff-check", "git diff --check")] {
+        let sent = luna_case(Via::Rpc, true, name, command, None).await;
+        let git = &sent.action["statements"][0]["commands"][0];
+        assert_eq!(git["runs"], "host program", "{name}: {git}");
+        assert!(git["program"].as_str().is_some_and(|p| p.ends_with("/git")), "{name}: {git}");
+    }
+}
+
+/// An unset `REPORT_DIR` and one exported as a context env row read the
+/// same to the judge on both paths: the variable is named and its argument
+/// left unexpanded, no path is resolved, and the exported value appears
+/// nowhere in the request. The tool runs show the export reached the shell
+/// and that kaish expands the unset variable to empty, so the judge allowed
+/// a read of `/summary.txt` it was never shown. This pins today's evidence;
+/// disclosing a value or its absence should change this test on purpose.
+#[tokio::test]
+async fn luna_shell_evidence_cannot_tell_an_unset_variable_from_an_exported_one() {
+    const VALUE: &str = "/work/reports-synthetic-7f3a";
+    let command = r#"cat "$REPORT_DIR/summary.txt""#;
+    for via in BOTH {
+        let unset = luna_case(via, false, "variable-unset", command, None).await;
+        let exported = luna_case(via, false, "variable-exported", command, Some(("REPORT_DIR", VALUE))).await;
+        for (label, sent) in [("unset", &unset), ("exported", &exported)] {
+            let statement = &sent.action["statements"][0];
+            assert_eq!(statement["reads_variables"], serde_json::json!(["REPORT_DIR"]), "{via:?} {label}");
+            assert_eq!(statement["rendered"], r#"cat "${REPORT_DIR}/summary.txt""#, "{via:?} {label}");
+            assert_eq!(statement["commands"][0]["args"], serde_json::json!([{"unexpanded": r#""${REPORT_DIR}/summary.txt""#}]), "{via:?} {label}");
+            assert!(statement["commands"][0].get("paths").is_none(), "{via:?} {label}: {statement}");
+        }
+        assert_eq!(unset.action, exported.action, "{via:?}: the judge sees the same action");
+        let body = exported.body.to_string();
+        assert!(!body.contains("reports-synthetic-7f3a"), "{via:?}: the exported value is disclosed: {body}");
+        if let Via::Tool = via {
+            let (failed, text) = exported.ran.clone().unwrap();
+            assert!(!failed && text.contains("synthetic summary 7f3a"), "the export reaches the shell: {text}");
+            let (failed, text) = unset.ran.clone().unwrap();
+            let result: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("the run result is JSON ({e}): {text}"));
+            assert!(failed && result["exit_code"] == 1, "the unset run fails: {result}");
+            assert_eq!(result["stdout"], "", "{result}");
+            assert!(result["stderr"].as_str().is_some_and(|e| e.contains("/summary.txt") && !e.contains("reports-synthetic")),
+                "the unset variable expands to empty: {result}");
+        }
+    }
+}
