@@ -1,0 +1,51 @@
+# Read a shell result
+
+The `shell` tool returns text to the model. Stdout comes first. If there is
+stderr, it follows a `[stderr]` line, even when stdout is empty. A refusal
+reason also appears there. Check the status after the output: stderr alone
+does not mean the command failed.
+
+A simple success shows only its output. If there is no output and no other
+information, you see `[no output]`.
+
+## Decide whether to retry
+
+| Status after the output | What to do |
+|---|---|
+| `[exit N]` or `[failed; no exit code]` | The command failed. Check for partial changes before retrying. |
+| `[rejected: the program did not run]` | Correct the reported problem before submitting again. |
+| `[waiting for approval; not run yet: …]` | Report the ask ID. Do not submit a duplicate. |
+| `[running in the background: …]` | Keep the operation ID and wait for the result. |
+| `[timed out waiting; the command may still be running: …]` or `[the outcome never arrived: …]` | Check the operation or verify its effects before retrying. |
+| `[operation ID]` | The operation completed successfully. Keep the ID for reference. |
+
+The `…` stands for an operation ID, an ask ID, or both, when available.
+Use `kj wait --operation '<id>'` for the result. `kj wait --ask '<id>'`
+reports the approval decision, not the command outcome.
+
+## Read the remaining lines
+
+- `[data]` gives structured data as JSON. The tool omits it if stdout already
+  shows the same JSON value or lists the array's strings, numbers, or booleans
+  one per line in order. A cut stdout preview drops the structured copy.
+- `[cwd now /work/sub]` gives the new working directory for subsequent calls.
+- `[warning: …]` identifies a condition to correct before continuing.
+
+## Recover cut output
+
+Check the limit in your `shell` tool description. The default is 40 KiB per
+stream. For text, the preview keeps up to 12 KiB from the start and 24 KiB
+from the end at that limit. It cuts at line breaks when possible.
+
+- `[cut: lines A-B, …]`: use the printed `sed -n` command to read the missing
+  lines from `/v/cas`. Line numbers start at 1. Request smaller ranges if the
+  result is still too large.
+- `[cut: bytes …]`: the cut crosses a line. Use the path in the trailing
+  `[output truncated: …]` or `[stderr truncated: …]` notice. Large binary
+  output gets a notice instead of a text preview.
+- Check what the notice says was saved. Past the shell's 4 MiB capture
+  ceiling, only the retained bytes are available. If storage failed, there
+  is no copy.
+- `[cut: N bytes, over the B-byte result limit]` means the broker cut the
+  combined result without saving a copy. Its default shell budget is 64 KiB.
+  If no copy is available, narrow the original query when safe to repeat.

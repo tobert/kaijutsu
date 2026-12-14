@@ -225,7 +225,7 @@ Layout, rendering, and client-boundary follow-ups.
 - **The MCP shell tool still sends the whole envelope** (stdout and `data` both) to MCP clients such as Claude Code (`kaijutsu-mcp`).
 - **`kj help` is budgeted against the default limit** (`HELP_BUDGET_BYTES` in `kj/mod.rs`), so a model with `--preview-kib` under 8 has its `kj help` cut.
 - **stdout and stderr together can pass the broker's 64 KiB shell budget** even at 40 KiB, and the broker then cuts the envelope with no `/v/cas` copy. `--preview-kib` stops at 48 for the same reason.
-- **No doc owns the shell result contract** since the consolidation removed `docs/shell-envelope.md`; it lives in `ShellEnvelope::model_text` and the shell tool description. About 2,000 code comments still point at docs the consolidation (44a0a8cc, 46e12db4) removed or folded (e.g., `docs/timewell.md`); only the shell output and heroic/theme paths were cleaned up.
+- **Stale documentation references.** About 2,000 code comments still point at docs the consolidation (44a0a8cc, 46e12db4) removed or folded (e.g., `docs/timewell.md`); only the shell output and heroic/theme paths were cleaned up.
 
 ## Context shadows: what the description slice leaves open
 

@@ -287,6 +287,7 @@ text rendering, theming, and the UI architecture.
 | [docs/character.md](docs/character.md) | Characters, performers, and senpai–kohai |
 | [docs/contexts.md](docs/contexts.md) | Contexts, conversations, forks, drift, rotations, and shadows |
 | [docs/rc.md](docs/rc.md) | `/config`, rc lifecycles, system prompts, and kaish execution |
+| [docs/shell-envelope.md](docs/shell-envelope.md) | Read shell results, check pending operations, and recover cut output |
 | [docs/approval-identity.md](docs/approval-identity.md) | Turn identity, review routing, `gate.toml`, and the council |
 | [docs/luna.md](docs/luna.md) | Set up and verify a Luna guardian, choose a review mode, and restore prior bindings |
 | [docs/input.md](docs/input.md) | Input routing, vi editor sessions, and file buffers |
