@@ -953,3 +953,24 @@ answer belongs in the reply that holds the call.
 Parallel lanes that each delete fixed entries from `docs/issues.md` merged
 cleanly twice while bringing deleted entries back. After merging lanes,
 check every entry line deleted that day against the file.
+
+## One human console (December 13)
+
+Bootstrap used to give the human a privileged shell and open a model
+context called console. That split made the obvious name point at the
+wrong seat. Fresh kernels give the human both the character name and the
+context label `console`. Astra coordinates work separately. Consolidation
+keeps the human principal and context ID, archives the former model seat
+and moves its live children in one transaction. Keep this operation
+separate from deployment so the verifier can compare the same console
+before and after a binary change.
+
+A fast interactive turn could finish before the client learned it had
+started. An interactive submit may also join an existing turn. Publish
+the start once that choice is known, deliver starts and outcomes through
+one subscription, and reconcile pushes with listings in the shared client.
+
+A reviewer scored an action below the allow threshold. The caller stopped
+but described the bump as a report. Both shell paths now name the outcome
+and explain the threshold. A caller can tell whether a human has anything
+to answer.

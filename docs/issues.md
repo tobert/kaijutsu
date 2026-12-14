@@ -6,18 +6,18 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 
 ---
 
-## Client status and deployment checks (2026-12-13)
+## Client status and console follow-up (2026-12-13)
 
-- **Turn liveness is sampled.** The Bevy dock can trail a completed turn by
-  one refresh or longer after a failed poll. The TUI clears its snapshot
-  on a terminal event. A delayed listing can still race that event. Keep
-  the quit warning scoped to observed starts until the client can distinguish
-  the user's turns from unrelated work elsewhere in the kernel.
+- **Old console label migration.** A pre-fold database with both a model
+  `ROOT` and a different live `console` refuses writable open. Offline kj
+  also opens through the migration. Provide a recovery path for that old
+  schema before suggesting a relabel with kj.
+- **Watcher scope.** Check shell redirection, inherited bindings, review
+  authority and indirect delegation before enabling unattended supervision.
+  Revisit host key rotation independently of the console rename.
+
 - **Narrow review cards.** Check the Bevy block border with a held shell call
   and a long caption. Clip the caption before it can obscure the bottom stroke.
-- **Deployment holds.** Quiesce replaces an existing reason and resume is
-  unconditional. The external verifier checks the hold before each step.
-  Serialize operators until the kernel supports conditional changes.
 
 ## Tool loading: what S0, S1, and S1b leave open (2026-12-03)
 
@@ -140,10 +140,6 @@ A rotation asked for inside a context's own running turn now defers its archive 
 - The server's `FlowBusStatusReceiver` resubscribe loop is uncapped, though
   unreachable in practice (`rpc.rs`; kaibo). The tui's own rehydrate reruns
   are capped at three in a row (`run/feeds.rs`).
-- **`land_rehydrate` serves two paths.** The reconnect path and the
-  rejected-delivery path share it, so a mirror that rejects one delivery with
-  no connection loss still posts "reconnected; ... turn liveness reset" and
-  `forget_turn_liveness` clears every context's running flag.
 - **A hot context whose hydrate always fails** is retried on every 5 s refresh
   forever, re-posting "cannot watch X".
 - **`Feeds::stop` does not remove the id from `hydrating`**, so a context
@@ -457,7 +453,6 @@ Six `cyber_policy` refusals landed on one `gpt-6.2-sol` senpai context in a day 
 - **Tool delivery.** The catalog says `use_responses_lite` and `tool_mode: code_mode_only` with a freeform `apply_patch`; we send a classic `tools` array of our own function tools. Lite delivery (tools as a developer item) is a contained change in `llm/openai/responses/build.rs`; `code_mode_only` is not. Read Codex's lite format before building, and do not try it on the live account without a reason. The catalog's freeform `apply_patch` tool shape is likewise unused.
 - **A refusal logs the request's shape (`llm.refusal`) and the server's metadata is logged (`llm.server_metadata`).** Shape and sizes only, never text. Read them with `journalctl --user -u kaijutsu | grep -E 'llm.refusal|llm.server_metadata'` after the next refusal. Compare the refused request with the turns before it.
 - **Server signals still not acted on.** Codex reads `openai_verification_recommendation` (`trusted_access_for_cyber`) and `openai_chatgpt_moderation_metadata` from `response.metadata`, the `OpenAI-Model` reroute header, and the safety-buffering headers. We log the metadata only.
-- **The senpai's tool surface** includes `admin`, `config-write`, `house`, `system`, `builtin.bindings`, and the ledger verbs, which Codex's agent never has. Moving context operations to a banto supervisor would shrink it. A seat that holds `drive` with `senpai` but without `operator` reaches itself, its senpai, and its direct kohai (`kj drive`, `kj interrupt`).
 
 - **A senpai's `kj context rotate` of a direct kohai that is not a `kohai` character** re-runs that character's create lifecycle: another path around the create rule (`senpai_allowed` admits rotate).
 - **The RPC `interruptContext` is unscoped.** It serves a person's client, which is probably intended.
@@ -466,10 +461,12 @@ Six `cyber_policy` refusals landed on one `gpt-6.2-sol` senpai context in a day 
 
 Each model-judge judgment keeps its system text, prompt, and reply in the CAS under a `council_evidence` row (`docs/approval-identity.md`, "Record"). From kaibo (deepseek) on the capture:
 
-- **Explain bumps explicitly.** In a read-only banto probe the judge scored
-  0.79 allow, 0.19 ask and 0.02 report. The 0.90 threshold caused a bump.
-  Flash stopped correctly but called it a report. Check the rendered tool
-  result and profile against the ledger before enabling unattended retries.
+- **Check archived guardian bumps.** Distinguish a context archived during
+  review from a ledger fault in the returned diagnostic. Verify the tool
+  result against the ledger before enabling unattended retries.
+- **Show cancellation distinctly.** Check the switchboard flash on cancelled
+  turns and clear archived errors. Activity preflight and interrupt use
+  separate RPCs, so a turn can finish between them.
 - **The corpus has few labels.** A guardian allow auto-decides its ask (`decided_by` NULL, `kj/gate.rs` ask path), so no person ever answers an allow, and false allows cannot be measured from people's answers. In the default `Bumper` mode a deny is a bump recorded with no ask, so only escalated, reported, and missed judgments carry a label. A replay must also skip auto-decided asks and `prompt_cancelled`, and read `council_assessments`/`council_pooled` rather than `outcome`, which is the gate's action. People's labels are not blind: the ask shows the judge's rationale.
 - **Request settings are not recorded.** `max_tokens`, temperature, top_p, effort, thinking settings, and the reply's stop reason are on no row, so a replay cannot repeat the request exactly.
 - **The stored system is composed.** The guardian's is the policy plus `ANSWER_FORMAT`; replay under a new policy has to strip the suffix. The decisions judge's is JSON keyed by question id (`application/json`), which replay ignores, rebuilding the questions from the current policy. Store the policy as its own object.

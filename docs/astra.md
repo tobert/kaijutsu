@@ -4,15 +4,17 @@ This is the working plan. Check off a step when its evidence is recorded here.
 Part 1 runs in Codex. Amy and Astra will pick up Part 2 inside Kaijutsu.
 Research baseline on 2026-12-13 was [Codex ef5c0178b7](https://github.com/openai/codex/tree/ef5c0178b7/codex-rs).
 The installed server is `7bd995d7`. The staged server, CLI, TUI and MCP are
-from `afef5441`. Include both clients with `--client kaijutsu-tui` and
+from `15927e23`. Include both clients with `--client kaijutsu-tui` and
 `--client kaijutsu-mcp` during preparation. A temporary reseed reproduced
-the tested banto tick byte for byte. All 166 rc tests passed.
+six shipped files including the banto tick, stance and bindings. All four
+binaries printed help. The deployment manifest is prepared. Review the
+15 local rc differences before the first hold.
 
 ## Part 1 — Bring Astra home from Codex
 
 Amy operates the kernel from one privileged seat, `console/console`.
 Astra coordinates daily work in a separate context. This is the target
-arrangement after the console work in Part 2.
+arrangement for the handoff. Finish the console transition before Part 2.
 
 ```text
 console/console · Amy operates and reviews
@@ -125,20 +127,34 @@ all three base URLs. Keep the ChatGPT plan login on its own backend.
   routing and ensure Astra cannot approve her own asks through delegation.
   A disposable kernel completed one Astra-to-banto drive and kept the
   reviewer relationship through rotation and reconnect. The live drive
-  predates Luna and still needs Amy's review. Check indirect review loops
+  predated Luna. Amy allowed it once and banto returned 42. Check indirect review loops
   before enabling continuous operation.
+- [ ] Try one tactical senpai on `gpt-plan/gpt-6.3-astra` at low effort.
+  Keep the `senpai` rc directory and Luna. Give it one objective, a write
+  scope, an acceptance check and an escalation path. Daily Astra keeps
+  priorities and human decisions. Compare plan contention and review
+  quality with DeepSeek Pro before enabling concurrent project leads.
+  Amy rotated the existing senpai. Both live model and distill slots
+  showed low effort on Astra 6.3. Luna remained active. It still answers
+  to the human. For each initiative, put one senpai under Astra and give
+  it kohai. Send decisions, evidence, unresolved risks and references up
+  the chain. Keep detailed working transcripts with the team doing the
+  work. Try DeepSeek V4 as kohai first, then compare Terra and Sol.
 - [ ] Try an economical banto model independently of Astra. Candidates are
   local Inkling 2 Mini, DeepSeek Flash and GPT Terra. Measure tool reliability,
-  correct handling of asks, idle cost and false wakes. The shipped banto has
-  broad operator, config, system and execution grants. Review those before
-  leaving a small model unattended. Verify the loaded rc and gate on a fresh
-  kernel. A model change should never silently broaden authority.
+  correct handling of asks, idle cost and false wakes. The old installed
+  banto has broad operator, config, system and execution grants. Verify a
+  fresh loadout and the local gate before leaving a small model unattended.
+  The shipped banto retains scoped coordination, observation and a gated
+  shell. Check indirect writes and delegation separately.
   First choice for banto is direct DeepSeek Flash, high effort and a 16384
   output limit. Leave automatic supervision off until the wake tests pass.
   In a disposable live banto context Flash reported both counts from
   `kj system status` exactly. A second check stopped after a single Luna
   bump on `date +%s`. Flash correctly said nothing ran but called the
   bump a report. The ledger showed 0.79 allow against a 0.90 threshold.
+  Both shell paths now label the outcome explicitly. A regression test
+  reproduces that decision and confirms no ask opened and nothing ran.
   Both turns together used four calls, 19688 input tokens (14848 cached)
   and 251 output. No wake track was attached. Check idle cost in Part 2.
 - [ ] Show the kernel, performer, route, effective effort, context fill and
@@ -150,6 +166,9 @@ all three base URLs. Keep the ChatGPT plan login on its own backend.
   run passed 110 tests including a PTY attach during a turn, Ctrl+C with
   no start event, and Bevy dock layout under width pressure. Verify both
   displays on the next staged upgrade. A live Bevy session is still due.
+  Both clients now track overlapping starts by turn ID and ignore stale
+  snapshots. Interactive turns publish their start on admission, except
+  when input joins a running turn. The follow-up passed 191 focused tests.
 
 For the local plan route, sign in with `kj backend login 'gpt-plan'` first.
 Create Astra only if bootstrap did not already create the character.
@@ -205,7 +224,10 @@ in place. The GUI runner controls the app only.
   binaries. Give Amy an independent recovery path if Astra cannot start.
   Disposable verifier tests cover a stopped service after startup failure,
   WAL-only migration, missing sidecars, modified backup, incorrect holds,
-  unmatched console, and a manual restore. No real failure was induced.
+  unmatched console, and a manual restore. Conditional acquisition and
+  release passed the Rust and host checks. Follow the [first upgrade
+  procedure](../contrib/deploy-check.md#first-upgrade-from-a-kernel-without-conditional-holds)
+  on the installed server. No live failure was induced.
 
 **Exit check.** Amy can start in the Astra context, delegate, steer, verify a
 result, rotate and reconnect after a rehearsed upgrade. Record the revision,
@@ -219,9 +241,9 @@ console remains selected on her character. Run `kj context info astra --json`
 and check `kohai` for banto. The fork count describes provenance. Read this
 file with Amy before beginning Part 2.
 
-- The workspace run passed 11217 tests with 35 ignored. It began before the
-  final gateway review fixes. The focused run after those fixes passed 283
-  tests with two ignored. The normal server build followed the test build.
+- The workspace run passed 11,246 tests with 35 ignored. After the final
+  handoff wording change, 5,502 kernel and role tests passed with 20
+  ignored. The isolated build followed those tests.
 - A disposable bootstrap and rotation preceded local deployment. The external
   client found no active turns or asks, quiesced the kernel and verified the
   same hold through SSH after the service restart. Both stopped database
@@ -230,37 +252,46 @@ file with Amy before beginning Part 2.
   defaults were updated separately. Other differences stayed in place.
 - Both new contexts ran 13 create scripts successfully. Astra used the plan
   route and sent a single `kj drive banto --if-idle`. The installed gate
-  routed it to Amy. Check the ledger before retrying. Banto answers to Astra
+  routed it to Amy. Her one-time approval completed the drive. Banto answers to Astra
   and returned 71 for 83 minus 12 on an independent direct DeepSeek Flash
   turn. Neither context has a scheduled wake.
-- Next, verify the reviewed delegation result, try steering and reconnecting
+- Next, try steering and reconnecting
   from the clients, and agree on the local Astra gate. Test the work gateway
   separately. Promotion and rollback remain human decisions.
 
-## Part 2 — Develop supervision from inside Kaijutsu
-
-### 5. Give Amy one console
+### 5. Give Amy one console before the handoff
 
 **Always available, idle by default.** Amy can operate the kernel, read the
 ledger and recover a failed deployment even with every model offline.
 Only an explicit human request can start console inference. There is no
 auto mode. An unanswered ask is expected and stays visible.
 
-Today [a person](character.md) has a human-only `root_ctx` and can select a
-separate model-performed `console_ctx`. Both are exempt from model judges.
-On the home kernel banto performs the latter. The target is one durable
-console per person, one entry in both clients and one rotation operation.
+[Bootstrap and consolidation](character.md#one-human-console) keep
+`root_ctx` as the human console. On a new kernel both the character and
+the label default to `console`. Older kernels may still point at a model
+seat via `console_ctx`. Upgrading the executable leaves both seats intact.
+Run consolidation separately after the deployment verifier has finished.
 
-- [ ] Inventory `ROOT`, `root`, `amy` and `atobey` in bootstrap, rc, context
-  resolution, SSH sessions, review routing and client pickers. Present
-  `console/console` consistently. Resolve old references in the owning
-  person's scope. Keep the authenticated principal, Unix account, model
-  performer and authorship of past actions distinct. Test two people and
-  conflicting labels. Refuse ambiguous matches.
-- [ ] Rehearse migration on a copy. Preserve both histories, pending asks,
-  decisions, receipts, senpai edges and the MCP hub. Retain the old context
-  IDs for historical lookups. Check fresh bootstrap, restart, interruption
-  during migration and rollback. Keep a recovery path outside the kernel.
+- [x] Inventory the old names. The Unix account supplies paths. SSH resolves
+  a key to a stable principal. The old root character and shell have their
+  own names, while the old `console` is a different context. Consolidation
+  requires the owner and exact model context ID. Keep old IDs for history,
+  update named configuration explicitly and refuse collisions. Avoid global
+  aliases for personal names. A second person's console keeps its own name.
+- [x] Exercise a fresh human shell over SSH. Reject drive and ping, rotate
+  without a model and reconnect. Verify a stopped-server consolidation on
+  disposable state using the existing key. Preserve the principal, human
+  shell and hub IDs. The operation refuses unsettled requests.
+- [x] Rehearse consolidation on a private copy of the Zorak backup. SQLite
+  passed its quick check. The principal, human context and MCP hub retained
+  their IDs. Context, operation, approval, shell receipt and turn counts
+  stayed constant. A repeat attempt refused.
+- [x] Inject a SQLite failure at the final rename. Verify rollback of all
+  labels, archive flags and parent links. Restore the original backup to
+  a separate directory and repeat the identity and integrity checks.
+- [ ] Resolve pending requests with Amy and keep recovery outside the kernel.
+  Preserve history through genesis. Review inactive MCP sessions and backup
+  retention separately. Rotate the SSH key after verifying the existing login.
 - [ ] Enforce human activation at kernel turn admission. Reject `kj drive`
   (including self, operator and `--if-idle`) and `kj ping` before writing
   input or scheduling work. Suppress tick wakes, completion continuations
@@ -285,7 +316,19 @@ console per person, one entry in both clients and one rotation operation.
   it. Return to idle on completion or cancellation. Keep the everyday
   Astra context and its guardian independent of this selection.
 
+## Part 2 — Develop supervision from inside Kaijutsu
+
 ### 6. Compose and test guardian policies
+
+- [ ] Give Bantō (番頭（ばんとう）, character `banto`) a dedicated working
+  directory. Keep its short `AGENTS.md` under human review. The guardian
+  reads the nearest one from the persisted working directory and treats it
+  as trusted. Verify the directory after rotation and the actual evidence
+  after a supervised check. Keep personal paths in the local handoff.
+  The earlier time probe had no house rules. Its evidence showed the
+  character, builtin, arguments and transcript, including an earlier task,
+  but omitted the watch duties and effective bindings. Compare with a
+  single-task transcript before considering any threshold change.
 
 - [x] Bind `luna-guardian` to astra, senpai, kohai and banto. On the home
   kernel `kj gate status` reported all four active on
@@ -371,3 +414,38 @@ Code mode changes how it composes calls.
   warrants it. Check `additional_tools` with HTTP, WebSocket replay and
   changing loadouts. Consider reranking only for demonstrated recall gaps.
   Compare kaish composition with code mode only if tasks expose a shortfall.
+
+### 10. Remember decisions across rotations
+
+- [ ] Reconstruct a decision from three rotations ago. Follow citations
+  to the original blocks. Compare a running log of short observations and
+  a compact rotation brief with searching predecessor contexts directly.
+  Start with the existing character log (`kj handoff note` and
+  `kj handoff tail --window N`). Keep the prompt cost bounded.
+- [ ] Design automatic indexing and backfill. Show coverage, age and gaps
+  when the embedding backend is unreachable. Catch up after restart.
+  Test edits, exclusions, archives and private history. Keep exact search
+  usable offline. Both `kj search --all` and `kj synth all` currently
+  enumerate active contexts. Neither proves coverage of rotation history.
+
+### Kaibo notes for the first week
+
+Compare review scope and useful findings per call. Record cached and
+uncached input separately from output and reasoning. Attach the smallest
+complete contract and its tests for focused changes. A single-script
+timer review found a genuine minimum-delay bug. The broader guardian
+review followed the result across the broker and RPC, and spotted two
+misleading wrappers. Use a second independent review for migration,
+identity and recovery. Test reported defects against the real interface.
+
+Investigate an explicit exploration budget. A suggested limit in the
+question alone did not bound the number of shell calls. Keep host history
+and credentials out of attachments.
+
+
+A review by Claude Fable 5.1 caught conflicting instructions on quiet
+turns and stale routing to the monitor for administration. Check the wake
+semantics against the receiver's rc hooks and the kernel. A kohai calling
+`done` and an ordinary drift have different effects. Compare the prompt
+that each worker actually reads with the guardian's evidence. Check backend
+availability before scheduling a batch.
