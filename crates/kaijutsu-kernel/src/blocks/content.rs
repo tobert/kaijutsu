@@ -665,9 +665,11 @@ impl BlockContent {
         self.header.updated_at = now_millis();
     }
 
-    /// Mark this block a turn-scoped instruction. Only creation does this.
-    pub fn set_turn_scoped(&mut self) {
-        self.turn_scoped = true;
+    pub(super) fn mark_insert(&mut self, mark: super::InsertMark) {
+        match mark {
+            super::InsertMark::TurnScoped => self.turn_scoped = true,
+            super::InsertMark::Drive(source) => self.source_context = Some(source),
+        }
     }
 
     /// Update `exit_code`.

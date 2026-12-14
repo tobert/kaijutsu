@@ -123,15 +123,20 @@ pub(crate) fn is_turn_scoped_instruction(block: &BlockSnapshot) -> bool {
 pub(crate) fn drift_envelope(block: &BlockSnapshot) -> String {
     let source = block.source_context.map_or_else(|| "unknown".to_string(), |id| id.short());
     let kind = block.drift_kind.map_or("drift", |k| k.as_str());
-    let mut body = String::with_capacity(block.content.len());
-    let mut rest = block.content.as_str();
-    while let Some(at) = find_ascii_ci(rest, "</drift") {
+    let body = escape_end_tag(&block.content, "</drift");
+    format!("<drift from=\"context {source}\" kind=\"{kind}\">\n{body}\n</drift>")
+}
+
+fn escape_end_tag(content: &str, closing: &str) -> String {
+    let mut body = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(at) = find_ascii_ci(rest, closing) {
         body.push_str(&rest[..at]);
         body.push_str("&lt;/");
         rest = &rest[at + 2..];
     }
     body.push_str(rest);
-    format!("<drift from=\"context {source}\" kind=\"{kind}\">\n{body}\n</drift>")
+    body
 }
 
 /// The byte index of the first match of ASCII `needle` in `haystack`, ignoring
@@ -390,7 +395,15 @@ impl HydrationState {
             }
             (BlockRole::User, BlockKind::Text) => {
                 self.flush_all();
-                self.messages.push(Message::user(&block.content));
+                // Scheduled self-drives retain their plain prompt.
+                let message = match block.drive_source().filter(|id| *id != block.id.context_id) {
+                    Some(source) => {
+                        let body = escape_end_tag(&block.content, "</drive");
+                        Message::user(format!("<drive from=\"context {}\">\n{body}\n</drive>", source.short()))
+                    }
+                    None => Message::user(&block.content),
+                };
+                self.messages.push(message);
             }
             (BlockRole::User, BlockKind::ToolCall) => {
                 // User-initiated shell command — extract the code and wait for

@@ -631,7 +631,7 @@ fn astra_uses_the_senpai_loadout_and_adds_console_instructions() {
             let instructions = blocks.iter()
                 .filter(|block| block.role == kaijutsu_types::Role::System && block.kind == kaijutsu_types::BlockKind::Text)
                 .map(|block| block.content.as_str()).collect::<Vec<_>>();
-            for phrase in ["You are the senpai", "You are Astra", "kj wait", "human console", "Steering comes from the person"] {
+            for phrase in ["You are the senpai", "You are Astra", "kj wait", "Work with other contexts as peers", "Steering comes from the person", "Before rotation"] {
                 assert_eq!(instructions.iter().filter(|s| s.contains(phrase)).count(), 1, "{phrase}: {instructions:?}");
             }
         });

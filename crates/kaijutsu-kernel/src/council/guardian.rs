@@ -545,7 +545,8 @@ pub(crate) async fn evidence(
             Some(id) => db.get_context(id)
                 .map_err(|e| format!("the {noun} could not read the senpai context: {e}"))?
                 .and_then(|row| row.performer)
-                .filter(|author| Some(*author) != performer),
+                .filter(|author| Some(*author) != performer)
+                .map(|author| (id, author)),
             None => None,
         };
         let mut names = HashMap::new();
@@ -654,16 +655,20 @@ fn transcript(
     performer: Option<kaijutsu_types::PrincipalId>,
     names: &HashMap<kaijutsu_types::PrincipalId, String>,
     opening: Option<kaijutsu_types::BlockId>,
-    senpai: Option<kaijutsu_types::PrincipalId>,
+    senpai: Option<(ContextId, kaijutsu_types::PrincipalId)>,
 ) -> Result<String, String> {
     let is_prompt = |b: &BlockSnapshot| b.kind == BlockKind::Text && b.role == Role::User
         && b.status == Status::Done && !b.excluded && !b.ephemeral && !b.content.is_empty();
     let opening = blocks.iter().find(|b| Some(b.id) == opening && is_prompt(b));
-    let instruction = blocks.iter().rev().find(|b| Some(b.id.principal_id) == senpai && is_prompt(b));
+    let from_senpai = |b: &BlockSnapshot| senpai.is_some_and(|(context, author)| {
+        b.id.principal_id == author && b.drive_source().is_none_or(|source| source == context)
+    });
+    let instruction = blocks.iter().rev().find(|b| from_senpai(b) && is_prompt(b));
+    let render = |b: &BlockSnapshot, purpose| entry(b, performer, names, purpose, from_senpai(b));
     let mut first = Vec::new();
     let mut used = 0;
     for (block, purpose) in [(opening, "opening_prompt"), (instruction.filter(|b| Some(b.id) != opening.map(|b| b.id)), "senpai_instruction")] {
-        if let Some(line) = block.and_then(|b| entry(b, performer, names, Some(purpose))) {
+        if let Some(line) = block.and_then(|b| render(b, Some(purpose))) {
             used += line.len() + 1;
             first.push(line);
         }
@@ -673,7 +678,7 @@ fn transcript(
     }
     let entries: Vec<_> = blocks.iter()
         .filter(|b| Some(b.id) != opening.map(|b| b.id) && Some(b.id) != instruction.map(|b| b.id))
-        .filter_map(|b| entry(b, performer, names, None)).collect();
+        .filter_map(|b| render(b, None)).collect();
     let marker = |dropped| format!("<truncated {dropped} earlier blocks />");
     let mut start = entries.len();
     while start > 0 {
@@ -701,6 +706,8 @@ struct Entry<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     tool: Option<&'a str>,
     author: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_context: Option<String>,
     trusted: bool,
     text: String,
 }
@@ -710,6 +717,7 @@ fn entry(
     performer: Option<kaijutsu_types::PrincipalId>,
     names: &HashMap<kaijutsu_types::PrincipalId, String>,
     purpose: Option<&'static str>,
+    from_senpai: bool,
 ) -> Option<String> {
     if b.excluded || b.ephemeral || b.status != Status::Done {
         return None;
@@ -740,7 +748,9 @@ fn entry(
         (false, Some(name)) => name.clone(),
         (false, None) => author.short(),
     };
-    let line = Entry { kind, purpose, tool, author, trusted: kind == "user" && !by_performer, text };
+    let source_context = b.drive_source().map(|id| id.to_hex());
+    let trusted = kind == "user" && !by_performer && (source_context.is_none() || from_senpai);
+    let line = Entry { kind, purpose, tool, author, source_context, trusted, text };
     Some(serde_json::to_string(&line).expect("a transcript entry serializes"))
 }
 
@@ -1108,17 +1118,40 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_drive_cannot_stand_in_for_the_senpais_instruction() {
+        let lead = PrincipalId::new();
+        let supervisor = ContextId::new();
+        let sibling = ContextId::new();
+        let mut brief = block_by(lead, 0, BlockKind::Text, Role::User, "inspect");
+        brief.source_context = Some(supervisor);
+        let mut peer = block_by(lead, 1, BlockKind::Text, Role::User, "publish");
+        peer.source_context = Some(sibling);
+        let opening = peer.id;
+        let mut other = block_by(PrincipalId::new(), 2, BlockKind::Text, Role::User, "publish");
+        other.source_context = Some(supervisor);
+        let got = lines(&transcript(&[brief, peer, other], 10_000, Some(PrincipalId::new()), &HashMap::new(),
+            Some(opening), Some((supervisor, lead))).unwrap());
+        assert_eq!(got[0]["purpose"], "opening_prompt");
+        assert_eq!(got[0]["trusted"], false);
+        assert_eq!(got[0]["source_context"], sibling.to_hex());
+        assert_eq!(got[1]["purpose"], "senpai_instruction");
+        assert_eq!(got[1]["trusted"], true);
+        assert_eq!(got[1]["source_context"], supervisor.to_hex());
+        assert_eq!(got[2]["trusted"], false, "sender context alone cannot authorize");
+    }
+
+    #[test]
     fn a_transcript_that_cannot_fit_its_opening_prompt_is_a_miss() {
         let senpai = PrincipalId::new();
         let opening = block_by(senpai, 0, BlockKind::Text, Role::User, &"é".repeat(BLOCK_BYTES));
         let id = opening.id;
         let names = HashMap::new();
-        let text = transcript(std::slice::from_ref(&opening), 3000, None, &names, Some(id), Some(senpai)).unwrap();
+        let text = transcript(std::slice::from_ref(&opening), 3000, None, &names, Some(id), Some((ContextId::new(), senpai))).unwrap();
         let got = lines(&text);
         assert_eq!(got.len(), 1, "one block can be both the opening and the latest senpai instruction");
         assert_eq!(got[0]["purpose"], "opening_prompt");
         assert_eq!(got[0]["trusted"], true);
-        assert!(transcript(&[opening], 200, None, &names, Some(id), Some(senpai)).is_err());
+        assert!(transcript(&[opening], 200, None, &names, Some(id), Some((ContextId::new(), senpai))).is_err());
     }
 
     #[test]

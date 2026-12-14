@@ -1527,7 +1527,8 @@ pub struct InputEdge {
 ///
 /// - **Core**: id, parent_id, role, status, kind, content, created_at
 /// - **Tool** (ToolCall/ToolResult): tool_kind, tool_name, tool_input, tool_call_id, exit_code, is_error, output
-/// - **Drift** (Drift): drift_kind, source_context, source_model
+/// - **Sender** (Drift or driven User/Text): source_context
+/// - **Drift** (Drift): drift_kind, source_model
 ///
 /// The block's author is always `id.principal_id` — no separate field to diverge.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1622,8 +1623,7 @@ pub struct BlockSnapshot {
     #[serde(default)]
     pub output: Option<OutputData>,
 
-    // Drift-specific fields (Drift)
-    /// Originating context (for Drift blocks).
+    /// Sending context for a drift or a user text block seeded by `kj drive --prompt`.
     #[serde(default)]
     pub source_context: Option<ContextId>,
     /// Model that produced this content (for Drift blocks).
@@ -1799,6 +1799,11 @@ impl BlockSnapshot {
     /// The originating command of a captured shell write diff.
     pub fn command_diff_parent(&self) -> Option<BlockId> {
         self.kind.command_diff_parent(self.role, self.content_type, self.parent_id)
+    }
+
+    /// Only `kj drive --prompt` sets a source on user text.
+    pub fn drive_source(&self) -> Option<ContextId> {
+        if self.kind == BlockKind::Text && self.role == Role::User { self.source_context } else { None }
     }
 
     /// Whether this is a drift held for its human's review: a `Drift`

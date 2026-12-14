@@ -210,6 +210,19 @@ kaijutsu-server add-key ~/.ssh/kaijutsu-lead.pub --as kaijutsu-lead
 ssh-add ~/.ssh/kaijutsu-lead
 ```
 
+### One senpai per initiative
+
+The daily lead agrees on priorities with the person. An initiative lead
+owns one outcome and coordinates its kohai. Both use the senpai stance.
+Astra also receives the instructions for working directly with the person.
+A peer request can fit the scope and still displace a commitment. Surface
+that conflict before accepting it.
+
+Keep working detail with the kohai. An initiative lead reports decisions
+needed, changes in risk and verified results with references to the work.
+At rotation, pass on open asks and operation receipts so the next lead
+can check outstanding work before repeating it.
+
 ### The handoff is an ordinary context
 Each character gets a handoff log: a context with no performer, pointed at by `handoff_ctx`, created by the first `kj handoff note`.
 - `kj handoff note '<note>'` appends one block to the handoff context.

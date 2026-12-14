@@ -326,13 +326,19 @@ fn describe_tool_provenance(prefix: &str, parent: &BlockSnapshot, resolve_parent
     }
 }
 
+fn drive_label(block: &BlockSnapshot) -> Option<String> {
+    block.drive_source().map(|source| {
+        if source == block.id.context_id { "self-drive".to_string() } else { format!("drive from {}", source.short()) }
+    })
+}
+
 /// Human label for a resolved parent block — used for every non-Tool error
 /// category (Stream, Rpc, Render, Parse, Validation, Kernel).
 fn describe_block(block: &BlockSnapshot) -> String {
     match block.kind {
         BlockKind::Text => match block.role {
             Role::Model => "assistant turn".to_string(),
-            Role::User => "user message".to_string(),
+            Role::User => drive_label(block).unwrap_or_else(|| "user message".to_string()),
             Role::System => "system message".to_string(),
             Role::Tool | Role::Asset => "tool text".to_string(),
         },
@@ -876,7 +882,10 @@ fn format_block_inner(
                 format!("Thinking\n{}", block.content)
             }
         }
-        BlockKind::Text => block.content.to_string(),
+        BlockKind::Text => match drive_label(block) {
+            Some(label) => format!("[{label}]\n{}", block.content),
+            None => block.content.to_string(),
+        },
         BlockKind::ToolCall => {
             let name = block.tool_name.as_deref().unwrap_or("unknown");
             // For shell commands, show just the code value
@@ -1322,6 +1331,19 @@ mod tests {
         assert_eq!(block_tone(&block), BlockTone::ToolCall, "still running");
         block.status = Status::Done;
         assert_eq!(block_tone(&block), BlockTone::Foreground, "finished");
+    }
+
+    #[test]
+    fn a_drive_names_the_sending_context_in_the_transcript_and_in_errors() {
+        let source = ContextId::new();
+        let mut block = BlockSnapshot::text(test_block_id(), None, Role::User, "check this");
+        assert_eq!(format_single_block(&block, None, &|_| None), "check this");
+        block.source_context = Some(source);
+        let label = format!("drive from {}", source.short());
+        assert_eq!(format_single_block(&block, None, &|_| None), format!("[{label}]\ncheck this"));
+        assert_eq!(describe_block(&block), label);
+        block.source_context = Some(block.id.context_id);
+        assert_eq!(describe_block(&block), "self-drive");
     }
 
     #[test]

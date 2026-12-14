@@ -15,6 +15,12 @@ pub use selection::{
     IntervalSet, RangeError, SelectionError, parse_range, resolve_keep_set, window_base,
 };
 
+/// Metadata set before the new block is published.
+pub(crate) enum InsertMark {
+    TurnScoped,
+    Drive(kaijutsu_types::ContextId),
+}
+
 /// Result type for block-document operations.
 pub type Result<T> = std::result::Result<T, BlockDocumentError>;
 

@@ -1293,7 +1293,7 @@ impl BlockStore {
         principal_id: Option<PrincipalId>,
     ) -> BlockStoreResult<BlockId> {
         self.insert_block_marked(
-            context_id, parent_id, after, role, kind, content, status, content_type, principal_id, false,
+            context_id, parent_id, after, role, kind, content, status, content_type, principal_id, None,
         )
     }
 
@@ -1406,11 +1406,9 @@ impl BlockStore {
         })
     }
 
-    /// [`Self::insert_block_as`], optionally marking the block a turn-scoped
-    /// instruction ([`kaijutsu_types::BlockSnapshot::turn_scoped`]). The mark
-    /// is set in the same acceptance, so the inserted event carries it.
+    /// Accept the mark with the insert so the event and durable snapshot agree.
     #[allow(clippy::too_many_arguments)]
-    pub fn insert_block_marked(
+    pub(crate) fn insert_block_marked(
         &self,
         context_id: ContextId,
         parent_id: Option<&BlockId>,
@@ -1421,7 +1419,7 @@ impl BlockStore {
         status: Status,
         content_type: ContentType,
         principal_id: Option<PrincipalId>,
-        turn_scoped: bool,
+        mark: Option<crate::blocks::InsertMark>,
     ) -> BlockStoreResult<BlockId> {
         self.accept(context_id, |entry| {
             let mut events = Vec::new();
@@ -1434,8 +1432,8 @@ impl BlockStore {
             let block_id = entry
                 .doc
                 .insert_block(parent_id, after, role, kind, content, status, content_type)?;
-            if turn_scoped {
-                entry.doc.set_turn_scoped(&block_id)?;
+            if let Some(mark) = mark {
+                entry.doc.mark_insert(&block_id, mark)?;
             }
             let snapshot = entry
                 .doc

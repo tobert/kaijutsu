@@ -1116,15 +1116,13 @@ impl BlockDocument {
         Ok(())
     }
 
-    /// Mark a block just inserted a turn-scoped instruction, before anything
-    /// reads it.
-    pub fn set_turn_scoped(&mut self, id: &BlockId) -> Result<()> {
+    pub(crate) fn mark_insert(&mut self, id: &BlockId, mark: super::InsertMark) -> Result<()> {
         let block = self
             .blocks
             .get_mut(id)
             .filter(|b| !b.is_deleted())
             .ok_or(BlockDocumentError::BlockNotFound(*id))?;
-        block.set_turn_scoped();
+        block.mark_insert(mark);
         Ok(())
     }
 

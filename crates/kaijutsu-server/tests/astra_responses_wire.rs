@@ -159,11 +159,23 @@ fn astra_directs_banto_and_keeps_the_review_edge_through_rotation() {
         assert_eq!(after["senpai"]["context"], lead["context_id"]);
         assert_eq!(after["reviewer_name"], actor);
         assert_eq!(after["context_id"], child["context_id"]);
+        let house = kaijutsu_types::ContextId::parse(child["context_id"].as_str().unwrap()).unwrap();
+        rejoined.join_context(house, "house").await.unwrap();
+        rejoined.prompt("human follow-up", house).await.unwrap();
+        command(&rejoined, root, &["wait", "house", "--timeout", "10"]).await;
         let seen = requests.lock().unwrap();
-        assert_eq!(seen.len(), 3);
-        assert!(seen.iter().any(|req| {
-            let body: Value = serde_json::from_str(&req.body).unwrap();
-            body["model"] == "worker" && body["input"].to_string().contains("check-once")
-        }));
+        let worker: Vec<Value> = seen.iter().map(|req| serde_json::from_str::<Value>(&req.body).unwrap())
+            .filter(|body| body["model"] == "worker").collect();
+        assert_eq!(worker.len(), 2);
+        let origin = format!(r#"<drive from="context {}">"#, ctx.short());
+        for body in &worker {
+            let input = body["input"].as_array().unwrap();
+            let seed = input.iter().find(|i| i["content"].to_string().contains("check-once")).unwrap();
+            assert_eq!(seed["content"][0]["text"], format!("{origin}\ncheck-once\n</drive>"));
+            assert_eq!(body["input"].to_string().matches("check-once").count(), 1);
+        }
+        let follow_up = worker[1]["input"].as_array().unwrap().iter()
+            .find(|i| i["content"].to_string().contains("human follow-up")).unwrap();
+        assert!(!follow_up["content"].to_string().contains("<drive"));
     });
 }

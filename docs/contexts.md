@@ -130,7 +130,15 @@ blocks:
 ## Orchestration and peers
 
 - **Driving, pinging, and waiting.** `kj drive '<ctx>' --prompt '<brief>'` starts one
-  autonomous turn on a target context. Without `--prompt`, the turn runs against the
+  autonomous turn on a target context. The kernel stores the brief as
+  user text authored by the driving performer. For a drive from another
+  context, `source_context` records the sending context at submission.
+  The model reads the brief inside `<drive from="context ID">` on both
+  live delivery and replay. The ID matches the short form in `<situation>`.
+  It stays fixed if the sender rotates. A drive can request work within
+  the existing assignment. Its user role alone establishes no authority.
+  Older prompts without source metadata keep their original text.
+  Without `--prompt`, the turn runs against the
   context's existing block log. A context that holds `drive` without `operator` (a kohai)
   may drive only itself and its senpai (`.senpai`); with `senpai` it also
   reaches its direct kohai, and `operator` reaches any context. `kj interrupt`

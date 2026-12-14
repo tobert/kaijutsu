@@ -461,6 +461,12 @@ Six `cyber_policy` refusals landed on one `gpt-6.2-sol` senpai context in a day 
 
 Each model-judge judgment keeps its system text, prompt, and reply in the CAS under a `council_evidence` row (`docs/approval-identity.md`, "Record"). From kaibo (deepseek) on the capture:
 
+- **Unattributed prompts.** Earlier drive prompts lack a sending context.
+  They still follow the same guardian trust rule as interactive user text
+  from another author. Inventory other user-text producers before narrowing
+  that rule. Avoid inferring a sender from a name or from prompt text.
+  After a senpai rotation, check that a successor can renew a brief whose
+  original sender no longer matches the current supervisor.
 - **Check archived guardian bumps.** Distinguish a context archived during
   review from a ledger fault in the returned diagnostic. Verify the tool
   result against the ledger before enabling unattended retries.

@@ -1768,7 +1768,7 @@ impl KjDispatcher {
             Status::Done,
             declared_content_type,
             Some(caller.inv.actor_id),
-            turn_scoped,
+            turn_scoped.then_some(crate::blocks::InsertMark::TurnScoped),
         ) {
             Ok(id) => id,
             Err(e) => return KjResult::Err(format!("kj block create: {e}")),

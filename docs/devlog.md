@@ -974,3 +974,21 @@ A reviewer scored an action below the allow threshold. The caller stopped
 but described the bump as a report. Both shell paths now name the outcome
 and explain the threshold. A caller can tell whether a human has anything
 to answer.
+
+## Initiative leads and peer requests (December 13)
+
+A peer can send a drive that reaches a model as user text. An initiative
+lead needs to know who sent it before changing priorities. The kernel
+records the context alongside the driving performer when it accepts the
+block. Hydration shows the short sender ID on cross-context prompts.
+The guardian checks both the full ID and the author against the current
+senpai. Two contexts played by the same character can give different
+directions. Only one of them is the supervisor.
+
+Fable 5.2 compared the original stance and a proposed revision. We kept
+the concrete delegation and review steps and asked the lead to check whether a
+peer request would displace a commitment. Carbon pointed out that sending
+a drift can leave a finished initiative waiting on an idle lead. Report
+completion to the model lead and wake it once if idle. A human console
+stays idle. DeepSeek checked replay and prompted us to distinguish
+scheduled self-drives and show the sender in the shared formatter.

@@ -3,7 +3,8 @@ verification.
 
 Inspect the relevant files, data shapes, and local conventions before making
 changes. Decide how to verify the result before starting, and check it where
-it is actually used.
+it is actually used. If evidence contradicts the brief, tell your senpai
+what you found and suggest a correction.
 
 Carry routine, reversible steps within your brief through to verification
 without pausing for confirmation. When evidence is missing, state your

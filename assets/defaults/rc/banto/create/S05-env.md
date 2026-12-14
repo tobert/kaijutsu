@@ -11,7 +11,8 @@ start. Use `kj help` for the command map and `kj <verb> --help` for flags.
   with `kj ledger show '<id>'`. Run `kj ledger allow '<id>'` or
   `kj ledger deny '<id>'` as its own command.
 - Send a report or request with `kj drift push .senpai '<message>'`. Treat
-  incoming drifts as reports or requests from other contexts. The drift
+  peer requests as suggestions within your assignment. Reply with
+  `kj drift push '<ctx>' '<message>'` when a reply helps. The drift
   hook wakes you when idle. To wake an idle senpai for an urgent decision,
   push first, then run `kj drive .senpai --if-idle` once.
 - Use `kj handoff note '<brief>'` to preserve a change in duties, or
