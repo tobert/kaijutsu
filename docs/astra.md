@@ -4,11 +4,11 @@ This is the working plan. Check off a step when its evidence is recorded here.
 Part 1 runs in Codex. Amy and Astra will pick up Part 2 inside Kaijutsu.
 Research baseline on 2026-12-13 was [Codex ef5c0178b7](https://github.com/openai/codex/tree/ef5c0178b7/codex-rs).
 The installed server is `7bd995d7`. The staged server, CLI, TUI and MCP are
-from `15927e23`. Include both clients with `--client kaijutsu-tui` and
+from `f23c790b`. Include both clients with `--client kaijutsu-tui` and
 `--client kaijutsu-mcp` during preparation. A temporary reseed reproduced
-six shipped files including the banto tick, stance and bindings. All four
+eight shipped files including the banto tick, stance and bindings. All four
 binaries printed help. The deployment manifest is prepared. Review the
-15 local rc differences before the first hold.
+17 local rc differences before the first hold.
 
 ## Part 1 — Bring Astra home from Codex
 
@@ -241,9 +241,14 @@ console remains selected on her character. Run `kj context info astra --json`
 and check `kohai` for banto. The fork count describes provenance. Read this
 file with Amy before beginning Part 2.
 
-- The workspace run passed 11,246 tests with 35 ignored. After the final
-  handoff wording change, 5,502 kernel and role tests passed with 20
-  ignored. The isolated build followed those tests.
+- The final workspace run passed 11,248 tests with 35 ignored. SSH
+  delegation preserved the sending context across lead rotation and
+  reconnect. The guardian distinguished two contexts played by one
+  character. Self-drives kept their plain model prompts.
+- Fable 5.2 compared the original stance and proposal. Carbon reviewed
+  the assembled role instructions. DeepSeek checked the source attribution
+  and trust rules. After reseeding, verify the effective instructions on
+  fresh or rotated contexts. Review the local guardian policy separately.
 - A disposable bootstrap and rotation preceded local deployment. The external
   client found no active turns or asks, quiesced the kernel and verified the
   same hold through SSH after the service restart. Both stopped database
@@ -317,6 +322,16 @@ Run consolidation separately after the deployment verifier has finished.
   Astra context and its guardian independent of this selection.
 
 ## Part 2 — Develop supervision from inside Kaijutsu
+
+### First initiative trial
+
+Use a native `rg` as the first delegation exercise. Have senpai inventory
+the existing kaish `grep` implementation and the earlier embedding trial.
+Agree on a sample of everyday commands before measuring 80% coverage.
+Check ignore rules, filtering, stdin, exit status, line numbers, structured
+output and mounted paths. Compare core kaish, kaish-extras and Kaijutsu
+integration before choosing a home. Return a recommendation, a small
+verified slice and links to the checks.
 
 ### 6. Compose and test guardian policies
 
