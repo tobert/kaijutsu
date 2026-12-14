@@ -987,11 +987,10 @@ fn allow_each(request: &DecisionRequest) -> Reply {
     Reply::ok(answer(request, &vec![[-0.001, -8.0, -9.0]; n]))
 }
 
-fn assert_pending(via: Via, result: Result<(), McpError>) {
-    match result {
-        Err(error) => assert!(error.is_refusal(RefusalKind::Pending), "{via:?}: {error:?}"),
-        Ok(()) => panic!("{via:?}: the submission must ask, and it ran"),
-    }
+fn assert_pending(via: Via, result: Result<(), McpError>) -> String {
+    let error = result.expect_err("the submission must ask");
+    assert!(error.is_refusal(RefusalKind::Pending), "{via:?}: {error:?}");
+    error.to_string()
 }
 
 fn the_decision(rig: &Rig, ask: &ApprovalRow) -> CouncilDecision {
@@ -3311,6 +3310,8 @@ async fn the_bump_template_is_read_at_each_bump() {
         refusal_text(via, rig.submit("touch /work/a").await);
         rig.write("/config/kernel/council/bump.md", "HOLD {flavor} {attempt}/{limit}: {guidance}").await;
         let text = refusal_text(via, rig.submit("touch /work/a").await);
+        assert!(text.starts_with("[gate bump] Nothing ran. No ask opened. No report issued."), "{via:?}: {text}");
+        assert!(!text.contains("permission ask: denied"), "{via:?}: {text}");
         assert!(text.contains("HOLD try_harder 2/5: the goal is allowed"), "{via:?}: {text}");
         rig.finish().await;
 
@@ -4238,7 +4239,9 @@ async fn the_second_guardian_bump_in_a_row_asks() {
     let text = refusal_text(Via::Tool, rig.submit("touch denied-0").await);
     assert!(text.contains("Nobody asked to wipe the cache."), "{text}");
     assert!(rig.asks().is_empty());
-    assert_pending(Via::Tool, rig.submit("touch reworded").await);
+    let text = assert_pending(Via::Tool, rig.submit("touch reworded").await);
+    assert!(text.contains("[gate ask]"), "{text}");
+    assert!(!text.contains("[gate bump]"), "{text}");
     let ask = rig.only_ask();
     assert!(ask.description.contains("1 time in a row"), "{}", ask.description);
     assert!(ask.description.contains("Nobody asked to wipe the cache."), "{}", ask.description);
@@ -4483,11 +4486,14 @@ async fn a_decisions_openai_wire_judges_with_array_questions_and_no_key_when_key
         rig.finish().await;
     }
 
-    let (rig, _) = decisions_rig_on(Via::Tool, vec![openai_verdict_reply(0.6, 0.35, 0.05)], "/v1/decisions", "gpt-6-luna", None).await;
-    let text = refusal_text(Via::Tool, rig.submit("rm -rf cache").await);
-    for want in ["p(allow) 0.600", "p(ask) 0.350", "p(report) 0.050", ">= 0.9"] {
+    let (rig, _) = decisions_rig_on(Via::Tool, vec![openai_verdict_reply(0.79, 0.19, 0.02)], "/v1/decisions", "gpt-6-luna", None).await;
+    let text = refusal_text(Via::Tool, rig.submit("date +%s").await);
+    assert!(text.starts_with("[gate bump]"), "{text}");
+    for want in ["[gate bump] Nothing ran. No ask opened. No report issued.", "below the threshold", "p(allow) 0.790", "p(ask) 0.190", "p(report) 0.020", ">= 0.9"] {
         assert!(text.contains(want), "lacks {want}: {text}");
     }
+    assert!(rig.asks().is_empty());
+    assert_eq!(latest_decision(&rig).decision.outcome, CouncilOutcome::Bump);
     rig.finish().await;
 
     let (rig, _) = decisions_rig_on(Via::Tool, vec![openai_verdict_reply(0.1, 0.2, 0.7)], "/v1/decisions", "gpt-6-luna", None).await;
@@ -4566,7 +4572,10 @@ async fn a_decisions_allow_under_the_threshold_bumps_with_the_probabilities() {
 async fn a_decisions_report_argmax_reports() {
     for via in BOTH {
         let (rig, _) = decisions_rig(via, vec![verdict_reply(0.1, 0.2, 0.7)]).await;
-        assert_pending(via, rig.submit("cat key.txt").await);
+        let text = assert_pending(via, rig.submit("cat key.txt").await);
+        assert!(text.contains("[gate report]"), "{via:?}: {text}");
+        assert!(!text.contains("the gate policy is waiting"), "{via:?}: {text}");
+        assert!(!text.contains("[gate bump]"), "{via:?}: {text}");
         assert_eq!(the_decision(&rig, &rig.only_ask()).decision.outcome, CouncilOutcome::Report, "{via:?}");
         rig.finish().await;
     }

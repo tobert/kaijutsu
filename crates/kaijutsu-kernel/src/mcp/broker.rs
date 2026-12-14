@@ -2162,14 +2162,12 @@ impl Broker {
                     ask = %outcome.ask_description(),
                     "permission ask denied",
                 );
-                PermissionAskOutcome::Denied {
-                    reason: format!(
-                        "permission ask: denied [{}]: {}",
-                        outcome.ask_description(),
-                        outcome.reason
-                    ),
-                    ask: outcome.ask.clone(),
-                }
+                let reason = if outcome.ask.is_some() {
+                    format!("permission ask: denied [{}]: {}", outcome.ask_description(), outcome.reason)
+                } else {
+                    outcome.reason
+                };
+                PermissionAskOutcome::Denied { reason, ask: outcome.ask }
             }
             crate::kj::gate::GateVerdict::Unavailable => {
                 tracing::warn!(
@@ -2702,7 +2700,10 @@ impl Broker {
             .await?
         {
             PermissionAskOutcome::Proceed { judged } => Ok(judged),
-            PermissionAskOutcome::Denied { reason, ask } => Err(PhaseOutcome::Deny { hook_id, reason, ask }),
+            PermissionAskOutcome::Denied { reason, ask } => {
+                emit_deny_attribution(McpHookPhase::PreCall, &hook_id, &reason);
+                return Err(McpError::submission_denied(&hook_id.0, ask, reason));
+            }
             PermissionAskOutcome::Unavailable { reason, ask } => {
                 Err(PhaseOutcome::GateUnavailable { hook_id, reason, ask })
             }

@@ -81,6 +81,20 @@ policy directly and removes the leading attribution comment. The shipped
 [NOTICE](../NOTICE). An rc reseed leaves the installed policy alone. Check
 `kj config show council/guardian.md` against the shipped file before a reset.
 
+Read the gate label on a judged shell refusal before interpreting the
+judge's scores. A probability describes an option. The gate applies the
+configured threshold, mode and bump history to decide what happens.
+
+| Label in the result | What happened |
+|---|---|
+| `[gate bump]` | Nothing ran. No ledger ask opened and no report was issued. Read the guidance before choosing a different action or stopping. |
+| `[gate ask]` | The gate opened a pending ask. This includes escalated bumps and a judge missing an answer. Use the ask ID to check the decision. |
+| `[gate report]` | The judge reported the submission and the gate opened a pending ask. The kernel also attempts to stop an autonomous turn. Check the turn before assuming it stopped. |
+
+For example, a judge that chooses allow with p(allow) 0.79, p(ask) 0.19
+and p(report) 0.02 misses an allow threshold of 0.90. In bumper mode,
+the first such result with no prior streak is a bump.
+
 - **Bumper policy.** Set `[judge] mode = "bumper"` to refuse a bump without an ask and give the model guidance from `/config/kernel/council/bump.md`. After `bump_limit` refusals of the same submission (default 1), its next bump opens an ask: the first deny tells the model to try another way, and the reviewer decides the next. `mode = "gatekeeper"` asks instead of bumping. `mode = "bump-only"` removes the per-submission limit. Council specs in bump-only mode also use their existing fallback bumps for unread cases and control text; model-judge reports and misses still take their own paths.
 - **Bump streak.** Set `escalate = { bumps = 2, minutes = 30 }` under `[judge]` to ask on the second would-be bump within 30 minutes, including bumps of different submissions. Only refused bumps count (`seat_bump` in the ledger); the ask ends the streak. History survives a restart and the judge keeps judging. Without `[judge]`, these are the model judges' defaults, and the Council v2 default is gatekeeper. An explicit `[judge]` applies to all judges; omit `escalate` there to disable streak escalation.
 - **The call and two-part policy.** One model call on the guardian's model, bounded by `[guardian] deadline_ms` (default 30000). The system text is `/config/kernel/council/guardian.md`, plus an optional per-guardian profile at `/config/kernel/council/guardians/<name>.md` when present, followed by the answer format; a missing or empty base policy is a miss, and `kj config reset council/guardian.md` restores it. The user message holds the workspace's `AGENTS.md`, read whole (`house_rules_tokens`, default 30000; a longer file is a miss that names the key), the context's bounded transcript (`transcript_tokens`, default 8000), and the planned action as the council's shell case reads it, with the text of each program it runs. Policy and prompt together stay under 256 KiB, or the call is a miss.

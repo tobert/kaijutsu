@@ -268,6 +268,14 @@ impl McpError {
         }
     }
 
+    /// A shell submission can be bumped by a judge or denied on review.
+    /// Its reason names the decision maker. Neither path ran a denying hook.
+    pub(crate) fn submission_denied(subject: &str, ask: Option<AskRef>, reason: String) -> Self {
+        McpError::Refused(Refusal {
+            kind: RefusalKind::Denied, subject: subject.to_string(), reason, ask, remedy: None,
+        })
+    }
+
     /// The gate's refusals, composed one way so the three cannot drift
     /// apart in how they read.
     ///
@@ -284,7 +292,7 @@ impl McpError {
         ask: Option<AskRef>,
         reason: &str,
     ) -> Self {
-        let who = if subject.is_empty() {
+        let who = if subject.is_empty() || (subject == GATE_POLICY_SUBJECT && kind.is_pending()) {
             "the approval gate".to_string()
         } else if subject == GATE_POLICY_SUBJECT {
             "the gate policy".to_string()
@@ -496,7 +504,7 @@ mod tests {
             1,
             "the broken-control fact belongs to one layer: {rendered}"
         );
-        assert!(rendered.contains("no ask was recorded"), "{rendered}");
+        assert!(rendered.contains("no new ask was recorded"), "{rendered}");
     }
 
     /// The three gate states share one variant now, so `settled_block_status`

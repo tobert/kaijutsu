@@ -82,7 +82,7 @@ impl GateOutcome {
     pub fn ask_description(&self) -> String {
         match &self.ask {
             Some(a) => format!("ask {} ({})", a.request_id, a.status),
-            None => "no ask was recorded".to_string(),
+            None => "no new ask was recorded".to_string(),
         }
     }
 
@@ -469,8 +469,11 @@ pub(crate) async fn run_gate_recorded(
     }
     // A report stops an autonomous seat once its ask exists; the decision
     // is recorded with the ask, so a linked record means the ask exists.
-    judge.report(kernel, caller, recorded.get().is_some());
+    let reported = judge.report(kernel, caller, recorded.get().is_some());
     if let Some(decision_id) = recorded.get() {
+        if outcome.verdict == GateVerdict::Pending {
+            outcome.reason.insert_str(0, if reported { "[gate report] " } else { "[gate ask] " });
+        }
         judge.observe(kernel.clone(), decision_id.clone());
         return outcome;
     }
@@ -588,7 +591,7 @@ async fn refuse_bump(
                 verdict: GateVerdict::Denied,
                 ask: None,
                 cwd: ShellCwd::Context,
-                reason: message,
+                reason: format!("[gate bump] Nothing ran. No ask opened. No report issued.\n{message}"),
                 judged: Vec::new(),
             })
         }
@@ -1998,7 +2001,7 @@ mod tests {
 
         // Take the rules table out from under the gate so `rules::redeem`
         // fails on its very first read — before any row is written, which
-        // is the branch that must report "no ask was recorded".
+        // is the branch that must report "no new ask was recorded".
         {
             let db = d.kernel_db.lock();
             db.conn_for_ledger()
@@ -2027,7 +2030,7 @@ mod tests {
             outcome.ask.is_none(),
             "nothing durable was recorded, so there is no ask id to hand anyone"
         );
-        assert_eq!(outcome.ask_description(), "no ask was recorded");
+        assert_eq!(outcome.ask_description(), "no new ask was recorded");
     }
 
     /// Persist `cwd` for `context_id` the way `context_shell.cwd` is

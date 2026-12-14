@@ -315,7 +315,9 @@ impl McpServerLike for ShellServer {
                 let kind = match outcome.verdict {
                     crate::kj::gate::GateVerdict::Pending => RefusalKind::Pending,
                     crate::kj::gate::GateVerdict::Unavailable => RefusalKind::GateUnavailable,
-                    crate::kj::gate::GateVerdict::Denied => RefusalKind::Denied,
+                    crate::kj::gate::GateVerdict::Denied => {
+                        return Err(McpError::submission_denied(self.tool, outcome.ask, outcome.reason));
+                    }
                     // Guarded by `!outcome.allowed()` directly above. Reaching
                     // here means `allowed()` and this match disagree about
                     // which verdict lets a call through.
@@ -948,6 +950,8 @@ mod tests {
             err.is_refusal(RefusalKind::Denied),
             "a human's no is a denial, never merely unavailable: {err:?}"
         );
+        assert!(!err.to_string().contains("denied by hook"), "{err}");
+        assert!(err.to_string().contains("assigned reviewer"), "{err}");
     }
 
     /// **Slice 1 spec test — required.** `kj ledger` (the SAME verb `kj cc

@@ -1131,8 +1131,8 @@ impl JudgeVerdict {
     /// report's ask exists), then emit `council.report` and record the stop
     /// on the `council.decide` span, both as `council.report_stop`. Any
     /// other outcome does nothing. A stop that cannot be read or recorded
-    /// is logged with the report; the ask stands either way.
-    pub(crate) fn report(&mut self, kernel: &crate::Kernel, caller: &KjCaller, asked: bool) {
+    /// is logged with the report. Returns whether any report was emitted.
+    pub(crate) fn report(&mut self, kernel: &crate::Kernel, caller: &KjCaller, asked: bool) -> bool {
         let mut reports: Vec<(String, ReportedAnswers, Option<tracing::Span>)> = Vec::new();
         if let Some(reported) = self.report.take() {
             reports.push((self.spec.clone(), reported, self.decide_span.take()));
@@ -1145,7 +1145,7 @@ impl JudgeVerdict {
             }
         }
         if reports.is_empty() {
-            return;
+            return false;
         }
         let stop = match caller.inv.context_id {
             Some(context) if asked => super::report_stop::stop_if_autonomous(kernel, context, caller.inv.principal_id),
@@ -1174,6 +1174,7 @@ impl JudgeVerdict {
                 "the council reports a shell submission; it goes to the ledger as an ask"
             );
         }
+        true
     }
 
     /// Read the observing reviewer contexts, and the seat's judge when it has one,
@@ -1968,7 +1969,14 @@ pub(crate) fn model_judge_verdict(
     let bump = if judged.outcome == Outcome::Ask && policy.mode != JudgeMode::Gatekeeper {
         match &judged.answer {
             Some(Answer::Assessment(a)) if a.outcome == super::guardian::Verdict::Deny => Some(a.rationale.trim().to_string()),
-            Some(answer @ Answer::Choice { .. }) => Some(answer.summary()),
+            Some(Answer::Choice { p, allow_at }) => {
+                let why = if p.allow < *allow_at {
+                    "The allow score fell below the threshold."
+                } else {
+                    "The judge did not choose allow."
+                };
+                Some(format!("{why} {}", p.summary(*allow_at)))
+            }
             _ => None,
         }.map(|guidance| BumpReason { flavor: spec.to_string(), guidance, undo: None })
     } else { None };
