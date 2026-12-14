@@ -102,9 +102,15 @@ impl HookSource {
             if !antigravity_accepts_context(antigravity_event(native_event)?) {
                 return None;
             }
+            // Antigravity parses hook stdout strictly with protojson: unknown
+            // keys like `additionalContext` fail open and drop the injection.
             return response.context.as_ref().and_then(|context| {
                 serde_json::to_string(&serde_json::json!({
-                    "additionalContext": context,
+                    "injectSteps": [{
+                        "systemMessage": {
+                            "systemMessage": context,
+                        }
+                    }],
                 }))
                 .ok()
             });
@@ -132,7 +138,7 @@ pub fn antigravity_event_name(object: &Map<String, Value>) -> Option<&str> {
 }
 
 pub(crate) fn antigravity_accepts_context(event: &str) -> bool {
-    matches!(event, "tool.before" | "tool.after" | "prompt.submit" | "session.start")
+    matches!(event, "prompt.submit" | "session.start")
 }
 
 fn antigravity_event(raw_event: &str) -> Option<&'static str> {
@@ -150,20 +156,25 @@ fn antigravity_event(raw_event: &str) -> Option<&'static str> {
 
 fn adapt_antigravity(object: &Map<String, Value>) -> Option<HookEvent> {
     let event = antigravity_event(antigravity_event_name(object)?)?;
-    let cwd = object
-        .get("workspacePaths")
-        .and_then(Value::as_array)
-        .and_then(|paths| paths.first())
-        .and_then(Value::as_str)
-        .map(String::from)
-        .or_else(|| owned_string(object, "cwd"));
+    let cwd = owned_non_empty(object, "cwd").or_else(|| {
+        object
+            .get("workspacePaths")
+            .and_then(Value::as_array)
+            .and_then(|paths| paths.iter().find_map(|p| p.as_str().filter(|s| !s.is_empty())))
+            .map(String::from)
+    });
 
-    let tool = string(object, "toolName")
-        .or_else(|| string(object, "tool_name"))
+    let tool_call = object.get("toolCall").and_then(Value::as_object);
+    let tool = tool_call
+        .and_then(|tc| non_empty_string(tc, "name"))
+        .or_else(|| non_empty_string(object, "toolName"))
+        .or_else(|| non_empty_string(object, "tool_name"))
         .map(|name| ToolInfo {
             name: name.to_string(),
-            input: object
-                .get("toolInput")
+            input: tool_call
+                .and_then(|tc| tc.get("args"))
+                .filter(|v| !v.is_null())
+                .or_else(|| object.get("toolInput").filter(|v| !v.is_null()))
                 .or_else(|| object.get("tool_input"))
                 .cloned()
                 .unwrap_or(Value::Null),
@@ -174,31 +185,48 @@ fn adapt_antigravity(object: &Map<String, Value>) -> Option<HookEvent> {
                     .or_else(|| object.get("tool_output"))
                     .or_else(|| object.get("tool_response")),
             ),
-            error: owned_string(object, "error"),
-            duration_ms: object
-                .get("durationMs")
-                .or_else(|| object.get("duration_ms"))
-                .and_then(Value::as_u64),
+            error: owned_non_empty(object, "error"),
+            duration_ms: u64_field(object, "durationMs")
+                .or_else(|| u64_field(object, "duration_ms")),
         });
+
+    // PreInvocation fires before every model call in a turn (invocationNum 0, 1, ...),
+    // and lastUserInput is part of the common payload on every hook. Mirror the user
+    // prompt only at turn start so follow-up calls still deliver drift without duplicating it.
+    let is_followup_invocation = u64_field(object, "invocationNum").is_some_and(|n| n > 0);
+    let prompt = if event == "prompt.submit" {
+        if is_followup_invocation {
+            None
+        } else {
+            owned_non_empty(object, "prompt")
+                .or_else(|| owned_non_empty(object, "lastUserInput"))
+        }
+    } else {
+        owned_non_empty(object, "prompt")
+    };
 
     Some(HookEvent {
         event: event.to_string(),
         source: "antigravity".to_string(),
-        session_id: owned_string(object, "conversationId")
-            .or_else(|| owned_string(object, "session_id")),
-        timestamp: owned_string(object, "timestamp"),
+        session_id: owned_non_empty(object, "conversationId")
+            .or_else(|| owned_non_empty(object, "session_id")),
+        timestamp: owned_non_empty(object, "timestamp"),
         cwd,
-        model: owned_string(object, "model"),
-        transcript_path: owned_string(object, "transcriptPath")
-            .or_else(|| owned_string(object, "transcript_path")),
+        model: owned_non_empty(object, "modelName")
+            .or_else(|| owned_non_empty(object, "model")),
+        transcript_path: owned_non_empty(object, "transcriptPath")
+            .or_else(|| owned_non_empty(object, "transcript_path")),
         tool,
         file: None,
-        prompt: owned_string(object, "prompt"),
-        response: owned_string(object, "response"),
-        reason: owned_string(object, "reason"),
-        principal_id: owned_string(object, "agentId").or_else(|| owned_string(object, "agent_id")),
-        agent_type: owned_string(object, "agentType").or_else(|| owned_string(object, "agent_type")),
-        trigger: owned_string(object, "trigger"),
+        prompt,
+        response: owned_non_empty(object, "response"),
+        reason: owned_non_empty(object, "reason")
+            .or_else(|| owned_non_empty(object, "terminationReason")),
+        principal_id: owned_non_empty(object, "agentId")
+            .or_else(|| owned_non_empty(object, "agent_id")),
+        agent_type: owned_non_empty(object, "agentType")
+            .or_else(|| owned_non_empty(object, "agent_type")),
+        trigger: owned_non_empty(object, "trigger"),
     })
 }
 
@@ -224,6 +252,22 @@ fn string<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
 
 fn owned_string(object: &Map<String, Value>, key: &str) -> Option<String> {
     string(object, key).map(String::from)
+}
+
+fn non_empty_string<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    string(object, key).filter(|s| !s.is_empty())
+}
+
+fn owned_non_empty(object: &Map<String, Value>, key: &str) -> Option<String> {
+    non_empty_string(object, key).map(String::from)
+}
+
+fn u64_field(object: &Map<String, Value>, key: &str) -> Option<u64> {
+    match object.get(key)? {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
 }
 
 fn value_as_text(value: Option<&Value>) -> Option<String> {

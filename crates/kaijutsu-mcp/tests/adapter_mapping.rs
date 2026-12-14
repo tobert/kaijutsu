@@ -40,6 +40,18 @@ fn map_codex(fixture: &str, kj_event: &str) -> HookEvent {
     event
 }
 
+/// Run the Antigravity field-map filter over a fixture, return the parsed HookEvent.
+fn map_antigravity(fixture: &str, kj_event: &str) -> HookEvent {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let fixture_path = manifest.join("tests/fixtures/antigravity").join(fixture);
+    let payload = std::fs::read_to_string(&fixture_path)
+        .unwrap_or_else(|e| panic!("read fixture {}: {e}", fixture_path.display()));
+    let native = serde_json::from_str(&payload).expect("parse fixture");
+    let event = HookSource::Antigravity.adapt(native).expect("recognized Antigravity event");
+    assert_eq!(event.event, kj_event);
+    event
+}
+
 #[test]
 fn post_tool_use_carries_tool_output() {
     // Legacy/fallback shape: some producers emit `.tool_output` as a plain
@@ -385,6 +397,174 @@ fn antigravity_adapts_camel_case_events() {
 }
 
 #[test]
+fn antigravity_fixtures_round_trip_documented_protojson() {
+    let start = map_antigravity("session_start.json", "session.start");
+    assert_eq!(start.source, "antigravity");
+    assert_eq!(start.session_id.as_deref(), Some("ec33ebf9-0cba-4100-8142-c61503f6c587"));
+    assert_eq!(start.model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(start.cwd.as_deref(), Some("/work/kaijutsu"));
+    assert_eq!(
+        start.transcript_path.as_deref(),
+        Some("/work/kaijutsu/.gemini/antigravity-cli/transcript.jsonl")
+    );
+
+    let prompt0 = map_antigravity("pre_invocation.json", "prompt.submit");
+    assert_eq!(prompt0.prompt.as_deref(), Some("Fix the failing unit test"));
+
+    let prompt_followup = map_antigravity("pre_invocation_followup.json", "prompt.submit");
+    assert_eq!(
+        prompt_followup.prompt, None,
+        "follow-up PreInvocation (invocationNum > 0) must not repeat lastUserInput"
+    );
+
+    let pre = map_antigravity("pre_tool_use.json", "tool.before");
+    assert_eq!(pre.cwd.as_deref(), Some("/work/kaijutsu/crates/kaijutsu-mcp"));
+    assert_eq!(pre.prompt, None);
+    let pre_tool = pre.tool.expect("toolCall adapted");
+    assert_eq!(pre_tool.name, "run_command");
+    assert_eq!(pre_tool.input["CommandLine"], "cargo test -p kaijutsu-mcp");
+
+    let post_err = map_antigravity("post_tool_use_error.json", "tool.after");
+    let post_tool = post_err.tool.expect("toolCall adapted");
+    assert_eq!(post_tool.name, "run_command");
+    assert_eq!(post_tool.error.as_deref(), Some("exit status 1"));
+
+    let post_inv = map_antigravity("post_invocation.json", "agent.stop");
+    assert_eq!(post_inv.prompt, None);
+
+    let stop = map_antigravity("stop.json", "agent.stop");
+    assert_eq!(stop.reason.as_deref(), Some("NO_TOOL_CALL"));
+    assert_eq!(stop.prompt, None);
+}
+
+#[test]
+fn antigravity_adapts_native_protojson_payloads() {
+    let pre = HookSource::Antigravity
+        .adapt(serde_json::json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-native",
+            "workspacePaths": ["/work/repo"],
+            "cwd": "/work/repo/crates/kaijutsu-mcp",
+            "transcriptPath": "/work/transcript.jsonl",
+            "modelName": "auto",
+            "lastUserInput": "fix the hook",
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "run_command",
+                "args": { "CommandLine": "cargo test" }
+            },
+            "stepIdx": 4
+        }))
+        .expect("PreToolUse adapted");
+    assert_eq!(pre.event, "tool.before");
+    assert_eq!(pre.source, "antigravity");
+    assert_eq!(pre.session_id.as_deref(), Some("conv-native"));
+    assert_eq!(pre.cwd.as_deref(), Some("/work/repo/crates/kaijutsu-mcp"));
+    assert_eq!(pre.model.as_deref(), Some("auto"));
+    assert_eq!(pre.prompt, None, "PreToolUse must not turn common lastUserInput into a prompt");
+    let pre_tool = pre.tool.expect("toolCall adapted");
+    assert_eq!(pre_tool.name, "run_command");
+    assert_eq!(pre_tool.input["CommandLine"], "cargo test");
+
+    let post_err = HookSource::Antigravity
+        .adapt(serde_json::json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "conv-native",
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "run_command",
+                "args": { "CommandLine": "false" }
+            },
+            "error": "exit status 1"
+        }))
+        .expect("PostToolUse adapted");
+    assert_eq!(post_err.event, "tool.after");
+    let post_tool = post_err.tool.expect("toolCall adapted");
+    assert_eq!(post_tool.name, "run_command");
+    assert_eq!(post_tool.error.as_deref(), Some("exit status 1"));
+
+    let post_ok = HookSource::Antigravity
+        .adapt(serde_json::json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "conv-native",
+            "toolCall": { "id": "toolu_02", "name": "read_file", "args": {} },
+            "error": ""
+        }))
+        .expect("PostToolUse adapted");
+    assert_eq!(post_ok.tool.expect("toolCall adapted").error, None);
+
+    let start = HookSource::Antigravity
+        .adapt(serde_json::json!({
+            "hookEventName": "SessionStart",
+            "conversationId": "conv-native",
+            "workspacePaths": ["/work/repo"],
+            "modelName": "gemini-4"
+        }))
+        .expect("SessionStart adapted");
+    assert_eq!(start.event, "session.start");
+    assert_eq!(start.cwd.as_deref(), Some("/work/repo"));
+    assert_eq!(start.model.as_deref(), Some("gemini-4"));
+
+    let first_call = HookSource::Antigravity
+        .adapt(serde_json::json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-native",
+            "invocationNum": 0,
+            "lastUserInput": "fix the hook"
+        }))
+        .expect("PreInvocation 0 adapted");
+    assert_eq!(first_call.event, "prompt.submit");
+    assert_eq!(first_call.prompt.as_deref(), Some("fix the hook"));
+
+    let followup_call = HookSource::Antigravity
+        .adapt(serde_json::json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-native",
+            "invocationNum": 1,
+            "lastUserInput": "fix the hook"
+        }))
+        .expect("PreInvocation 1 adapted");
+    assert_eq!(followup_call.event, "prompt.submit");
+    assert_eq!(
+        followup_call.prompt, None,
+        "follow-up PreInvocation in the same turn must not duplicate the user prompt"
+    );
+
+    // Protojson int64 fields can serialize as strings, and empty primary fields
+    // must not shadow non-empty fallbacks.
+    let string_num_followup = HookSource::Antigravity
+        .adapt(serde_json::json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-native",
+            "invocationNum": "2",
+            "lastUserInput": "fix the hook"
+        }))
+        .expect("PreInvocation string invocationNum adapted");
+    assert_eq!(string_num_followup.prompt, None);
+
+    let empty_primary = HookSource::Antigravity
+        .adapt(serde_json::json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "",
+            "session_id": "conv-fallback",
+            "cwd": "",
+            "workspacePaths": ["", "/work/fallback"],
+            "modelName": "",
+            "model": "gemini-fallback",
+            "prompt": "",
+            "lastUserInput": "real user input",
+            "reason": "",
+            "terminationReason": "NO_TOOL_CALL"
+        }))
+        .expect("fallback fields adapted");
+    assert_eq!(empty_primary.session_id.as_deref(), Some("conv-fallback"));
+    assert_eq!(empty_primary.cwd.as_deref(), Some("/work/fallback"));
+    assert_eq!(empty_primary.model.as_deref(), Some("gemini-fallback"));
+    assert_eq!(empty_primary.prompt.as_deref(), Some("real user input"));
+    assert_eq!(empty_primary.reason.as_deref(), Some("NO_TOOL_CALL"));
+}
+
+#[test]
 fn antigravity_aliases_use_the_same_event_for_mirroring_and_reply() {
     use kaijutsu_mcp::hook_adapter::antigravity_event_name;
     use kaijutsu_mcp::hook_types::HookResponse;
@@ -392,9 +572,10 @@ fn antigravity_aliases_use_the_same_event_for_mirroring_and_reply() {
     let response = HookResponse::allow_with_context("check the score");
     for (native, expected, eligible) in [
         (serde_json::json!({"event": "PreInvocation"}), "prompt.submit", true),
+        (serde_json::json!({"event": "PreToolUse"}), "tool.before", false),
         (serde_json::json!({"event": "Stop"}), "agent.stop", false),
         (serde_json::json!({"hook_event_name": "SessionStart", "event": "Stop"}), "session.start", true),
-        (serde_json::json!({"hookEventName": "PostInvocation", "hook_event_name": "PreToolUse"}), "agent.stop", false),
+        (serde_json::json!({"hookEventName": "PostInvocation", "hook_event_name": "PreInvocation"}), "agent.stop", false),
     ] {
         let name = antigravity_event_name(native.as_object().unwrap()).unwrap();
         assert_eq!(source.response(name, &response).is_some(), eligible);
@@ -403,28 +584,49 @@ fn antigravity_aliases_use_the_same_event_for_mirroring_and_reply() {
 }
 
 #[test]
-fn antigravity_response_formats_additional_context_only_on_safe_events() {
+fn antigravity_response_formats_inject_steps_only_on_eligible_events() {
     use kaijutsu_mcp::hook_types::HookResponse;
     let response = HookResponse::allow_with_context("drift: check main");
 
-    for event in ["PreToolUse", "PostToolUse", "PreInvocation", "SessionStart"] {
+    for event in ["PreInvocation", "SessionStart"] {
         let out = HookSource::Antigravity
             .response(event, &response)
             .unwrap_or_else(|| panic!("expected response for {event}"));
         let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
-        assert_eq!(parsed["additionalContext"], "drift: check main");
+        assert!(
+            parsed.get("additionalContext").is_none(),
+            "{event} must not emit unknown protojson key additionalContext: {out}"
+        );
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "injectSteps": [{
+                    "systemMessage": {
+                        "systemMessage": "drift: check main"
+                    }
+                }]
+            })
+        );
     }
 
-    for event in ["Stop", "PostInvocation", "SessionEnd", "PostToolUseFailure"] {
+    for event in [
+        "PreToolUse",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "PostInvocation",
+        "Stop",
+        "SessionEnd",
+    ] {
         assert_eq!(
             HookSource::Antigravity.response(event, &response),
             None,
-            "{event} must not emit additionalContext"
+            "{event} must not emit context injection"
         );
     }
 
     let empty = HookResponse::allow();
-    assert_eq!(HookSource::Antigravity.response("PreToolUse", &empty), None);
+    assert_eq!(HookSource::Antigravity.response("PreInvocation", &empty), None);
+    assert_eq!(HookSource::Antigravity.response("SessionStart", &empty), None);
 }
 
 #[test]
@@ -462,4 +664,74 @@ fn agy_cli_alias_adapts_single_line_json() {
     assert_eq!(ev.session_id.as_deref(), Some("conv-9999"));
     assert_eq!(ev.cwd.as_deref(), Some("/tmp/work"));
     assert_eq!(ev.prompt.as_deref(), Some("hello from agy"));
+}
+
+#[test]
+fn agy_hook_cli_emits_strict_inject_steps_over_socket() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("kj-agy-hook-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("hook.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            reader.read_line(&mut line).unwrap();
+            let reply = serde_json::to_string(
+                &kaijutsu_mcp::hook_types::HookResponse::allow_with_context(
+                    "[Drift from astra]: AGY-1746-TEAL",
+                ),
+            )
+            .unwrap();
+            writeln!(stream, "{reply}").unwrap();
+        }
+    });
+
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let run_fixture = |fixture: &str| {
+        let payload = std::fs::read(manifest.join("tests/fixtures/antigravity").join(fixture)).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_kaijutsu-mcp"))
+            .args(["hook", "agy", "--socket"])
+            .arg(&sock)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                child.stdin.take().unwrap().write_all(&payload)?;
+                child.wait_with_output()
+            })
+            .expect("run kaijutsu-mcp hook agy");
+        assert!(out.status.success(), "hook agy failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    // PreToolUse cannot inject steps in Antigravity: stdout must stay empty.
+    assert_eq!(run_fixture("pre_tool_use.json"), "");
+
+    // PreInvocation emits strict protojson injectSteps with nested systemMessage.
+    let stdout = run_fixture("pre_invocation.json");
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).expect("valid JSON");
+    assert_eq!(
+        parsed,
+        serde_json::json!({
+            "injectSteps": [{
+                "systemMessage": {
+                    "systemMessage": "[Drift from astra]: AGY-1746-TEAL"
+                }
+            }]
+        })
+    );
+
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }

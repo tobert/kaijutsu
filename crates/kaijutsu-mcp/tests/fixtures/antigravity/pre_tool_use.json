@@ -1,0 +1,18 @@
+{
+  "conversationId": "ec33ebf9-0cba-4100-8142-c61503f6c587",
+  "workspacePaths": ["/work/kaijutsu"],
+  "transcriptPath": "/work/kaijutsu/.gemini/antigravity-cli/transcript.jsonl",
+  "artifactDirectoryPath": "/work/kaijutsu/.gemini/antigravity-cli/artifacts",
+  "modelName": "gemini-4-neon",
+  "lastUserInput": "Fix the failing unit test",
+  "hookEventName": "PreToolUse",
+  "cwd": "/work/kaijutsu/crates/kaijutsu-mcp",
+  "toolCall": {
+    "id": "toolu_01",
+    "name": "run_command",
+    "args": {
+      "CommandLine": "cargo test -p kaijutsu-mcp"
+    }
+  },
+  "stepIdx": 3
+}
