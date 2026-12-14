@@ -44,6 +44,7 @@ pub(crate) mod settlement;
 use settlement::ScriptExecution;
 
 mod script_path;
+pub mod rc_toml;
 pub use script_path::{RcPathParts, is_rc_script_filename, parse_rc_path};
 
 /// Authority to construct the lifecycle control-plane shell.
