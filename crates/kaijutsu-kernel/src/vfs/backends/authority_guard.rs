@@ -21,7 +21,8 @@ use crate::vfs::error::{VfsError, VfsResult};
 use crate::vfs::ops::{FilePreimage, VfsOps};
 use crate::vfs::types::{DirEntry, FileAttr, MountKind, SetAttr, StatFs};
 
-/// File name that is protected one directory below the rc host root.
+/// File name that is protected at any depth of at least one directory below
+/// the rc host root.
 const AUTHORITY_FILE: &str = "authority.toml";
 
 /// Symlink hops chased while resolving a dangling link before failing closed.
@@ -96,25 +97,49 @@ impl Judge {
 
     fn is_authority(&self, host: &Path) -> bool {
         let Ok(rel) = host.strip_prefix(&self.rc) else { return false };
-        let parts: Vec<_> = rel.components().collect();
-        matches!(parts.as_slice(),
-            [Component::Normal(_), Component::Normal(name)] if *name == AUTHORITY_FILE)
+        // Character names may contain `/`, so any depth below the rc root counts.
+        rel.components().count() >= 2
+            && rel.components().all(|c| matches!(c, Component::Normal(_)))
+            && rel.file_name().is_some_and(|n| n == AUTHORITY_FILE)
     }
 
-    /// A directory directly under the rc root (a character directory).
-    fn is_character_dir(&self, host: &Path) -> bool {
-        host.parent() == Some(self.rc.as_path())
+    /// A directory below the rc root, where `authority.toml` is hidden.
+    fn hides_authority(&self, host: &Path) -> bool {
+        host != self.rc && host.starts_with(&self.rc)
     }
 
     /// Moving this name would move authority files out from under the guard:
-    /// the rc root, any ancestor of it, or a character directory holding one.
+    /// the rc root, any ancestor of it, or a directory under it holding one
+    /// at any depth.
     fn holds_authority(&self, host: &Path) -> bool {
         if self.rc.starts_with(host) {
             return true;
         }
-        self.is_character_dir(host)
-            && std::fs::symlink_metadata(host).is_ok_and(|m| m.is_dir())
-            && std::fs::symlink_metadata(host.join(AUTHORITY_FILE)).is_ok()
+        self.hides_authority(host) && Self::contains_authority(host, 0)
+    }
+
+    /// Whether `dir` (not followed through links) holds an `authority.toml`
+    /// anywhere below it. Unreadable directories count as holding one.
+    fn contains_authority(dir: &Path, depth: usize) -> bool {
+        if depth > MAX_LINK_HOPS {
+            return true;
+        }
+        if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return true };
+        for entry in entries {
+            let Ok(entry) = entry else { return true };
+            let Ok(kind) = entry.file_type() else { return true };
+            if kind.is_dir() {
+                if Self::contains_authority(&entry.path(), depth + 1) {
+                    return true;
+                }
+            } else if entry.file_name() == AUTHORITY_FILE {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -177,7 +202,7 @@ impl VfsOps for AuthorityGuard {
             return self.inner.readdir(path).await;
         }
         let owned = path.to_path_buf();
-        let hide = self.judge(move |j| Ok(j.is_character_dir(&j.resolve(&owned, Resolve::Follow)?))).await?;
+        let hide = self.judge(move |j| Ok(j.hides_authority(&j.resolve(&owned, Resolve::Follow)?))).await?;
         let mut entries = self.inner.readdir(path).await?;
         if hide {
             entries.retain(|e| e.name != AUTHORITY_FILE);
@@ -394,24 +419,44 @@ mod tests {
         let names: Vec<_> = t.readdir(&p("claude")).await.unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["create", "rc.toml"]);
         let nested: Vec<_> = t.readdir(&p("claude/create")).await.unwrap().into_iter().map(|e| e.name).collect();
-        assert_eq!(nested, ["S10-x.kai", "authority.toml"]);
+        assert_eq!(nested, ["S10-x.kai"]);
     }
 
     #[tokio::test]
-    async fn other_files_and_nested_names_stay_usable() {
+    async fn other_names_stay_usable_and_nested_authority_files_are_protected() {
         let (t, _d) = rc().await;
         assert_eq!(t.read_all(&p("claude/rc.toml")).await.unwrap(), b"ok\n");
         t.write_all(&p("claude/create/S10-x.kai"), b"new\n").await.unwrap();
         t.create(&p("claude/create/S20-y.kai"), 0o644).await.unwrap();
-        t.write_all(&p("claude/create/authority.toml"), b"edited\n").await.unwrap();
-        assert_eq!(t.read_all(&p("claude/create/authority.toml")).await.unwrap(), b"edited\n");
         t.rename(&p("claude/create/S20-y.kai"), &p("claude/create/S21-y.kai")).await.unwrap();
         t.unlink(&p("claude/create/S21-y.kai")).await.unwrap();
-        // a file named authority.toml at the rc root or three deep is not protected
+        // a file named authority.toml directly under the rc root is no character's
         t.write_all(&p("authority.toml"), b"top\n").await.unwrap();
-        t.write_all(&p("claude/create/deep/authority.toml"), b"deep\n").await.unwrap();
+        // any deeper one is protected (character names may contain `/`)
+        assert_refused(t.read_all(&p("claude/create/authority.toml")).await, "nested read");
+        assert_refused(t.write_all(&p("claude/create/deep/authority.toml"), b"x").await, "deep write");
         // a new character directory can hold its other files
         t.write_all(&p("newchar/rc.toml"), b"n\n").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_slashed_character_name_is_protected_at_every_level() {
+        let (t, d) = rc().await;
+        let dir = d.path().join("audio/moltar");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(AUTHORITY_FILE), "secret\n").unwrap();
+        std::fs::write(dir.join("rc.toml"), "ok\n").unwrap();
+        let f = p("audio/moltar/authority.toml");
+        assert_refused(t.read_all(&f).await, "read");
+        assert_refused(t.getattr(&f).await, "stat");
+        assert_refused(t.write_all(&f, b"x").await, "write");
+        assert_refused(t.unlink(&f).await, "unlink");
+        let names: Vec<_> = t.readdir(&p("audio/moltar")).await.unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["rc.toml"]);
+        assert_refused(t.rename(&p("audio"), &p("audio2")).await, "rename audio/");
+        assert_refused(t.rename(&p("audio/moltar"), &p("moltar")).await, "rename audio/moltar");
+        assert_eq!(std::fs::read_to_string(dir.join(AUTHORITY_FILE)).unwrap(), "secret\n");
+        t.write_all(&p("audio/moltar/rc.toml"), b"r2\n").await.unwrap();
     }
 
     #[tokio::test]
@@ -545,7 +590,8 @@ mod tests {
         let names: Vec<_> = t.readdir(Path::new("/c")).await.unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["rc.toml"]);
         t.write_all(Path::new("/c/rc.toml"), b"r2\n").await.unwrap();
-        t.write_all(Path::new("/c/sub/authority.toml"), b"deep\n").await.unwrap();
+        assert_refused(t.write_all(Path::new("/c/sub/authority.toml"), b"x").await, "nested");
+        t.write_all(Path::new("/c/sub/other.toml"), b"deep\n").await.unwrap();
     }
 
     #[tokio::test]
