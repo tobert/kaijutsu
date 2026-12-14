@@ -283,6 +283,39 @@ fn hook_context_reaches_only_events_that_take_additional_context() {
     }
 }
 
+/// The listener takes drift only when `carries_context` says the reply will
+/// reach the model; `response` decides what is printed. If they disagree,
+/// drift is taken and then dropped.
+#[test]
+fn drift_eligibility_matches_what_the_host_prints() {
+    use kaijutsu_mcp::hook_types::HookResponse;
+    let response = HookResponse::allow_with_context("[Drift from 0123abcd]: check the score");
+    let names = [
+        "PreToolUse", "PostToolUse", "PostToolUseFailure", "UserPromptSubmit", "SessionStart",
+        "SessionEnd", "Stop", "SubagentStart", "SubagentStop", "PreCompact", "PostCompact",
+        "PreInvocation", "PostInvocation",
+    ];
+    for (source, expected) in [(HookSource::Claude, 11), (HookSource::Codex, 9), (HookSource::Antigravity, 8)] {
+        let mut adapted = 0;
+        for name in names {
+            let native = match source {
+                HookSource::Antigravity => serde_json::json!({"conversationId": "c", "hookEventName": name}),
+                _ => serde_json::json!({"session_id": "s", "hook_event_name": name}),
+            };
+            let Some(event) = source.adapt(native) else { continue };
+            adapted += 1;
+            assert_eq!(HookSource::from_event_source(&event.source), Some(source), "{name}");
+            assert_eq!(
+                source.carries_context(&event.event),
+                source.response(name, &response).is_some(),
+                "{source:?} {name} ({})",
+                event.event
+            );
+        }
+        assert_eq!(adapted, expected, "{source:?} adapted a different set of events");
+    }
+}
+
 #[test]
 fn antigravity_adapts_camel_case_events() {
     let pre = HookSource::Antigravity

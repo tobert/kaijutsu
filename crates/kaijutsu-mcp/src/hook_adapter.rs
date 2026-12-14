@@ -69,6 +69,28 @@ impl HookSource {
         })
     }
 
+    /// The source a normalized [`HookEvent::source`] names.
+    pub fn from_event_source(source: &str) -> Option<Self> {
+        match source {
+            "claude-code" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "antigravity" => Some(Self::Antigravity),
+            _ => None,
+        }
+    }
+
+    /// Whether [`Self::response`] can hand a reply's context to the model on
+    /// the normalized `event`. Drift is taken only where it can be delivered.
+    pub fn carries_context(self, event: &str) -> bool {
+        match self {
+            Self::Antigravity => antigravity_accepts_context(event),
+            Self::Claude | Self::Codex => matches!(
+                event,
+                "tool.before" | "tool.after" | "tool.error" | "prompt.submit" | "session.start"
+            ),
+        }
+    }
+
     /// The native stdout for `response`, or `None` to print nothing.
     ///
     /// Context goes only to events that feed it to the model beside work

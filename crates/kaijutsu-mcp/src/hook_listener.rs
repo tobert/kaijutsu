@@ -654,13 +654,12 @@ impl HookListener {
             _ => {}
         }
 
-        // A silent Antigravity hook still mirrors the event, but cannot deliver
-        // a reply. Leave both local and staged drift for an eligible hook.
-        let response = if event.source == "antigravity" && !crate::hook_adapter::antigravity_accepts_context(&event.event) {
-            HookResponse::allow()
-        } else {
-            self.maybe_inject_drift().await
-        };
+        // A hook whose reply the host drops still mirrors the event. Leave both
+        // local and staged drift for an eligible hook. A source no adapter
+        // names takes drift on every event, as before adapters existed.
+        let carries = crate::hook_adapter::HookSource::from_event_source(&event.source)
+            .is_none_or(|source| source.carries_context(&event.event));
+        let response = if carries { self.maybe_inject_drift().await } else { HookResponse::allow() };
         match author_error {
             Some(err) => {
                 let note = format!("[kaijutsu-mcp mirror error] {err}");
@@ -2084,6 +2083,58 @@ mod tests {
         assert!(json["additionalContext"].as_str().unwrap().contains("check the score"));
         let again = listener.handle_event(event("PreToolUse")).await;
         assert_eq!(source.response("PreToolUse", &again), None);
+    }
+
+    #[tokio::test]
+    async fn claude_and_codex_keep_drift_past_turn_end_hooks() {
+        use crate::hook_adapter::HookSource;
+        for source in [HookSource::Claude, HookSource::Codex] {
+            let (listener, _store, ctx) = local_listener_with_context();
+            listener.subscriptions.push_local_drift(ctx, crate::subscriptions::DriftRecord {
+                id: 1,
+                source_ctx: ContextId::new().to_hex(),
+                target_ctx: ctx.to_hex(),
+                content: "check the score".into(),
+                source_model: "test-model".into(),
+                drift_kind: "push".into(),
+                created_at: 100,
+            });
+            let event = |name: &str| source.adapt(serde_json::json!({
+                "session_id": "session-a", "hook_event_name": name,
+                "agent_id": "helper-1", "last_assistant_message": "finished",
+            })).unwrap();
+            // The host prints nothing for these, so a drift taken here is lost.
+            for name in ["Stop", "SubagentStop", "PreCompact", "PostCompact", "SessionEnd"] {
+                let reply = listener.handle_event(event(name)).await;
+                assert!(
+                    !reply.context.as_deref().unwrap_or_default().contains("check the score"),
+                    "{source:?} {name} must not consume drift it cannot deliver"
+                );
+                assert_eq!(source.response(name, &reply), None, "{source:?} {name}");
+            }
+            let reply = listener.handle_event(event("UserPromptSubmit")).await;
+            let output = source.response("UserPromptSubmit", &reply)
+                .expect("the next eligible hook receives the drift");
+            assert!(output.contains("check the score"), "{source:?}: {output}");
+            let again = listener.handle_event(event("UserPromptSubmit")).await;
+            assert!(!again.context.as_deref().unwrap_or_default().contains("check the score"), "{source:?}");
+        }
+
+        // A source no adapter names still takes drift on any event.
+        let (listener, _store, ctx) = local_listener_with_context();
+        listener.subscriptions.push_local_drift(ctx, crate::subscriptions::DriftRecord {
+            id: 2,
+            source_ctx: ContextId::new().to_hex(),
+            target_ctx: ctx.to_hex(),
+            content: "raw producer".into(),
+            source_model: "test-model".into(),
+            drift_kind: "push".into(),
+            created_at: 100,
+        });
+        let mut raw = empty_hook_event("agent.stop");
+        raw.source = "raw-producer".to_string();
+        let reply = listener.handle_event(raw).await;
+        assert!(reply.context.as_deref().unwrap_or_default().contains("raw producer"), "{reply:?}");
     }
 
     #[tokio::test]
