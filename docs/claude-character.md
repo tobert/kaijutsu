@@ -165,8 +165,17 @@ Each test fails when the guarantee it names is removed.
 - Reattach of the same session returns the same context; archive and
   replacement create exactly one new context; subagents inherit the
   placement.
-- A create script that fails leaves no context row and no `agent_sessions`
-  row, and a retry creates exactly one context.
+- A failed insert of the context and its `agent_sessions` row leaves neither
+  row, and a retry creates exactly one context. A create script that fails
+  leaves the context bound (rc scripts never roll back); a reattach returns
+  that context and reports the failed create lifecycle in its reply text and
+  in `.data.create_lifecycle`, so partial grants never read as healthy. After
+  a failed client insert, a live context that only holds the session's label
+  is never bound to the session.
+- `kj fork` from a client-placed context refuses and writes nothing; a
+  subagent attaches through the session.
+- Mirror writes (User, Model, and System blocks from the hook mirror) land in
+  a client-placed context and start no turn.
 - `rc/mcp/` sessions are unchanged: same slots, grants, and ping behavior as
   before the change.
 - `kj session attach` with no `rc.toml` or no `[sessions]` table behaves as
