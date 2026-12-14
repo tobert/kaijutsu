@@ -335,6 +335,7 @@ pub async fn run(
     invocation: RcInvocation<'_>,
     caller: &KjCaller,
 ) -> Result<(), String> {
+    let mut invocation = invocation;
     let verb = invocation.verb;
     let new_id = invocation.admission.context();
     if !verb_is_wired(verb) {
@@ -347,6 +348,16 @@ pub async fn run(
     // scripts author their blocks as the invoking performer.
     let (resolved, owner) = {
         let db = dispatcher.kernel_db().lock();
+        // Every lifecycle of a client-driven context, a rebind included,
+        // tells its scripts so. Information only: grants follow the stored
+        // placement (`kj binding profile`).
+        match db.context_placement(new_id) {
+            Ok(crate::kernel_db::ContextPlacement::Client) => {
+                invocation.vars.insert("KJ_PLACEMENT".to_string(), "session".to_string());
+            }
+            Ok(crate::kernel_db::ContextPlacement::Kernel) => {}
+            Err(e) => return Err(format!("rc lifecycle: {e}")),
+        }
         match db.get_context(new_id) {
             Ok(Some(row)) => (lifecycle_dir(&db, &row), row.created_by),
             Ok(None) => {

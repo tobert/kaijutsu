@@ -94,6 +94,14 @@ impl KjDispatcher {
                 .clone()
                 .filter(|l| !l.is_empty())
                 .unwrap_or_else(|| target.short());
+            // An external client drives the context: no turn starts and
+            // nothing is written, whatever its performer's ping setting or the
+            // rate limit, and the reply says so rather than claim delivery.
+            match db.context_placement(target) {
+                Ok(crate::kernel_db::ContextPlacement::Client) => return Self::client_driven_ack(target, &name),
+                Ok(crate::kernel_db::ContextPlacement::Kernel) => {}
+                Err(e) => return KjResult::Err(format!("kj ping: {e}")),
+            }
             match db.is_root_console(target).and_then(|root| if root { Ok(true) } else { db.is_console(target) }) {
                 Ok(true) => {
                     return KjResult::Err(format!(
@@ -129,14 +137,6 @@ impl KjDispatcher {
                 "kj ping: rate limit exceeded: at most {} pings per {}s to the same target",
                 e.limit, e.window_secs
             ));
-        }
-
-        // An external client drives the context: no turn starts and nothing
-        // is written, and the reply says so rather than claim delivery.
-        match self.kernel_db().lock().context_placement(target) {
-            Ok(crate::kernel_db::ContextPlacement::Client) => return Self::client_driven_ack(target, &target_name),
-            Ok(crate::kernel_db::ContextPlacement::Kernel) => {}
-            Err(e) => return KjResult::Err(format!("kj ping: {e}")),
         }
 
         // Contexts that cannot run turns (archived, concluded, staging, person,

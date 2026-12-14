@@ -17,7 +17,7 @@
 use clap::{Parser, Subcommand};
 use kaijutsu_types::{ContentType, ContextId, ContextState, now_millis};
 
-use super::context::{ContextConfigArgs, first_free_label};
+use super::context::{ClientSession, ContextConfigArgs, first_free_label};
 use super::effect::{Classify, Effect};
 use super::refs;
 use super::{KjCaller, KjDispatcher, KjResult};
@@ -336,19 +336,19 @@ impl KjDispatcher {
         // A session's placement comes from its performer's rc.toml, read
         // now; a subagent's from its session's stored placement, so a later
         // rc.toml edit never splits a session.
+        // Resolved once: the create's transaction refuses if the name or the
+        // directory no longer match what the placement was read for.
+        let (performer, rc_dir) = {
+            let db = self.kernel_db().lock();
+            let sheet = db
+                .get_character_by_name(&placement.character)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("no character named '{}'", placement.character))?;
+            (sheet.principal_id, crate::rc::performer_rc_dir(&sheet)?)
+        };
         let client = match placement.inherited {
             Some(placement) => placement == ContextPlacement::Client,
-            None => {
-                let rc_dir = {
-                    let db = self.kernel_db().lock();
-                    let sheet = db
-                        .get_character_by_name(&placement.character)
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| format!("no character named '{}'", placement.character))?;
-                    crate::rc::performer_rc_dir(&sheet)?
-                };
-                crate::rc::rc_toml::session_placement(self, &rc_dir).await? == SessionPlacement::Client
-            }
+            None => crate::rc::rc_toml::session_placement(self, &rc_dir).await? == SessionPlacement::Client,
         };
 
         let row = |context| AgentSessionRow {
@@ -361,7 +361,7 @@ impl KjDispatcher {
         };
         // A client-driven context is bound in the transaction that inserts it;
         // `context_create` replaces the placeholder id.
-        let client_binding = client.then(|| row(ContextId::nil()));
+        let client_session = client.then(|| ClientSession { binding: row(ContextId::nil()), performer, rc_dir: rc_dir.clone() });
         let result = self
             .context_create(
                 Some(&placement.label),
@@ -370,7 +370,7 @@ impl KjDispatcher {
                 &placement.character,
                 cwd.is_some(),
                 ContextConfigArgs::with_cwd(cwd.map(str::to_owned)),
-                client_binding.as_ref(),
+                client_session.as_ref(),
                 caller,
             )
             .await;
@@ -1083,11 +1083,13 @@ mod tests {
 
     // ── Client-driven sessions (`rc.toml` declares `[sessions] placement = "client"`) ──
 
-    /// A dispatcher whose rc scripts can run `kj`.
+    /// A dispatcher whose rc scripts can run `kj` and persist bindings.
     async fn rc_dispatcher() -> std::sync::Arc<KjDispatcher> {
         let d = std::sync::Arc::new(test_dispatcher().await);
         d.set_self_arc();
         d.kernel().broker().set_kj_dispatcher(&d).await;
+        // Bindings persist to the kernel database, as in production.
+        d.kernel().broker().set_db(d.kernel_db().clone()).await;
         d
     }
 
@@ -1483,6 +1485,63 @@ mod tests {
         assert!(requested.try_recv().is_none());
     }
 
+    /// `kj context rebind` repairs a client context's loadout: its rc
+    /// lifecycle sees `KJ_PLACEMENT=session` like the create did, so a
+    /// binding script asks for the profile that fits.
+    ///
+    /// Falsified by a rebind that does not tell the scripts the placement.
+    #[tokio::test]
+    async fn rebind_repairs_a_client_context() {
+        let d = rc_dispatcher().await;
+        let (_, amy) = console(&d);
+        install_rc_script_file(&d, "/config/rc/repair/create/S10-binding.kai", "true\n").await;
+        install_rc_script_file(&d, "/config/rc/repair/rc.toml", CLIENT_TOML).await;
+        {
+            let db = d.kernel_db().lock();
+            db.insert_character(&crate::kernel_db::CharacterRow { rc_dir: Some("repair".into()), console_ctx: None, mcp_hub_ctx: None,
+                principal_id: PrincipalId::new(), name: "repair-tester".into(), created_at: 1, retired_at: None,
+                handoff_ctx: None, root_ctx: None, root: false }).unwrap();
+        }
+        let ctx = id(&attached_as(&d, &amy, "repair-tester", &[]).await["context_id"]);
+        assert!(d.kernel().broker().binding(&ctx).await.is_none_or(|b| !b.has_authority("drift")), "created with no loadout");
+        install_rc_script_file(&d, "/config/rc/repair/create/S10-binding.kai",
+            "set -e\nkj binding profile \"${KJ_PLACEMENT:-native}\"\nkj binding allow 'drift'\n").await;
+        let rebind = d.dispatch(&argv(&["context", "rebind", &ctx.to_hex()]), &privileged(&amy)).await;
+        assert!(rebind.is_ok(), "{}", rebind.message());
+        assert!(d.kernel().broker().binding(&ctx).await.expect("bound").has_authority("drift"));
+    }
+
+    /// The insert refuses when the performer's rc directory is no longer the
+    /// one whose rc.toml declared the placement, and writes nothing.
+    ///
+    /// Falsified by inserting without comparing the directory.
+    #[tokio::test]
+    async fn a_client_create_refuses_when_the_rc_directory_changed() {
+        let d = rc_dispatcher().await;
+        let (console_ctx, amy) = console(&d);
+        let (performer, name) = performer_under(&d, "dual", Some(CLIENT_TOML)).await;
+        let session = super::ClientSession {
+            binding: crate::kernel_db::AgentSessionRow {
+                agent: "agy".into(), session_id: "dual-0001".into(), subagent_id: String::new(), subagent_type: None,
+                context_id: ContextId::nil(), created_at: 0,
+            },
+            performer,
+            rc_dir: "kohai".into(),
+        };
+        let refused = d.context_create(Some("agy-dual-0001"), Some(&console_ctx.to_hex()), None, &name, false,
+            super::ContextConfigArgs::with_cwd(None), Some(&session), &amy).await;
+        assert!(!refused.is_ok(), "{}", refused.message());
+        assert!(refused.message().contains("changed while the session attached"), "{}", refused.message());
+        // The same directory under another principal refuses too.
+        let impostor = super::ClientSession { performer: PrincipalId::new(), rc_dir: "dual".into(), ..session };
+        let refused = d.context_create(Some("agy-dual-0001"), Some(&console_ctx.to_hex()), None, &name, false,
+            super::ContextConfigArgs::with_cwd(None), Some(&impostor), &amy).await;
+        assert!(refused.message().contains("changed while the session attached"), "{}", refused.message());
+        let db = d.kernel_db().lock();
+        assert!(db.list_all_contexts().unwrap().iter().all(|c| c.performer != Some(performer)));
+        assert!(db.list_agent_sessions(None).unwrap().is_empty());
+    }
+
     /// A client context is not forked; its client's subagents attach through
     /// the session. Falsified by letting the fork reach its child.
     #[tokio::test]
@@ -1521,6 +1580,25 @@ mod tests {
         assert_eq!(mirrored, 3);
         assert!(requested.try_recv().is_none());
         assert!(!d.kernel().turn_in_flight(ctx));
+    }
+
+    /// The client-driven ack comes before the performer's ping setting and
+    /// the rate limit, so a `done` script stays green either way.
+    ///
+    /// Falsified by checking either before the placement.
+    #[tokio::test]
+    async fn ping_to_a_client_context_acks_past_no_pings_and_the_rate_limit() {
+        let d = rc_dispatcher().await;
+        let (ctx, amy, performer) = client_session(&d).await;
+        for _ in 0..(crate::kj::ping::DEFAULT_PING_RATE_LIMIT + 2) {
+            let ping = d.dispatch(&argv(&["ping", &ctx.to_hex()]), &amy).await;
+            assert!(ping.is_ok(), "{}", ping.message());
+            assert_eq!(data(&ping)["client_driven"], true);
+        }
+        d.kernel_db().lock().set_character_accepts_pings(performer, false).unwrap();
+        let ping = d.dispatch(&argv(&["ping", &ctx.to_hex()]), &amy).await;
+        assert!(ping.is_ok(), "{}", ping.message());
+        assert_eq!(data(&ping)["turn"], "none");
     }
 
     /// Falsified by letting the rotation reach its successor: the context,
