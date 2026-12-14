@@ -445,6 +445,9 @@ impl KjDispatcher {
                 ),
                 Err(e) => return KjResult::Err(format!("kj fork: {e}")),
             }
+            if let Err(refusal) = self.refuse_client_fork(source) {
+                return KjResult::Err(format!("kj fork: {refusal}"));
+            }
             // The child continues the source's performance, so `--prompt`
             // from a context a person performs asks for a turn that would
             // refuse; refuse before the child is made.
@@ -461,6 +464,29 @@ impl KjDispatcher {
         }
 
         self.fork_full(&args, caller).await
+    }
+
+    /// A client-driven context is not forked: the child would hold the
+    /// session's history as a context no client drives. The client's own
+    /// subagents attach through the session instead.
+    fn refuse_client_fork(&self, source: ContextId) -> Result<(), String> {
+        let db = self.kernel_db().lock();
+        match db.context_placement(source).map_err(|e| e.to_string())? {
+            crate::kernel_db::ContextPlacement::Kernel => Ok(()),
+            crate::kernel_db::ContextPlacement::Client => {
+                let name = db.context_name(source);
+                let attach = match db.agent_session_of_context(source).map_err(|e| e.to_string())? {
+                    Some(row) => format!(
+                        "`kj session attach --agent '{}' --session '{}' --subagent '<id>'`", row.agent, row.session_id
+                    ),
+                    _ => "`kj session attach --agent '<agent>' --session '<session>' --subagent '<id>'`".to_string(),
+                };
+                Err(format!(
+                    "context {name} is driven by an external client and is not forked; nothing changed. \
+                     Attach a subagent through its client session instead: {attach}"
+                ))
+            }
+        }
     }
 
     /// Apply MCP fork mode exclusions to a newly forked context.

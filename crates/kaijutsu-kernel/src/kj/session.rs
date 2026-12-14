@@ -162,11 +162,14 @@ struct Attached {
     parent: Option<ContextId>,
     senpai: Option<ContextId>,
     cwd_refused: Option<String>,
+    /// For a client-driven context whose newest create lifecycle did not
+    /// finish ok: what happened to it. Always `None` for any other context.
+    create_lifecycle: Option<serde_json::Value>,
 }
 
 impl Attached {
     fn data(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut data = serde_json::json!({
             "context_id": self.context.to_hex(),
             "label": self.label,
             "created": self.created,
@@ -174,8 +177,83 @@ impl Attached {
             "parent": self.parent.map(|c| c.to_hex()),
             "senpai": self.senpai.map(|c| c.to_hex()),
             "cwd_refused": self.cwd_refused,
-        })
+        });
+        if let Some(lifecycle) = &self.create_lifecycle {
+            data["create_lifecycle"] = lifecycle.clone();
+        }
+        data
     }
+}
+
+/// The context a session is bound to after a create that reported failure,
+/// as the error to return. A client-driven create binds its context in the
+/// insert's transaction, so only its binding row is read: a live context
+/// that merely holds the label is never bound to a client session. For any
+/// other create the label was free under the attach lock, so a live context
+/// holding it now is the one the create committed, and it is bound so a
+/// retry attaches instead of minting a second one.
+fn after_failed_create(
+    db: &KernelDb,
+    client: bool,
+    label: &str,
+    existing: Option<&AgentSessionRow>,
+    binding: &AgentSessionRow,
+    failure: &str,
+) -> String {
+    let replaced = |ctx: ContextId| existing.is_none_or(|old| old.context_id != ctx);
+    if client {
+        return match db.get_agent_session(&binding.agent, &binding.session_id, &binding.subagent_id) {
+            Ok(Some(row)) if replaced(row.context_id) => {
+                format!("{failure} (the committed context {} is bound to the session)", row.context_id.short())
+            }
+            Ok(_) => failure.to_string(),
+            Err(e) => format!("{failure}; reading the session's binding also failed: {e}"),
+        };
+    }
+    let committed = match db.find_context_by_label(label) {
+        Ok(committed) => committed,
+        Err(e) => return format!("{failure}; looking for the committed context also failed: {e}"),
+    };
+    let Some(ctx) = committed.filter(is_live).filter(|ctx| replaced(ctx.context_id)) else {
+        return failure.to_string();
+    };
+    match db.upsert_agent_session(&AgentSessionRow { context_id: ctx.context_id, ..binding.clone() }) {
+        Ok(()) => format!("{failure} (the committed context {} is bound to the session)", ctx.context_id.short()),
+        Err(e) => format!("{failure}; binding the committed context {} also failed: {e}", ctx.context_id.short()),
+    }
+}
+
+/// For a client-driven context, its newest `create` rc run when that run did
+/// not finish ok: `{outcome, run_id, failed_scripts}`, where `outcome` is
+/// `failed`, `abandoned`, `unfinished`, or `missing` (no run recorded).
+/// `None` for a healthy run and for every other context.
+fn client_create_lifecycle(db: &KernelDb, context: ContextId) -> Result<Option<serde_json::Value>, String> {
+    use approval_ledger::types::RcOutcome;
+    if db.context_placement(context).map_err(|e| e.to_string())? != ContextPlacement::Client {
+        return Ok(None);
+    }
+    let filter = approval_ledger::rc_runs::RunListFilter {
+        context_id: Some(context.as_bytes().to_vec()),
+        verb: Some(crate::rc::VERB_CREATE.to_string()),
+        since_ms: None,
+        limit: 1,
+    };
+    let (runs, _) = approval_ledger::rc_runs::list_runs_filtered(db.conn_for_ledger(), &filter).map_err(|e| e.to_string())?;
+    let Some(run) = runs.into_iter().next() else {
+        return Ok(Some(serde_json::json!({ "outcome": "missing", "run_id": null, "failed_scripts": [] })));
+    };
+    let outcome = match run.outcome {
+        Some(RcOutcome::Ok) => return Ok(None),
+        Some(outcome) => outcome.as_str(),
+        None => "unfinished",
+    };
+    let scripts = approval_ledger::rc_runs::list_run_scripts(db.conn_for_ledger(), &run.run_id).map_err(|e| e.to_string())?;
+    let failed: Vec<String> = scripts
+        .into_iter()
+        .filter(|s| !matches!(s.exit_code, Some(0) | Some(crate::rc::settlement::RC_EXIT_SKIP)))
+        .map(|s| s.path)
+        .collect();
+    Ok(Some(serde_json::json!({ "outcome": outcome, "run_id": run.run_id, "failed_scripts": failed })))
 }
 
 impl KjDispatcher {
@@ -245,6 +323,7 @@ impl KjDispatcher {
                     parent: ctx.forked_from,
                     senpai: db.senpai_of(row.context_id).map_err(|e| e.to_string())?,
                     cwd_refused: None,
+                    create_lifecycle: client_create_lifecycle(&db, row.context_id)?,
                 });
             }
             let placement = if subagent.is_empty() {
@@ -296,21 +375,8 @@ impl KjDispatcher {
             )
             .await;
         let KjResult::Ok { data: Some(data), .. } = &result else {
-            // A create can commit its context and fail afterwards (rc
-            // lifecycle, config). The label was free under the attach lock, so
-            // a live context holding it now is the one this create committed:
-            // bind it, so a retry attaches instead of minting a second one.
             let db = self.kernel_db().lock();
-            let committed = db.find_context_by_label(&placement.label).map_err(|e| e.to_string())?;
-            if let Some(ctx) = committed.filter(is_live)
-                && existing.as_ref().is_none_or(|old| old.context_id != ctx.context_id)
-            {
-                db.upsert_agent_session(&row(ctx.context_id)).map_err(|e| {
-                    format!("{}; binding the committed context {} also failed: {e}", result.message(), ctx.context_id.short())
-                })?;
-                return Err(format!("{} (the committed context {} is bound to the session)", result.message(), ctx.context_id.short()));
-            }
-            return Err(result.message().to_string());
+            return Err(after_failed_create(&db, client, &placement.label, existing.as_ref(), &row(ContextId::nil()), result.message()));
         };
         let context = data["context_id"]
             .as_str()
@@ -336,6 +402,7 @@ impl KjDispatcher {
             parent: Some(placement.parent),
             senpai: Some(placement.senpai.unwrap_or(placement.senpai_ctx)),
             cwd_refused,
+            create_lifecycle: client_create_lifecycle(&db, context)?,
         })
     }
 
@@ -458,6 +525,18 @@ fn attached_result(agent: &str, session: &str, a: &Attached) -> KjResult {
     }
     if let Some(refused) = &a.cwd_refused {
         msg.push_str(&format!("\n{refused}; created without it"));
+    }
+    if let Some(lifecycle) = &a.create_lifecycle {
+        let outcome = lifecycle["outcome"].as_str().unwrap_or("unknown");
+        let failed: Vec<&str> = lifecycle["failed_scripts"].as_array().into_iter().flatten().filter_map(|s| s.as_str()).collect();
+        msg.push_str(&format!("\nits rc create lifecycle is {outcome}, so its grants may be partial"));
+        if !failed.is_empty() {
+            msg.push_str(&format!(" (failed: {})", failed.join(", ")));
+        }
+        match lifecycle["run_id"].as_str() {
+            Some(run) => msg.push_str(&format!("; read it with `kj ledger runs '{run}'`")),
+            None => msg.push_str("; no create run was recorded"),
+        }
     }
     KjResult::ok_with_data(msg, a.data())
 }
@@ -1022,7 +1101,7 @@ mod tests {
         install_rc_script_file(d, &format!("/config/rc/{dir}/create/S10-record.kai"),
             "kj context set . --env \"SEEN_PLACEMENT=${KJ_PLACEMENT:-none}\"\nkj binding allow 'drift'\n").await;
         install_rc_script_file(d, &format!("/config/rc/{dir}/create/S20-forged.kai"),
-            "KJ_PLACEMENT='native'\nkj binding profile \"$KJ_PLACEMENT\" && kj binding allow 'exec'\n").await;
+            "KJ_PLACEMENT='native'\nif kj binding profile \"$KJ_PLACEMENT\"; then kj binding allow 'exec'; fi\n").await;
         if let Some(text) = rc_toml {
             install_rc_script_file(d, &format!("/config/rc/{dir}/rc.toml"), text).await;
         }
@@ -1276,12 +1355,63 @@ mod tests {
         assert_eq!(retry["created"], true);
         assert_eq!(count(&d), 1);
 
-        // A failing create script: the context stays, bound, and is reattached.
+        assert!(retry.get("create_lifecycle").is_none(), "a healthy create reports nothing: {retry}");
+        assert!(attached_as(&d, &amy, &name, &[]).await.get("create_lifecycle").is_none());
+
+        // A failing create script: the context stays, bound, and is reattached,
+        // and both replies say the lifecycle failed.
         install_rc_script_file(&d, "/config/rc/dual/create/S30-fail.kai", "false\n").await;
-        let other = attach_as_session(&d, &amy, &name, "dual-0002", &[]).await;
-        let reattached = attach_as_session(&d, &amy, &name, "dual-0002", &[]).await;
-        assert_eq!(other, reattached);
+        let session = ["session", "attach", "--agent", "agy", "--session", "dual-0002", "--character", &name];
+        for created in [true, false] {
+            let reply = d.dispatch(&argv(&session), &amy).await;
+            assert!(reply.is_ok(), "{}", reply.message());
+            assert!(reply.message().contains("create lifecycle is failed") && reply.message().contains("kj ledger runs"), "{}", reply.message());
+            let reply = data(&reply);
+            assert_eq!(reply["created"], created);
+            assert_eq!(reply["create_lifecycle"]["outcome"], "failed", "{reply}");
+            let failed = reply["create_lifecycle"]["failed_scripts"].as_array().unwrap();
+            assert!(failed.iter().any(|s| s.as_str().is_some_and(|s| s.ends_with("S30-fail.kai"))), "{reply}");
+        }
         assert_eq!(count(&d), 2);
+    }
+
+    /// A create whose rc lifecycle is cancelled after the insert committed
+    /// stays bound, and the retry reattaches and reports the lifecycle.
+    #[tokio::test]
+    async fn a_cancelled_client_create_stays_bound() {
+        let d = rc_dispatcher().await;
+        let (_, amy) = console(&d);
+        let (_, name) = performer_under(&d, "dual", Some(CLIENT_TOML)).await;
+        let cancelled = KjCaller { cancel: tokio_util::sync::CancellationToken::new(), ..amy.clone() };
+        cancelled.cancel.cancel();
+        let failed = attach_as(&d, &cancelled, &name, &[]).await;
+        assert!(!failed.is_ok() && failed.message().contains("is bound to the session"), "{}", failed.message());
+        let bound = d.kernel_db().lock().get_agent_session("agy", "dual-0001", "").unwrap().expect("bound").context_id;
+        let retry = attached_as(&d, &amy, &name, &[]).await;
+        assert_eq!((retry["created"].as_bool(), id(&retry["context_id"])), (Some(false), bound));
+        assert_ne!(retry["create_lifecycle"]["outcome"], serde_json::Value::Null, "{retry}");
+    }
+
+    /// After a failed client create, a live context that only holds the
+    /// session's label is never bound to the session. The kernel path binds
+    /// that holder, which is why the client path reads the binding row.
+    ///
+    /// Falsified by sending a client create through the label recovery.
+    #[tokio::test]
+    async fn label_recovery_never_binds_a_client_session() {
+        let d = test_dispatcher().await;
+        let holder = register_context(&d, Some("agy-dual-0001"), None, PrincipalId::new());
+        let binding = crate::kernel_db::AgentSessionRow {
+            agent: "agy".into(), session_id: "dual-0001".into(), subagent_id: String::new(), subagent_type: None,
+            context_id: ContextId::nil(), created_at: 0,
+        };
+        let db = d.kernel_db().lock();
+        let client = super::after_failed_create(&db, true, "agy-dual-0001", None, &binding, "create failed");
+        assert_eq!(client, "create failed");
+        assert!(db.get_agent_session("agy", "dual-0001", "").unwrap().is_none());
+        let kernel = super::after_failed_create(&db, false, "agy-dual-0001", None, &binding, "create failed");
+        assert!(kernel.contains("is bound"), "{kernel}");
+        assert_eq!(db.get_agent_session("agy", "dual-0001", "").unwrap().unwrap().context_id, holder);
     }
 
     /// Drive, a kohai's `done` wake, a drift wake script, a direct request,
@@ -1351,6 +1481,46 @@ mod tests {
         assert!(!ping.message().contains("pinged"), "no delivery claim: {}", ping.message());
         assert_eq!(d.block_store().block_snapshots(ctx).unwrap().len(), before, "nothing written");
         assert!(requested.try_recv().is_none());
+    }
+
+    /// A client context is not forked; its client's subagents attach through
+    /// the session. Falsified by letting the fork reach its child.
+    #[tokio::test]
+    async fn fork_refuses_a_client_context_and_writes_nothing() {
+        let d = rc_dispatcher().await;
+        let (ctx, amy, _) = client_session(&d).await;
+        let state = |d: &KjDispatcher| (d.kernel_db().lock().list_all_contexts().unwrap().len(), d.block_store().block_snapshots(ctx).unwrap().len());
+        let before = state(&d);
+        let inside = KjCaller { privileged: true, ..caller_with_context(ctx) };
+        for parts in [vec!["fork"], vec!["fork", "--name", "branch", "--prompt", "go"], vec!["fork", "--compact"]] {
+            let refused = d.dispatch(&argv(&parts), &inside).await;
+            assert!(!refused.is_ok(), "{parts:?}: {}", refused.message());
+            assert!(refused.message().contains("nothing changed"), "{}", refused.message());
+            assert!(refused.message().contains("kj session attach --agent 'agy' --session 'dual-0001' --subagent"), "{}", refused.message());
+        }
+        assert_eq!(state(&d), before);
+        // The supported way still works.
+        let child = attached_as(&d, &amy, "dual-tester", &["--subagent", "sub-1"]).await;
+        assert_eq!(child["created"], true);
+    }
+
+    /// The hook mirror appends User, Model, and System blocks to a session's
+    /// context through the block store (`authorBlock`); placement does not
+    /// refuse them, and they start no turn.
+    #[tokio::test]
+    async fn mirror_writes_land_in_a_client_context() {
+        let d = rc_dispatcher().await;
+        let (ctx, _, _) = client_session(&d).await;
+        let mut requested = d.kernel().turn_flows().subscribe("turn.requested");
+        let author = PrincipalId::for_agent_session("dual-0001");
+        for role in [kaijutsu_types::Role::User, kaijutsu_types::Role::Model, kaijutsu_types::Role::System] {
+            d.block_store().insert_block_as(ctx, None, None, role, kaijutsu_types::BlockKind::Text, "mirrored",
+                kaijutsu_types::Status::Done, kaijutsu_types::ContentType::Plain, Some(author)).unwrap();
+        }
+        let mirrored = d.block_store().block_snapshots(ctx).unwrap().into_iter().filter(|b| b.content == "mirrored").count();
+        assert_eq!(mirrored, 3);
+        assert!(requested.try_recv().is_none());
+        assert!(!d.kernel().turn_in_flight(ctx));
     }
 
     /// Falsified by letting the rotation reach its successor: the context,
