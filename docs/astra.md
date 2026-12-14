@@ -3,8 +3,10 @@
 This is the working plan. Check off a step when its evidence is recorded here.
 Part 1 runs in Codex. Amy and Astra will pick up Part 2 inside Kaijutsu.
 Research baseline on 2026-12-13 was [Codex ef5c0178b7](https://github.com/openai/codex/tree/ef5c0178b7/codex-rs).
-The installed server is `7bd995d7`. The staged server, CLI and TUI are
-from `e1f39588`. Deployment checks are below.
+The installed server is `7bd995d7`. The staged server, CLI, TUI and MCP are
+from `afef5441`. Include both clients with `--client kaijutsu-tui` and
+`--client kaijutsu-mcp` during preparation. A temporary reseed reproduced
+the tested banto tick byte for byte. All 166 rc tests passed.
 
 ## Part 1 — Bring Astra home from Codex
 
