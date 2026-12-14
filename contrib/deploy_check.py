@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check a staged Linux user-service deployment from outside Kaijutsu.
 
-Run prepare before a restart, before once held, and after once restarted.
+Acquire with hold, check before and after a restart, then use release.
 Seal the stopped backup before installing. Check recovery while stopped. See contrib/deploy-check.md.
 """
 
@@ -86,18 +86,20 @@ def rc_changes(server, rc):
     return result
 
 
-def probe(stage, context, console, hold):
-    def kj(*args):
-        return json.loads(output(stage / 'kjc', '--context', context, 'kj', '--json', *args))
+def kj(stage, context, *args):
+    return json.loads(output(stage / 'kjc', '--context', context, 'kj', '--json', *args))
 
+
+def probe(stage, context, console, hold):
     require(re.fullmatch('[A-Za-z0-9_.-]+', console), 'unsupported console label')
-    info = kj('context', 'info', console)
+    info = kj(stage, context, 'context', 'info', console)
     require(info['label'] == console and info['context_id'] and info['performer'], 'console identity missing')
-    rows = kj('system', 'ps')
+    rows = kj(stage, context, 'system', 'ps')
     require(len(rows) == 1 and rows[0]['kind'] == 'operation' and rows[0]['context'] == context
             and rows[0]['command'] == 'kj "system" "ps"', 'unexpected operation, inspect kj system ps')
-    status = kj('system', 'status')
-    require(status['quiesced'] is (hold is not None) and status['quiesce_reason'] == hold,
+    status = kj(stage, context, 'system', 'status')
+    require(status['quiesced'] is (hold is not None) and status['quiesce_reason'] == hold
+            and (hold is None or status.get('quiesced_by_caller') is True),
             'unexpected hold, inspect kj system status')
     require(status['turns_in_flight'] == 0 and status['asks_pending'] == 0, 'pending turns or asks')
     return {key: info[key] for key in ('label', 'context_id', 'performer')}
@@ -173,17 +175,28 @@ def verify(stage, pin, phase, backup=None, backup_pin=None, installed=None):
         path = stage / name
         require(not path.is_symlink() and digest(path) == expected, f'{name} changed')
         require(name == 'COMMIT' or os.access(path, os.X_OK), f'{name} must be executable')
-    expected = record['files']['kaijutsu-server'] if phase == 'after' else record['previous']
+    candidate = phase in ('after', 'release')
+    expected = record['files']['kaijutsu-server'] if candidate else record['previous']
     require(digest(image) == expected, 'running image mismatch')
     require(schemas(data) == record['schemas'], 'schema changed, review migrations before proceeding')
     expected_rc = record['rc']
-    if phase == 'after':
+    if candidate:
         expected_rc = {**expected_rc, 'add': []}
     require(rc_changes(stage / 'kaijutsu-server', Path(record['rc_root'])) == expected_rc,
             'unexpected rc differences, check the reseed report')
-    console = probe(stage, record['context'], record['console']['label'], record['hold'])
+    hold = record['hold']
+    console = probe(stage, record['context'], record['console']['label'], None if phase == 'hold' else hold)
     require(console == record['console'], 'console identity changed')
     require(image == running_image(), 'service restarted during verification')
+    if phase in ('hold', 'release'):
+        acquire = phase == 'hold'
+        args = ('quiesce', '--if-running', '--reason', hold) if acquire else ('resume', '--if-reason', hold)
+        try:
+            result = kj(stage, record['context'], 'system', *args)
+        except (subprocess.SubprocessError, ValueError) as error:
+            raise RuntimeError(f'{phase} failed or outcome unknown, inspect kj system status before retrying') from error
+        require(result['quiesced'] is acquire and result['was_quiesced'] is not acquire,
+                f'unexpected {phase} response, inspect kj system status')
 
 
 def main():
@@ -196,7 +209,7 @@ def main():
     stage.add_argument('--context', required=True, help='existing context label for kjc')
     stage.add_argument('--console', default='console', help='console label to verify')
     stage.add_argument('--client', action='append', default=[], help='additional staged executable, repeatable')
-    for phase in ['before', 'after', 'seal', 'recover', 'restored']:
+    for phase in ['hold', 'before', 'after', 'release', 'seal', 'recover', 'restored']:
         check = modes.add_parser(phase)
         check.add_argument('stage', type=Path)
         check.add_argument('pin', help='manifest SHA-256 printed by prepare')
@@ -218,6 +231,10 @@ def main():
             print('Backup verified. Schemas match. Review data-only migrations and intervening writes before rollback.')
         elif args.phase == 'restored':
             print('Restored database files and previous executable match. Verify config before starting.')
+        elif args.phase == 'hold':
+            print('Hold acquired. Run before to check for outstanding work.')
+        elif args.phase == 'release':
+            print('Hold released. Turns can start again.')
         else:
             print('Checks passed. The kernel remains quiesced.')
 

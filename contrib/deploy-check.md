@@ -3,10 +3,11 @@
 Run these checks outside the kernel being replaced. Use Linux, Python 3.11+
 and the `kaijutsu-server.service` user unit serving the local default SSH
 endpoint. The unit's main process must be the server itself. Container
-launchers have their own staging and recovery procedure. The operator controls service changes, holds and recovery. The
+launchers have their own staging and recovery procedure. Only the `hold`
+and `release` commands change the kernel's quiesce state. The
 checker reads structured results with `kjc kj --json`, which leaves command
-receipts in the probe context. It
-runs the staged server's `rc reseed --dir` only in a temporary directory.
+receipts in the probe context. It runs the staged server's
+`rc reseed --dir` only in a temporary directory.
 
 ## Prepare
 
@@ -40,10 +41,10 @@ A failed check exits nonzero. Read the error and inspect pending work with
 
 ## Check each side of the restart
 
-1. Once authorized and idle, confirm that no other operator holds or is
-   changing the kernel. Use `kj system quiesce --reason '<hold>'` with the
-   exact generated `hold` value. Quiescing again replaces an existing reason.
-   Serialize operators because the kernel has no conditional hold or resume.
+1. Once authorized, run `python3 'contrib/deploy_check.py' hold "$stage" "$pin"`.
+   It checks idleness and calls `kj system quiesce --if-running` with the
+   manifest's unique reason. Any existing hold prevents acquisition. Use
+   a fresh manifest per deployment and the same SSH identity throughout.
 2. Run `python3 'contrib/deploy_check.py' before "$stage" "$pin"`. It requires
    that hold, zero pending asks and no work except the check itself.
 3. Follow [the operating guide](../docs/operating.md). Save the previous
@@ -60,8 +61,27 @@ A failed check exits nonzero. Read the error and inspect pending work with
    defaults. Review retired and protected entries in the reseed report.
 5. Once reachable, run `python3 'contrib/deploy_check.py' after "$stage" "$pin"`.
    The running image must now match the candidate. Check the journal for
-   restarts. Verify the hold again before `kj system resume`. Reconnect the
+   restarts. Run `python3 'contrib/deploy_check.py' release "$stage" "$pin"`
+   to repeat the checks and conditionally release this hold. Reconnect the
    clients and try a harmless turn. If ownership changed, leave the hold alone.
+
+If a command times out, check `kj system status` before retrying. A hold
+survives failure and restart. To abandon a deployment before installation,
+verify the previous service and use `kj system resume --if-reason '<hold>'`
+with the exact manifest value as the same performer. See
+[maintenance holds](../docs/operating.md#ownership-of-a-maintenance-hold).
+
+### First upgrade from a kernel without conditional holds
+
+Check `kj system quiesce --help` for `--if-running`. Older kernels lack this
+option and the status ownership field. Arrange an exclusive maintenance
+window for that one upgrade. Use `prepare`, verify the kernel is still idle
+and running, then take the hold manually with `kj system quiesce --reason '<hold>'`
+using the manifest value. The old command can overwrite another reason.
+In place of `before`, manually verify the exact reason, idle state, pending
+asks and `kj system ps` again just before stopping. Continue with the stopped
+backup, `seal`, installation, `after` and `release`. Never fall back to
+unguarded commands automatically.
 
 ## Failed startup or changed schema
 

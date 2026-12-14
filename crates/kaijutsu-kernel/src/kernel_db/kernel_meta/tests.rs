@@ -15,22 +15,20 @@ fn quiesce_flag_defaults_clear_and_roundtrips() {
     assert_eq!(state.reason.as_deref(), Some("wake storm"));
     assert!(state.since_unix_ms > 0);
 
-    // Re-quiescing updates rather than erroring on the singleton PK, and
-    // the newest decision is the one that shows — but the ORIGINAL stop
-    // time survives. Correcting a reason must not erase how long the
-    // kernel has been down.
     let first_since = state.since_unix_ms;
     let who2 = PrincipalId::new();
-    db.set_quiesced(who2, None).unwrap();
+    assert!(!db.set_quiesced(who2, None).unwrap());
+    assert!(!db.clear_quiesced_if(who2, Some("wake storm")).unwrap());
+    assert!(!db.clear_quiesced_if(who, None).unwrap());
     let state = db.quiesce_state().unwrap().expect("still quiesced");
-    assert_eq!(state.quiesced_by, who2);
-    assert_eq!(state.reason, None);
-    assert_eq!(state.since_unix_ms, first_since, "re-quiesce reset the clock");
+    assert_eq!(state.quiesced_by, who);
+    assert_eq!(state.reason.as_deref(), Some("wake storm"));
+    assert_eq!(state.since_unix_ms, first_since);
 
     // A full resume/quiesce cycle DOES start a new clock — this is a new
     // stop, not a correction of the old one.
-    assert!(db.clear_quiesced().unwrap());
-    db.set_quiesced(who2, None).unwrap();
+    assert!(db.clear_quiesced_if(who, Some("wake storm")).unwrap());
+    assert!(db.set_quiesced(who2, None).unwrap());
     let restarted = db.quiesce_state().unwrap().expect("quiesced again");
     assert!(restarted.since_unix_ms >= first_since);
 
@@ -61,7 +59,8 @@ fn quiesce_flag_survives_reopen() {
     assert_eq!(state.reason.as_deref(), Some("seppuku"));
 
     // And resume is durable in the same direction.
-    assert!(db.clear_quiesced().unwrap());
+    assert!(!db.clear_quiesced_if(who, Some("different")).unwrap());
+    assert!(db.clear_quiesced_if(who, Some("seppuku")).unwrap());
     drop(db);
     let db = KernelDb::open(&path).unwrap();
     assert!(db.quiesce_state().unwrap().is_none());

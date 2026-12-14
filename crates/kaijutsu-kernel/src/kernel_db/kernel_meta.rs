@@ -38,20 +38,23 @@ impl KernelDb {
         }
     }
 
-    /// Set the flag. Re-quiescing an already-quiesced kernel updates the
-    /// principal and reason but **keeps the original `since`**: "how long has
-    /// this kernel been stopped" is an incident-response question, and
-    /// correcting the reason must not erase the answer.
-    pub fn set_quiesced(&self, by: PrincipalId, reason: Option<&str>) -> KernelDbResult<()> {
-        self.conn.execute(
+    /// Acquire a hold only when running. A concurrent holder keeps the original row.
+    pub fn set_quiesced(&self, by: PrincipalId, reason: Option<&str>) -> KernelDbResult<bool> {
+        let rows = self.conn.execute(
             "INSERT INTO system_quiesce (singleton, since, quiesced_by, reason)
-             VALUES (1, ?1, ?2, ?3)
-             ON CONFLICT(singleton) DO UPDATE SET
-                 quiesced_by = excluded.quiesced_by,
-                 reason      = excluded.reason",
+             VALUES (1, ?1, ?2, ?3) ON CONFLICT(singleton) DO NOTHING",
             params![now_millis(), blob_param(by.as_bytes()), reason],
         )?;
-        Ok(())
+        Ok(rows > 0)
+    }
+
+    /// Match the actor and the exact hold name, including an unnamed manual stop.
+    pub fn clear_quiesced_if(&self, by: PrincipalId, reason: Option<&str>) -> KernelDbResult<bool> {
+        let rows = self.conn.execute(
+            "DELETE FROM system_quiesce WHERE singleton = 1 AND quiesced_by = ?1 AND reason IS ?2",
+            params![blob_param(by.as_bytes()), reason],
+        )?;
+        Ok(rows > 0)
     }
 
     /// Clear the flag. Returns true when the kernel was quiesced, so a caller

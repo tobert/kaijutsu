@@ -26,6 +26,30 @@ the candidate. Run `kaijutsu-server rc reseed` while stopped and review
 local differences. After starting, verify the executable, console identity,
 databases, work and hold from outside the kernel before resuming.
 
+### Ownership of a maintenance hold
+
+`kj system quiesce` stops new turns. The performer that took the hold can
+use `kj system resume` to release it. Repeating the same hold reports that
+it already exists. Another performer or a different reason cannot replace
+it. `kj system status` shows who holds the kernel, why and for how long.
+
+The system capability covers inspection and control. A direct `kjc`
+command uses the principal authenticated over SSH, even when the probe
+context belongs to another character. A model's shell tool acts as its
+performer. Switching between those two paths can change the owner. A
+rotation keeps the same character and preserves its hold. Retiring the
+holder leaves the kernel quiesced until a person releases it.
+
+Use `kj system quiesce --if-running --reason '<unique-id>'` for deployment.
+It refuses every existing hold, even one with the same reason. Run
+`kj system resume --if-reason '<unique-id>'` as the same performer.
+The kernel compares the owner and reason when clearing the durable hold.
+Use a fresh ID each time. The reason is visible to operators.
+
+If the owner is unavailable, a person with the system capability can use
+`kj system resume --force` after coordinating with the other operators and
+verifying that the service can accept turns. This overrides any current hold.
+
 ## The macOS LaunchAgent
 
 On macOS, `contrib/install-launchd.sh` builds a release binary, copies it to `~/bin/kaijutsu-server`, and runs it as the LaunchAgent `local.kaijutsu-server`, logging to `~/Library/Logs/kaijutsu-server.log`. Re-running it deploys a new build. Bootstrap the kernel first, with the agent stopped:

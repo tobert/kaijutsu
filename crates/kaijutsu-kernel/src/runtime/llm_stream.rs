@@ -664,8 +664,8 @@ pub(super) async fn spawn_admitted_turn(
                 format!(
                     "The kernel is quiesced, so no turn starts.{reason} Writes still \
                      land — anything you or anyone else writes is saved and will be \
-                     here when turns resume. `kj system status` shows the flag; \
-                     `kj system resume` clears it."
+                     here when turns resume. `kj system status` shows the hold. \
+                     The owner can check `kj system resume --help` to release it."
                 ),
                 kaijutsu_types::Status::Done,
                 kaijutsu_types::ContentType::Plain,
@@ -673,7 +673,7 @@ pub(super) async fn spawn_admitted_turn(
             )
             .and_then(|bid| documents.set_ephemeral(context_id, &bid, true));
         return Err(
-            "the kernel is quiesced — no turn starts; `kj system resume` clears it".into());
+            "the kernel is quiesced. No turn starts. Check `kj system status` for the hold.".into());
     }
 
     // Label and state for the situational system-prompt addendum.

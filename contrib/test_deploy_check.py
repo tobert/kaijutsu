@@ -41,9 +41,25 @@ echo new > "$4/new"
         (self.rc / 'stance').write_text('local')
         (self.stage / 'COMMIT').write_text('b' * 40 + '\n')
         (self.stage / 'kjc').write_text(f"""#!{sys.executable}
-import pathlib, sys
+import json, pathlib, sys
 args = sys.argv[1:]
 assert args[:4] == ['--context', 'probe', 'kj', '--json']
+stage = pathlib.Path(__file__).parent
+if args[4:6] in (['system', 'quiesce'], ['system', 'resume']):
+    reason = json.loads((stage / 'deployment.json').read_text())['hold']
+    state = stage / 'system-status'
+    status = json.loads(state.read_text())
+    acquire = args[5] == 'quiesce'
+    assert args[6:] == (['--if-running', '--reason', reason] if acquire else ['--if-reason', reason])
+    if (stage / 'race').exists():
+        status.update(quiesced=True, quiesce_reason='other', quiesced_by_caller=False)
+        state.write_text(json.dumps(status))
+        sys.exit(1)
+    assert status['quiesced'] != acquire
+    status.update(quiesced=acquire, quiesce_reason=reason if acquire else None, quiesced_by_caller=acquire)
+    state.write_text(json.dumps(status))
+    print(json.dumps(dict(quiesced=acquire, was_quiesced=not acquire)))
+    sys.exit(0)
 print(pathlib.Path(__file__).with_name('-'.join(args[4:])).read_text())
 """)
         (self.stage / 'kjc').chmod(0o755)
@@ -64,7 +80,7 @@ print(pathlib.Path(__file__).with_name('-'.join(args[4:])).read_text())
         self.record = json.loads(manifest.read_text())
         with patch.object(check, 'running_image', return_value=None):
             self.backup_pin = check.verify(self.stage, self.pin, 'seal', self.backup)
-        self.status.update(quiesced=True, quiesce_reason=self.record['hold'])
+        self.status.update(quiesced=True, quiesce_reason=self.record['hold'], quiesced_by_caller=True)
         self.reply('system-status', self.status)
 
     def cli(self, phase, *args):
@@ -75,8 +91,7 @@ print(pathlib.Path(__file__).with_name('-'.join(args[4:])).read_text())
 
     def test_operator_command_sequence(self):
         pin = self.cli('prepare', '--context', 'probe', '--data', self.data, '--rc', self.rc)
-        hold = json.loads((self.stage / 'deployment.json').read_text())['hold']
-        self.reply('system-status', {**self.status, 'quiesced': True, 'quiesce_reason': hold})
+        self.cli('hold', pin)
         self.cli('before', pin)
         self.image.return_value = None
         sealed = self.cli('seal', pin, self.backup)
@@ -84,6 +99,8 @@ print(pathlib.Path(__file__).with_name('-'.join(args[4:])).read_text())
         self.image.return_value = self.server
         (self.rc / 'new').write_text('new\n')
         self.cli('after', pin)
+        self.cli('release', pin)
+        self.assertFalse(json.loads((self.stage / 'system-status').read_text())['quiesced'])
         self.image.return_value = None
         self.cli('recover', pin, self.backup, sealed)
         with self.assertRaisesRegex(RuntimeError, 'installed'):
@@ -104,6 +121,29 @@ print(pathlib.Path(__file__).with_name('-'.join(args[4:])).read_text())
         self.image.return_value = self.server
         check.verify(self.stage, self.pin, 'after')
         self.assertTrue(json.loads((self.stage / 'system-status').read_text())['quiesced'])
+
+    def test_races_during_acquire_or_release_leave_other_holds_alone(self):
+        pin = self.cli('prepare', '--context', 'probe', '--data', self.data, '--rc', self.rc)
+        race = self.stage / 'race'
+        race.touch()
+        with self.assertRaisesRegex(RuntimeError, 'inspect'):
+            self.cli('hold', pin)
+        self.assertEqual(json.loads((self.stage / 'system-status').read_text())['quiesce_reason'], 'other')
+        race.unlink()
+        self.reply('system-status', self.status)
+        self.cli('hold', pin)
+        self.image.return_value = self.server
+        (self.rc / 'new').write_text('new\n')
+        race.touch()
+        with self.assertRaisesRegex(RuntimeError, 'inspect'):
+            self.cli('release', pin)
+        self.assertEqual(json.loads((self.stage / 'system-status').read_text())['quiesce_reason'], 'other')
+
+    def test_identical_reason_does_not_make_a_hold_ours(self):
+        self.prepare()
+        self.reply('system-status', {**self.status, 'quiesced_by_caller': False})
+        with self.assertRaisesRegex(RuntimeError, 'hold'):
+            self.cli('before', self.pin)
 
     def test_manifest_and_executables_are_pinned(self):
         self.prepare()

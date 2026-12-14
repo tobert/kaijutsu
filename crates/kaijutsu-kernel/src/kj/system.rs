@@ -15,7 +15,7 @@
 //! on their own, so quiesce never gates them. What stops is the kernel
 //! acting: turns. Turns already running finish — cancellation is rc's
 //! `shutdown` policy, not this. The flag is durable, because a stop that
-//! did not outlive the process would not be one. `docs/system-verbs.md`.
+//! did not outlive the process would not be one. See `docs/operating.md`.
 //!
 //! ## Kaijutsu's processes, not the host's
 //!
@@ -68,12 +68,24 @@ enum SystemCommand {
     /// already running finish; only new turns are refused. The flag is
     /// durable, so it survives a restart until `resume` clears it.
     Quiesce {
-        /// Why the kernel was stopped, shown to whoever finds it quiesced.
-        #[arg(long)]
+        /// Name this hold. Use a unique reason for each deployment. The same
+        /// performer must supply it to resume with --if-reason.
+        #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
         reason: Option<String>,
+        /// Fail even if this performer already holds the kernel for this reason.
+        /// A different hold always fails and stays in place.
+        #[arg(long)]
+        if_running: bool,
     },
-    /// Clear the quiesce flag so turns start again.
-    Resume,
+    /// Release this performer's hold. An unnamed hold needs no argument.
+    Resume {
+        /// Release only a current hold with this exact reason.
+        #[arg(long)]
+        if_reason: Option<String>,
+        /// A person can recover by releasing any hold after checking its owner.
+        #[arg(long, conflicts_with = "if_reason")]
+        force: bool,
+    },
 }
 
 /// Render a duration the way a process table should: short, fixed-ish
@@ -108,7 +120,7 @@ impl KjDispatcher {
         // The whole noun is gated, `ps` and `status` included. A seat doing
         // ordinary work has no business reading the kernel's process table,
         // and one that needs an answer drifts the question to a seat that
-        // holds this (docs/system-verbs.md, "Who holds `kj system`").
+        // holds this capability.
         if let Err(denied) = self.require_cap(caller, crate::mcp::Capability::System, "system") {
             return denied;
         }
@@ -116,8 +128,8 @@ impl KjDispatcher {
         match parsed.command {
             SystemCommand::Status => self.system_status(caller),
             SystemCommand::Ps => self.system_ps(caller),
-            SystemCommand::Quiesce { reason } => self.system_quiesce(caller, reason.as_deref()),
-            SystemCommand::Resume => self.system_resume(caller),
+            SystemCommand::Quiesce { reason, if_running } => self.system_quiesce(caller, reason.as_deref(), if_running),
+            SystemCommand::Resume { if_reason, force } => self.system_resume(caller, if_reason.as_deref(), force),
         }
     }
 
@@ -133,7 +145,7 @@ impl KjDispatcher {
         }
     }
 
-    fn system_status(&self, _caller: &KjCaller) -> KjResult {
+    fn system_status(&self, caller: &KjCaller) -> KjResult {
         let turns = self.kernel().turns_in_flight();
         // One lock, both reads. The quiesce flag comes from disk every time:
         // status is what an operator checks to see whether a stop took, so a
@@ -173,10 +185,17 @@ impl KjDispatcher {
             }
             None => "running".to_string(),
         }];
+        let owner = quiesced.as_ref().map(|q| self.kernel_db().lock().name_for(q.quiesced_by));
+        if let Some(name) = &owner {
+            lines.push(format!("held by: {name}"));
+        }
         lines.push(format!("turns in flight: {}", turns.len()));
         lines.push(format!("asks waiting on reviewers: {}", pending.len()));
         let data = serde_json::json!({
             "quiesced": quiesced.is_some(),
+            "quiesced_by": quiesced.as_ref().map(|q| q.quiesced_by.to_hex()),
+            "quiesced_by_name": owner,
+            "quiesced_by_caller": quiesced.as_ref().is_some_and(|q| q.quiesced_by == caller.inv.actor_id),
             "quiesced_since_unix_ms": quiesced.as_ref().map(|q| q.since_unix_ms),
             "quiesce_reason": quiesced.as_ref().and_then(|q| q.reason.clone()),
             "turns_in_flight": turns.len(),
@@ -185,29 +204,30 @@ impl KjDispatcher {
         KjResult::ok_ephemeral_with_data(lines.join("\n"), ContentType::Plain, data)
     }
 
-    /// Set the durable quiesce flag.
-    ///
-    /// Deliberately not idempotent in its *reporting*: re-quiescing succeeds
-    /// and updates the reason, and says so, because an operator who runs it
-    /// twice under pressure should learn the kernel was already stopped
-    /// rather than get a silent success indistinguishable from the first.
-    /// The original stop time is kept — see `KernelDb::set_quiesced`.
-    fn system_quiesce(&self, caller: &KjCaller, reason: Option<&str>) -> KjResult {
+    fn system_quiesce(&self, caller: &KjCaller, reason: Option<&str>, if_running: bool) -> KjResult {
         let db = self.kernel_db().lock();
-        let already = match db.quiesce_state() {
-            Ok(q) => q,
+        let actor = caller.inv.actor_id;
+        let acquired = match db.set_quiesced(actor, reason) {
+            Ok(value) => value,
             Err(e) => return KjResult::Err(format!("kj system quiesce: {e}")),
         };
-        if let Err(e) = db.set_quiesced(caller.inv.principal_id, reason) {
-            return KjResult::Err(format!("kj system quiesce: {e}"));
+        if !acquired {
+            match db.quiesce_state() {
+                Ok(Some(q)) if !if_running && q.quiesced_by == actor && q.reason.as_deref() == reason => {}
+                Ok(Some(q)) => return KjResult::Err(format!(
+                    "kj system quiesce: already held by {}. Check `kj system status`.", db.name_for(q.quiesced_by)
+                )),
+                Ok(None) => return KjResult::Err("kj system quiesce: hold changed while acquiring. Check `kj system status`.".into()),
+                Err(e) => return KjResult::Err(format!("kj system quiesce: {e}")),
+            }
         }
         drop(db);
 
         // Turns already running are untouched — naming them is the honest
         // answer to "did that stop everything?", which is no.
         let running = self.kernel().turns_in_flight().len();
-        let mut line = if already.is_some() {
-            "already quiesced; reason updated".to_string()
+        let mut line = if !acquired {
+            "already quiesced with the same hold".to_string()
         } else {
             "quiesced — no new turns start".to_string()
         };
@@ -219,20 +239,37 @@ impl KjDispatcher {
         KjResult::ok_ephemeral_with_data(
             line,
             ContentType::Plain,
-            serde_json::json!({ "quiesced": true, "was_quiesced": already.is_some(), "turns_in_flight": running }),
+            serde_json::json!({ "quiesced": true, "was_quiesced": !acquired, "turns_in_flight": running }),
         )
     }
 
-    /// Clear the flag. Reports whether it was actually set, so "resumed" and
-    /// "was already running" are distinguishable.
-    fn system_resume(&self, _caller: &KjCaller) -> KjResult {
-        let cleared = {
-            let db = self.kernel_db().lock();
-            match db.clear_quiesced() {
-                Ok(c) => c,
+    fn system_resume(&self, caller: &KjCaller, reason: Option<&str>, force: bool) -> KjResult {
+        let db = self.kernel_db().lock();
+        let actor = caller.inv.actor_id;
+        let cleared = if force {
+            match db.get_character(actor) {
+                Ok(Some(sheet)) if sheet.is_live_root() => db.clear_quiesced(),
+                Ok(_) => return KjResult::Err("kj system resume: only a person can use --force".into()),
                 Err(e) => return KjResult::Err(format!("kj system resume: {e}")),
             }
+        } else {
+            db.clear_quiesced_if(actor, reason)
         };
+        let cleared = match cleared {
+            Ok(value) => value,
+            Err(e) => return KjResult::Err(format!("kj system resume: {e}")),
+        };
+        if !cleared && !force {
+            match db.quiesce_state() {
+                Ok(None) if reason.is_none() => {}
+                Ok(None) => return KjResult::Err("kj system resume: no current hold".into()),
+                Ok(Some(q)) => return KjResult::Err(format!(
+                    "kj system resume: held by {}. Check `kj system status` and use --if-reason for a named hold.", db.name_for(q.quiesced_by)
+                )),
+                Err(e) => return KjResult::Err(format!("kj system resume: {e}")),
+            }
+        }
+        drop(db);
         let line = if cleared {
             "resumed — turns start again"
         } else {
@@ -278,13 +315,13 @@ impl KjDispatcher {
 
         let summaries = match self.kernel().shell_operations().summary_by_context() {
             Ok(summaries) => summaries,
-            Err(e) => return KjResult::Err(format!("system status: {e}")),
+            Err(e) => return KjResult::Err(format!("kj system ps: {e}")),
         };
         for context_id in summaries.keys() {
             let (label, performer) = self.describe_context(*context_id);
             let operations = match self.kernel().shell_operations().list_for_context(*context_id) {
                 Ok(operations) => operations,
-                Err(e) => return KjResult::Err(format!("system status: {e}")),
+                Err(e) => return KjResult::Err(format!("kj system ps: {e}")),
             };
             for operation in operations.into_iter().filter(|operation| operation.completed_at.is_none()) {
                 let age = std::time::Duration::from_millis(now_unix_ms().saturating_sub(operation.created_at as u64));
@@ -324,7 +361,7 @@ impl Classify for SystemCommand {
     fn effect(&self) -> Effect {
         match self {
             SystemCommand::Status | SystemCommand::Ps => Effect::Read,
-            SystemCommand::Quiesce { .. } | SystemCommand::Resume => Effect::Write,
+            SystemCommand::Quiesce { .. } | SystemCommand::Resume { .. } => Effect::Write,
         }
     }
 }
@@ -339,6 +376,87 @@ fn now_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use crate::kj::test_helpers::*;
+
+    async fn system(d: &super::KjDispatcher, caller: &super::KjCaller, args: &[&str]) -> super::KjResult {
+        let argv = std::iter::once("system").chain(args.iter().copied()).map(String::from).collect::<Vec<_>>();
+        d.dispatch(&argv, caller).await
+    }
+
+    #[tokio::test]
+    async fn deployment_holds_refuse_a_second_stop_and_a_stale_or_foreign_release() {
+        let d = test_dispatcher().await;
+        let owner = test_caller();
+        let other = owner.clone().with_actor(test_caller().inv.actor_id, None);
+        let acquire = ["quiesce", "--if-running", "--reason", "deploy-1"];
+        let release = ["resume", "--if-reason", "deploy-1"];
+        let held = system(&d, &owner, &acquire).await;
+        assert!(held.is_ok(), "{held:?}");
+        assert!(!system(&d, &owner, &acquire).await.is_ok());
+        assert!(!system(&d, &other, &["quiesce", "--reason", "deploy-2"]).await.is_ok());
+        assert!(!system(&d, &other, &release).await.is_ok());
+        assert!(!system(&d, &owner, &["resume"]).await.is_ok());
+        let state = d.kernel_db().lock().quiesce_state().unwrap().unwrap();
+        assert_eq!(state.quiesced_by, owner.inv.actor_id);
+        for (caller, expected) in [(&other, false), (&owner, true)] {
+            let super::KjResult::Ok { data: Some(data), .. } = system(&d, caller, &["status"]).await else { panic!("status") };
+            assert_eq!(data["quiesced_by_caller"], expected);
+        }
+        assert_eq!(state.reason.as_deref(), Some("deploy-1"));
+        assert!(system(&d, &owner, &release).await.is_ok());
+        assert!(!system(&d, &owner, &release).await.is_ok());
+        assert!(system(&d, &owner, &["quiesce", "--reason", "deploy-2"]).await.is_ok());
+        assert!(!system(&d, &owner, &release).await.is_ok());
+        assert!(!system(&d, &other, &["resume", "--force", "--if-reason", "deploy-1"]).await.is_ok());
+        assert_eq!(d.kernel_db().lock().quiesce_state().unwrap().unwrap().reason.as_deref(), Some("deploy-2"));
+        assert!(!system(&d, &other, &["resume", "--force"]).await.is_ok());
+        let person = test_caller().with_actor(root_character(&d), None);
+        assert!(system(&d, &person, &["resume", "--force"]).await.is_ok());
+        assert!(d.kernel_db().lock().quiesce_state().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_hold_names_the_performer_in_status_and_on_conflict() {
+        let d = test_dispatcher().await;
+        let actor = root_character(&d);
+        let owner = test_caller().with_actor(actor, None);
+        let other = test_caller();
+        let name = d.kernel_db().lock().name_for(actor);
+        assert!(system(&d, &owner, &["quiesce", "--reason", "maintenance"]).await.is_ok());
+        let super::KjResult::Ok { message, data: Some(data), .. } = system(&d, &other, &["status"]).await else {
+            panic!("status")
+        };
+        assert!(message.contains(&name), "{message}");
+        assert_eq!(data["quiesced_by_name"], name);
+        assert_eq!(data["quiesced_by"], actor.to_hex());
+        for args in [["quiesce"], ["resume"]] {
+            let conflict = system(&d, &other, &args).await;
+            assert!(!conflict.is_ok());
+            assert!(conflict.message().contains(&name), "{conflict:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_quiesce_with_no_reason_needs_the_original_principal_to_resume() {
+        let d = test_dispatcher().await;
+        let owner = test_caller();
+        let other = test_caller();
+        assert!(system(&d, &owner, &["quiesce"]).await.is_ok());
+        assert!(system(&d, &owner, &["quiesce"]).await.is_ok());
+        assert!(!system(&d, &other, &["quiesce"]).await.is_ok());
+        assert!(!system(&d, &other, &["resume"]).await.is_ok());
+        assert!(system(&d, &owner, &["resume"]).await.is_ok());
+        assert!(system(&d, &owner, &["resume"]).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn deployment_help_names_the_conditional_commands() {
+        let d = test_dispatcher().await;
+        for (verb, flag) in [("quiesce", "--if-running"), ("resume", "--if-reason"), ("resume", "--force")] {
+            let help = system(&d, &test_caller(), &[verb, "--help"]).await;
+            println!("{}", help.message());
+            assert!(help.message().contains(flag));
+        }
+    }
 
     /// `kj system ps` names each turn's context and its performer, in the
     /// text and the JSON.
