@@ -39,7 +39,7 @@ use kaijutsu_kernel::{
     InvokeResponse,
     Kernel,
     KernelMode,
-    LocalBackend,
+    AuthorityGuard, LocalBackend,
     // Peers (drift navigation transport)
     peer_key,
     PeerConfig,
@@ -1486,8 +1486,16 @@ pub async fn create_shared_kernel_in(
     .await
     .with_mode(mode);
 
+    // Every host mount goes through `AuthorityGuard`: character authority files
+    // under the rc host root are host-only, whichever mount reaches them.
+    let rc_host = config_mounts.host_dir(paths::RC_ROOT);
+    std::fs::create_dir_all(&rc_host).map_err(|e| {
+        capnp::Error::failed(format!("rc tree at {}: {e}", rc_host.display()))
+    })?;
+    let guarded = |backend: LocalBackend| AuthorityGuard::new(backend, &rc_host);
+
     // Read-only root
-    kernel.mount("/", LocalBackend::read_only("/")).await;
+    kernel.mount("/", guarded(LocalBackend::read_only("/"))).await;
 
     // Exclude pseudo-filesystems from root listings (files like /proc/<pid>/pagemap
     // are unbounded on whole reads).
@@ -1500,16 +1508,16 @@ pub async fn create_shared_kernel_in(
 
     // /dev is opaque to ambient sweeps (/dev/fd readdir+lstat races fd churn into EBADF).
     kernel
-        .mount("/dev", LocalBackend::read_only("/dev").opaque(true))
+        .mount("/dev", guarded(LocalBackend::read_only("/dev").opaque(true)))
         .await;
 
     // Read-write ~/src (longest-prefix wins over /)
     if let Some(src_dir) = home_src_mount(&kaish_kernel::home_dir()) {
-        kernel.mount(&src_dir, LocalBackend::new(&src_dir).workspace()).await;
+        kernel.mount(&src_dir, guarded(LocalBackend::new(&src_dir).workspace())).await;
     }
 
     // Read-write /tmp (tests/vfs_activity_wire.rs relies on this mount).
-    kernel.mount("/tmp", LocalBackend::new("/tmp")).await;
+    kernel.mount("/tmp", guarded(LocalBackend::new("/tmp"))).await;
 
     // Mount /config/<name> trees (`docs/rc.md`); seed from embedded defaults only if empty.
     for (tree, host_dir) in config_mounts.resolved() {
@@ -1525,7 +1533,7 @@ pub async fn create_shared_kernel_in(
         if config_mounts.is_declared(tree) {
             log::info!("{tree} is declared at {}", host_dir.display());
         }
-        kernel.mount(tree, LocalBackend::new(&host_dir)).await;
+        kernel.mount(tree, guarded(LocalBackend::new(&host_dir))).await;
     }
 
     // Ephemeral sink-fed MIDI presence at /run/midi/<device>.
@@ -1555,7 +1563,7 @@ pub async fn create_shared_kernel_in(
 
     for dir in crate::ssh::validate_rw_mounts(rw_mounts).map_err(capnp::Error::failed)? {
         log::info!("Read-write mount at {}", dir.display());
-        kernel.mount(&dir, LocalBackend::new(&dir).workspace()).await;
+        kernel.mount(&dir, guarded(LocalBackend::new(&dir).workspace())).await;
     }
 
     let strays = kernel.vfs().virtual_mounts_outside_kernel_roots().await;
@@ -2332,6 +2340,14 @@ impl kernel::Server for KernelImpl {
                 } else {
                     LocalBackend::read_only(source_path)
                 };
+                let rc_host = kernel_arc
+                    .vfs()
+                    .real_path(std::path::Path::new(paths::RC_ROOT))
+                    .await
+                    .ok()
+                    .flatten()
+                    .ok_or_else(|| capnp::Error::failed("rc tree is not mounted".to_string()))?;
+                let backend = AuthorityGuard::new(backend, rc_host);
 
                 if !kernel_arc.mount(&path, backend).await {
                     return Err(capnp::Error::failed(

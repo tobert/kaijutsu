@@ -162,7 +162,7 @@ impl LocalBackend {
     ///
     /// A dangling link canonicalizes as an error, so it joins the literal tail
     /// and the operation fails on it rather than traversing it.
-    fn canonicalize_deepest_existing(full: &Path) -> PathBuf {
+    pub(super) fn canonicalize_deepest_existing(full: &Path) -> PathBuf {
         let mut tail: Vec<std::ffi::OsString> = Vec::new();
         let mut cursor = full.to_path_buf();
         loop {

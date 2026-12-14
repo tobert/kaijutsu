@@ -2,6 +2,7 @@
 //!
 //! Backends implement [`VfsOps`] for different storage types.
 
+mod authority_guard;
 mod cas;
 #[cfg(test)]
 pub(crate) mod faulty;
@@ -10,6 +11,7 @@ mod memory;
 mod roster;
 mod share;
 
+pub use authority_guard::AuthorityGuard;
 pub use cas::CasFs;
 pub use local::LocalBackend;
 pub use memory::MemoryBackend;

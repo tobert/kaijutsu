@@ -178,7 +178,7 @@ pub use vfs::{
     ActivityCursor, ActivityDigest, DirEntry, FileAttr, FileType, MountTable, SHARE_OP_TIMEOUT,
     SetAttr, ShareFs, ShareRegisterError, ShareRegistry, ShareRow, SnapshotNode, SnapshotResult,
     StatFs, VfsError, VfsOps, VfsResult,
-    backends::{LocalBackend, MemoryBackend},
+    backends::{AuthorityGuard, LocalBackend, MemoryBackend},
 };
 
 pub use drift::{

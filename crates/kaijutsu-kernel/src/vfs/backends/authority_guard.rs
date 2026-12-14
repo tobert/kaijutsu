@@ -1,0 +1,566 @@
+//! Guard for host mounts: character authority files are host-only.
+//!
+//! `<rc host root>/<character>/authority.toml` is read by the kernel straight
+//! from the host. No context, shell, `kj` verb, file tool or editor may read,
+//! write, list, stat, rename onto, delete or link to it through the VFS, so the
+//! file cannot be edited by the character it constrains.
+//!
+//! Every host mount the server installs is wrapped, because the same file is
+//! reachable through any mount whose root contains the rc tree (`/`, `~/src`,
+//! `/tmp`) or sits inside it. The guard judges the *resolved* host path, not
+//! the virtual spelling: a symlink or `..` that lands on a protected file is
+//! refused too. A mount disjoint from the rc tree is a pass-through, decided
+//! once at construction. A hard link cannot be recognised after the fact, so
+//! `link` refuses to create one from a protected file.
+
+use async_trait::async_trait;
+use std::path::{Component, Path, PathBuf};
+
+use super::LocalBackend;
+use crate::vfs::error::{VfsError, VfsResult};
+use crate::vfs::ops::{FilePreimage, VfsOps};
+use crate::vfs::types::{DirEntry, FileAttr, MountKind, SetAttr, StatFs};
+
+/// File name that is protected one directory below the rc host root.
+const AUTHORITY_FILE: &str = "authority.toml";
+
+/// Symlink hops chased while resolving a dangling link before failing closed.
+const MAX_LINK_HOPS: usize = 40;
+
+/// Wraps a [`LocalBackend`] and refuses character authority files.
+#[derive(Debug)]
+pub struct AuthorityGuard {
+    inner: LocalBackend,
+    judge: Judge,
+    /// False when the mount cannot reach the rc tree: every op passes through.
+    active: bool,
+}
+
+/// Whether the final path component is followed when resolving.
+#[derive(Clone, Copy, PartialEq)]
+enum Resolve {
+    /// The operation acts on what the final component points at.
+    Follow,
+    /// The operation acts on the name itself (lstat, unlink, rename, mkdir).
+    Name,
+}
+
+/// The host-path arithmetic, cloneable into blocking tasks.
+#[derive(Debug, Clone)]
+struct Judge {
+    /// Canonical host root of the mount.
+    root: PathBuf,
+    /// Canonical host root of the rc tree.
+    rc: PathBuf,
+}
+
+impl Judge {
+    /// Canonical host path `path` (mount-relative) resolves to.
+    fn resolve(&self, path: &Path, mode: Resolve) -> VfsResult<PathBuf> {
+        let rel = path.strip_prefix("/").unwrap_or(path);
+        let full = self.root.join(rel);
+        match mode {
+            Resolve::Name => match (full.parent(), full.file_name()) {
+                (Some(parent), Some(name)) => {
+                    Ok(LocalBackend::canonicalize_deepest_existing(parent).join(name))
+                }
+                _ => Ok(full),
+            },
+            Resolve::Follow => {
+                let mut current = LocalBackend::canonicalize_deepest_existing(&full);
+                let mut hops = 0;
+                // A dangling link canonicalizes as itself; chase it by hand so
+                // a create through it cannot land on a protected name.
+                while let Ok(meta) = std::fs::symlink_metadata(&current) {
+                    if !meta.file_type().is_symlink() {
+                        break;
+                    }
+                    hops += 1;
+                    if hops > MAX_LINK_HOPS {
+                        return Err(VfsError::permission_denied(format!(
+                            "{}: too many symbolic links",
+                            path.display()
+                        )));
+                    }
+                    let target = std::fs::read_link(&current).map_err(VfsError::from)?;
+                    let next = match current.parent() {
+                        Some(parent) => parent.join(target),
+                        None => target,
+                    };
+                    current = LocalBackend::canonicalize_deepest_existing(&next);
+                }
+                Ok(current)
+            }
+        }
+    }
+
+    fn is_authority(&self, host: &Path) -> bool {
+        let Ok(rel) = host.strip_prefix(&self.rc) else { return false };
+        let parts: Vec<_> = rel.components().collect();
+        matches!(parts.as_slice(),
+            [Component::Normal(_), Component::Normal(name)] if *name == AUTHORITY_FILE)
+    }
+
+    /// A directory directly under the rc root (a character directory).
+    fn is_character_dir(&self, host: &Path) -> bool {
+        host.parent() == Some(self.rc.as_path())
+    }
+
+    /// Moving this name would move authority files out from under the guard:
+    /// the rc root, any ancestor of it, or a character directory holding one.
+    fn holds_authority(&self, host: &Path) -> bool {
+        if self.rc.starts_with(host) {
+            return true;
+        }
+        self.is_character_dir(host)
+            && std::fs::symlink_metadata(host).is_ok_and(|m| m.is_dir())
+            && std::fs::symlink_metadata(host.join(AUTHORITY_FILE)).is_ok()
+    }
+}
+
+impl AuthorityGuard {
+    /// Guard `inner`, protecting `<rc_host_root>/<dir>/authority.toml`.
+    pub fn new(inner: LocalBackend, rc_host_root: impl AsRef<Path>) -> Self {
+        let rc_host_root = rc_host_root.as_ref();
+        let rc = rc_host_root.canonicalize().unwrap_or_else(|_| rc_host_root.to_path_buf());
+        let root = inner.root().to_path_buf();
+        let active = root.starts_with(&rc) || rc.starts_with(&root);
+        Self { inner, judge: Judge { root, rc }, active }
+    }
+
+    fn refusal(path: &Path) -> VfsError {
+        VfsError::permission_denied(format!(
+            "{} is a character authority file; it is edited on the host, not through the VFS",
+            path.display()
+        ))
+    }
+
+    async fn judge<T: Send + 'static>(
+        &self, f: impl FnOnce(&Judge) -> VfsResult<T> + Send + 'static,
+    ) -> VfsResult<T> {
+        let judge = self.judge.clone();
+        tokio::task::spawn_blocking(move || f(&judge))
+            .await
+            .map_err(|e| VfsError::other(format!("authority guard: join failed: {e}")))?
+    }
+
+    /// Refuse `path` when it resolves to a protected file.
+    async fn check(&self, path: &Path, mode: Resolve) -> VfsResult<()> {
+        if !self.active {
+            return Ok(());
+        }
+        let owned = path.to_path_buf();
+        let protected = self.judge(move |j| Ok(j.is_authority(&j.resolve(&owned, mode)?))).await?;
+        if protected { Err(Self::refusal(path)) } else { Ok(()) }
+    }
+
+    /// Refuse moving a name that carries authority files with it.
+    async fn check_rename_source(&self, path: &Path) -> VfsResult<()> {
+        if !self.active {
+            return Ok(());
+        }
+        let owned = path.to_path_buf();
+        let holds = self.judge(move |j| Ok(j.holds_authority(&j.resolve(&owned, Resolve::Name)?))).await?;
+        if holds { Err(Self::refusal(&path.join(AUTHORITY_FILE))) } else { Ok(()) }
+    }
+}
+
+#[async_trait]
+impl VfsOps for AuthorityGuard {
+    async fn getattr(&self, path: &Path) -> VfsResult<FileAttr> {
+        self.check(path, Resolve::Name).await?;
+        self.inner.getattr(path).await
+    }
+
+    async fn readdir(&self, path: &Path) -> VfsResult<Vec<DirEntry>> {
+        if !self.active {
+            return self.inner.readdir(path).await;
+        }
+        let owned = path.to_path_buf();
+        let hide = self.judge(move |j| Ok(j.is_character_dir(&j.resolve(&owned, Resolve::Follow)?))).await?;
+        let mut entries = self.inner.readdir(path).await?;
+        if hide {
+            entries.retain(|e| e.name != AUTHORITY_FILE);
+        }
+        Ok(entries)
+    }
+
+    async fn read(&self, path: &Path, offset: u64, size: u32) -> VfsResult<Vec<u8>> {
+        self.check(path, Resolve::Follow).await?;
+        self.inner.read(path, offset, size).await
+    }
+
+    async fn readlink(&self, path: &Path) -> VfsResult<PathBuf> {
+        self.check(path, Resolve::Name).await?;
+        self.inner.readlink(path).await
+    }
+
+    async fn write(&self, path: &Path, offset: u64, data: &[u8]) -> VfsResult<u32> {
+        self.check(path, Resolve::Follow).await?;
+        self.inner.write(path, offset, data).await
+    }
+
+    async fn create(&self, path: &Path, mode: u32) -> VfsResult<FileAttr> {
+        self.check(path, Resolve::Follow).await?;
+        self.inner.create(path, mode).await
+    }
+
+    async fn mkdir(&self, path: &Path, mode: u32) -> VfsResult<FileAttr> {
+        self.check(path, Resolve::Name).await?;
+        self.inner.mkdir(path, mode).await
+    }
+
+    async fn unlink(&self, path: &Path) -> VfsResult<()> {
+        self.check(path, Resolve::Name).await?;
+        self.inner.unlink(path).await
+    }
+
+    async fn rmdir(&self, path: &Path) -> VfsResult<()> {
+        self.check(path, Resolve::Name).await?;
+        self.inner.rmdir(path).await
+    }
+
+    async fn rename(&self, from: &Path, to: &Path) -> VfsResult<()> {
+        self.check(from, Resolve::Name).await?;
+        self.check(to, Resolve::Name).await?;
+        self.check_rename_source(from).await?;
+        self.inner.rename(from, to).await
+    }
+
+    async fn truncate(&self, path: &Path, size: u64) -> VfsResult<()> {
+        self.check(path, Resolve::Follow).await?;
+        self.inner.truncate(path, size).await
+    }
+
+    async fn setattr(&self, path: &Path, attr: SetAttr) -> VfsResult<FileAttr> {
+        self.check(path, Resolve::Follow).await?;
+        self.inner.setattr(path, attr).await
+    }
+
+    async fn symlink(&self, path: &Path, target: &Path) -> VfsResult<FileAttr> {
+        self.check(path, Resolve::Name).await?;
+        self.inner.symlink(path, target).await
+    }
+
+    async fn link(&self, oldpath: &Path, newpath: &Path) -> VfsResult<FileAttr> {
+        self.check(oldpath, Resolve::Follow).await?;
+        self.check(newpath, Resolve::Name).await?;
+        self.inner.link(oldpath, newpath).await
+    }
+
+    fn read_only(&self) -> bool {
+        self.inner.read_only()
+    }
+
+    async fn statfs(&self) -> VfsResult<StatFs> {
+        self.inner.statfs().await
+    }
+
+    fn opaque_to_sweeps(&self) -> bool {
+        self.inner.opaque_to_sweeps()
+    }
+
+    async fn real_path(&self, path: &Path) -> VfsResult<Option<PathBuf>> {
+        self.check(path, Resolve::Follow).await?;
+        self.inner.real_path(path).await
+    }
+
+    /// The mount's root directory, never a protected file.
+    fn real_root(&self) -> Option<PathBuf> {
+        self.inner.real_root()
+    }
+
+    fn is_workspace(&self) -> bool {
+        self.inner.is_workspace()
+    }
+
+    fn mount_kind(&self) -> MountKind {
+        self.inner.mount_kind()
+    }
+
+    async fn read_all(&self, path: &Path) -> VfsResult<Vec<u8>> {
+        self.check(path, Resolve::Follow).await?;
+        self.inner.read_all(path).await
+    }
+
+    async fn write_all(&self, path: &Path, data: &[u8]) -> VfsResult<()> {
+        self.check(path, Resolve::Follow).await?;
+        self.inner.write_all(path, data).await
+    }
+
+    async fn write_all_with_preimage(
+        &self, path: &Path, data: &[u8], limit: Option<usize>,
+    ) -> VfsResult<FilePreimage> {
+        self.check(path, Resolve::Follow).await?;
+        self.inner.write_all_with_preimage(path, data, limit).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vfs::MountTable;
+    use kaijutsu_types::paths::RC_ROOT;
+    use std::os::unix::fs::symlink;
+    use tempfile::TempDir;
+
+    /// An rc tree with two characters, mounted through the guard like production.
+    async fn rc() -> (MountTable, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        for c in ["claude", "kohai"] {
+            std::fs::create_dir_all(root.join(c).join("create")).unwrap();
+            std::fs::write(root.join(c).join(AUTHORITY_FILE), "secret = true\n").unwrap();
+            std::fs::write(root.join(c).join("rc.toml"), "ok\n").unwrap();
+            std::fs::write(root.join(c).join("create/S10-x.kai"), "echo\n").unwrap();
+            std::fs::write(root.join(c).join("create").join(AUTHORITY_FILE), "nested\n").unwrap();
+        }
+        let table = MountTable::new();
+        table.mount(RC_ROOT, AuthorityGuard::new(LocalBackend::new(root), root)).await;
+        (table, dir)
+    }
+
+    fn p(rel: &str) -> PathBuf {
+        PathBuf::from(format!("{RC_ROOT}/{rel}"))
+    }
+
+    fn assert_refused<T: std::fmt::Debug>(r: VfsResult<T>, what: &str) {
+        match r {
+            Err(e) => {
+                assert!(e.is_permission_denied(), "{what}: wrong error kind: {e:?}");
+                assert!(e.to_string().contains("character authority file"), "{what}: {e}");
+            }
+            Ok(v) => panic!("{what}: was allowed: {v:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_read_stat_and_readlink() {
+        let (t, _d) = rc().await;
+        let f = p("claude/authority.toml");
+        assert_refused(t.read(&f, 0, 100).await, "read");
+        assert_refused(t.read_all(&f).await, "read_all");
+        assert_refused(t.getattr(&f).await, "getattr");
+        assert_refused(t.readlink(&f).await, "readlink");
+        assert_refused(t.real_path(&f).await, "real_path");
+        assert!(!t.exists(&f).await, "exists must say no");
+    }
+
+    #[tokio::test]
+    async fn refuses_every_mutation_of_the_file() {
+        let (t, d) = rc().await;
+        let f = p("claude/authority.toml");
+        assert_refused(t.write(&f, 0, b"x").await, "write");
+        assert_refused(t.write_all(&f, b"x").await, "write_all");
+        assert_refused(t.write_all_with_preimage(&f, b"x", None).await, "write_all_with_preimage");
+        assert_refused(t.create(&f, 0o644).await, "create");
+        assert_refused(t.truncate(&f, 0).await, "truncate");
+        assert_refused(t.setattr(&f, SetAttr::default()).await, "setattr");
+        assert_refused(t.unlink(&f).await, "unlink");
+        assert_refused(t.mkdir(&f, 0o755).await, "mkdir");
+        assert_refused(t.symlink(&f, Path::new("rc.toml")).await, "symlink at");
+        assert_refused(t.link(&p("claude/rc.toml"), &f).await, "link onto");
+        assert_refused(t.link(&f, &p("claude/copy")).await, "link from");
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("claude/authority.toml")).unwrap(),
+            "secret = true\n"
+        );
+        assert!(!d.path().join("claude/copy").exists());
+    }
+
+    #[tokio::test]
+    async fn refuses_rename_onto_and_from() {
+        let (t, d) = rc().await;
+        let f = p("claude/authority.toml");
+        assert_refused(t.rename(&p("claude/rc.toml"), &f).await, "rename onto");
+        assert_refused(t.rename(&f, &p("claude/moved")).await, "rename from");
+        assert_refused(t.rename(&f, &p("kohai/authority.toml")).await, "rename to another character");
+        assert_eq!(std::fs::read_to_string(d.path().join("claude/rc.toml")).unwrap(), "ok\n");
+    }
+
+    #[tokio::test]
+    async fn refuses_moving_a_character_directory_with_its_file() {
+        let (t, d) = rc().await;
+        assert_refused(t.rename(&p("claude"), &p("elsewhere")).await, "rename dir");
+        assert!(d.path().join("claude/authority.toml").exists());
+        // a directory without an authority file moves freely
+        std::fs::create_dir(d.path().join("lib")).unwrap();
+        t.rename(&p("lib"), &p("lib2")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn listing_omits_the_file_but_keeps_the_rest() {
+        let (t, _d) = rc().await;
+        let names: Vec<_> = t.readdir(&p("claude")).await.unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["create", "rc.toml"]);
+        let nested: Vec<_> = t.readdir(&p("claude/create")).await.unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(nested, ["S10-x.kai", "authority.toml"]);
+    }
+
+    #[tokio::test]
+    async fn other_files_and_nested_names_stay_usable() {
+        let (t, _d) = rc().await;
+        assert_eq!(t.read_all(&p("claude/rc.toml")).await.unwrap(), b"ok\n");
+        t.write_all(&p("claude/create/S10-x.kai"), b"new\n").await.unwrap();
+        t.create(&p("claude/create/S20-y.kai"), 0o644).await.unwrap();
+        t.write_all(&p("claude/create/authority.toml"), b"edited\n").await.unwrap();
+        assert_eq!(t.read_all(&p("claude/create/authority.toml")).await.unwrap(), b"edited\n");
+        t.rename(&p("claude/create/S20-y.kai"), &p("claude/create/S21-y.kai")).await.unwrap();
+        t.unlink(&p("claude/create/S21-y.kai")).await.unwrap();
+        // a file named authority.toml at the rc root or three deep is not protected
+        t.write_all(&p("authority.toml"), b"top\n").await.unwrap();
+        t.write_all(&p("claude/create/deep/authority.toml"), b"deep\n").await.unwrap();
+        // a new character directory can hold its other files
+        t.write_all(&p("newchar/rc.toml"), b"n\n").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dotdot_spellings_are_judged_by_resolved_path() {
+        let (t, _d) = rc().await;
+        assert_refused(t.read_all(&p("kohai/../claude/authority.toml")).await, "dotdot");
+        assert_refused(t.read_all(&p("claude/create/../authority.toml")).await, "inner dotdot");
+        assert_refused(t.read_all(&p("claude/./authority.toml")).await, "curdir");
+        assert_refused(t.read_all(&p("claude//authority.toml")).await, "double slash");
+    }
+
+    #[tokio::test]
+    async fn a_symlink_in_the_tree_cannot_reach_the_file() {
+        let (t, d) = rc().await;
+        let root = d.path();
+        symlink("../claude/authority.toml", root.join("kohai/x")).unwrap();
+        symlink("claude", root.join("alias")).unwrap();
+        symlink("authority.toml", root.join("claude/dangling-ok")).unwrap();
+        symlink("authority.toml", root.join("claude/fresh")).unwrap();
+        std::fs::remove_file(root.join("claude/authority.toml")).unwrap();
+
+        assert_refused(t.read_all(&p("kohai/x")).await, "read through link");
+        assert_refused(t.read(&p("kohai/x"), 0, 10).await, "read through link");
+        assert_refused(t.write_all(&p("kohai/x"), b"owned").await, "write through link");
+        assert_refused(t.write_all(&p("alias/authority.toml"), b"owned").await, "write through dir link");
+        assert_refused(t.create(&p("alias/authority.toml"), 0o644).await, "create through dir link");
+        assert_refused(t.create(&p("claude/fresh"), 0o644).await, "create through dangling link");
+        assert_refused(t.write_all(&p("claude/fresh"), b"owned").await, "write through dangling link");
+        assert!(!root.join("claude/authority.toml").exists(), "nothing was created on the host");
+        let names: Vec<_> = t.readdir(&p("alias")).await.unwrap().into_iter().map(|e| e.name).collect();
+        assert!(!names.iter().any(|n| n == AUTHORITY_FILE));
+
+        // the link itself is just a name: it can be removed
+        t.unlink(&p("kohai/x")).await.unwrap();
+        assert!(std::fs::symlink_metadata(root.join("kohai/x")).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_missing_parent_behind_a_link_is_still_judged() {
+        let (t, d) = rc().await;
+        symlink(".", d.path().join("self")).unwrap();
+        assert_refused(t.write_all(&p("self/fresh/authority.toml"), b"x").await, "missing parent");
+        assert!(!d.path().join("fresh").exists());
+    }
+
+    #[tokio::test]
+    async fn a_symlink_cycle_fails_closed() {
+        let (t, d) = rc().await;
+        symlink("b", d.path().join("a")).unwrap();
+        symlink("a", d.path().join("b")).unwrap();
+        assert!(t.write_all(&p("a"), b"x").await.is_err());
+    }
+
+    /// `<tmp>/cfg/rc/<character>/...` plus unrelated files, for mounts that
+    /// are not the rc tree itself.
+    fn host_tree() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        let rc = dir.path().join("cfg/rc");
+        for c in ["claude", "kohai"] {
+            std::fs::create_dir_all(rc.join(c)).unwrap();
+            std::fs::write(rc.join(c).join(AUTHORITY_FILE), "secret = true\n").unwrap();
+            std::fs::write(rc.join(c).join("rc.toml"), "ok\n").unwrap();
+        }
+        std::fs::write(dir.path().join("cfg/other.txt"), "other\n").unwrap();
+        std::fs::write(dir.path().join("note.txt"), "note\n").unwrap();
+        dir
+    }
+
+    fn rc_of(dir: &TempDir) -> PathBuf {
+        dir.path().join("cfg/rc")
+    }
+
+    #[tokio::test]
+    async fn a_read_only_root_mount_refuses_and_hides_the_file() {
+        let d = host_tree();
+        let t = MountTable::new();
+        t.mount("/", AuthorityGuard::new(LocalBackend::read_only(d.path()), rc_of(&d))).await;
+        let f = Path::new("/cfg/rc/claude/authority.toml");
+        assert_refused(t.read(f, 0, 100).await, "read");
+        assert_refused(t.read_all(f).await, "read_all");
+        assert_refused(t.getattr(f).await, "getattr");
+        assert_refused(t.real_path(f).await, "real_path");
+        assert_refused(t.read_all(Path::new("/cfg/rc/kohai/../claude/authority.toml")).await, "dotdot");
+        let names: Vec<_> = t.readdir(Path::new("/cfg/rc/claude")).await.unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["rc.toml"]);
+        assert_eq!(t.read_all(Path::new("/cfg/rc/claude/rc.toml")).await.unwrap(), b"ok\n");
+        assert_eq!(t.read_all(Path::new("/note.txt")).await.unwrap(), b"note\n");
+        assert!(t.real_path(Path::new("/note.txt")).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_workspace_mount_above_the_rc_root_cannot_touch_the_file() {
+        let d = host_tree();
+        let t = MountTable::new();
+        t.mount("/w", AuthorityGuard::new(LocalBackend::new(d.path()).workspace(), rc_of(&d))).await;
+        let f = Path::new("/w/cfg/rc/claude/authority.toml");
+        assert_refused(t.write_all(f, b"x").await, "write_all");
+        assert_refused(t.write(f, 0, b"x").await, "write");
+        assert_refused(t.write_all_with_preimage(f, b"x", None).await, "write_all_with_preimage");
+        assert_refused(t.create(f, 0o644).await, "create");
+        assert_refused(t.unlink(f).await, "unlink");
+        assert_refused(t.rename(Path::new("/w/note.txt"), f).await, "rename onto");
+        assert_refused(t.rename(f, Path::new("/w/moved")).await, "rename from");
+        // moving the character dir, the rc root or an ancestor would carry the file away
+        assert_refused(t.rename(Path::new("/w/cfg/rc/claude"), Path::new("/w/c2")).await, "rename char dir");
+        assert_refused(t.rename(Path::new("/w/cfg/rc"), Path::new("/w/rc2")).await, "rename rc root");
+        assert_refused(t.rename(Path::new("/w/cfg"), Path::new("/w/cfg2")).await, "rename ancestor");
+        assert_eq!(
+            std::fs::read_to_string(rc_of(&d).join("claude/authority.toml")).unwrap(),
+            "secret = true\n"
+        );
+        // everything else is served as before
+        t.write_all(Path::new("/w/note.txt"), b"n2\n").await.unwrap();
+        t.write_all(Path::new("/w/cfg/rc/claude/rc.toml"), b"r2\n").await.unwrap();
+        t.create(Path::new("/w/cfg/rc/claude/S10.kai"), 0o644).await.unwrap();
+        t.rename(Path::new("/w/cfg/other.txt"), Path::new("/w/cfg/other2.txt")).await.unwrap();
+        t.unlink(Path::new("/w/cfg/other2.txt")).await.unwrap();
+        let names: Vec<_> = t.readdir(Path::new("/w/cfg/rc/claude")).await.unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["S10.kai", "rc.toml"]);
+    }
+
+    #[tokio::test]
+    async fn a_mount_inside_a_character_directory_refuses_its_file() {
+        let d = host_tree();
+        let t = MountTable::new();
+        t.mount("/c", AuthorityGuard::new(LocalBackend::new(rc_of(&d).join("claude")), rc_of(&d))).await;
+        let f = Path::new("/c/authority.toml");
+        assert_refused(t.read_all(f).await, "read");
+        assert_refused(t.write_all(f, b"x").await, "write");
+        assert_refused(t.unlink(f).await, "unlink");
+        let names: Vec<_> = t.readdir(Path::new("/c")).await.unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["rc.toml"]);
+        t.write_all(Path::new("/c/rc.toml"), b"r2\n").await.unwrap();
+        t.write_all(Path::new("/c/sub/authority.toml"), b"deep\n").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_disjoint_mount_is_a_pass_through() {
+        let d = host_tree();
+        let other = TempDir::new().unwrap();
+        std::fs::create_dir(other.path().join("x")).unwrap();
+        std::fs::write(other.path().join("x/authority.toml"), "mine\n").unwrap();
+        let guard = AuthorityGuard::new(LocalBackend::new(other.path()), rc_of(&d));
+        assert!(!guard.active, "decided at construction");
+        let t = MountTable::new();
+        t.mount("/o", guard).await;
+        assert_eq!(t.read_all(Path::new("/o/x/authority.toml")).await.unwrap(), b"mine\n");
+        t.write_all(Path::new("/o/x/authority.toml"), b"edited\n").await.unwrap();
+        let names: Vec<_> = t.readdir(Path::new("/o/x")).await.unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["authority.toml"]);
+    }
+}
