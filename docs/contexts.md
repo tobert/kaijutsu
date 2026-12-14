@@ -156,9 +156,15 @@ blocks:
   decision, or a kaish `--job`, returning the newest blocks and a `cursor` for
   the next wait (`status: idle | ask | running`).
 - **Claude Code peers (`kj cc`).** A bound `kaijutsu-mcp` session attaches in
-  the peer registry as `mcp/<label>`. `kj cc list` reads Claude Code's own
-  session files (`~/.claude/sessions/`) and `kj cc send '<session>' '<msg>'`
-  delivers a message into a live session's inbox, behind the ledger.
+  the peer registry as `mcp/<label>`. With `cc` or `house`, `kj cc list`
+  reads Claude Code's local session files (`~/.claude/sessions/`). Use the
+  session name or PID from that list, not the mirror's context ID.
+  `kj cc send --dry-run '<session>' '<msg>'` previews the message without
+  sending it. Put `--dry-run` before the target. A real send still goes
+  through the approval ledger. The `cc` grant exposes no other house verbs.
+  To grant it to one live context, run `kj binding allow 'cc' '<ctx>'` from
+  the console. For future contexts, put `kj binding allow 'cc'` in a local
+  `create/S13-cc.kai` under the intended performer's rc directory.
 
 ## Agent sessions
 

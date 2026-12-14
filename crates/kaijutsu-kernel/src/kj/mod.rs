@@ -2626,6 +2626,47 @@ mod house_verb_tests {
     }
 
     #[tokio::test]
+    async fn cc_requires_cc_or_house_for_help_and_dispatch() {
+        let d = test_dispatcher().await;
+        for (label, grants, visible) in [
+            ("worker", &[][..], false),
+            ("lead", &[Capability::Senpai], false),
+            ("driver", &[Capability::Drive], false),
+            ("both", &[Capability::Senpai, Capability::Drive], false),
+            ("house", &[Capability::House], true),
+            ("conductor", &[Capability::Transport], false),
+            ("peer", &[Capability::Cc], true),
+        ] {
+            let mut binding = ContextToolBinding::new();
+            for grant in grants {
+                binding.grant(grant.clone());
+            }
+            let caller = caller_bound(&d, label, &binding);
+            let listed = verbs_listed(d.dispatch(&[s("help")], &caller).await.message());
+            assert_eq!(listed.iter().any(|v| v == "cc"), visible, "{label}");
+            for line in ["cc --help", "cc list --help", "cc send --help"] {
+                let result = d.dispatch(&line.split_whitespace().map(String::from).collect::<Vec<_>>(), &caller).await;
+                assert!(result.message().contains(if visible { "Usage:" } else { REFUSAL }), "{label} {line}: {result:?}");
+            }
+            // Exercise dispatch without reading host sessions or sending a message.
+            for line in ["cc list --invalid", "cc send"] {
+                let result = d.dispatch(&line.split_whitespace().map(String::from).collect::<Vec<_>>(), &caller).await;
+                assert!(result.message().contains(if visible { "kj cc:" } else { REFUSAL }), "{label} {line}: {result:?}");
+            }
+            if label == "house" {
+                let help = d.dispatch(&[s("binding"), s("allow"), s("--help")], &caller).await;
+                assert!(help.message().split_whitespace().any(|word| word == "cc"), "{help:?}");
+            }
+            if label == "peer" {
+                for verb in ["binding", "transport", "ledger", "drive"] {
+                    assert!(!listed.iter().any(|v| v == verb), "{verb}");
+                    assert!(d.dispatch(&[s(verb), s("--help")], &caller).await.message().contains(REFUSAL), "{verb}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn transport_grant_exposes_only_transport_without_house() {
         let d = test_dispatcher().await;
         let mut binding = ContextToolBinding::new();

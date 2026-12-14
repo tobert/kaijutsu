@@ -67,6 +67,7 @@ pub const KNOWN_AUTHORITIES: &[&str] = &[
     "fork",
     "drift",
     "transport",
+    "cc",
     "operator",
     "config-write",
     "exec",
@@ -165,6 +166,8 @@ pub enum Capability {
     Drift,
     /// `kj transport play/pause/stop/tempo/ooda` — drive a context's beat.
     Transport,
+    /// Expose `kj cc` without `house`. Sends still go through the ledger.
+    Cc,
     /// Context/workspace/preset/doc/cas lifecycle (create/set/archive/remove…)
     /// and `kj attach`. Operator authority over the durable structure, kept
     /// distinct from `Admin` (which is narrowly loadout-write).
@@ -254,6 +257,7 @@ impl Capability {
             Capability::Fork => "fork",
             Capability::Drift => "drift",
             Capability::Transport => "transport",
+            Capability::Cc => "cc",
             Capability::Operator => "operator",
             Capability::ConfigWrite => "config-write",
             Capability::Exec => "exec",
@@ -273,6 +277,7 @@ impl Capability {
             "fork" => Capability::Fork,
             "drift" => Capability::Drift,
             "transport" => Capability::Transport,
+            "cc" => Capability::Cc,
             "operator" => Capability::Operator,
             "config-write" => Capability::ConfigWrite,
             "exec" => Capability::Exec,
@@ -414,6 +419,7 @@ impl ContextToolBinding {
             | Capability::Fork
             | Capability::Drift
             | Capability::Transport
+            | Capability::Cc
             | Capability::Operator
             | Capability::ConfigWrite
             | Capability::Exec
@@ -458,6 +464,7 @@ impl ContextToolBinding {
             | Capability::Fork
             | Capability::Drift
             | Capability::Transport
+            | Capability::Cc
             | Capability::Operator
             | Capability::ConfigWrite
             | Capability::Exec
@@ -512,6 +519,7 @@ impl ContextToolBinding {
             | Capability::Fork
             | Capability::Drift
             | Capability::Transport
+            | Capability::Cc
             | Capability::Operator
             | Capability::ConfigWrite
             | Capability::Exec
@@ -695,6 +703,7 @@ mod tests {
             Capability::Fork,
             Capability::Drift,
             Capability::Transport,
+            Capability::Cc,
             Capability::Operator,
             Capability::ConfigWrite,
             Capability::Exec,
@@ -715,6 +724,7 @@ mod tests {
             Capability::Fork,
             Capability::Drift,
             Capability::Transport,
+            Capability::Cc,
             Capability::Operator,
             Capability::ConfigWrite,
             Capability::Exec,

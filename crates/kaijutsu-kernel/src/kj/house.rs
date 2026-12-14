@@ -10,7 +10,7 @@
 
 use crate::mcp::{Capability, ContextToolBinding};
 
-/// House verbs. A dedicated transport grant also exposes `kj transport`.
+/// House verbs. Dedicated grants can expose `kj transport` or `kj cc`.
 pub(crate) const HOUSE_VERBS: &[&str] = &[
     "alias", "attach", "audio", "backend", "binding", "cc", "config", "council", "cp",
     "db", "doc", "embedding", "gate", "hook", "mcp", "midi", "play", "policy",
@@ -61,7 +61,11 @@ pub(crate) fn allows(binding: &ContextToolBinding, word: &str) -> bool {
         return true;
     }
     if is_house_verb(verb) {
-        return verb == "transport" && binding.allows(&Capability::Transport);
+        return match verb {
+            "cc" => binding.allows(&Capability::Cc),
+            "transport" => binding.allows(&Capability::Transport),
+            _ => false,
+        };
     }
     !is_senpai_verb(verb) || binding.allows(&Capability::Senpai)
         || (matches!(verb, "drive" | "interrupt") && binding.allows(&Capability::Drive))

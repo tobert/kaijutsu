@@ -20,6 +20,7 @@ Kaijutsu is a place of potential — a room where humans and models jam. The ker
 
 The kernel's capabilities are **ergonomic nudges, not security**: a deny-by-default loadout exists to give a player **focus** and to keep mistakes out of reach — which matters most when quantized models are jamming with a lot of freedom — never to defend one trusted player from another. 
 
-- **Capabilities:** `Instance`, `Facade`, `Exec`, `Drift`, `Fork`, `Editor`, `House`, `Operator`, `OutputLimit`.
+- **Capability examples:** `Instance`, `Facade`, `Exec`, `Drift`, `Fork`, `Editor`, `House`, `Cc`, `Transport`, `Operator`.
 - **Context loadouts (`ContextToolBinding`):** Restrict what tools and verbs a context can reach, preventing footguns by construction.
-- **House verbs:** The `kj` verbs that run the Kaijutsu house itself (`ledger`, `rc`, `binding`, `cast`, `config`, `transport`, and others in `crates/kaijutsu-kernel/src/kj/house.rs`) require the `house` capability. Worker loadouts (`kohai`, `toolie`, `musician`) omit it, hiding those verbs from `kj help` so workers see their tasks and not kernel administration.
+- **House verbs:** `house` exposes administrative verbs such as `kj rc`, `kj binding`, and `kj config` in `kj help` and dispatch. The `transport` and `cc` capabilities each expose just their own house verb. Handlers still check operation-specific grants.
+- **Claude Code sessions:** Either `cc` or `house` exposes `kj cc list` and `kj cc send`. Neither `senpai` nor `drive` grants access. Sending a message still goes through the approval ledger.

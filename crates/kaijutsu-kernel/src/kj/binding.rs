@@ -20,7 +20,7 @@
 //!   • `*`                         — every instance (explicit permissive)
 //!   • `facade:*`                  — every facade surface
 //!   • `admin`                     — binding-admin (write any context's loadout)
-//!   • `drive`/`fork`/`drift`/`transport`/`operator`/`editor` — kj verb
+//!   • `drive`/`fork`/`drift`/`transport`/`cc`/`operator`/`editor` — kj verb
 //!     authorities (escalation-relevant kj subcommands; explicit, NOT implied
 //!     by `*`) — `editor` gates a write through `kj vi` (docs/vi.md)
 //!
@@ -68,7 +68,7 @@ enum BindingCommand {
     #[command(alias = "grant")]
     Allow {
         /// Capability: <instance> | <instance>:<tool> | facade:<name> | * |
-        /// facade:* | admin | drive | fork | drift | transport | senpai |
+        /// facade:* | admin | drive | fork | drift | transport | cc | senpai |
         /// operator | config-write | exec | editor | system | house
         cap: String,
         /// Target context: . (default) | .parent | <label> | <hex prefix>
@@ -397,6 +397,7 @@ pub(crate) fn cap_label(cap: &Capability) -> String {
         | Capability::Fork
         | Capability::Drift
         | Capability::Transport
+        | Capability::Cc
         | Capability::Operator
         | Capability::ConfigWrite
         | Capability::System
@@ -642,6 +643,8 @@ mod tests {
         assert_eq!(parse_capability("fork").unwrap(), Capability::Fork);
         assert_eq!(parse_capability("drift").unwrap(), Capability::Drift);
         assert_eq!(parse_capability("transport").unwrap(), Capability::Transport);
+        assert_eq!(parse_capability("cc").unwrap(), Capability::Cc);
+        assert_eq!(cap_label(&Capability::Cc), "cc");
         assert_eq!(parse_capability("operator").unwrap(), Capability::Operator);
         assert_eq!(parse_capability("editor").unwrap(), Capability::Editor);
         assert!(parse_capability("").is_err());
