@@ -39,6 +39,7 @@ fn image_tool_reads_mounted_bytes_through_the_retained_shell() {
         let client = connect_client(addr).await;
         let (kernel, _) = client.bind_kernel().await.unwrap();
         let context = create_context(&kernel, "mounted-image").await.unwrap();
+        common::grant(&kernel, context, "builtin.block:img_block_from_path").await;
         assert!(!server.kernel.broker().binding(&context).await.unwrap().has_authority("exec"));
 
         let (_, output, status) = shell_exec_wait(&kernel, &format!("img_block_from_path {path}"), context).await;

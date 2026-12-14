@@ -147,13 +147,8 @@ impl Held {
     /// A pre_call hook that asks before any `tool` call in this context. Its
     /// ask stores no command: allowing it lets the call itself proceed.
     async fn ask_before(&self, tool: &str) {
-        // banto reads files but holds no `glob`; the reviewer's context, which
-        // administers bindings, grants this context the whole file instance.
         if tool == "glob" {
-            self.reviewer_kj.join_context(self.reviewer_context, "held-review").await.unwrap();
-            let granted = self.reviewer_kj.execute_kj_quiet(self.reviewer_context,
-                &["binding".into(), "allow".into(), "builtin.file".into(), self.context.to_string()]).await.unwrap();
-            assert_eq!(granted.exit_code, 0, "{}", granted.stderr);
+            common::grant(&self.reviewer_kj, self.context, "builtin.file:glob").await;
         }
         self.server.kernel.broker().hooks().write().await.pre_call.entries.push(HookEntry {
             id: HookId(format!("held-ask-{tool}")),
@@ -307,10 +302,7 @@ fn file_tools_follow_the_cwd_persisted_by_shell_write() {
         std::fs::write(new.join("target.txt"), "new cwd\n").unwrap();
         let initial = common::shell_exec_wait(&h.performer_kj, &format!("cd {}", h.scratch.path().display()), h.context).await;
         assert_eq!(initial.2, Status::Done, "cd: {}", initial.1);
-        h.reviewer_kj.join_context(h.reviewer_context, "file-cwd-review").await.unwrap();
-        let granted = h.reviewer_kj.execute_kj_quiet(h.reviewer_context,
-            &["binding".into(), "allow".into(), "builtin.file".into(), h.context.to_string()]).await.unwrap();
-        assert_eq!(granted.exit_code, 0, "{}", granted.stderr);
+        common::grant(&h.reviewer_kj, h.context, "builtin.file").await;
         let tool = |id: &str, name: &str, input| StreamEvent::ToolUse {
             id: id.into(), name: name.into(), input, signature: None,
         };

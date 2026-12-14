@@ -53,7 +53,6 @@
 //!   (`crates/kaijutsu-kernel/src/kj/handoff.rs`, `resolve_caller_character`).
 
 mod common;
-use common::{create_context_with_rc_dir};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -217,8 +216,7 @@ async fn boot() -> Scenario {
     bootstrap_mock(&config, "mock-model").await;
 
     // `gate.toml`'s shipped default (`assets/defaults/gate.toml`) allow-lists
-    // "kj handoff note" globally and gives `[rc.banto]` create,
-    // fork, and drive, but banto's own `context set`/`wait`/`handoff signoff`
+    // "kj handoff note" globally. Banto's own `context set`/`wait`/`handoff signoff`
     // /`drift push` tool calls would each raise their own ask (`Uncovered`
     // falls to `ask`, `crates/kaijutsu-kernel/src/kj/gate_policy.rs`'s
     // module doc) — the "static allow tiers pass the routine ones" step of
@@ -243,7 +241,7 @@ async fn boot() -> Scenario {
         &gate_toml_path,
         shipped.replacen(
             banto_tier,
-            "[rc.banto]\nallow = [\n  \"kj context set\",\n  \"kj wait\",\n  \"kj handoff signoff\",\n  \"kj drift push\",\n",
+            "[rc.banto]\nallow = [\n  \"kj context create\",\n  \"kj context set\",\n  \"kj wait\",\n  \"kj handoff signoff\",\n  \"kj drift push\",\n",
             1,
         ),
     )
@@ -272,16 +270,8 @@ async fn boot() -> Scenario {
 
     let amy_client = connect_with_key(addr, amy_key, "amy").await;
     let (amy, _) = amy_client.bind_kernel().await.expect("bind_kernel");
-    // `banto` rc grants `config-write` (character/slot administration)
-    // and the `drive`/`fork`/`drift` verb authorities — amy's own admin
-    // seat needs the loadout banto's seat gets, not a coder's narrower grant
-    // (`assets/defaults/rc/banto/create/S10-binding.kai`).
-    let amy_home = create_context_with_rc_dir(&amy, "amy-home", "banto")
-        .await
-        .expect("create amy-home");
-    amy.join_context(amy_home, "amy").await.expect("join amy-home");
-    // amy performs her own home: a context other contexts answer to must have a holder.
-    kernel.kernel_db.lock().assign_test_review_recasting(amy_home, Some(amy_principal), None).expect("amy plays amy-home");
+    let amy_home = kernel.kernel_db.lock().root_console(amy_principal).unwrap().unwrap();
+    amy.join_context(amy_home, "amy").await.expect("join the human console");
 
     Scenario {
         _amy_client: amy_client,
@@ -305,6 +295,11 @@ impl Scenario {
             "kj command {code:?} did not finish Done: output={output:?}"
         );
         output
+    }
+
+    async fn prompt(&self, ctx: ContextId) {
+        self.amy.edit_input(ctx, 0, "go", 0).await.unwrap();
+        self.amy.submit_input(ctx, false).await.unwrap();
     }
 
     fn context_by_label(&self, label: &str) -> ContextId {
@@ -408,7 +403,7 @@ fn kaijutsu_session_scenario() {
         // ------------------------------------------------------------
         // Turn 1b: banto drives and waits on both lanes.
         // ------------------------------------------------------------
-        s.kj("kj drive banto --prompt go").await;
+        s.prompt(banto_ctx).await;
         expect_completed(recv_turn_event(&mut turn_rx, banto_ctx).await, "banto turn 1b (drive + wait)");
 
         // ------------------------------------------------------------
@@ -519,7 +514,7 @@ fn kaijutsu_session_scenario() {
         // ------------------------------------------------------------
         // Turn 2: banto notes a handoff.
         // ------------------------------------------------------------
-        s.kj("kj drive banto --prompt go").await;
+        s.prompt(banto_ctx).await;
         expect_completed(recv_turn_event(&mut turn_rx, banto_ctx).await, "banto turn 2 (handoff note)");
 
         let tail_after_note = s.kj("kj handoff tail banto").await;
@@ -540,7 +535,7 @@ fn kaijutsu_session_scenario() {
         // (`docs/gate-resume.md`, "The turn holds"), so it is still running
         // while amy reads and answers it.
         // ------------------------------------------------------------
-        s.kj("kj drive banto --prompt go").await;
+        s.prompt(banto_ctx).await;
         let raised = |a: &approval_ledger::types::ApprovalRow| a.exec_source.as_deref().unwrap_or("").contains("gate-approved-for-real");
         wait_for("banto's gated statement to raise an ask", || {
             s.kernel.kernel_db.lock().list_pending_asks().expect("list_pending_asks").iter().any(raised)

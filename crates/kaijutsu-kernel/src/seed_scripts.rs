@@ -1303,7 +1303,7 @@ mod tests {
     /// banto, senpai, and kohai speak of characters and their rc directories,
     /// not of types or seats, and author markdown stance blocks.
     #[test]
-    fn banto_carries_the_operator_and_the_administrator_stance() {
+    fn orchestration_stances_use_current_character_terms() {
         let stale_words = [
             "/config/rc/<type>",
             "each in the type",
@@ -1348,7 +1348,7 @@ mod tests {
         for grant in ["admin", "house", "operator", "system", "exec", "facade:shell"] {
             let line = format!("kj binding allow \"{grant}\"\n");
             assert!(person.contains(&line), "person grants {grant}");
-            assert!(banto.contains(&line), "banto grants {grant}");
+            assert!(!banto.contains(&line) || grant == "facade:shell", "banto grants {grant}");
         }
         let shared_input = seed_body("/config/rc/lib/create/S11-person-input.kai").expect("shared person input");
         assert!(shared_input.contains("kj binding allow \"facade:submit_input\"\n"));

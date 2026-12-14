@@ -46,7 +46,13 @@ character.
 - `banto/`, `companion/`, `storyteller/`, `musician/`, `toolie/`, `assistant/`,
   `chomosuke/`, `council/`, `guardian/`: other shipped model characters.
   `banto` supervises long-running work and review queues (`S00-stance.md` +
-  `S05-env.md`); `guardian` holds the review stance for gate guardians.
+  `S05-env.md`). It holds senpai, drive and drift for coordination.
+  It retains a writable kaish shell for gated reports and handoffs.
+  Its loadout omits host execution, file edit and write tools, binding
+  administration, operator, configuration, transport, system and house.
+  Use the human console for these operations. Existing contexts keep their
+  bindings until rebuilt. Inspect local gate overrides separately.
+  `guardian` holds the review stance for gate guardians.
   (`coder/` is retired and moved aside on `rc reseed --force`, which refuses
   while any character's rc dir still names a retired directory; repoint it with
   `kj character set <name> --rc <dir>` or keep the directory with a `.keep` file.)

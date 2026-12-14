@@ -1,6 +1,6 @@
 # senpai: orchestration and execution loadout, narrowed from house admin.
 # Carries worker tools plus the `senpai` capability for direct-kohai
-# lifecycle, asks, and driving; drifts kernel-admin requests to banto.
+# lifecycle, asks, and driving; leaves kernel administration to the human console.
 set -e
 kj binding allow "facade:shell"
 kj binding allow "builtin.file"

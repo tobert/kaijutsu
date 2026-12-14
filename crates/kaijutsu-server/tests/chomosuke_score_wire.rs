@@ -31,6 +31,7 @@ fn score_observer_publishes_once_for_new_music_on_two_tracks() {
         let mut scores = Vec::new();
         for name in ["vibe-one", "vibe-two"] {
             let player = common::create_context(&kj, name).await.unwrap();
+            common::grant(&kj, player, "transport").await;
             let player_id = common::seed_turn_identity(&server, player);
             let track = TrackId::new(name).unwrap();
             for command in [vec!["transport", "attach", "--track", name], vec!["transport", "ooda", "off", "--track", name], vec!["transport", "play", "--track", name]] {
@@ -211,6 +212,7 @@ fn score_listener_renders_and_replaces_audio_in_model_turns() {
         server.kernel_db.lock().set_context_env(observer, "KJ_LISTEN", "listened-score").unwrap();
         kj.join_context(observer, "listening-observer").await.unwrap();
         let player = common::create_context(&kj, "listened-player").await.unwrap();
+        common::grant(&kj, player, "transport").await;
         let player_id = common::seed_turn_identity(&server, player);
         for command in [vec!["transport", "attach", "--track", "listened-score"], vec!["transport", "ooda", "off", "--track", "listened-score"], vec!["transport", "play", "--track", "listened-score"]] {
             let args = command.into_iter().map(String::from).collect::<Vec<_>>();

@@ -88,6 +88,7 @@ async fn author_empty_block(
     context_id: ContextId,
     principal: PrincipalId,
 ) -> BlockId {
+    common::grant(kernel, context_id, "builtin.block").await;
     kernel
         .author_block(&kaijutsu_client::AuthorBlock::text(
             context_id,

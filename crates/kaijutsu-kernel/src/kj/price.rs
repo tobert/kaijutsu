@@ -595,8 +595,8 @@ mod tests {
         };
         for (name, section) in [("rc.banto", &gate["rc"]["banto"]), ("root", &gate["root"])] {
             let allowed = allow(section);
-            assert!(allowed.contains(&"kj price set".to_string()), "{name} allows kj price set");
-            assert!(allowed.contains(&"kj price set-tool".to_string()), "{name}: {allowed:?}");
+            assert_eq!(allowed.contains(&"kj price set".to_string()), name == "root", "{name}");
+            assert_eq!(allowed.contains(&"kj price set-tool".to_string()), name == "root", "{name}");
         }
     }
 

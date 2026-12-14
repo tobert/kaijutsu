@@ -1137,6 +1137,7 @@ fn a_fork_never_carries_the_parents_unsent_draft() {
         let client = connect_client(addr).await;
         let kernel = bind(&client).await;
         let parent = open_context(&kernel, "draft-fork-parent").await;
+        common::grant(&kernel, parent, "fork").await;
         live_kernel.documents.insert_block(parent, None, None, Role::User, BlockKind::Text,
             "an earlier sent message", Status::Done, ContentType::Plain).unwrap();
         kernel.edit_input(parent, 0, SECRET, 0).await.unwrap();

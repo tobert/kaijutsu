@@ -5294,7 +5294,7 @@ esac
             let (cards, errors, lead_a) = arrival_card_for(&d, &caller, "senpai", "lead-a", &[]).await;
             assert!(errors.is_empty(), "{errors:?}");
             let text = &cards[0].content;
-            assert!(text.contains("Kernel administration: banto is not running; ask the person"), "{text}");
+            assert!(text.contains("Work monitoring: banto is not running; ask the person"), "{text}");
             // The route loop walks 8 slots; the empty ones past the last route
             // must not spill jq errors into the captured rc output.
             let noisy: Vec<String> = d.block_store().block_snapshots(lead_a).unwrap().into_iter()
@@ -5306,7 +5306,7 @@ esac
             assert!(errors.is_empty(), "{errors:?}");
             let (cards, errors, _) = arrival_card_for(&d, &caller, "senpai", "lead-b", &[]).await;
             assert!(errors.is_empty(), "{errors:?}");
-            let want = format!("Kernel administration: 'banto' (live, {})", &banto.to_hex()[..8]);
+            let want = format!("Work monitoring: 'banto' (live, {})", &banto.to_hex()[..8]);
             assert!(cards[0].content.contains(&want), "missing {want:?} in:\n{}", cards[0].content);
         });
     }
@@ -5349,7 +5349,7 @@ esac
             let link = crate::seed_scripts::seed_body(&format!("/config/rc/{dir}/create/S18-arrival.kai")).expect(dir);
             assert_eq!(link.trim(), "/config/rc/lib/create/S18-arrival.kai");
         }
-        assert_eq!(crate::seed_scripts::seed_body("/config/rc/senpai/create/S18-arrival.md").unwrap().trim(), "Kernel administration: banto");
+        assert_eq!(crate::seed_scripts::seed_body("/config/rc/senpai/create/S18-arrival.md").unwrap().trim(), "Work monitoring: banto");
         assert!(crate::seed_scripts::seed_body("/config/rc/kohai/create/S18-arrival.md").is_none());
         assert!(crate::seed_scripts::seed_body("/config/rc/banto/create/S18-arrival.md").is_none());
     }

@@ -105,6 +105,10 @@ impl EphemeralServer {
                 let bound = listener.local_addr().expect("read bound addr");
 
                 let config = kaijutsu_server::SshServerConfig::ephemeral(bound.port());
+                // The picker probes fork siblings and change their placement.
+                let rc = config.config_mounts.host_dir(kaijutsu_types::paths::RC_ROOT);
+                std::fs::write(rc.join("banto/create/S11-picker.kai"),
+                    "set -e\nkj binding allow 'fork'\nkj binding allow 'operator'\n").expect("seed picker controls");
                 ready_tx.send((bound, config.root_key(), tokio::runtime::Handle::current())).expect("report bound addr + key");
                 let server = kaijutsu_server::SshServer::new(config);
                 tokio::select! {

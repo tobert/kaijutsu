@@ -16,7 +16,7 @@
 #  - Builtins and kj only.
 #
 # Routes are data. An optional `S18-arrival.md` beside the linking script
-# holds lines of `what: label`, for example `Kernel administration: banto`.
+# holds lines of `what: label`, for example `Work monitoring: banto`.
 # Each route says whether a live context has that label. The file is read,
 # never executed. A role with no such file has no named routes.
 

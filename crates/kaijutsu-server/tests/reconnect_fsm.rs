@@ -791,6 +791,10 @@ fn reconnect_resyncs_blocks_appended_during_outage() {
             .create_context_under(parent.context_id, "resilience", "performer", None)
             .await
             .expect("create ctx");
+        let grant = writer.execute_kj_quiet(parent.context_id, vec![
+            "binding".into(), "allow".into(), "builtin.block:block_create".into(), ctx.to_string(),
+        ]).await.unwrap();
+        assert_eq!(grant.exit_code, 0, "{}", grant.stderr);
         writer.join_context(ctx).await.expect("writer join");
 
         // Switch the writer's SHELL into ctx so its commands produce blocks

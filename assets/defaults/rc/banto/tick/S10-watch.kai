@@ -17,7 +17,7 @@
 #     between idle inference calls so commercial APIs stay cheap and 1h caches
 #     stay warm when active. Set BANTO_IDLE_SWEEP=0 to suppress idle sweeps.
 #
-# A wake that starts a turn moves the board cursor (BANTO_BOARD_SEEN_EPOCH) to
+# An urgent wake with a successful board probe moves the board cursor (BANTO_BOARD_SEEN_EPOCH) to
 # now and names the changed topics in its prompt (the newest BANTO_BOARD_LIMIT,
 # default 50; when the list is full the prompt gives the query for the rest);
 # drive and tick turns run no `submit` verb, so this tick is the only place the
@@ -28,8 +28,6 @@
 # judge when to rotate itself (`kj context rotate --handoff "..."`) without
 # putting volatile numbers in the cached system prompt.
 #
-# When banto is idle and bored, it may call `kj transport ooda off` or
-# `kj transport stop` to sleep until a person or incoming drift wakes it.
 set -e
 
 now="$(date '+%s')"

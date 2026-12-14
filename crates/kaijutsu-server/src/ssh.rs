@@ -248,7 +248,12 @@ fn set_ephemeral_host_exec(rc_root: &Path, enabled: bool) {
             .strip_prefix(&prefix)
             .expect("every seed path lives under the rc root");
         let path = rc_root.join(rel);
-        let body = if enabled {
+        let body = if rel == "banto/create/S10-binding.kai" {
+            // Only explicit host-execution tests give the ephemeral performer exec.
+            assert!(!body.contains("kj binding allow \"exec\""), "banto must start without exec");
+            if !enabled { continue; }
+            format!("{body}\nkj binding allow \"exec\"\n")
+        } else if enabled {
             (*body).to_owned()
         } else {
             assert!(
@@ -268,7 +273,7 @@ impl SshServerConfig {
     /// The name of the live, non-root character `ephemeral()` also creates. A
     /// root performs only its root console, so a test that makes a context
     /// with `kj context create <character>` names this one. It runs the
-    /// `banto` rc directory: the lead that creates, drives, and answers asks.
+    /// `banto` rc directory: the supervisor that drives and answers asks.
     pub const EPHEMERAL_PERFORMER: &'static str = "performer";
 
     /// Create [`Self::EPHEMERAL_PERFORMER`] in `kernel_db` unless it exists.

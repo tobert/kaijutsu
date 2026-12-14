@@ -102,6 +102,7 @@ fn test_fork_work_drift_merge_e2e() {
 
         // Create root context "main" and join it
         let main_ctx = create_context(&kernel, "main").await.unwrap();
+        common::grant(&kernel, main_ctx, "fork").await;
         let _joined = kernel.join_context(main_ctx, "test").await.unwrap();
 
         // Work: run a command in main
@@ -602,6 +603,7 @@ fn test_fork_with_prompt_drives_autonomous_turn() {
         let (kernel, _kernel_id) = client.bind_kernel().await.unwrap();
 
         let main_ctx = create_context(&kernel, "main").await.unwrap();
+        common::grant(&kernel, main_ctx, "fork").await;
         let _joined = kernel.join_context(main_ctx, "test").await.unwrap();
         let coder = PrincipalId::new();
         let lead = PrincipalId::new();

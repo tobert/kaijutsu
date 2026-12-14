@@ -604,6 +604,16 @@ pub async fn create_context_as(kernel: &KernelHandle, label: &str, character: &s
     kaijutsu_client::context_id_from_create_result(&result)
 }
 
+/// Grant only what this fixture needs from the human shell.
+#[allow(dead_code)]
+pub async fn grant(kj: &KernelHandle, context: ContextId, capability: &str) {
+    assert_ne!(capability, "exec", "use with_host_exec for subprocess tests");
+    let root = kaijutsu_client::choose_parent(None, &kj.list_contexts().await.unwrap()).unwrap();
+    let result = kj.execute_kj_quiet(root.context_id,
+        &["binding".into(), "allow".into(), capability.into(), context.to_string()]).await.unwrap();
+    assert_eq!(result.exit_code, 0, "{}", result.stderr);
+}
+
 /// Run `kj context <verb> <context> [args]` from the kernel's only root
 /// context, and panic on a nonzero exit.
 #[allow(dead_code)] // Shared helper: not every test binary that compiles `common` uses it.

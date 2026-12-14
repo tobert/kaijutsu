@@ -16,7 +16,7 @@
 //! frontend most needs to hear about.
 
 mod common;
-use common::{create_context};
+use common::{create_context, grant};
 
 use std::time::Duration;
 
@@ -59,13 +59,6 @@ fn assign_turn_identity(
     .unwrap();
     db.assign_test_review_recasting(context, Some(actor), Some(reviewer))
         .unwrap();
-}
-
-async fn grant(kj: &KernelHandle, context: ContextId, capability: &str) {
-    let root = kaijutsu_client::choose_parent(None, &kj.list_contexts().await.unwrap()).unwrap();
-    let result = kj.execute_kj_quiet(root.context_id,
-        &["binding".into(), "allow".into(), capability.into(), context.to_string()]).await.unwrap();
-    assert_eq!(result.exit_code, 0, "{}", result.stderr);
 }
 
 /// Drain the turn push channel until a terminal event for `context` arrives.

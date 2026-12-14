@@ -472,6 +472,7 @@ fn a_config_deny_is_listed_in_the_ledger_history() {
 fn a_contained_model_commits_with_real_git() {
     run_local(|| async {
         let h = Seat::new("git-commit", &gate(&[], "uncovered = \"allow\""), true).await;
+        common::grant(&h.reviewer_kj, h.context, "builtin.file:write").await;
         let git = "git -c user.name=seat -c user.email=seat@example.invalid -c commit.gpgsign=false";
         let sent = h.drive_to_end(vec![
             calls(vec![shell_write("init", "git init -q")]),

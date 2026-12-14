@@ -3557,32 +3557,15 @@ uncovered = "allow"
         assert_eq!(first_verdict("python3 build.py", &cfg, None), PolicyVerdict::Uncovered);
     }
 
-    /// A banto's routine lane work runs without an ask: it creates a
-    /// coder and drives it (`docs/character.md`, "A session, inside
-    /// kaijutsu", step 3). Repair of a running lane, such as recasting its
-    /// performer, still meets the banto's reviewer.
     #[test]
-    fn the_shipped_default_lets_a_banto_create_and_drive_a_lane() {
+    fn the_shipped_banto_can_drive_but_asks_before_creating_lanes() {
         let cfg = config(crate::config_seed::DEFAULT_GATE_CONFIG);
-        for source in [
-            "kj context create coder --name count-kj-rs",
-            "kj fork --name lane --prompt \"count the files\"",
-            "kj drive count-kj-rs --prompt \"count the files\"",
-        ] {
-            let v = first_verdict(source, &cfg, Some("banto"));
-            let keys = allow_keys(&v);
-            assert_eq!(keys.len(), 1, "{source}: {v:?}");
-            assert_eq!(keys[0].0, Layer::Config(Section::Rc("banto".into())), "{source}: {v:?}");
-            assert_eq!(
-                first_verdict(source, &cfg, Some("coder")),
-                PolicyVerdict::Uncovered,
-                "{source} is the banto's work, not a coder's"
-            );
+        let v = first_verdict("kj drive lane --if-idle", &cfg, Some("banto"));
+        assert_eq!(allow_keys(&v)[0].0, Layer::Config(Section::Rc("banto".into())));
+        for source in ["kj context create kohai --name lane", "kj fork --name lane",
+                       "kj context set lane --cwd /tmp", "kj price set model"] {
+            assert_eq!(first_verdict(source, &cfg, Some("banto")), PolicyVerdict::Uncovered, "{source}");
         }
-        assert_eq!(
-            first_verdict("kj context set count-kj-rs --cwd /tmp", &cfg, Some("banto")),
-            PolicyVerdict::Uncovered
-        );
     }
 
     /// The shipped default's `kj` allow keys, seat by seat: board writes and
@@ -3604,8 +3587,8 @@ uncovered = "allow"
             ("kj board reopen alice/notes/hi", &["kohai", "senpai", "banto", "coder", "root"], &[]),
             ("kj ping lane", &["kohai", "senpai", "banto", "coder", "root"], &[]),
             ("kj context rotate", &["senpai", "astra", "banto"], &["kohai", "coder", "root"]),
-            ("kj board archive alice/notes/hi", &["senpai", "banto", "root"], &["kohai", "coder"]),
-            ("kj board set alice/notes --policy locked", &["banto", "root"], &["senpai", "astra", "kohai", "coder"]),
+            ("kj board archive alice/notes/hi", &["senpai", "root"], &["banto", "kohai", "coder"]),
+            ("kj board set alice/notes --policy locked", &["root"], &["banto", "senpai", "astra", "kohai", "coder"]),
             ("kj context archive lane", &["mcp"], &["senpai", "banto", "kohai", "coder", "root"]),
         ];
         for (source, may, may_not) in table {

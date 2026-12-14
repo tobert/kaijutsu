@@ -1187,9 +1187,8 @@ impl KjDispatcher {
             };
             (sheet.principal_id, label, rc_dir)
         };
-        // A seat without `operator` supervises kohai: a banto's create rc
-        // binds `operator`. A live root character and the rc lifecycle are
-        // not narrowed. Every create path comes through here.
+        // Without operator, supervisors create only kohai. Live root
+        // characters and the rc lifecycle retain full scope.
         if self.require_cap(caller, crate::mcp::Capability::Operator, "context").is_err() {
             match self.caller_is_live_root(caller) {
                 Ok(true) => {}
@@ -3921,7 +3920,7 @@ pub(crate) mod tests {
         assert_eq!(data["performer_name"], "banto");
         let blocks = d.block_store().block_snapshots(context).unwrap();
         let instructions = crate::llm::extract_system_prompt_sections(&blocks).join("\n");
-        assert!(instructions.contains("You are banto. Keep the Kaijutsu kernel healthy"), "{instructions}");
+        assert!(instructions.contains("You are banto. Watch for work that needs attention"), "{instructions}");
         assert!(!instructions.contains("obsolete-name"));
         assert!(!instructions.contains("remember-the-operator-task"));
         assert!(blocks.iter().any(|b| b.kind == kaijutsu_types::BlockKind::Notification
@@ -5322,8 +5321,7 @@ pub(crate) mod tests {
         assert!(placement_row(&f, f.lane).is_archived());
     }
 
-    /// A senpai without `operator` creates the characters it supervises (its
-    /// kohai), not a banto: the create rc of a banto binds `operator`.
+    /// A senpai without `operator` creates only kohai.
     #[tokio::test]
     async fn a_senpai_without_operator_creates_only_kohai() {
         let f = placement_fixture().await;
@@ -7460,6 +7458,8 @@ pub(crate) mod tests {
         // `<situation>` it points to names the senpai (context_info tests).
         for said in [
             "You are banto.",
+            "plain text reply and no tool call",
+            "`ERR` means that check failed",
             "`<situation>` records your context, performer, model, and senpai at turn start.",
             "kj drift push .senpai",
         ] {

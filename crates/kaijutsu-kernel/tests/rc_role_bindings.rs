@@ -288,28 +288,19 @@ async fn banto_role_seeds_block_tooling_but_not_file_writes_body() {
     let file = InstanceId::new("builtin.file");
     let block = InstanceId::new("builtin.block");
 
-    // Whole block instance granted — including mutating block tools.
-    assert!(
-        binding.allows_tool(&block, "block_create"),
-        "banto should allow block_create (whole-instance grant)"
-    );
     assert!(binding.allows_tool(&block, "block_read"));
-    // File access: read + the write tools. A banto owns the rc lifecycle
-    // scripts, so it gets file:write/edit for governance artifacts — general
-    // code edits still delegate to a coder context. See
-    // assets/defaults/rc/banto/create/S10-binding.kai.
-    assert!(binding.allows_tool(&file, "read"), "banto should allow file read");
-    assert!(
-        binding.allows_tool(&file, "write"),
-        "banto should allow file write (rc-lifecycle governance)"
-    );
-    assert!(
-        binding.allows_tool(&file, "edit"),
-        "banto should allow file edit (rc-lifecycle governance)"
-    );
-    // `/config/rc` carries no capability of its own — the file:write grant above
-    // is what reaches it, enforced at the call path exactly like any other
-    // write. A real write through the broker must succeed.
+    assert!(!binding.allows_tool(&block, "block_create"));
+    assert!(binding.allows_tool(&file, "read"));
+    assert!(!binding.allows_tool(&file, "write"));
+    assert!(!binding.allows_tool(&file, "edit"));
+    for cap in [Capability::Operator, Capability::House, Capability::System, Capability::Transport,
+                Capability::ConfigWrite, Capability::Admin, Capability::Exec, Capability::Editor,
+                Capability::Fork, Capability::Instance(InstanceId::new("builtin.bindings"))] {
+        assert!(!binding.allows(&cap), "banto must not allow {cap:?}");
+    }
+    for cap in [Capability::Senpai, Capability::Drive, Capability::Drift] {
+        assert!(binding.allows(&cap), "banto needs {cap:?}");
+    }
     let call_ctx = CallContext::new(h.creator, ctx, SessionId::new(), KernelId::new())
         .with_cwd(std::path::PathBuf::from("/"));
     let written = h
@@ -328,24 +319,8 @@ async fn banto_role_seeds_block_tooling_but_not_file_writes_body() {
             CancellationToken::new(),
         )
         .await;
-    assert!(
-        written.is_ok(),
-        "banto's file:write must reach /config/rc with no extra capability: {written:?}"
-    );
+    assert!(matches!(written, Err(McpError::CapabilityDenied { .. })), "banto write: {written:?}");
 
-    // Director is a binding admin — may write any context's loadout.
-    assert!(binding.is_admin(), "banto should hold binding-admin");
-
-    // Director holds the interactive editor's write capability alongside
-    // the file-tool writes above (assets/defaults/rc/banto/create/
-    // S10-binding.kai grants it directly — not via the S10-lib symlink, so
-    // this harness's host `LocalBackend` mount does exercise it).
-    assert!(
-        binding.allows(&Capability::Editor),
-        "banto should hold the editor write capability"
-    );
-
-    // Facades: banto gets the full (collapsed) interaction surface.
     for facade in ["shell", "edit_input", "submit_input"] {
         assert!(
             binding.allows(&Capability::Facade(facade.to_string())),
@@ -360,7 +335,6 @@ async fn banto_role_seeds_block_tooling_but_not_file_writes_body() {
 
 /// A root context is a human's admin console with no model: it holds the
 /// operator's authority set, minus drives, and composes no instruction blocks.
-/// The model console is a `console` context under it, with the stance.
 ///
 /// A root context is minted at boot (`ensure_root_contexts`) or by `kj
 /// character create --root` — never by `kj context create`, which makes a
@@ -575,7 +549,7 @@ async fn only_house_seats_hold_the_house_capability_body() {
     for (ty, ctx) in seats {
         let binding = h.kernel.broker().binding(&ctx).await
             .unwrap_or_else(|| panic!("{ty} rc must seed a binding"));
-        let house = !matches!(ty, "senpai" | "kohai" | "toolie" | "musician");
+        let house = matches!(ty, "root" | "mcp");
         assert_eq!(binding.allows(&Capability::House), house, "{ty}: house");
     }
 }
@@ -657,7 +631,7 @@ fn astra_uses_the_senpai_loadout_and_adds_console_instructions() {
             let instructions = blocks.iter()
                 .filter(|block| block.role == kaijutsu_types::Role::System && block.kind == kaijutsu_types::BlockKind::Text)
                 .map(|block| block.content.as_str()).collect::<Vec<_>>();
-            for phrase in ["You are the senpai", "You are Astra", "kj wait"] {
+            for phrase in ["You are the senpai", "You are Astra", "kj wait", "human console", "Steering comes from the person"] {
                 assert_eq!(instructions.iter().filter(|s| s.contains(phrase)).count(), 1, "{phrase}: {instructions:?}");
             }
         });

@@ -175,19 +175,9 @@ allow = [
 
 [rc.banto]
 allow = [
-  "kj context create",     # banto creates its lanes, `kj context create coder --name <lane>`
-  "kj context rotate",     # banto rotates itself and its lanes cleanly
-  "kj fork",               # a fork copies this context's own performer
-  "kj drive",              # runs a turn on a lane banto directs
-  "kj drift push",         # banto messages senpai and other contexts
-  "kj board create",       # banto manages boards and curates topics
-  "kj board archive",
-  "kj board promote",
-  "kj board pin",
-  "kj board unpin",
-  "kj board set",
-  "kj price set",          # appends a price row; a correction is a later row
-  "kj price set-tool",     # appends a tool price row; a correction is a later row
+  "kj context rotate",
+  "kj drive",
+  "kj drift push",
 ]
 
 [rc.senpai]
