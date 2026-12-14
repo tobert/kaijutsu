@@ -17,6 +17,14 @@ use crate::mcp::ContextToolBinding;
 /// The file name, directly under the character's directory in the rc root.
 pub const AUTHORITY_FILE: &str = "authority.toml";
 
+/// The authority file's table name for a placement.
+pub fn placement_table(placement: ContextPlacement) -> &'static str {
+    match placement {
+        ContextPlacement::Kernel => "native",
+        ContextPlacement::Client => "client",
+    }
+}
+
 /// One placement's grants, parsed into bindings.
 #[derive(Debug, Clone)]
 pub struct PlacementAuthority {
@@ -161,6 +169,15 @@ impl AuthorityService {
     /// malformed one included, or the kernel latched it. Loading a file
     /// latches. A character that does not exist is not converted.
     pub fn converted(&self, db: &KernelDb, character: PrincipalId) -> Result<bool, String> {
+        let would = self.would_convert(db, character)?;
+        if would && !db.character_authority_latched(character).map_err(|e| e.to_string())? {
+            db.latch_character_authority(character).map_err(|e| e.to_string())?;
+        }
+        Ok(would)
+    }
+
+    /// [`Self::converted`] without writing the latch.
+    pub fn would_convert(&self, db: &KernelDb, character: PrincipalId) -> Result<bool, String> {
         let Some(sheet) = db.get_character(character).map_err(|e| e.to_string())? else {
             return Ok(false);
         };
@@ -172,10 +189,7 @@ impl AuthorityService {
         }
         match self.load(&sheet.name) {
             Ok(None) => Ok(false),
-            Ok(Some(_)) | Err(_) => {
-                db.latch_character_authority(character).map_err(|e| e.to_string())?;
-                Ok(true)
-            }
+            Ok(Some(_)) | Err(_) => Ok(true),
         }
     }
 
@@ -196,10 +210,7 @@ impl AuthorityService {
             .get_character(character)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("character {} has no sheet", character.short()))?;
-        let table = match placement {
-            ContextPlacement::Kernel => "native",
-            ContextPlacement::Client => "client",
-        };
+        let table = placement_table(placement);
         let refusal = |why: &str| {
             format!(
                 "character '{name}' placement '{table}': {why} (rc/{name}/{AUTHORITY_FILE}); nothing was created. \

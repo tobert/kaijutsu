@@ -86,6 +86,11 @@ impl Rig {
         self.d.kernel().broker().binding(&ctx).await.unwrap_or_default()
     }
 
+    pub async fn refresh_as_root(&self, ctx: ContextId) {
+        let r = self.run(&["binding", "refresh", &ctx.to_hex()], &live_root(&self.d, ctx)).await;
+        assert!(r.is_ok(), "{}", r.message());
+    }
+
     pub fn blocks(&self, ctx: ContextId) -> usize {
         self.d.block_store().block_snapshots(ctx).unwrap().len()
     }
@@ -158,6 +163,7 @@ async fn the_binding_lands_in_the_transaction_that_inserts_the_context_body() {
     let row = new_row("direct");
     let id = row.context_id;
     let db = rig.d.kernel_db().lock();
+    db.settle_authority(rig.performer).unwrap();
     let outcome: Result<(), KernelDbError> = db.in_transaction(|db| {
         insert_new_context_rows(db, &row, CharacterPlacement::Start { performer: rig.performer, senpai: Some(senpai) })?;
         let inside = db.get_context_binding(id)?.expect("written with the row");
@@ -181,6 +187,7 @@ async fn a_client_session_gets_the_client_table_body() {
     let row = new_row("session");
     let id = row.context_id;
     let db = rig.d.kernel_db().lock();
+    db.settle_authority(rig.performer).unwrap();
     db.in_transaction(|db| {
         insert_new_context_rows(db, &row, CharacterPlacement::Session { performer: rig.performer, senpai })
     })
@@ -445,4 +452,185 @@ async fn a_fork_of_a_converted_context_stays_inside_source_and_file_body() {
 
     rig.write(&FILE.replace("\"fork\", ", ""));
     assert!(!rig.effective(child).await.allows(&Capability::Fork), "the child's own file bounds it");
+}
+
+// ── review findings ─────────────────────────────────────────────────────
+
+/// Falsified by an insert transaction that resolves (and so latches) an
+/// authority file nobody settled first: the latch would roll back with a
+/// refused create and a deleted file would fall back to rc grants.
+#[test]
+fn a_transaction_may_not_resolve_an_unsettled_authority_file() {
+    crate::on_rc_thread(a_transaction_may_not_resolve_an_unsettled_authority_file_body);
+}
+
+async fn a_transaction_may_not_resolve_an_unsettled_authority_file_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let senpai = register_rooted_context(&rig.d, Some("senpai"), PrincipalId::new());
+    let row = new_row("unsettled");
+    let db = rig.d.kernel_db().lock();
+    let outcome = db.in_transaction(|db| {
+        insert_new_context_rows(db, &row, CharacterPlacement::Start { performer: rig.performer, senpai: Some(senpai) })
+    });
+    let err = outcome.unwrap_err().to_string();
+    assert!(err.contains("settle"), "{err}");
+    assert!(db.get_context(row.context_id).unwrap().is_none());
+    db.settle_authority(rig.performer).unwrap();
+    assert!(db.character_authority_latched(rig.performer).unwrap(), "settled outside a transaction, durably");
+    db.in_transaction(|db| {
+        insert_new_context_rows(db, &row, CharacterPlacement::Start { performer: rig.performer, senpai: Some(senpai) })
+    })
+    .unwrap();
+}
+
+/// Falsified by broker writes that persist stored grants the ceiling does not
+/// allow (`bind`, the bindings tool, and context-scoped server attach all go
+/// through `set_binding`); narrowing and unchanged entries still pass.
+#[test]
+fn the_broker_refuses_a_stored_entry_above_the_ceiling() {
+    crate::on_rc_thread(the_broker_refuses_a_stored_entry_above_the_ceiling_body);
+}
+
+async fn the_broker_refuses_a_stored_entry_above_the_ceiling_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let broker = rig.d.kernel().broker().clone();
+
+    let r = broker.bind(ctx, InstanceId::new("builtin.block")).await;
+    assert!(r.is_err(), "builtin.block is not in the file");
+    let scoped = InstanceId::new(format!("context.{}.srv", ctx.to_hex()));
+    assert!(broker.bind(ctx, scoped.clone()).await.is_err(), "a context-scoped server is above the ceiling");
+    assert!(!rig.stored(ctx).allows(&Capability::Instance(InstanceId::new("builtin.block"))));
+    assert!(!rig.stored(ctx).allowed_instances.contains(&scoped));
+
+    let mut above = rig.stored(ctx);
+    above.grant(Capability::House);
+    assert!(broker.set_binding(ctx, above).await.is_err());
+    let mut within = rig.stored(ctx);
+    within.grant(Capability::Exec);
+    broker.set_binding(ctx, within).await.expect("an optional entry is under the ceiling");
+    let mut narrower = rig.stored(ctx);
+    narrower.revoke_cap(&Capability::Exec);
+    broker.set_binding(ctx, narrower).await.expect("narrowing passes");
+    broker.bind(ctx, InstanceId::new("builtin.file")).await.expect("an unchanged entry passes");
+}
+
+/// Falsified by a fork that does not consult the child's table.
+#[test]
+fn a_fork_is_refused_when_the_child_has_no_table() {
+    crate::on_rc_thread(a_fork_is_refused_when_the_child_has_no_table_body);
+}
+
+async fn a_fork_is_refused_when_the_child_has_no_table_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let src = rig.create("c1").await;
+    rig.d.block_store().create_document(src, crate::DocumentKind::Conversation, None).ok();
+    rig.write("version = 1\n[client]\ngrants = [\"cc\"]\n");
+    let r = rig.run(&["fork", "--name", "child"], &privileged(src)).await;
+    assert!(matches!(r, KjResult::Err(_)), "{r:?}");
+    for needle in [TEST_PERFORMER, "native", "authority.toml"] {
+        assert!(r.message().contains(needle), "{needle}: {}", r.message());
+    }
+    assert!(rig.d.kernel_db().lock().find_context_by_label("child").unwrap().is_none());
+}
+
+/// Falsified by a fork that carries an activated optional entry: the child
+/// starts from the placement's grants, and a person turns on optionals again.
+#[test]
+fn a_fork_does_not_carry_an_activated_optional_entry() {
+    crate::on_rc_thread(a_fork_does_not_carry_an_activated_optional_entry_body);
+}
+
+async fn a_fork_does_not_carry_an_activated_optional_entry_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let src = rig.create("c1").await;
+    rig.d.block_store().create_document(src, crate::DocumentKind::Conversation, None).ok();
+    assert!(rig.run(&["binding", "allow", "exec", &src.to_hex()], &live_root(&rig.d, src)).await.is_ok());
+    assert!(rig.effective(src).await.allows(&Capability::Exec));
+    let r = rig.run(&["fork", "--name", "child"], &privileged(src)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    let child = rig.d.kernel_db().lock().resolve_context("child").unwrap();
+    assert!(!rig.stored(child).allows(&Capability::Exec), "stored exec must not follow the fork");
+    assert!(rig.stored(child).allows(&Capability::Fork));
+}
+
+/// Falsified by `show` and `info` reporting stored entries the file cuts as held.
+#[test]
+fn show_and_info_report_the_effective_view_and_what_the_file_cuts() {
+    crate::on_rc_thread(show_and_info_report_the_effective_view_and_what_the_file_cuts_body);
+}
+
+async fn show_and_info_report_the_effective_view_and_what_the_file_cuts_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    rig.write(&FILE.replace("\"editor\", ", ""));
+    let shown = rig.run(&["binding", "show", &ctx.to_hex()], &privileged(ctx)).await;
+    let KjResult::Ok { data: Some(data), message, .. } = &shown else { panic!("{shown:?}") };
+    let authorities: Vec<&str> = data["authorities"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert!(!authorities.contains(&"editor") && authorities.contains(&"fork"), "{authorities:?}");
+    let cut: Vec<&str> = data["cut_by_authority_file"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert_eq!(cut, vec!["editor"]);
+    assert!(message.contains("cut by authority file") && message.contains("editor"), "{message}");
+
+    let info = rig.run(&["context", "info", &ctx.to_hex()], &privileged(ctx)).await;
+    let KjResult::Ok { data: Some(data), .. } = &info else { panic!("{info:?}") };
+    let loadout = &data["loadout"];
+    assert!(!loadout["authorities"].as_array().unwrap().iter().any(|v| v == "editor"), "{loadout}");
+    assert_eq!(loadout["cut_by_authority_file"], serde_json::json!(["editor"]));
+}
+
+/// Falsified by recording a revoke that changed nothing: `builtin.file:read`
+/// under the `builtin.file` instance grant is still allowed afterwards.
+#[test]
+fn an_inert_revoke_is_refused_and_not_recorded() {
+    crate::on_rc_thread(an_inert_revoke_is_refused_and_not_recorded_body);
+}
+
+async fn an_inert_revoke_is_refused_and_not_recorded_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let r = rig.run(&["binding", "revoke", "builtin.file:read"], &privileged(ctx)).await;
+    assert!(matches!(r, KjResult::Err(_)), "{r:?}");
+    assert!(r.message().contains("nothing revoked") && r.message().contains("builtin.file"), "{}", r.message());
+    assert!(rig.d.kernel_db().lock().binding_revocations(ctx).unwrap().is_empty());
+}
+
+/// Falsified by a denial that sends a converted context to a binding-admin
+/// context, or one that omits the character's file and placement.
+#[test]
+fn denials_for_a_converted_context_name_the_file_and_placement() {
+    crate::on_rc_thread(denials_for_a_converted_context_name_the_file_and_placement_body);
+}
+
+async fn denials_for_a_converted_context_name_the_file_and_placement_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let denied = match rig.d.require_cap(&caller_with_context(ctx), Capability::Operator, "test") {
+        Err(KjResult::Err(m)) => m,
+        other => panic!("{other:?}"),
+    };
+    for needle in ["rc/kohai-tester/authority.toml", "native"] {
+        assert!(denied.contains(needle), "{needle}: {denied}");
+    }
+    assert!(!denied.contains("binding-admin"), "{denied}");
+    let widen = rig.run(&["binding", "allow", "house", &ctx.to_hex()], &privileged(ctx)).await;
+    assert!(widen.message().contains("native"), "{}", widen.message());
+}
+
+/// Falsified by an MCP unbind that leaves no revocation behind.
+#[test]
+fn an_mcp_unbind_on_a_converted_context_is_recorded() {
+    crate::on_rc_thread(an_mcp_unbind_on_a_converted_context_is_recorded_body);
+}
+
+async fn an_mcp_unbind_on_a_converted_context_is_recorded_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    rig.d.kernel().broker().unbind(ctx, &InstanceId::new("builtin.tasks")).await.unwrap();
+    assert_eq!(
+        rig.d.kernel_db().lock().binding_revocations(ctx).unwrap(),
+        vec![Capability::Instance(InstanceId::new("builtin.tasks"))]
+    );
+    rig.refresh_as_root(ctx).await;
+    assert!(!rig.stored(ctx).allows(&Capability::Instance(InstanceId::new("builtin.tasks"))));
 }

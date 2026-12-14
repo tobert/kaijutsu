@@ -47,8 +47,11 @@ the audit trail.
   `optional` entries switched on for that context. The broker, `kj` dispatch,
   board policy, vi, fork, and context info all read it through one function.
 - **Revoke.** Removing an entry from the file takes effect at the next check.
-  Removing it from a context (`kj binding revoke`) is stored and survives
-  refresh, fork, and rotation.
+  Removing it from a context (`kj binding revoke`, or an MCP unbind) is stored
+  and survives refresh, rebind, fork, and rotation. A revoke that changes
+  nothing effective (the instance grant still covers the tool) is refused and
+  not stored. `kj binding show` and `kj context info` report the effective
+  view and list stored entries the file cuts.
 - **Add.** A new entry in the file reaches a context only through a fresh
   context, a rotation, or `kj binding refresh <ctx>` run from the console.
   Refresh rewrites the binding from the file and re-applies the context's
@@ -62,13 +65,25 @@ the audit trail.
   `optional` are accepted. Binding-admin contexts cannot widen a converted
   context. A person's `allow` lifts a recorded revocation of that entry. Anything above the file is refused for every
   caller, including the rc lifecycle.
-- **Fork and rotation.** The child's binding is the child's file grants
-  intersected with the source context's effective binding, so a derived context
-  never holds more than its source or its own file allows.
+- **Persisting.** Every write of a stored binding (`kj binding`, `bind`, the
+  bindings tool, a context-scoped server attach) refuses an entry the
+  context's ceiling does not allow; narrowing and unchanged entries pass. A
+  context-scoped server attach on a converted context therefore fails loudly
+  unless the file names that server.
+- **Fork and rotation.** The child's binding is the source's effective binding
+  cut to the child's placement `grants` (an activated optional entry does not
+  follow a fork), so a derived context never holds more than its source or its
+  own file allows. A fork of a character with no usable table for the child's
+  placement is refused, like a create. Rotation realizes the successor from
+  the file and applies the predecessor's revocations.
+- **Latch.** The kernel resolves and latches a character's file before the
+  transaction that creates its context; a transaction that meets an unsettled
+  file refuses, so a refused create cannot roll the latch back.
 - **Rebind.** `kj context rebind` rewrites the binding from the file without
   running rc scripts for grants.
 - **Refusals.** A denial names the character, the placement, and the file
-  entry it is missing.
+  (`rc/<character>/authority.toml (placement native)`); it never advises a
+  binding-admin context for a converted one.
 
 ## Opting in
 

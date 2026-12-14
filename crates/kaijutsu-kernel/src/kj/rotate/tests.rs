@@ -1746,3 +1746,27 @@ async fn a_successor_is_realized_from_the_file_and_keeps_the_revocations_body() 
     assert!(!stored.allows(&Capability::Admin) && !stored.allows(&Capability::AllInstances));
     assert_eq!(db.binding_revocations(successor).unwrap(), vec![Capability::Drift]);
 }
+
+/// A refused rotation keeps the latch: deleting the unusable file afterwards
+/// must not hand the character back to its rc grants.
+/// Falsified by resolving the file inside the insert transaction.
+#[test]
+fn a_refused_rotation_leaves_the_character_converted() {
+    crate::on_rc_thread(a_refused_rotation_leaves_the_character_converted_body);
+}
+
+async fn a_refused_rotation_leaves_the_character_converted_body() {
+    let f = rotation_fixture().await;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("banto")).unwrap();
+    let file = root.path().join("banto").join("authority.toml");
+    std::fs::write(&file, "version = 1\n[client]\ngrants = [\"cc\"]\n").unwrap();
+    f.d.kernel_db().lock().set_authority(std::sync::Arc::new(crate::authority::AuthorityService::with_root(root.path())));
+
+    let refused = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(matches!(refused, KjResult::Err(_)) && refused.message().contains("native"), "{}", refused.message());
+    std::fs::remove_file(&file).unwrap();
+    let again = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(matches!(again, KjResult::Err(_)), "still converted: {}", again.message());
+    assert!(again.message().contains("missing"), "{}", again.message());
+}

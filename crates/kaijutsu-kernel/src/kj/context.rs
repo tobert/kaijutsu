@@ -1424,7 +1424,8 @@ impl KjDispatcher {
                     None => crate::kernel_db::ContextPlacement::Kernel,
                     Some(_) => crate::kernel_db::ContextPlacement::Client,
                 };
-                if let Err(e) = self.kernel_db().lock().placement_authority_for(performer, kind) {
+                let db = self.kernel_db().lock();
+                if let Err(e) = db.settle_authority(performer).and_then(|()| db.placement_authority_for(performer, kind).map(|_| ())) {
                     return KjResult::Err(format!("kj context create: {e}"));
                 }
             }

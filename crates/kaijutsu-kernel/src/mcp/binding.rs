@@ -548,13 +548,34 @@ impl ContextToolBinding {
     ///
     /// `AllInstances` itself is never inert — revoking `*` does narrow.
     pub fn revoke_is_inert(&self, cap: &Capability) -> bool {
+        self.revoke_cover(cap).is_some()
+    }
+
+    /// The broader grant that keeps `cap` allowed after its own entry is
+    /// revoked, as a `kj binding allow` label.
+    pub fn revoke_cover(&self, cap: &Capability) -> Option<String> {
         match cap {
-            Capability::Instance(instance) | Capability::Tool { instance, .. } => {
-                self.all_instances_cover(instance)
+            Capability::Instance(instance) => self.all_instances_cover(instance).then(|| "*".to_string()),
+            Capability::Tool { instance, .. } => {
+                if self.all_instances_cover(instance) {
+                    Some("*".to_string())
+                } else if self.allowed_instances.contains(instance) {
+                    Some(instance.as_str().to_string())
+                } else {
+                    FACADE_PROJECTED_INSTANCES
+                        .iter()
+                        .find(|(inst, facade)| *inst == instance.as_str() && self.facade_granted(facade))
+                        .map(|(_, facade)| format!("facade:{facade}"))
+                }
             }
-            Capability::Facade(_) => self.all_facades,
-            _ => false,
+            Capability::Facade(_) => self.all_facades.then(|| "facade:*".to_string()),
+            _ => None,
         }
+    }
+
+    /// Stored entries the ceiling cuts: held in the store, not allowed.
+    pub fn cut_by_ceiling(&self) -> Vec<Capability> {
+        self.capabilities().into_iter().filter(|cap| !self.allows(cap)).collect()
     }
 
     pub fn revoke_cap(&mut self, cap: &Capability) {

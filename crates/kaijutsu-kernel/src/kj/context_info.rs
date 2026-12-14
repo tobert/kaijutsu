@@ -642,7 +642,13 @@ fn lineage(view: &InfoView<'_>) -> Result<Option<Section>, String> {
 
 fn loadout(view: &InfoView<'_>) -> Result<Option<Section>, String> {
     let binding = view.db.get_context_binding(view.row.context_id).map_err(|e| format!("loadout: {e}"))?;
-    let Some(binding) = binding.filter(|b| !b.is_empty()) else {
+    // With an authority ceiling, report what the checks admit.
+    let cut: Option<Vec<String>> = binding
+        .as_ref()
+        .filter(|b| b.ceiling.is_some())
+        .map(|b| b.cut_by_ceiling().iter().map(super::binding::cap_label).collect());
+    let binding = binding.map(|b| if b.ceiling.is_some() { b.effective_stored() } else { b });
+    let Some(binding) = binding.filter(|b| !b.is_empty() || cut.as_ref().is_some_and(|c| !c.is_empty())) else {
         return Ok(Some(
             Section::new("Loadout")
                 .line("Loadout: none (no tools, facades, or authorities)")
@@ -659,7 +665,10 @@ fn loadout(view: &InfoView<'_>) -> Result<Option<Section>, String> {
                 "Loadout: authorities {}; {instances} instances, {} tools; facades {facades}",
                 list(authorities.clone()),
                 binding.allowed_tools.len(),
-            ))
+            ) + &match cut.as_deref() {
+                Some(cut) if !cut.is_empty() => format!("; cut by authority file: {}", cut.join(", ")),
+                _ => String::new(),
+            })
             .field("loadout", serde_json::json!({
                 "authorities": authorities,
                 "all_instances": binding.all_instances,
@@ -668,6 +677,7 @@ fn loadout(view: &InfoView<'_>) -> Result<Option<Section>, String> {
                 "all_facades": binding.all_facades,
                 "facades": binding.allowed_facades,
                 "binding_admin": binding.binding_admin,
+                "cut_by_authority_file": cut,
             })),
     ))
 }

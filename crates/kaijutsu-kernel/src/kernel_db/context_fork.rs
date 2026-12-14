@@ -80,10 +80,30 @@ impl KernelDb {
     /// The binding a child starts from: the source's, without its
     /// context-scoped servers and, for a converted source, only the entries
     /// that pass every check, so a child never holds more than its source.
+    ///
+    /// A converted source's child is a kernel context performed by the same
+    /// character, so its binding is also cut to the character's `[native]`
+    /// grants (not the ceiling: an activated optional entry does not follow),
+    /// and a character with no usable `[native]` table refuses the fork.
     fn forkable_binding(&self, source: ContextId) -> KernelDbResult<Option<crate::mcp::ContextToolBinding>> {
+        let table = match self.get_context(source)?.and_then(|row| row.performer) {
+            Some(performer) => self.placement_authority_for(performer, ContextPlacement::Kernel)?,
+            None => None,
+        };
         Ok(self.get_context_binding(source)?.map(|binding| {
-            let binding = if binding.ceiling.is_some() { binding.effective_stored() } else { binding };
-            binding.without_context_scoped()
+            let binding = if binding.ceiling.is_some() || table.is_some() { binding.effective_stored() } else { binding };
+            let mut binding = binding.without_context_scoped();
+            if let Some(table) = &table {
+                let mut cut = crate::mcp::ContextToolBinding::new();
+                for cap in binding.capabilities().into_iter().filter(|cap| table.grants.allows(cap)) {
+                    cut.grant(cap);
+                }
+                let mut names = std::mem::take(&mut binding.name_map);
+                names.retain(|_, (instance, tool)| cut.allows_tool(instance, tool));
+                cut.name_map = names;
+                binding = cut;
+            }
+            binding
         }))
     }
 

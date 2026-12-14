@@ -579,6 +579,13 @@ impl KjDispatcher {
         };
         let admission = {
             let db = self.kernel_db().lock();
+            // Resolve the performer's authority file before the transaction so
+            // a refused rotation keeps the latch.
+            if let Some(performer) = predecessor.performer
+                && let Err(e) = db.settle_authority(performer)
+            {
+                return KjResult::Err(format!("kj context rotate: {e}; {name} stays live"));
+            }
             let inserted = db.in_transaction(|db| {
                 insert_new_context_rows(db, &successor, placement)?;
                 db.copy_context_env(predecessor.context_id, successor_id)?;

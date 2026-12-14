@@ -559,6 +559,7 @@ fn judge_shadow(kernel: &crate::Kernel, seat: ContextId, config: &GateConfigLoad
             // A shadow is performed by the judge character, a child of its seat
             // that answers to it, with the judge character's slots.
             let row = shadow_row(&db, &seat_row, JUDGE)?;
+            db.settle_authority(sheet.principal_id)?;
             db.in_transaction(|db| {
                 crate::kj::context::insert_new_context_rows(
                     db,

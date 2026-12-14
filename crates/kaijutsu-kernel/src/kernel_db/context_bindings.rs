@@ -147,6 +147,14 @@ impl KernelDb {
         }
     }
 
+    /// Resolve `performer`'s authority file and latch it, durably. Call this
+    /// before opening the transaction that creates a context of `performer`: a
+    /// latch written inside a refused transaction rolls back with it.
+    pub fn settle_authority(&self, performer: PrincipalId) -> KernelDbResult<()> {
+        let Some(service) = self.authority.as_ref() else { return Ok(()) };
+        service.converted(self, performer).map(|_| ()).map_err(KernelDbError::Validation)
+    }
+
     /// The authority table for a new context of `performer` in `placement`:
     /// `None` when no service is installed or the character is not converted.
     /// A converted character the kernel cannot place is a `Validation` error
@@ -157,7 +165,32 @@ impl KernelDb {
         placement: ContextPlacement,
     ) -> KernelDbResult<Option<crate::authority::PlacementAuthority>> {
         let Some(service) = self.authority.as_ref() else { return Ok(None) };
+        // Resolving an unsettled file would write the latch, and a latch
+        // written in a transaction rolls back with a refused create.
+        if !self.conn.is_autocommit()
+            && !self.character_authority_latched(performer)?
+            && service.would_convert(self, performer).map_err(KernelDbError::Validation)?
+        {
+            return Err(KernelDbError::Validation(format!(
+                "the authority file of character {} was not settled before this transaction; \
+                 call `settle_authority` before opening it",
+                performer.short()
+            )));
+        }
         service.placement_authority(self, performer, placement).map_err(KernelDbError::Validation)
+    }
+
+    /// Where a converted context's grants come from, for a denial:
+    /// `rc/<character>/authority.toml (placement native)`. `None` when its
+    /// performer is not converted.
+    pub fn authority_origin(&self, context_id: ContextId) -> KernelDbResult<Option<String>> {
+        if !self.context_is_converted(context_id)? {
+            return Ok(None);
+        }
+        let Some(performer) = self.get_context(context_id)?.and_then(|row| row.performer) else { return Ok(None) };
+        let name = self.get_character(performer)?.map(|c| c.name).unwrap_or_default();
+        let placement = crate::authority::placement_table(self.context_placement(context_id)?);
+        Ok(Some(format!("rc/{name}/{} (placement {placement})", crate::authority::AUTHORITY_FILE)))
     }
 
     /// [`Self::placement_authority_for`] for an existing context: its performer
@@ -188,7 +221,7 @@ impl KernelDb {
     }
 
     /// Write the binding a converted context starts with, in the caller's
-    /// transaction, together with the revocations it inherits.
+    /// transaction (the context row must already exist there).
     pub(crate) fn write_initial_binding(
         &self,
         context_id: ContextId,

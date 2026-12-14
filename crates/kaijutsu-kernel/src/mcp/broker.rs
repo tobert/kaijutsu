@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-use super::binding::{ContextToolBinding, ResolvedName};
+use super::binding::{Capability, ContextToolBinding, ResolvedName};
 use super::coalescer::{NotificationCoalescer, ObserveOutcome};
 use super::context::CallContext;
 use super::error::{GATE_POLICY_SUBJECT, HookId, McpError, McpResult, PolicyError};
@@ -1013,7 +1013,20 @@ impl Broker {
     /// Remove an instance from a context's binding (idempotent) and evict its `name_map` entries.
     pub async fn unbind(self: &Arc<Self>, context_id: ContextId, instance: &InstanceId) -> McpResult<()> {
         let mut binding = self.binding_checked(&context_id).await?;
+        let cap = Capability::Instance(instance.clone());
+        let held = binding.allows(&cap);
         binding.revoke(instance);
+        // A converted context keeps what was taken from it, as `kj binding
+        // revoke` does; a revoke that changes nothing effective is not recorded.
+        if held && !binding.allows(&cap) {
+            if let Some(db) = self.db.read().await.clone() {
+                let guard = db.lock();
+                let recorded = guard.context_is_converted(context_id).and_then(|converted| {
+                    if converted { guard.add_binding_revocation(context_id, instance.as_str()) } else { Ok(()) }
+                });
+                recorded.map_err(|e| McpError::BindingNotPersisted { context: context_id, reason: e.to_string() })?;
+            }
+        }
         self.set_binding(context_id, binding).await
     }
 
@@ -1200,6 +1213,27 @@ impl Broker {
             None => return Ok(()),
         };
         let mut guard = db.lock();
+        // A converted context's stored grants may not gain an entry its
+        // ceiling does not allow, whichever path asks (`kj binding`, `bind`,
+        // the bindings tool, a context-scoped server attach). Narrowing and
+        // unchanged entries pass.
+        if let Some(ceiling) = guard.attach_ceiling(context_id, ContextToolBinding::new()).ceiling {
+            let old = guard
+                .get_context_binding(context_id)
+                .map_err(|e| McpError::BindingNotPersisted { context: context_id, reason: e.to_string() })?
+                .map(|b| b.capabilities())
+                .unwrap_or_default();
+            if let Some(cap) = binding.capabilities().into_iter().find(|c| !old.contains(c) && !ceiling.allows(c)) {
+                let origin = guard.authority_origin(context_id).ok().flatten().unwrap_or_default();
+                return Err(McpError::BindingNotPersisted {
+                    context: context_id,
+                    reason: format!(
+                        "'{}' is above what the character's authority file allows ({origin}); grants come from that file",
+                        crate::kj::binding::cap_label(&cap)
+                    ),
+                });
+            }
+        }
         guard
             .upsert_context_binding(context_id, binding)
             .map_err(|e| McpError::BindingNotPersisted {

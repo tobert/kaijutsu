@@ -786,6 +786,8 @@ impl KjDispatcher {
                 origin_host: None,
                 performer: None, senpai_ctx: None, persona: None, board_id: None,
             };
+            db.settle_authority(character)
+                .map_err(|e| format!("could not create the root context '{}': {e}", sheet.name))?;
             db.in_transaction(|db| {
                 let default_ws = db.get_or_create_default_workspace(requester)?;
                 // A root console is the one context with no senpai; the performer

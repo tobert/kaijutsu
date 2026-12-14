@@ -846,7 +846,8 @@ impl KjDispatcher {
             )));
         };
         // Keep DB read error, missing/empty loadout, and missing grant distinct.
-        match self.kernel_db().lock().get_context_binding(ctx) {
+        let loaded = self.kernel_db().lock().get_context_binding(ctx);
+        match loaded {
             Err(e) => Err(KjResult::Err(format!(
                 "kj {verb}: denied — authorization unavailable for context {}: {e}. \
                  This is a KernelDb read failure, not a missing grant: the loadout \
@@ -861,12 +862,23 @@ impl KjDispatcher {
                 Err(unbound_denial(verb, ctx, "holds an empty loadout", &label))
             }
             Ok(Some(b)) if b.allows(&cap) => Ok(()),
-            Ok(Some(_)) => Err(KjResult::Err(format!(
-                "kj {verb}: denied — context {ctx_short} lacks the '{label}' capability. \
-                 A context cannot widen its own loadout: grant it from a binding-admin \
-                 context with `kj binding allow '{label}' '{ctx_short}'`.",
-                ctx_short = ctx.short()
-            ))),
+            Ok(Some(_)) => {
+                let origin = self.kernel_db().lock().authority_origin(ctx);
+                match origin {
+                    Ok(Some(origin)) => Err(KjResult::Err(format!(
+                        "kj {verb}: denied — context {ctx_short} lacks the '{label}' capability. \
+                         Its grants come from {origin}; no `kj binding allow` adds one. \
+                         Add it to that file's grants (or optional) and refresh the context.",
+                        ctx_short = ctx.short()
+                    ))),
+                    _ => Err(KjResult::Err(format!(
+                        "kj {verb}: denied — context {ctx_short} lacks the '{label}' capability. \
+                         A context cannot widen its own loadout: grant it from a binding-admin \
+                         context with `kj binding allow '{label}' '{ctx_short}'`.",
+                        ctx_short = ctx.short()
+                    ))),
+                }
+            }
         }
     }
 

@@ -460,6 +460,7 @@ impl KjDispatcher {
                     ));
                 }
                 let row = crate::council::shadow::shadow_row(&db, &source_row, DESCRIBE_SHADOW).map_err(|e| e.to_string())?;
+                db.settle_authority(performer).map_err(|e| e.to_string())?;
                 db.in_transaction(|db| {
                     super::context::insert_new_context_rows(
                         db,

@@ -234,7 +234,14 @@ impl KjDispatcher {
             }
         };
 
-        let binding = self.kernel().broker().binding(&ctx_id).await;
+        let held = self.kernel().broker().binding(&ctx_id).await;
+        // With an authority ceiling, report what the checks admit and name the
+        // stored entries the file cuts.
+        let cut: Option<Vec<String>> = held
+            .as_ref()
+            .filter(|b| b.ceiling.is_some())
+            .map(|b| b.cut_by_ceiling().iter().map(cap_label).collect());
+        let binding = held.map(|b| if b.ceiling.is_some() { b.effective_stored() } else { b });
         let data = match &binding {
             None => serde_json::json!({
                 "context_id": ctx_id.to_hex(),
@@ -255,6 +262,7 @@ impl KjDispatcher {
                     .collect::<Vec<_>>(),
                 "facades": b.allowed_facades.clone(),
                 "authorities": b.authorities.iter().cloned().collect::<Vec<_>>(),
+                "cut_by_authority_file": cut,
             }),
         };
 
@@ -310,8 +318,12 @@ impl KjDispatcher {
                 } else {
                     flags.join(", ")
                 };
+                let cut_line = match cut.as_deref() {
+                    Some(cut) if !cut.is_empty() => format!("\n  cut by authority file: {}", cut.join(", ")),
+                    _ => String::new(),
+                };
                 format!(
-                    "context {}:\n  grants: {flags}\n  instances: {instances}\n  tools: {tools}\n  facades: {facades}\n  authorities: {authorities}",
+                    "context {}:\n  grants: {flags}\n  instances: {instances}\n  tools: {tools}\n  facades: {facades}\n  authorities: {authorities}{cut_line}",
                     ctx_id.short()
                 )
             }
@@ -377,11 +389,7 @@ impl KjDispatcher {
             // Refuse rather than report a revoke that changes nothing: a
             // broad flag out-ranks every granular entry, so clearing the
             // entry leaves the capability allowed.
-            if binding.revoke_is_inert(&cap) {
-                let broad = match cap {
-                    Capability::Facade(_) => "facade:*",
-                    _ => "*",
-                };
+            if let Some(broad) = binding.revoke_cover(&cap) {
                 return KjResult::Err(format!(
                     "kj binding revoke: nothing revoked — context {} holds '{broad}', \
                      which allows '{}' regardless of this grant. Revoke '{broad}' first, \
@@ -483,7 +491,8 @@ impl KjDispatcher {
             .and_then(|p| db.get_character(p).ok().flatten())
             .map(|c| c.name)
             .unwrap_or_default();
-        let file = format!("rc/{character}/authority.toml");
+        let placement = db.context_placement(target).map(crate::authority::placement_table).unwrap_or("native");
+        let file = format!("rc/{character}/authority.toml, placement {placement}");
         if !table.ceiling.allows(cap) {
             return Err(format!(
                 "kj binding: '{label}' is above what {character}'s authority file ({file}) allows context {name}; \
