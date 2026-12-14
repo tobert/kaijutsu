@@ -125,6 +125,7 @@ impl KernelDb {
             "ALTER TABLE context_slots ADD COLUMN replay_phase TEXT CHECK (replay_phase IS NULL OR replay_phase IN ('on', 'off'))",
             "ALTER TABLE contexts ADD COLUMN board_id BLOB REFERENCES boards(board_id)",
             "ALTER TABLE characters ADD COLUMN accepts_pings INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE characters ADD COLUMN authority_latched INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE contexts ADD COLUMN guardian_id BLOB",
             "ALTER TABLE characters ADD COLUMN guardian_id BLOB",
             "ALTER TABLE contexts ADD COLUMN placement TEXT CHECK (placement IS NULL OR placement = 'client')",

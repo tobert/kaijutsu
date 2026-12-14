@@ -504,6 +504,9 @@ fn is_duplicate_column_error(e: &rusqlite::Error) -> bool {
 /// SQLite database for kernel context metadata.
 pub struct KernelDb {
     conn: Connection,
+    /// Character authority files; `None` leaves bindings unbounded by a
+    /// ceiling (`docs/character-authority.md`).
+    authority: Option<std::sync::Arc<crate::authority::AuthorityService>>,
     /// Owns the throwaway directory a `temporary()` database was opened
     /// under; `None` for every `open()`. Held only for its `Drop` — removing
     /// the directory (and the `.db` file inside it) once nothing can reach
@@ -558,6 +561,7 @@ impl KernelDb {
         Self::ensure_singleton_kernel(&conn)?;
         Ok(Self {
             conn,
+            authority: None,
             #[cfg(any(test, feature = "test-util"))]
             _temp_dir: None,
         })
@@ -577,6 +581,7 @@ impl KernelDb {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         Ok(Self {
             conn,
+            authority: None,
             #[cfg(any(test, feature = "test-util"))]
             _temp_dir: None,
         })
@@ -626,6 +631,12 @@ impl KernelDb {
         let mut db = Self::open(dir.path().join("kernel.db"))?;
         db._temp_dir = Some(dir);
         Ok(db)
+    }
+
+    /// Install the authority service that bounds every binding this handle
+    /// reads.
+    pub fn set_authority(&mut self, authority: std::sync::Arc<crate::authority::AuthorityService>) {
+        self.authority = Some(authority);
     }
 
     // ========================================================================

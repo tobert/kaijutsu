@@ -991,6 +991,9 @@ CREATE TABLE IF NOT EXISTS characters (
     -- Whether this character's contexts accept `kj ping` wake signals.
     -- Default 1 (accepted); 0 refuses pings with a clear error.
     accepts_pings    INTEGER NOT NULL DEFAULT 1,
+    -- Set once the kernel has loaded this character's authority file; from
+    -- then on a missing or malformed file grants nothing. Never cleared.
+    authority_latched INTEGER NOT NULL DEFAULT 0,
     -- Default guardian character for contexts performed by this character.
     guardian_id      BLOB
 );

@@ -127,7 +127,27 @@ impl KernelDb {
     /// has never been bound. Deny-by-default: callers treat `None` (and an
     /// all-empty binding) as "grants nothing" — there is no first-touch
     /// auto-populate.
+    ///
+    /// With an authority service installed the result carries the
+    /// character's ceiling; the stored rows are never touched by it.
     pub fn get_context_binding(
+        &self,
+        context_id: ContextId,
+    ) -> KernelDbResult<Option<ContextToolBinding>> {
+        Ok(self.stored_context_binding(context_id)?.map(|b| self.attach_ceiling(context_id, b)))
+    }
+
+    /// `binding` bounded by the context's current authority ceiling, if any.
+    /// Any existing ceiling on `binding` is replaced.
+    pub fn attach_ceiling(&self, context_id: ContextId, mut binding: ContextToolBinding) -> ContextToolBinding {
+        binding.ceiling = None;
+        match self.authority.as_ref().and_then(|a| a.ceiling_for(self, context_id)) {
+            Some(ceiling) => binding.with_ceiling(ceiling),
+            None => binding,
+        }
+    }
+
+    fn stored_context_binding(
         &self,
         context_id: ContextId,
     ) -> KernelDbResult<Option<ContextToolBinding>> {

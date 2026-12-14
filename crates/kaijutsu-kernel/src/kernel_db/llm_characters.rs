@@ -474,6 +474,28 @@ impl KernelDb {
         self.set_character_column("accepts_pings", principal_id, Some(i64::from(accepts)))
     }
 
+    /// Whether the kernel has loaded this character's authority file.
+    pub fn character_authority_latched(&self, principal_id: PrincipalId) -> KernelDbResult<bool> {
+        let flag: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT authority_latched FROM characters WHERE principal_id = ?1",
+                params![blob_param(principal_id.as_bytes())],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match flag {
+            Some(v) => Ok(v != 0),
+            None => Err(KernelDbError::NotFound(format!("character {}", principal_id.short()))),
+        }
+    }
+
+    /// Record that the character's authority file was loaded. One-way: no
+    /// function clears it, so a deleted file cannot restore rc grants.
+    pub fn latch_character_authority(&self, principal_id: PrincipalId) -> KernelDbResult<()> {
+        self.set_character_column("authority_latched", principal_id, Some(1i64))
+    }
+
     /// The character's default guardian character, if one is bound.
     pub fn get_character_guardian(&self, principal_id: PrincipalId) -> KernelDbResult<Option<PrincipalId>> {
         let bytes: Option<Option<Vec<u8>>> = self

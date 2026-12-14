@@ -747,6 +747,9 @@ impl Kernel {
         // Wire documents and DB before registering so snapshots and bindings work;
         // `register_silently` suppresses bootstrap ToolAdded noise.
         self.broker.set_documents(documents.clone()).await;
+        kernel_db
+            .lock()
+            .set_authority(Arc::new(crate::authority::AuthorityService::from_mounts(self.vfs.clone())));
         self.broker.set_db(kernel_db.clone()).await;
 
         self.broker

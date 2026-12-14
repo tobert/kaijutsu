@@ -219,3 +219,199 @@ fn context_binding_cascades_on_context_delete() {
         .unwrap();
     assert_eq!(name_rows, 0);
 }
+
+mod authority {
+    use super::*;
+    use crate::authority::AuthorityService;
+    use crate::mcp::{Broker, Capability};
+    use std::sync::Arc;
+
+    const FILE: &str = "version = 1\n[native]\ngrants = [\"drift\"]\n[client]\ngrants = [\"*\", \"cc\"]\n";
+
+    struct Rig {
+        db: KernelDb,
+        root: tempfile::TempDir,
+        name: String,
+        performer: PrincipalId,
+    }
+
+    fn caps(list: &[&str]) -> ContextToolBinding {
+        let mut b = ContextToolBinding::new();
+        for entry in list {
+            b.grant(crate::kj::binding::parse_capability(entry).unwrap());
+        }
+        b
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let mut db = KernelDb::temporary().unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let name = format!("p-{}", ContextId::new().short());
+            let performer = seed_characters(&db, &[&name])[0];
+            db.set_authority(Arc::new(AuthorityService::with_root(root.path())));
+            Rig { db, root, name, performer }
+        }
+
+        fn write_file(&self, text: &str) {
+            let dir = self.root.path().join(&self.name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("authority.toml"), text).unwrap();
+        }
+
+        /// A context of the character storing `drive`, `drift` and `*`.
+        fn context(&mut self, client: bool) -> ContextId {
+            let ws = setup_test_db(&self.db);
+            let senpai = make_context_row(None);
+            insert_context_with_doc(&self.db, &senpai, ws);
+            let row = make_context_row(None);
+            insert_context_with_doc(&self.db, &row, ws);
+            if client {
+                self.db.write_context_character_client(row.context_id, self.performer, Some(senpai.context_id)).unwrap();
+            } else {
+                self.db.write_context_character(row.context_id, self.performer, Some(senpai.context_id), None).unwrap();
+            }
+            self.db.upsert_context_binding(row.context_id, &caps(&["drive", "drift", "cc", "*"])).unwrap();
+            row.context_id
+        }
+
+        fn effective(&self, ctx: ContextId) -> ContextToolBinding {
+            self.db.get_context_binding(ctx).unwrap().unwrap()
+        }
+
+        fn latched(&self) -> bool {
+            self.db.character_authority_latched(self.performer).unwrap()
+        }
+    }
+
+    /// Falsified by a ceiling attached when no file exists.
+    #[test]
+    fn no_file_leaves_the_binding_and_the_latch_alone() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        let b = rig.effective(ctx);
+        assert!(b.ceiling.is_none());
+        assert!(b.allows(&Capability::Drive));
+        assert!(!rig.latched());
+    }
+
+    /// Falsified by dropping the intersection or the latch.
+    #[test]
+    fn a_file_bounds_the_stored_grants_and_latches() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.write_file(FILE);
+        let b = rig.effective(ctx);
+        assert!(!b.allows(&Capability::Drive), "stored but not in the file");
+        assert!(!b.allows(&Capability::Cc), "the [client] table does not apply");
+        assert!(b.allows(&Capability::Drift));
+        assert!(rig.latched());
+    }
+
+    /// Falsified by reading the wrong placement table or falling back across tables.
+    #[test]
+    fn the_placement_picks_the_table_and_a_missing_table_denies() {
+        let mut rig = Rig::new();
+        let client = rig.context(true);
+        rig.write_file(FILE);
+        let b = rig.effective(client);
+        assert!(b.allows(&Capability::Cc));
+        assert!(!b.allows(&Capability::Drive));
+        assert!(!b.allows(&Capability::Drift), "[native] does not apply");
+
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\"]\n");
+        let b = rig.effective(client);
+        assert!(!b.allows(&Capability::Drift));
+        assert!(!b.allows(&Capability::Cc));
+        assert!(!b.allows(&Capability::AllInstances));
+    }
+
+    /// Falsified by an unlatch path or by treating absence as "no ceiling" after the latch.
+    #[test]
+    fn after_the_latch_a_deleted_file_denies_everything() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.write_file(FILE);
+        assert!(rig.effective(ctx).allows(&Capability::Drift));
+        std::fs::remove_file(rig.root.path().join(&rig.name).join("authority.toml")).unwrap();
+        let b = rig.effective(ctx);
+        assert!(!b.allows(&Capability::Drift));
+        assert!(!b.allows(&Capability::Drive));
+        assert!(rig.latched());
+    }
+
+    /// Falsified by a malformed file falling back to the stored grants.
+    #[test]
+    fn a_malformed_file_denies_everything_and_latches() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.write_file("version = 1\n[native\n");
+        let b = rig.effective(ctx);
+        assert!(!b.allows(&Capability::Drift));
+        assert!(!b.allows(&Capability::Drive));
+        assert!(rig.latched());
+    }
+
+    /// Falsified by caching the parsed file without checking its stamp.
+    #[test]
+    fn an_edit_takes_effect_at_the_next_read() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"drive\"]\n");
+        assert!(rig.effective(ctx).allows(&Capability::Drive));
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\"]\n");
+        let b = rig.effective(ctx);
+        assert!(b.allows(&Capability::Drift));
+        assert!(!b.allows(&Capability::Drive));
+    }
+
+    /// Falsified by a broker cache that keeps the ceiling it first read.
+    #[tokio::test]
+    async fn the_broker_rereads_the_ceiling_on_every_check() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"drive\"]\n");
+        let db = Arc::new(parking_lot::Mutex::new(rig.db));
+        let broker = Arc::new(Broker::new());
+        broker.set_db(db.clone()).await;
+        assert!(broker.binding(&ctx).await.unwrap().allows(&Capability::Drive));
+        assert!(broker.bindings_cached(&ctx).await, "the binding is cached now");
+        let file = rig.root.path().join(&rig.name).join("authority.toml");
+        std::fs::write(&file, "version = 1\n[native]\ngrants = [\"drift\"]\n").unwrap();
+        assert!(!broker.binding(&ctx).await.unwrap().allows(&Capability::Drive));
+        assert!(!broker.binding_checked(&ctx).await.unwrap().allows(&Capability::Drive));
+        std::fs::remove_file(&file).unwrap();
+        assert!(!broker.binding(&ctx).await.unwrap().allows(&Capability::Drift));
+        // set_binding with a ceiling-carrying binding caches only stored grants.
+        let mut with_ceiling = caps(&["drift"]);
+        with_ceiling.ceiling = Some(Box::new(ContextToolBinding::new()));
+        broker.set_binding(ctx, with_ceiling).await.unwrap();
+        assert!(!broker.bindings_cached_has_ceiling(&ctx).await);
+    }
+
+    /// Falsified by write_binding persisting anything of the ceiling.
+    #[test]
+    fn writing_an_effective_binding_stores_the_stored_grants_only() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.write_file(FILE);
+        let effective = rig.effective(ctx);
+        assert!(effective.ceiling.is_some());
+        rig.db.upsert_context_binding(ctx, &effective).unwrap();
+        rig.db.authority = None;
+        let stored = rig.effective(ctx);
+        assert!(stored.ceiling.is_none());
+        assert!(stored.allows(&Capability::Drive), "stored grants survive the write-back");
+        assert!(stored.allows(&Capability::Cc));
+    }
+
+    /// Falsified by joining the name to the root unchecked.
+    #[test]
+    fn a_character_name_cannot_leave_the_rc_root() {
+        let svc = AuthorityService::with_root("/work/rc");
+        for bad in ["", ".", "..", "../x", "a/b", "a\\b"] {
+            assert!(svc.load(bad).is_err(), "{bad:?}");
+        }
+        assert!(svc.load("absent-character").unwrap().is_none());
+    }
+}

@@ -869,7 +869,7 @@ impl Broker {
         self.bindings
             .write()
             .await
-            .insert(context_id, binding.clone());
+            .insert(context_id, Self::stored_only(binding.clone()));
 
         self.emit_binding_diff(context_id, &old_pairs, &new_pairs)
             .await;
@@ -1251,10 +1251,35 @@ impl Broker {
             })
     }
 
+    #[cfg(test)]
+    pub(crate) async fn bindings_cached(&self, context_id: &ContextId) -> bool {
+        self.bindings.read().await.contains_key(context_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn bindings_cached_has_ceiling(&self, context_id: &ContextId) -> bool {
+        self.bindings.read().await.get(context_id).is_some_and(|b| b.ceiling.is_some())
+    }
+
+    /// The binding as the cache holds it: stored fields only.
+    fn stored_only(mut binding: ContextToolBinding) -> ContextToolBinding {
+        binding.ceiling = None;
+        binding
+    }
+
+    /// `binding` bounded by the character's authority as of now.
+    async fn with_current_ceiling(&self, context_id: &ContextId, binding: ContextToolBinding) -> ContextToolBinding {
+        match self.db.read().await.clone() {
+            Some(db) => db.lock().attach_ceiling(*context_id, binding),
+            None => binding,
+        }
+    }
+
     /// Read a context's binding, hydrating from DB on cache miss (`None` if unbound or no DB).
     pub async fn binding(&self, context_id: &ContextId) -> Option<ContextToolBinding> {
-        if let Some(b) = self.bindings.read().await.get(context_id).cloned() {
-            return Some(b);
+        let cached = self.bindings.read().await.get(context_id).cloned();
+        if let Some(b) = cached {
+            return Some(self.with_current_ceiling(context_id, b).await);
         }
         let db = self.db.read().await.clone()?;
         let loaded = {
@@ -1272,11 +1297,11 @@ impl Broker {
             }
         };
         if let Some(loaded) = loaded {
-            // Cache in memory for subsequent lookups.
+            // Cache the stored binding; the ceiling is re-read on every return.
             self.bindings
                 .write()
                 .await
-                .insert(*context_id, loaded.clone());
+                .insert(*context_id, Self::stored_only(loaded.clone()));
             Some(loaded)
         } else {
             None
@@ -1285,8 +1310,9 @@ impl Broker {
 
     /// Like [`Self::binding`], surfacing DB read errors instead of treating them as unbound.
     pub async fn binding_checked(&self, context_id: &ContextId) -> McpResult<ContextToolBinding> {
-        if let Some(b) = self.bindings.read().await.get(context_id).cloned() {
-            return Ok(b);
+        let cached = self.bindings.read().await.get(context_id).cloned();
+        if let Some(b) = cached {
+            return Ok(self.with_current_ceiling(context_id, b).await);
         }
         let Some(db) = self.db.read().await.clone() else {
             return Ok(ContextToolBinding::default());
@@ -1305,7 +1331,7 @@ impl Broker {
                 self.bindings
                     .write()
                     .await
-                    .insert(*context_id, loaded.clone());
+                    .insert(*context_id, Self::stored_only(loaded.clone()));
                 Ok(loaded)
             }
             None => Ok(ContextToolBinding::default()),
@@ -1398,7 +1424,7 @@ impl Broker {
         self.bindings
             .write()
             .await
-            .insert(context_id, binding.clone());
+            .insert(context_id, Self::stored_only(binding.clone()));
 
         // Build the visible-name → KernelTool map.
         let mut out: Vec<(String, KernelTool)> = Vec::new();
