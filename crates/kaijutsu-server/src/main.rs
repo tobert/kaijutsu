@@ -86,14 +86,19 @@ struct PathArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Set up a kernel so its console can answer: the root character
-    /// and its key, a backend for each provider key found, the default
-    /// model, the shipped characters (banto, coder, companion, musician,
-    /// storyteller, toolie, assistant and council with the model, judge
-    /// without one), and the console, performed by banto. Run with the
-    /// service stopped. A second run adds only what is missing and leaves an
-    /// existing character as it is.
+    /// Create the human console, bind its key and seed missing model characters.
+    /// Stop the server first. Existing model characters keep their settings.
     Bootstrap(BootstrapArgs),
+    /// With the server stopped, archive the former model console and name
+    /// the existing person and their shell console. Keeps their key and ID.
+    ConsolidateConsole {
+        /// Current human character name.
+        #[arg(long = "as")]
+        owner: String,
+        /// Full context ID of the model console to archive.
+        #[arg(long)]
+        replace: String,
+    },
     /// Create the kernel's root character and bind its public key. Run once,
     /// with the service stopped, before the first start.
     Init {
@@ -190,7 +195,7 @@ enum BlocksCommand {
 
 #[derive(Args)]
 struct BootstrapArgs {
-    /// The root character: you. Default: $USER.
+    /// The human character and its shell label. Defaults to console.
     #[arg(long = "as", value_name = "NAME")]
     as_name: Option<String>,
 
@@ -198,7 +203,7 @@ struct BootstrapArgs {
     #[arg(long, value_name = "FILE", default_value = "~/.ssh/id_ed25519.pub")]
     key: String,
 
-    /// The provider the console talks to: anthropic or deepseek. Default: each
+    /// Provider for new chat characters: anthropic or deepseek. Default: each
     /// provider whose key is in its environment variable
     /// (ANTHROPIC_API_KEY, DEEPSEEK_API_KEY) or its key file
     /// (~/.anthropic-key.txt, ~/.deepseek-key), the first one found as the
@@ -216,15 +221,10 @@ struct BootstrapArgs {
     #[arg(long, value_name = "FILE", requires = "backend")]
     api_key_file: Option<String>,
 
-    /// Set up the console without a model. Add one later from your root with
+    /// Create chat characters without a model. Add one later from your root with
     /// `kj backend set`, or ask bootstrap again with a key.
     #[arg(long, conflicts_with_all = ["backend", "model"])]
     no_model: bool,
-
-    /// The model character that performs the console, created with `--rc
-    /// banto` when it is missing.
-    #[arg(long = "console-as", value_name = "NAME", default_value = "banto")]
-    console_as: String,
 }
 
 #[derive(Args)]
@@ -290,6 +290,12 @@ async fn async_main() -> ExitCode {
             run_server(port, config_root, mount, rw_mount, mode).await
         }
         Some(Command::Bootstrap(args)) => cmd_bootstrap(args, config_root, &mount, rw_mount).await,
+        Some(Command::ConsolidateConsole { owner, replace }) => {
+            match kaijutsu_server::offline::consolidate_console(&kernel_data_dir(), &owner, &replace) {
+                Ok(id) => { println!("console/console {id}"); ExitCode::SUCCESS }
+                Err(e) => { eprintln!("consolidate-console: {e}"); ExitCode::FAILURE }
+            }
+        }
         Some(Command::Init { as_name, key }) => cmd_init(as_name, key),
         Some(Command::AddKey { pubkey_file, as_name, rebind }) => {
             cmd_add_key(pubkey_file, as_name, rebind)
@@ -827,7 +833,7 @@ fn cmd_migrate_keyring() -> ExitCode {
     }
 }
 
-/// Set up the kernel so the console can answer (`kaijutsu_server::bootstrap`).
+/// Set up the human console and model characters (`kaijutsu_server::bootstrap`).
 async fn cmd_bootstrap(
     args: BootstrapArgs,
     config_root: Option<PathBuf>,
@@ -879,10 +885,7 @@ async fn cmd_bootstrap(
 fn bootstrap_options(args: BootstrapArgs) -> Result<kaijutsu_server::bootstrap::BootstrapOptions, String> {
     use kaijutsu_server::bootstrap::{BackendChoice, BootstrapOptions, detect_backends};
 
-    let root = match args.as_name.or_else(|| std::env::var("USER").ok().filter(|u| !u.is_empty())) {
-        Some(name) => name,
-        None => return Err("$USER is unset; name the root character with --as <name>".to_string()),
-    };
+    let root = args.as_name.unwrap_or_else(|| "console".to_string());
     let key_path: PathBuf = shellexpand::tilde(&args.key).as_ref().into();
     let key_data = std::fs::read_to_string(&key_path)
         .map_err(|e| format!("read {}: {e}; name your public key with --key <file>", key_path.display()))?;
@@ -925,7 +928,6 @@ fn bootstrap_options(args: BootstrapArgs) -> Result<kaijutsu_server::bootstrap::
         root_key,
         key_comment: extract_comment(key_data.trim()),
         backends,
-        console_performer: args.console_as,
     })
 }
 

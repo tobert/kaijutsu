@@ -378,3 +378,38 @@ fn a_destroy_verb_without_confirm_exits_2() {
     );
     assert!(stderr(&archive).contains("--confirm"), "{}", stderr(&archive));
 }
+
+#[test]
+fn consolidate_console_uses_the_server_lock_and_preserves_the_login() {
+    let home = Home::new();
+    home.bootstrap("amy");
+    for command in [
+        vec!["character", "create", "banto", "--rc", "banto"],
+        vec!["context", "create", "banto", "--name", "console"],
+        vec!["character", "set", "amy", "--console", "console"],
+    ] {
+        let out = home.run(&[&["kj", "--"][..], &command].concat());
+        assert!(out.status.success(), "{command:?}: {}", stderr(&out));
+    }
+    let sheet = |name| kaijutsu_kernel::KernelDb::open_read_only(home.kernel_db_path()).unwrap()
+        .get_character_by_name(name).unwrap().unwrap();
+    let before = sheet("amy");
+    let previous = before.console_ctx.unwrap().to_hex();
+    let cmd = ["consolidate-console", "--as", "amy", "--replace", &previous];
+    {
+        let _lock = KernelLock::acquire(&home.kernel_dir()).unwrap();
+        let blocked = home.run(&cmd);
+        assert!(!blocked.status.success() && stderr(&blocked).contains("held"), "{}", stderr(&blocked));
+    }
+    let folded = home.run(&cmd);
+    assert!(folded.status.success(), "{}", stderr(&folded));
+    let after = sheet("console");
+    assert_eq!(before.principal_id, after.principal_id);
+    assert_eq!(before.root_ctx, after.root_ctx);
+    assert_eq!(before.mcp_hub_ctx, after.mcp_hub_ctx);
+    assert_eq!(after.console_ctx, None);
+    let again = home.run(&["init", "--as", "console", "--key", home.path().join("laptop.pub").to_str().unwrap()]);
+    assert!(again.status.success(), "{}", stderr(&again));
+    let info = home.run(&["kj", "--", "context", "info", "console"]);
+    assert!(info.status.success(), "{}", stderr(&info));
+}

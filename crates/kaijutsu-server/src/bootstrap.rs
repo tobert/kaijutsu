@@ -1,5 +1,4 @@
-//! `kaijutsu-server bootstrap`: set up a kernel so its console can
-//! answer, with the shipped characters (`docs/server-cli.md`, "bootstrap").
+//! Bootstrap a human shell and the shipped characters offline.
 //!
 //! The root character and its key are written directly, as `init` writes
 //! them. Everything else is a `kj` verb, dispatched as that root on a kernel
@@ -8,7 +7,7 @@
 //! changes nothing, and a kernel set up by hand is completed rather than
 //! overwritten.
 
-use kaijutsu_kernel::kernel_db::{KernelDb, KernelDbError, KernelDbResult};
+use kaijutsu_kernel::kernel_db::KernelDb;
 use kaijutsu_kernel::{KjCaller, KjResult};
 use russh::keys::ssh_key::PublicKey;
 
@@ -17,10 +16,6 @@ use crate::offline::{KernelLock, OFFLINE_HOLD_REFUSAL, resolve_caller, resolve_d
 use crate::rpc::SharedKernel;
 use crate::ssh::SshServerConfig;
 
-/// The label of the model console.
-const CONSOLE_LABEL: &str = "console";
-/// The rc directory the console's performer runs.
-const CONSOLE_RC_DIR: &str = "banto";
 /// The response budget bootstrap gives each model it sets.
 const DEFAULT_MAX_TOKENS: u64 = 16384;
 
@@ -175,10 +170,8 @@ pub struct BootstrapOptions {
     pub root_key: PublicKey,
     pub key_comment: Option<String>,
     /// The backends to register. The first becomes the kernel default when
-    /// the kernel has none. Empty leaves the console waiting for a model.
+    /// the kernel has none. Empty creates chat characters without models.
     pub backends: Vec<BackendChoice>,
-    /// The model character that plays the console.
-    pub console_performer: String,
 }
 
 /// What a bootstrap did.
@@ -194,14 +187,6 @@ pub struct BootstrapReport {
 /// Set up the kernel at `config`'s paths. The kernel must not be serving:
 /// this takes the same lock the service takes.
 pub async fn bootstrap(config: &SshServerConfig, opts: &BootstrapOptions) -> Result<BootstrapReport, String> {
-    if opts.console_performer == opts.root {
-        return Err(format!(
-            "the root character and the console's performer are both '{}'; a model turn needs a performer \
-             who is not its own reviewer, so name the performer with --console-as",
-            opts.root
-        ));
-    }
-
     let data_dir = resolve_data_dir(config.data_dir.as_deref());
     let _lock = KernelLock::acquire(&data_dir)?;
 
@@ -261,7 +246,7 @@ async fn run_plan(shared: &SharedKernel, caller: &KjCaller, opts: &BootstrapOpti
             let Some(known) = known_model(&backend.kind, &backend.model) else {
                 report.notes.push(format!(
                     "bootstrap does not know the context window of {}/{}; `kj backend model set {} {} \
-                     --context-window <tokens>` records it, and `kj context rotate console` gives the console its window",
+                     --context-window <tokens>` records it for new contexts",
                     backend.name, backend.model, backend.name, backend.model
                 ));
                 continue;
@@ -288,152 +273,10 @@ async fn run_plan(shared: &SharedKernel, caller: &KjCaller, opts: &BootstrapOpti
     let first = opts.backends.first();
     create_shipped_characters(shared, caller, opts, first, &mut report).await?;
 
-    let performer = &opts.console_performer;
-    // A new performer is created with its model. An existing one with neither
-    // a model nor a slot gets the model; one that has either is left alone.
-    match read(shared, |db| db.get_character_by_name(performer))? {
-        None => {
-            // The console's performer runs banto's rc directory.
-            let mut argv = words(&["character", "create", performer, "--rc", CONSOLE_RC_DIR]);
-            if let Some(backend) = first {
-                argv.extend(words(&[
-                    "--model", &format!("{}/{}", backend.name, backend.model), "--max-tokens",
-                    &DEFAULT_MAX_TOKENS.to_string(),
-                ]));
-            }
-            dispatch(shared, caller, argv, &mut report).await?;
-        }
-        Some(row) if row.retired_at.is_some() => {
-            return Err(format!("'{performer}' is retired; name the console's performer with --console-as"));
-        }
-        Some(row) if row.root => {
-            return Err(format!(
-                "'{performer}' is a root character and cannot play the console; name the console's performer with --console-as"
-            ));
-        }
-        Some(row) => {
-            if row.rc_dir.as_deref() != Some(CONSOLE_RC_DIR) {
-                // Every live context the performer plays but the root's console.
-                let others: Vec<String> = read(shared, |db| {
-                    let console = db.get_character_by_name(&opts.root)?.and_then(|sheet| sheet.console_ctx);
-                    Ok(db.character_live_contexts(row.principal_id)?
-                        .into_iter()
-                        .filter(|id| Some(*id) != console)
-                        .map(|id| db.context_name(id))
-                        .collect())
-                })?;
-                let current = row.rc_dir.as_deref().unwrap_or("(none)");
-                report.notes.push(if others.is_empty() {
-                    format!(
-                        "{performer} runs rc directory {current}, not {CONSOLE_RC_DIR}, so the console it plays runs that directory; \
-                         `kj character set {performer} --rc {CONSOLE_RC_DIR}` changes it, and changes the directory of every context {performer} plays"
-                    )
-                } else {
-                    format!(
-                        "{performer} runs rc directory {current}, not {CONSOLE_RC_DIR}, so the console it plays runs that directory. \
-                         It also plays {}, whose lifecycles would change with the directory, so bootstrap does not \
-                         recommend changing the directory; name another performer with --console-as",
-                        others.join(", ")
-                    )
-                });
-            }
-            let has_model = read(shared, |db| db.get_character_model(row.principal_id))?.is_some();
-            if has_model {
-                report.notes.push(format!("{performer} already has a model; `kj character model set` changes it"));
-            } else if let Some(backend) = first {
-                dispatch(
-                    shared,
-                    caller,
-                    words(&[
-                        "character", "model", "set", performer, &format!("{}/{}", backend.name, backend.model),
-                        "--max-tokens", &DEFAULT_MAX_TOKENS.to_string(),
-                    ]),
-                    &mut report,
-                )
-                .await?;
-            }
-        }
-    }
-    if first.is_none() {
-        report.notes.push(
-            "The console has no model yet. Give the kernel a key and run bootstrap again, or set one \
-             from your root: `kj backend set anthropic --kind anthropic --api-key-file \
-             ~/.anthropic-key.txt`, then give the character a model with `kj character model set`"
-                .to_string(),
-        );
-    }
-
-    let played_id = read(shared, |db| db.get_character_by_name(performer))?
-        .ok_or_else(|| format!("no '{performer}' character row"))?
-        .principal_id;
-    // The console is the live context the root's sheet points at. With no
-    // pointer, a live context labeled `console` that the performer plays
-    // under the root's root console is adopted; one that is not is left
-    // alone and named.
-    let (root_console, pointed) = read(shared, |db| {
-        let sheet = db.get_character_by_name(&opts.root)?;
-        let pointed = match sheet.as_ref().and_then(|sheet| sheet.console_ctx) {
-            Some(id) => db.get_context(id)?.filter(|row| !row.is_archived()),
-            None => None,
-        };
-        Ok((sheet.and_then(|sheet| sheet.root_ctx), pointed))
-    })?;
-    let root_console = root_console.ok_or_else(|| format!("'{}' has no root context for the console to answer to", opts.root))?;
-    let console = match pointed {
-        Some(row) => Some(row),
-        None => match read(shared, |db| db.find_context_by_label(CONSOLE_LABEL))? {
-            None => {
-                let argv = words(&[
-                    "context", "create", performer, "--name", CONSOLE_LABEL,
-                    "--parent", &root_console.to_string(), "--senpai", &root_console.to_string(),
-                ]);
-                dispatch(shared, caller, argv, &mut report).await?;
-                dispatch(shared, caller, words(&["character", "set", &opts.root, "--console", CONSOLE_LABEL]), &mut report).await?;
-                None
-            }
-            Some(row) if row.performer == Some(played_id) && row.senpai_ctx == Some(root_console) => {
-                dispatch(shared, caller, words(&["character", "set", &opts.root, "--console", CONSOLE_LABEL]), &mut report).await?;
-                Some(row)
-            }
-            Some(row) => {
-                let performed = match row.performer {
-                    Some(other) => format!("performed by {}", read(shared, |db| Ok(db.name_for(other)))?),
-                    None => "with no performer".to_string(),
-                };
-                report.notes.push(format!(
-                    "{} holds the label {CONSOLE_LABEL} ({performed}) and is not {}'s console; archive or rename it \
-                     and run bootstrap again to create the console",
-                    row.context_id.short(), opts.root
-                ));
-                return Ok(report);
-            }
-        },
-    };
-    match console {
-        // Just created, with the performer's model as it is now.
-        None => {}
-        Some(row) if row.performer != Some(played_id) => report.notes.push(format!(
-            "The console is not played by {performer}; rotation keeps its character, so archive the console and run \
-             bootstrap again to create it as {performer}"
-        )),
-        // A context copies its character's model when it is made, so a
-        // console whose own model does not resolve takes its performer's on
-        // rotation, once the performer has a chat model.
-        Some(row) if read(shared, |db| Ok(performer_model_usable(db, played_id)? && !console_model_resolves(db, row.context_id)?))? => {
-            let label = row.label.clone().unwrap_or_else(|| row.context_id.to_string());
-            let argv = words(&["context", "rotate", &label]);
-            let line = format!("kj {}", argv.join(" "));
-            match shared.kj_dispatcher.dispatch(&argv, caller).await {
-                KjResult::Ok { .. } | KjResult::Switch(..) => report.ran.push(line),
-                KjResult::Err(message) | KjResult::Latch { message, .. } => report.notes.push(format!(
-                    "The console has no model it can run, and the rotation that gives it {performer}'s refused: \
-                     {message}. Resolve that, then run `{line}`"
-                )),
-            }
-        }
-        Some(_) => report.notes.push("The console is already set up".to_string()),
-    }
-
+    report.notes.push(format!(
+        "{} runs as a human shell. Use `kj context create astra --name astra` for a separate model context.",
+        opts.root
+    ));
     Ok(report)
 }
 
@@ -441,8 +284,6 @@ async fn run_plan(shared: &SharedKernel, caller: &KjCaller, opts: &BootstrapOpti
 /// name>`: a chat character with bootstrap's first model, the judge with
 /// none. An existing character is left alone and named in one note. With no
 /// model, a note names the verb that gives each created chat character one.
-/// The console's performer, when it is a shipped character, is created here
-/// and given its model by the console step if it has none.
 async fn create_shipped_characters(
     shared: &SharedKernel,
     caller: &KjCaller,
@@ -484,28 +325,6 @@ async fn create_shipped_characters(
         report.notes.push(format!("These characters have no model yet: {}", verbs.join(", ")));
     }
     Ok(())
-}
-
-/// Whether `performer` has a model a console can run: one with
-/// `max_tokens`, or one on a backend that is no council server, where the
-/// write path requires it.
-fn performer_model_usable(db: &KernelDb, performer: kaijutsu_types::PrincipalId) -> KernelDbResult<bool> {
-    match db.get_character_model(performer)? {
-        Some(model) => Ok(model.max_tokens.is_some() || !db.backend_is_council_server(model.backend_id)?),
-        None => Ok(false),
-    }
-}
-
-/// Whether the console's own `model` slot resolves to a chat model. A slot
-/// on a council server, a chat slot with no `max_tokens`, and no slot at all
-/// do not.
-fn console_model_resolves(db: &KernelDb, console: kaijutsu_types::ContextId) -> KernelDbResult<bool> {
-    match kaijutsu_kernel::context_model(db, console) {
-        Ok(kaijutsu_kernel::ContextModelLookup::Model(_)) => Ok(true),
-        Ok(kaijutsu_kernel::ContextModelLookup::None(_)) => Ok(false),
-        Err(KernelDbError::Validation(_)) => Ok(false),
-        Err(e) => Err(e),
-    }
 }
 
 fn read<T>(

@@ -175,7 +175,7 @@ pub fn seed_mock_backend_with_model(data_dir: &std::path::Path, model: &str) {
 
 /// Set up `config`'s kernel the way `kaijutsu-server bootstrap` does, with the
 /// mock backend's `model` as its default: the backend, the defaults, the console,
-/// and its performer, all through `kj` as the ephemeral root character. Call
+/// all through `kj` as the ephemeral root character. Call
 /// it before the server boots; it holds the kernel lock while it runs.
 #[allow(dead_code)] // Shared helper: not every test binary that compiles `common` uses it.
 pub async fn bootstrap_mock(config: &SshServerConfig, model: &str) {
@@ -193,7 +193,6 @@ pub async fn bootstrap_mock(config: &SshServerConfig, model: &str) {
         root_key: config.root_key().public_key().clone(),
         key_comment: None,
         backends: vec![kaijutsu_server::bootstrap::BackendChoice::mock(model)],
-        console_performer: "banto".to_string(),
     };
     kaijutsu_server::bootstrap::bootstrap(config, &opts).await.expect("bootstrap the test kernel");
     // A test's contexts are made by the ephemeral performer, whose slots run

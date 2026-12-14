@@ -405,7 +405,7 @@ async fn ping_refuses_console_and_self_and_respects_character_no_pings() {
 }
 
 #[tokio::test]
-async fn ping_to_non_turn_contexts_is_opaque_noop() {
+async fn ping_refuses_the_human_console_and_acknowledges_archives_without_a_wake() {
     let d = test_dispatcher().await;
     let amy_id = PrincipalId::new();
     let alice_id = PrincipalId::new();
@@ -425,21 +425,16 @@ async fn ping_to_non_turn_contexts_is_opaque_noop() {
     let caller = caller_with_context(alice).with_actor(alice_id, None);
     let mut sub = d.kernel().turn_flows().subscribe("turn.requested");
 
-    let archived_hex = archived_ctx.to_hex();
-    for (target, arg, expected_label) in [
-        (person_ctx, "amy-shell", "amy-shell"),
-        (archived_ctx, archived_hex.as_str(), "old-lane"),
-    ] {
-        let before = d.block_store().block_snapshots(target).unwrap().len();
-        let res = d.dispatch(&[s("ping"), s(arg)], &caller).await;
-        assert!(res.is_ok(), "expected opaque ack for {expected_label}: {}", res.message());
-        assert_eq!(res.message(), format!("pinged '{expected_label}'"));
-        assert_eq!(
-            d.block_store().block_snapshots(target).unwrap().len(),
-            before,
-            "no block should be written to non-turn context {expected_label}"
-        );
-    }
+    let before = d.block_store().block_snapshots(person_ctx).unwrap().len();
+    let res = d.dispatch(&[s("ping"), s("amy-shell")], &caller).await;
+    assert!(!res.is_ok() && res.message().contains("console"), "{}", res.message());
+    assert_eq!(d.block_store().block_snapshots(person_ctx).unwrap().len(), before);
+
+    let before = d.block_store().block_snapshots(archived_ctx).unwrap().len();
+    let res = d.dispatch(&[s("ping"), s(&archived_ctx.to_hex())], &caller).await;
+    assert!(res.is_ok(), "{}", res.message());
+    assert_eq!(res.message(), "pinged 'old-lane'");
+    assert_eq!(d.block_store().block_snapshots(archived_ctx).unwrap().len(), before);
 
     assert_next_requested_is(&d, &mut sub, ("noop-carol-ctx", carol), &caller, "no turn should be requested for non-turn contexts").await;
 }

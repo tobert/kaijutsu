@@ -42,10 +42,11 @@ fn bootstrap_finds_the_key_and_the_provider_in_home() {
         "ran: kj character create banto --rc banto --model deepseek/deepseek-flash --max-tokens 16384",
         "ran: kj character create kohai --rc kohai --model deepseek/deepseek-flash --max-tokens 16384",
         "ran: kj character create judge --rc judge\n",
-        "ran: kj context create banto --name console --parent ",
+        "console runs as a human shell",
     ] {
         assert!(first.contains(line), "missing {line:?} in:\n{first}");
     }
+    assert!(!first.contains("ran: kj context create"), "{first}");
     assert!(!first.contains("--type"), "a context is created without a type:\n{first}");
 
     let second = run(home.path(), &["bootstrap"]);

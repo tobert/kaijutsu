@@ -15,7 +15,7 @@ pub(crate) struct TurnIdentity {
 /// person, the console, MCP sessions, the judge"), so it is refused before
 /// the person, often their own reviewer, meets the self-review refusal.
 pub(crate) fn person_refusal(person: &str) -> String {
-    format!("{person} is a person, and a context a person performs runs no model turns; its draft runs as shell. Talk to a model in the console.")
+    format!("{person} is a person, and a context a person performs runs no model turns; the console runs shell commands. Use a separate model context.")
 }
 
 /// Refuse, with [`person_refusal`], a model turn in a context a person

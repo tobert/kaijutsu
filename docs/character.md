@@ -7,10 +7,10 @@ Design and current behavior. Built: the sheet, the keyring, attribution, the han
 | Part | Contract |
 |---|---|
 | Identity and sheet | `PrincipalId`, kernel-owned name, creation/retirement timestamps, optional `handoff_ctx`, a `root` flag, `root_ctx`, `rc_dir` (directory under `/config/rc/`), `accepts_pings` (default `true`), and root pointers `console_ctx` and `mcp_hub_ctx`. `kj character create [--root] [--rc <dir>]|list|show|set --root|--no-root|--rc <dir>|--console <ctx>|--no-console|--pings|--no-pings|retire`. |
-| Bootstrap | `kaijutsu-server bootstrap` runs `init`, creates missing shipped characters, and binds console models. `kaijutsu-server init --as <name> --key <pubkey-file>` creates the first root character. |
+| Bootstrap | `kaijutsu-server bootstrap` runs `init`, creates missing shipped characters and starts with a human shell. Models belong to the separate chat characters. `kaijutsu-server init --as <name> --key <pubkey-file>` creates the first root character. |
 | Root context | Each live root character has one `root_ctx`: labeled with the character's name, played by it, with no parent and no senpai (root console). |
 | Person | A person is a root character. Contexts performed by a person run no model turns, draft as shell, and skip self-review checks. |
-| Console | Context `console_ctx` names on a person's sheet. Performed by a non-root character, answering to the person's root console. |
+| Legacy model console | Older installations may have a separate `console_ctx` performed by a non-root character. Fresh bootstrap leaves this pointer empty. |
 | Wire facts | `ContextHandleInfo` carries `performer`, `performedByPerson`, `isRootConsole`, `isConsole`, and `isMcpSession`, computed in kernel. |
 | Credentials | `auth.db` binds fingerprints to principals; `add-key --as <character>` binds to an existing character. |
 | Context | Carries `performer`, `senpai_ctx`, `persona`, and copied `context_slots`. Created via `kj context create '<character>'`. |
@@ -24,6 +24,41 @@ Design and current behavior. Built: the sheet, the keyring, attribution, the han
 | Handoff | Ordinary context referenced by `handoff_ctx`, created on first note. |
 | Rc | Runs `/config/rc/<rc_dir>/<verb>/`. Scripts read `KJ_CHARACTER` and `KJ_RC_DIR`. |
 | Rotation | `kj context rotate [<context>]` creates a successor with the predecessor's character, senpai, slots, env, and cwd. |
+
+## One human console
+
+On a new kernel, `kaijutsu-server bootstrap` defaults to `console` for
+the human character and its context label. Use `--as <name>` to choose a
+different name. The login key maps to the principal independently of the
+Unix username. The console runs shell commands even when no backend is
+configured. Start daily model work in its own context. Rotate the shell
+with `kj context rotate console`.
+
+### Retire a legacy model console
+
+This is an explicit offline operation. Finish and verify the binary
+upgrade first. The [deployment verifier](../contrib/deploy-check.md)
+expects the same console ID across a restart. A consolidation changes
+which context owns that label.
+
+1. Inspect the person's sheet, both context IDs, their children and
+   name-based configuration such as `[character.<name>]` gate rules.
+   Resolve references to the former name, including external scripts.
+   Keep the old context IDs for historical lookups.
+2. Settle all asks and active work. Hold admissions, stop the server,
+   and save a verified copy of the databases, sidecars and local rc.
+   Rehearse the following operation on the copy first.
+3. Run `kaijutsu-server consolidate-console --as '<person>' --replace '<full-model-console-id>'`.
+   The kernel verifies the pair under its service lock. The transaction
+   archives the model seat, moves its live direct reports to the human
+   shell, and renames the human character and shell to `console`.
+   The principal, credentials, human context ID and MCP hub ID remain.
+   Existing messages retain their authors. A conflicting name or label
+   stops the move. Only one person can own the literal name `console`.
+4. Restart under the hold. Verify SSH login, the human principal and
+   console ID, the archived log by full ID, reviewer routing and the MCP
+   hub before releasing the hold. If validation fails, stop and restore
+   the verified copy before admitting new work.
 
 ## The type melts into the character
 

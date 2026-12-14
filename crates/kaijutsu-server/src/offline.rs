@@ -19,6 +19,18 @@ pub fn resolve_data_dir(data_dir: Option<&Path>) -> PathBuf {
         .unwrap_or_else(crate::rpc::kernel_data_dir)
 }
 
+/// Consolidate only the selected pair, under the same lock as the server.
+pub fn consolidate_console(data_dir: &Path, owner: &str, replace: &str) -> Result<kaijutsu_types::ContextId, String> {
+    let previous = kaijutsu_types::ContextId::parse(replace).map_err(|e| format!("need the full model console id: {e}"))?;
+    let path = data_dir.join("kernel.db");
+    if !path.is_file() {
+        return Err(format!("no database at {}", path.display()));
+    }
+    let _lock = KernelLock::acquire(data_dir)?;
+    let db = kaijutsu_kernel::KernelDb::open(path).map_err(|e| e.to_string())?;
+    db.consolidate_console(owner, previous).map_err(|e| e.to_string())
+}
+
 /// Exclusive advisory `flock` on `<data_dir>/kernel.lock`, held until drop so
 /// the server and `kj` cannot open `kernel.db` concurrently.
 pub struct KernelLock {

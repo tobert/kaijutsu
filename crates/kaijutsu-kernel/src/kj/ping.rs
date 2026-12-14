@@ -94,7 +94,7 @@ impl KjDispatcher {
                 .clone()
                 .filter(|l| !l.is_empty())
                 .unwrap_or_else(|| target.short());
-            match db.is_console(target) {
+            match db.is_root_console(target).and_then(|root| if root { Ok(true) } else { db.is_console(target) }) {
                 Ok(true) => {
                     return KjResult::Err(format!(
                         "kj ping: '{name}' is a console and does not accept pings"

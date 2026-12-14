@@ -169,8 +169,8 @@ collision appears in real prose, not in advance.
 | performer | noun | The character that plays a context (`contexts.performer`), fixed when the context is created (`docs/character.md`). Not "context character", "character instance", or "seat". |
 | senpai | noun | The context another context answers to (`contexts.senpai_ctx`), or the character playing it. A context's senpai may be played by a model (such as `senpai` or `banto`) or by a person (at a root console); prompts and tools such as `done` adapt to which one holds the edge. |
 | kohai | noun | A context answering to a `senpai` context, or the character performing bounded work under it. |
-| root console | noun | A person's own root context (`characters.root_ctx`): it has no senpai and runs no model turns. Not "the console". |
-| console | noun | The model context a person talks to (`characters.console_ctx`, labeled `console` at bootstrap), performed by a non-root character and answering to the person's root console. |
+| console, root console | noun | The human shell (`characters.root_ctx`). It has no senpai and runs no model turns. Fresh bootstrap uses `console` for both character and label. |
+| legacy model console | noun | The separate context selected by `characters.console_ctx` on older installations, played by a non-root character. |
 | capability | noun | An ergonomic grant in a loadout that narrows focus and removes footguns, not a security boundary (`docs/instrument-design.md`). |
 | loadout | noun | The set of capabilities and tools bound to a context (`ContextToolBinding`). |
 | loaded | adjective | A bound tool whose definition the provider receives (`docs/tools.md`). Not the loadout, which is everything bound. |

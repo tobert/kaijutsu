@@ -1,7 +1,7 @@
 # person: every context a root character performs, its root console and the
 # contexts it opens with Ctrl-Z alike. A person runs no model and composes no
-# stance; the console is banto's context under the root console
-# (assets/defaults/rc/banto). A person refuses drives.
+# stance. The human console owns administration.
+# A person refuses drives.
 set -e
 kj binding allow "builtin.block"
 kj binding allow "builtin.file:read"
