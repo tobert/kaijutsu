@@ -3,12 +3,13 @@
 This is the working plan. Check off a step when its evidence is recorded here.
 Part 1 runs in Codex. Amy and Astra will pick up Part 2 inside Kaijutsu.
 Research baseline on 2026-12-13 was [Codex ef5c0178b7](https://github.com/openai/codex/tree/ef5c0178b7/codex-rs).
-The installed server is `7bd995d7`. The staged server, CLI, TUI and MCP are
-from `f23c790b`. Include both clients with `--client kaijutsu-tui` and
-`--client kaijutsu-mcp` during preparation. A temporary reseed reproduced
-eight shipped files including the banto tick, stance and bindings. All four
-binaries printed help. The deployment manifest is prepared. Review the
-17 local rc differences before the first hold.
+On 2026-12-14 Zorak upgraded from `7bd995d7` to `f23c790b` for the server,
+CLI, TUI and MCP. The external verifier checked the first restart before
+console consolidation. Cold startup exceeded the CLI's 15-second timeout.
+Check readiness over SSH before diagnosing a failed restart. A second
+stopped backup preceded consolidation. We refreshed 16 historical rc
+defaults and the guardian prompt, preserved the protected Storyteller
+rotation prompt and left local gate rules intact.
 
 ## Part 1 — Bring Astra home from Codex
 
@@ -25,8 +26,7 @@ console/console · Amy operates and reviews
     └── kohai · direct assignment
 ```
 
-Keep Astra subject to guardian review. Leave the existing two seats in
-place until the migration and recovery checks below pass.
+Keep Astra subject to guardian review. The human console owns recovery.
 
 ### 1. Establish an ordinary turn
 
@@ -135,16 +135,16 @@ all three base URLs. Keep the ChatGPT plan login on its own backend.
   priorities and human decisions. Compare plan contention and review
   quality with DeepSeek Pro before enabling concurrent project leads.
   Amy rotated the existing senpai. Both live model and distill slots
-  showed low effort on Astra 6.3. Luna remained active. It still answers
-  to the human. For each initiative, put one senpai under Astra and give
-  it kohai. Send decisions, evidence, unresolved risks and references up
+  showed low effort on Astra 6.3. Luna remained active. The lead now
+  answers to Astra. For each initiative, give the lead kohai.
+  Send decisions, evidence, unresolved risks and references up
   the chain. Keep detailed working transcripts with the team doing the
   work. Try DeepSeek V4 as kohai first, then compare Terra and Sol.
 - [ ] Try an economical banto model independently of Astra. Candidates are
   local Inkling 2 Mini, DeepSeek Flash and GPT Terra. Measure tool reliability,
-  correct handling of asks, idle cost and false wakes. The old installed
-  banto has broad operator, config, system and execution grants. Verify a
-  fresh loadout and the local gate before leaving a small model unattended.
+  correct handling of asks, idle cost and false wakes. The rotated banto
+  has drift, drive and senpai authority with no binding administration.
+  Review the local gate before leaving a small model unattended.
   The shipped banto retains scoped coordination, observation and a gated
   shell. Check indirect writes and delegation separately.
   First choice for banto is direct DeepSeek Flash, high effort and a 16384
@@ -247,8 +247,11 @@ file with Amy before beginning Part 2.
   character. Self-drives kept their plain model prompts.
 - Fable 5.2 compared the original stance and proposal. Carbon reviewed
   the assembled role instructions. DeepSeek checked the source attribution
-  and trust rules. After reseeding, verify the effective instructions on
-  fresh or rotated contexts. Review the local guardian policy separately.
+  and trust rules. After reseeding, all three roles rotated with full
+  conversation migration. We inspected their effective prompts. The TUI
+  attached to Astra and MCP reconnected. On the first supervised drive
+  Luna scored the request at 0.86 against 0.90 and stopped it without
+  opening an ask. The local gate lacked the shipped Astra drive rule.
 - A disposable bootstrap and rotation preceded local deployment. The external
   client found no active turns or asks, quiesced the kernel and verified the
   same hold through SSH after the service restart. Both stopped database
@@ -294,6 +297,10 @@ Run consolidation separately after the deployment verifier has finished.
 - [x] Inject a SQLite failure at the final rename. Verify rollback of all
   labels, archive flags and parent links. Restore the original backup to
   a separate directory and repeat the identity and integrity checks.
+- [x] Consolidate the live console. The original key reconnected as
+  `console` and released the same maintenance hold. The old model seat
+  is archived. The principal, human shell and MCP hub kept their IDs.
+  SQLite passed its quick check with 1,343 contexts and 22,962 approvals.
 - [ ] Resolve pending requests with Amy and keep recovery outside the kernel.
   Preserve history through genesis. Review inactive MCP sessions and backup
   retention separately. Rotate the SSH key after verifying the existing login.
@@ -335,11 +342,13 @@ verified slice and links to the checks.
 
 ### 6. Compose and test guardian policies
 
-- [ ] Give Bantō (番頭（ばんとう）, character `banto`) a dedicated working
+- [x] Give Bantō (番頭（ばんとう）, character `banto`) a dedicated working
   directory. Keep its short `AGENTS.md` under human review. The guardian
   reads the nearest one from the persisted working directory and treats it
-  as trusted. Verify the directory after rotation and the actual evidence
-  after a supervised check. Keep personal paths in the local handoff.
+  as trusted. After rotation, a console-driven DeepSeek Flash clock check
+  succeeded and Astra received the report by drift. Luna's saved evidence
+  included the workspace rules. Bantō's own rendered prompt omitted them.
+  Keep personal paths in the local handoff.
   The earlier time probe had no house rules. Its evidence showed the
   character, builtin, arguments and transcript, including an earlier task,
   but omitted the watch duties and effective bindings. Compare with a
