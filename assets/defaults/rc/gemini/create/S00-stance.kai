@@ -1,0 +1,7 @@
+# Native contexts author Gemini's stance; bridged client sessions carry their
+# own host system prompt and skip native instruction blocks.
+set -e
+if test "${KJ_PLACEMENT:-native}" = "session"; then
+  exit 0
+fi
+kj block create --role system --kind text --content-type text/markdown < "$(dirname "$0")/$(basename "$0" .kai).md"
