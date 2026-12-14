@@ -342,6 +342,32 @@ verified slice and links to the checks.
 
 ### 6. Compose and test guardian policies
 
+#### Zorak review on 2026-12-14
+
+Use [Set up Luna as a guardian](luna.md) for the commands. The live
+guardian uses the shipped base policy with no Luna profile. The key
+comes from a server-local file. The console remains exempt.
+
+| Setting | Shipped | Zorak |
+|---|---|---|
+| Model judge mode | Bumper | Gatekeeper for all judges |
+| Decisions allow threshold and deadline | 0.90 and 30 seconds | Same |
+| Astra | Static rules include drive, drift, rotation and board management | No Astra section. Uncovered actions reach Luna |
+| Senpai and Bantō | Both allow drive, rotation and drift | Both allow drive and retain older price rules. Bantō also retains create and fork rules |
+
+These are static rules. They grant no missing capability. Review the old
+price, create and fork entries before enabling watches. The live gate also
+warns about an unused `rc.coder` section. Preserve local policy when updating
+rc files. Replacing the whole gate would change which actions Luna sees.
+
+Four actions in Astra chose allow at 0.86, 0.71, 0.86 and 0.89. Bumper
+mode stopped each without an ask. Amy selected gatekeeper to route those
+cases to the reviewer. We verified the active mode and unchanged threshold.
+The first two recorded Luna decisions after the switch both reached the
+ledger and were approved. One chose allow at 0.82 and one chose ask.
+
+#### Remaining checks and evidence
+
 - [x] Give Bantō (番頭（ばんとう）, character `banto`) a dedicated working
   directory. Keep its short `AGENTS.md` under human review. The guardian
   reads the nearest one from the persisted working directory and treats it

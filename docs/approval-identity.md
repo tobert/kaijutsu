@@ -53,6 +53,9 @@ When enabled in `gate.toml`, the gate consults the council for statements left U
 
 ### Guardian characters and model judges
 
+For a working Decisions setup, follow [Set up Luna as a guardian](luna.md).
+Use `kj gate --help` for the shorter binding examples.
+
 A **guardian** is a non-root character whose model (`character_models`) names the backend that judges escalated shell submissions:
 
 ```sh
