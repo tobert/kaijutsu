@@ -45,7 +45,7 @@ Only Documented claims appear here. Each item names the official page that state
 - D-8. On macOS and Linux, the socket is restricted to the operating-system user. On native Windows, each connection must authenticate.
 - D-9. If the preferred directory is not acceptable, Claude Code uses `/tmp/cc-socks-<uid>`. If no directory is acceptable, the session runs with no inbox. `/status` then shows `unavailable` with a reason.
 - D-10. A per-session token is exported as `CLAUDE_CODE_MESSAGING_TOKEN`. A script may open a connection and send `{"type":"auth","token":"<token>"}` as the first line.
-- D-11. The auth line is optional on macOS and Linux (including WSL 2). On native Windows it is required. A connection whose first line is not a valid auth line is closed, and nothing from it is delivered.
+- D-11. The auth line is optional on macOS and Linux (including WSL 2). On native Windows it is required: a connection whose first line is not a valid auth line is closed, and nothing from it is delivered. The docs do not say what happens on macOS or Linux when a connection presents an auth line with an invalid token (U-6).
 - D-12. Claude Code closes a connection that has not sent a complete line within 30 seconds.
 - D-13. The receiving Claude gets the message with the sender's name and a reply address, except for a one-way cross-machine message, which has none (cross-session-messaging, "What a message looks like"). The docs name no wire field for either.
 
