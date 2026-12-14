@@ -654,9 +654,12 @@ impl HookListener {
             _ => {}
         }
 
-        // Fold any failure into the reply's `context`, beside real drift: the
-        // caller already logged it at error level.
-        let response = self.maybe_inject_drift().await;
+        // A hook whose reply the host drops still mirrors the event. Leave both
+        // local and staged drift for an eligible hook. A source no adapter
+        // names takes drift on every event, as before adapters existed.
+        let carries = crate::hook_adapter::HookSource::from_event_source(&event.source)
+            .is_none_or(|source| source.carries_context(&event.event));
+        let response = if carries { self.maybe_inject_drift().await } else { HookResponse::allow() };
         match author_error {
             Some(err) => {
                 let note = format!("[kaijutsu-mcp mirror error] {err}");
@@ -2041,6 +2044,147 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn antigravity_keeps_drift_until_the_next_eligible_hook() {
+        use crate::hook_adapter::HookSource;
+        let source = HookSource::Antigravity;
+        let (listener, store, ctx) = local_listener_with_context();
+        listener.subscriptions.push_local_drift(ctx, crate::subscriptions::DriftRecord {
+            id: 1,
+            source_ctx: ContextId::new().to_hex(),
+            target_ctx: ctx.to_hex(),
+            content: "check the score".into(),
+            source_model: "test-model".into(),
+            drift_kind: "push".into(),
+            created_at: 100,
+        });
+        let event = |name: &str| source.adapt(serde_json::json!({
+            "conversationId": "session-a", "hookEventName": name, "response": "finished"
+        })).unwrap();
+        for (name, normalized) in [
+            ("PreToolUse", "tool.before"),
+            ("PostToolUse", "tool.after"),
+            ("PostInvocation", "agent.stop"),
+            ("Stop", "agent.stop"),
+            ("PostToolUseFailure", "tool.error"),
+            ("SessionEnd", "session.end"),
+        ] {
+            let hook = event(name);
+            assert_eq!(hook.event, normalized);
+            let reply = listener.handle_event(hook).await;
+            assert_eq!(reply.context, None, "{name} must not consume drift");
+            assert_eq!(source.response(name, &reply), None);
+        }
+        let blocks = store.block_snapshots(ctx).unwrap();
+        assert!(blocks.iter().any(|b| b.role == Role::Model && b.content == "finished"));
+
+        let guard = listener.subscriptions.register_subscriber(vec![crate::subscriptions::SubscriptionUri::Drift(ctx)]);
+        assert_eq!(listener.handle_event(event("PreInvocation")).await.context, None);
+        drop(guard);
+
+        // First PreInvocation of a turn mirrors the user prompt and receives drift as injectSteps.
+        let first_turn = source.adapt(serde_json::json!({
+            "conversationId": "session-a",
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0,
+            "lastUserInput": "check the hook"
+        })).unwrap();
+        let reply = listener.handle_event(first_turn).await;
+        let output = source.response("PreInvocation", &reply).expect("PreInvocation receives the drift");
+        let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+        let injected = json["injectSteps"][0]["systemMessage"]["systemMessage"].as_str().unwrap();
+        assert!(injected.contains("check the score"), "unexpected injectSteps payload: {output}");
+
+        // Mid-turn follow-up PreInvocation (invocationNum > 0) does not duplicate
+        // the user prompt, and still delivers newly arrived drift.
+        listener.subscriptions.push_local_drift(ctx, crate::subscriptions::DriftRecord {
+            id: 2,
+            source_ctx: ContextId::new().to_hex(),
+            target_ctx: ctx.to_hex(),
+            content: "mid-turn update".into(),
+            source_model: "test-model".into(),
+            drift_kind: "push".into(),
+            created_at: 101,
+        });
+        let followup = source.adapt(serde_json::json!({
+            "conversationId": "session-a",
+            "hookEventName": "PreInvocation",
+            "invocationNum": 1,
+            "lastUserInput": "check the hook"
+        })).unwrap();
+        let reply2 = listener.handle_event(followup).await;
+        let output2 = source.response("PreInvocation", &reply2).expect("follow-up PreInvocation receives drift");
+        let json2: serde_json::Value = serde_json::from_str(&output2).unwrap();
+        assert!(
+            json2["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .unwrap()
+                .contains("mid-turn update")
+        );
+
+        let user_blocks: Vec<_> = store.block_snapshots(ctx).unwrap()
+            .into_iter()
+            .filter(|b| b.role == Role::User)
+            .collect();
+        assert_eq!(user_blocks.len(), 1, "follow-up PreInvocation must not duplicate the user prompt");
+        assert_eq!(user_blocks[0].content, "check the hook");
+
+        let again = listener.handle_event(event("PreInvocation")).await;
+        assert_eq!(source.response("PreInvocation", &again), None);
+    }
+
+    #[tokio::test]
+    async fn claude_and_codex_keep_drift_past_turn_end_hooks() {
+        use crate::hook_adapter::HookSource;
+        for source in [HookSource::Claude, HookSource::Codex] {
+            let (listener, _store, ctx) = local_listener_with_context();
+            listener.subscriptions.push_local_drift(ctx, crate::subscriptions::DriftRecord {
+                id: 1,
+                source_ctx: ContextId::new().to_hex(),
+                target_ctx: ctx.to_hex(),
+                content: "check the score".into(),
+                source_model: "test-model".into(),
+                drift_kind: "push".into(),
+                created_at: 100,
+            });
+            let event = |name: &str| source.adapt(serde_json::json!({
+                "session_id": "session-a", "hook_event_name": name,
+                "agent_id": "helper-1", "last_assistant_message": "finished",
+            })).unwrap();
+            // The host prints nothing for these, so a drift taken here is lost.
+            for name in ["Stop", "SubagentStop", "PreCompact", "PostCompact", "SessionEnd"] {
+                let reply = listener.handle_event(event(name)).await;
+                assert!(
+                    !reply.context.as_deref().unwrap_or_default().contains("check the score"),
+                    "{source:?} {name} must not consume drift it cannot deliver"
+                );
+                assert_eq!(source.response(name, &reply), None, "{source:?} {name}");
+            }
+            let reply = listener.handle_event(event("UserPromptSubmit")).await;
+            let output = source.response("UserPromptSubmit", &reply)
+                .expect("the next eligible hook receives the drift");
+            assert!(output.contains("check the score"), "{source:?}: {output}");
+            let again = listener.handle_event(event("UserPromptSubmit")).await;
+            assert!(!again.context.as_deref().unwrap_or_default().contains("check the score"), "{source:?}");
+        }
+
+        // A source no adapter names still takes drift on any event.
+        let (listener, _store, ctx) = local_listener_with_context();
+        listener.subscriptions.push_local_drift(ctx, crate::subscriptions::DriftRecord {
+            id: 2,
+            source_ctx: ContextId::new().to_hex(),
+            target_ctx: ctx.to_hex(),
+            content: "raw producer".into(),
+            source_model: "test-model".into(),
+            drift_kind: "push".into(),
+            created_at: 100,
+        });
+        let mut raw = empty_hook_event("agent.stop");
+        raw.source = "raw-producer".to_string();
+        let reply = listener.handle_event(raw).await;
+        assert!(reply.context.as_deref().unwrap_or_default().contains("raw producer"), "{reply:?}");
+    }
+
+    #[tokio::test]
     async fn maybe_inject_drift_suppresses_when_drift_subscriber_active() {
         let (listener, _store, ctx_id) = local_listener_with_context();
         let hub = crate::subscriptions::SubscriptionHub::new();
@@ -2072,7 +2216,8 @@ mod tests {
 
         // Dropping the subscriber restores hook fallback delivery.
         drop(guard);
-        let injected = listener.maybe_inject_drift().await;
+        // Claude can return context on tool.error, unlike Antigravity.
+        let injected = listener.handle_event(empty_hook_event("tool.error")).await;
         let ctx_text = injected
             .context
             .expect("drift should be injected once no subscriber is active");

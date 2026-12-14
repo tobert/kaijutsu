@@ -80,6 +80,17 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - A drift resource read consumes drifts (`drift_cancel` remotely,
   `drain_local_drifts` locally). Decide whether a read is idempotent; if so,
   move consumption to an explicit acknowledgment.
+- Hook drift is taken only on events the host prints context for
+  (`HookSource::carries_context`), but only local drift is tested. Add an e2e
+  beside `session_mirror_e2e.rs`'s once-only drift test: `kj drift push
+  --stage`, drive `Stop`, assert the queue still holds it, then `PostToolUse`
+  delivers it once.
+- `maybe_inject_drift` drains local drift before awaiting the staged queue;
+  a hook-budget timeout in between drops the drained lines. A failed
+  `drift_cancel` after a staged drift is copied delivers it again next hook.
+- A staged drift whose target is archived (`SessionEnd` with `/clear`) stays
+  queued until `kj drift flush` requeues it toward dead-letter. Decide whether
+  archiving a context cancels or redirects its staged drift.
 
 ## Agent session mirror: what the rewrite leaves open (2026-11-28)
 - **Unverified live.** Which session id Claude Code's `SessionEnd` carries on

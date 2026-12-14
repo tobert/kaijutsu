@@ -33,6 +33,7 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
         kaijutsu-server list-keys\n    \
         kaijutsu-server list-characters\n    \
         kaijutsu-server rc reseed                                    install anything missing\n    \
+        kaijutsu-server rc reseed --diff                             show installed vs shipped, write nothing\n    \
         kaijutsu-server kj -- character create bob --root\n    \
         kaijutsu-server kj --as amy -- context create banto\n\n\
         DATABASES:\n    \
@@ -161,15 +162,21 @@ enum RcCommand {
     /// that fails is named with its error, the rest finishes, and the exit
     /// status is a failure. A path with a
     /// <path>.keep file beside it is left as it is, present, edited, or
-    /// absent, even with --force.
+    /// absent, even with --force. --diff only reads: it prints how the
+    /// installed tree differs from the embedded defaults and changes nothing.
     Reseed {
         /// Also overwrite files that differ from their embedded default,
         /// remove retired default files, and move retired directories aside
         /// to <dir>.retired-<UTC timestamp>. Refuses, naming the characters,
         /// while one still names a retired directory as its rc dir (the check
         /// is skipped with --dir).
-        #[arg(long, short = 'f')]
+        #[arg(long, short = 'f', conflicts_with = "diff")]
         force: bool,
+        /// Print how the installed tree differs from the embedded defaults
+        /// (installed is the old side, shipped the new) and write nothing.
+        /// Cannot be combined with --force.
+        #[arg(long)]
+        diff: bool,
         /// Seed this directory instead of the /config/rc tree the path
         /// flags would otherwise resolve.
         #[arg(long, value_name = "DIR")]
@@ -310,7 +317,10 @@ async fn async_main() -> ExitCode {
                 Err(e) => { eprintln!("blocks repair-order: {e}"); ExitCode::FAILURE }
             }
         }
-        Some(Command::Rc { command: RcCommand::Reseed { force, dir } }) => {
+        Some(Command::Rc { command: RcCommand::Reseed { force, diff, dir } }) => {
+            if diff {
+                return cmd_rc_diff(dir, config_root, &mount);
+            }
             cmd_rc_reseed(force, dir, config_root, &mount)
         }
         Some(Command::Kj(args)) => cmd_kj(args, config_root, &mount, rw_mount).await,
@@ -372,6 +382,94 @@ async fn run_server(
     }
 
     ExitCode::SUCCESS
+}
+
+/// Print how the installed rc tree differs from the embedded defaults.
+/// Resolving the root only reads `mounts.toml`; nothing is created.
+fn cmd_rc_diff(dir: Option<PathBuf>, config_root: Option<PathBuf>, mount: &[String]) -> ExitCode {
+    let root = match dir {
+        Some(dir) => dir,
+        None => match into_mounts(config_root, mount) {
+            Ok(mounts) => mounts.host_dir(kaijutsu_types::paths::RC_ROOT),
+            Err(e) => {
+                eprintln!("config mounts: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    match kaijutsu_kernel::seed_scripts::diff_rc_tree(&root) {
+        Ok(r) => {
+            print!("{}", render_rc_diff(&root, &r));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("rc reseed --diff of {} failed: {e}", root.display());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn render_rc_diff(root: &std::path::Path, r: &kaijutsu_kernel::seed_scripts::RcDiffReport) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(out, "rc diff: installed {} against shipped defaults (installed is the old side)", root.display());
+    if !r.root_exists {
+        let _ = writeln!(
+            out,
+            "the rc root does not exist; all {} shipped path(s) are missing, and a plain `rc reseed` would install them",
+            r.missing.len()
+        );
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "A two-way diff does not show which side changed. Nothing is merged and nothing was written.\n"
+    );
+    let _ = writeln!(
+        out,
+        "summary: {} missing, {} absent on purpose, {} differ, {} kept differ, {} type change(s), {} retired, {} local-only, {} protected, {} unchanged",
+        r.missing.len(), r.absent_kept.len(), r.differs.len(), r.kept_differs.len(),
+        r.type_changes.len(), r.retired.len(), r.local_only.len(), r.protected.len(), r.unchanged
+    );
+    let files = |out: &mut String, title: &str, list: &[kaijutsu_kernel::seed_scripts::RcDiffFile]| {
+        if list.is_empty() {
+            return;
+        }
+        let _ = writeln!(out, "\n== {title} ({}) ==", list.len());
+        for f in list {
+            let _ = writeln!(out, "\n# {}", f.path);
+            let _ = write!(out, "{}", f.diff);
+        }
+    };
+    let names = |out: &mut String, title: &str, list: &[String]| {
+        if list.is_empty() {
+            return;
+        }
+        let _ = writeln!(out, "\n== {title} ({}) ==", list.len());
+        for p in list {
+            let _ = writeln!(out, "  {p}");
+        }
+    };
+    files(&mut out, "shipped, missing from the install", &r.missing);
+    names(&mut out, "intentionally absent (.keep beside it; informational)", &r.absent_kept);
+    files(&mut out, "differs", &r.differs);
+    files(&mut out, "kept divergence (.keep beside it; informational, kept on purpose)", &r.kept_differs);
+    if !r.type_changes.is_empty() {
+        let _ = writeln!(out, "\n== type or symlink changes ({}) ==", r.type_changes.len());
+        for t in &r.type_changes {
+            let kept = if t.kept { " [.keep present]" } else { "" };
+            let _ = writeln!(out, "  {}{kept}\n    shipped:   {}\n    installed: {}", t.path, t.shipped, t.installed);
+        }
+    }
+    names(&mut out, "retired defaults still installed (a plain reseed reports them and leaves them)", &r.retired);
+    names(&mut out, "local-only (retained; reseed never touches these)", &r.local_only);
+    names(&mut out, "character authority (status only; contents never shown)", &r.protected);
+    let _ = writeln!(
+        out,
+        "\nFor reference, `rc reseed --force` would overwrite the differing files, restore the missing ones and \
+         remove or move aside the retired ones; paths with a .keep file are skipped."
+    );
+    out
 }
 
 /// Write embedded rc scripts into the rc tree (no kernel boot required).

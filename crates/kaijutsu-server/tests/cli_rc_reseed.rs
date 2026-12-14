@@ -277,3 +277,16 @@ fn force_proceeds_when_only_a_retired_character_runs_the_directory() {
     assert!(out.status.success(), "reseed failed: {}", stderr(&out));
     assert!(!xdg.default_rc_dir().join("coder").exists(), "coder/ moved aside");
 }
+
+/// `rc reseed --diff` with no `--dir` resolves the default rc tree and, with
+/// nothing installed, creates nothing anywhere under the home it runs in.
+#[test]
+fn diff_of_the_default_tree_creates_nothing() {
+    let xdg = Xdg::new();
+    let out = xdg.run(&["rc", "reseed", "--diff"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("does not exist"), "{}", stdout(&out));
+    assert!(!stdout(&out).contains("+++ "), "a missing root prints a count, not every file: {}", stdout(&out));
+    let created: Vec<_> = std::fs::read_dir(xdg.path()).unwrap().map(|e| e.unwrap().path()).collect();
+    assert!(created.is_empty(), "--diff created {created:?}");
+}

@@ -373,11 +373,10 @@ async fn run_hook_client(args: HookArgs) -> Result<()> {
         Ok(value) => value,
         Err(_) => return Ok(()),
     };
-    let native_event = native
-        .get("hook_event_name")
-        .or_else(|| native.get("hookEventName"))
-        .and_then(|v| v.as_str())
-        .map(String::from);
+    let native_event = match args.source {
+        Some(NativeHookSource::Antigravity) => native.as_object().and_then(kaijutsu_mcp::hook_adapter::antigravity_event_name),
+        _ => native.get("hook_event_name").and_then(|v| v.as_str()),
+    }.map(String::from);
     let normalized = match args.source {
         Some(NativeHookSource::Claude) => kaijutsu_mcp::hook_adapter::HookSource::Claude.adapt(native),
         Some(NativeHookSource::Codex) => kaijutsu_mcp::hook_adapter::HookSource::Codex.adapt(native),
