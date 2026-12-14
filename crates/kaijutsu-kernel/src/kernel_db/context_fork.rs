@@ -28,9 +28,7 @@ impl KernelDb {
         let egress = self.list_context_egress(source)?;
         // A parent's context-scoped MCP grants name servers declared for the
         // parent alone; the child keeps the rest of the loadout.
-        let binding = self
-            .get_context_binding(source)?
-            .map(crate::mcp::ContextToolBinding::without_context_scoped);
+        let binding = self.forkable_binding(source)?;
 
         let ws_id = row.workspace_id.unwrap_or(default_workspace_id);
         let doc = DocumentRow {
@@ -65,6 +63,7 @@ impl KernelDb {
         if let Some(binding) = binding {
             Self::write_binding(&tx, row.context_id, &binding)?;
         }
+        Self::copy_binding_revocations_on(&tx, source, row.context_id)?;
         // Attachments travel with the fork: the child joins the SAME tracks as the
         // parent (docs/tracks.md §3 — "The context binds; the child inherits the
         // bind at fork"). The child re-binds via create/fork rc on the way up so
@@ -78,6 +77,16 @@ impl KernelDb {
         Ok(())
     }
 
+    /// The binding a child starts from: the source's, without its
+    /// context-scoped servers and, for a converted source, only the entries
+    /// that pass every check, so a child never holds more than its source.
+    fn forkable_binding(&self, source: ContextId) -> KernelDbResult<Option<crate::mcp::ContextToolBinding>> {
+        Ok(self.get_context_binding(source)?.map(|binding| {
+            let binding = if binding.ceiling.is_some() { binding.effective_stored() } else { binding };
+            binding.without_context_scoped()
+        }))
+    }
+
     /// Copy the capability binding (flags + instances + tools + facades +
     /// sticky names) from `source` to `target`. No-op if the source has no
     /// binding. The child can later attenuate (self-narrow) but inherits the
@@ -88,9 +97,10 @@ impl KernelDb {
         source: ContextId,
         target: ContextId,
     ) -> KernelDbResult<bool> {
-        match self.get_context_binding(source)? {
+        match self.forkable_binding(source)? {
             Some(binding) => {
-                self.upsert_context_binding(target, &binding.without_context_scoped())?;
+                self.upsert_context_binding(target, &binding)?;
+                self.copy_binding_revocations(source, target)?;
                 Ok(true)
             }
             None => Ok(false),

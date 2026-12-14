@@ -9,7 +9,9 @@ session; they do not grant power.
 ## The file
 
 `<config-root>/rc/<character>/authority.toml`, named for the character, never
-for its `rc_dir`. Characters that share an rc directory never share authority,
+for its `rc_dir`. A `/` in the name is a nested directory (`audio/host`); a name
+with an empty, `.` or `..` segment or a backslash maps to no file and is never
+latched. Characters that share an rc directory never share authority,
 and changing a character's `rc_dir` never changes its authority.
 
 ```toml
@@ -51,9 +53,14 @@ the audit trail.
   context, a rotation, or `kj binding refresh <ctx>` run from the console.
   Refresh rewrites the binding from the file and re-applies the context's
   stored revocations.
+- **Rc scripts.** For a converted context `kj binding allow X` from the rc
+  lifecycle succeeds when `grants` already hold X (it restores X after a
+  `kj binding reset`, but never one the context revoked) and is refused
+  otherwise, so unmodified scripts under `set -e` keep working.
 - **Optional grants.** The console turns one on for one context with `kj
   binding allow <grant> <ctx>`; only entries listed under that placement's
-  `optional` are accepted. Anything above the file is refused for every
+  `optional` are accepted. Binding-admin contexts cannot widen a converted
+  context. A person's `allow` lifts a recorded revocation of that entry. Anything above the file is refused for every
   caller, including the rc lifecycle.
 - **Fork and rotation.** The child's binding is the child's file grants
   intersected with the source context's effective binding, so a derived context

@@ -550,6 +550,16 @@ CREATE TABLE IF NOT EXISTS context_binding_authorities (
     PRIMARY KEY (context_id, authority)
 );
 
+-- What an operator took away from a converted context
+-- (`docs/character-authority.md`): `kj binding revoke` labels, re-applied by
+-- refresh, rebind and rotation and copied by fork. `SCHEMA` reaches an
+-- existing database too, so this table needs no separate migration.
+CREATE TABLE IF NOT EXISTS context_binding_revocations (
+    context_id BLOB NOT NULL REFERENCES contexts(context_id) ON DELETE CASCADE,
+    capability TEXT NOT NULL,
+    PRIMARY KEY (context_id, capability)
+);
+
 CREATE TABLE IF NOT EXISTS context_env (
     context_id BLOB NOT NULL REFERENCES contexts(context_id) ON DELETE CASCADE,
     key        TEXT NOT NULL,

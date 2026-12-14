@@ -65,7 +65,9 @@ enum BindingCommand {
         /// Target context: . (default) | .parent | <label> | <hex prefix>
         ctx: Option<String>,
     },
-    /// Grant a capability (widen the loadout). Privileged/admin only.
+    /// Grant a capability (widen the loadout). Privileged/admin only. A converted
+    /// character's context takes grants from its authority file: the rc lifecycle
+    /// may only repeat one, and a live root may switch on an optional entry.
     #[command(alias = "grant")]
     Allow {
         /// Capability: <instance> | <instance>:<tool> | facade:<name> | * |
@@ -80,6 +82,12 @@ enum BindingCommand {
     Revoke {
         /// Capability to revoke (same forms as `allow`)
         cap: String,
+        /// Target context: . (default) | .parent | <label> | <hex prefix>
+        ctx: Option<String>,
+    },
+    /// Rewrite a converted context's binding from its character's authority file
+    /// (grants, activated optional entries, minus revocations). Live root only; runs no rc.
+    Refresh {
         /// Target context: . (default) | .parent | <label> | <hex prefix>
         ctx: Option<String>,
     },
@@ -180,6 +188,7 @@ impl KjDispatcher {
             BindingCommand::Revoke { cap, ctx } => {
                 self.binding_mutate(&cap, ctx.as_deref(), caller, false).await
             }
+            BindingCommand::Refresh { ctx } => self.binding_refresh(ctx.as_deref(), caller).await,
             BindingCommand::Reset { ctx } => self.binding_reset(ctx.as_deref(), caller).await,
             BindingCommand::Profile { profile, ctx } => self.binding_profile(&profile, ctx.as_deref(), caller),
         }
@@ -332,8 +341,32 @@ impl KjDispatcher {
         // `allow` widens the loadout; `revoke` narrows it. Only the rc
         // lifecycle or a binding-admin context may widen / touch another
         // context — everyone else may only attenuate their own.
-        if let Err(e) = self.authorize_binding_write(caller, ctx_id, allow).await {
+        let converted = if allow {
+            match self.converted_widening(caller, ctx_id, &cap) {
+                Ok(gate) => gate,
+                Err(e) => return KjResult::Err(e),
+            }
+        } else {
+            None
+        };
+        if converted.is_none()
+            && let Err(e) = self.authorize_binding_write(caller, ctx_id, allow).await
+        {
             return KjResult::Err(e);
+        }
+        if let Some(gate) = &converted {
+            if gate.revoked && caller.privileged {
+                return KjResult::ok(format!(
+                    "{} stays revoked on context {}; the authority file grants it but this context gave it up",
+                    cap_label(&cap),
+                    ctx_id.short()
+                ));
+            }
+            if gate.revoked
+                && let Err(e) = self.kernel_db().lock().remove_binding_revocation(ctx_id, &cap_label(&cap))
+            {
+                return KjResult::Err(format!("kj binding: {e}"));
+            }
         }
 
         let broker = self.kernel().broker();
@@ -358,6 +391,18 @@ impl KjDispatcher {
                 ));
             }
             binding.revoke_cap(&cap);
+            // A converted context keeps what was taken from it across refresh,
+            // rebind, fork and rotation. Recorded first: a failed write
+            // below leaves the stricter state.
+            let recorded = {
+                let db = self.kernel_db().lock();
+                db.context_is_converted(ctx_id).and_then(|converted| {
+                    if converted { db.add_binding_revocation(ctx_id, &cap_label(&cap)) } else { Ok(()) }
+                })
+            };
+            if let Err(e) = recorded {
+                return KjResult::Err(format!("kj binding: could not record the revocation: {e}"));
+            }
         }
         if let Err(e) = broker.set_binding(ctx_id, binding).await {
             return KjResult::Err(format!("kj binding: {e}"));
@@ -365,6 +410,103 @@ impl KjDispatcher {
 
         let verb = if allow { "allowed" } else { "revoked" };
         KjResult::ok(format!("{verb} {} on context {}", cap_label(&cap), ctx_id.short()))
+    }
+
+    /// `kj binding refresh`: rewrite a converted context's stored binding
+    /// from its character's file (grants, activated optional entries, minus
+    /// recorded revocations). A person's act; it runs no rc script.
+    async fn binding_refresh(&self, ctx: Option<&str>, caller: &KjCaller) -> KjResult {
+        let (ctx_id, new, name, old) = {
+            let db = self.kernel_db().lock();
+            let ctx_id = match resolve_context_arg(ctx, caller, &db) {
+                Ok(id) => id,
+                Err(e) => return KjResult::Err(e),
+            };
+            if !is_live_root(&db, caller) {
+                return KjResult::Err(
+                    "kj binding refresh: only a live root character (a person at the console) may refresh a binding; \
+                     the rc lifecycle and binding-admin contexts may not"
+                        .into(),
+                );
+            }
+            let table = match db.context_authority_table(ctx_id) {
+                Ok(Some(table)) => table,
+                Ok(None) => {
+                    return KjResult::Err(format!(
+                        "kj binding refresh: context {} has no authority file to refresh from; its performer is not converted",
+                        ctx_id.short()
+                    ));
+                }
+                Err(e) => return KjResult::Err(format!("kj binding refresh: {e}")),
+            };
+            let new = match db.realized_binding(ctx_id, &table) {
+                Ok(b) => b,
+                Err(e) => return KjResult::Err(format!("kj binding refresh: {e}")),
+            };
+            let old = db.get_context_binding(ctx_id).ok().flatten().unwrap_or_default();
+            (ctx_id, new, db.context_name(ctx_id), old)
+        };
+        let labels = |b: &crate::mcp::ContextToolBinding| -> Vec<String> { b.capabilities().iter().map(cap_label).collect() };
+        let (before, after) = (labels(&old), labels(&new));
+        let added: Vec<_> = after.iter().filter(|l| !before.contains(l)).cloned().collect();
+        let removed: Vec<_> = before.iter().filter(|l| !after.contains(l)).cloned().collect();
+        if let Err(e) = self.kernel().broker().set_binding(ctx_id, new).await {
+            return KjResult::Err(format!("kj binding refresh: {e}"));
+        }
+        KjResult::ok(format!(
+            "refreshed context {name} from its authority file (no rc script ran); added: [{}], removed: [{}]",
+            added.join(", "),
+            removed.join(", ")
+        ))
+    }
+
+    /// The gate for `allow` on a converted context, or `None` when its
+    /// performer is not converted. Grants come from the authority file: the
+    /// rc lifecycle may repeat one, a live root may switch on an entry under
+    /// the ceiling, and no one may add anything above it.
+    fn converted_widening(&self, caller: &KjCaller, target: ContextId, cap: &Capability) -> Result<Option<ConvertedGate>, String> {
+        let db = self.kernel_db().lock();
+        if !db.context_is_converted(target).map_err(|e| format!("kj binding: {e}"))? {
+            return Ok(None);
+        }
+        let table = db
+            .context_authority_table(target)
+            .map_err(|e| format!("kj binding: {e}"))?
+            .ok_or_else(|| "kj binding: the context has no performer to take authority from".to_string())?;
+        let label = cap_label(cap);
+        let name = db.context_name(target);
+        let character = db
+            .get_context(target)
+            .ok()
+            .flatten()
+            .and_then(|row| row.performer)
+            .and_then(|p| db.get_character(p).ok().flatten())
+            .map(|c| c.name)
+            .unwrap_or_default();
+        let file = format!("rc/{character}/authority.toml");
+        if !table.ceiling.allows(cap) {
+            return Err(format!(
+                "kj binding: '{label}' is above what {character}'s authority file ({file}) allows context {name}; \
+                 grants come from that file for every caller"
+            ));
+        }
+        let revoked = db.binding_revocations(target).map_err(|e| format!("kj binding: {e}"))?.contains(cap);
+        if caller.privileged {
+            if table.grants.allows(cap) {
+                return Ok(Some(ConvertedGate { revoked }));
+            }
+            return Err(format!(
+                "kj binding: '{label}' is not in {character}'s grants ({file}); grants come from that file, not from rc scripts. \
+                 A person turns on an optional entry with `kj binding allow` from the console"
+            ));
+        }
+        if is_live_root(&db, caller) {
+            return Ok(Some(ConvertedGate { revoked }));
+        }
+        Err(format!(
+            "kj binding: context {name} is performed by {character}, whose grants come from {file}; \
+             only a person at the console may switch on an optional entry, and nothing widens it otherwise"
+        ))
     }
 
     async fn binding_reset(&self, ctx: Option<&str>, caller: &KjCaller) -> KjResult {
@@ -431,6 +573,17 @@ impl KjDispatcher {
     }
 }
 
+/// What the converted-context gate decided for an `allow`.
+struct ConvertedGate {
+    /// The context gave this capability up; a person turning it on lifts that.
+    revoked: bool,
+}
+
+/// A live root character (a person's hands) is acting; the rc lifecycle is not.
+fn is_live_root(db: &crate::kernel_db::KernelDb, caller: &KjCaller) -> bool {
+    !caller.privileged && db.get_character(caller.inv.actor_id).ok().flatten().is_some_and(|c| c.is_live_root())
+}
+
 pub(crate) fn cap_label(cap: &Capability) -> String {
     match cap {
         Capability::Instance(i) => i.as_str().to_string(),
@@ -470,6 +623,7 @@ impl Classify for BindingCommand {
             BindingCommand::Show { .. } | BindingCommand::Profile { .. } => Effect::Read,
             BindingCommand::Allow { .. }
             | BindingCommand::Revoke { .. }
+            | BindingCommand::Refresh { .. }
             | BindingCommand::Reset { .. } => Effect::Write,
         }
     }

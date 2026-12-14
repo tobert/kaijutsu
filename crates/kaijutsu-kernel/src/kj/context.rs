@@ -494,6 +494,18 @@ pub(crate) fn insert_new_context_rows(db: &KernelDb, row: &ContextRow, placement
         }
         CharacterPlacement::Senpai(_) => None,
     };
+    // A converted performer's grants come from its authority file, resolved
+    // before anything is written so an unplaceable character creates nothing.
+    let initial_grants = match performer {
+        Some(performer) => {
+            let kind = match placement {
+                CharacterPlacement::Session { .. } => crate::kernel_db::ContextPlacement::Client,
+                _ => crate::kernel_db::ContextPlacement::Kernel,
+            };
+            db.placement_authority_for(performer, kind)?.map(|table| table.grants)
+        }
+        None => None,
+    };
     db.insert_context_with_document(row, default_ws)?;
     match placement {
         CharacterPlacement::Senpai(senpai) => {
@@ -519,6 +531,14 @@ pub(crate) fn insert_new_context_rows(db: &KernelDb, row: &ContextRow, placement
             db.check_senpai_edge(row.context_id, Some(predecessor.principal_id), predecessor.senpai_ctx)?;
             db.write_context_character(row.context_id, predecessor.principal_id, predecessor.senpai_ctx, predecessor.persona.as_deref())?;
         }
+    }
+    if let Some(grants) = initial_grants {
+        // A successor never launders a restriction its predecessor carried.
+        if let CharacterPlacement::Rotate { predecessor } = placement {
+            db.copy_binding_revocations(predecessor, row.context_id)?;
+        }
+        let grants = db.grants_minus_revocations(row.context_id, grants)?;
+        db.write_initial_binding(row.context_id, &grants)?;
     }
     if let Some(performer) = performer
         && !db.is_person(performer)?
@@ -1397,6 +1417,17 @@ impl KjDispatcher {
             // The context does not exist yet, so routing starts at the senpai
             // it will name. A context a person performs runs no model turn,
             // so it has no model performer to review.
+            // Resolve the authority file first, outside the insert transaction,
+            // so the latch it records survives a refusal.
+            {
+                let kind = match client_session {
+                    None => crate::kernel_db::ContextPlacement::Kernel,
+                    Some(_) => crate::kernel_db::ContextPlacement::Client,
+                };
+                if let Err(e) = self.kernel_db().lock().placement_authority_for(performer, kind) {
+                    return KjResult::Err(format!("kj context create: {e}"));
+                }
+            }
             let person = match self.kernel_db().lock().is_person(performer) {
                 Ok(person) => person,
                 Err(error) => return KjResult::Err(format!("kj context create: {error}")),
@@ -1613,6 +1644,32 @@ impl KjDispatcher {
                     target_id.short()
                 ));
             }
+        }
+
+        // A converted character's grants come from its authority file, so
+        // there is nothing for the create lifecycle to assign: realize the
+        // binding from the file and run no rc script.
+        let converted = {
+            let db = self.kernel_db().lock();
+            match db.context_authority_table(target_id) {
+                Ok(Some(table)) => db.realized_binding(target_id, &table).map(Some),
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            }
+        };
+        match converted {
+            Ok(Some(binding)) => {
+                if let Err(e) = self.kernel().broker().set_binding(target_id, binding).await {
+                    return KjResult::Err(format!("kj context rebind: {e}"));
+                }
+                return KjResult::ok(format!(
+                    "rebound context {} from its character's authority file; no rc create lifecycle ran, \
+                     so no tools are loaded: `kj tool load` what it needs",
+                    target_id.short()
+                ));
+            }
+            Ok(None) => {}
+            Err(e) => return KjResult::Err(format!("kj context rebind: {e}")),
         }
 
         match self.rebind_loadout(target_id, row.forked_from, &admission, caller).await {

@@ -245,9 +245,12 @@ mod authority {
 
     impl Rig {
         fn new() -> Self {
+            Self::named(format!("p-{}", ContextId::new().short()))
+        }
+
+        fn named(name: String) -> Self {
             let mut db = KernelDb::temporary().unwrap();
             let root = tempfile::tempdir().unwrap();
-            let name = format!("p-{}", ContextId::new().short());
             let performer = seed_characters(&db, &[&name])[0];
             db.set_authority(Arc::new(AuthorityService::with_root(root.path())));
             Rig { db, root, name, performer }
@@ -405,13 +408,141 @@ mod authority {
         assert!(stored.allows(&Capability::Cc));
     }
 
-    /// Falsified by joining the name to the root unchecked.
+    /// Falsified by copying the source's raw stored grants: a fork may hold
+    /// only what its source could use, and what its own file allows.
+    #[test]
+    fn a_fork_never_exceeds_its_source_or_its_file_and_inherits_revocations() {
+        let mut rig = Rig::new();
+        let src = rig.context(false);
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"cc\"]\n");
+        rig.db.add_binding_revocation(src, "cc").unwrap();
+        let child = make_context_row(None);
+        let ws = rig.db.get_context(src).unwrap().unwrap().workspace_id.unwrap_or_else(|| setup_test_db(&rig.db));
+        rig.db.insert_forked_context(&child, ws, src, None).unwrap();
+
+        let stored = {
+            let service = rig.db.authority.take();
+            let stored = rig.effective(child.context_id);
+            rig.db.authority = service;
+            stored
+        };
+        assert!(stored.allows(&Capability::Drift));
+        assert!(!stored.allows(&Capability::Drive), "stored `drive` is above the file: not copied");
+        assert!(!stored.allows(&Capability::AllInstances), "stored `*` is above the file: not copied");
+        assert_eq!(rig.db.binding_revocations(child.context_id).unwrap(), vec![Capability::Cc], "revocations follow the fork");
+
+        rig.write_file("version = 1\n[native]\ngrants = []\n");
+        assert!(!rig.effective(child.context_id).allows(&Capability::Drift), "the child's own file still bounds it");
+    }
+
+    /// Falsified by a realization that drops the optional entries an operator
+    /// switched on, keeps ones the file no longer allows, or forgets a revocation.
+    #[test]
+    fn a_realized_binding_is_grants_plus_activated_optionals_minus_revocations() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"cc\", \"fork\"]\noptional = [\"exec\"]\n");
+        rig.db.upsert_context_binding(ctx, &caps(&["drive", "exec", "fork"])).unwrap();
+        rig.db.add_binding_revocation(ctx, "fork").unwrap();
+        let table = rig.db.context_authority_table(ctx).unwrap().unwrap();
+        let b = rig.db.realized_binding(ctx, &table).unwrap();
+        assert!(b.allows(&Capability::Drift) && b.allows(&Capability::Cc), "grants");
+        assert!(b.allows(&Capability::Exec), "an activated optional entry survives");
+        assert!(!b.allows(&Capability::Drive), "an entry outside the ceiling does not");
+        assert!(!b.allows(&Capability::Fork), "a revocation is re-applied");
+    }
+
+    /// Falsified by a converted character the kernel cannot place being let through.
+    #[test]
+    fn a_converted_character_without_a_table_or_file_is_refused_by_name() {
+        let rig = Rig::new();
+        rig.write_file("version = 1\n[client]\ngrants = [\"cc\"]\n");
+        let err = rig.db.placement_authority_for(rig.performer, ContextPlacement::Kernel).unwrap_err().to_string();
+        for needle in [rig.name.as_str(), "native", "authority.toml"] {
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
+        assert!(rig.db.placement_authority_for(rig.performer, ContextPlacement::Client).unwrap().is_some());
+        std::fs::remove_file(rig.root.path().join(&rig.name).join("authority.toml")).unwrap();
+        let err = rig.db.placement_authority_for(rig.performer, ContextPlacement::Client).unwrap_err().to_string();
+        assert!(err.contains("missing") && err.contains(&rig.name), "{err}");
+    }
+
+    /// Falsified by a revocation table without the context's cascade.
+    #[test]
+    fn revocations_die_with_their_context() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.db.add_binding_revocation(ctx, "drift").unwrap();
+        assert_eq!(rig.db.binding_revocations(ctx).unwrap(), vec![Capability::Drift]);
+        rig.db.conn.execute("DELETE FROM contexts WHERE context_id = ?1", params![blob_param(ctx.as_bytes())]).unwrap();
+        assert!(rig.db.binding_revocations(ctx).unwrap().is_empty());
+    }
+
+    /// Falsified by a name that can name a file outside the rc root, or one
+    /// that cannot map to a file being read as an error.
     #[test]
     fn a_character_name_cannot_leave_the_rc_root() {
         let svc = AuthorityService::with_root("/work/rc");
-        for bad in ["", ".", "..", "../x", "a/b", "a\\b"] {
-            assert!(svc.load(bad).is_err(), "{bad:?}");
+        for bad in ["", ".", "..", "../x", "a/../b", "a//b", "/a", "a/", "a\\b"] {
+            assert!(svc.load(bad).unwrap().is_none(), "{bad:?} maps to no file");
         }
         assert!(svc.load("absent-character").unwrap().is_none());
+        assert!(svc.load("audio/absent").unwrap().is_none());
+    }
+
+    /// Falsified by change detection on (mtime, length): an equal-length edit
+    /// with the old timestamp restored must still be seen.
+    #[test]
+    fn an_equal_length_edit_with_the_old_timestamp_is_seen() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\"]\n");
+        assert!(rig.effective(ctx).allows(&Capability::Drift));
+        let path = rig.root.path().join(&rig.name).join("authority.toml");
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, "version = 1\n[native]\ngrants = [\"drive\"]\n").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+        let b = rig.effective(ctx);
+        assert!(b.allows(&Capability::Drive) && !b.allows(&Capability::Drift));
+    }
+
+    /// Falsified by returning the file's ceiling when the latch did not persist.
+    #[test]
+    fn a_ceiling_is_not_returned_until_the_latch_is_durable() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.write_file(FILE);
+        rig.db.fail_authority_latch_for_test().unwrap();
+        let b = rig.effective(ctx);
+        assert!(!b.allows(&Capability::Drift) && !b.allows(&Capability::Drive), "denied while the latch cannot be written");
+        assert!(!rig.latched());
+    }
+
+    /// Falsified by a `/` in the name making the file unreadable, which
+    /// latched and denied a character that never opted in.
+    #[test]
+    fn a_slash_named_character_maps_to_a_nested_directory() {
+        let mut rig = Rig::named("audio/moltar".into());
+        let ctx = rig.context(false);
+        let before = rig.effective(ctx);
+        assert!(before.ceiling.is_none() && before.allows(&Capability::Drive), "no file: legacy");
+        assert!(!rig.latched(), "no file never latches");
+
+        rig.write_file(FILE);
+        assert!(rig.root.path().join("audio").join("moltar").join("authority.toml").exists());
+        let b = rig.effective(ctx);
+        assert!(b.allows(&Capability::Drift) && !b.allows(&Capability::Drive), "bounded by the nested file");
+        assert!(rig.latched());
+    }
+
+    /// Falsified by an unmappable name latching.
+    #[test]
+    fn an_unmappable_name_never_latches() {
+        let mut rig = Rig::named("..".into());
+        let ctx = rig.context(false);
+        let b = rig.effective(ctx);
+        assert!(b.ceiling.is_none() && b.allows(&Capability::Drive));
+        assert!(!rig.latched());
     }
 }

@@ -147,6 +147,133 @@ impl KernelDb {
         }
     }
 
+    /// The authority table for a new context of `performer` in `placement`:
+    /// `None` when no service is installed or the character is not converted.
+    /// A converted character the kernel cannot place is a `Validation` error
+    /// naming the character, the placement and the file.
+    pub fn placement_authority_for(
+        &self,
+        performer: PrincipalId,
+        placement: ContextPlacement,
+    ) -> KernelDbResult<Option<crate::authority::PlacementAuthority>> {
+        let Some(service) = self.authority.as_ref() else { return Ok(None) };
+        service.placement_authority(self, performer, placement).map_err(KernelDbError::Validation)
+    }
+
+    /// [`Self::placement_authority_for`] for an existing context: its performer
+    /// and stored placement. `None` for a context with no performer.
+    pub fn context_authority_table(
+        &self,
+        context_id: ContextId,
+    ) -> KernelDbResult<Option<crate::authority::PlacementAuthority>> {
+        let Some(row) = self.get_context(context_id)? else { return Ok(None) };
+        let Some(performer) = row.performer else { return Ok(None) };
+        self.placement_authority_for(performer, self.context_placement(context_id)?)
+    }
+
+    /// Whether `context_id`'s performer has an authority file or is latched.
+    pub fn context_is_converted(&self, context_id: ContextId) -> KernelDbResult<bool> {
+        let Some(service) = self.authority.as_ref() else { return Ok(false) };
+        let Some(performer) = self.get_context(context_id)?.and_then(|row| row.performer) else { return Ok(false) };
+        service.converted(self, performer).map_err(KernelDbError::Validation)
+    }
+
+    /// Lift a recorded revocation (a person turning the entry back on).
+    pub fn remove_binding_revocation(&self, context_id: ContextId, capability: &str) -> KernelDbResult<()> {
+        self.conn.execute(
+            "DELETE FROM context_binding_revocations WHERE context_id = ?1 AND capability = ?2",
+            params![blob_param(context_id.as_bytes()), capability],
+        )?;
+        Ok(())
+    }
+
+    /// Write the binding a converted context starts with, in the caller's
+    /// transaction, together with the revocations it inherits.
+    pub(crate) fn write_initial_binding(
+        &self,
+        context_id: ContextId,
+        binding: &ContextToolBinding,
+    ) -> KernelDbResult<()> {
+        Self::write_binding(&self.conn, context_id, binding)
+    }
+
+    /// Record that `capability` (a `kj binding allow` label) was revoked from a
+    /// converted context.
+    pub fn add_binding_revocation(&self, context_id: ContextId, capability: &str) -> KernelDbResult<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO context_binding_revocations (context_id, capability) VALUES (?1, ?2)",
+            params![blob_param(context_id.as_bytes()), capability],
+        )?;
+        Ok(())
+    }
+
+    /// The capabilities revoked from `context_id`, in label order. A label that
+    /// no longer parses is an error: dropping it would lift a restriction.
+    pub fn binding_revocations(&self, context_id: ContextId) -> KernelDbResult<Vec<crate::mcp::Capability>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT capability FROM context_binding_revocations WHERE context_id = ?1 ORDER BY capability",
+        )?;
+        let labels = stmt
+            .query_map(params![blob_param(context_id.as_bytes())], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        labels
+            .iter()
+            .map(|label| {
+                crate::kj::binding::parse_capability(label).map_err(|e| {
+                    KernelDbError::Validation(format!("stored revocation '{label}' on {}: {e}", context_id.short()))
+                })
+            })
+            .collect()
+    }
+
+    /// Copy `source`'s revocations to `target` within the caller's transaction.
+    pub(crate) fn copy_binding_revocations(&self, source: ContextId, target: ContextId) -> KernelDbResult<()> {
+        Self::copy_binding_revocations_on(&self.conn, source, target)
+    }
+
+    pub(super) fn copy_binding_revocations_on(conn: &Connection, source: ContextId, target: ContextId) -> KernelDbResult<()> {
+        conn.execute(
+            "INSERT OR IGNORE INTO context_binding_revocations (context_id, capability)
+             SELECT ?2, capability FROM context_binding_revocations WHERE context_id = ?1",
+            params![blob_param(source.as_bytes()), blob_param(target.as_bytes())],
+        )?;
+        Ok(())
+    }
+
+    /// `grants` with `context_id`'s revocations applied.
+    pub fn grants_minus_revocations(
+        &self,
+        context_id: ContextId,
+        mut grants: ContextToolBinding,
+    ) -> KernelDbResult<ContextToolBinding> {
+        for cap in self.binding_revocations(context_id)? {
+            grants.revoke_cap(&cap);
+        }
+        Ok(grants)
+    }
+
+    /// The stored binding of a converted context, rebuilt: the placement's
+    /// `grants`, plus stored entries within its `ceiling` (activated optional
+    /// entries), minus recorded revocations. Nothing is written.
+    pub fn realized_binding(
+        &self,
+        context_id: ContextId,
+        table: &crate::authority::PlacementAuthority,
+    ) -> KernelDbResult<ContextToolBinding> {
+        let stored = self.stored_context_binding(context_id)?.unwrap_or_default();
+        let mut out = table.grants.clone();
+        for cap in stored.capabilities() {
+            if table.ceiling.allows(&cap) {
+                out.grant(cap);
+            }
+        }
+        out.name_map = stored.name_map;
+        out = self.grants_minus_revocations(context_id, out)?;
+        let kept = out.clone();
+        out.name_map.retain(|_, (instance, tool)| kept.allows_tool(instance, tool));
+        Ok(out)
+    }
+
     fn stored_context_binding(
         &self,
         context_id: ContextId,
@@ -269,6 +396,16 @@ impl KernelDb {
             name_map,
             ceiling: None,
         }))
+    }
+
+    /// Make the authority latch write fail. Never compiled outside test builds.
+    #[cfg(test)]
+    pub(crate) fn fail_authority_latch_for_test(&self) -> KernelDbResult<()> {
+        self.conn.execute_batch(
+            "CREATE TRIGGER fail_authority_latch BEFORE UPDATE OF authority_latched ON characters \
+             BEGIN SELECT RAISE(ABORT, 'simulated latch failure'); END",
+        )?;
+        Ok(())
     }
 
     /// Test-only fault injection: drop a binding detail table out from under

@@ -1,0 +1,448 @@
+//! Character authority through the kj verbs and the creation paths
+//! (`docs/character-authority.md`): the kernel writes a converted character's
+//! grants, refuses widening, and keeps revocations across refresh, rebind,
+//! fork and rotation.
+
+use std::sync::Arc;
+
+use kaijutsu_types::{ContextId, PrincipalId};
+
+use crate::authority::AuthorityService;
+use crate::kernel_db::{ContextRow, KernelDbError};
+use crate::kj::context::{insert_new_context_rows, CharacterPlacement};
+use crate::kj::test_helpers::*;
+use crate::kj::{KjCaller, KjDispatcher, KjResult};
+use crate::mcp::{Capability, ContextToolBinding, InstanceId};
+
+pub(crate) fn s(v: &str) -> String {
+    v.to_string()
+}
+
+/// What the shipped `kohai` create scripts grant, plus `transport` (which no
+/// script grants) and `exec` as an optional entry.
+pub(crate) const FILE: &str = r#"version = 1
+
+[native]
+grants = ["facade:shell", "builtin.file", "builtin.tasks", "builtin.tool_search", "builtin.turn", "fork", "drift", "drive", "editor", "transport"]
+optional = ["exec"]
+
+[client]
+grants = ["*", "cc"]
+"#;
+
+pub(crate) struct Rig {
+    pub d: Arc<KjDispatcher>,
+    pub root: tempfile::TempDir,
+    pub performer: PrincipalId,
+}
+
+impl Rig {
+    pub async fn new(file: Option<&str>) -> Rig {
+        let d = Arc::new(test_dispatcher_rc().await);
+        d.set_self_arc();
+        d.kernel().broker().set_db(d.kernel_db().clone()).await;
+        let root = tempfile::tempdir().unwrap();
+        let performer = seed_test_performer(&d.kernel_db().lock());
+        d.kernel_db().lock().set_authority(Arc::new(AuthorityService::with_root(root.path())));
+        let rig = Rig { d, root, performer };
+        if let Some(text) = file {
+            rig.write(text);
+        }
+        rig
+    }
+
+    pub fn write(&self, text: &str) {
+        let dir = self.root.path().join(TEST_PERFORMER);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("authority.toml"), text).unwrap();
+    }
+
+    pub async fn try_create(&self, label: &str) -> KjResult {
+        let parent = register_context(&self.d, Some(&format!("{label}-parent")), None, PrincipalId::new());
+        let c = caller_with_context(parent);
+        give_character(&self.d, &c);
+        self.d.dispatch(&[s("context"), s("create"), s(TEST_PERFORMER), s("--name"), s(label)], &c).await
+    }
+
+    pub async fn create(&self, label: &str) -> ContextId {
+        let r = self.try_create(label).await;
+        assert!(r.is_ok(), "create failed: {}", r.message());
+        self.d.kernel_db().lock().resolve_context(label).unwrap()
+    }
+
+    pub async fn run(&self, argv: &[&str], caller: &KjCaller) -> KjResult {
+        let argv: Vec<String> = argv.iter().map(|a| s(a)).collect();
+        self.d.dispatch(&argv, caller).await
+    }
+
+    /// The binding as stored, with no ceiling applied.
+    pub fn stored(&self, ctx: ContextId) -> ContextToolBinding {
+        let mut b = self.d.kernel_db().lock().get_context_binding(ctx).unwrap().unwrap_or_default();
+        b.ceiling = None;
+        b
+    }
+
+    pub async fn effective(&self, ctx: ContextId) -> ContextToolBinding {
+        self.d.kernel().broker().binding(&ctx).await.unwrap_or_default()
+    }
+
+    pub fn blocks(&self, ctx: ContextId) -> usize {
+        self.d.block_store().block_snapshots(ctx).unwrap().len()
+    }
+}
+
+pub(crate) fn privileged(ctx: ContextId) -> KjCaller {
+    KjCaller { privileged: true, ..caller_with_context(ctx) }
+}
+
+/// A person's hands: the live root character `amy`.
+pub(crate) fn live_root(d: &KjDispatcher, ctx: ContextId) -> KjCaller {
+    let amy = root_character(d);
+    KjCaller::new(crate::invocation::Invocation::new(amy, Some(ctx), kaijutsu_types::SessionId::new()).with_actor(amy, Some(amy)))
+}
+
+fn new_row(label: &str) -> ContextRow {
+    ContextRow {
+        context_id: ContextId::new(),
+        label: Some(label.into()),
+        system_prompt: None,
+        context_state: kaijutsu_types::ContextState::Live,
+        created_at: kaijutsu_types::now_millis() as i64,
+        created_by: PrincipalId::system(),
+        forked_from: None,
+        fork_kind: None,
+        archived_at: None,
+        workspace_id: None,
+        preset_id: None,
+        concluded_at: None,
+        last_activity_at: None,
+        promoted_at: None,
+        demoted_at: None,
+        paused_at: None,
+        origin_host: None,
+        performer: None, senpai_ctx: None, persona: None, board_id: None,
+    }
+}
+
+// ── create ──────────────────────────────────────────────────────────────
+
+/// Falsified by leaving the grants to the rc scripts: `transport` is in the
+/// file and in no script.
+#[test]
+fn create_gives_a_converted_character_its_files_grants() {
+    crate::on_rc_thread(create_gives_a_converted_character_its_files_grants_body);
+}
+
+async fn create_gives_a_converted_character_its_files_grants_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let b = rig.stored(ctx);
+    assert!(b.allows(&Capability::Transport), "the kernel wrote the file's grants");
+    assert!(b.allows(&Capability::Fork) && b.allows(&Capability::Facade("shell".into())));
+    assert!(!b.allows(&Capability::Exec), "an optional entry is not granted");
+    assert!(!b.allows(&Capability::House) && !b.allows(&Capability::AllInstances));
+    let effective = rig.effective(ctx).await;
+    assert!(effective.allows(&Capability::Transport) && effective.allows(&Capability::Drive));
+}
+
+/// Falsified by writing the binding after the insert transaction, or in a
+/// separate one: it must exist inside the insert and vanish with a rollback.
+#[test]
+fn the_binding_lands_in_the_transaction_that_inserts_the_context() {
+    crate::on_rc_thread(the_binding_lands_in_the_transaction_that_inserts_the_context_body);
+}
+
+async fn the_binding_lands_in_the_transaction_that_inserts_the_context_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let senpai = register_rooted_context(&rig.d, Some("senpai"), PrincipalId::new());
+    let row = new_row("direct");
+    let id = row.context_id;
+    let db = rig.d.kernel_db().lock();
+    let outcome: Result<(), KernelDbError> = db.in_transaction(|db| {
+        insert_new_context_rows(db, &row, CharacterPlacement::Start { performer: rig.performer, senpai: Some(senpai) })?;
+        let inside = db.get_context_binding(id)?.expect("written with the row");
+        assert!(inside.allows(&Capability::Transport) && inside.allows(&Capability::Drive));
+        Err(KernelDbError::Validation("rolled back".into()))
+    });
+    assert!(outcome.is_err());
+    assert!(db.get_context(id).unwrap().is_none());
+    assert!(db.get_context_binding(id).unwrap().is_none(), "no binding survives a rolled-back create");
+}
+
+/// Falsified by a session placement that reads the `[native]` table.
+#[test]
+fn a_client_session_gets_the_client_table() {
+    crate::on_rc_thread(a_client_session_gets_the_client_table_body);
+}
+
+async fn a_client_session_gets_the_client_table_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let senpai = register_rooted_context(&rig.d, Some("senpai"), PrincipalId::new());
+    let row = new_row("session");
+    let id = row.context_id;
+    let db = rig.d.kernel_db().lock();
+    db.in_transaction(|db| {
+        insert_new_context_rows(db, &row, CharacterPlacement::Session { performer: rig.performer, senpai })
+    })
+    .unwrap();
+    let b = db.get_context_binding(id).unwrap().unwrap();
+    assert!(b.allows(&Capability::Cc));
+    assert!(b.allows(&Capability::Instance(InstanceId::new("builtin.file"))), "`*` from [client]");
+    assert!(!b.allows(&Capability::Transport), "[native] does not apply");
+}
+
+/// Falsified by any refusal that lets the create through, or leaves a row.
+#[test]
+fn create_refuses_what_the_kernel_cannot_place_before_writing() {
+    crate::on_rc_thread(create_refuses_what_the_kernel_cannot_place_before_writing_body);
+}
+
+async fn create_refuses_what_the_kernel_cannot_place_before_writing_body() {
+    let rig = Rig::new(Some("version = 1\n[client]\ngrants = [\"cc\"]\n")).await;
+    let r = rig.try_create("nope").await;
+    assert!(matches!(r, KjResult::Err(_)), "{r:?}");
+    for needle in [TEST_PERFORMER, "native", "authority.toml"] {
+        assert!(r.message().contains(needle), "{needle}: {}", r.message());
+    }
+    assert!(rig.d.kernel_db().lock().find_context_by_label("nope").unwrap().is_none(), "nothing written");
+
+    rig.write("version = 1\n[native\n");
+    let r = rig.try_create("broken").await;
+    assert!(matches!(r, KjResult::Err(_)), "{r:?}");
+    assert!(r.message().contains("unusable") && r.message().contains(TEST_PERFORMER), "{}", r.message());
+    assert!(rig.d.kernel_db().lock().find_context_by_label("broken").unwrap().is_none());
+
+    std::fs::remove_file(rig.root.path().join(TEST_PERFORMER).join("authority.toml")).unwrap();
+    let r = rig.try_create("gone").await;
+    assert!(matches!(r, KjResult::Err(_)), "a latched character with no file is refused: {r:?}");
+    assert!(r.message().contains("missing"), "{}", r.message());
+    assert!(rig.d.kernel_db().lock().find_context_by_label("gone").unwrap().is_none());
+}
+
+/// Falsified by converting a character that has no file.
+#[test]
+fn an_unconverted_character_creates_as_before() {
+    crate::on_rc_thread(an_unconverted_character_creates_as_before_body);
+}
+
+async fn an_unconverted_character_creates_as_before_body() {
+    let rig = Rig::new(None).await;
+    let r = rig.try_create("plain").await;
+    assert!(r.is_ok(), "{}", r.message());
+    let ctx = rig.d.kernel_db().lock().resolve_context("plain").unwrap();
+    assert!(rig.stored(ctx).allows(&Capability::Fork), "the rc scripts granted it");
+    assert!(!rig.d.kernel_db().lock().character_authority_latched(rig.performer).unwrap());
+}
+
+// ── widening ────────────────────────────────────────────────────────────
+
+/// Falsified by a lifecycle caller that can add anything, or one that
+/// breaks an unmodified `set -e` script by refusing a grant it already has.
+#[test]
+fn the_rc_lifecycle_may_repeat_a_grant_but_not_exceed_the_file() {
+    crate::on_rc_thread(the_rc_lifecycle_may_repeat_a_grant_but_not_exceed_the_file_body);
+}
+
+async fn the_rc_lifecycle_may_repeat_a_grant_but_not_exceed_the_file_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let rc = privileged(ctx);
+
+    let again = rig.run(&["binding", "allow", "fork"], &rc).await;
+    assert!(again.is_ok(), "a granted entry is a no-op, not a failure: {}", again.message());
+
+    for above in ["house", "admin", "*", "exec", "operator"] {
+        let r = rig.run(&["binding", "allow", above], &rc).await;
+        assert!(matches!(r, KjResult::Err(_)), "{above} is not in grants: {r:?}");
+        assert!(r.message().contains("rc/kohai-tester/authority.toml"), "{above}: {}", r.message());
+    }
+    let b = rig.effective(ctx).await;
+    assert!(!b.allows(&Capability::House) && !b.allows(&Capability::Exec));
+    assert!(!rig.stored(ctx).allows(&Capability::House), "nothing above the file was written");
+}
+
+/// Falsified by a re-grant that undoes an operator's revocation, or one that
+/// cannot restore a granted entry after a reset (the companion fork script).
+#[test]
+fn a_repeated_grant_does_not_undo_a_revocation() {
+    crate::on_rc_thread(a_repeated_grant_does_not_undo_a_revocation_body);
+}
+
+async fn a_repeated_grant_does_not_undo_a_revocation_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let rc = privileged(ctx);
+    assert!(rig.run(&["binding", "revoke", "drift"], &rc).await.is_ok());
+    let r = rig.run(&["binding", "allow", "drift"], &rc).await;
+    assert!(r.is_ok(), "{}", r.message());
+    assert!(!rig.stored(ctx).allows(&Capability::Drift), "the revocation stands");
+
+    assert!(rig.run(&["binding", "reset"], &rc).await.is_ok());
+    assert!(rig.run(&["binding", "allow", "fork"], &rc).await.is_ok());
+    assert!(rig.stored(ctx).allows(&Capability::Fork), "a reset context takes its granted entries back");
+}
+
+/// Falsified by a binding-admin or ordinary caller widening a converted
+/// context, or by a person turning on something above the ceiling.
+#[test]
+fn only_a_live_root_turns_on_an_optional_entry() {
+    crate::on_rc_thread(only_a_live_root_turns_on_an_optional_entry_body);
+}
+
+async fn only_a_live_root_turns_on_an_optional_entry_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let boss = register_context(&rig.d, Some("boss"), None, PrincipalId::new());
+    let mut admin = ContextToolBinding::new();
+    admin.grant(Capability::Admin);
+    admin.grant(Capability::House);
+    rig.d.kernel().broker().set_binding(boss, admin).await.unwrap();
+    let admin_caller = caller_with_context(boss);
+
+    for cap in ["exec", "house", "fork"] {
+        let r = rig.run(&["binding", "allow", cap, &ctx.to_hex()], &admin_caller).await;
+        assert!(matches!(r, KjResult::Err(_)), "a binding-admin context widened {cap}: {r:?}");
+        assert!(r.message().contains("authority"), "refused for the right reason: {}", r.message());
+    }
+    assert!(!rig.effective(ctx).await.allows(&Capability::Exec));
+
+    let root = live_root(&rig.d, ctx);
+    let r = rig.run(&["binding", "allow", "exec", &ctx.to_hex()], &root).await;
+    assert!(r.is_ok(), "{}", r.message());
+    assert!(rig.effective(ctx).await.allows(&Capability::Exec), "the optional entry is on for this context");
+    let r = rig.run(&["binding", "allow", "house", &ctx.to_hex()], &root).await;
+    assert!(matches!(r, KjResult::Err(_)), "above the ceiling, even for a person: {r:?}");
+    assert!(!rig.effective(ctx).await.allows(&Capability::House));
+}
+
+/// Falsified by recording nothing, or by recording revocations of an
+/// unconverted context.
+#[test]
+fn a_revoke_on_a_converted_context_is_recorded() {
+    crate::on_rc_thread(a_revoke_on_a_converted_context_is_recorded_body);
+}
+
+async fn a_revoke_on_a_converted_context_is_recorded_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let boss = register_context(&rig.d, Some("boss"), None, PrincipalId::new());
+    let mut admin = ContextToolBinding::new();
+    admin.grant(Capability::Admin);
+    admin.grant(Capability::House);
+    rig.d.kernel().broker().set_binding(boss, admin).await.unwrap();
+    let r = rig.run(&["binding", "revoke", "drift", &ctx.to_hex()], &caller_with_context(boss)).await;
+    assert!(r.is_ok(), "narrowing stays open: {}", r.message());
+    assert_eq!(rig.d.kernel_db().lock().binding_revocations(ctx).unwrap(), vec![Capability::Drift]);
+
+    let other = Rig::new(None).await;
+    let plain = other.create("plain").await;
+    assert!(other.run(&["binding", "revoke", "drift"], &privileged(plain)).await.is_ok());
+    assert!(other.d.kernel_db().lock().binding_revocations(plain).unwrap().is_empty());
+}
+
+// ── refresh and rebind ──────────────────────────────────────────────────
+
+/// Falsified by a refresh that runs scripts, keeps entries the file dropped,
+/// loses activated optionals, forgets a revocation, or lets a non-person run it.
+#[test]
+fn refresh_rewrites_the_binding_from_the_file() {
+    crate::on_rc_thread(refresh_rewrites_the_binding_from_the_file_body);
+}
+
+async fn refresh_rewrites_the_binding_from_the_file_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let root = live_root(&rig.d, ctx);
+    assert!(rig.run(&["binding", "allow", "exec", &ctx.to_hex()], &root).await.is_ok());
+    assert!(rig.run(&["binding", "revoke", "drift"], &privileged(ctx)).await.is_ok());
+    // The file adds `cc`, drops `editor`.
+    rig.write(&FILE.replace("\"editor\", ", "").replace("\"transport\"]", "\"transport\", \"cc\"]"));
+
+    for (who, caller) in [("privileged", privileged(ctx)), ("the context", caller_with_context(ctx))] {
+        let r = rig.run(&["binding", "refresh"], &caller).await;
+        assert!(matches!(r, KjResult::Err(_)), "{who} may not refresh: {r:?}");
+    }
+    assert!(!rig.stored(ctx).allows(&Capability::Cc), "a refused refresh changed nothing");
+
+    let blocks = rig.blocks(ctx);
+    let r = rig.run(&["binding", "refresh"], &root).await;
+    assert!(r.is_ok(), "{}", r.message());
+    let b = rig.stored(ctx);
+    assert!(b.allows(&Capability::Cc), "a new file entry arrives");
+    assert!(!b.allows(&Capability::Editor), "an entry the file dropped is gone from the store too");
+    assert!(b.allows(&Capability::Exec), "an activated optional entry survives");
+    assert!(!b.allows(&Capability::Drift), "a revocation is re-applied");
+    assert!(b.allows(&Capability::Transport) && b.allows(&Capability::Fork));
+    assert_eq!(rig.blocks(ctx), blocks, "no rc script ran");
+
+    let named = rig.run(&["binding", "refresh", &ctx.to_hex()], &root).await;
+    assert!(named.is_ok(), "{}", named.message());
+}
+
+/// Falsified by a refresh that treats an unconverted context as converted.
+#[test]
+fn refresh_refuses_an_unconverted_context() {
+    crate::on_rc_thread(refresh_refuses_an_unconverted_context_body);
+}
+
+async fn refresh_refuses_an_unconverted_context_body() {
+    let rig = Rig::new(None).await;
+    let ctx = rig.create("plain").await;
+    let r = rig.run(&["binding", "refresh"], &live_root(&rig.d, ctx)).await;
+    assert!(matches!(r, KjResult::Err(_)), "{r:?}");
+    assert!(r.message().contains("authority file"), "{}", r.message());
+}
+
+/// Falsified by a rebind that replays the create lifecycle for a converted
+/// character, or one that forgets the revocations.
+#[test]
+fn rebind_realizes_a_converted_context_from_the_file_without_scripts() {
+    crate::on_rc_thread(rebind_realizes_a_converted_context_from_the_file_without_scripts_body);
+}
+
+async fn rebind_realizes_a_converted_context_from_the_file_without_scripts_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    assert!(rig.run(&["binding", "revoke", "drift"], &privileged(ctx)).await.is_ok());
+    assert!(rig.run(&["binding", "reset"], &privileged(ctx)).await.is_ok());
+    assert!(!rig.d.has_usable_loadout(ctx).unwrap());
+    let blocks = rig.blocks(ctx);
+
+    let r = rig.run(&["context", "rebind", &ctx.to_hex()], &privileged(ctx)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    assert!(r.message().contains("authority file") && r.message().contains("no rc"), "{}", r.message());
+    let b = rig.stored(ctx);
+    assert!(b.allows(&Capability::Transport), "the file's grants, which no script grants");
+    assert!(!b.allows(&Capability::Drift), "revocations are re-applied");
+    assert_eq!(rig.blocks(ctx), blocks, "no rc script ran");
+}
+
+// ── fork ────────────────────────────────────────────────────────────────
+
+/// Falsified by a fork child that holds more than its source or its file, or
+/// that forgets the source's revocations; its rc fork scripts are bounded too.
+#[test]
+fn a_fork_of_a_converted_context_stays_inside_source_and_file() {
+    crate::on_rc_thread(a_fork_of_a_converted_context_stays_inside_source_and_file_body);
+}
+
+async fn a_fork_of_a_converted_context_stays_inside_source_and_file_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let src = rig.create("c1").await;
+    rig.d.block_store().create_document(src, crate::DocumentKind::Conversation, None).ok();
+    assert!(rig.run(&["binding", "revoke", "drift"], &privileged(src)).await.is_ok());
+    assert!(rig.run(&["binding", "allow", "exec", &src.to_hex()], &live_root(&rig.d, src)).await.is_ok());
+
+    let r = rig.run(&["fork", "--name", "child"], &privileged(src)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    let child = rig.d.kernel_db().lock().resolve_context("child").unwrap();
+    let b = rig.effective(child).await;
+    assert!(b.allows(&Capability::Fork) && b.allows(&Capability::Transport));
+    assert!(!b.allows(&Capability::Drift), "the source's revocation follows the fork");
+    assert_eq!(rig.d.kernel_db().lock().binding_revocations(child).unwrap(), vec![Capability::Drift]);
+    let r = rig.run(&["binding", "allow", "house"], &privileged(child)).await;
+    assert!(matches!(r, KjResult::Err(_)), "a fork script cannot exceed the file: {r:?}");
+
+    rig.write(&FILE.replace("\"fork\", ", ""));
+    assert!(!rig.effective(child).await.allows(&Capability::Fork), "the child's own file bounds it");
+}

@@ -1707,3 +1707,42 @@ fn rotate_a_root_context() {
 fn rotate_runs_the_predecessor_s_archive_lifecycle() {
     crate::on_rc_thread(rotate_runs_the_predecessor_s_archive_lifecycle_body);
 }
+
+/// A successor of a converted character is realized from its file with the
+/// predecessor's revocations; the create scripts that run after cannot
+/// restore what was taken, so rotating never launders a restriction.
+/// Falsified by a successor that holds only what the scripts grant, or one
+/// that gets `drift` back.
+#[test]
+fn a_successor_is_realized_from_the_file_and_keeps_the_revocations() {
+    crate::on_rc_thread(a_successor_is_realized_from_the_file_and_keeps_the_revocations_body);
+}
+
+async fn a_successor_is_realized_from_the_file_and_keeps_the_revocations_body() {
+    use crate::mcp::Capability;
+    let f = rotation_fixture().await;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("banto")).unwrap();
+    std::fs::write(
+        root.path().join("banto").join("authority.toml"),
+        "version = 1\n[native]\ngrants = [\"facade:shell\", \"builtin.file\", \"builtin.tasks\", \"builtin.tool_search\", \"builtin.turn\", \"fork\", \"drift\", \"drive\", \"editor\", \"transport\"]\n",
+    )
+    .unwrap();
+    f.d.kernel_db().lock().set_authority(std::sync::Arc::new(crate::authority::AuthorityService::with_root(root.path())));
+
+    let revoked = f.d.dispatch(&[s("binding"), s("revoke"), s("drift")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(revoked.is_ok(), "{}", revoked.message());
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let KjResult::Ok { data: Some(data), .. } = &rotated else { panic!("rotate returns ids: {rotated:?}") };
+    let successor = ContextId::parse(data["context_id"].as_str().unwrap()).unwrap();
+
+    let db = f.d.kernel_db().lock();
+    let mut stored = db.get_context_binding(successor).unwrap().unwrap();
+    stored.ceiling = None;
+    assert!(stored.allows(&Capability::Transport), "realized from the file: no script grants transport");
+    assert!(stored.allows(&Capability::Fork));
+    assert!(!stored.allows(&Capability::Drift), "the predecessor's revocation survives the create scripts");
+    assert!(!stored.allows(&Capability::Admin) && !stored.allows(&Capability::AllInstances));
+    assert_eq!(db.binding_revocations(successor).unwrap(), vec![Capability::Drift]);
+}

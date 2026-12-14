@@ -7,9 +7,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
 
-use kaijutsu_types::ContextId;
+use kaijutsu_types::{ContextId, PrincipalId};
 use serde::Deserialize;
 
 use crate::kernel_db::{ContextPlacement, KernelDb};
@@ -91,14 +90,15 @@ type RootResolver = Box<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 
 /// Reads authority files from the host and derives each context's ceiling.
 ///
-/// Files are re-read when their (mtime, length) changes, so an edit takes
-/// effect at the next call without any invalidation.
+/// Files are read on every call (they are tiny) and the cached parse is
+/// reused only for identical bytes, so an edit takes effect at the next call
+/// whatever its timestamp.
 pub struct AuthorityService {
     resolver: RootResolver,
     /// The first successful resolution; the mount table cannot answer while
     /// it is write-locked, and the root does not move after startup.
     root: OnceLock<PathBuf>,
-    cache: Mutex<HashMap<PathBuf, (SystemTime, u64, Arc<AuthorityFile>)>>,
+    cache: Mutex<HashMap<PathBuf, (Vec<u8>, Arc<AuthorityFile>)>>,
 }
 
 impl AuthorityService {
@@ -125,31 +125,97 @@ impl AuthorityService {
         Some(self.root.get_or_init(|| resolved))
     }
 
-    /// The character's current authority file: `None` when absent, `Err` for
-    /// a refused name, an unreadable file, or a parse error.
+    /// The character's current authority file: `None` when absent or when the
+    /// name cannot map to a file (an empty, `.` or `..` segment, or a
+    /// backslash), `Err` for an unreadable file or a parse error. A name's
+    /// `/`-separated segments are nested directories (`audio/host`).
     pub fn load(&self, character: &str) -> Result<Option<Arc<AuthorityFile>>, String> {
-        if character.is_empty() || character == "." || character == ".." || character.contains(['/', '\\']) {
-            return Err(format!("character name '{character}' is not a directory name"));
+        if character.is_empty()
+            || character.contains('\\')
+            || character.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Ok(None);
         }
         let root = self.rc_root().ok_or_else(|| "the rc root has no host directory".to_string())?;
-        let path = root.join(character).join(AUTHORITY_FILE);
-        let meta = match std::fs::metadata(&path) {
-            Ok(meta) => meta,
+        let mut path = root.to_path_buf();
+        path.extend(character.split('/'));
+        path.push(AUTHORITY_FILE);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        let stamp = meta.modified().map_err(|e| format!("{}: {e}", path.display()))?;
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some((mtime, len, file)) = cache.get(&path)
-            && *mtime == stamp
-            && *len == meta.len()
+        if let Some((cached, file)) = cache.get(&path)
+            && *cached == bytes
         {
             return Ok(Some(file.clone()));
         }
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let file = Arc::new(parse(&text).map_err(|e| format!("{}: {e}", path.display()))?);
-        cache.insert(path, (stamp, meta.len(), file.clone()));
+        let text = std::str::from_utf8(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = Arc::new(parse(text).map_err(|e| format!("{}: {e}", path.display()))?);
+        cache.insert(path, (bytes, file.clone()));
         Ok(Some(file))
+    }
+
+    /// Whether `character` is converted: it has an authority file, a
+    /// malformed one included, or the kernel latched it. Loading a file
+    /// latches. A character that does not exist is not converted.
+    pub fn converted(&self, db: &KernelDb, character: PrincipalId) -> Result<bool, String> {
+        let Some(sheet) = db.get_character(character).map_err(|e| e.to_string())? else {
+            return Ok(false);
+        };
+        if db.character_authority_latched(character).map_err(|e| e.to_string())? {
+            return Ok(true);
+        }
+        if self.rc_root().is_none() {
+            return Ok(false);
+        }
+        match self.load(&sheet.name) {
+            Ok(None) => Ok(false),
+            Ok(Some(_)) | Err(_) => {
+                db.latch_character_authority(character).map_err(|e| e.to_string())?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// What a context of `character` in `placement` is given and may hold:
+    /// `Ok(None)` for a character that is not converted, `Err(reason)` for a
+    /// converted one the kernel cannot place (no table, missing or malformed
+    /// file). The reason names the character, the placement and the file.
+    pub fn placement_authority(
+        &self,
+        db: &KernelDb,
+        character: PrincipalId,
+        placement: ContextPlacement,
+    ) -> Result<Option<PlacementAuthority>, String> {
+        if !self.converted(db, character)? {
+            return Ok(None);
+        }
+        let sheet = db
+            .get_character(character)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("character {} has no sheet", character.short()))?;
+        let table = match placement {
+            ContextPlacement::Kernel => "native",
+            ContextPlacement::Client => "client",
+        };
+        let refusal = |why: &str| {
+            format!(
+                "character '{name}' placement '{table}': {why} (rc/{name}/{AUTHORITY_FILE}); nothing was created. \
+                 Write the [{table}] table in that file",
+                name = sheet.name
+            )
+        };
+        match self.load(&sheet.name) {
+            Ok(Some(file)) => file
+                .for_placement(placement)
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| refusal(&format!("the file has no [{table}] table"))),
+            Ok(None) => Err(refusal("the authority file is missing")),
+            Err(e) => Err(refusal(&format!("the authority file is unusable: {e}"))),
+        }
     }
 
     /// The most `ctx` may hold, or `None` for a character with no authority
@@ -180,9 +246,12 @@ impl AuthorityService {
                 return deny();
             }
         };
-        let latch = || {
-            if let Err(e) = db.latch_character_authority(performer) {
+        // The opt-in counts only once it is durable.
+        let latch = || match db.latch_character_authority(performer) {
+            Ok(()) => true,
+            Err(e) => {
                 tracing::error!(character = %character.name, error = %e, "authority: latch write failed");
+                false
             }
         };
         if self.rc_root().is_none() {
@@ -191,8 +260,8 @@ impl AuthorityService {
         }
         match self.load(&character.name) {
             Ok(Some(file)) => {
-                if !latched {
-                    latch();
+                if !latched && !latch() {
+                    return deny();
                 }
                 match db.context_placement(ctx) {
                     Ok(placement) => match file.for_placement(placement) {

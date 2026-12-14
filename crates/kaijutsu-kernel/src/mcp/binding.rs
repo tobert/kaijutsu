@@ -341,6 +341,43 @@ impl ContextToolBinding {
         self
     }
 
+    /// Every stored entry as a capability, in the vocabulary of `kj binding allow`.
+    pub fn capabilities(&self) -> Vec<Capability> {
+        let mut out = Vec::new();
+        if self.all_instances {
+            out.push(Capability::AllInstances);
+        }
+        if self.all_facades {
+            out.push(Capability::AllFacades);
+        }
+        if self.binding_admin {
+            out.push(Capability::Admin);
+        }
+        out.extend(self.allowed_instances.iter().cloned().map(Capability::Instance));
+        out.extend(self.allowed_tools.iter().cloned().map(|(instance, tool)| Capability::Tool { instance, tool }));
+        out.extend(self.allowed_facades.iter().cloned().map(Capability::Facade));
+        out.extend(self.authorities.iter().filter_map(|n| Capability::from_authority_name(n)));
+        out
+    }
+
+    /// The stored entries that pass every check, as a binding with no ceiling:
+    /// what a derived context may start from without exceeding this one.
+    pub fn effective_stored(&self) -> Self {
+        let mut out = Self::new();
+        for cap in self.capabilities() {
+            if self.allows(&cap) {
+                out.grant(cap);
+            }
+        }
+        out.name_map = self
+            .name_map
+            .iter()
+            .filter(|(_, (instance, tool))| out.allows_tool(instance, tool))
+            .map(|(name, pair)| (name.clone(), pair.clone()))
+            .collect();
+        out
+    }
+
     pub fn with_instances(instances: Vec<InstanceId>) -> Self {
         Self {
             allowed_instances: instances,
@@ -621,6 +658,23 @@ impl ContextToolBinding {
 
 #[cfg(test)]
 mod tests {
+    /// Falsified by an effective copy that keeps what the ceiling cuts.
+    #[test]
+    fn effective_stored_keeps_only_what_every_check_allows() {
+        let mut stored = ContextToolBinding::new();
+        for cap in [Capability::Drive, Capability::Exec, Capability::Instance(InstanceId::new("builtin.file")), Capability::Facade("shell".into())] {
+            stored.grant(cap);
+        }
+        stored.name_map.insert("read".into(), (InstanceId::new("builtin.file"), "read".into()));
+        let mut ceiling = ContextToolBinding::new();
+        ceiling.grant(Capability::Drive);
+        ceiling.grant(Capability::Facade("shell".into()));
+        let effective = stored.with_ceiling(ceiling).effective_stored();
+        assert!(effective.ceiling.is_none());
+        assert_eq!(effective.capabilities(), vec![Capability::Facade("shell".into()), Capability::Drive]);
+        assert!(effective.name_map.is_empty(), "a sticky name for a cut instance goes with it");
+    }
+
     #[test]
     fn a_ceiling_bounds_every_query_including_wildcards() {
         let mut stored = ContextToolBinding::new();

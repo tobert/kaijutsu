@@ -71,6 +71,8 @@ pub mod model;
 pub mod refs;
 pub mod search;
 #[cfg(test)]
+mod authority_tests;
+#[cfg(test)]
 mod edge_tests;
 #[cfg(test)]
 mod retire_tests;

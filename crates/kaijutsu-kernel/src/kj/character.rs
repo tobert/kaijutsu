@@ -793,6 +793,9 @@ impl KjDispatcher {
                 db.check_senpai_edge(new_id, Some(character), None)?;
                 db.insert_context_with_document(&row, default_ws)?;
                 db.write_context_character(new_id, character, None, None)?;
+                if let Some(table) = db.placement_authority_for(character, crate::kernel_db::ContextPlacement::Kernel)? {
+                    db.write_initial_binding(new_id, &table.grants)?;
+                }
                 db.set_character_root_ctx(character, Some(new_id))?;
                 Ok(())
             })
