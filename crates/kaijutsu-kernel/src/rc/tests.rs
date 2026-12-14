@@ -5411,7 +5411,7 @@ esac
         }
 
         /// Raise a pending ask as another character.
-        fn raise_ask(&self, what: &str) {
+        fn raise_ask(&self, what: &str) -> String {
             let id = self.other.as_bytes().to_vec();
             let reviewer = self.banto().as_bytes().to_vec();
             let ask = approval_ledger::types::NewAsk {
@@ -5421,7 +5421,7 @@ esac
                 options: vec![], signals: vec![], cwd: None, exec_source: None, exec_stdin: None,
                 continuation_epoch: None, env: vec![],
             };
-            approval_ledger::ask::create_ask(self.d.kernel_db().lock().conn_for_ledger(), &ask).unwrap();
+            approval_ledger::ask::create_ask(self.d.kernel_db().lock().conn_for_ledger(), &ask).unwrap()
         }
 
         /// Fire one tick and return what it printed.
@@ -5465,6 +5465,68 @@ esac
             f.woke(70);
             let out = f.tick().await;
             assert!(out.contains("asks=2") && out.contains("waking"), "a new ask wakes past the floor: {out}");
+            f.d.kernel().shutdown_runtime_worker().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_banto_tick_respects_the_floor_even_with_a_shorter_backoff() {
+        crate::on_rc_thread(|| async {
+            let mut f = banto_fixture().await;
+            f.set_env("BANTO_BASE_BACKOFF_SECS", "5");
+            f.set_env("BANTO_MAX_BACKOFF_SECS", "30");
+            f.raise_ask("pending");
+            assert!(f.tick().await.contains("turn started"));
+            f.woke(40);
+            let out = f.tick().await;
+            assert!(out.contains("urgent held"), "{out}");
+            f.woke(70);
+            assert!(f.tick().await.contains("turn started"));
+            f.d.kernel().shutdown_runtime_worker().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_banto_tick_notices_a_replacement_ask_after_the_floor() {
+        crate::on_rc_thread(|| async {
+            let mut f = banto_fixture().await;
+            let first = f.raise_ask("same work");
+            assert!(f.tick().await.contains("turn started"));
+            approval_ledger::decide::cancel(f.d.kernel_db().lock().conn_for_ledger(), &first, f.other.as_bytes()).unwrap();
+            f.raise_ask("same work");
+            f.woke(10);
+            assert!(f.tick().await.contains("urgent held"));
+            f.woke(70);
+            let out = f.tick().await;
+            assert!(out.contains("asks=1") && out.contains("turn started"), "{out}");
+            f.woke(70);
+            assert!(f.tick().await.contains("urgent held"));
+            f.d.kernel().shutdown_runtime_worker().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_banto_tick_waits_for_refusal_release_without_consuming_the_signal() {
+        crate::on_rc_thread(|| async {
+            let mut f = banto_fixture().await;
+            f.raise_ask("pending");
+            let turn = crate::kernel_db::TurnStart {
+                turn_id: kaijutsu_types::TurnId::new(), context_id: f.main, performer: f.banto(), role: "model".into(),
+                provider: "mock".into(), model: "mock-model".into(), started_at: 1_000,
+            };
+            {
+                let db = f.d.kernel_db().lock();
+                db.begin_turn(&turn).unwrap();
+                db.finish_turn(turn.turn_id, 2_000, "refused").unwrap();
+            }
+            for _ in 0..2 {
+                let out = f.tick().await;
+                assert!(out.contains("refusal hold") && !out.contains("waking"), "{out}");
+                assert!(f.env("BANTO_LAST_INFERENCE_EPOCH").is_none());
+                assert!(f.env("BANTO_LAST_STATE").is_none());
+            }
+            assert!(f.d.kernel_db().lock().release_refusal_hold(f.main, turn.turn_id).unwrap());
+            assert!(f.tick().await.contains("turn started"));
             f.d.kernel().shutdown_runtime_worker().await.unwrap();
         });
     }
@@ -5596,10 +5658,13 @@ esac
         crate::on_rc_thread(|| async {
             let mut f = banto_fixture().await;
             f.set_env("BANTO_IDLE_SWEEP", "0");
-            f.woke(10);
-            let out = f.tick().await;
-            assert!(out.contains("changed=1") && out.contains("quiet"), "{out}");
-            assert!(f.env("BANTO_LAST_STATE").is_none(), "an unreported state was recorded");
+            f.woke(7200);
+            for _ in 0..2 {
+                let out = f.tick().await;
+                assert!(out.contains("changed=1") && out.contains("quiet"), "{out}");
+                assert!(f.env("BANTO_LAST_STATE").is_none(), "an unreported state was recorded");
+            }
+            assert_eq!(f.d.kernel_db().lock().context_turn_totals(f.main).unwrap(), Default::default());
             f.d.kernel().shutdown_runtime_worker().await.unwrap();
         });
     }
@@ -5661,6 +5726,13 @@ esac
             f.woke(400);
             let out = f.tick().await;
             assert!(out.contains("board=0") && out.contains("urgent=0"), "the post is not news twice: {out}");
+
+            let r = f.d.dispatch(&argv(&["board", "reply", &format!("{name}/{name}/look-here"), "more"]), &hand).await;
+            assert!(r.is_ok(), "reply: {}", r.message());
+            f.woke(70);
+            let out = f.tick().await;
+            assert!(out.contains("board=1") && out.contains("turn started"), "same topic, new post: {out}");
+
             f.d.kernel().shutdown_runtime_worker().await.unwrap();
         });
     }

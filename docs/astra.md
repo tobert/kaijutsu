@@ -321,11 +321,14 @@ console per person, one entry in both clients and one rotation operation.
   Exercise a busy final inference, an ask settling twice, interruption, signoff, refusal,
   quiescence, rotation and restart. A rejected or busy admission must leave
   due work observable. Reconcile before retrying. Respect holds.
-- [ ] Fix the [tick](../assets/defaults/rc/banto/tick/S10-watch.kai) comparison.
-  Replace an ask with another at equal count, then post twice to one topic.
-  Compare stable ask IDs and topic activity, excluding display age. New events
-  get the urgent floor. Unchanged events back off. Remember refused wakes.
-  Test that quiet ticks spend zero tokens with idle sweeps disabled.
+- [x] Exercise the [tick](../assets/defaults/rc/banto/tick/S10-watch.kai)
+  on a disposable kernel. A replacement ask and a new reply on one topic
+  each woke banto after the urgent floor, inside the previous backoff.
+  The comparison uses sorted ask IDs and topic IDs, post times and counts.
+  Two ticks under a refusal hold left the ask pending until release.
+  Two quiet ticks past the sweep interval with idle sweeps disabled left
+  all turn and token counters at zero. Keep live watches off pending the
+  authority review and the admission checks above.
 
 ### 8. Decide what an objective needs
 

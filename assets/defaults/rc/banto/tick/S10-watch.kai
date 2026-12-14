@@ -61,6 +61,13 @@ if [[ -z "$board_seen" ]]; then
   board_seen="$now"
   kj context set --env "BANTO_BOARD_SEEN_EPOCH=$now"
 fi
+# A refusal blocks both sweep and urgent drives until review releases it.
+held="$(echo $info | jq -r '.held')"
+if [[ "$held" == "true" ]]; then
+  echo "banto tick: refusal hold; waiting for release"
+  exit 0
+fi
+
 age_hrs=$(( (now - born_epoch) / 3600 ))
 board_elapsed=$((now - board_seen))
 if [[ "$board_elapsed" -lt 1 ]]; then
@@ -69,6 +76,8 @@ fi
 
 # -- probes: raw data, never exit nonzero on probe failure.
 urgent=0
+ask_ids=""
+topics=""
 
 set +e
 raw_asks="$(kj ledger list --answerable --json)"
@@ -80,6 +89,7 @@ if [[ "$rc_asks" -ne 0 ]]; then
 else
   asks_count="$(echo $raw_asks | jq -r 'length')"
   if [[ "$asks_count" -gt 0 ]]; then
+    ask_ids="$(echo $raw_asks | jq -r 'sort | join(",")')"
     urgent=1
   fi
 fi
@@ -106,13 +116,19 @@ if [[ "$rc_board" -ne 0 ]]; then
 else
   board_count="$(echo $raw_board | jq -r 'length')"
   if [[ "$board_count" -gt 0 ]]; then
+    topics="$(echo $raw_board | jq -r 'map([.document_id, .last_post_at, .post_count] | join("/")) | sort | join(",")')"
     urgent=1
   fi
 fi
 
 state_sig="asks=$asks_count:board=$board_count:roster=$roster_count"
+# Keep display age, order and free text out of the comparison and IDs out of the prompt.
+state_key="$state_sig"
+if [[ -n "$ask_ids" ]] || [[ -n "$topics" ]]; then
+  state_key="$state_sig:$ask_ids:$topics"
+fi
 changed=0
-if [[ "$state_sig" != "$last_state" ]]; then
+if [[ "$state_key" != "$last_state" ]]; then
   changed=1
 fi
 
@@ -138,6 +154,9 @@ if [[ "$urgent" -eq 1 ]]; then
     next_backoff="$base_backoff"
   else
     urgent_wait="$backoff"
+    if [[ "$urgent_wait" -lt "$urgent_min" ]]; then
+      urgent_wait="$urgent_min"
+    fi
     next_backoff=$((backoff * 2))
     if [[ "$next_backoff" -gt "$max_backoff" ]]; then
       next_backoff="$max_backoff"
@@ -169,7 +188,7 @@ These are the newest ${board_count}; more may follow. See all of them with: kj b
     echo "banto tick: the signal stays pending"
   else
     echo "banto tick: turn started"
-    kj context set --env "BANTO_LAST_STATE=$state_sig"
+    kj context set --env "BANTO_LAST_STATE=$state_key"
     kj context set --env "BANTO_BACKOFF_SECS=$next_backoff"
     kj context set --env "BANTO_LAST_INFERENCE_EPOCH=$now"
     if [[ "$rc_board" -eq 0 ]]; then
@@ -204,7 +223,7 @@ if [[ "$idle_sweep" -eq 1 ]] && [[ "$elapsed" -ge "$wait_secs" ]]; then
     echo "banto tick: nothing started (rc=$rc_drive): $out"
   else
     echo "banto tick: turn started"
-    kj context set --env "BANTO_LAST_STATE=$state_sig"
+    kj context set --env "BANTO_LAST_STATE=$state_key"
     kj context set --env "BANTO_BACKOFF_SECS=$next_backoff"
     kj context set --env "BANTO_LAST_INFERENCE_EPOCH=$now"
   fi
