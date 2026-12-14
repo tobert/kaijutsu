@@ -1,0 +1,165 @@
+# The `claude` character
+
+Status: design, revised after review. Nothing here is built yet.
+
+`claude` is one non-root identity with two performance environments:
+
+- **Bridged.** A Claude Code session connects through `kaijutsu-mcp` with its
+  own key. The client is the model. The kernel records, routes, and gates;
+  it runs no inference in these contexts.
+- **Native.** A context inside the kernel, performed by `claude` with an
+  explicitly chosen economical model and a scoped tool loadout.
+
+The character names who acts. The context's persisted placement decides where
+inference runs. The rc loadout and gate layers decide what the context may do.
+
+## What blocks this today
+
+Each character has one rc directory and one model, and context creation copies
+both into every context the character performs. Nothing marks a context as
+client-driven; a bridge character stays turn-free only because it has no
+model. Give `claude` a model and every bridged session context gets a `model`
+slot, so `kj ping`, `kj drive`, a kohai's `done` script (`kj drive .senpai
+--if-idle`), and `kj context rotate` can each start a duplicate kernel turn.
+The session marker (`agent_sessions` row) is written after `context_create`
+and its rc create lifecycle, so create scripts cannot tell the modes apart.
+
+## Scope: opt-in per rc directory
+
+Only an rc directory that declares client-driven sessions gets the new
+placement. `rc/claude/` declares it; `rc/mcp/` does not. Sessions performed by
+every other bridge character keep today's behavior exactly. Extending the
+placement to `mcp` is a separate change, brought to review with compatibility
+evidence.
+
+## Kernel change: persisted placement decides inference
+
+1. **Persisted placement.** Add `CharacterPlacement::Session { performer,
+   senpai }`. When the performer's rc directory opts in, `kj session attach`
+   creates its context with it. Creation copies the character's slots except
+   `model` and `distill`, and writes `placement = client` on the context row
+   and the `agent_sessions` row in one transaction, before create scripts run.
+   The placement is immutable for the life of the context. Subagent contexts
+   of a session are created with the same placement.
+2. **Grants follow the persisted placement, never the environment.** Create
+   scripts see `KJ_PLACEMENT` for information only. A binding script requests
+   a profile (`session` or `native`); the kernel compares the request with
+   the persisted placement and refuses a mismatch with exit 1 and the fix
+   named. A user-set `KJ_PLACEMENT` grants nothing.
+3. **No kernel turns in a client-driven context.** The turn-start path refuses
+   with: `context <ctx> is driven by an external client and runs no kernel
+   turns; send content with kj drift push`. This covers drive, `done`
+   notifications, and drift wake scripts.
+4. **Ping states the outcome.** `kj ping` to a client-driven context starts no
+   turn and returns `{"client_driven": true, "turn": "none"}`, exit 0, so a
+   kohai's `done` script stays green. It does not claim delivery: nothing is
+   written. Content goes by `kj drift push`. There is no automatic socket send.
+5. **Rotation is refused before mutation.** `kj context rotate` on a
+   client-driven context exits 1 before any write and names the fix: end the
+   client session and attach again. A turn-start check alone cannot cover
+   rotation, which re-copies the character's current model.
+
+## Authority
+
+- **Bridged profile:** drive, fork, drift, transport, exec, editor, and the
+  `cc` grant for `kj cc`. No `house`, no `operator`, no config-write, no
+  system.
+- **Native profile:** facade:shell, builtin.file, drift, editor. No exec, no
+  `cc`, no `house`, no `operator`. Exec is a per-context grant an operator
+  adds; it is never inherited from a bridged session.
+- **`gate.toml`:** `[rc.claude]` starts from `[rc.mcp]` with `uncovered =
+  "ask"` instead of `"allow"`.
+- **No privileged native identity.** `kj character model set` refuses a
+  character whose rc directory is `mcp`, or any rc directory without a native
+  profile, and names the fix: `kj character set '<name>' --rc 'claude'`
+  first. Without this, an `mcp` character given a model would perform native
+  contexts with the `mcp` loadout, which includes `operator`.
+
+## The shipped rc directory: `assets/defaults/rc/claude/`
+
+- `create/S00-stance.md`: native stance. Session-placed contexts skip it; an
+  outside agent has its own system prompt.
+- `create/S10-binding.kai`: requests the profile matching its placement.
+- `S45-shell-guard` and `S50-council-seats`, as the seed tests require.
+- `character.toml`: `model = "none"` and `client_sessions = true`.
+- No keys, host names, paths, or credentials in any seed file.
+
+## Model choice
+
+Bootstrap gives every chat character the single bootstrap model, with `judge`
+special-cased by name. Replace the special case with `character.toml`. The
+file is optional; bootstrap reads only the keys above and fails closed,
+naming the file and key, on an unknown key or a bad value. `claude` ships
+with `model = "none"`, so a fresh install has a bridge-ready `claude` that
+runs no inference until an operator chooses a model:
+
+```sh
+kj character model set 'claude' 'anthropic/claude-haiku-5-5'
+```
+
+`kj character model unset 'claude'` reverses it for contexts created after
+the unset. Existing contexts keep the model slot they were created with.
+
+## Installations
+
+- **Fresh:** `kaijutsu-server bootstrap` creates `claude --rc claude` with no
+  model. Binding its key stays a host-only manual step (`kaijutsu-server
+  add-key`).
+- **Existing:** `kaijutsu-server rc reseed` installs `rc/claude/` where it is
+  absent and leaves local edits alone. `rc reseed --force` restores shipped
+  content over local edits, so an installation with a customized
+  `rc/claude/` runs it without `--force`. Bootstrap and `kj character
+  create` leave an existing `claude` row unchanged. An existing `claude` with
+  rc `mcp` keeps working as a bridge character and cannot take a model until
+  it moves to rc `claude`.
+
+## Activation order
+
+Each step has a one-command reverse.
+
+1. Land the kernel change and `rc/claude/`. Inert: no character uses the rc
+   directory, and `rc/mcp/` does not opt in.
+2. Per installation: `kj character set 'claude' --rc 'claude'` (reverse:
+   `--rc 'mcp'`). New sessions are client-placed with the bridged profile,
+   which is narrower than `mcp`: they lose `operator`, `house`, config-write,
+   and system. Existing contexts keep their loadout.
+3. Per installation, optional: `kj character model set 'claude' '<model>'`
+   (reverse: `unset`, for future contexts).
+
+## Routing
+
+- Content: `kj drift push '<ctx>'` under existing routing. A bridged context
+  surfaces drifts to its client through the hook mirror on the next prompt.
+- Wake: `kj ping '<ctx>'`. A native context takes a turn; a client-driven
+  context reports that no turn started.
+- Ack: drift to the sender's context, then ping it.
+
+## Tests
+
+Each test fails when the guarantee it names is removed.
+
+- Ping, drive, `done`, drift wake: no turn starts in a client-placed context
+  whose performer has a model.
+- Rotate refuses a client-placed context, and the context row, slots, and
+  binding are unchanged afterward.
+- A client-placed context has no `model` slot; a native context of the same
+  character has one.
+- A binding script requesting `native` in a client-placed context, or with
+  `KJ_PLACEMENT` forged, gets no native grants.
+- Reattach of the same session returns the same context; archive and
+  replacement create exactly one new context; subagents inherit the
+  placement.
+- A create script that fails leaves no context row and no `agent_sessions`
+  row, and a retry creates exactly one context.
+- `rc/mcp/` sessions are unchanged: same slots, grants, and ping behavior as
+  before the change.
+- `model set` refuses an rc `mcp` character.
+- Bootstrap fails closed on an unknown `character.toml` key or a bad model
+  value, and creates `claude` with no model from a good one.
+- Seed tests pass with `rc/claude/`; reseed without `--force` leaves a
+  modified `claude/create/S00-stance.md` unchanged.
+
+## Open question
+
+- Should a native `claude` context drift to a bridged context of the same
+  character directly, or only through its senpai?
