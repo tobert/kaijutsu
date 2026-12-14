@@ -178,7 +178,11 @@ CREATE TABLE IF NOT EXISTS contexts (
     persona      TEXT,
     board_id     BLOB REFERENCES boards(board_id),
     -- Optional guardian character bound directly to this context.
-    guardian_id  BLOB
+    guardian_id  BLOB,
+    -- 'client' when an external client drives the context and the kernel
+    -- runs no turns in it; NULL otherwise. Written with the performer; a
+    -- trigger refuses any later change.
+    placement    TEXT CHECK (placement IS NULL OR placement = 'client')
 );
 -- Labels are unique among LIVE contexts only. An archived context keeps its
 -- label as history and leaves this index, so the name can be given again.

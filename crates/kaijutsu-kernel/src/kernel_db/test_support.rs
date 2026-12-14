@@ -53,6 +53,7 @@ pub(super) fn into_pre_fold(db: &KernelDb) {
              SELECT context_id, performer, senpai_ctx, persona, created_at FROM contexts WHERE performer IS NOT NULL;
          DROP TRIGGER IF EXISTS contexts_performer_fixed;
          DROP TRIGGER IF EXISTS contexts_senpai_required;
+         DROP TRIGGER IF EXISTS contexts_placement_fixed;
          DROP INDEX IF EXISTS idx_contexts_performer;
          DROP INDEX IF EXISTS idx_contexts_senpai;
          PRAGMA foreign_keys = OFF;

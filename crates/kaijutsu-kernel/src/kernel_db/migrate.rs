@@ -127,6 +127,7 @@ impl KernelDb {
             "ALTER TABLE characters ADD COLUMN accepts_pings INTEGER NOT NULL DEFAULT 1",
             "ALTER TABLE contexts ADD COLUMN guardian_id BLOB",
             "ALTER TABLE characters ADD COLUMN guardian_id BLOB",
+            "ALTER TABLE contexts ADD COLUMN placement TEXT CHECK (placement IS NULL OR placement = 'client')",
         ];
         for sql in alters {
             match conn.execute(sql, []) {

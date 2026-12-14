@@ -313,6 +313,18 @@ pub(super) fn copy_character_into(conn: &Connection, source: ContextId, child: C
     Ok(true)
 }
 
+/// Where a new context's `model` slot comes from.
+#[derive(Clone, Copy)]
+enum ModelSource<'a> {
+    /// The character's model (and `distill`, when it has no `distill` slot).
+    Character,
+    /// The character's slot of this role.
+    Slot(&'a str),
+    /// None: an external client runs the context's inference, so neither
+    /// `model` nor `distill` is copied.
+    Client,
+}
+
 /// The triggers that refuse an update or a delete of a context slot. A
 /// migration that rewrites slots drops them and runs this inside its own
 /// transaction.
@@ -338,6 +350,7 @@ impl KernelDb {
     /// `senpai_ctx` stays updatable (`kj context set --senpai`).
     pub(super) fn ensure_context_guards(conn: &Connection) -> KernelDbResult<()> {
         conn.execute_batch(CONTEXT_SLOTS_NEVER_CHANGED)?;
+        conn.execute_batch(super::context_placement::CONTEXT_PLACEMENT_FIXED)?;
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_contexts_performer
                  ON contexts(performer) WHERE performer IS NOT NULL;
@@ -405,9 +418,11 @@ impl KernelDb {
     /// requires a `thinking_budget` below `max_tokens`. Other slot roles are
     /// refused.
     ///
-    /// With `model_role`, the `model` slot is copied from the character's slot
-    /// of that role, not from its model, and a character with none refuses.
-    fn copy_character_slots(&self, context_id: ContextId, principal_id: PrincipalId, model_role: Option<&str>) -> KernelDbResult<()> {
+    /// With [`ModelSource::Slot`], the `model` slot is copied from the
+    /// character's slot of that role, not from its model, and a character
+    /// with none refuses. With [`ModelSource::Client`], neither `model` nor
+    /// `distill` is copied: an external client runs the context's inference.
+    fn copy_character_slots(&self, context_id: ContextId, principal_id: PrincipalId, source: ModelSource<'_>) -> KernelDbResult<()> {
         use crate::model_resolution::{CHARACTER_SLOT_ROLES, DISTILL, MODEL};
         let who = self.name_for(principal_id);
         let slots = self.list_character_slots(principal_id)?;
@@ -418,7 +433,7 @@ impl KernelDb {
                 stray.role, stray.role
             )));
         }
-        if let Some(role) = model_role {
+        if let ModelSource::Slot(role) = source {
             let Some(slot) = slots.iter().find(|slot| slot.role == role) else {
                 return Err(KernelDbError::Validation(format!(
                     "character {who} has no `{role}` slot; `kj character slot set '{who}' '{role}' '<backend>/<model>'`"
@@ -431,7 +446,9 @@ impl KernelDb {
             if !slots.iter().any(|slot| slot.role == DISTILL) {
                 self.copy_one_slot(context_id, DISTILL, &subject, slot.backend_id, &slot.model, slot_tunables(slot), ModelOnly::default())?;
             }
-        } else if let Some(model) = self.get_character_model(principal_id)? {
+        } else if let ModelSource::Character = source
+            && let Some(model) = self.get_character_model(principal_id)?
+        {
             let subject = format!("the model of character {who}");
             let tunables = ModelTunablesRow {
                 max_tokens: model.max_tokens,
@@ -458,6 +475,9 @@ impl KernelDb {
             }
         }
         for slot in &slots {
+            if matches!(source, ModelSource::Client) && slot.role == DISTILL {
+                continue;
+            }
             let subject = format!("slot {} of character {who}", slot.role);
             self.copy_one_slot(context_id, &slot.role, &subject, slot.backend_id, &slot.model, slot_tunables(slot), ModelOnly::default())?;
         }
@@ -563,7 +583,21 @@ impl KernelDb {
         senpai: Option<ContextId>,
         persona: Option<&str>,
     ) -> KernelDbResult<ContextCharacterRow> {
-        self.write_context_character_modeled(context_id, principal_id, senpai, persona, None)
+        self.write_performance(context_id, principal_id, senpai, persona, ModelSource::Character)
+    }
+
+    /// [`Self::write_context_character`] for a context an external client
+    /// drives (`kj session attach` under an rc directory that declares
+    /// client-driven sessions): the character's slots are copied except
+    /// `model` and `distill`, and `contexts.placement` is set to `client` in
+    /// the same statement as the performer, so it is fixed with it.
+    pub fn write_context_character_client(
+        &self,
+        context_id: ContextId,
+        principal_id: PrincipalId,
+        senpai: Option<ContextId>,
+    ) -> KernelDbResult<ContextCharacterRow> {
+        self.write_performance(context_id, principal_id, senpai, None, ModelSource::Client)
     }
 
     /// [`Self::write_context_character`] for a context whose `model` slot is
@@ -577,6 +611,21 @@ impl KernelDb {
         senpai: Option<ContextId>,
         persona: Option<&str>,
         model_role: Option<&str>,
+    ) -> KernelDbResult<ContextCharacterRow> {
+        let source = match model_role {
+            Some(role) => ModelSource::Slot(role),
+            None => ModelSource::Character,
+        };
+        self.write_performance(context_id, principal_id, senpai, persona, source)
+    }
+
+    fn write_performance(
+        &self,
+        context_id: ContextId,
+        principal_id: PrincipalId,
+        senpai: Option<ContextId>,
+        persona: Option<&str>,
+        source: ModelSource<'_>,
     ) -> KernelDbResult<ContextCharacterRow> {
         self.atomically(|db| {
             if db.get_context(context_id)?.is_none() {
@@ -592,16 +641,18 @@ impl KernelDb {
             if senpai.is_some() {
                 db.check_senpai_edge(context_id, Some(principal_id), senpai)?;
             }
+            let placement = matches!(source, ModelSource::Client).then_some(super::context_placement::CLIENT);
             db.conn.execute(
-                "UPDATE contexts SET performer = ?2, senpai_ctx = ?3, persona = ?4 WHERE context_id = ?1",
+                "UPDATE contexts SET performer = ?2, senpai_ctx = ?3, persona = ?4, placement = ?5 WHERE context_id = ?1",
                 params![
                     blob_param(context_id.as_bytes()),
                     blob_param(principal_id.as_bytes()),
                     senpai.as_ref().map(|s| s.as_bytes().to_vec()),
                     persona,
+                    placement,
                 ],
             )?;
-            db.copy_character_slots(context_id, principal_id, model_role)?;
+            db.copy_character_slots(context_id, principal_id, source)?;
             db.context_character(context_id)?.ok_or_else(|| {
                 KernelDbError::NotFound(format!("context {}", context_id.short()))
             })
