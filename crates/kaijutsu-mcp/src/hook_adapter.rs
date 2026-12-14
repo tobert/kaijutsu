@@ -77,10 +77,7 @@ impl HookSource {
     /// error there starts another turn whose own end fires the hook again.
     pub fn response(self, native_event: &str, response: &HookResponse) -> Option<String> {
         if self == Self::Antigravity {
-            if !matches!(
-                native_event,
-                "PreToolUse" | "PostToolUse" | "PreInvocation" | "SessionStart"
-            ) {
+            if !antigravity_accepts_context(antigravity_event(native_event)?) {
                 return None;
             }
             return response.context.as_ref().and_then(|context| {
@@ -105,11 +102,19 @@ impl HookSource {
     }
 }
 
-fn adapt_antigravity(object: &Map<String, Value>) -> Option<HookEvent> {
-    let raw_event = string(object, "hookEventName")
+/// Use the same name for normalizing a request and formatting its reply.
+pub fn antigravity_event_name(object: &Map<String, Value>) -> Option<&str> {
+    string(object, "hookEventName")
         .or_else(|| string(object, "hook_event_name"))
-        .or_else(|| string(object, "event"))?;
-    let event = match raw_event {
+        .or_else(|| string(object, "event"))
+}
+
+pub(crate) fn antigravity_accepts_context(event: &str) -> bool {
+    matches!(event, "tool.before" | "tool.after" | "prompt.submit" | "session.start")
+}
+
+fn antigravity_event(raw_event: &str) -> Option<&'static str> {
+    Some(match raw_event {
         "SessionStart" => "session.start",
         "SessionEnd" => "session.end",
         "PreToolUse" => "tool.before",
@@ -118,8 +123,11 @@ fn adapt_antigravity(object: &Map<String, Value>) -> Option<HookEvent> {
         "PreInvocation" => "prompt.submit",
         "PostInvocation" | "Stop" => "agent.stop",
         _ => return None,
-    };
+    })
+}
 
+fn adapt_antigravity(object: &Map<String, Value>) -> Option<HookEvent> {
+    let event = antigravity_event(antigravity_event_name(object)?)?;
     let cwd = object
         .get("workspacePaths")
         .and_then(Value::as_array)

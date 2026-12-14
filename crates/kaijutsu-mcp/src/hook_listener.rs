@@ -654,9 +654,13 @@ impl HookListener {
             _ => {}
         }
 
-        // Fold any failure into the reply's `context`, beside real drift: the
-        // caller already logged it at error level.
-        let response = self.maybe_inject_drift().await;
+        // A silent Antigravity hook still mirrors the event, but cannot deliver
+        // a reply. Leave both local and staged drift for an eligible hook.
+        let response = if event.source == "antigravity" && !crate::hook_adapter::antigravity_accepts_context(&event.event) {
+            HookResponse::allow()
+        } else {
+            self.maybe_inject_drift().await
+        };
         match author_error {
             Some(err) => {
                 let note = format!("[kaijutsu-mcp mirror error] {err}");
@@ -2041,6 +2045,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn antigravity_keeps_drift_until_the_next_eligible_hook() {
+        use crate::hook_adapter::HookSource;
+        let source = HookSource::Antigravity;
+        let (listener, store, ctx) = local_listener_with_context();
+        listener.subscriptions.push_local_drift(ctx, crate::subscriptions::DriftRecord {
+            id: 1,
+            source_ctx: ContextId::new().to_hex(),
+            target_ctx: ctx.to_hex(),
+            content: "check the score".into(),
+            source_model: "test-model".into(),
+            drift_kind: "push".into(),
+            created_at: 100,
+        });
+        let event = |name: &str| source.adapt(serde_json::json!({
+            "conversationId": "session-a", "hookEventName": name, "response": "finished"
+        })).unwrap();
+        for (name, normalized) in [
+            ("PostInvocation", "agent.stop"),
+            ("Stop", "agent.stop"),
+            ("PostToolUseFailure", "tool.error"),
+            ("SessionEnd", "session.end"),
+        ] {
+            let hook = event(name);
+            assert_eq!(hook.event, normalized);
+            let reply = listener.handle_event(hook).await;
+            assert_eq!(reply.context, None, "{name} must not consume drift");
+            assert_eq!(source.response(name, &reply), None);
+        }
+        let blocks = store.block_snapshots(ctx).unwrap();
+        assert!(blocks.iter().any(|b| b.role == Role::Model && b.content == "finished"));
+        let guard = listener.subscriptions.register_subscriber(vec![crate::subscriptions::SubscriptionUri::Drift(ctx)]);
+        assert_eq!(listener.handle_event(event("PreToolUse")).await.context, None);
+        drop(guard);
+        let reply = listener.handle_event(event("PreToolUse")).await;
+        let output = source.response("PreToolUse", &reply).expect("the next eligible hook receives the drift");
+        let json: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert!(json["additionalContext"].as_str().unwrap().contains("check the score"));
+        let again = listener.handle_event(event("PreToolUse")).await;
+        assert_eq!(source.response("PreToolUse", &again), None);
+    }
+
+    #[tokio::test]
     async fn maybe_inject_drift_suppresses_when_drift_subscriber_active() {
         let (listener, _store, ctx_id) = local_listener_with_context();
         let hub = crate::subscriptions::SubscriptionHub::new();
@@ -2072,7 +2118,8 @@ mod tests {
 
         // Dropping the subscriber restores hook fallback delivery.
         drop(guard);
-        let injected = listener.maybe_inject_drift().await;
+        // Claude can return context on tool.error, unlike Antigravity.
+        let injected = listener.handle_event(empty_hook_event("tool.error")).await;
         let ctx_text = injected
             .context
             .expect("drift should be injected once no subscriber is active");

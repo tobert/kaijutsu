@@ -352,6 +352,24 @@ fn antigravity_adapts_camel_case_events() {
 }
 
 #[test]
+fn antigravity_aliases_use_the_same_event_for_mirroring_and_reply() {
+    use kaijutsu_mcp::hook_adapter::antigravity_event_name;
+    use kaijutsu_mcp::hook_types::HookResponse;
+    let source = HookSource::Antigravity;
+    let response = HookResponse::allow_with_context("check the score");
+    for (native, expected, eligible) in [
+        (serde_json::json!({"event": "PreInvocation"}), "prompt.submit", true),
+        (serde_json::json!({"event": "Stop"}), "agent.stop", false),
+        (serde_json::json!({"hook_event_name": "SessionStart", "event": "Stop"}), "session.start", true),
+        (serde_json::json!({"hookEventName": "PostInvocation", "hook_event_name": "PreToolUse"}), "agent.stop", false),
+    ] {
+        let name = antigravity_event_name(native.as_object().unwrap()).unwrap();
+        assert_eq!(source.response(name, &response).is_some(), eligible);
+        assert_eq!(source.adapt(native).unwrap().event, expected);
+    }
+}
+
+#[test]
 fn antigravity_response_formats_additional_context_only_on_safe_events() {
     use kaijutsu_mcp::hook_types::HookResponse;
     let response = HookResponse::allow_with_context("drift: check main");
@@ -364,7 +382,7 @@ fn antigravity_response_formats_additional_context_only_on_safe_events() {
         assert_eq!(parsed["additionalContext"], "drift: check main");
     }
 
-    for event in ["Stop", "PostInvocation", "SessionEnd"] {
+    for event in ["Stop", "PostInvocation", "SessionEnd", "PostToolUseFailure"] {
         assert_eq!(
             HookSource::Antigravity.response(event, &response),
             None,
