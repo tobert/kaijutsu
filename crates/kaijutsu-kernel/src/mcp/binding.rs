@@ -321,11 +321,24 @@ pub struct ContextToolBinding {
     /// Sticky resolved names. Once resolved, the binding preserves the name
     /// until an operator explicitly requalifies.
     pub name_map: HashMap<String, ResolvedName>,
+    /// The character's authority ceiling (`docs/character-authority.md`),
+    /// attached when the binding is read for a check and never stored. A
+    /// grant counts only if the ceiling allows it too. Set it through
+    /// [`Self::with_ceiling`].
+    #[serde(skip)]
+    pub ceiling: Option<Box<ContextToolBinding>>,
 }
 
 impl ContextToolBinding {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// This binding checked against `ceiling`: every query must pass both.
+    pub fn with_ceiling(mut self, mut ceiling: ContextToolBinding) -> Self {
+        ceiling.ceiling = None;
+        self.ceiling = Some(Box::new(ceiling));
+        self
     }
 
     pub fn with_instances(instances: Vec<InstanceId>) -> Self {
@@ -351,12 +364,12 @@ impl ContextToolBinding {
     /// True if this context holds the named `kj` authority (`drive`, `fork`,
     /// `drift`, `transport`, `operator`). Sugar over [`Self::allows`].
     pub fn has_authority(&self, name: &str) -> bool {
-        self.authorities.contains(name)
+        Capability::from_authority_name(name).is_some_and(|cap| self.allows(&cap))
     }
 
     /// True if this context may administer bindings (its own and others').
     pub fn is_admin(&self) -> bool {
-        self.binding_admin
+        self.allows(&Capability::Admin)
     }
 
     /// True if `*` grants `instance`. It never grants a context-scoped
@@ -395,6 +408,11 @@ impl ContextToolBinding {
     /// facade gate at the RPC layer. Deny-by-default: anything not positively
     /// granted is denied.
     pub fn allows(&self, cap: &Capability) -> bool {
+        self.stored_allows(cap) && self.ceiling.as_ref().is_none_or(|c| c.stored_allows(cap))
+    }
+
+    /// [`Self::allows`] against the stored grants alone.
+    fn stored_allows(&self, cap: &Capability) -> bool {
         match cap {
             Capability::Instance(instance) => {
                 self.all_instances_cover(instance) || self.allowed_instances.contains(instance)
@@ -603,6 +621,51 @@ impl ContextToolBinding {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_ceiling_bounds_every_query_including_wildcards() {
+        let mut stored = ContextToolBinding::new();
+        for cap in [Capability::AllInstances, Capability::AllFacades, Capability::Admin, Capability::Drive, Capability::Exec] {
+            stored.grant(cap);
+        }
+        let mut ceiling = ContextToolBinding::new();
+        ceiling.grant(Capability::Instance(InstanceId::new("builtin.file")));
+        ceiling.grant(Capability::Facade("shell".into()));
+        ceiling.grant(Capability::Drive);
+        let b = stored.with_ceiling(ceiling);
+        assert!(b.allows(&Capability::Instance(InstanceId::new("builtin.file"))));
+        assert!(!b.allows(&Capability::Instance(InstanceId::new("builtin.block"))), "`*` is cut to the ceiling");
+        assert!(b.allows_tool(&InstanceId::new("builtin.shell"), "shell"), "facade projection passes both");
+        assert!(!b.allows(&Capability::Facade("shell_write".into())));
+        assert!(!b.allows(&Capability::AllInstances));
+        assert!(b.allows(&Capability::Drive) && b.has_authority("drive"));
+        assert!(!b.allows(&Capability::Exec) && !b.has_authority("exec"));
+        assert!(!b.is_admin() && !b.allows(&Capability::Admin));
+    }
+
+    #[test]
+    fn a_wide_ceiling_grants_nothing_the_binding_lacks() {
+        let mut stored = ContextToolBinding::new();
+        stored.grant(Capability::Tool { instance: InstanceId::new("builtin.file"), tool: "read".into() });
+        let mut ceiling = ContextToolBinding::new();
+        for cap in [Capability::AllInstances, Capability::AllFacades, Capability::Drive] {
+            ceiling.grant(cap);
+        }
+        let b = stored.with_ceiling(ceiling);
+        assert!(b.allows_tool(&InstanceId::new("builtin.file"), "read"));
+        assert!(!b.allows_tool(&InstanceId::new("builtin.file"), "write"));
+        assert!(!b.allows(&Capability::Drive));
+    }
+
+    #[test]
+    fn the_ceiling_is_never_stored() {
+        let mut stored = ContextToolBinding::new();
+        stored.grant(Capability::Drive);
+        let b = stored.with_ceiling(ContextToolBinding::new());
+        assert!(!b.allows(&Capability::Drive));
+        let round: ContextToolBinding = serde_json::from_value(serde_json::to_value(&b).unwrap()).unwrap();
+        assert!(round.allows(&Capability::Drive), "the stored grant survives; the ceiling does not");
+    }
+
     use super::*;
 
     fn inst(s: &str) -> InstanceId {

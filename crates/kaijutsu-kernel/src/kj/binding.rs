@@ -112,7 +112,7 @@ enum BindingCommand {
 ///   `*`        → every broker instance (`AllInstances`)
 ///   `facade:*` → every facade surface (`AllFacades`)
 ///   `admin`    → binding-admin (may write any context's loadout)
-fn parse_capability(s: &str) -> Result<Capability, String> {
+pub(crate) fn parse_capability(s: &str) -> Result<Capability, String> {
     match s {
         "*" => return Ok(Capability::AllInstances),
         "facade:*" => return Ok(Capability::AllFacades),

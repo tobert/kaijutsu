@@ -247,6 +247,7 @@ impl KernelDb {
             allowed_facades,
             authorities,
             name_map,
+            ceiling: None,
         }))
     }
 

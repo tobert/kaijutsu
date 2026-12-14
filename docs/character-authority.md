@@ -1,0 +1,82 @@
+# Character authority
+
+Status: design, accepted 2026-12-14; building on branch `character-authority`.
+
+A character's authority file answers one question: what may contexts this
+character performs do? The kernel enforces the answer. Rc scripts start a
+session; they do not grant power.
+
+## The file
+
+`<config-root>/rc/<character>/authority.toml`, named for the character, never
+for its `rc_dir`. Characters that share an rc directory never share authority,
+and changing a character's `rc_dir` never changes its authority.
+
+```toml
+version = 1
+
+[native]                  # a kernel-placed context
+grants = ["facade:shell", "drive", "drift", "fork"]
+optional = ["exec"]       # off until the operator turns it on for one context
+
+[client]                  # a client-driven context (contexts.placement = client)
+grants = ["*", "facade:*", "drift", "cc", "operator"]
+```
+
+Each entry uses the `kj binding allow` vocabulary (`docs/tools.md`). A
+placement without a table is unsupported: the kernel refuses to create a
+context there. Nothing falls back from one table to the other, and nothing is
+implied: `*` still does not imply authorities such as `drive` or `house`.
+
+The kernel reads the file from the host. The `/config` mount refuses
+`rc/*/authority.toml` for read and write, so no context and no `kj` verb can
+see or change it. That is not host isolation: a host program running as the
+same Unix user can still read and edit it. Edit it as a file; its history is
+the audit trail.
+
+## What the kernel does
+
+- **Create.** Resolve the character and the placement once. In the transaction
+  that inserts the context, write its binding: the placement's `grants`. Rc
+  scripts then run and may only narrow it. A create script that fails leaves
+  the binding the kernel wrote; no required restriction depends on a script.
+- **Check.** Every check uses the effective binding: the context's stored
+  binding intersected with the character's current `grants` plus any
+  `optional` entries switched on for that context. The broker, `kj` dispatch,
+  board policy, vi, fork, and context info all read it through one function.
+- **Revoke.** Removing an entry from the file takes effect at the next check.
+  Removing it from a context (`kj binding revoke`) is stored and survives
+  refresh, fork, and rotation.
+- **Add.** A new entry in the file reaches a context only through a fresh
+  context, a rotation, or `kj binding refresh <ctx>` run from the console.
+  Refresh rewrites the binding from the file and re-applies the context's
+  stored revocations.
+- **Optional grants.** The console turns one on for one context with `kj
+  binding allow <grant> <ctx>`; only entries listed under that placement's
+  `optional` are accepted. Anything above the file is refused for every
+  caller, including the rc lifecycle.
+- **Fork and rotation.** The child's binding is the child's file grants
+  intersected with the source context's effective binding, so a derived context
+  never holds more than its source or its own file allows.
+- **Rebind.** `kj context rebind` rewrites the binding from the file without
+  running rc scripts for grants.
+- **Refusals.** A denial names the character, the placement, and the file
+  entry it is missing.
+
+## Opting in
+
+A character without an authority file keeps today's behavior: rc scripts
+grant its loadout. Once the kernel has loaded a character's file, it records
+that on the character row and from then on treats a missing or malformed file
+as granting nothing; it never falls back to rc grants.
+
+## Rollout
+
+1. `kaijutsu-server rc reseed --diff` shows how installed rc trees differ from
+   the shipped defaults, read-only.
+2. A comparison report shows, per character and placement, the binding a file
+   would produce next to each live context's actual binding. It changes
+   nothing, and it never copies a live context's accumulated grants into a
+   file.
+3. Convert one character at a time by writing its file by hand. A converted
+   character's rc scripts stop granting.
