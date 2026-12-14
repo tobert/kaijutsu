@@ -53,6 +53,20 @@ the performer's `create` lifecycle. The grant exposes `kj transport` in
 still evaluates each submission. `kj transport repeat` also needs `drive`
 and a track attachment.
 
+**Recover a beat-driven watch.** After a cold kernel restart, a persisted
+track is `dormant` until a context attaches, even if it was playing before
+restart. Run `kj transport attach --context '<context>' --track '<track>'`
+to restore the attachment and its cadence. The first attachment leaves the
+clock stopped. Run `kj transport play --track '<track>'` to resume, then
+check `kj transport list` for `playing`. A `dormant` track can still show a
+nonzero attachment count because the table counts stored attachments.
+
+Rotation detaches the predecessor before attaching its successor. It keeps
+the wake and rotation cadences and the OODA armed state. It requests play
+only if the stored track was playing. A stopped watch stays stopped.
+To verify the next tick, find its run ID with `kj ledger runs --context '<context>' --verb tick`,
+then check `script_count` and each script's exit code with `kj ledger runs '<run-id>'`.
+
 To watch a musician in Bevy, run `kj transport list` and open the context
 in the SCORE column with `kj context switch '<score-id>'`. Conversation
 engraves the ABC source inline. Scripts can read the full score context ID and
