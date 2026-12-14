@@ -107,6 +107,12 @@ kernel accepts it:
 kj binding profile "${KJ_PLACEMENT:-native}" && kj binding allow 'exec'
 ```
 
+Every lifecycle of a client-driven context (create, `kj context rebind`,
+drift, archive) sets `KJ_PLACEMENT=session` from the stored placement. A
+client-driven context is never forked or rotated. An attach to one whose
+newest create run failed reports it in `.data.create_lifecycle`; read the
+run with `kj ledger runs '<run-id>'`.
+
 ### `.kai` scripts vs. `.md` companion data
 - Only `SXX-name.kai` files are executed. Before running a verb, the kernel
   snapshots the `.kai` programs and records a durable run in `rc_runs` and
@@ -117,8 +123,8 @@ kj binding profile "${KJ_PLACEMENT:-native}" && kj binding allow 'exec'
   cat "${0%.kai}.md" | kj context instruction add
   ```
 - Scripts receive `KJ_CHARACTER` (performer name), `KJ_RC_DIR`,
-  `KJ_PLACEMENT=session` on `create` for a client-driven session (information
-  only; `kj binding profile` reads the stored placement), context
+  `KJ_PLACEMENT=session` in every lifecycle of a client-driven context
+  (information only; `kj binding profile` reads the stored placement), context
   environment variables (`kj context env`), `ROTATED_FROM` (on rotation), and
   verb-specific variables (`KJ_PARENT_BLOCK_COUNT` on `fork`, submit/tick
   facts, `KJ_DONE_STATUS`, `KJ_DONE_FEEDBACK`, `KJ_TURN_ID`, `KJ_INPUT_BLOCK`,

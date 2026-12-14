@@ -992,3 +992,20 @@ a drift can leave a finished initiative waiting on an idle lead. Report
 completion to the model lead and wake it once if idle. A human console
 stays idle. DeepSeek checked replay and prompted us to distinguish
 scheduled self-drives and show the sender in the shared formatter.
+
+## Client-driven sessions (December 14)
+
+A bridge character stayed turn-free only because it had no model. Giving
+`claude` a model for native work would have let `kj ping`, `kj drive`, a
+kohai's `done`, and rotation start kernel turns in Claude Code session
+contexts. The context now stores where its inference runs. An rc directory
+declares client-driven sessions in `rc.toml`; `kj session attach` then
+creates the context without `model` or `distill` slots and writes its
+placement and session binding in one transaction, before any create script.
+Turn admission refuses there, ping reports that no turn started, and rotate
+and fork refuse before writing. A failed create script stays visible on
+every reattach instead of passing for a healthy loadout. Review moved the
+ping check ahead of the rate limit, made rebind read the stored placement,
+and pinned the performer and its rc directory between reading `rc.toml` and
+the insert. Authority is next: Amy wants it on the character with kernel
+enforcement, which may replace the rc-scripted profile check.

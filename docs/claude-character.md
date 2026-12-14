@@ -1,6 +1,11 @@
 # The `claude` character
 
-Status: design, revised after review. Nothing here is built yet.
+Status: the kernel placement mechanism is built (persisted client
+placement, `rc.toml` declaration, turn, ping, rotate, and fork refusals,
+`kj binding profile`). The authority model below, `rc/claude/`,
+`character.toml`, and bootstrap are not built; authority is being redesigned
+to live on the character with kernel enforcement, which may replace the
+rc-scripted grants, `kj binding profile`, and the `rc.toml` declaration.
 
 `claude` is one non-root identity with two performance environments:
 
@@ -81,8 +86,9 @@ metadata such as the model lives in `character.toml`.
 
 ## Authority
 
-- **Bridged profile:** drive, fork, drift, transport, exec, editor, and the
-  `cc` grant for `kj cc`. No `house`, no `operator`, no config-write, no
+- **Bridged profile:** drive, drift, transport, exec, editor, and the `cc`
+  grant for `kj cc`. No `fork`: `kj fork` refuses a client-driven context,
+  and a subagent attaches through the session instead. No `house`, no `operator`, no config-write, no
   system.
 - **Native profile:** facade:shell, builtin.file, drift, editor. No exec, no
   `cc`, no `house`, no `operator`. Exec is a per-context grant an operator
@@ -190,6 +196,11 @@ Each test fails when the guarantee it names is removed.
 
 - Should a native `claude` context drift to a bridged context of the same
   character directly, or only through its senpai?
+- **Known door: kernel-placed contexts under a client context.** A judge
+  shadow or a kohai created under a client-driven context gets the kernel
+  placement and its performer's model; only subagents attached through the
+  session inherit the client placement. Decide whether such children should
+  be refused, client-placed, or left as they are.
 - **A guard against a privileged native identity.** Proposal: `kj character
   model set` refuses a character whose rc directory is `mcp`, or any rc
   directory without a native profile, and names the fix: `kj character set

@@ -194,8 +194,14 @@ the app. The kernel owns the binding: table `agent_sessions` keys
   or `distill` slot, and no kernel turn ever. `kj drive`, a kohai's `done`
   wake, and drift wake scripts refuse with exit 1 and name `kj drift push`.
   `kj ping` starts no turn, writes nothing, and returns `{"client_driven":
-  true, "turn": "none"}` with exit 0. `kj context rotate` refuses before any
-  write; end the client session and attach again for a fresh context.
+  true, "turn": "none"}` with exit 0, whatever the performer's ping setting
+  or the rate limit. `kj context rotate` refuses before any write; end the
+  client session and attach again for a fresh context. `kj fork` refuses
+  before any write; attach a subagent through the session with `--subagent`.
+  When the context's newest create lifecycle did not finish ok, every attach
+  reply says so and carries `.data.create_lifecycle` (`outcome`, `run_id`,
+  `failed_scripts`); `kj context rebind '<ctx>'` repairs a missing loadout,
+  and its scripts see `KJ_PLACEMENT=session` as the create's did.
 
 `kaijutsu-mcp`, the stdio MCP server each Claude Code session starts, binds
 lazily: the first hook event or tool call that names a session runs
