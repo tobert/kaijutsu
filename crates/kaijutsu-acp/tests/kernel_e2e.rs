@@ -155,7 +155,6 @@ async fn serve_kernel(
         root_key: config.root_key().public_key().clone(),
         key_comment: None,
         backends: vec![BackendChoice::mock("mock-model")],
-        console_performer: "banto".to_string(),
     };
     bootstrap(&config, &opts).await.expect("bootstrap");
 

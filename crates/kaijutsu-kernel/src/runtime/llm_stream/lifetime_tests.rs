@@ -1023,9 +1023,12 @@ async fn tool_write_refusal_stops_execution_or_provider_continuation() {
         start_fixture_turn(&kernel, kernel.admit_context(context).unwrap(), &after, call.clone(), call.inv.principal_id, TurnOrigin::Interactive, None).await.unwrap();
         kernel.blocks().arm_accept_fault(match refused { "call" => 1, "result" => 2, _ => 0 });
         drop(held);
+        let start = tokio::time::timeout(Duration::from_secs(3), terminal.recv()).await.unwrap().unwrap().payload;
+        let TurnFlow::Requested { turn_id: started, .. } = start else { panic!("refused={refused}: {start:?}") };
         let event = tokio::time::timeout(Duration::from_secs(3), terminal.recv()).await.unwrap().unwrap().payload;
         assert_eq!(calls.load(Ordering::SeqCst), usize::from(refused == "settlement"), "refused={refused}: must create durable pair before execution");
-        let TurnFlow::Failed { error, .. } = event else { panic!("refused={refused}: {event:?}") };
+        let TurnFlow::Failed { turn_id, error, .. } = event else { panic!("refused={refused}: {event:?}") };
+        assert_eq!(turn_id, started);
         assert!(error.contains("Could not persist model output") && error.contains("injected acceptance refusal"), "{error}");
         let blocks = kernel.blocks().block_snapshots(context).unwrap();
         assert!(!blocks.iter().any(|block| block.status == Status::Running || block.content == "continued past lost result"));
