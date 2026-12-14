@@ -339,7 +339,7 @@ impl KernelBridge {
     /// `immediate = true` aborts mid-stream).
     pub async fn interrupt_context(&self, context_id: ContextId, immediate: bool) -> Result<bool> {
         self.actor
-            .interrupt_context(context_id, immediate)
+            .interrupt_if_active(context_id, immediate)
             .await
             .context("interrupt context")
     }

@@ -267,6 +267,7 @@ pub enum RpcResultMessage {
     },
     /// Drift contexts list received (from periodic polling).
     DriftContextsReceived {
+        started: kaijutsu_client::turn_liveness::ListingStart,
         contexts: Vec<kaijutsu_client::ContextInfo>,
     },
     /// Drift staged queue received (from periodic polling).
@@ -613,6 +614,30 @@ mod reconnect_config_refetch_tests {
         assert!(!accepts_identity_connection(Some(3), None, true, true, 3, 8));
         assert!(!accepts_identity_connection(Some(3), Some(8), false, true, 3, 8));
         assert!(!accepts_identity_connection(Some(3), Some(8), true, false, 3, 8));
+    }
+
+    #[test]
+    fn turn_liveness_disconnect_invalidates_the_old_listing() {
+        use crate::connection::drift::DriftState;
+        let mut row = crate::view::time_well::scene::tests::minimal_ctx(kaijutsu_types::ContextId::new());
+        row.hud.turn_in_flight = true;
+        let mut app = App::new();
+        app.add_message::<ConnectionStatusMessage>()
+            .add_message::<RpcResultMessage>()
+            .add_message::<crate::cell::SubmitFailed>()
+            .insert_resource(RpcConnectionState { connected: true, ..Default::default() })
+            .insert_resource(DriftState { contexts: vec![row], ..Default::default() })
+            .init_resource::<crate::cell::SessionPrincipal>()
+            .init_resource::<crate::cell::PendingIdentityTransition>()
+            .init_resource::<crate::view::components::GlobalErrorQueue>()
+            .init_resource::<Time>()
+            .add_systems(Update, update_connection_state);
+        app.world_mut().write_message(ConnectionStatusMessage {
+            status: kaijutsu_client::ConnectionStatus::Terminal { reason: "disconnected".into() },
+            source: IdentitySource { generation: 1, connection_epoch: 1 },
+        });
+        app.update();
+        assert!(!app.world().resource::<DriftState>().contexts[0].hud.turn_in_flight);
     }
 
     #[test]
@@ -1170,6 +1195,7 @@ fn poll_bootstrap_results(
                         //    just falls through to the list and the ranked
                         //    first-seat selection.
                         let saved_ctx = h.get_client_view(&client_id).await.ok().flatten();
+                        let started = kaijutsu_client::turn_liveness::ListingStart::default();
                         match h.list_contexts().await {
                             Ok(contexts) => {
                                 log::info!(
@@ -1178,7 +1204,7 @@ fn poll_bootstrap_results(
                                 );
                                 let restore = kaijutsu_client::start_candidate(saved_ctx, &contexts);
                                 let _ =
-                                    tx.send(RpcResultMessage::DriftContextsReceived { contexts });
+                                    tx.send(RpcResultMessage::DriftContextsReceived { started, contexts });
                                 if let Some(id) = restore {
                                     log::info!("Restoring start context {id}");
                                     let _ = tx.send(RpcResultMessage::RestoreContext(id));
@@ -1241,6 +1267,7 @@ fn drain_server_events(rx: &mut broadcast::Receiver<kaijutsu_client::ServerEvent
 /// is a missed beat and is never replayed (docs/time.md). The loss is
 /// reported to the player.
 fn poll_server_events(
+    drift: Option<ResMut<super::drift::DriftState>>,
     actor: Option<Res<RpcActor>>,
     mut events: MessageWriter<ServerEventMessage>,
     mut receiver: Local<Option<broadcast::Receiver<kaijutsu_client::ServerEvent>>>,
@@ -1268,6 +1295,9 @@ fn poll_server_events(
         events.write(ServerEventMessage(event));
     }
     if drained.lagged > 0 {
+        if let Some(mut drift) = drift {
+            drift.forget_turns();
+        }
         let n = drained.lagged;
         log::warn!("Server event broadcast lagged by {n} messages");
         errors.push(
@@ -1394,6 +1424,7 @@ fn poll_rpc_results(
 
 /// Update `RpcConnectionState` from connection status and RPC result messages.
 fn update_connection_state(
+    mut drift: Option<ResMut<super::drift::DriftState>>,
     mut state: ResMut<RpcConnectionState>,
     actor: Option<Res<RpcActor>>,
     mut session_principal: ResMut<crate::cell::SessionPrincipal>,
@@ -1405,6 +1436,11 @@ fn update_connection_state(
     time: Res<Time>,
 ) {
     for ConnectionStatusMessage { status, source } in status_events.read() {
+        if state.connected && !matches!(status, kaijutsu_client::ConnectionStatus::Connected { .. })
+            && let Some(drift) = drift.as_mut()
+        {
+            drift.forget_turns();
+        }
         match status {
             kaijutsu_client::ConnectionStatus::Idle => {
                 state.connected = false;

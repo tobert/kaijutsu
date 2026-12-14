@@ -1,7 +1,7 @@
 //! Client state: which contexts are watched and how each is shown, the
 //! rank, the open asks, and what the status line says.
 //!
-//! Pure. Nothing here opens a connection, reads a clock, or draws a cell —
+//! Nothing here opens a connection or draws a cell —
 //! every value a decision needs is handed in, so the whole module is
 //! unit-testable without a kernel and without a terminal.
 
@@ -260,9 +260,9 @@ pub struct App {
     /// (context, principal).
     pub principal: Option<PrincipalId>,
     notice: Option<String>,
-    /// Contexts believed to have a turn running (partial: misses remote interactive submits
-    /// on unwatched contexts). Drives `Ctrl+C` escalation and `:q` warning.
-    pub turns_running: HashSet<ContextId>,
+    /// Observed starts arm the `:q` warning. A listing alone can light
+    /// the picker for a turn that began before this client connected.
+    pub turns: kaijutsu_client::turn_liveness::TurnLiveness,
     /// Last submitted block per context, so late `Draft` echoes don't refill compose.
     submitted: HashMap<ContextId, BlockId>,
     /// Active screen mode; full-screen modes claim raw keys.
@@ -349,7 +349,7 @@ impl App {
             quit: false,
             principal: None,
             notice: None,
-            turns_running: HashSet::new(),
+            turns: Default::default(),
             submitted: HashMap::new(),
             screen: crate::editor::ScreenMode::Conversation,
             repl: None,
@@ -409,7 +409,6 @@ impl App {
             contexts: &self.contexts,
             tracks: &self.tracks,
             activity: &activity,
-            running: &self.turns_running,
             asks: &asks,
             tails: &self.tails,
             current: self.current,
@@ -717,44 +716,29 @@ impl App {
         self.notice = None;
     }
 
-    /// Mark `context_id` as having a turn running. Returns whether the set
-    /// changed, so a caller only redraws when it must.
     pub fn mark_turn_running(&mut self, context_id: ContextId) -> bool {
-        self.turns_running.insert(context_id)
+        self.turns.submitted(context_id, &mut self.contexts)
     }
 
-    /// A terminal event supersedes the listing even if attach missed the start.
+    #[cfg(test)]
     pub fn mark_turn_ended(&mut self, context_id: ContextId) -> bool {
-        let listed = self.contexts.iter_mut().find(|c| c.id == context_id)
-            .is_some_and(|c| std::mem::take(&mut c.hud.turn_in_flight));
-        self.turns_running.remove(&context_id) || listed
+        self.turns.observe(&kaijutsu_client::ServerEvent::TurnCompleted {
+            context_id, turn_id: kaijutsu_types::TurnId::new(), principal_id: PrincipalId::new(),
+            output_block_id: None, stop_reason: kaijutsu_client::TurnCompletedStopReason::EndTurn,
+            origin: kaijutsu_client::TurnOrigin::Interactive,
+        }, &mut self.contexts)
     }
 
-    /// Forget every turn this client believed was running. The event stream
-    /// is the only thing that clears the set, so once events are known to
-    /// be lost (a broadcast lag, a dropped connection) a flag left set would
-    /// never clear and `:q` would refuse forever. Returns whether anything
-    /// was forgotten.
     pub fn forget_turn_liveness(&mut self) -> bool {
-        let mut had = !self.turns_running.is_empty();
-        for context in &mut self.contexts {
-            had |= std::mem::take(&mut context.hud.turn_in_flight);
-        }
-        self.turns_running.clear();
-        had
+        self.turns.forget(&mut self.contexts)
     }
 
-    /// Whether this client observed a start without a matching end.
     pub fn turn_running(&self, context_id: ContextId) -> bool {
-        self.turns_running.contains(&context_id)
+        self.turns.observed(context_id)
     }
 
-    /// Whether any context this client knows about has a turn running —
-    /// `:q`'s warning ("still running") is scoped to the whole client, not
-    /// just the context on screen, because quitting abandons every one of
-    /// them.
     pub fn any_turn_running(&self) -> bool {
-        !self.turns_running.is_empty()
+        self.turns.any_observed()
     }
 
     /// The current context's draft block for this client's principal, and the

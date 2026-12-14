@@ -1,6 +1,12 @@
 //! The connected kernel and the model slot of the context on screen.
 
-use kaijutsu_types::KernelId;
+use kaijutsu_types::{ContextHud, KernelId, Status};
+
+/// A roster can show an admitted turn before its first block or a running
+/// block outside a turn. Neither signal alone authorizes an interrupt.
+pub fn active(status: Status, hud: &ContextHud) -> bool {
+    status == Status::Running || hud.turn_in_flight
+}
 
 pub fn kernel_label(id: KernelId) -> String {
     format!("kernel {}", id.short())

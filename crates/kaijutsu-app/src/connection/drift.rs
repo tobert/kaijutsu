@@ -6,7 +6,7 @@
 
 use bevy::prelude::*;
 
-use kaijutsu_client::{ContextInfo, StagedDriftInfo};
+use kaijutsu_client::{ContextInfo, StagedDriftInfo, turn_liveness::{ListingStart, TurnLiveness}};
 use kaijutsu_types::BlockKind;
 use kaijutsu_types::ContextId;
 
@@ -25,6 +25,7 @@ const NOTIFICATION_DURATION: f64 = 5.0;
 /// Drift state resource — populated by polling, consumed by widgets and constellation.
 #[derive(Resource, Default)]
 pub struct DriftState {
+    pub turns: TurnLiveness,
     /// All contexts registered in the drift router.
     pub contexts: Vec<ContextInfo>,
     /// Staged (pending) drift operations.
@@ -40,6 +41,10 @@ pub struct DriftState {
 }
 
 impl DriftState {
+    pub(super) fn forget_turns(&mut self) {
+        self.turns.forget(&mut self.contexts);
+        self.last_poll = None;
+    }
 
     fn poll_due(&self, elapsed: f64) -> bool {
         match self.last_poll {
@@ -119,10 +124,10 @@ fn poll_drift_state(
 
     bevy::tasks::IoTaskPool::get()
         .spawn(async move {
-            // Fetch contexts
+            let started = ListingStart::default();
             match handle.list_contexts().await {
                 Ok(contexts) => {
-                    let _ = tx.send(RpcResultMessage::DriftContextsReceived { contexts });
+                    let _ = tx.send(RpcResultMessage::DriftContextsReceived { started, contexts });
                 }
                 Err(e) => {
                     log::debug!("drift poll: list_all_contexts failed: {e}");
@@ -149,16 +154,21 @@ fn poll_drift_state(
 fn update_drift_state(
     mut drift_state: ResMut<DriftState>,
     mut events: MessageReader<RpcResultMessage>,
+    mut server_events: MessageReader<ServerEventMessage>,
 ) {
     for event in events.read() {
         match event {
-            RpcResultMessage::DriftContextsReceived { contexts } => {
+            RpcResultMessage::DriftContextsReceived { started, contexts } => {
+                let mut contexts = contexts.clone();
+                if !drift_state.turns.reconcile(*started, &mut contexts) {
+                    continue;
+                }
                 if !drift_state.loaded {
                     log::info!("DriftState: initial load, {} contexts", contexts.len());
                 } else {
                     log::debug!("DriftState: poll, {} contexts", contexts.len());
                 }
-                drift_state.contexts = contexts.clone();
+                drift_state.contexts = contexts;
                 drift_state.loaded = true;
             }
             RpcResultMessage::DriftQueueReceived { staged } => {
@@ -173,6 +183,16 @@ fn update_drift_state(
                 log::info!("DriftState: joined context = {}", membership.context_id);
             }
             _ => {}
+        }
+    }
+    for ServerEventMessage(event) in server_events.read() {
+        // Keep block traffic from invalidating every roster widget.
+        let state = drift_state.bypass_change_detection();
+        if state.turns.observe(event, &mut state.contexts) {
+            drift_state.set_changed();
+        }
+        if matches!(event, kaijutsu_client::ServerEvent::Reconnected) {
+            drift_state.last_poll = None;
         }
     }
 }
@@ -218,10 +238,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn turn_liveness_dock_follows_events_between_listings() {
+        use kaijutsu_client::{ServerEvent, TurnOrigin};
+        let context_id = ContextId::new();
+        let principal_id = kaijutsu_types::PrincipalId::new();
+        let turn_id = kaijutsu_types::TurnId::new();
+        let context = crate::view::time_well::scene::tests::minimal_ctx(context_id);
+        let mut app = App::new();
+        app.insert_resource(DriftState { contexts: vec![context], ..Default::default() })
+            .add_message::<ServerEventMessage>().add_message::<RpcResultMessage>()
+            .add_systems(Update, update_drift_state);
+        app.world_mut().write_message(ServerEventMessage(ServerEvent::TurnStarted {
+            context_id, principal_id, turn_id,
+        }));
+        app.update();
+        assert!(app.world().resource::<DriftState>().contexts[0].hud.turn_in_flight);
+        let stale = RpcResultMessage::DriftContextsReceived {
+            started: ListingStart::default(), contexts: app.world().resource::<DriftState>().contexts.clone(),
+        };
+        app.world_mut().write_message(ServerEventMessage(ServerEvent::TurnFailed {
+            context_id, principal_id, turn_id, error: "stream ended".into(), origin: TurnOrigin::Interactive,
+        }));
+        app.update();
+        assert!(!app.world().resource::<DriftState>().contexts[0].hud.turn_in_flight);
+        app.world_mut().write_message(stale);
+        app.update();
+        let state = app.world().resource::<DriftState>();
+        assert!(!state.contexts[0].hud.turn_in_flight);
+        assert!(state.turns.changed_since_listing(context_id), "the old poll must not clear a failure lamp");
+    }
+
+    #[test]
     fn active_route_cold_join_needs_an_immediate_context_listing() {
         let context_id = ContextId::new();
         let mut app = App::new();
-        app.init_resource::<DriftState>().add_message::<RpcResultMessage>()
+        app.init_resource::<DriftState>().add_message::<RpcResultMessage>().add_message::<ServerEventMessage>()
             .add_systems(Update, update_drift_state);
         app.world_mut().write_message(RpcResultMessage::ContextJoined {
             membership: kaijutsu_client::ContextMembership {

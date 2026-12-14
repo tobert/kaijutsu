@@ -90,7 +90,7 @@ pub fn handle_interrupt(
             let handle = actor.handle.clone();
             bevy::tasks::IoTaskPool::get()
                 .spawn(async move {
-                    match handle.interrupt_context(ctx_id, effective_immediate).await {
+                    match handle.interrupt_if_active(ctx_id, effective_immediate).await {
                         Ok(success) => {
                             log::debug!(
                                 "interrupt_context: ctx={}, immediate={}, success={}",

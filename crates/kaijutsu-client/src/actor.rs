@@ -1778,6 +1778,19 @@ impl ActorHandle {
 
     // ── Interrupt ───────────────────────────────────────────────────────
 
+    /// Keyboard interrupts target active turns. An unconditional interrupt also
+    /// closes a yielded continuation. The turn can still end between RPCs.
+    pub async fn interrupt_if_active(
+        &self,
+        context_id: ContextId,
+        immediate: bool,
+    ) -> Result<bool, CallError> {
+        if !self.turn_in_flight(context_id).await? {
+            return Ok(false);
+        }
+        self.interrupt_context(context_id, immediate).await
+    }
+
     #[tracing::instrument(skip(self))]
     pub async fn interrupt_context(
         &self,
@@ -4019,6 +4032,30 @@ pub fn spawn_actor_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn turn_liveness_keyboard_interrupt_checks_the_kernel_before_closing_a_continuation() {
+        for active in [false, true] {
+            let (actor, mut commands) = ActorHandle::never_answers_for_test();
+            let id = ContextId::new();
+            let task = tokio::spawn(async move { actor.interrupt_if_active(id, true).await });
+            let RpcCommand::TurnInFlight { context_id, reply } = commands.0.recv().await.unwrap().command else {
+                panic!("an idle interrupt closes the continuation window");
+            };
+            assert_eq!(context_id, id);
+            reply.send(Ok(active)).unwrap();
+            if active {
+                let RpcCommand::InterruptContext { context_id, immediate, reply } = commands.0.recv().await.unwrap().command else {
+                    panic!("expected an interrupt");
+                };
+                assert_eq!(context_id, id);
+                assert!(immediate);
+                reply.send(Ok(true)).unwrap();
+            }
+            assert!(commands.0.recv().await.is_none());
+            assert_eq!(task.await.unwrap().unwrap(), active);
+        }
+    }
 
     /// A panic in the actor's task reaches both status channels as
     /// `Terminal`, naming the panic.

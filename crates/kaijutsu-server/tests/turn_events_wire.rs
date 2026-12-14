@@ -61,12 +61,11 @@ fn assign_turn_identity(
         .unwrap();
 }
 
-/// Bind the read-only shell, the tool these turns call: its builtins run
-/// without the writable shell's approval gate.
-async fn grant_read_only_shell(kj: &kaijutsu_client::KernelHandle, context: ContextId) {
-    let grant = kj.execute_kj_quiet(context,
-        &["binding".into(), "allow".into(), "facade:shell_readonly".into(), context.to_string()]).await.unwrap();
-    assert_eq!(grant.exit_code, 0, "{}", grant.stderr);
+async fn grant(kj: &KernelHandle, context: ContextId, capability: &str) {
+    let root = kaijutsu_client::choose_parent(None, &kj.list_contexts().await.unwrap()).unwrap();
+    let result = kj.execute_kj_quiet(root.context_id,
+        &["binding".into(), "allow".into(), capability.into(), context.to_string()]).await.unwrap();
+    assert_eq!(result.exit_code, 0, "{}", result.stderr);
 }
 
 /// Drain the turn push channel until a terminal event for `context` arrives.
@@ -132,14 +131,21 @@ fn interactive_turn_pushes_completed_with_its_output_block() {
             .await
             .expect("prompt accepted");
 
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        let ServerEvent::TurnStarted { turn_id: started, context_id, .. } = first else {
+            panic!("expected the interactive start before its outcome: {first:?}");
+        };
+        assert_eq!(context_id, ctx);
         let output_block_id = match recv_turn_event(&mut rx, ctx).await {
             ServerEvent::TurnCompleted {
                 context_id,
                 output_block_id,
+                turn_id,
                 stop_reason,
                 origin,
                 ..
             } => {
+                assert_eq!(turn_id, started);
                 assert_eq!(context_id, ctx);
                 assert_eq!(
                     stop_reason,
@@ -246,12 +252,6 @@ fn cancelled_turn_pushes_a_cancelled_stop_reason() {
 /// with a seed has, until now, had no way to learn the child acted
 /// (`request_child_turn` is fire-and-forget); it can now wait on this push
 /// instead of polling the child's block log.
-///
-/// This is also the ONE path that actually publishes `turn.requested` — an
-/// interactive `prompt()` calls `spawn_llm_for_prompt` directly and never
-/// touches the bus, so `onTurnStarted` can only be observed on the autonomous
-/// (`kj fork`/`kj drive`/drift) path. Hence this test, not the interactive
-/// one above, is where `TurnStarted` gets exercised.
 #[test]
 fn autonomous_fork_turn_pushes_started_then_completed_for_the_child() {
     run_local(|| async {
@@ -263,6 +263,7 @@ fn autonomous_fork_turn_pushes_started_then_completed_for_the_child() {
         let (kernel, _) = client.bind_kernel().await.unwrap();
 
         let main_ctx = create_context(&kernel, "parent").await.unwrap();
+        grant(&kernel, main_ctx, "fork").await;
         assign_turn_identity(&server, main_ctx, actor);
         let _joined = kernel.join_context(main_ctx, "test").await.unwrap();
 
@@ -631,7 +632,7 @@ fn a_shell_result_rehydrates_as_the_model_received_it() {
         let context = create_context(&kj, "shell-replay").await.unwrap();
         assign_turn_identity(&server, context, PrincipalId::new());
         kj.join_context(context, "shell-replay").await.unwrap();
-        grant_read_only_shell(&kj, context).await;
+        grant(&kj, context, "facade:shell_readonly").await;
         let done = |stop: &str| StreamEvent::Done { stop_reason: Some(stop.into()), input_tokens: None, output_tokens: None, extra: None };
         let (mock, sent) = MockClient::new("").with_scripted_stream(vec![
             vec![StreamEvent::ToolUse { id: "replay-shell".into(), name: "shell_readonly".into(),
@@ -697,7 +698,7 @@ fn a_model_reads_structured_output_once() {
         let context = create_context(&kj, "data-once").await.unwrap();
         assign_turn_identity(&server, context, PrincipalId::new());
         kj.join_context(context, "data-once").await.unwrap();
-        grant_read_only_shell(&kj, context).await;
+        grant(&kj, context, "facade:shell_readonly").await;
         let done = |stop: &str| StreamEvent::Done { stop_reason: Some(stop.into()), input_tokens: None, output_tokens: None, extra: None };
         let shell = |id: &str, command: &str| StreamEvent::ToolUse { id: id.into(), name: "shell_readonly".into(),
             input: serde_json::json!({"command": command}), signature: None };
@@ -836,7 +837,7 @@ fn a_failing_shell_result_marks_stderr_and_sends_no_json() {
         let context = create_context(&kj, "shell-stderr").await.unwrap();
         assign_turn_identity(&server, context, PrincipalId::new());
         kj.join_context(context, "shell-stderr").await.unwrap();
-        grant_read_only_shell(&kj, context).await;
+        grant(&kj, context, "facade:shell_readonly").await;
         let done = |stop: &str| StreamEvent::Done { stop_reason: Some(stop.into()), input_tokens: None, output_tokens: None, extra: None };
         let (mock, sent) = MockClient::new("").with_scripted_stream(vec![
             vec![StreamEvent::ToolUse { id: "stderr-shell".into(), name: "shell_readonly".into(),
@@ -1402,6 +1403,7 @@ fn kj_listen_renders_the_last_phrase_skips_a_silent_track_and_reports_an_unknown
         // kernel reaches live track state; the driven track above is this
         // test's private scheduler.
         let heard = create_context(&kj, "heard-player").await.unwrap();
+        grant(&kj, heard, "transport").await;
         let attached = kj.execute_kj_quiet(heard, &["transport".into(), "attach".into(), "--track".into(), "heard-band".into()]).await.unwrap();
         assert_eq!(attached.exit_code, 0, "{}", attached.stderr);
         let heard_score = server.kernel_db.lock().get_track("heard-band").unwrap().unwrap().score_context_id.unwrap();

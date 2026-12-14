@@ -225,7 +225,7 @@ pub(super) async fn handle_colon_line(bridge: &KernelBridge, app: &mut App, ctx:
             if force || !app.any_turn_running() {
                 app.quit = true;
             } else {
-                app.note("a turn this client started is still running — :q! quits anyway");
+                app.note("a turn is still running — :q! quits anyway");
             }
         }
         ColonVerb::Unknown => app.note(format!("not a tui command: {line}")),
@@ -239,20 +239,16 @@ pub(super) async fn interrupt_ctrl_c(bridge: &KernelBridge, app: &mut App, ladde
         return;
     };
     let now = Instant::now();
-    let mut step = ladder.press(now, app.turn_running(ctx));
-    if step == InterruptStep::Nothing {
-        // An attach mid-turn missed TurnStarted. The listing may be a few seconds old.
-        match bridge.actor().turn_in_flight(ctx).await {
-            Ok(true) => step = ladder.press(now, true),
-            Ok(false) => return app.note("nothing to interrupt — :q quits"),
-            Err(e) => return app.note(format!("cannot check turn before interrupt: {e}")),
-        }
-    }
-    let immediate = step != InterruptStep::Soft;
+    let step = ladder.press(now, app.turn_running(ctx));
+    let immediate = matches!(step, InterruptStep::Hard | InterruptStep::HardAndClear);
     let accepted = match bridge.interrupt_context(ctx, immediate).await {
         Ok(accepted) => accepted,
         Err(e) => return app.note(format!("interrupt failed: {e:#}")),
     };
+    if accepted && step == InterruptStep::Nothing {
+        // Attach can miss the start. Arm escalation after a successful soft interrupt.
+        ladder.press(now, true);
+    }
     if step == InterruptStep::HardAndClear {
         clear_draft(app, ctx);
         app.note(if accepted { "aborted, draft cleared" } else { "nothing to interrupt, draft cleared" });

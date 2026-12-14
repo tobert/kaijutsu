@@ -216,10 +216,12 @@ pub(super) async fn on_server_event(
         // forget rather than carry a flag nothing will clear.
         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
             app.forget_turn_liveness();
+            refresh.wanted = true;
+            refresh.interval.reset_immediately();
             if let Ok(cells) = bridge.actor().registers_get().await {
                 let _ = app.compose.replace_registers(&cells);
             }
-            app.note(format!("{n} kernel events lost; turn liveness and registers resynced"));
+            app.note(format!("{n} kernel events lost; refreshing turn activity and registers"));
             frame.dirty = true;
             return;
         }
@@ -232,13 +234,16 @@ pub(super) async fn on_server_event(
         frame.dirty = true;
         picker_stale = true;
     }
-    if mark_turn_liveness(app, &event) {
+    let turn_changed = mark_turn_liveness(app, &event);
+    if turn_changed {
         frame.dirty = true;
         picker_stale = true;
-        if matches!(event, ServerEvent::TurnCompleted { .. } | ServerEvent::TurnFailed { .. }) {
-            refresh.wanted = true;
-            refresh.interval.reset_immediately();
-        }
+    }
+    if matches!(event, ServerEvent::Reconnected)
+        || (turn_changed && matches!(event, ServerEvent::TurnCompleted { .. } | ServerEvent::TurnFailed { .. }))
+    {
+        refresh.wanted = true;
+        refresh.interval.reset_immediately();
     }
     // Another client's yank or delete, between keys: the registers take it,
     // the clipboard does not.
@@ -497,6 +502,15 @@ mod tests {
         super::super::Refresh { interval: tokio::time::interval(Duration::from_secs(5)), task: None, wanted: false }
     }
 
+    #[tokio::test]
+    async fn turn_liveness_reconnect_requests_a_fresh_listing_even_without_a_known_turn() {
+        let bridge = KernelBridge::never_answers_for_test();
+        let mut app = App::new("player");
+        let (mut frame, mut refresh) = (frame(), refresh_state());
+        on_server_event(&bridge, &mut app, &mut frame, &mut refresh, Ok(ServerEvent::Reconnected)).await;
+        assert!(refresh.wanted);
+    }
+
     /// With the picker up, a kernel event that moves a row's flag redraws
     /// the rows now, not on the 5s round.
     #[test]
@@ -513,12 +527,13 @@ mod tests {
             assert!(!app.overlay.picker().unwrap().active[0].running);
 
             let (mut frame, mut refresh) = (frame(), refresh_state());
-            let started = ServerEvent::TurnStarted { turn_id: kaijutsu_types::TurnId::new(), context_id: id, principal_id: PrincipalId::new() };
+            let turn_id = kaijutsu_types::TurnId::new();
+            let started = ServerEvent::TurnStarted { turn_id, context_id: id, principal_id: PrincipalId::new() };
             on_server_event(&bridge, &mut app, &mut frame, &mut refresh, Ok(started)).await;
             assert!(app.overlay.picker().unwrap().active[0].running, "the `running` flag is live");
 
             let done = ServerEvent::TurnCompleted {
-                turn_id: kaijutsu_types::TurnId::new(),
+                turn_id,
                 context_id: id,
                 principal_id: PrincipalId::new(),
                 output_block_id: None,

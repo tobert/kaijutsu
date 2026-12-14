@@ -315,18 +315,8 @@ pub(super) fn release_cold(app: &mut App, feeds: &mut Feeds) {
     }
 }
 
-/// Track which contexts this client believes have a turn running — the
-/// partial signal `App::turns_running` documents: it is set here on
-/// `ServerEvent::TurnStarted` (the other setter is `compose_key`'s own
-/// submit) and cleared on `TurnCompleted`/`TurnFailed`.
 pub(super) fn mark_turn_liveness(app: &mut App, event: &ServerEvent) -> bool {
-    match event {
-        ServerEvent::TurnStarted { context_id, .. } => app.mark_turn_running(*context_id),
-        ServerEvent::TurnCompleted { context_id, .. } | ServerEvent::TurnFailed { context_id, .. } => {
-            app.mark_turn_ended(*context_id)
-        }
-        _ => false,
-    }
+    app.turns.observe(event, &mut app.contexts)
 }
 
 /// Apply one feed event to its mirror.
@@ -511,14 +501,11 @@ pub(super) fn land_rehydrate(
     match applied {
         Ok(()) => {
             reconcile_draft(app, context_id);
-            // Reset turn liveness on reconnect because the stream carrying
-            // TurnCompleted/TurnFailed was broken.
-            app.forget_turn_liveness();
             // A rerun is owed: the recovery is not over, and
             // `rerun_if_stale` speaks for it.
             if !feeds.stale.contains(&context_id) {
                 feeds.reruns.remove(&context_id);
-                app.note("reconnected; context rehydrated; turn liveness reset");
+                app.note("context rehydrated");
             }
         }
         Err(e) => abandon_rehydrate(app, feeds, context_id, e),
@@ -605,6 +592,40 @@ pub(super) mod tests {
     }
 
     // Turn liveness
+
+    #[test]
+    fn turn_liveness_finishing_one_admission_preserves_the_next() {
+        let context_id = ContextId::new();
+        let principal_id = PrincipalId::new();
+        let mut app = App::new("player");
+        let first = kaijutsu_types::TurnId::new();
+        let second = kaijutsu_types::TurnId::new();
+        for turn_id in [first, second] {
+            mark_turn_liveness(&mut app, &ServerEvent::TurnStarted { turn_id, context_id, principal_id });
+        }
+        for turn_id in [first, second] {
+            mark_turn_liveness(&mut app, &ServerEvent::TurnFailed {
+                turn_id, context_id, principal_id, error: "stream ended".into(), origin: TurnOrigin::Interactive,
+            });
+            assert_eq!(app.any_turn_running(), turn_id == first);
+        }
+    }
+
+    #[test]
+    fn turn_liveness_resets_on_reconnect_and_survives_later_document_repair() {
+        let mut app = App::new("player");
+        let id = ContextId::new();
+        watched(&mut app, id);
+        let (mut feeds, _rx) = feeds_for_test();
+        app.mark_turn_running(id);
+        assert!(mark_turn_liveness(&mut app, &ServerEvent::Reconnected));
+        assert!(!app.any_turn_running());
+        let other = ContextId::new();
+        app.mark_turn_running(other);
+        app.views.get_mut(&id).unwrap().mirror.begin_rehydrate();
+        assert!(land_rehydrate(&mut app, &mut feeds, id, vec![], 7));
+        assert!(app.turn_running(other));
+    }
 
     #[test]
     fn turn_started_marks_the_context_running() {
@@ -853,7 +874,7 @@ pub(super) mod tests {
 
     /// A context that overflows during every round must settle: after
     /// `MAX_RERUNS` reruns the view says it may be stale and stops, and only
-    /// the round that ends a recovery posts "reconnected".
+    /// the round that ends a recovery posts "context rehydrated".
     #[test]
     fn a_rehydrate_that_always_overflows_stops_after_a_few_reruns() {
         let runtime = tokio::runtime::Builder::new_current_thread().build().expect("build a runtime");
@@ -874,8 +895,8 @@ pub(super) mod tests {
             feeds.hydrating.remove(&id);
             assert!(land_rehydrate(&mut app, &mut feeds, id, vec![a.clone()], 7));
             assert!(
-                app.notice().is_none_or(|n| !n.starts_with("reconnected")),
-                "a round that owes a rerun is not yet a reconnect"
+                app.notice() != Some("context rehydrated"),
+                "an incomplete repair must not announce success"
             );
             rerun_if_stale(&bridge, &mut app, id, &mut feeds);
             if !feeds.hydrating.contains(&id) {
@@ -891,7 +912,7 @@ pub(super) mod tests {
         // A later clean landing is a fresh recovery with a fresh budget.
         feeds.hydrating.remove(&id);
         assert!(land_rehydrate(&mut app, &mut feeds, id, vec![a.clone()], 8));
-        assert!(app.notice().unwrap().starts_with("reconnected"));
+        assert_eq!(app.notice(), Some("context rehydrated"));
     }
 
     /// A round with no overflow behind it leaves nothing owing.

@@ -2780,8 +2780,8 @@ impl kernel::Server for KernelImpl {
 
     /// Forward `TurnFlow` lifecycle events to the subscriber's `TurnEvents` callback.
     ///
-    /// Outcome topics (`turn.completed` / `turn.failed`) disconnect on overflow so the
-    /// client resyncs; `turn.requested` logs and continues since the turn outcome still lands.
+    /// A single ordered queue keeps quick outcomes behind their starts.
+    /// On overflow disconnect so the client resynchronizes.
     fn subscribe_turn_events(
         self: Rc<Self>,
         params: kernel::SubscribeTurnEventsParams,
@@ -2797,11 +2797,8 @@ impl kernel::Server for KernelImpl {
                 (conn.cancel_token(), conn.disconnect_token())
             };
 
+            let mut events = turn_flows.subscribe("turn.*");
             tokio::task::spawn_local(async move {
-                // Separate subscriptions isolate critical turn outcomes from `requested` bursts.
-                let mut completed = turn_flows.subscribe("turn.completed");
-                let mut failed = turn_flows.subscribe("turn.failed");
-                let mut requested = turn_flows.subscribe("turn.requested");
                 let mut health = SubscriberHealth::new(SUBSCRIBER_FAILURE_STREAK_TIMEOUT);
                 const CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
                 log::debug!("Started turn-events subscription for kernel {}", kernel_id);
@@ -2812,7 +2809,7 @@ impl kernel::Server for KernelImpl {
                             log::debug!("turn-events bridge cancelled with connection");
                             break;
                         }
-                        Some(ev) = completed.recv_event() => {
+                        Some(ev) = events.recv_event() => {
                             let msg = match ev {
                                 kaijutsu_kernel::flows::FlowRecv::Message(m) => m,
                                 kaijutsu_kernel::flows::FlowRecv::Terminated(info) => {
@@ -2860,32 +2857,6 @@ impl kernel::Server for KernelImpl {
                                     drop(_enter);
                                     await_editor_callback(req.send().promise, CALLBACK_TIMEOUT, kernel_id).await
                                 }
-                                other => {
-                                    log::error!(
-                                        "turn.completed subscription delivered {}: bus routing bug",
-                                        other.subject()
-                                    );
-                                    true
-                                }
-                            }
-                        }
-                        Some(ev) = failed.recv_event() => {
-                            let msg = match ev {
-                                kaijutsu_kernel::flows::FlowRecv::Message(m) => m,
-                                kaijutsu_kernel::flows::FlowRecv::Terminated(info) => {
-                                    tracing::error!(
-                                        kernel = %kernel_id,
-                                        topic = info.topic,
-                                        delivered = info.delivered,
-                                        "turn-events subscriber fell behind — dropping \
-                                         the connection so it resyncs rather than \
-                                         missing a turn outcome"
-                                    );
-                                    disconnect.cancel("a turn-events subscriber fell too far behind");
-                                    break;
-                                }
-                            };
-                            match msg.payload {
                                 TurnFlow::Failed {
                                     turn_id,
                                     context_id,
@@ -2911,33 +2882,6 @@ impl kernel::Server for KernelImpl {
                                     drop(_enter);
                                     await_editor_callback(req.send().promise, CALLBACK_TIMEOUT, kernel_id).await
                                 }
-                                ref other => {
-                                    log::error!(
-                                        "turn.failed subscription delivered {}: bus routing bug",
-                                        other.subject()
-                                    );
-                                    true
-                                }
-                            }
-                        }
-                        Some(ev) = requested.recv_event() => {
-                            let msg = match ev {
-                                kaijutsu_kernel::flows::FlowRecv::Message(m) => m,
-                                // Recoverable by reading; log and keep the connection.
-                                kaijutsu_kernel::flows::FlowRecv::Terminated(info) => {
-                                    tracing::warn!(
-                                        kernel = %kernel_id,
-                                        topic = info.topic,
-                                        delivered = info.delivered,
-                                        "turn-started subscriber fell behind — a client \
-                                         may widen its block subscription late and miss \
-                                         that turn's pushed blocks; the outcome push \
-                                         still lands"
-                                    );
-                                    continue;
-                                }
-                            };
-                            match msg.payload {
                                 TurnFlow::Requested {
                                     turn_id,
                                     context_id,
@@ -2952,13 +2896,6 @@ impl kernel::Server for KernelImpl {
                                         p.set_principal_id(principal_id.as_bytes());
                                     }
                                     await_editor_callback(req.send().promise, CALLBACK_TIMEOUT, kernel_id).await
-                                }
-                                other => {
-                                    log::error!(
-                                        "turn.requested subscription delivered {}: bus routing bug",
-                                        other.subject()
-                                    );
-                                    true
                                 }
                             }
                         }

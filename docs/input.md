@@ -86,15 +86,16 @@ backend and model. An effort in parentheses comes from the context slot.
 A provider may apply its own defaults. At narrow widths, work and review
 indicators take priority. Check `kj context info` for the full slot.
 
-`turn active` means the kernel saw an admitted turn at the last refresh.
+Both clients show `turn active` from turn events or a recent context
+listing. A delayed listing cannot override a start or outcome received
+while the listing was in flight.
 The TUI can show a more specific phase from the stream or a running block.
 An ask identifies a wait for review. A running tool does not tell us
 whether the underlying job has finished.
 
 In TUI conversation mode press `Ctrl+C` once to stop after the current
 step. Press again to abort. A third press in the same sequence also clears
-the draft. If you attached mid-turn, the first press checks the kernel
-when the start event was missed. An idle press leaves the draft alone.
+the draft. Keyboard interrupts check the kernel for active work first. An idle press leaves the draft alone.
 
 Press `Ctrl+Z` to open the context's kaish REPL. A second press suspends
 the TUI even if the kernel is still opening the REPL. Run `fg` in the host

@@ -28,6 +28,7 @@ pub mod sftp;
 pub mod share_server;
 pub mod ssh;
 pub mod subscriptions;
+pub mod turn_liveness;
 
 // Generated Cap'n Proto code
 pub mod kaijutsu_capnp {

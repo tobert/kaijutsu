@@ -21,6 +21,16 @@ pub struct TurnRequest {
     pub score: Option<crate::hyoushigi::model::ScoreIntent>,
 }
 
+impl TurnRequest {
+    fn publish_start(&self, kernel: &Kernel, turn_id: TurnId) {
+        kernel.turn_flows().publish(TurnFlow::Requested {
+            turn_id, context_id: self.context_id, after_block_id: self.after_block_id,
+            content: self.content.clone(), principal_id: self.principal_id,
+            continuation_epoch: self.continuation_epoch,
+        });
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TurnAdmission {
     Accepted { turn_id: TurnId, work_id: Option<kaijutsu_hyoushigi::WorkId> },
@@ -119,12 +129,7 @@ impl Kernel {
             if let Some((id, timeline)) = score { timeline.lock().cancel(id); }
             return Err(error);
         }
-        self.turn_flows().publish(TurnFlow::Requested {
-            turn_id,
-            context_id: request.context_id, after_block_id: request.after_block_id,
-            content: request.content, principal_id: request.principal_id,
-            continuation_epoch: request.continuation_epoch,
-        });
+        request.publish_start(self, turn_id);
         // The worker cannot publish a terminal event ahead of Requested.
         let _ = release.send(());
         Ok(TurnAdmission::Accepted { turn_id, work_id })
@@ -194,6 +199,10 @@ pub(crate) fn queue_startup(
                     tracing::info!(context.id = %request.context_id, block.id = %request.after_block_id,
                         "Input joined the running turn");
                     return Ok(());
+                }
+                // An interactive submit can join another turn without starting one.
+                if origin == TurnOrigin::Interactive {
+                    request.publish_start(&host, turn_id);
                 }
                 let tool_ctx = match tool_ctx {
                     Some(context) => context,

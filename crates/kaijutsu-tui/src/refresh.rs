@@ -2,7 +2,7 @@
 //! whose [`Refreshed`] answers land through `select!` without blocking input.
 //! Single-flight; open asks arrive via the actor's ledger watch instead.
 
-use kaijutsu_client::{ContextInfo, TrackInfo};
+use kaijutsu_client::{ContextInfo, TrackInfo, turn_liveness::ListingStart};
 
 use crate::app::App;
 use crate::bridge::KernelBridge;
@@ -12,6 +12,7 @@ use crate::picker;
 /// it had, the way the loop always has.
 #[derive(Default)]
 pub struct Refreshed {
+    pub started: ListingStart,
     pub contexts: Option<Vec<ContextInfo>>,
     pub tracks: Option<Vec<TrackInfo>>,
     /// A failed `list_contexts` round. The rank and the hot set it drives
@@ -27,12 +28,13 @@ pub struct Refreshed {
 
 /// Run one round against the kernel. Every await in the refresh lives here.
 pub async fn fetch(bridge: KernelBridge, epoch: u64) -> Refreshed {
+    let started = ListingStart::default();
     let (contexts, context_error) = match bridge.list_contexts().await {
         Ok(contexts) => (Some(contexts), None),
         Err(error) => (None, Some(format!("cannot refresh the context rank: {error}"))),
     };
     let tracks = bridge.actor().list_tracks().await.ok();
-    Refreshed { contexts, tracks, context_error, epoch }
+    Refreshed { started, contexts, tracks, context_error, epoch }
 }
 
 /// Fold a finished round into the app. No await: this runs on the loop.
@@ -49,8 +51,9 @@ pub fn apply(app: &mut App, refreshed: Refreshed) {
 
     // A listing stored while this round ran (the context a `Ctrl+Z` create
     // just made) is newer than the round's; the next round picks it up.
-    if let Some(contexts) = refreshed.contexts
+    if let Some(mut contexts) = refreshed.contexts
         && refreshed.epoch == app.listing_epoch()
+        && app.turns.reconcile(refreshed.started, &mut contexts)
     {
         app.set_contexts(contexts);
         if let Some((cur, label)) = prev_live_label {
@@ -158,6 +161,25 @@ mod tests {
             is_mcp_session: false,
             hud: Default::default(),
         }
+    }
+
+    #[test]
+    fn turn_liveness_completion_during_refresh_does_not_reappear() {
+        let mut app = App::new("player");
+        let mut busy = context_row("busy");
+        busy.hud.turn_in_flight = true;
+        app.set_contexts(vec![busy.clone()]);
+        let mut updated = busy.clone();
+        updated.label = "renamed".into();
+        let stale = Refreshed { epoch: app.listing_epoch(), contexts: Some(vec![updated]), ..Default::default() };
+        assert!(app.mark_turn_ended(busy.id));
+        apply(&mut app, stale);
+        assert_eq!(app.contexts[0].label, "renamed");
+        assert!(!app.contexts[0].hud.turn_in_flight);
+        let fresh = Refreshed { epoch: app.listing_epoch(), contexts: Some(vec![busy]), ..Default::default() };
+        apply(&mut app, fresh);
+        assert!(app.contexts[0].hud.turn_in_flight);
+        assert!(!app.any_turn_running(), "a listing alone should not prevent quitting");
     }
 
     /// A round whose listing predates a newer local listing (e.g. `Ctrl+Z` create)

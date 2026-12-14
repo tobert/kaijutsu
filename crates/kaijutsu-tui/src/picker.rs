@@ -125,7 +125,7 @@ fn row_from(info: &ContextInfo, digit: Option<usize>, inputs: &PickerInputs<'_>)
         chatter: inputs.tails.chatter(info.id, inputs.now_millis, CHATTER_WINDOW_MS),
         activity: inputs.activity.contains(&info.id),
         ask: inputs.asks.contains(&info.id),
-        running: info.live_status == Status::Running || inputs.running.contains(&info.id),
+        running: kaijutsu_present::context::active(info.live_status, &info.hud),
         errored: info.live_status == Status::Error,
         paused: info.paused_at.is_some(),
         demoted: info.demoted_at.is_some(),
@@ -266,7 +266,6 @@ pub struct PickerInputs<'a> {
     pub contexts: &'a [ContextInfo],
     pub tracks: &'a [TrackRow],
     pub activity: &'a HashSet<ContextId>,
-    pub running: &'a HashSet<ContextId>,
     pub asks: &'a HashSet<ContextId>,
     pub tails: &'a PickerTails,
     pub current: Option<ContextId>,
@@ -1293,14 +1292,13 @@ pub(crate) mod tests {
     /// A picker over `contexts` and `tracks` with nothing running, asked, or
     /// active, and no context on screen.
     fn built(contexts: &[ContextInfo], tracks: &[TrackRow], now_millis: u64) -> PickerModel {
-        built_with(contexts, tracks, None, &HashSet::new(), &HashSet::new(), now_millis)
+        built_with(contexts, tracks, None, &HashSet::new(), now_millis)
     }
 
     fn built_with(
         contexts: &[ContextInfo],
         tracks: &[TrackRow],
         current: Option<ContextId>,
-        running: &HashSet<ContextId>,
         asks: &HashSet<ContextId>,
         now_millis: u64,
     ) -> PickerModel {
@@ -1308,7 +1306,6 @@ pub(crate) mod tests {
             contexts,
             tracks,
             activity: &HashSet::new(),
-            running,
             asks,
             tails: &PickerTails::new(),
             current,
@@ -1321,7 +1318,6 @@ pub(crate) mod tests {
             contexts,
             tracks,
             activity: &HashSet::new(),
-            running: &HashSet::new(),
             asks: &HashSet::new(),
             tails: &PickerTails::new(),
             current: None,
@@ -1609,10 +1605,10 @@ pub(crate) mod tests {
     fn a_fresh_picker_puts_the_cursor_on_the_context_on_screen() {
         let a = promoted("a", 2_000);
         let r = ctx("r");
-        let model = built_with(&[a.clone(), r.clone()], &[], Some(r.id), &HashSet::new(), &HashSet::new(), 5_000);
+        let model = built_with(&[a.clone(), r.clone()], &[], Some(r.id), &HashSet::new(), 5_000);
         assert_eq!(model.section, Section::Recent);
         assert_eq!(model.selected_context(), Some(r.id));
-        let on_a = built_with(&[a.clone(), r], &[], Some(a.id), &HashSet::new(), &HashSet::new(), 5_000);
+        let on_a = built_with(&[a.clone(), r], &[], Some(a.id), &HashSet::new(), 5_000);
         assert_eq!(on_a.selected_context(), Some(a.id));
     }
 
@@ -1631,7 +1627,7 @@ pub(crate) mod tests {
 
         let mut gone = ctx("gone");
         gone.demoted_at = Some(9_000);
-        let off_screen = built_with(std::slice::from_ref(&r), &[], Some(gone.id), &HashSet::new(), &HashSet::new(), 5_000);
+        let off_screen = built_with(std::slice::from_ref(&r), &[], Some(gone.id), &HashSet::new(), 5_000);
         assert_eq!(off_screen.selected_context(), Some(r.id), "a current context outside ACTIVE/RECENT falls back");
     }
 
@@ -1905,7 +1901,6 @@ pub(crate) mod tests {
                 contexts: &[],
                 tracks: &[],
                 activity: &HashSet::new(),
-                running: &HashSet::new(),
                 asks: &HashSet::new(),
                 tails: &PickerTails::new(),
                 current: None,
@@ -1944,16 +1939,23 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn running_comes_from_the_kernel_status_or_this_clients_turn_set() {
+    fn turn_liveness_picker_sees_an_admission_before_the_first_block() {
+        let mut row = promoted("busy", 1_000);
+        row.hud.turn_in_flight = true;
+        assert!(built(&[row], &[], 5_000).active[0].running);
+    }
+
+    #[test]
+    fn running_comes_from_the_kernel_status_or_admission() {
         let kernel = {
             let mut c = promoted("kernel", 1_000);
             c.live_status = Status::Running;
             c
         };
-        let local = promoted("local", 2_000);
+        let mut local = promoted("local", 2_000);
+        local.hud.turn_in_flight = true;
         let idle = promoted("idle", 3_000);
-        let running: HashSet<ContextId> = [local.id].into();
-        let model = built_with(&[kernel.clone(), local.clone(), idle.clone()], &[], None, &running, &HashSet::new(), 5_000);
+        let model = built_with(&[kernel.clone(), local.clone(), idle.clone()], &[], None, &HashSet::new(), 5_000);
         let of = |id| model.active.iter().find(|r| r.context_id == id).unwrap().running;
         assert!(of(kernel.id));
         assert!(of(local.id));
@@ -1965,7 +1967,7 @@ pub(crate) mod tests {
         let a = promoted("asker", 1_000);
         let b = promoted("quiet", 2_000);
         let asks: HashSet<ContextId> = [a.id].into();
-        let model = built_with(&[a.clone(), b], &[], None, &HashSet::new(), &asks, 5_000);
+        let model = built_with(&[a.clone(), b], &[], None, &asks, 5_000);
         assert!(model.active.iter().find(|r| r.context_id == a.id).unwrap().ask);
         assert_eq!(model.active.iter().filter(|r| r.ask).count(), 1);
         let screen = drawn(&model, None, None, 100, 16);
@@ -1989,7 +1991,6 @@ pub(crate) mod tests {
             contexts: std::slice::from_ref(&a),
             tracks: &[],
             activity: &HashSet::new(),
-            running: &HashSet::new(),
             asks: &asks,
             tails: &tails,
             current: None,

@@ -368,13 +368,15 @@ pub(crate) fn reconcile_switchboard(drift: Res<DriftState>, mut state: ResMut<Sw
             by_id.get(&id).map(|c| LampEntry {
                 context_id: id,
                 effective_activity_ms: effective_activity(c),
-                running: c.live_status == Status::Running,
+                running: kaijutsu_present::context::active(c.live_status, &c.hud),
             })
         })
         .collect();
     // Use `entry().or_default()` so a context first seen already in Error gets its ember.
     for c in &drift.contexts {
-        state.signals.entry(c.id).or_default().reconcile_status(c.live_status);
+        if !drift.turns.changed_since_listing(c.id) {
+            state.signals.entry(c.id).or_default().reconcile_status(c.live_status);
+        }
     }
     state.retain_relevant();
 }
