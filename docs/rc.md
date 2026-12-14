@@ -17,6 +17,16 @@ Config is ordinary host files reached through `LocalBackend`:
   the host with `kaijutsu-server rc reseed [--force]`. Without `--force`,
   reseed installs new files and reports any host files that differ from the
   seed without overwriting them.
+  `rc reseed --diff [--dir <path>]` only reads: it prints how the installed
+  tree differs from the shipped defaults as unified diffs (installed is the
+  old side) and writes nothing, not even a missing directory. It sorts paths
+  into missing, absent on purpose (`.keep`), differs, kept divergence, type
+  or symlink changes, retired, local-only, character authority, and an
+  unchanged count. A character's `<dir>/authority.toml` is named with its
+  status only; its contents are never read. A two-way diff does not show which
+  side changed, and nothing is merged. It cannot be combined with `--force`.
+  Inside the tree, symlinks are compared by target and never followed; the
+  root itself may be a link. A missing root prints a count, not every file.
 - **Local kernel config (`/config/kernel`):** Holds `gate.toml`, `mcp.toml`,
   `theme.toml`, `distillation.md`, and `continuation.md`. Because local config
   points at host secrets and local endpoints, `rc reseed` never overwrites

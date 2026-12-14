@@ -624,6 +624,317 @@ fn relative_link(link_rel: &str, target_rel: &str) -> String {
     out
 }
 
+/// A shipped path and the unified diff (installed old, shipped new) or note
+/// that describes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RcDiffFile {
+    pub path: String,
+    pub diff: String,
+}
+
+/// A path whose kind differs between the shipped and installed trees: a link
+/// against a file, a different link target, a directory, or a symlinked
+/// parent. Described, never diffed through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RcTypeChange {
+    pub path: String,
+    pub shipped: String,
+    pub installed: String,
+    /// A `<path>.keep` file sits beside it.
+    pub kept: bool,
+}
+
+/// How an installed rc tree differs from the embedded defaults, from
+/// [`diff_rc_tree`]. Nothing here was written; every installed path was read
+/// with `symlink_metadata` first and no symlink was followed.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RcDiffReport {
+    /// False when the rc root itself is absent; every shipped path is then missing.
+    pub root_exists: bool,
+    /// Shipped, absent from the install, no `.keep`. File content is an all-`+` hunk.
+    pub missing: Vec<RcDiffFile>,
+    /// Shipped and absent, with a `<path>.keep` beside it: absent on purpose.
+    pub absent_kept: Vec<String>,
+    /// Regular files whose content differs.
+    pub differs: Vec<RcDiffFile>,
+    /// Like `differs`, with a `<path>.keep` beside the file.
+    pub kept_differs: Vec<RcDiffFile>,
+    /// Kind or link-target differences.
+    pub type_changes: Vec<RcTypeChange>,
+    /// Retired seed files and directories (trailing `/`) still installed.
+    pub retired: Vec<String>,
+    /// Installed paths that are neither shipped nor retired. A symlink whose
+    /// target runs out of the rc root says so.
+    pub local_only: Vec<String>,
+    /// Character authority files (`<dir>/authority.toml`), by path and status
+    /// only: never diffed, read, or followed.
+    pub protected: Vec<String>,
+    /// Shipped paths identical to their install.
+    pub unchanged: usize,
+}
+
+/// Compare the installed rc tree at `root` with the embedded seeds and write
+/// nothing: no directory is created, and no symlink is followed (a symlinked
+/// parent directory is reported, not entered). A missing `root` reports every
+/// shipped path missing. Link escapes are judged lexically from the link's own
+/// directory; a chain of links is not resolved.
+pub fn diff_rc_tree(root: &std::path::Path) -> std::io::Result<RcDiffReport> {
+    use std::collections::BTreeSet;
+    use std::io::{Error, ErrorKind};
+
+    let mut report = RcDiffReport::default();
+    match std::fs::metadata(root) {
+        Ok(m) if m.is_dir() => report.root_exists = true,
+        Ok(_) => {
+            return Err(Error::new(ErrorKind::InvalidInput, format!("{} is not a directory", root.display())));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+
+    let seeds = seed_files();
+    let known: std::collections::HashSet<String> = seeds.iter().map(|(p, _)| p.clone()).collect();
+    let mut claimed: BTreeSet<String> = BTreeSet::new();
+    // Installed is the before side, shipped the after side. The paths carry
+    // the side so a viewer's `a/` and `b/` prefixes read `a/installed/<rel>`.
+    let unified = |rel: &str, old: Option<&str>, new: &str| -> std::io::Result<String> {
+        let (old_path, new_path) = (format!("installed/{rel}"), format!("shipped/{rel}"));
+        let spec = match old {
+            Some(before) => kaijutsu_diff::FileSpec {
+                old_path: &old_path,
+                new_path: &new_path,
+                change: kaijutsu_diff::FileChange::Modified,
+                before,
+                after: new,
+            },
+            None => kaijutsu_diff::FileSpec::added(&new_path, new),
+        };
+        match kaijutsu_diff::diff(&[spec], &kaijutsu_diff::DiffOptions::default()) {
+            Ok(model) => Ok(kaijutsu_diff::format(&model)),
+            Err(kaijutsu_diff::DiffError::LineEndingsOnly { .. }) => {
+                Ok("the files differ only in line endings; no diff shown\n".to_string())
+            }
+            Err(e) => Err(Error::new(ErrorKind::InvalidData, format!("{rel}: {e}"))),
+        }
+    };
+
+    for (path, content) in &seeds {
+        let Some(rel) = rc_relpath(path) else { continue };
+        claimed.insert(rel.to_string());
+        if is_authority_path(rel) {
+            report.protected.push(authority_status(root, rel)?);
+            continue;
+        }
+        let kept = is_kept(root, rel);
+        let want_link = seed_link_target(path, content, &known).and_then(|t| {
+            let target_rel = rc_relpath(&canonical_link_target(path, &t))?.to_string();
+            Some(relative_link(rel, &target_rel))
+        });
+        let shipped_desc = match &want_link {
+            Some(t) => format!("symlink -> {t}"),
+            None => "regular file".to_string(),
+        };
+
+        // A symlink or file standing where a parent directory belongs blocks the path.
+        let mut blocked: Option<(String, String)> = None;
+        let mut absent_parent = false;
+        let mut prefix = String::new();
+        for part in rel.split('/').take(rel.matches('/').count()) {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            match std::fs::symlink_metadata(root.join(&prefix)) {
+                Ok(m) if m.is_dir() => {}
+                Ok(m) if m.file_type().is_symlink() => {
+                    let t = std::fs::read_link(root.join(&prefix))?.to_string_lossy().into_owned();
+                    blocked = Some((prefix.clone(), format!("parent {prefix}/ is a symlink -> {t}; not followed")));
+                    break;
+                }
+                Ok(_) => {
+                    blocked = Some((prefix.clone(), format!("parent {prefix} is not a directory")));
+                    break;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    absent_parent = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some((_, installed)) = blocked {
+            report.type_changes.push(RcTypeChange { path: rel.to_string(), shipped: shipped_desc, installed, kept });
+            continue;
+        }
+
+        let meta = if absent_parent {
+            None
+        } else {
+            match std::fs::symlink_metadata(root.join(rel)) {
+                Ok(m) => Some(m),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            }
+        };
+        let Some(meta) = meta else {
+            if kept {
+                report.absent_kept.push(rel.to_string());
+            } else {
+                let diff = match &want_link {
+                    Some(t) => format!("symlink -> {t}\n"),
+                    None => unified(rel, None, content)?,
+                };
+                report.missing.push(RcDiffFile { path: rel.to_string(), diff });
+            }
+            continue;
+        };
+
+        let dest = root.join(rel);
+        let installed_desc = if meta.file_type().is_symlink() {
+            let t = std::fs::read_link(&dest)?.to_string_lossy().into_owned();
+            let esc = if link_escapes(rel, &t) { " (target escapes the rc root; not read)" } else { "" };
+            Some(format!("symlink -> {t}{esc}"))
+        } else if meta.is_dir() {
+            Some("directory".to_string())
+        } else if !meta.is_file() {
+            Some("special file".to_string())
+        } else {
+            None
+        };
+        match (&want_link, installed_desc) {
+            (Some(want), Some(got)) if got == format!("symlink -> {want}") => report.unchanged += 1,
+            (_, Some(got)) => {
+                report.type_changes.push(RcTypeChange { path: rel.to_string(), shipped: shipped_desc, installed: got, kept });
+            }
+            (Some(_), None) => {
+                report.type_changes.push(RcTypeChange {
+                    path: rel.to_string(),
+                    shipped: shipped_desc,
+                    installed: "regular file".to_string(),
+                    kept,
+                });
+            }
+            (None, None) => {
+                let bytes = std::fs::read(&dest)?;
+                match String::from_utf8(bytes) {
+                    Ok(got) if got == *content => report.unchanged += 1,
+                    Ok(got) => {
+                        let file = RcDiffFile { path: rel.to_string(), diff: unified(rel, Some(&got), content)? };
+                        if kept { report.kept_differs.push(file) } else { report.differs.push(file) }
+                    }
+                    Err(_) => {
+                        let file = RcDiffFile {
+                            path: rel.to_string(),
+                            diff: "installed file is not valid UTF-8; no diff shown\n".to_string(),
+                        };
+                        if kept { report.kept_differs.push(file) } else { report.differs.push(file) }
+                    }
+                }
+            }
+        }
+    }
+
+    for rel in RETIRED_RC_SEEDS {
+        claimed.insert(rel.to_string());
+        if std::fs::symlink_metadata(root.join(rel)).is_ok() {
+            let note = if is_kept(root, rel) { " (.keep present)" } else { "" };
+            report.retired.push(format!("{rel}{note}"));
+        }
+    }
+    for dir in RETIRED_RC_DIRS {
+        if std::fs::symlink_metadata(root.join(dir)).is_ok() {
+            let note = if is_kept(root, dir) { " (.keep present)" } else { "" };
+            report.retired.push(format!("{dir}/{note}"));
+        }
+    }
+
+    // Local-only: walk the install without following symlinks; retired
+    // directories are already named above and are not entered.
+    fn walk(
+        root: &std::path::Path,
+        rel: &str,
+        claimed: &std::collections::BTreeSet<String>,
+        out: &mut Vec<String>,
+        protected: &mut Vec<String>,
+    ) -> std::io::Result<()> {
+        let mut names: Vec<String> = std::fs::read_dir(root.join(rel))?
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<std::io::Result<_>>()?;
+        names.sort();
+        for name in names {
+            let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+            if rel.is_empty() && RETIRED_RC_DIRS.contains(&child.as_str()) {
+                continue;
+            }
+            let meta = std::fs::symlink_metadata(root.join(&child))?;
+            if is_authority_path(&child) {
+                if !claimed.contains(&child) {
+                    protected.push(authority_status(root, &child)?);
+                }
+            } else if meta.is_dir() {
+                walk(root, &child, claimed, out, protected)?;
+            } else if claimed.contains(&child)
+                || child.strip_suffix(".keep").is_some_and(|base| {
+                    claimed.contains(base) || RETIRED_RC_DIRS.contains(&base)
+                })
+            {
+                continue;
+            } else if meta.file_type().is_symlink() {
+                let t = std::fs::read_link(root.join(&child))?.to_string_lossy().into_owned();
+                let esc = if link_escapes(&child, &t) { " (target escapes the rc root)" } else { "" };
+                out.push(format!("{child} -> {t}{esc}"));
+            } else {
+                out.push(child);
+            }
+        }
+        Ok(())
+    }
+    if report.root_exists {
+        walk(root, "", &claimed, &mut report.local_only, &mut report.protected)?;
+    }
+    report.protected.sort();
+    Ok(report)
+}
+
+/// An authority file's status from its metadata alone.
+fn authority_status(root: &std::path::Path, rel: &str) -> std::io::Result<String> {
+    let status = match std::fs::symlink_metadata(root.join(rel)) {
+        Ok(m) if m.file_type().is_symlink() => "symlink; not followed",
+        Ok(m) if m.is_file() => "present",
+        Ok(_) => "not a regular file",
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "absent",
+        Err(e) => return Err(e),
+    };
+    Ok(format!("{rel} ({status})"))
+}
+
+/// True for a character's authority file, `<dir>/authority.toml` directly
+/// under the rc root. A diff names it and never reads it.
+pub fn is_authority_path(rel: &str) -> bool {
+    matches!(rel.split('/').collect::<Vec<_>>()[..], [dir, "authority.toml"] if !dir.is_empty())
+}
+
+/// True if the symlink at `link_rel` (relative to the rc root) with target
+/// `target` points outside the root, judged lexically. An absolute target
+/// counts as escaping.
+fn link_escapes(link_rel: &str, target: &str) -> bool {
+    if target.starts_with('/') {
+        return true;
+    }
+    let mut depth = link_rel.matches('/').count() as i64;
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => depth -= 1,
+            _ => depth += 1,
+        }
+        if depth < 0 {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1625,6 +1936,207 @@ mod tests {
         }
         assert!(mine.exists(), "a script the seed never named stays");
         assert_eq!(reseed_rc_files(dir.path(), false).unwrap().retired, Vec::<String>::new());
+    }
+
+    // --- diff_rc_tree ---
+
+    /// Recursive listing with kind, size, mtime, link target for before/after checks.
+    fn snapshot(root: &std::path::Path) -> Vec<String> {
+        use std::os::unix::fs::MetadataExt;
+        fn walk(root: &std::path::Path, rel: &str, out: &mut Vec<String>) {
+            let mut names: Vec<_> = std::fs::read_dir(root.join(rel)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            for n in names {
+                let child = if rel.is_empty() { n } else { format!("{rel}/{n}") };
+                let m = std::fs::symlink_metadata(root.join(&child)).unwrap();
+                let extra = if m.file_type().is_symlink() {
+                    std::fs::read_link(root.join(&child)).unwrap().to_string_lossy().into_owned()
+                } else if m.is_file() {
+                    std::fs::read_to_string(root.join(&child)).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                out.push(format!("{child}|{}|{}|{}|{extra}", m.mode(), m.size(), m.mtime_nsec()));
+                if m.is_dir() {
+                    walk(root, &child, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, "", &mut out);
+        out
+    }
+
+    fn first_file_seed() -> (String, String) {
+        seed_files().into_iter().map(|(p, b)| (rc_relpath(&p).unwrap().to_string(), b.to_string()))
+            .find(|(_, b)| !b.contains('\n') || b.lines().count() > 1).unwrap()
+    }
+
+    #[test]
+    fn diff_of_a_fresh_tree_is_clean_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_rc_seed_files(dir.path()).unwrap();
+        let before = snapshot(dir.path());
+        let r = diff_rc_tree(dir.path()).unwrap();
+        assert!(r.root_exists);
+        assert!(r.missing.is_empty() && r.differs.is_empty() && r.type_changes.is_empty());
+        assert!(r.retired.is_empty() && r.local_only.is_empty() && r.kept_differs.is_empty());
+        assert_eq!(r.unchanged, seed_files().len());
+        assert_eq!(before, snapshot(dir.path()));
+    }
+
+    #[test]
+    fn diff_of_a_missing_root_reports_everything_missing_and_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("nope/rc");
+        let r = diff_rc_tree(&root).unwrap();
+        assert!(!r.root_exists);
+        assert_eq!(r.missing.len(), seed_files().len());
+        assert!(!dir.path().join("nope").exists(), "a diff must not create the root");
+        let (rel, body) = first_file_seed();
+        let m = r.missing.iter().find(|m| m.path == rel).unwrap();
+        assert!(m.diff.contains("/dev/null") && m.diff.contains(&format!("b/shipped/{rel}")));
+        assert!(m.diff.lines().any(|l| l.starts_with('+') && !l.starts_with("+++")) || body.is_empty());
+    }
+
+    #[test]
+    fn diff_does_not_create_a_missing_subdirectory() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_rc_seed_files(dir.path()).unwrap();
+        std::fs::remove_dir_all(dir.path().join("kohai")).unwrap();
+        let before = snapshot(dir.path());
+        let r = diff_rc_tree(dir.path()).unwrap();
+        assert!(r.missing.iter().any(|m| m.path.starts_with("kohai/")));
+        assert!(!dir.path().join("kohai").exists());
+        assert_eq!(before, snapshot(dir.path()));
+    }
+
+    #[test]
+    fn diff_shows_installed_as_old_and_shipped_as_new() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_rc_seed_files(dir.path()).unwrap();
+        let (rel, body) = first_file_seed();
+        std::fs::write(dir.path().join(&rel), format!("{body}local line\n")).unwrap();
+        let r = diff_rc_tree(dir.path()).unwrap();
+        let d = r.differs.iter().find(|d| d.path == rel).expect("differs");
+        assert!(d.diff.contains(&format!("--- a/installed/{rel}")), "{}", d.diff);
+        assert!(d.diff.contains(&format!("+++ b/shipped/{rel}")));
+        assert!(d.diff.contains("-local line"), "installed-only line is a deletion: {}", d.diff);
+        assert_eq!(r.unchanged, seed_files().len() - 1);
+    }
+
+    #[test]
+    fn diff_separates_kept_absence_and_kept_divergence() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_rc_seed_files(dir.path()).unwrap();
+        let files: Vec<_> = seed_files().into_iter().filter(|(p, b)| {
+            let known: std::collections::HashSet<String> = seed_files().into_iter().map(|(p, _)| p).collect();
+            seed_link_target(p, b, &known).is_none()
+        }).collect();
+        let a = rc_relpath(&files[0].0).unwrap().to_string();
+        let b = rc_relpath(&files[1].0).unwrap().to_string();
+        std::fs::remove_file(dir.path().join(&a)).unwrap();
+        std::fs::write(dir.path().join(format!("{a}.keep")), "").unwrap();
+        std::fs::write(dir.path().join(&b), "edited\n").unwrap();
+        std::fs::write(dir.path().join(format!("{b}.keep")), "").unwrap();
+        let r = diff_rc_tree(dir.path()).unwrap();
+        assert_eq!(r.absent_kept, vec![a.clone()]);
+        assert!(!r.missing.iter().any(|m| m.path == a));
+        assert!(r.kept_differs.iter().any(|d| d.path == b));
+        assert!(!r.differs.iter().any(|d| d.path == b));
+        assert!(!r.local_only.iter().any(|p| p.ends_with(".keep")), "{:?}", r.local_only);
+    }
+
+    fn composed_link() -> String {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_rc_seed_files(dir.path()).unwrap();
+        "kohai/create/S20-cache.kai".to_string()
+    }
+
+    #[test]
+    fn diff_reports_link_file_and_target_type_changes_without_reading_through() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_rc_seed_files(dir.path()).unwrap();
+        let link = composed_link();
+        // symlink -> regular file
+        std::fs::remove_file(dir.path().join(&link)).unwrap();
+        std::fs::write(dir.path().join(&link), "mine\n").unwrap();
+        // regular file -> symlink (target outside the root)
+        let (rel, _) = first_file_seed();
+        std::fs::remove_file(dir.path().join(&rel)).unwrap();
+        std::os::unix::fs::symlink("../../../elsewhere/x.kai", dir.path().join(&rel)).unwrap();
+        let r = diff_rc_tree(dir.path()).unwrap();
+        let a = r.type_changes.iter().find(|t| t.path == link).expect("link->file");
+        assert!(a.shipped.starts_with("symlink -> ") && a.installed == "regular file", "{a:?}");
+        let b = r.type_changes.iter().find(|t| t.path == rel).expect("file->link");
+        assert_eq!(b.shipped, "regular file");
+        assert!(b.installed.contains("elsewhere/x.kai") && b.installed.contains("escapes"), "{b:?}");
+        assert!(!r.differs.iter().any(|d| d.path == rel || d.path == link));
+    }
+
+    #[test]
+    fn diff_reports_a_link_with_a_different_target_and_a_directory_in_a_file_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_rc_seed_files(dir.path()).unwrap();
+        let link = composed_link();
+        std::fs::remove_file(dir.path().join(&link)).unwrap();
+        std::os::unix::fs::symlink("../../lib/create/S10-other.kai", dir.path().join(&link)).unwrap();
+        let (rel, _) = first_file_seed();
+        std::fs::remove_file(dir.path().join(&rel)).unwrap();
+        std::fs::create_dir(dir.path().join(&rel)).unwrap();
+        let r = diff_rc_tree(dir.path()).unwrap();
+        let a = r.type_changes.iter().find(|t| t.path == link).unwrap();
+        assert!(a.installed.contains("S10-other.kai") && !a.installed.contains("escapes"), "{a:?}");
+        let b = r.type_changes.iter().find(|t| t.path == rel).unwrap();
+        assert_eq!(b.installed, "directory");
+    }
+
+    #[test]
+    fn diff_does_not_enter_a_symlinked_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.kai"), "x").unwrap();
+        ensure_rc_seed_files(dir.path()).unwrap();
+        std::fs::remove_dir_all(dir.path().join("kohai")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("kohai")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("mine")).unwrap();
+        let r = diff_rc_tree(dir.path()).unwrap();
+        let t = r.type_changes.iter().find(|t| t.path.starts_with("kohai/")).expect("blocked by symlinked parent");
+        assert!(t.installed.contains("is a symlink") && t.installed.contains("not followed"));
+        assert!(r.local_only.iter().any(|p| p.starts_with("mine -> ") && p.contains("escapes")), "{:?}", r.local_only);
+        assert!(!r.local_only.iter().any(|p| p.contains("secret")));
+    }
+
+    #[test]
+    fn diff_separates_retired_from_local_only() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_rc_seed_files(dir.path()).unwrap();
+        plant_retired(dir.path());
+        plant_retired_dir(dir.path());
+        std::fs::write(dir.path().join("kohai/create/S99-mine.kai"), "echo hi\n").unwrap();
+        let r = diff_rc_tree(dir.path()).unwrap();
+        assert!(r.retired.iter().any(|p| p == "director/"), "{:?}", r.retired);
+        assert!(r.retired.iter().any(|p| p == RETIRED_RC_SEEDS[0]), "{:?}", r.retired);
+        assert_eq!(r.local_only, vec!["kohai/create/S99-mine.kai".to_string()]);
+    }
+
+    #[test]
+    fn diff_names_authority_files_without_reading_them() {
+        let dir = tempfile::tempdir().unwrap();
+        ensure_rc_seed_files(dir.path()).unwrap();
+        std::fs::create_dir_all(dir.path().join("claude")).unwrap();
+        std::fs::write(dir.path().join("claude/authority.toml"), "exec = 'GRANT-MARKER'\n").unwrap();
+        std::os::unix::fs::symlink("../claude/authority.toml", dir.path().join("kohai/authority.toml")).unwrap();
+        std::os::unix::fs::symlink("../claude/authority.toml", dir.path().join("kohai/create/S98-peek")).unwrap();
+        let before = snapshot(dir.path());
+        let r = diff_rc_tree(dir.path()).unwrap();
+        assert_eq!(
+            r.protected,
+            vec!["claude/authority.toml (present)".to_string(), "kohai/authority.toml (symlink; not followed)".to_string()]
+        );
+        assert!(!r.local_only.iter().any(|p| p.contains("authority.toml (") || p.starts_with("claude/")), "{:?}", r.local_only);
+        assert!(!format!("{r:?}").contains("GRANT-MARKER"), "authority contents leaked: {r:?}");
+        assert_eq!(snapshot(dir.path()), before);
     }
 
     /// A retired path is never also a live seed; reseed would remove what
