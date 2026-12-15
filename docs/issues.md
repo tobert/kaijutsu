@@ -29,57 +29,34 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   the `kj://kernel/tools` `bound` flag ignore ceiling cuts, unlike `kj
   binding show` (`mcp/servers/bindings_builtin.rs`).
 - **Guard edge cases.** `AuthorityGuard::new` falls back to the literal rc
-  path when `canonicalize` fails; names compare byte-exactly, so a
-  case-insensitive host would leave `Authority.toml` unprotected.
+  path when `canonicalize` fails; `readdir` does not run `check`, so a
+  directory named `authority.toml` lists. The loader checks case variants
+  of the file name but not of the character directory, so on a
+  case-insensitive host `Amy` can open `rc/amy/authority.toml`.
 - **Comparison report.** The read-only file-versus-live-bindings report in
   the rollout is not built yet.
-- **Companion fork script under conversion.** `rc/companion/fork/S25-binding.kai`
-  runs `kj binding reset` then allows entries; for a converted companion the
-  allows are refused (rc only repeats a held grant), so the script fails.
-  Convert it to a file with a narrower `grants` list, or drop the script.
-- **Prune skipped inside a transaction.** Rotation, shadow creation, and a
-  latched root create read the file inside their transaction, where both
-  prunes return without running and the cache entry is forgotten; if the
-  file is reverted before the next autocommit check, the observed removal
-  is lost and rotation copies an unpruned activation (`authority.rs`
-  `load_observed`, `kj/rotate.rs`, `kj/shadow.rs`, `kj/character.rs`).
-  Resolve the file before the transaction for latched characters too.
-- **Partial basis writes.** Refresh and rebind write the basis after the
-  binding, outside its transaction; `write_basis_on` deletes and inserts
-  without one when called alone.
-- **Narrowing on an unusable file.** `kj binding reset` and `revoke` on a
-  converted context with a missing or broken file fail, though narrowing
-  should pass.
-- **Weak tests.** The lazy-seed test's last refusal comes from `grants`,
-  not the seed; no test covers the in-transaction prune skip.
-- **Revocations are materialized, not checked.** `allows` reads the stored
-  binding and the ceiling only; `Broker::bind`, the bindings tool, and a
-  context-scoped attach pass `persist_binding`'s ceiling check, so a
-  binding-admin context can re-add a revoked entry the file still grants.
-  A crash between recording a revocation and writing the binding leaves it
-  live too, and a fork copies the source's stored entries without
-  subtracting revocations (`mcp/binding.rs` `allows`, `broker.rs`
-  `persist_binding`, `context_fork.rs`).
-- **Broker cache races.** `take_narrowed_bindings` drains a shared list,
-  so a second reader can return a pre-prune stored binding, and
-  `list_visible_tools` re-caches it; `persist_binding` reads its ceiling
-  and `old` binding in two steps (`broker.rs`).
-- **Facade projection in coverage.** `Capability::covers` does not know
-  that `facade:shell` covers `builtin.shell:*` tools, so a revoked facade
-  does not block re-allowing a projected tool, and a narrow tool
-  revocation is undone by a covering grant on refresh or rotation.
-- **Partial basis writes.** A fork of a converted source with no
-  binding row writes no basis, so a companion-style reset and re-allow is
-  refused.
-- **Weak tests.** The fork-revocation test never asserts the child lacks
-  the revoked entry; no test covers concurrent eviction, projected-tool
-  revocation, or `bind` restoring a revocation.
-- **Small gaps.** The guard's `readdir` does not run `check`, so a
-  directory named `authority.toml` lists; `ceiling_for` treats a performer
-  without a character sheet as unconverted instead of denying; `kj binding
-  refresh` does not realize an activation whose entry is not stored; the
-  `set_binding` notification diff compares a stored-only old binding with
-  a ceiling-attached new one.
+- **Small gaps.** `ceiling_for` treats a performer without a character
+  sheet as unconverted instead of denying; the `set_binding`
+  notification diff reads `old` from the stored-only cache, so a cold or
+  stale cache can emit spurious add/remove notifications.
+- **Inert revokes on unconverted contexts.** `revoke_cover` returns `None`
+  for `*`, `facade:*`, admin and authorities, so revoking one an
+  unconverted context never held prints "revoked" with no effect.
+- **Context-scoped names with `:`.** Validation allows `:` in a
+  context-scoped server name, but the label does not round-trip through
+  `parse_capability` (it parses as a tool), so a recorded revocation of
+  that instance covers nothing (`mcp/context_servers.rs`,
+  `kj/binding.rs`).
+- **A restored file is not a change.** Deleting `authority.toml` (checks
+  deny everything) and restoring identical bytes brings back the earlier
+  grants and activations without a refresh, because a missing file never
+  touches the cache (`authority.rs` `load_tracked`).
+- **Revocation-dropped entries are not listed.** `kj binding show` and `kj
+  context info` report entries the file cuts but not stored entries a
+  revocation denies.
+- **Name map keeps revoked tools under `*`.** `effective_stored` and
+  `realized_binding` filter `name_map` with a binding that has no
+  revocations; harmless for gating, untidy for `show`.
 - **`/config` read-only.** Amy is inclined to make `/config` read-only or
   remove it, exposing plain files where transparency is wanted. Today it
   carries the rc runner's reads, `kj rc`, `kj config`, MIDI seeding, and
