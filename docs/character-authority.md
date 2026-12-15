@@ -45,7 +45,9 @@ the audit trail.
   the binding the kernel wrote; no required restriction depends on a script.
 - **Check.** Every check uses the effective binding: the context's stored
   binding intersected with the character's current `grants` plus any
-  `optional` entries switched on for that context. The broker, `kj` dispatch,
+  `optional` entries switched on for that context, minus every entry a
+  stored revocation covers (revocations are read with the ceiling; a label
+  that does not parse fails the read). The broker, `kj` dispatch,
   board policy, vi, fork, and context info all read it through one function.
 - **Revoke.** Removing an entry from the file takes effect at the next check
   and, once a check observes it, removes it from every context's stored
@@ -57,7 +59,13 @@ the audit trail.
   restores nothing, by check or by rc, before a refresh. Removing it from a context (`kj binding revoke`, or an MCP unbind) is stored
   and survives refresh, rebind, fork, and rotation. A revoke that changes
   nothing effective (the instance grant still covers the tool) is refused and
-  not stored. `kj binding show` and `kj context info` report the effective
+  not stored. A revocation covers what it names and what that entry
+  contains: an instance covers its tools, `*` every instance, `facade:*`
+  every facade, and a facade (`facade:shell`) the builtin tools it projects
+  (`builtin.shell:*`). The check subtracts what a revocation covers, so a
+  stored entry that survives a crash between recording and writing, a
+  covering grant realized again by a refresh or rotation, and a fork's copy
+  of the source's rows stay denied. `kj binding show` and `kj context info` report the effective
   view and list stored entries the file cuts.
 - **Add.** A new entry in the file reaches a context only through a fresh
   context, a rotation, or `kj binding refresh <ctx>` run from the console.
@@ -110,11 +118,18 @@ the audit trail.
   bindings tool, a context-scoped server attach) refuses an entry the
   context's ceiling does not allow; narrowing and unchanged entries pass. A
   context-scoped server attach on a converted context therefore fails loudly
-  unless the file names that server.
+  unless the file names that server. The same write refuses an entry a stored
+  revocation covers, naming the entry and the revocation: only a person's
+  `kj binding allow` lifts a revocation. The ceiling, the revocations and the
+  rows the write is compared with come from one read. A context no
+  authority file bounds ignores revocation rows.
 - **Fork and rotation.** The child's binding is the source's effective binding
   cut to the child's placement `grants` (an activated optional entry does not
   follow a fork; activations are not copied), so a derived context never holds more than its source or its
-  own file allows. A fork of a character with no usable table for the child's
+  own file allows, and the child carries the source's revocations. The
+  child's grant basis is written whenever the source is converted: a source
+  with no binding row (a reset context) passes on its own basis cut to the
+  child's `grants`, minus its revocations. A fork of a character with no usable table for the child's
   placement is refused, like a create. Rotation realizes the successor from
   the file and applies the predecessor's revocations and activations.
 - **Latch.** The kernel resolves and latches a character's file before the

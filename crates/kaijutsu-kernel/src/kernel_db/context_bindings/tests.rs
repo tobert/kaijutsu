@@ -428,6 +428,7 @@ mod authority {
             stored
         };
         assert!(stored.allows(&Capability::Drift));
+        assert!(!stored.capabilities().contains(&Capability::Cc), "the source's revoked entry is not copied into the child's rows");
         assert!(!stored.allows(&Capability::Drive), "stored `drive` is above the file: not copied");
         assert!(!stored.allows(&Capability::AllInstances), "stored `*` is above the file: not copied");
         assert_eq!(rig.db.binding_revocations(child.context_id).unwrap(), vec![Capability::Cc], "revocations follow the fork");
@@ -549,6 +550,266 @@ mod authority {
         let b = rig.effective(ctx);
         assert!(b.allows(&Capability::Drift) && !b.allows(&Capability::Drive), "bounded by the nested file");
         assert!(rig.latched());
+    }
+
+    /// Falsified by a check that reads the stored rows and the ceiling only:
+    /// a crash between recording a revocation and writing the binding leaves
+    /// the entry stored, and it must stay denied.
+    #[test]
+    fn a_recorded_revocation_denies_an_entry_the_store_still_holds() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"cc\"]\n");
+        rig.db.add_binding_revocation(ctx, "cc").unwrap();
+        let b = rig.effective(ctx);
+        assert!(b.capabilities().contains(&Capability::Cc), "the crash window: still stored");
+        assert!(!b.allows(&Capability::Cc), "denied by the stored revocation");
+        assert!(b.allows(&Capability::Drift), "what was not revoked stays");
+    }
+
+    /// Falsified by treating revocation rows as meaningful for a context no
+    /// file bounds: a legacy context keeps today's behavior.
+    #[test]
+    fn a_context_no_file_bounds_ignores_revocation_rows() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.db.add_binding_revocation(ctx, "drive").unwrap();
+        let b = rig.effective(ctx);
+        assert!(b.ceiling.is_none() && b.revoked.is_empty());
+        assert!(b.allows(&Capability::Drive));
+    }
+
+    /// Falsified by a revoked broader entry still letting a narrower one pass.
+    #[test]
+    fn a_broader_revocation_denies_the_narrower_stored_entry() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"builtin.file\"]\n");
+        rig.db.upsert_context_binding(ctx, &caps(&["builtin.file:read", "drift"])).unwrap();
+        rig.db.add_binding_revocation(ctx, "builtin.file").unwrap();
+        let b = rig.effective(ctx);
+        assert!(!b.allows_tool(&InstanceId::new("builtin.file"), "read"));
+        assert!(b.allows(&Capability::Drift));
+    }
+
+    /// Falsified by a revoked label that fails to parse being dropped.
+    #[test]
+    fn an_unparseable_revocation_fails_the_read() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\"]\n");
+        rig.db
+            .conn
+            .execute(
+                "INSERT INTO context_binding_revocations (context_id, capability) VALUES (?1, 'builtin.file:')",
+                params![blob_param(ctx.as_bytes())],
+            )
+            .unwrap();
+        assert!(rig.db.get_context_binding(ctx).is_err(), "a restriction that cannot be read is an error, not a lifted one");
+    }
+
+    /// Falsified by `bind` writing an instance a stored revocation covers.
+    #[tokio::test]
+    async fn bind_does_not_restore_a_revocation() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"builtin.file\"]\n");
+        rig.db.upsert_context_binding(ctx, &caps(&["drift"])).unwrap();
+        rig.db.add_binding_revocation(ctx, "builtin.file").unwrap();
+        let db = Arc::new(parking_lot::Mutex::new(rig.db));
+        let broker = Arc::new(Broker::new());
+        broker.set_db(db.clone()).await;
+        let err = broker.bind(ctx, InstanceId::new("builtin.file")).await.expect_err("a revoked entry is not re-added");
+        let msg = err.to_string();
+        assert!(msg.contains("builtin.file") && msg.contains("kj binding allow"), "{msg}");
+        let stored = db.lock().get_context_binding(ctx).unwrap().unwrap();
+        assert!(!stored.capabilities().contains(&Capability::Instance(InstanceId::new("builtin.file"))));
+        assert!(!broker.binding(&ctx).await.unwrap().allows_tool(&InstanceId::new("builtin.file"), "read"));
+    }
+
+    /// Falsified by `Capability::covers` not knowing the facade projection: a
+    /// revoked `facade:shell` must also stand over the tools it projects.
+    #[tokio::test]
+    async fn a_revoked_facade_blocks_re_adding_the_tool_it_projects() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"facade:shell\", \"builtin.shell\"]\n");
+        rig.db.upsert_context_binding(ctx, &caps(&["drift"])).unwrap();
+        rig.db.add_binding_revocation(ctx, "facade:shell").unwrap();
+        let db = Arc::new(parking_lot::Mutex::new(rig.db));
+        let broker = Arc::new(Broker::new());
+        broker.set_db(db.clone()).await;
+        assert!(broker.bind(ctx, InstanceId::new("builtin.shell")).await.is_err());
+        // A stored projected-tool grant is denied while the facade stays revoked.
+        db.lock().upsert_context_binding(ctx, &caps(&["drift", "builtin.shell"])).unwrap();
+        let b = broker.binding(&ctx).await.unwrap();
+        assert!(!b.allows_tool(&InstanceId::new("builtin.shell"), "run"));
+    }
+
+    /// Falsified by a narrow tool revocation that only works while the
+    /// stored row is absent: a refresh or rotation re-realizes a covering
+    /// grant, and the revocation must still deny the tool.
+    #[test]
+    fn a_narrow_tool_revocation_survives_a_covering_regrant() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"builtin.file\"]\n");
+        rig.db.upsert_context_binding(ctx, &caps(&["drift"])).unwrap();
+        rig.db.add_binding_revocation(ctx, "builtin.file:write").unwrap();
+        let table = rig.db.context_authority_table(ctx).unwrap().unwrap();
+        let realized = rig.db.realized_binding(ctx, &table).unwrap();
+        rig.db.upsert_context_binding(ctx, &realized).unwrap();
+        let b = rig.effective(ctx);
+        let file = InstanceId::new("builtin.file");
+        assert!(b.capabilities().contains(&Capability::Instance(file.clone())), "the covering grant is back in the rows");
+        assert!(b.allows_tool(&file, "read"));
+        assert!(!b.allows_tool(&file, "write"), "the revocation is checked, not only subtracted");
+    }
+
+    /// Falsified by a fork that copies the source's stored rows but not what
+    /// the source had given up, or one that reads the rows without the file.
+    #[test]
+    fn a_fork_child_does_not_hold_what_its_source_revoked() {
+        let mut rig = Rig::new();
+        let src = rig.context(false);
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"cc\"]\n");
+        rig.db.add_binding_revocation(src, "cc").unwrap();
+        let child = make_context_row(None);
+        let ws = rig.db.get_context(src).unwrap().unwrap().workspace_id.unwrap_or_else(|| setup_test_db(&rig.db));
+        rig.db.insert_forked_context(&child, ws, src, None).unwrap();
+        let b = rig.effective(child.context_id);
+        assert!(!b.capabilities().contains(&Capability::Cc));
+        assert!(!b.allows(&Capability::Cc));
+        assert!(b.allows(&Capability::Drift));
+    }
+
+    /// Falsified by a fork of a converted source with no binding row (a
+    /// context that was reset) leaving the child with no grant basis, so a
+    /// companion-style reset and re-allow is refused.
+    #[test]
+    fn a_fork_of_a_reset_source_writes_the_childs_basis() {
+        let mut rig = Rig::new();
+        let src = rig.context(false);
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"cc\"]\n");
+        rig.effective(src);
+        rig.db.write_binding_basis(src, &caps(&["drift", "cc"])).unwrap();
+        rig.db.add_binding_revocation(src, "cc").unwrap();
+        assert!(rig.db.delete_context_binding(src).unwrap());
+        let child = make_context_row(None);
+        let ws = rig.db.get_context(src).unwrap().unwrap().workspace_id.unwrap_or_else(|| setup_test_db(&rig.db));
+        rig.db.insert_forked_context(&child, ws, src, None).unwrap();
+        assert_eq!(
+            rig.db.binding_basis(child.context_id).unwrap(),
+            vec![Capability::Drift],
+            "the source's basis cut to the child's grants, minus what the source revoked"
+        );
+    }
+
+    /// Falsified by a second reader returning a stored binding from before a
+    /// prune another reader committed: the pruned entry stays dropped when
+    /// the file lists it again.
+    #[tokio::test]
+    async fn a_second_broker_cannot_return_a_pre_prune_binding() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"drive\"]\n");
+        let db = Arc::new(parking_lot::Mutex::new(rig.db));
+        let first = Arc::new(Broker::new());
+        first.set_db(db.clone()).await;
+        let second = Arc::new(Broker::new());
+        second.set_db(db.clone()).await;
+        assert!(first.binding(&ctx).await.unwrap().allows(&Capability::Drive));
+        assert!(second.binding(&ctx).await.unwrap().allows(&Capability::Drive));
+
+        let file = rig.root.path().join(&rig.name).join("authority.toml");
+        std::fs::write(&file, "version = 1\n[native]\ngrants = [\"drift\"]\n").unwrap();
+        // One reader observes the edit and prunes; the other cached before it.
+        assert!(!second.binding(&ctx).await.unwrap().allows(&Capability::Drive));
+        std::fs::write(&file, "version = 1\n[native]\ngrants = [\"drift\", \"drive\"]\n").unwrap();
+        assert!(!second.binding(&ctx).await.unwrap().allows(&Capability::Drive), "the pruned entry does not return");
+        assert!(!first.binding(&ctx).await.unwrap().allows(&Capability::Drive), "a stale cache does not revive it");
+        assert!(!first.binding_checked(&ctx).await.unwrap().allows(&Capability::Drive));
+    }
+
+    /// A server whose `list_tools` waits for the test, so a prune can land
+    /// while `list_visible_tools` is mid-flight.
+    struct GatedServer {
+        id: InstanceId,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+        /// Registration lists tools once; only later listings wait.
+        armed: Arc<std::sync::atomic::AtomicBool>,
+        notif: tokio::sync::broadcast::Sender<crate::mcp::server_like::ServerNotification>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::mcp::server_like::McpServerLike for GatedServer {
+        fn instance_id(&self) -> &InstanceId {
+            &self.id
+        }
+        async fn list_tools(&self, _ctx: &crate::mcp::CallContext) -> crate::mcp::McpResult<Vec<crate::mcp::types::KernelTool>> {
+            if self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(vec![crate::mcp::types::KernelTool {
+                instance: self.id.clone(),
+                name: "t".into(),
+                description: None,
+                input_schema: serde_json::json!({ "type": "object" }),
+            }])
+        }
+        async fn call_tool(
+            &self,
+            _params: crate::mcp::types::KernelCallParams,
+            _ctx: &crate::mcp::CallContext,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> crate::mcp::McpResult<crate::mcp::types::KernelToolResult> {
+            Ok(Default::default())
+        }
+        fn notifications(&self) -> tokio::sync::broadcast::Receiver<crate::mcp::server_like::ServerNotification> {
+            self.notif.subscribe()
+        }
+    }
+
+    /// Falsified by `list_visible_tools` caching the binding it read before
+    /// a prune that landed while it listed tools.
+    #[tokio::test]
+    async fn a_listing_in_flight_cannot_recache_a_pruned_binding() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        let mut stored = caps(&["drift", "drive", "gated"]);
+        stored.name_map.insert("t".into(), (InstanceId::new("gated"), "t".into()));
+        rig.db.upsert_context_binding(ctx, &stored).unwrap();
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"drive\", \"gated\"]\n");
+        let db = Arc::new(parking_lot::Mutex::new(rig.db));
+        let broker = Arc::new(Broker::new());
+        broker.set_db(db.clone()).await;
+        let (entered, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        let (notif, _) = tokio::sync::broadcast::channel(8);
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = GatedServer { id: InstanceId::new("gated"), entered: entered.clone(), release: release.clone(), armed: armed.clone(), notif };
+        broker.register_silently(Arc::new(server), crate::mcp::policy::InstancePolicy::default()).await.unwrap();
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let mut listing = {
+            let broker = broker.clone();
+            tokio::spawn(async move { broker.list_visible_tools(ctx, &crate::mcp::CallContext::system_for_context(ctx)).await })
+        };
+        tokio::select! {
+            _ = entered.notified() => {}
+            done = &mut listing => panic!("the listing ended before it reached the server: {done:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => panic!("the listing never reached the server"),
+        }
+        let file = rig.root.path().join(&rig.name).join("authority.toml");
+        std::fs::write(&file, "version = 1\n[native]\ngrants = [\"drift\", \"gated\"]\n").unwrap();
+        assert!(!broker.binding(&ctx).await.unwrap().allows(&Capability::Drive), "the prune lands mid-listing");
+        release.notify_one();
+        let visible = tokio::time::timeout(std::time::Duration::from_secs(20), listing).await.expect("the listing finishes").unwrap().unwrap();
+        assert_eq!(visible.len(), 1, "{visible:?}");
+
+        std::fs::write(&file, "version = 1\n[native]\ngrants = [\"drift\", \"drive\", \"gated\"]\n").unwrap();
+        assert!(!broker.binding(&ctx).await.unwrap().allows(&Capability::Drive), "the listing did not revive the pruned entry");
     }
 
     /// Falsified by an unmappable name latching.

@@ -28,7 +28,12 @@ impl KernelDb {
         let egress = self.list_context_egress(source)?;
         // A parent's context-scoped MCP grants name servers declared for the
         // parent alone; the child keeps the rest of the loadout.
-        let (binding, converted) = self.forkable_binding(source)?;
+        // A latched character's file is settled before the transaction that
+        // reads it (`docs/character-authority.md`, "Latch").
+        if let Some(performer) = self.get_context(source)?.and_then(|row| row.performer) {
+            self.settle_authority(performer)?;
+        }
+        let (binding, basis) = self.forkable_binding(source)?;
 
         let ws_id = row.workspace_id.unwrap_or(default_workspace_id);
         let doc = DocumentRow {
@@ -62,10 +67,10 @@ impl KernelDb {
         }
         if let Some(binding) = binding {
             Self::write_binding(&tx, row.context_id, &binding)?;
-            // The cut to the file's grants is what the file wrote into the child.
-            if converted {
-                Self::write_basis_on(&tx, row.context_id, &binding)?;
-            }
+        }
+        // The cut to the file's grants is what the file wrote into the child.
+        if let Some(basis) = &basis {
+            Self::write_basis_on(&tx, row.context_id, basis)?;
         }
         Self::copy_binding_revocations_on(&tx, source, row.context_id)?;
         // Attachments travel with the fork: the child joins the SAME tracks as the
@@ -89,13 +94,19 @@ impl KernelDb {
     /// character, so its binding is also cut to the character's `[native]`
     /// grants (not the ceiling: an activated optional entry does not follow),
     /// and a character with no usable `[native]` table refuses the fork.
-    /// The second value is whether the binding was cut to a character's file.
-    fn forkable_binding(&self, source: ContextId) -> KernelDbResult<(Option<crate::mcp::ContextToolBinding>, bool)> {
+    /// The second value is the child's grant basis when its source is
+    /// converted: the binding itself, or, for a source with no binding row (a
+    /// reset context), the source's own basis cut to the same grants minus
+    /// what the source revoked, so the child can take back what the file
+    /// gave its source.
+    fn forkable_binding(
+        &self,
+        source: ContextId,
+    ) -> KernelDbResult<(Option<crate::mcp::ContextToolBinding>, Option<crate::mcp::ContextToolBinding>)> {
         let table = match self.get_context(source)?.and_then(|row| row.performer) {
             Some(performer) => self.placement_authority_for(performer, ContextPlacement::Kernel)?,
             None => None,
         };
-        let converted = table.is_some();
         let binding = self.get_context_binding(source)?.map(|binding| {
             let binding = if binding.ceiling.is_some() || table.is_some() { binding.effective_stored() } else { binding };
             let mut binding = binding.without_context_scoped();
@@ -111,7 +122,21 @@ impl KernelDb {
             }
             binding
         });
-        Ok((binding, converted))
+        let basis = match (&table, &binding) {
+            (None, _) => None,
+            (Some(_), Some(binding)) => Some(binding.clone()),
+            (Some(table), None) => {
+                let revoked = self.binding_revocations(source)?;
+                let mut basis = crate::mcp::ContextToolBinding::new();
+                for cap in self.binding_basis(source)? {
+                    if table.grants.allows(&cap) && !revoked.iter().any(|r| r.covers(&cap)) {
+                        basis.grant(cap);
+                    }
+                }
+                Some(basis)
+            }
+        };
+        Ok((binding, basis))
     }
 
     /// Copy the capability binding (flags + instances + tools + facades +
@@ -124,17 +149,17 @@ impl KernelDb {
         source: ContextId,
         target: ContextId,
     ) -> KernelDbResult<bool> {
-        match self.forkable_binding(source)? {
-            (Some(binding), converted) => {
-                self.upsert_context_binding(target, &binding)?;
-                if converted {
-                    self.write_binding_basis(target, &binding)?;
-                }
-                self.copy_binding_revocations(source, target)?;
-                Ok(true)
-            }
-            (None, _) => Ok(false),
+        let (binding, basis) = self.forkable_binding(source)?;
+        if let Some(binding) = &binding {
+            self.upsert_context_binding(target, binding)?;
         }
+        if let Some(basis) = &basis {
+            self.write_binding_basis(target, basis)?;
+        }
+        if binding.is_some() || basis.is_some() {
+            self.copy_binding_revocations(source, target)?;
+        }
+        Ok(binding.is_some())
     }
 }
 

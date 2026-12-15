@@ -248,13 +248,21 @@ pub enum Capability {
 impl Capability {
     /// Whether holding or revoking `self` also settles `other`: the entry
     /// itself, an instance over its tools, `*` over instances and their
-    /// tools, `facade:*` over facades. Authorities cover only themselves.
+    /// tools, `facade:*` over facades, and a facade over the builtin
+    /// instances and tools it projects ([`FACADE_PROJECTED_INSTANCES`]).
+    /// Authorities cover only themselves.
     pub fn covers(&self, other: &Capability) -> bool {
         match (self, other) {
             (a, b) if a == b => true,
             (Capability::Instance(i), Capability::Tool { instance, .. }) => i == instance,
             (Capability::AllInstances, Capability::Instance(i) | Capability::Tool { instance: i, .. }) => star_covers(i),
             (Capability::AllFacades, Capability::Facade(_)) => true,
+            (Capability::Facade(f), Capability::Instance(i) | Capability::Tool { instance: i, .. }) => {
+                FACADE_PROJECTED_INSTANCES.iter().any(|(inst, facade)| *inst == i.as_str() && facade == f)
+            }
+            (Capability::AllFacades, Capability::Instance(i) | Capability::Tool { instance: i, .. }) => {
+                FACADE_PROJECTED_INSTANCES.iter().any(|(inst, _)| *inst == i.as_str())
+            }
             _ => false,
         }
     }
@@ -336,10 +344,18 @@ pub struct ContextToolBinding {
     pub name_map: HashMap<String, ResolvedName>,
     /// The character's authority ceiling (`docs/character-authority.md`),
     /// attached when the binding is read for a check and never stored. A
-    /// grant counts only if the ceiling allows it too. Set it through
+    /// grant counts only if the ceiling allows it too, and no entry in
+    /// `revoked` covers it. Set it through
     /// [`Self::with_ceiling`].
     #[serde(skip)]
     pub ceiling: Option<Box<ContextToolBinding>>,
+    /// Entries a person or the context itself took away
+    /// (`context_binding_revocations`), attached with the ceiling and never
+    /// stored here. A query one of them [covers](Capability::covers) is
+    /// denied even when a stored grant still holds it. Empty for a context
+    /// the authority service does not bound.
+    #[serde(skip)]
+    pub revoked: Vec<Capability>,
 }
 
 impl ContextToolBinding {
@@ -351,6 +367,12 @@ impl ContextToolBinding {
     pub fn with_ceiling(mut self, mut ceiling: ContextToolBinding) -> Self {
         ceiling.ceiling = None;
         self.ceiling = Some(Box::new(ceiling));
+        self
+    }
+
+    /// This binding with `revoked` recorded as denied at every check.
+    pub fn with_revocations(mut self, revoked: Vec<Capability>) -> Self {
+        self.revoked = revoked;
         self
     }
 
@@ -458,7 +480,12 @@ impl ContextToolBinding {
     /// facade gate at the RPC layer. Deny-by-default: anything not positively
     /// granted is denied.
     pub fn allows(&self, cap: &Capability) -> bool {
-        self.stored_allows(cap) && self.ceiling.as_ref().is_none_or(|c| c.stored_allows(cap))
+        self.stored_allows(cap) && self.ceiling_allows(cap) && !self.revoked.iter().any(|r| r.covers(cap))
+    }
+
+    /// The ceiling's answer alone (true with none attached).
+    fn ceiling_allows(&self, cap: &Capability) -> bool {
+        self.ceiling.as_ref().is_none_or(|c| c.stored_allows(cap))
     }
 
     /// [`Self::allows`] against the stored grants alone.
@@ -588,7 +615,7 @@ impl ContextToolBinding {
 
     /// Stored entries the ceiling cuts: held in the store, not allowed.
     pub fn cut_by_ceiling(&self) -> Vec<Capability> {
-        self.capabilities().into_iter().filter(|cap| !self.allows(cap)).collect()
+        self.capabilities().into_iter().filter(|cap| !self.ceiling_allows(cap)).collect()
     }
 
     pub fn revoke_cap(&mut self, cap: &Capability) {
@@ -692,6 +719,46 @@ impl ContextToolBinding {
 
 #[cfg(test)]
 mod tests {
+
+    /// Falsified by a `covers` that does not know a facade projects its tools.
+    #[test]
+    fn a_facade_covers_the_builtin_tools_it_projects() {
+        let shell = Capability::Facade("shell".into());
+        let tool = |i: &str| Capability::Tool { instance: InstanceId::new(i), tool: "x".into() };
+        for projected in ["builtin.shell", "builtin.shell_operations", "builtin.shell_check"] {
+            assert!(shell.covers(&Capability::Instance(InstanceId::new(projected))), "{projected}");
+            assert!(shell.covers(&tool(projected)), "{projected}");
+            assert!(Capability::AllFacades.covers(&tool(projected)), "{projected}");
+        }
+        assert!(!shell.covers(&tool("builtin.shell_readonly")), "that one is facade:shell_readonly's");
+        assert!(Capability::Facade("shell_readonly".into()).covers(&tool("builtin.shell_readonly")));
+        assert!(!shell.covers(&tool("builtin.file")));
+        assert!(!Capability::Facade("edit_input".into()).covers(&tool("builtin.shell")));
+        assert!(!tool("builtin.shell").covers(&shell), "the relation is not symmetric");
+        assert!(!Capability::AllFacades.covers(&Capability::AllInstances));
+    }
+
+    /// Falsified by a check that reads the stored grants and the ceiling only.
+    #[test]
+    fn a_revocation_denies_what_a_stored_grant_still_holds() {
+        let mut stored = ContextToolBinding::new();
+        for cap in [Capability::Instance(InstanceId::new("builtin.file")), Capability::Drive, Capability::Facade("shell".into())] {
+            stored.grant(cap);
+        }
+        let b = stored.with_revocations(vec![
+            Capability::Tool { instance: InstanceId::new("builtin.file"), tool: "write".into() },
+            Capability::Drive,
+            Capability::Facade("shell".into()),
+        ]);
+        assert!(!b.allows(&Capability::Drive));
+        assert!(!b.allows_tool(&InstanceId::new("builtin.file"), "write"));
+        assert!(b.allows_tool(&InstanceId::new("builtin.file"), "read"), "only the revoked tool");
+        assert!(b.allows(&Capability::Instance(InstanceId::new("builtin.file"))), "a narrow revocation leaves the instance");
+        assert!(!b.allows(&Capability::Facade("shell".into())));
+        assert!(!b.allows_tool(&InstanceId::new("builtin.shell"), "run"), "a revoked facade denies the tool it projects");
+        assert!(b.cut_by_ceiling().is_empty(), "a revocation is not a ceiling cut");
+        assert!(b.effective_stored().capabilities().iter().all(|c| *c != Capability::Drive));
+    }
     /// Falsified by an effective copy that keeps what the ceiling cuts.
     #[test]
     fn effective_stored_keeps_only_what_every_check_allows() {

@@ -197,9 +197,17 @@ enum NotificationBlock {
     },
 }
 
+/// A context's stored binding as the cache holds it, with the database's
+/// [`KernelDb::binding_generation`] it was read or written at. It is served
+/// only while that still equals the database's.
+struct CachedBinding {
+    generation: u64,
+    binding: ContextToolBinding,
+}
+
 pub struct Broker {
     instances: RwLock<HashMap<InstanceId, Arc<dyn McpServerLike>>>,
-    bindings: RwLock<HashMap<ContextId, ContextToolBinding>>,
+    bindings: RwLock<HashMap<ContextId, CachedBinding>>,
     policies: RwLock<HashMap<InstanceId, InstancePolicy>>,
     semaphores: RwLock<HashMap<InstanceId, Arc<Semaphore>>>,
     hooks: RwLock<HookTables>,
@@ -849,7 +857,7 @@ impl Broker {
             .read()
             .await
             .get(&context_id)
-            .cloned()
+            .map(|cached| cached.binding.clone())
             .unwrap_or_default();
 
         let old_pairs = self.binding_visible_tool_pairs(&old).await;
@@ -864,12 +872,9 @@ impl Broker {
             .collect();
 
         // Persist first so `Ok` guarantees durability across restarts.
-        self.persist_binding(context_id, &binding).await?;
+        let generation = self.persist_binding(context_id, &binding).await?;
 
-        self.bindings
-            .write()
-            .await
-            .insert(context_id, Self::stored_only(binding.clone()));
+        self.cache_binding(context_id, generation, Self::stored_only(binding.clone())).await;
 
         self.emit_binding_diff(context_id, &old_pairs, &new_pairs)
             .await;
@@ -1211,27 +1216,29 @@ impl Broker {
     }
 
     /// Persist a binding to the kernel DB (no-op without DB; cache updates only on `Ok`).
+    /// Returns the context's binding generation after the write.
     async fn persist_binding(
         &self,
         context_id: ContextId,
         binding: &ContextToolBinding,
-    ) -> McpResult<()> {
+    ) -> McpResult<u64> {
         let db = match self.db.read().await.clone() {
             Some(h) => h,
-            None => return Ok(()),
+            None => return Ok(0),
         };
         let mut guard = db.lock();
         // A converted context's stored grants may not gain an entry its
-        // ceiling does not allow, whichever path asks (`kj binding`, `bind`,
-        // the bindings tool, a context-scoped server attach). Narrowing and
-        // unchanged entries pass.
-        if let Some(ceiling) = guard.attach_ceiling(context_id, ContextToolBinding::new()).ceiling {
-            let old = guard
-                .get_context_binding(context_id)
-                .map_err(|e| McpError::BindingNotPersisted { context: context_id, reason: e.to_string() })?
-                .map(|b| b.capabilities())
-                .unwrap_or_default();
-            if let Some(cap) = binding.capabilities().into_iter().find(|c| !old.contains(c) && !ceiling.allows(c)) {
+        // ceiling does not allow or a stored revocation covers, whichever
+        // path asks (`kj binding`, `bind`, the bindings tool, a
+        // context-scoped server attach). Narrowing and unchanged entries
+        // pass. The ceiling, the revocations and the old rows come from one
+        // read.
+        let read = guard
+            .binding_read(context_id)
+            .map_err(|e| McpError::BindingNotPersisted { context: context_id, reason: e.to_string() })?;
+        let old = read.binding.as_ref().map(|b| b.capabilities()).unwrap_or_default();
+        for cap in binding.capabilities().into_iter().filter(|c| !old.contains(c)) {
+            if read.checks.ceiling.as_ref().is_some_and(|ceiling| !ceiling.allows(&cap)) {
                 let origin = guard.authority_origin(context_id).ok().flatten().unwrap_or_default();
                 return Err(McpError::BindingNotPersisted {
                     context: context_id,
@@ -1241,13 +1248,24 @@ impl Broker {
                     ),
                 });
             }
+            if let Some(revoked) = read.checks.revoked.iter().find(|r| r.covers(&cap)) {
+                return Err(McpError::BindingNotPersisted {
+                    context: context_id,
+                    reason: format!(
+                        "'{}' was revoked from this context (revocation '{}'); only a person's `kj binding allow` lifts a revocation",
+                        crate::kj::binding::cap_label(&cap),
+                        crate::kj::binding::cap_label(revoked),
+                    ),
+                });
+            }
         }
         guard
             .upsert_context_binding(context_id, binding)
             .map_err(|e| McpError::BindingNotPersisted {
                 context: context_id,
                 reason: e.to_string(),
-            })
+            })?;
+        Ok(guard.binding_generation(context_id))
     }
 
     /// Drop a context's binding and best-effort unsubscribe on each server when no sibling watches.
@@ -1306,109 +1324,94 @@ impl Broker {
 
     #[cfg(test)]
     pub(crate) async fn bindings_cached_has_ceiling(&self, context_id: &ContextId) -> bool {
-        self.bindings.read().await.get(context_id).is_some_and(|b| b.ceiling.is_some())
+        self.bindings.read().await.get(context_id).is_some_and(|b| b.binding.ceiling.is_some())
     }
 
     /// The binding as the cache holds it: stored fields only.
     fn stored_only(mut binding: ContextToolBinding) -> ContextToolBinding {
         binding.ceiling = None;
+        binding.revoked.clear();
         binding
     }
 
-    /// `binding` bounded by the character's authority as of now.
-    async fn with_current_ceiling(&self, context_id: &ContextId, binding: ContextToolBinding) -> ContextToolBinding {
-        match self.db.read().await.clone() {
-            Some(db) => db.lock().attach_ceiling(*context_id, binding),
-            None => binding,
+    /// Cache `binding` (stored fields only) as read or written at
+    /// `generation`, unless the cache already holds something newer.
+    async fn cache_binding(&self, context_id: ContextId, generation: u64, binding: ContextToolBinding) {
+        let mut cache = self.bindings.write().await;
+        if cache.get(&context_id).is_none_or(|held| held.generation <= generation) {
+            cache.insert(context_id, CachedBinding { generation, binding });
         }
     }
 
-    /// Drop the cached stored binding of every context the database narrowed
-    /// on its own (an observed authority-file change). Called before any
-    /// cached read, so a re-added file entry cannot revive a pruned one.
-    async fn evict_narrowed(&self) -> Vec<ContextId> {
-        let Some(db) = self.db.read().await.clone() else { return Vec::new() };
-        let narrowed = db.lock().take_narrowed_bindings();
-        if !narrowed.is_empty() {
-            let mut cache = self.bindings.write().await;
-            for id in &narrowed {
-                cache.remove(id);
-            }
+    /// The cached binding (and the generation it is held at) with the
+    /// character's checks attached as of now, or
+    /// `None` when there is no entry or the database has committed a write
+    /// or prune since the entry was taken (the entry is then dropped). The
+    /// checks and the generation are read in one hold of the database, so a
+    /// prune the check itself makes is seen.
+    async fn cached_binding(&self, context_id: &ContextId) -> McpResult<Option<(ContextToolBinding, u64)>> {
+        let Some((held_generation, stored)) =
+            self.bindings.read().await.get(context_id).map(|c| (c.generation, c.binding.clone()))
+        else {
+            return Ok(None);
+        };
+        let Some(db) = self.db.read().await.clone() else { return Ok(Some((stored, held_generation))) };
+        let (attached, generation) = {
+            let guard = db.lock();
+            let attached = guard
+                .attach_ceiling(*context_id, stored)
+                .map_err(|e| McpError::BindingUnavailable { context: *context_id, reason: e.to_string() })?;
+            (attached, guard.binding_generation(*context_id))
+        };
+        if generation == held_generation {
+            return Ok(Some((attached, held_generation)));
         }
-        narrowed
+        let mut cache = self.bindings.write().await;
+        if cache.get(context_id).is_some_and(|held| held.generation == held_generation) {
+            cache.remove(context_id);
+        }
+        Ok(None)
+    }
+
+    /// Read the binding from the database and cache its stored fields.
+    async fn load_binding(&self, context_id: &ContextId) -> McpResult<Option<(ContextToolBinding, u64)>> {
+        let Some(db) = self.db.read().await.clone() else { return Ok(None) };
+        let read = db
+            .lock()
+            .binding_read(*context_id)
+            .map_err(|e| McpError::BindingUnavailable { context: *context_id, reason: e.to_string() })?;
+        let Some(loaded) = read.binding else { return Ok(None) };
+        self.cache_binding(*context_id, read.generation, Self::stored_only(loaded.clone())).await;
+        Ok(Some((loaded, read.generation)))
     }
 
     /// Read a context's binding, hydrating from DB on cache miss (`None` if unbound or no DB).
     pub async fn binding(&self, context_id: &ContextId) -> Option<ContextToolBinding> {
-        // The ceiling check can narrow this very context's stored rows; a value
-        // read from the cache before that is stale, so read again.
-        for _ in 0..2 {
-            self.evict_narrowed().await;
-            let Some(b) = self.bindings.read().await.get(context_id).cloned() else { break };
-            let with_ceiling = self.with_current_ceiling(context_id, b).await;
-            if !self.evict_narrowed().await.contains(context_id) {
-                return Some(with_ceiling);
+        match self.binding_with_generation(context_id).await {
+            Ok(found) => found.map(|(binding, _)| binding),
+            Err(e) => {
+                tracing::warn!(
+                    context_id = %context_id,
+                    error = ?e,
+                    "failed to load context binding; treating as absent",
+                );
+                None
             }
-        }
-        let db = self.db.read().await.clone()?;
-        let loaded = {
-            let guard = db.lock();
-            match guard.get_context_binding(*context_id) {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::warn!(
-                        context_id = %context_id,
-                        error = ?e,
-                        "failed to load context binding; treating as absent",
-                    );
-                    return None;
-                }
-            }
-        };
-        if let Some(loaded) = loaded {
-            // Cache the stored binding; the ceiling is re-read on every return.
-            self.bindings
-                .write()
-                .await
-                .insert(*context_id, Self::stored_only(loaded.clone()));
-            Some(loaded)
-        } else {
-            None
         }
     }
 
     /// Like [`Self::binding`], surfacing DB read errors instead of treating them as unbound.
     pub async fn binding_checked(&self, context_id: &ContextId) -> McpResult<ContextToolBinding> {
-        for _ in 0..2 {
-            self.evict_narrowed().await;
-            let Some(b) = self.bindings.read().await.get(context_id).cloned() else { break };
-            let with_ceiling = self.with_current_ceiling(context_id, b).await;
-            if !self.evict_narrowed().await.contains(context_id) {
-                return Ok(with_ceiling);
-            }
+        Ok(self.binding_with_generation(context_id).await?.map(|(binding, _)| binding).unwrap_or_default())
+    }
+
+    /// The binding with its checks attached and the generation it is current
+    /// at. Never older than a committed prune or binding write.
+    async fn binding_with_generation(&self, context_id: &ContextId) -> McpResult<Option<(ContextToolBinding, u64)>> {
+        if let Some(found) = self.cached_binding(context_id).await? {
+            return Ok(Some(found));
         }
-        let Some(db) = self.db.read().await.clone() else {
-            return Ok(ContextToolBinding::default());
-        };
-        let loaded = {
-            let guard = db.lock();
-            guard
-                .get_context_binding(*context_id)
-                .map_err(|e| McpError::BindingUnavailable {
-                    context: *context_id,
-                    reason: e.to_string(),
-                })?
-        };
-        match loaded {
-            Some(loaded) => {
-                self.bindings
-                    .write()
-                    .await
-                    .insert(*context_id, Self::stored_only(loaded.clone()));
-                Ok(loaded)
-            }
-            None => Ok(ContextToolBinding::default()),
-        }
+        self.load_binding(context_id).await
     }
 
     /// Capability gate for non-broker RPC facades (`shell`, `edit_input`, `submit_input`).
@@ -1487,17 +1490,18 @@ impl Broker {
             resolutions.push(((kt.instance.clone(), kt.name.clone()), visible));
         }
 
-        // Merge stickily into the binding, persist any new names, and cache.
-        let mut binding = binding;
+        // Merge stickily into a binding read afresh: a prune or write that
+        // landed while the servers were listing must not be undone by the
+        // copy read before it.
+        let mut binding = self.binding_checked(&context_id).await?;
+        all.retain(|kt| binding.allows_tool(&kt.instance, &kt.name));
+        resolutions.retain(|((instance, tool), _)| binding.allows_tool(instance, tool));
         let names_before = binding.name_map.len();
         binding.apply_resolutions(resolutions);
         if binding.name_map.len() != names_before {
-            self.persist_binding(context_id, &binding).await?;
+            let generation = self.persist_binding(context_id, &binding).await?;
+            self.cache_binding(context_id, generation, Self::stored_only(binding.clone())).await;
         }
-        self.bindings
-            .write()
-            .await
-            .insert(context_id, Self::stored_only(binding.clone()));
 
         // Build the visible-name → KernelTool map.
         let mut out: Vec<(String, KernelTool)> = Vec::new();
@@ -3044,7 +3048,7 @@ impl Broker {
                         .read()
                         .await
                         .get(&context)
-                        .is_some_and(|b| b.is_allowed(instance)));
+                        .is_some_and(|b| b.binding.is_allowed(instance)));
             if live && allowed {
                 subs.entry(context)
                     .or_default()
@@ -3357,7 +3361,7 @@ impl Broker {
             let guard = self.bindings.read().await;
             guard
                 .iter()
-                .filter(|(_, b)| b.is_allowed(instance))
+                .filter(|(_, b)| b.binding.is_allowed(instance))
                 .map(|(id, _)| *id)
                 .collect()
         };

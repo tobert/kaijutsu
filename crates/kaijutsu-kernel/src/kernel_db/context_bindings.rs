@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// What [`KernelDb::binding_read`] saw, all under one hold of the handle.
+#[derive(Debug)]
+pub struct BindingRead {
+    /// The stored binding with its checks attached; `None` with no row.
+    pub binding: Option<ContextToolBinding>,
+    /// Only the checks (ceiling, revocations): empty for an unconverted context.
+    pub checks: ContextToolBinding,
+    /// [`KernelDb::binding_generation`] at the read.
+    pub generation: u64,
+}
+
 /// What [`KernelDb::record_binding_revocation`] changed.
 #[derive(Debug)]
 pub struct RevocationUndo {
@@ -26,7 +37,19 @@ impl KernelDb {
         let tx = self.conn.transaction()?;
         Self::write_binding(&tx, context_id, binding)?;
         tx.commit()?;
+        self.bump_binding_generation(context_id);
         Ok(())
+    }
+
+    /// How many committed writes of `context_id`'s stored binding rows this
+    /// handle has made, a prune included. A reader that holds a copy taken at
+    /// an earlier count holds a stale one.
+    pub fn binding_generation(&self, context_id: ContextId) -> u64 {
+        self.binding_generations.lock().unwrap_or_else(|p| p.into_inner()).get(&context_id).copied().unwrap_or(0)
+    }
+
+    fn bump_binding_generation(&self, context_id: ContextId) {
+        *self.binding_generations.lock().unwrap_or_else(|p| p.into_inner()).entry(context_id).or_insert(0) += 1;
     }
 
     /// Wholesale-replace a context's binding (parent flags + every child row)
@@ -137,27 +160,41 @@ impl KernelDb {
     /// auto-populate.
     ///
     /// With an authority service installed the result carries the
-    /// character's ceiling; the stored rows are never touched by it.
+    /// character's ceiling and the context's recorded revocations; the stored
+    /// rows are never touched by either.
     pub fn get_context_binding(
         &self,
         context_id: ContextId,
     ) -> KernelDbResult<Option<ContextToolBinding>> {
-        // The ceiling check can narrow the stored rows (an observed file
-        // change), so it runs before they are read.
-        let ceiling = self.attach_ceiling(context_id, ContextToolBinding::new()).ceiling;
-        Ok(self.stored_context_binding(context_id)?.map(|mut b| {
-            b.ceiling = ceiling;
-            b
-        }))
+        Ok(self.binding_read(context_id)?.binding)
     }
 
-    /// `binding` bounded by the context's current authority ceiling, if any.
-    /// Any existing ceiling on `binding` is replaced.
-    pub fn attach_ceiling(&self, context_id: ContextId, mut binding: ContextToolBinding) -> ContextToolBinding {
+    /// One consistent read, for a caller holding this handle's lock: the
+    /// stored binding (checks attached) or `None`, the checks themselves for
+    /// a context with no row, and the binding generation the read is at.
+    pub fn binding_read(&self, context_id: ContextId) -> KernelDbResult<BindingRead> {
+        // The ceiling check can narrow the stored rows (an observed file
+        // change), so it runs before they are read, and the generation after.
+        let checks = self.attach_ceiling(context_id, ContextToolBinding::new())?;
+        let binding = self.stored_context_binding(context_id)?.map(|mut b| {
+            b.ceiling = checks.ceiling.clone();
+            b.revoked = checks.revoked.clone();
+            b
+        });
+        Ok(BindingRead { binding, checks, generation: self.binding_generation(context_id) })
+    }
+
+    /// `binding` bounded by the context's current authority ceiling and
+    /// recorded revocations, if its character is converted. Existing checks on
+    /// `binding` are replaced. A revocation that cannot be read is an error:
+    /// dropping it would lift a restriction. A context no file bounds keeps
+    /// its stored grants as they are, whatever revocation rows it has.
+    pub fn attach_ceiling(&self, context_id: ContextId, mut binding: ContextToolBinding) -> KernelDbResult<ContextToolBinding> {
         binding.ceiling = None;
+        binding.revoked.clear();
         match self.authority.as_ref().and_then(|a| a.ceiling_for(self, context_id)) {
-            Some(ceiling) => binding.with_ceiling(ceiling),
-            None => binding,
+            Some(ceiling) => Ok(binding.with_ceiling(ceiling).with_revocations(self.binding_revocations(context_id)?)),
+            None => Ok(binding),
         }
     }
 
@@ -241,7 +278,9 @@ impl KernelDb {
         context_id: ContextId,
         binding: &ContextToolBinding,
     ) -> KernelDbResult<()> {
-        Self::write_binding(&self.conn, context_id, binding)
+        Self::write_binding(&self.conn, context_id, binding)?;
+        self.bump_binding_generation(context_id);
+        Ok(())
     }
 
     /// Record that `capability` (a `kj binding allow` label) was revoked from a
@@ -496,16 +535,10 @@ impl KernelDb {
             }
             tx.commit()?;
             if !cut_stored.is_empty() {
-                self.narrowed_bindings.lock().unwrap_or_else(|p| p.into_inner()).push(context);
+                self.bump_binding_generation(context);
             }
         }
         Ok(true)
-    }
-
-    /// The contexts [`Self::prune_removed_grants`] narrowed since the last
-    /// call; the caller drops whatever it cached of their stored binding.
-    pub fn take_narrowed_bindings(&self) -> Vec<ContextId> {
-        std::mem::take(&mut *self.narrowed_bindings.lock().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// Copy `source`'s activations to `target` within the caller's transaction
@@ -575,8 +608,16 @@ impl KernelDb {
         context_id: ContextId,
         mut grants: ContextToolBinding,
     ) -> KernelDbResult<ContextToolBinding> {
-        for cap in self.binding_revocations(context_id)? {
-            grants.revoke_cap(&cap);
+        let revoked = self.binding_revocations(context_id)?;
+        for cap in &revoked {
+            grants.revoke_cap(cap);
+        }
+        // An entry a broader revocation covers goes too: the stored rows
+        // never hold what a write of them would be refused for.
+        for cap in grants.capabilities() {
+            if revoked.iter().any(|r| r.covers(&cap)) {
+                grants.revoke_cap(&cap);
+            }
         }
         Ok(grants)
     }
@@ -726,6 +767,7 @@ impl KernelDb {
             authorities,
             name_map,
             ceiling: None,
+            revoked: Vec::new(),
         }))
     }
 
@@ -786,6 +828,7 @@ impl KernelDb {
             "DELETE FROM context_bindings WHERE context_id = ?1",
             params![blob_param(context_id.as_bytes())],
         )?;
+        self.bump_binding_generation(context_id);
         Ok(rows > 0)
     }
 }
