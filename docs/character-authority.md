@@ -60,11 +60,18 @@ the audit trail.
   lifecycle succeeds when `grants` already hold X (it restores X after a
   `kj binding reset`, but never one the context revoked) and is refused
   otherwise, so unmodified scripts under `set -e` keep working.
-- **Optional grants.** The console turns one on for one context with `kj
-  binding allow <grant> <ctx>`; only entries listed under that placement's
-  `optional` are accepted. Binding-admin contexts cannot widen a converted
-  context. A person's `allow` lifts a recorded revocation of that entry. Anything above the file is refused for every
-  caller, including the rc lifecycle.
+- **Optional grants.** An `optional` entry is off until the console turns it
+  on for one context with `kj binding allow <grant> <ctx>`, which records an
+  activation. A context's ceiling is the placement's `grants` plus its
+  activated `optional` entries, so an entry moved from `grants` to `optional`
+  is off at the next check and a stored entry with no activation is not
+  allowed. Only entries listed under `optional` are accepted this way; a
+  person's `allow` of a `grants` entry only lifts a recorded revocation of it
+  (an entry the file gained after the context was created arrives through
+  `kj binding refresh`, which the refusal names). Binding-admin contexts and
+  the rc lifecycle cannot activate anything. `kj binding revoke` removes the
+  activation. Anything above the file is refused for every caller, including
+  the rc lifecycle.
 - **Persisting.** Every write of a stored binding (`kj binding`, `bind`, the
   bindings tool, a context-scoped server attach) refuses an entry the
   context's ceiling does not allow; narrowing and unchanged entries pass. A
@@ -72,10 +79,10 @@ the audit trail.
   unless the file names that server.
 - **Fork and rotation.** The child's binding is the source's effective binding
   cut to the child's placement `grants` (an activated optional entry does not
-  follow a fork), so a derived context never holds more than its source or its
+  follow a fork; activations are not copied), so a derived context never holds more than its source or its
   own file allows. A fork of a character with no usable table for the child's
   placement is refused, like a create. Rotation realizes the successor from
-  the file and applies the predecessor's revocations.
+  the file and applies the predecessor's revocations and activations.
 - **Latch.** The kernel resolves and latches a character's file before the
   transaction that creates its context; a transaction that meets an unsettled
   file refuses, so a refused create cannot roll the latch back.

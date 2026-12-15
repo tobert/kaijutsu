@@ -508,7 +508,9 @@ async fn the_broker_refuses_a_stored_entry_above_the_ceiling_body() {
     assert!(broker.set_binding(ctx, above).await.is_err());
     let mut within = rig.stored(ctx);
     within.grant(Capability::Exec);
-    broker.set_binding(ctx, within).await.expect("an optional entry is under the ceiling");
+    assert!(broker.set_binding(ctx, within.clone()).await.is_err(), "an optional entry needs an activation");
+    rig.d.kernel_db().lock().add_binding_activation(ctx, "exec").unwrap();
+    broker.set_binding(ctx, within).await.expect("an activated optional entry is under the ceiling");
     let mut narrower = rig.stored(ctx);
     narrower.revoke_cap(&Capability::Exec);
     broker.set_binding(ctx, narrower).await.expect("narrowing passes");
@@ -633,4 +635,154 @@ async fn an_mcp_unbind_on_a_converted_context_is_recorded_body() {
     );
     rig.refresh_as_root(ctx).await;
     assert!(!rig.stored(ctx).allows(&Capability::Instance(InstanceId::new("builtin.tasks"))));
+}
+
+// ── activations ─────────────────────────────────────────────────────────
+
+/// FILE with `exec` a grant instead of optional.
+fn file_with_exec_granted() -> String {
+    FILE.replace("\"transport\"]\noptional = [\"exec\"]", "\"transport\", \"exec\"]")
+}
+
+/// Falsified by a ceiling that counts every optional entry as on: a legacy
+/// stored `exec` goes live the moment the character converts.
+#[test]
+fn a_stored_optional_entry_is_dark_without_an_activation() {
+    crate::on_rc_thread(a_stored_optional_entry_is_dark_without_an_activation_body);
+}
+
+async fn a_stored_optional_entry_is_dark_without_an_activation_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let mut db = rig.d.kernel_db().lock();
+    let mut legacy = db.get_context_binding(ctx).unwrap().unwrap();
+    legacy.ceiling = None;
+    legacy.grant(Capability::Exec);
+    db.upsert_context_binding(ctx, &legacy).unwrap();
+    let held = db.get_context_binding(ctx).unwrap().unwrap();
+    assert!(!held.allows(&Capability::Exec), "a stored optional entry with no activation is not allowed");
+    assert!(held.allows(&Capability::Fork));
+    let table = db.context_authority_table(ctx).unwrap().unwrap();
+    assert!(!db.realized_binding(ctx, &table).unwrap().allows(&Capability::Exec), "refresh would not keep it either");
+}
+
+/// Falsified by a ceiling that needs an operator call before a demotion
+/// from `grants` to `optional` takes effect.
+#[test]
+fn demoting_a_grant_to_optional_takes_effect_at_the_next_check() {
+    crate::on_rc_thread(demoting_a_grant_to_optional_takes_effect_at_the_next_check_body);
+}
+
+async fn demoting_a_grant_to_optional_takes_effect_at_the_next_check_body() {
+    let rig = Rig::new(Some(&file_with_exec_granted())).await;
+    let ctx = rig.create("c1").await;
+    assert!(rig.effective(ctx).await.allows(&Capability::Exec), "created while a grant");
+    rig.write(FILE);
+    assert!(!rig.effective(ctx).await.allows(&Capability::Exec), "demoted to optional: off with no operator call");
+    assert!(rig.stored(ctx).allows(&Capability::Exec), "the stored row is untouched");
+}
+
+/// Falsified by an allow that records no activation, or by a binding-admin
+/// caller that can write one.
+#[test]
+fn only_the_console_records_an_activation() {
+    crate::on_rc_thread(only_the_console_records_an_activation_body);
+}
+
+async fn only_the_console_records_an_activation_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let boss = register_context(&rig.d, Some("boss"), None, PrincipalId::new());
+    let mut admin = ContextToolBinding::new();
+    admin.grant(Capability::Admin);
+    rig.d.kernel().broker().set_binding(boss, admin).await.unwrap();
+    for caller in [caller_with_context(boss), privileged(ctx)] {
+        let r = rig.run(&["binding", "allow", "exec", &ctx.to_hex()], &caller).await;
+        assert!(matches!(r, KjResult::Err(_)), "{r:?}");
+        assert!(rig.d.kernel_db().lock().binding_activations(ctx).unwrap().is_empty());
+    }
+    let r = rig.run(&["binding", "allow", "exec", &ctx.to_hex()], &live_root(&rig.d, ctx)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    assert_eq!(rig.d.kernel_db().lock().binding_activations(ctx).unwrap(), vec![Capability::Exec]);
+    assert!(rig.effective(ctx).await.allows(&Capability::Exec));
+    let shown = rig.run(&["binding", "show", &ctx.to_hex()], &live_root(&rig.d, ctx)).await;
+    assert!(shown.message().contains("activated optional: exec"), "{}", shown.message());
+}
+
+/// Falsified by a revoke that leaves the activation row behind.
+#[test]
+fn revoking_an_activated_entry_turns_it_off_and_removes_the_activation() {
+    crate::on_rc_thread(revoking_an_activated_entry_turns_it_off_and_removes_the_activation_body);
+}
+
+async fn revoking_an_activated_entry_turns_it_off_and_removes_the_activation_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let root = live_root(&rig.d, ctx);
+    assert!(rig.run(&["binding", "allow", "exec", &ctx.to_hex()], &root).await.is_ok());
+    let r = rig.run(&["binding", "revoke", "exec", &ctx.to_hex()], &root).await;
+    assert!(r.is_ok(), "{}", r.message());
+    assert!(!rig.effective(ctx).await.allows(&Capability::Exec));
+    let db = rig.d.kernel_db().lock();
+    assert!(db.binding_activations(ctx).unwrap().is_empty());
+    assert_eq!(db.binding_revocations(ctx).unwrap(), vec![Capability::Exec]);
+}
+
+/// Falsified by a fork that copies activations.
+#[test]
+fn a_fork_does_not_copy_activations() {
+    crate::on_rc_thread(a_fork_does_not_copy_activations_body);
+}
+
+async fn a_fork_does_not_copy_activations_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let src = rig.create("c1").await;
+    rig.d.block_store().create_document(src, crate::DocumentKind::Conversation, None).ok();
+    assert!(rig.run(&["binding", "allow", "exec", &src.to_hex()], &live_root(&rig.d, src)).await.is_ok());
+    let r = rig.run(&["fork", "--name", "child"], &privileged(src)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    let child = rig.d.kernel_db().lock().resolve_context("child").unwrap();
+    assert!(!rig.effective(child).await.allows(&Capability::Exec));
+    assert!(rig.d.kernel_db().lock().binding_activations(child).unwrap().is_empty());
+}
+
+/// Falsified by an allow that pre-deletes the revocation: a refused write
+/// must leave revocations and activations as they were.
+#[test]
+fn a_refused_allow_leaves_the_revocation_and_activations_alone() {
+    crate::on_rc_thread(a_refused_allow_leaves_the_revocation_and_activations_alone_body);
+}
+
+async fn a_refused_allow_leaves_the_revocation_and_activations_alone_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let root = live_root(&rig.d, ctx);
+    assert!(rig.run(&["binding", "revoke", "fork", &ctx.to_hex()], &root).await.is_ok());
+    assert!(rig.run(&["binding", "revoke", "exec", &ctx.to_hex()], &root).await.is_ok());
+    rig.d.kernel_db().lock().fail_context_binding_writes_for_test().unwrap();
+    for cap in ["fork", "exec"] {
+        let r = rig.run(&["binding", "allow", cap, &ctx.to_hex()], &root).await;
+        assert!(matches!(r, KjResult::Err(_)), "{cap}: {r:?}");
+    }
+    let db = rig.d.kernel_db().lock();
+    assert_eq!(db.binding_revocations(ctx).unwrap(), vec![Capability::Exec, Capability::Fork], "revocations survive a refused write");
+    assert!(db.binding_activations(ctx).unwrap().is_empty());
+}
+
+/// Falsified by a live root's allow of a grant the context never held, which
+/// would bypass `kj binding refresh`.
+#[test]
+fn allow_does_not_bring_in_a_grant_the_file_gained_later() {
+    crate::on_rc_thread(allow_does_not_bring_in_a_grant_the_file_gained_later_body);
+}
+
+async fn allow_does_not_bring_in_a_grant_the_file_gained_later_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    rig.write(&FILE.replace("\"transport\"]", "\"transport\", \"cc\"]"));
+    let root = live_root(&rig.d, ctx);
+    let r = rig.run(&["binding", "allow", "cc", &ctx.to_hex()], &root).await;
+    assert!(matches!(r, KjResult::Err(_)) && r.message().contains("binding refresh"), "{r:?}");
+    rig.refresh_as_root(ctx).await;
+    assert!(rig.effective(ctx).await.allows(&Capability::Cc));
 }

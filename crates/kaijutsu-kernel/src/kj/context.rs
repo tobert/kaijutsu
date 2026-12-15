@@ -502,7 +502,7 @@ pub(crate) fn insert_new_context_rows(db: &KernelDb, row: &ContextRow, placement
                 CharacterPlacement::Session { .. } => crate::kernel_db::ContextPlacement::Client,
                 _ => crate::kernel_db::ContextPlacement::Kernel,
             };
-            db.placement_authority_for(performer, kind)?.map(|table| table.grants)
+            db.placement_authority_for(performer, kind)?
         }
         None => None,
     };
@@ -532,11 +532,14 @@ pub(crate) fn insert_new_context_rows(db: &KernelDb, row: &ContextRow, placement
             db.write_context_character(row.context_id, predecessor.principal_id, predecessor.senpai_ctx, predecessor.persona.as_deref())?;
         }
     }
-    if let Some(grants) = initial_grants {
-        // A successor never launders a restriction its predecessor carried.
+    if let Some(table) = initial_grants {
+        // A successor never launders a restriction its predecessor carried,
+        // and keeps the optional entries a person switched on for it.
         if let CharacterPlacement::Rotate { predecessor } = placement {
             db.copy_binding_revocations(predecessor, row.context_id)?;
+            db.copy_binding_activations(predecessor, row.context_id)?;
         }
+        let grants = db.context_ceiling(row.context_id, &table)?;
         let grants = db.grants_minus_revocations(row.context_id, grants)?;
         db.write_initial_binding(row.context_id, &grants)?;
     }

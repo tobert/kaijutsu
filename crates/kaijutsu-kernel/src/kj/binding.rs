@@ -242,6 +242,13 @@ impl KjDispatcher {
             .filter(|b| b.ceiling.is_some())
             .map(|b| b.cut_by_ceiling().iter().map(cap_label).collect());
         let binding = held.map(|b| if b.ceiling.is_some() { b.effective_stored() } else { b });
+        let activated: Option<Vec<String>> = {
+            let db = self.kernel_db().lock();
+            match db.context_is_converted(ctx_id) {
+                Ok(true) => db.binding_activations(ctx_id).ok().map(|caps| caps.iter().map(cap_label).collect()),
+                _ => None,
+            }
+        };
         let data = match &binding {
             None => serde_json::json!({
                 "context_id": ctx_id.to_hex(),
@@ -263,6 +270,7 @@ impl KjDispatcher {
                 "facades": b.allowed_facades.clone(),
                 "authorities": b.authorities.iter().cloned().collect::<Vec<_>>(),
                 "cut_by_authority_file": cut,
+                "activated_optional": activated,
             }),
         };
 
@@ -322,8 +330,12 @@ impl KjDispatcher {
                     Some(cut) if !cut.is_empty() => format!("\n  cut by authority file: {}", cut.join(", ")),
                     _ => String::new(),
                 };
+                let activated_line = match activated.as_deref() {
+                    Some(list) if !list.is_empty() => format!("\n  activated optional: {}", list.join(", ")),
+                    _ => String::new(),
+                };
                 format!(
-                    "context {}:\n  grants: {flags}\n  instances: {instances}\n  tools: {tools}\n  facades: {facades}\n  authorities: {authorities}{cut_line}",
+                    "context {}:\n  grants: {flags}\n  instances: {instances}\n  tools: {tools}\n  facades: {facades}\n  authorities: {authorities}{cut_line}{activated_line}",
                     ctx_id.short()
                 )
             }
@@ -374,11 +386,6 @@ impl KjDispatcher {
                     ctx_id.short()
                 ));
             }
-            if gate.revoked
-                && let Err(e) = self.kernel_db().lock().remove_binding_revocation(ctx_id, &cap_label(&cap))
-            {
-                return KjResult::Err(format!("kj binding: {e}"));
-            }
         }
 
         let broker = self.kernel().broker();
@@ -412,7 +419,45 @@ impl KjDispatcher {
                 return KjResult::Err(format!("kj binding: could not record the revocation: {e}"));
             }
         }
+        // A person's allow lifts the revocation and records the activation
+        // before the write, which the ceiling must admit. A refused write puts
+        // both back.
+        let label = cap_label(&cap);
+        let mut lifted = false;
+        let mut activated = false;
+        if let Some(gate) = &converted {
+            let db = self.kernel_db().lock();
+            let applied = (|| {
+                if gate.revoked {
+                    db.remove_binding_revocation(ctx_id, &label)?;
+                    lifted = true;
+                }
+                if gate.activate && !db.binding_activations(ctx_id)?.contains(&cap) {
+                    db.add_binding_activation(ctx_id, &label)?;
+                    activated = true;
+                }
+                Ok::<_, crate::kernel_db::KernelDbError>(())
+            })();
+            if let Err(e) = applied {
+                if activated {
+                    let _ = db.remove_binding_activation(ctx_id, &label);
+                }
+                if lifted {
+                    let _ = db.add_binding_revocation(ctx_id, &label);
+                }
+                return KjResult::Err(format!("kj binding: {e}"));
+            }
+        }
         if let Err(e) = broker.set_binding(ctx_id, binding).await {
+            if converted.is_some() {
+                let db = self.kernel_db().lock();
+                if activated {
+                    let _ = db.remove_binding_activation(ctx_id, &label);
+                }
+                if lifted {
+                    let _ = db.add_binding_revocation(ctx_id, &label);
+                }
+            }
             return KjResult::Err(format!("kj binding: {e}"));
         }
 
@@ -502,7 +547,7 @@ impl KjDispatcher {
         let revoked = db.binding_revocations(target).map_err(|e| format!("kj binding: {e}"))?.contains(cap);
         if caller.privileged {
             if table.grants.allows(cap) {
-                return Ok(Some(ConvertedGate { revoked }));
+                return Ok(Some(ConvertedGate { revoked, activate: false }));
             }
             return Err(format!(
                 "kj binding: '{label}' is not in {character}'s grants ({file}); grants come from that file, not from rc scripts. \
@@ -510,7 +555,19 @@ impl KjDispatcher {
             ));
         }
         if is_live_root(&db, caller) {
-            return Ok(Some(ConvertedGate { revoked }));
+            if !table.grants.allows(cap) {
+                return Ok(Some(ConvertedGate { revoked, activate: true }));
+            }
+            // A grant the context lacks and never gave up is the file's gain:
+            // it reaches the context through a refresh, not through allow.
+            let held = db.get_context_binding(target).map_err(|e| format!("kj binding: {e}"))?.is_some_and(|b| b.allows(cap));
+            if !revoked && !held {
+                return Err(format!(
+                    "kj binding: '{label}' is a grant in {character}'s file ({file}) that context {name} does not hold; \
+                     run `kj binding refresh '{name}'` to bring the file's grants in"
+                ));
+            }
+            return Ok(Some(ConvertedGate { revoked, activate: false }));
         }
         Err(format!(
             "kj binding: context {name} is performed by {character}, whose grants come from {file}; \
@@ -586,6 +643,8 @@ impl KjDispatcher {
 struct ConvertedGate {
     /// The context gave this capability up; a person turning it on lifts that.
     revoked: bool,
+    /// The entry is an `optional` one: allowing it records an activation.
+    activate: bool,
 }
 
 /// A live root character (a person's hands) is acting; the rc lifecycle is not.

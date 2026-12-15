@@ -276,7 +276,13 @@ impl AuthorityService {
                 }
                 match db.context_placement(ctx) {
                     Ok(placement) => match file.for_placement(placement) {
-                        Some(table) => Some(table.ceiling.clone()),
+                        Some(table) => match db.context_ceiling(ctx, table) {
+                            Ok(ceiling) => Some(ceiling),
+                            Err(e) => {
+                                tracing::error!(context = %ctx, error = %e, "authority: activation read failed; denying");
+                                deny()
+                            }
+                        },
                         None => deny(),
                     },
                     Err(e) => {

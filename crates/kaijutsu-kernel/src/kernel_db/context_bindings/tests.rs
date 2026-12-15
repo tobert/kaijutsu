@@ -445,6 +445,8 @@ mod authority {
         rig.db.upsert_context_binding(ctx, &caps(&["drive", "exec", "fork"])).unwrap();
         rig.db.add_binding_revocation(ctx, "fork").unwrap();
         let table = rig.db.context_authority_table(ctx).unwrap().unwrap();
+        assert!(!rig.db.realized_binding(ctx, &table).unwrap().allows(&Capability::Exec), "not until it is switched on");
+        rig.db.add_binding_activation(ctx, "exec").unwrap();
         let b = rig.db.realized_binding(ctx, &table).unwrap();
         assert!(b.allows(&Capability::Drift) && b.allows(&Capability::Cc), "grants");
         assert!(b.allows(&Capability::Exec), "an activated optional entry survives");

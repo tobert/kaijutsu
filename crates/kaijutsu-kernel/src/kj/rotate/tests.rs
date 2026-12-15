@@ -1786,3 +1786,35 @@ async fn a_refused_rotation_leaves_the_character_converted_body() {
     assert!(matches!(again, KjResult::Err(_)), "still converted: {}", again.message());
     assert!(again.message().contains("missing"), "{}", again.message());
 }
+
+/// A successor keeps the optional entries a person switched on for its
+/// predecessor. Falsified by a rotation that realizes only `grants`.
+#[test]
+fn a_successor_keeps_the_predecessors_activations() {
+    crate::on_rc_thread(a_successor_keeps_the_predecessors_activations_body);
+}
+
+async fn a_successor_keeps_the_predecessors_activations_body() {
+    use crate::mcp::Capability;
+    let f = rotation_fixture().await;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("banto")).unwrap();
+    std::fs::write(
+        root.path().join("banto").join("authority.toml"),
+        "version = 1\n[native]\ngrants = [\"facade:shell\", \"builtin.file\", \"builtin.tasks\", \"builtin.tool_search\", \"builtin.turn\", \"fork\", \"drift\"]\noptional = [\"exec\", \"transport\"]\n",
+    )
+    .unwrap();
+    f.d.kernel_db().lock().set_authority(std::sync::Arc::new(crate::authority::AuthorityService::with_root(root.path())));
+    f.d.kernel_db().lock().add_binding_activation(f.seat, "exec").unwrap();
+
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let KjResult::Ok { data: Some(data), .. } = &rotated else { panic!("rotate returns ids: {rotated:?}") };
+    let successor = ContextId::parse(data["context_id"].as_str().unwrap()).unwrap();
+
+    let db = f.d.kernel_db().lock();
+    let held = db.get_context_binding(successor).unwrap().unwrap();
+    assert!(held.allows(&Capability::Exec), "the activation follows the rotation");
+    assert!(!held.allows(&Capability::Transport), "an optional entry never switched on stays off");
+    assert_eq!(db.binding_activations(successor).unwrap(), vec![Capability::Exec]);
+}

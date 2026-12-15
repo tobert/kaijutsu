@@ -237,7 +237,75 @@ impl KernelDb {
             "INSERT OR IGNORE INTO context_binding_revocations (context_id, capability) VALUES (?1, ?2)",
             params![blob_param(context_id.as_bytes()), capability],
         )?;
+        // What was taken away is no longer switched on.
+        self.remove_binding_activation(context_id, capability)?;
         Ok(())
+    }
+
+    /// Record that a person switched on the optional `capability` for
+    /// `context_id`.
+    pub fn add_binding_activation(&self, context_id: ContextId, capability: &str) -> KernelDbResult<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO context_binding_activations (context_id, capability) VALUES (?1, ?2)",
+            params![blob_param(context_id.as_bytes()), capability],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the activation row existed.
+    pub fn remove_binding_activation(&self, context_id: ContextId, capability: &str) -> KernelDbResult<bool> {
+        let n = self.conn.execute(
+            "DELETE FROM context_binding_activations WHERE context_id = ?1 AND capability = ?2",
+            params![blob_param(context_id.as_bytes()), capability],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// The optional entries switched on for `context_id`, in label order. A
+    /// label that no longer parses is an error, not a skipped row.
+    pub fn binding_activations(&self, context_id: ContextId) -> KernelDbResult<Vec<crate::mcp::Capability>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT capability FROM context_binding_activations WHERE context_id = ?1 ORDER BY capability",
+        )?;
+        let labels = stmt
+            .query_map(params![blob_param(context_id.as_bytes())], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        labels
+            .iter()
+            .map(|label| {
+                crate::kj::binding::parse_capability(label).map_err(|e| {
+                    KernelDbError::Validation(format!("stored activation '{label}' on {}: {e}", context_id.short()))
+                })
+            })
+            .collect()
+    }
+
+    /// Copy `source`'s activations to `target` within the caller's transaction
+    /// (rotation: the successor keeps what its predecessor had switched on).
+    pub(crate) fn copy_binding_activations(&self, source: ContextId, target: ContextId) -> KernelDbResult<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO context_binding_activations (context_id, capability)
+             SELECT ?2, capability FROM context_binding_activations WHERE context_id = ?1",
+            params![blob_param(source.as_bytes()), blob_param(target.as_bytes())],
+        )?;
+        Ok(())
+    }
+
+    /// The most `context_id` may hold under `table`: its `grants` plus the
+    /// `optional` entries switched on for it. An activation row for an entry
+    /// the file does not list as optional is inert.
+    pub fn context_ceiling(
+        &self,
+        context_id: ContextId,
+        table: &crate::authority::PlacementAuthority,
+    ) -> KernelDbResult<ContextToolBinding> {
+        let mut out = table.grants.clone();
+        for cap in self.binding_activations(context_id)? {
+            if table.ceiling.allows(&cap) {
+                out.grant(cap);
+            }
+        }
+        Ok(out)
     }
 
     /// The capabilities revoked from `context_id`, in label order. A label that
@@ -294,9 +362,10 @@ impl KernelDb {
         table: &crate::authority::PlacementAuthority,
     ) -> KernelDbResult<ContextToolBinding> {
         let stored = self.stored_context_binding(context_id)?.unwrap_or_default();
+        let ceiling = self.context_ceiling(context_id, table)?;
         let mut out = table.grants.clone();
         for cap in stored.capabilities() {
-            if table.ceiling.allows(&cap) {
+            if ceiling.allows(&cap) {
                 out.grant(cap);
             }
         }
@@ -462,6 +531,21 @@ impl KernelDb {
         self.conn.execute_batch(
             "CREATE TRIGGER fail_binding_delete BEFORE DELETE ON context_bindings \
              BEGIN SELECT RAISE(ABORT, 'simulated delete failure'); END",
+        )?;
+        Ok(())
+    }
+
+    /// Make every write of a stored binding fail, to exercise the callers that
+    /// order other writes around it. Never compiled outside test builds.
+    #[cfg(test)]
+    pub(crate) fn fail_context_binding_writes_for_test(&self) -> KernelDbResult<()> {
+        self.conn.execute_batch(
+            "CREATE TRIGGER fail_binding_insert BEFORE INSERT ON context_bindings \
+             BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END; \
+             CREATE TRIGGER fail_binding_update BEFORE UPDATE ON context_bindings \
+             BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END; \
+             CREATE TRIGGER fail_binding_delete_w BEFORE DELETE ON context_bindings \
+             BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
         )?;
         Ok(())
     }

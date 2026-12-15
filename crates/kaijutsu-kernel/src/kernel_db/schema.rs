@@ -560,6 +560,17 @@ CREATE TABLE IF NOT EXISTS context_binding_revocations (
     PRIMARY KEY (context_id, capability)
 );
 
+-- Optional entries a person at the console switched on for one context
+-- (`kj binding allow`). A context's ceiling is the placement's `grants` plus
+-- the `optional` entries named here. Empty on creation, so no stored entry
+-- is live merely because the file lists it as optional. Rotation copies it;
+-- fork does not.
+CREATE TABLE IF NOT EXISTS context_binding_activations (
+    context_id BLOB NOT NULL REFERENCES contexts(context_id) ON DELETE CASCADE,
+    capability TEXT NOT NULL,
+    PRIMARY KEY (context_id, capability)
+);
+
 CREATE TABLE IF NOT EXISTS context_env (
     context_id BLOB NOT NULL REFERENCES contexts(context_id) ON DELETE CASCADE,
     key        TEXT NOT NULL,
