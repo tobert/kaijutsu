@@ -133,10 +133,18 @@ the audit trail.
   placement is refused, like a create. Rotation realizes the successor from
   the file and applies the predecessor's revocations and activations.
 - **Latch.** The kernel resolves and latches a character's file before the
-  transaction that creates its context; a transaction that meets an unsettled
-  file refuses, so a refused create cannot roll the latch back.
+  transaction that creates its context, and for a character already latched it
+  reads the file again there, so the prunes run outside the transaction. A
+  transaction that meets an unsettled file, or one whose bytes changed after
+  they were settled, refuses (it cannot prune), so a refused create cannot roll
+  the latch or an observed removal back.
 - **Rebind.** `kj context rebind` rewrites the binding from the file without
-  running rc scripts for grants.
+  running rc scripts for grants. Refresh and rebind write the binding and the
+  grant basis in one transaction.
+- **Unusable file.** Narrowing needs no file: `kj binding reset` and
+  `kj binding revoke` on a converted context pass when the file is missing or
+  broken (a revoke is still recorded), while `allow`, `refresh`, and activation
+  keep failing closed, naming the file.
 - **Refusals.** A denial names the character, the placement, and the file
   (`rc/<character>/authority.toml (placement native)`); it never advises a
   binding-admin context for a converted one.

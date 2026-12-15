@@ -52,6 +52,28 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   should pass.
 - **Weak tests.** The lazy-seed test's last refusal comes from `grants`,
   not the seed; no test covers the in-transaction prune skip.
+- **Revocations are materialized, not checked.** `allows` reads the stored
+  binding and the ceiling only; `Broker::bind`, the bindings tool, and a
+  context-scoped attach pass `persist_binding`'s ceiling check, so a
+  binding-admin context can re-add a revoked entry the file still grants.
+  A crash between recording a revocation and writing the binding leaves it
+  live too, and a fork copies the source's stored entries without
+  subtracting revocations (`mcp/binding.rs` `allows`, `broker.rs`
+  `persist_binding`, `context_fork.rs`).
+- **Broker cache races.** `take_narrowed_bindings` drains a shared list,
+  so a second reader can return a pre-prune stored binding, and
+  `list_visible_tools` re-caches it; `persist_binding` reads its ceiling
+  and `old` binding in two steps (`broker.rs`).
+- **Facade projection in coverage.** `Capability::covers` does not know
+  that `facade:shell` covers `builtin.shell:*` tools, so a revoked facade
+  does not block re-allowing a projected tool, and a narrow tool
+  revocation is undone by a covering grant on refresh or rotation.
+- **Partial basis writes.** A fork of a converted source with no
+  binding row writes no basis, so a companion-style reset and re-allow is
+  refused.
+- **Weak tests.** The fork-revocation test never asserts the child lacks
+  the revoked entry; no test covers concurrent eviction, projected-tool
+  revocation, or `bind` restoring a revocation.
 - **Small gaps.** The guard's `readdir` does not run `check`, so a
   directory named `authority.toml` lists; `ceiling_for` treats a performer
   without a character sheet as unconverted instead of denying; `kj binding

@@ -828,3 +828,21 @@ mod authority {
         assert!(!rig.latched());
     }
 }
+
+/// Falsified by a binding write that does not advance the generation: the
+/// broker would keep serving a copy cached before a refresh or rebind.
+#[test]
+fn every_binding_write_advances_the_generation() {
+    let mut db = KernelDb::temporary().unwrap();
+    let ws_id = setup_test_db(&db);
+    let ctx = make_context_row(Some("binding-generation"));
+    insert_context_with_doc(&db, &ctx, ws_id);
+    let binding = binding_with(&["builtin.block"], &[]);
+
+    let start = db.binding_generation(ctx.context_id);
+    db.upsert_context_binding(ctx.context_id, &binding).unwrap();
+    let after_upsert = db.binding_generation(ctx.context_id);
+    assert!(after_upsert > start, "upsert_context_binding");
+    db.upsert_context_binding_and_basis(ctx.context_id, &binding, &ContextToolBinding::new()).unwrap();
+    assert!(db.binding_generation(ctx.context_id) > after_upsert, "upsert_context_binding_and_basis");
+}

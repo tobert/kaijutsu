@@ -303,6 +303,36 @@ impl AuthorityService {
         Ok(Some(file))
     }
 
+    /// Read `character`'s file as a transaction must: it was settled before
+    /// the transaction opened, so the bytes must equal what that read saw. A
+    /// change here cannot be pruned (both prunes need autocommit), so the
+    /// cache entry is forgotten, the next check observes it, and the
+    /// transaction is refused.
+    fn load_settled(&self, name: &str) -> Result<Option<Arc<AuthorityFile>>, String> {
+        let Some((file, changed, path)) = self.load_tracked(name)? else { return Ok(None) };
+        if changed {
+            self.forget(&path);
+            return Err(format!(
+                "rc/{name}/{AUTHORITY_FILE} changed after it was settled; call `settle_authority` before opening the transaction"
+            ));
+        }
+        Ok(Some(file))
+    }
+
+    /// Observe a latched character's file outside any transaction, so a
+    /// change is pruned where the prunes can run. An unusable file is not an
+    /// error here: the placement check refuses it, naming the file.
+    pub fn observe(&self, db: &KernelDb, character: PrincipalId) -> Result<(), String> {
+        if self.rc_root().is_none() {
+            return Ok(());
+        }
+        let Some(sheet) = db.get_character(character).map_err(|e| e.to_string())? else { return Ok(()) };
+        match self.load_observed(db, character, &sheet.name) {
+            Err(e) if e.contains("could not be cleared") => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     fn forget(&self, path: &Path) {
         self.cache.lock().unwrap_or_else(|p| p.into_inner()).remove(path);
     }
@@ -360,7 +390,12 @@ impl AuthorityService {
                 name = sheet.name
             )
         };
-        match self.load_observed(db, character, &sheet.name) {
+        let loaded = if db.in_transaction_open() {
+            self.load_settled(&sheet.name)
+        } else {
+            self.load_observed(db, character, &sheet.name)
+        };
+        match loaded {
             Ok(Some(file)) => file
                 .for_placement(placement)
                 .cloned()
