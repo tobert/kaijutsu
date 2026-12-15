@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// What [`KernelDb::record_binding_revocation`] changed.
+#[derive(Debug)]
+pub struct RevocationUndo {
+    label: String,
+    added: bool,
+    activations: Vec<String>,
+}
+
 impl KernelDb {
     /// Upsert a full `ContextToolBinding` for `context_id`.
     ///
@@ -237,9 +245,52 @@ impl KernelDb {
             "INSERT OR IGNORE INTO context_binding_revocations (context_id, capability) VALUES (?1, ?2)",
             params![blob_param(context_id.as_bytes()), capability],
         )?;
-        // What was taken away is no longer switched on.
-        self.remove_binding_activation(context_id, capability)?;
+        // What was taken away, and what it covers, is no longer switched on.
+        let revoked = crate::kj::binding::parse_capability(capability)
+            .map_err(|e| KernelDbError::Validation(format!("revocation '{capability}': {e}")))?;
+        for label in self.stored_labels("context_binding_activations", context_id)? {
+            let covered = crate::kj::binding::parse_capability(&label).map(|c| revoked.covers(&c)).unwrap_or(label == capability);
+            if covered {
+                self.remove_binding_activation(context_id, &label)?;
+            }
+        }
         Ok(())
+    }
+
+    /// [`Self::add_binding_revocation`] that remembers what it changed, so a
+    /// refused binding write can put the revocation and the activations it
+    /// deleted back.
+    pub fn record_binding_revocation(&self, context_id: ContextId, capability: &str) -> KernelDbResult<RevocationUndo> {
+        let added = !self.stored_labels("context_binding_revocations", context_id)?.iter().any(|l| l == capability);
+        let before = self.stored_labels("context_binding_activations", context_id)?;
+        let undo = |activations: Vec<String>| RevocationUndo { label: capability.to_string(), added, activations };
+        if let Err(e) = self.add_binding_revocation(context_id, capability) {
+            // A half-applied record must not outlive the error.
+            let after = self.stored_labels("context_binding_activations", context_id).unwrap_or_default();
+            let _ = self.undo_binding_revocation(context_id, &undo(before.into_iter().filter(|l| !after.contains(l)).collect()));
+            return Err(e);
+        }
+        let after = self.stored_labels("context_binding_activations", context_id)?;
+        Ok(undo(before.into_iter().filter(|l| !after.contains(l)).collect()))
+    }
+
+    /// Put back what [`Self::record_binding_revocation`] changed.
+    pub fn undo_binding_revocation(&self, context_id: ContextId, undo: &RevocationUndo) -> KernelDbResult<()> {
+        if undo.added {
+            self.remove_binding_revocation(context_id, &undo.label)?;
+        }
+        for label in &undo.activations {
+            self.add_binding_activation(context_id, label)?;
+        }
+        Ok(())
+    }
+
+    fn stored_labels(&self, table: &str, context_id: ContextId) -> KernelDbResult<Vec<String>> {
+        let mut stmt = self.conn.prepare(&format!("SELECT capability FROM {table} WHERE context_id = ?1 ORDER BY capability"))?;
+        let labels = stmt
+            .query_map(params![blob_param(context_id.as_bytes())], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(labels)
     }
 
     /// Record that a person switched on the optional `capability` for
@@ -280,6 +331,41 @@ impl KernelDb {
             .collect()
     }
 
+    /// Delete every activation, on every context `performer` performs, whose
+    /// exact label `file` no longer lists under `optional` for that context's
+    /// placement (moved to `grants`, removed, or no table). Idempotent.
+    /// `Ok(false)` when an open transaction means it was not done.
+    pub fn prune_stale_activations(
+        &self,
+        performer: PrincipalId,
+        file: &crate::authority::AuthorityFile,
+    ) -> KernelDbResult<bool> {
+        if !self.conn.is_autocommit() {
+            return Ok(false);
+        }
+        let rows: Vec<(ContextId, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT a.context_id, a.capability FROM context_binding_activations a \
+                 JOIN contexts c ON c.context_id = a.context_id WHERE c.performer = ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![blob_param(performer.as_bytes())], |row| Ok((read_context_id(row, 0)?, row.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (context, label) in rows {
+            let listed = file
+                .for_placement(self.context_placement(context)?)
+                .is_some_and(|table| {
+                    crate::kj::binding::parse_capability(&label).is_ok_and(|cap| table.optional.contains(&cap))
+                });
+            if !listed {
+                self.remove_binding_activation(context, &label)?;
+            }
+        }
+        Ok(true)
+    }
+
     /// Copy `source`'s activations to `target` within the caller's transaction
     /// (rotation: the successor keeps what its predecessor had switched on).
     pub(crate) fn copy_binding_activations(&self, source: ContextId, target: ContextId) -> KernelDbResult<()> {
@@ -292,8 +378,8 @@ impl KernelDb {
     }
 
     /// The most `context_id` may hold under `table`: its `grants` plus the
-    /// `optional` entries switched on for it. An activation row for an entry
-    /// the file does not list as optional is inert.
+    /// `optional` entries switched on for it. An activation row counts only
+    /// when its exact label is listed under `optional`; any other is inert.
     pub fn context_ceiling(
         &self,
         context_id: ContextId,
@@ -301,7 +387,7 @@ impl KernelDb {
     ) -> KernelDbResult<ContextToolBinding> {
         let mut out = table.grants.clone();
         for cap in self.binding_activations(context_id)? {
-            if table.ceiling.allows(&cap) {
+            if table.optional.contains(&cap) {
                 out.grant(cap);
             }
         }

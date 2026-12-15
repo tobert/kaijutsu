@@ -268,8 +268,8 @@ async fn the_rc_lifecycle_may_repeat_a_grant_but_not_exceed_the_file_body() {
     assert!(!rig.stored(ctx).allows(&Capability::House), "nothing above the file was written");
 }
 
-/// Falsified by a re-grant that undoes an operator's revocation, or one that
-/// cannot restore a granted entry after a reset (the companion fork script).
+/// Falsified by a re-grant that undoes an operator's revocation, or by rc
+/// restoring a granted entry after a reset (refresh is the repair).
 #[test]
 fn a_repeated_grant_does_not_undo_a_revocation() {
     crate::on_rc_thread(a_repeated_grant_does_not_undo_a_revocation_body);
@@ -285,8 +285,12 @@ async fn a_repeated_grant_does_not_undo_a_revocation_body() {
     assert!(!rig.stored(ctx).allows(&Capability::Drift), "the revocation stands");
 
     assert!(rig.run(&["binding", "reset"], &rc).await.is_ok());
-    assert!(rig.run(&["binding", "allow", "fork"], &rc).await.is_ok());
-    assert!(rig.stored(ctx).allows(&Capability::Fork), "a reset context takes its granted entries back");
+    let r = rig.run(&["binding", "allow", "fork"], &rc).await;
+    assert!(matches!(r, KjResult::Err(_)) && r.message().contains("binding refresh"), "rc does not restore a reset context: {r:?}");
+    assert!(!rig.stored(ctx).allows(&Capability::Fork));
+    rig.refresh_as_root(ctx).await;
+    assert!(rig.stored(ctx).allows(&Capability::Fork), "refresh repairs a reset context");
+    assert!(!rig.stored(ctx).allows(&Capability::Drift), "and keeps the revocation");
 }
 
 /// Falsified by a binding-admin or ordinary caller widening a converted
@@ -811,6 +815,238 @@ async fn allow_does_not_bring_in_a_grant_the_file_gained_later_body() {
     assert!(matches!(r, KjResult::Err(_)) && r.message().contains("binding refresh"), "{r:?}");
     rig.refresh_as_root(ctx).await;
     assert!(rig.effective(ctx).await.allows(&Capability::Cc));
+}
+
+/// FILE before it gained `editor`.
+fn file_without_editor() -> String {
+    FILE.replace("\"editor\", ", "")
+}
+
+/// Falsified by a privileged allow that accepts any `grants` entry: an rc
+/// script would bring in what the file gained after the context was created,
+/// bypassing `kj binding refresh`.
+#[test]
+fn rc_allow_does_not_bring_in_a_grant_the_file_gained_later() {
+    crate::on_rc_thread(rc_allow_does_not_bring_in_a_grant_the_file_gained_later_body);
+}
+
+async fn rc_allow_does_not_bring_in_a_grant_the_file_gained_later_body() {
+    let rig = Rig::new(Some(&file_without_editor())).await;
+    let ctx = rig.create("c1").await;
+    rig.write(FILE);
+    let r = rig.run(&["binding", "allow", "editor", &ctx.to_hex()], &privileged(ctx)).await;
+    assert!(matches!(r, KjResult::Err(_)), "{r:?}");
+    assert!(r.message().contains("binding refresh"), "refused naming refresh: {}", r.message());
+    assert!(!rig.stored(ctx).allows(&Capability::Editor), "nothing was written");
+    rig.refresh_as_root(ctx).await;
+    assert!(rig.effective(ctx).await.allows(&Capability::Editor), "refresh brings it in");
+}
+
+/// Falsified by refusing a repeat: shipped create scripts allow what the
+/// kernel already wrote.
+#[test]
+fn rc_allows_of_every_held_grant_still_succeed() {
+    crate::on_rc_thread(rc_allows_of_every_held_grant_still_succeed_body);
+}
+
+async fn rc_allows_of_every_held_grant_still_succeed_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    for cap in ["facade:shell", "builtin.file", "builtin.tasks", "builtin.tool_search", "builtin.turn", "fork", "drift", "drive", "editor", "transport"] {
+        let r = rig.run(&["binding", "allow", cap, &ctx.to_hex()], &privileged(ctx)).await;
+        assert!(r.is_ok(), "{cap}: {}", r.message());
+    }
+}
+
+/// Falsified by a revoke that records before the write: a failed write
+/// would leave the grant live with a revocation (and no activation) on file.
+#[test]
+fn a_revoke_whose_write_fails_leaves_no_trace() {
+    crate::on_rc_thread(a_revoke_whose_write_fails_leaves_no_trace_body);
+}
+
+async fn a_revoke_whose_write_fails_leaves_no_trace_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let root = live_root(&rig.d, ctx);
+    assert!(rig.run(&["binding", "allow", "exec", &ctx.to_hex()], &root).await.is_ok());
+    rig.d.kernel_db().lock().fail_context_binding_writes_for_test().unwrap();
+    for cap in ["fork", "exec"] {
+        let r = rig.run(&["binding", "revoke", cap, &ctx.to_hex()], &root).await;
+        assert!(matches!(r, KjResult::Err(_)), "{cap}: {r:?}");
+        assert!(r.message().contains("simulated write failure"), "{cap}: refused for the wrong reason: {}", r.message());
+    }
+    let db = rig.d.kernel_db().lock();
+    assert!(db.binding_revocations(ctx).unwrap().is_empty(), "no revocation was left behind");
+    assert_eq!(db.binding_activations(ctx).unwrap(), vec![Capability::Exec], "the activation row is back");
+    drop(db);
+    assert!(rig.effective(ctx).await.allows(&Capability::Fork) && rig.effective(ctx).await.allows(&Capability::Exec));
+}
+
+/// The same for the broker's unbind, which `kj` does not go through.
+#[test]
+fn an_mcp_unbind_whose_write_fails_leaves_no_trace() {
+    crate::on_rc_thread(an_mcp_unbind_whose_write_fails_leaves_no_trace_body);
+}
+
+async fn an_mcp_unbind_whose_write_fails_leaves_no_trace_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    rig.d.kernel_db().lock().fail_context_binding_writes_for_test().unwrap();
+    let e = rig.d.kernel().broker().unbind(ctx, &InstanceId::new("builtin.tasks")).await.unwrap_err();
+    assert!(e.to_string().contains("simulated write failure"), "refused for the wrong reason: {e}");
+    assert!(rig.d.kernel_db().lock().binding_revocations(ctx).unwrap().is_empty());
+    assert!(rig.effective(ctx).await.allows(&Capability::Instance(InstanceId::new("builtin.tasks"))));
+}
+
+/// FILE with `builtin.file` optional instead of a grant.
+fn file_with_file_optional() -> String {
+    FILE.replace("\"builtin.file\", ", "").replace("optional = [\"exec\"]", "optional = [\"exec\", \"builtin.file\"]")
+}
+
+/// Falsified by an exact-label revoke: revoking the instance would leave the
+/// activation of a tool it covers behind.
+#[test]
+fn revoking_an_instance_deletes_the_activations_it_covers() {
+    crate::on_rc_thread(revoking_an_instance_deletes_the_activations_it_covers_body);
+}
+
+async fn revoking_an_instance_deletes_the_activations_it_covers_body() {
+    let rig = Rig::new(Some(&FILE.replace("optional = [\"exec\"]", "optional = [\"exec\", \"builtin.file:read\"]"))).await;
+    let ctx = rig.create("c1").await;
+    rig.d.kernel_db().lock().add_binding_activation(ctx, "builtin.file:read").unwrap();
+    let r = rig.run(&["binding", "revoke", "builtin.file", &ctx.to_hex()], &live_root(&rig.d, ctx)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    let db = rig.d.kernel_db().lock();
+    assert!(db.binding_activations(ctx).unwrap().is_empty(), "the covered activation is gone");
+    assert_eq!(db.binding_revocations(ctx).unwrap(), vec![Capability::Instance(InstanceId::new("builtin.file"))]);
+}
+
+/// Falsified by an exact-label revocation check: `builtin.file:read` would
+/// come back while `builtin.file` stays revoked.
+#[test]
+fn a_broader_revocation_blocks_a_covered_allow() {
+    crate::on_rc_thread(a_broader_revocation_blocks_a_covered_allow_body);
+}
+
+async fn a_broader_revocation_blocks_a_covered_allow_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let root = live_root(&rig.d, ctx);
+    assert!(rig.run(&["binding", "revoke", "builtin.file", &ctx.to_hex()], &root).await.is_ok());
+    let r = rig.run(&["binding", "allow", "builtin.file:read", &ctx.to_hex()], &root).await;
+    assert!(matches!(r, KjResult::Err(_)), "{r:?}");
+    assert!(r.message().contains("revoked") && r.message().contains("'builtin.file'"), "{}", r.message());
+    let r = rig.run(&["binding", "allow", "builtin.file:read", &ctx.to_hex()], &privileged(ctx)).await;
+    assert!(r.is_ok() && r.message().contains("stays revoked"), "{r:?}");
+    assert!(!rig.stored(ctx).allows(&Capability::Tool { instance: InstanceId::new("builtin.file"), tool: "read".into() }));
+    // Allowing the broader entry lifts it.
+    assert!(rig.run(&["binding", "allow", "builtin.file", &ctx.to_hex()], &root).await.is_ok());
+    assert!(rig.effective(ctx).await.allows(&Capability::Instance(InstanceId::new("builtin.file"))));
+}
+
+/// Falsified by an activation check against the ceiling: `optional =
+/// ["builtin.file"]` would let the console switch on one tool of it.
+#[test]
+fn activation_needs_the_exact_listed_entry() {
+    crate::on_rc_thread(activation_needs_the_exact_listed_entry_body);
+}
+
+async fn activation_needs_the_exact_listed_entry_body() {
+    let rig = Rig::new(Some(&file_with_file_optional())).await;
+    let ctx = rig.create("c1").await;
+    let root = live_root(&rig.d, ctx);
+    let r = rig.run(&["binding", "allow", "builtin.file:read", &ctx.to_hex()], &root).await;
+    assert!(matches!(r, KjResult::Err(_)), "{r:?}");
+    assert!(r.message().contains("optional") && r.message().contains("'builtin.file'"), "names the listed entry: {}", r.message());
+    assert!(rig.d.kernel_db().lock().binding_activations(ctx).unwrap().is_empty());
+    let r = rig.run(&["binding", "allow", "builtin.file", &ctx.to_hex()], &root).await;
+    assert!(r.is_ok(), "{}", r.message());
+    assert!(rig.effective(ctx).await.allows(&Capability::Instance(InstanceId::new("builtin.file"))));
+}
+
+/// Falsified by a ceiling that counts any covered activation row.
+#[test]
+fn the_ceiling_counts_only_an_exactly_listed_activation() {
+    crate::on_rc_thread(the_ceiling_counts_only_an_exactly_listed_activation_body);
+}
+
+async fn the_ceiling_counts_only_an_exactly_listed_activation_body() {
+    let rig = Rig::new(Some(&file_with_file_optional())).await;
+    let ctx = rig.create("c1").await;
+    {
+        let mut db = rig.d.kernel_db().lock();
+        db.add_binding_activation(ctx, "builtin.file:read").unwrap();
+        let mut held = db.get_context_binding(ctx).unwrap().unwrap();
+        held.ceiling = None;
+        held.grant(Capability::Tool { instance: InstanceId::new("builtin.file"), tool: "read".into() });
+        db.upsert_context_binding(ctx, &held).unwrap();
+    }
+    let held = rig.d.kernel_db().lock().get_context_binding(ctx).unwrap().unwrap();
+    assert!(!held.allows(&Capability::Tool { instance: InstanceId::new("builtin.file"), tool: "read".into() }));
+}
+
+/// A check that reads the file, as every enforcement point does.
+fn observe(rig: &Rig, ctx: ContextId) -> ContextToolBinding {
+    rig.d.kernel_db().lock().get_context_binding(ctx).unwrap().unwrap()
+}
+
+/// Falsified by an activation that survives its entry leaving `optional`: it
+/// would switch the entry back on when the file lists it again.
+#[test]
+fn an_activation_does_not_survive_the_entry_leaving_optional() {
+    crate::on_rc_thread(an_activation_does_not_survive_the_entry_leaving_optional_body);
+}
+
+async fn an_activation_does_not_survive_the_entry_leaving_optional_body() {
+    for gone in [file_with_exec_granted(), FILE.replace("optional = [\"exec\"]", "optional = []")] {
+        let rig = Rig::new(Some(FILE)).await;
+        let ctx = rig.create("c1").await;
+        assert!(rig.run(&["binding", "allow", "exec", &ctx.to_hex()], &live_root(&rig.d, ctx)).await.is_ok());
+        assert!(observe(&rig, ctx).allows(&Capability::Exec));
+        rig.write(&gone);
+        observe(&rig, ctx);
+        assert!(rig.d.kernel_db().lock().binding_activations(ctx).unwrap().is_empty(), "the observed change deleted the row");
+        rig.write(FILE);
+        assert!(!observe(&rig, ctx).allows(&Capability::Exec), "re-listed: off until the console activates it again");
+        let r = rig.run(&["binding", "allow", "exec", &ctx.to_hex()], &live_root(&rig.d, ctx)).await;
+        assert!(r.is_ok(), "{}", r.message());
+        assert!(observe(&rig, ctx).allows(&Capability::Exec));
+    }
+}
+
+/// Falsified by a prune that runs only on a changed cache: the first load
+/// after a restart has an empty cache and a file that already lost the entry.
+#[test]
+fn the_first_load_after_start_prunes_stale_activations() {
+    crate::on_rc_thread(the_first_load_after_start_prunes_stale_activations_body);
+}
+
+async fn the_first_load_after_start_prunes_stale_activations_body() {
+    let rig = Rig::new(Some(&file_with_exec_granted())).await;
+    let ctx = rig.create("c1").await;
+    rig.d.kernel_db().lock().add_binding_activation(ctx, "exec").unwrap();
+    rig.d.kernel_db().lock().set_authority(Arc::new(AuthorityService::with_root(rig.root.path())));
+    observe(&rig, ctx);
+    assert!(rig.d.kernel_db().lock().binding_activations(ctx).unwrap().is_empty());
+    observe(&rig, ctx);
+    assert!(rig.d.kernel_db().lock().binding_activations(ctx).unwrap().is_empty(), "idempotent");
+}
+
+/// The window the doc names: a change reverted before any check is not seen.
+#[test]
+fn an_edit_reverted_before_any_check_is_not_seen() {
+    crate::on_rc_thread(an_edit_reverted_before_any_check_is_not_seen_body);
+}
+
+async fn an_edit_reverted_before_any_check_is_not_seen_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    assert!(rig.run(&["binding", "allow", "exec", &ctx.to_hex()], &live_root(&rig.d, ctx)).await.is_ok());
+    observe(&rig, ctx);
+    rig.write(&file_with_exec_granted());
+    rig.write(FILE);
+    assert!(observe(&rig, ctx).allows(&Capability::Exec), "no check saw the file without the entry");
 }
 
 /// Falsified by a refusal that echoes the authority file's text to the caller.

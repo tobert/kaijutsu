@@ -57,23 +57,41 @@ the audit trail.
   Refresh rewrites the binding from the file and re-applies the context's
   stored revocations.
 - **Rc scripts.** For a converted context `kj binding allow X` from the rc
-  lifecycle succeeds when `grants` already hold X (it restores X after a
-  `kj binding reset`, but never one the context revoked) and is refused
-  otherwise, so unmodified scripts under `set -e` keep working. A refusal fails
-  the create lifecycle and is recorded (entry, placement, file) for the
+  lifecycle succeeds only when the context already holds X and `grants` list
+  it (a no-op repeat, so unmodified scripts under `set -e` keep working; the
+  kernel wrote the grants before the scripts ran). It never restores one the
+  context revoked, never brings in an entry the file gained after the context
+  was created (that is refused naming `kj binding refresh '<ctx>'`), and a
+  context reset with `kj binding reset` is repaired with `kj binding refresh`
+  or `kj context rebind`, not by rc. Any other entry is refused. A refusal
+  fails the create lifecycle and is recorded (entry, placement, file) for the
   create or attach reply's `authority_denials`.
 - **Optional grants.** An `optional` entry is off until the console turns it
   on for one context with `kj binding allow <grant> <ctx>`, which records an
   activation. A context's ceiling is the placement's `grants` plus its
   activated `optional` entries, so an entry moved from `grants` to `optional`
   is off at the next check and a stored entry with no activation is not
-  allowed. Only entries listed under `optional` are accepted this way; a
-  person's `allow` of a `grants` entry only lifts a recorded revocation of it
-  (an entry the file gained after the context was created arrives through
+  allowed. Activation needs the exact entry: only a capability whose label
+  equals an entry listed under `optional` is accepted (`builtin.file:read`
+  under `optional = ["builtin.file"]` is refused, naming the listed entry),
+  and the ceiling counts an activation only when its exact label is listed.
+  A person's `allow` of a `grants` entry only lifts a recorded revocation of
+  it (an entry the file gained after the context was created arrives through
   `kj binding refresh`, which the refusal names). Binding-admin contexts and
   the rc lifecycle cannot activate anything. `kj binding revoke` removes the
-  activation. Anything above the file is refused for every caller, including
-  the rc lifecycle.
+  activation, and revoking a broader entry (`builtin.file`) removes the
+  activations it covers and keeps refusing a later allow of a covered entry
+  (`builtin.file:read`) while it stands. Anything above the file is refused
+  for every caller, including the rc lifecycle.
+- **Activation lifetime.** An activation lasts while its exact entry stays
+  listed under `optional`. When a check reads a file that differs from what
+  the kernel last read (the first read after a kernel start counts), it
+  deletes, for every context the character performs, each activation whose
+  entry the file no longer lists under that placement's `optional`: moved to
+  `grants`, removed, or the table gone. An entry listed again later is off
+  until the console activates it again. The file is read at each check, so an
+  edit that is reverted before any check observes it is not seen; the window
+  is between checks.
 - **Persisting.** Every write of a stored binding (`kj binding`, `bind`, the
   bindings tool, a context-scoped server attach) refuses an entry the
   context's ceiling does not allow; narrowing and unchanged entries pass. A

@@ -246,6 +246,19 @@ pub enum Capability {
 }
 
 impl Capability {
+    /// Whether holding or revoking `self` also settles `other`: the entry
+    /// itself, an instance over its tools, `*` over instances and their
+    /// tools, `facade:*` over facades. Authorities cover only themselves.
+    pub fn covers(&self, other: &Capability) -> bool {
+        match (self, other) {
+            (a, b) if a == b => true,
+            (Capability::Instance(i), Capability::Tool { instance, .. }) => i == instance,
+            (Capability::AllInstances, Capability::Instance(i) | Capability::Tool { instance: i, .. }) => star_covers(i),
+            (Capability::AllFacades, Capability::Facade(_)) => true,
+            _ => false,
+        }
+    }
+
     /// The canonical bare-word token for an *authority* capability (the grants
     /// kept in [`ContextToolBinding::authorities`]), or `None` for the
     /// structural `Instance`/`Tool`/`Facade`/broad-flag variants. Centralizes

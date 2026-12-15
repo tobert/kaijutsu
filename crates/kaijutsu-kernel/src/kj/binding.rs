@@ -379,7 +379,7 @@ impl KjDispatcher {
             return KjResult::Err(e);
         }
         if let Some(gate) = &converted {
-            if gate.revoked && caller.privileged {
+            if (gate.revoked || gate.blocked_by.is_some()) && caller.privileged {
                 return KjResult::ok(format!(
                     "{} stays revoked on context {}; the authority file grants it but this context gave it up",
                     cap_label(&cap),
@@ -390,6 +390,7 @@ impl KjDispatcher {
 
         let broker = self.kernel().broker();
         let mut binding = broker.binding(&ctx_id).await.unwrap_or_default();
+        let mut revocation_undo = None;
         if allow {
             binding.grant(cap.clone());
         } else {
@@ -427,16 +428,17 @@ impl KjDispatcher {
             }
             binding.revoke_cap(&cap);
             // A converted context keeps what was taken from it across refresh,
-            // rebind, fork and rotation. Recorded first: a failed write
-            // below leaves the stricter state.
+            // rebind, fork and rotation. Recorded before the write and put
+            // back if the write is refused.
             let recorded = {
                 let db = self.kernel_db().lock();
                 db.context_is_converted(ctx_id).and_then(|converted| {
-                    if converted { db.add_binding_revocation(ctx_id, &cap_label(&cap)) } else { Ok(()) }
+                    if converted { db.record_binding_revocation(ctx_id, &cap_label(&cap)).map(Some) } else { Ok(None) }
                 })
             };
-            if let Err(e) = recorded {
-                return KjResult::Err(format!("kj binding: could not record the revocation: {e}"));
+            match recorded {
+                Ok(undo) => revocation_undo = undo,
+                Err(e) => return KjResult::Err(format!("kj binding: could not record the revocation: {e}")),
             }
         }
         // A person's allow lifts the revocation and records the activation
@@ -469,6 +471,9 @@ impl KjDispatcher {
             }
         }
         if let Err(e) = broker.set_binding(ctx_id, binding).await {
+            if let Some(undo) = &revocation_undo {
+                let _ = self.kernel_db().lock().undo_binding_revocation(ctx_id, undo);
+            }
             if converted.is_some() {
                 let db = self.kernel_db().lock();
                 if activated {
@@ -577,22 +582,13 @@ impl KjDispatcher {
                  grants come from that file for every caller"
             ));
         }
-        let revoked = db.binding_revocations(target).map_err(|e| format!("kj binding: {e}"))?.contains(cap);
-        if caller.privileged {
-            if table.grants.allows(cap) {
-                return Ok(Some(ConvertedGate { revoked, activate: false }));
-            }
-            return deny(format!(
-                "kj binding: '{label}' is not in {character}'s grants ({file}); grants come from that file, not from rc scripts. \
-                 A person turns on an optional entry with `kj binding allow` from the console"
-            ));
-        }
-        if is_live_root(&db, caller) {
-            if !table.grants.allows(cap) {
-                return Ok(Some(ConvertedGate { revoked, activate: true }));
-            }
-            // A grant the context lacks and never gave up is the file's gain:
-            // it reaches the context through a refresh, not through allow.
+        let revocations = db.binding_revocations(target).map_err(|e| format!("kj binding: {e}"))?;
+        let revoked = revocations.contains(cap);
+        // A broader revocation stands over the entries it covers.
+        let blocked_by = revocations.iter().find(|r| *r != cap && r.covers(cap)).map(cap_label);
+        // A grant the context lacks and never gave up is the file's gain: it
+        // reaches the context through a refresh, not through allow.
+        let gained = || -> Result<(), String> {
             let held = db.get_context_binding(target).map_err(|e| format!("kj binding: {e}"))?.is_some_and(|b| b.allows(cap));
             if !revoked && !held {
                 return Err(format!(
@@ -600,7 +596,44 @@ impl KjDispatcher {
                      run `kj binding refresh '{name}'` to bring the file's grants in"
                 ));
             }
-            return Ok(Some(ConvertedGate { revoked, activate: false }));
+            Ok(())
+        };
+        if caller.privileged {
+            if table.grants.allows(cap) {
+                if blocked_by.is_some() {
+                    return Ok(Some(ConvertedGate { revoked, blocked_by, activate: false }));
+                }
+                if let Err(e) = gained() {
+                    return deny(e);
+                }
+                return Ok(Some(ConvertedGate { revoked, blocked_by, activate: false }));
+            }
+            return deny(format!(
+                "kj binding: '{label}' is not in {character}'s grants ({file}); grants come from that file, not from rc scripts. \
+                 A person turns on an optional entry with `kj binding allow` from the console"
+            ));
+        }
+        if is_live_root(&db, caller) {
+            if let Some(broader) = &blocked_by {
+                return Err(format!(
+                    "kj binding: '{label}' is revoked on context {name} while the broader '{broader}' stays revoked; \
+                     allow '{broader}' first"
+                ));
+            }
+            if !table.grants.allows(cap) {
+                // Only an entry listed under `optional`, exactly, is switched on.
+                if table.optional.contains(cap) {
+                    return Ok(Some(ConvertedGate { revoked, blocked_by, activate: true }));
+                }
+                let listed: Vec<String> = table.optional.iter().filter(|o| o.covers(cap)).map(cap_label).collect();
+                return Err(format!(
+                    "kj binding: '{label}' is not listed under optional in {character}'s file ({file}); \
+                     only a listed entry can be switched on{}",
+                    if listed.is_empty() { String::new() } else { format!(": allow '{}' instead", listed.join("', '")) }
+                ));
+            }
+            gained()?;
+            return Ok(Some(ConvertedGate { revoked, blocked_by, activate: false }));
         }
         Err(format!(
             "kj binding: context {name} is performed by {character}, whose grants come from {file}; \
@@ -676,6 +709,8 @@ impl KjDispatcher {
 struct ConvertedGate {
     /// The context gave this capability up; a person turning it on lifts that.
     revoked: bool,
+    /// A broader revoked entry (as a label) that covers this one and stands.
+    blocked_by: Option<String>,
     /// The entry is an `optional` one: allowing it records an activation.
     activate: bool,
 }

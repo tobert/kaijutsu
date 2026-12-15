@@ -1018,16 +1018,24 @@ impl Broker {
         binding.revoke(instance);
         // A converted context keeps what was taken from it, as `kj binding
         // revoke` does; a revoke that changes nothing effective is not recorded.
+        let mut undo = None;
         if held && !binding.allows(&cap) {
             if let Some(db) = self.db.read().await.clone() {
                 let guard = db.lock();
                 let recorded = guard.context_is_converted(context_id).and_then(|converted| {
-                    if converted { guard.add_binding_revocation(context_id, instance.as_str()) } else { Ok(()) }
+                    if converted { guard.record_binding_revocation(context_id, instance.as_str()).map(Some) } else { Ok(None) }
                 });
-                recorded.map_err(|e| McpError::BindingNotPersisted { context: context_id, reason: e.to_string() })?;
+                undo = recorded.map_err(|e| McpError::BindingNotPersisted { context: context_id, reason: e.to_string() })?;
             }
         }
-        self.set_binding(context_id, binding).await
+        let result = self.set_binding(context_id, binding).await;
+        if result.is_err()
+            && let Some(undo) = &undo
+            && let Some(db) = self.db.read().await.clone()
+        {
+            let _ = db.lock().undo_binding_revocation(context_id, undo);
+        }
+        result
     }
 
     /// Expand a binding into `(instance, tool_name)` pairs using `tool_snapshots`.

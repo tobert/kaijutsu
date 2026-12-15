@@ -1818,3 +1818,64 @@ async fn a_successor_keeps_the_predecessors_activations_body() {
     assert!(!held.allows(&Capability::Transport), "an optional entry never switched on stays off");
     assert_eq!(db.binding_activations(successor).unwrap(), vec![Capability::Exec]);
 }
+
+const BANTO_FILE: &str = "version = 1\n[native]\ngrants = [\"facade:shell\", \"builtin.file\", \"builtin.tasks\", \"builtin.tool_search\", \"builtin.turn\", \"fork\", \"drift\"]\noptional = [\"exec\", \"transport\"]\n";
+
+/// Moves `exec` out of `optional` into `grants`.
+const BANTO_FILE_EXEC_GRANTED: &str = "version = 1\n[native]\ngrants = [\"facade:shell\", \"builtin.file\", \"builtin.tasks\", \"builtin.tool_search\", \"builtin.turn\", \"fork\", \"drift\", \"exec\"]\noptional = [\"transport\"]\n";
+
+/// Falsified by a rotation that copies a stale activation, or one that
+/// leaves a successor's copy out of the prune.
+#[test]
+fn rotation_and_stale_activations() {
+    crate::on_rc_thread(rotation_and_stale_activations_body);
+}
+
+async fn rotation_and_stale_activations_body() {
+    use crate::mcp::Capability;
+    let write = |root: &std::path::Path, text: &str| {
+        std::fs::create_dir_all(root.join("banto")).unwrap();
+        std::fs::write(root.join("banto").join("authority.toml"), text).unwrap();
+    };
+    let rotate = |f: &RotationFixture, from| {
+        let d = f.d.clone();
+        let caller = rotation_caller(from, f.banto);
+        async move {
+            let r = d.dispatch(&[s("context"), s("rotate")], &caller).await;
+            assert!(r.is_ok(), "{}", r.message());
+            let KjResult::Ok { data: Some(data), .. } = &r else { panic!("rotate returns ids: {r:?}") };
+            ContextId::parse(data["context_id"].as_str().unwrap()).unwrap()
+        }
+    };
+
+    // Pruned before the rotation: the successor does not get it back.
+    let f = rotation_fixture().await;
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), BANTO_FILE);
+    f.d.kernel_db().lock().set_authority(std::sync::Arc::new(crate::authority::AuthorityService::with_root(root.path())));
+    f.d.kernel_db().lock().add_binding_activation(f.seat, "exec").unwrap();
+    f.d.kernel_db().lock().get_context_binding(f.seat).unwrap();
+    write(root.path(), BANTO_FILE_EXEC_GRANTED);
+    f.d.kernel_db().lock().get_context_binding(f.seat).unwrap();
+    assert!(f.d.kernel_db().lock().binding_activations(f.seat).unwrap().is_empty());
+    let successor = rotate(&f, f.seat).await;
+    write(root.path(), BANTO_FILE);
+    let db = f.d.kernel_db().lock();
+    assert!(db.binding_activations(successor).unwrap().is_empty(), "nothing was copied");
+    assert!(!db.get_context_binding(successor).unwrap().unwrap().allows(&Capability::Exec), "off once exec is optional again");
+    drop(db);
+
+    // Rotated before the change: the copy is pruned like any other context.
+    let f = rotation_fixture().await;
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), BANTO_FILE);
+    f.d.kernel_db().lock().set_authority(std::sync::Arc::new(crate::authority::AuthorityService::with_root(root.path())));
+    f.d.kernel_db().lock().add_binding_activation(f.seat, "exec").unwrap();
+    let successor = rotate(&f, f.seat).await;
+    assert_eq!(f.d.kernel_db().lock().binding_activations(successor).unwrap(), vec![Capability::Exec]);
+    write(root.path(), BANTO_FILE_EXEC_GRANTED);
+    f.d.kernel_db().lock().get_context_binding(successor).unwrap();
+    assert!(f.d.kernel_db().lock().binding_activations(successor).unwrap().is_empty(), "the successor's copy is pruned");
+    write(root.path(), BANTO_FILE);
+    assert!(!f.d.kernel_db().lock().get_context_binding(successor).unwrap().unwrap().allows(&Capability::Exec));
+}

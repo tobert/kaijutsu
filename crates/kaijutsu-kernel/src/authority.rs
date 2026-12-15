@@ -34,6 +34,8 @@ pub struct PlacementAuthority {
     /// `optional` entry. An optional entry still needs the operator to turn it
     /// on for one context.
     pub ceiling: ContextToolBinding,
+    /// The `optional` entries as listed. Switching one on needs an exact match.
+    pub optional: Vec<crate::mcp::Capability>,
 }
 
 /// A parsed authority file. A placement without a table is unsupported.
@@ -108,6 +110,7 @@ pub fn parse(text: &str) -> Result<AuthorityFile, AuthorityParseError> {
         let Some(raw) = raw else { return Ok(None) };
         let mut grants = ContextToolBinding::new();
         let mut ceiling = ContextToolBinding::new();
+        let mut optional_entries = Vec::new();
         for (list_name, list, optional) in [("grants", &raw.grants, false), ("optional", &raw.optional, true)] {
             for (index, entry) in list.iter().enumerate() {
                 let cap = crate::kj::binding::parse_capability(entry).map_err(|e| AuthorityParseError {
@@ -119,11 +122,13 @@ pub fn parse(text: &str) -> Result<AuthorityFile, AuthorityParseError> {
                 })?;
                 if !optional {
                     grants.grant(cap.clone());
+                } else {
+                    optional_entries.push(cap.clone());
                 }
                 ceiling.grant(cap);
             }
         }
-        Ok(Some(PlacementAuthority { grants, ceiling }))
+        Ok(Some(PlacementAuthority { grants, ceiling, optional: optional_entries }))
     };
     Ok(AuthorityFile { native: placement("native", raw.native)?, client: placement("client", raw.client)? })
 }
@@ -231,6 +236,12 @@ impl AuthorityService {
     /// backslash), `Err` for an unreadable file or a parse error. A name's
     /// `/`-separated segments are nested directories (`audio/host`).
     pub fn load(&self, character: &str) -> Result<Option<Arc<AuthorityFile>>, String> {
+        Ok(self.load_tracked(character)?.map(|(file, _, _)| file))
+    }
+
+    /// [`Self::load`] that also reports whether the bytes differ from the
+    /// cache (the first load counts) and the cache key.
+    fn load_tracked(&self, character: &str) -> Result<Option<(Arc<AuthorityFile>, bool, PathBuf)>, String> {
         if character.is_empty()
             || character.contains('\\')
             || character.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
@@ -255,7 +266,7 @@ impl AuthorityService {
         if let Some((cached, file)) = cache.get(&path)
             && *cached == bytes
         {
-            return Ok(Some(file.clone()));
+            return Ok(Some((file.clone(), false, path)));
         }
         let text = std::str::from_utf8(&bytes).map_err(|e| {
             tracing::warn!(path = %path.display(), error = %e, "authority file is not UTF-8");
@@ -265,8 +276,32 @@ impl AuthorityService {
             tracing::warn!(path = %path.display(), detail = %e.detail, "authority file does not parse");
             format!("{shown}: {e}")
         })?);
-        cache.insert(path, (bytes, file.clone()));
+        cache.insert(path.clone(), (bytes, file.clone()));
+        Ok(Some((file, true, path)))
+    }
+
+    /// [`Self::load`] for `character`, acting on a change it observes: when
+    /// the bytes differ from the cache (or the cache is empty), delete the
+    /// activations the new file no longer lists under `optional`. A prune the
+    /// database cannot do now (an open transaction) or fails forgets the
+    /// cache entry, so the next check sees the change again.
+    fn load_observed(&self, db: &KernelDb, character: PrincipalId, name: &str) -> Result<Option<Arc<AuthorityFile>>, String> {
+        let Some((file, changed, path)) = self.load_tracked(name)? else { return Ok(None) };
+        if changed {
+            match db.prune_stale_activations(character, &file) {
+                Ok(true) => {}
+                Ok(false) => self.forget(&path),
+                Err(e) => {
+                    self.forget(&path);
+                    return Err(format!("rc/{name}/{AUTHORITY_FILE}: stale activations could not be cleared: {e}"));
+                }
+            }
+        }
         Ok(Some(file))
+    }
+
+    fn forget(&self, path: &Path) {
+        self.cache.lock().unwrap_or_else(|p| p.into_inner()).remove(path);
     }
 
     /// Whether `character` is converted: it has an authority file, a
@@ -291,7 +326,7 @@ impl AuthorityService {
         if self.rc_root().is_none() {
             return Ok(false);
         }
-        match self.load(&sheet.name) {
+        match self.load_observed(db, character, &sheet.name) {
             Ok(None) => Ok(false),
             Ok(Some(_)) | Err(_) => Ok(true),
         }
@@ -322,7 +357,7 @@ impl AuthorityService {
                 name = sheet.name
             )
         };
-        match self.load(&sheet.name) {
+        match self.load_observed(db, character, &sheet.name) {
             Ok(Some(file)) => file
                 .for_placement(placement)
                 .cloned()
@@ -373,7 +408,7 @@ impl AuthorityService {
             tracing::warn!(character = %character.name, "authority: the rc root cannot be resolved");
             return if latched { deny() } else { None };
         }
-        match self.load(&character.name) {
+        match self.load_observed(db, performer, &character.name) {
             Ok(Some(file)) => {
                 if !latched && !latch() {
                     return deny();

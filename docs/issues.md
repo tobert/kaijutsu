@@ -33,22 +33,10 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   case-insensitive host would leave `Authority.toml` unprotected.
 - **Comparison report.** The read-only file-versus-live-bindings report in
   the rollout is not built yet.
-- **Stale activations.** An activation row outlives the file moving its
-  entry from `optional` to `grants` and back, or removing and re-adding it,
-  so the entry is on again without a new console allow; rotation copies
-  such rows too (`context_ceiling`).
-- **Activation and revocation by coverage.** `converted_widening` accepts
-  any capability the ceiling covers, so `optional = ["builtin.file"]` lets
-  the console activate `builtin.file:read`; revocation checks are exact, so
-  revoking `builtin.file` neither blocks `builtin.file:read` nor deletes
-  its activation.
-- **rc can bring in a gained grant.** A privileged rc allow on an existing
-  converted context accepts a `grants` entry the file gained after the
-  context was created, bypassing `kj binding refresh`; the live-root path
-  refuses it (`kj/binding.rs`, `converted_widening`).
-- **Revoke records before the write.** `binding_mutate` and
-  `Broker::unbind` record a revocation before `set_binding`; a failed write
-  leaves a live grant with a recorded revocation.
+- **Companion fork script under conversion.** `rc/companion/fork/S25-binding.kai`
+  runs `kj binding reset` then allows entries; for a converted companion the
+  allows are refused (rc only repeats a held grant), so the script fails.
+  Convert it to a file with a narrower `grants` list, or drop the script.
 - **Small gaps.** The guard's `readdir` does not run `check`, so a
   directory named `authority.toml` lists; `ceiling_for` treats a performer
   without a character sheet as unconverted instead of denying; `kj binding
