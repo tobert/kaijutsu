@@ -8,11 +8,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 
 ## Character authority: what the first build leaves open (2026-12-14)
 
-- **A seed block can land in a subscribe's race window.** `Broker::subscribe_locked`
-  refuses a subscribe whose binding stops allowing the instance, but
-  `read_resource` writes the root block before the final check, so a
-  revocation landing during that read leaves one seed block behind
-  (`mcp/broker.rs`). Delivery after the refusal does not follow.
 - **Allow does not diff tools.** A person's `kj binding allow` that lifts a revocation does not announce the returning tools (ToolAdded); the revoke side does announce ToolRemoved (`mcp/broker.rs` `emit_binding_diff`).
 - **Denial names no file.** `require_cap` sends an empty converted binding to
   `unbound_denial`, which blames the rc create lifecycle and names neither
@@ -245,6 +240,7 @@ A rotation asked for inside a context's own running turn now defers its archive 
 
 ## Approval UX and `gate.toml` ergonomics (2026-11-24)
 
+- **Council gate stdin visibility.** The gate's judge sees only `exec_source`, not a command's stdin.
 - **Frequent `'t a'` approvals in interactive use.** Amy is hitting too many manual `'t a'` approvals during normal banto/senpai/kohai work; needs a design discussion on how to reduce approval friction (e.g., broader safe defaults, scoped standing rules, or board/handoff scoping across senpai/kohai) without weakening the turn-identity / auth model (`docs/approval-identity.md`).
 
 ---

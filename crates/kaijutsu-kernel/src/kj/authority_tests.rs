@@ -2194,6 +2194,7 @@ async fn a_revocation_during_the_seed_read_refuses_the_subscribe_body() {
     gate.release.notify_one();
     let result = tokio::time::timeout(std::time::Duration::from_secs(8), pending).await.expect("finishes").unwrap();
     assert!(result.is_err(), "a revocation during the seed refuses the subscribe, got {result:?}");
+    assert_eq!(received(&rig, ctx).seeds, 0, "the seed was not written after the revocation");
     let before = received(&rig, ctx);
     feed.updated();
     settle().await;
@@ -2380,4 +2381,156 @@ async fn a_person_allows_an_own_scoped_server_that_was_never_revoked_body() {
     let r = rig.run(&["binding", "allow", mine.as_str(), &ctx.to_hex()], &live_root(&rig.d, ctx)).await;
     assert!(r.is_ok(), "the ceiling admits it, the basis does not apply: {}", r.message());
     assert!(rig.stored(ctx).allowed_instances.contains(&mine));
+}
+
+/// A rig with `Feed` at `id`, registered and with documents wired.
+async fn plain_feed(rig: &Rig, id: &str) -> (InstanceId, Arc<Feed>) {
+    let broker = rig.d.kernel().broker().clone();
+    broker.set_documents(rig.d.block_store().clone()).await;
+    let id = InstanceId::new(id);
+    let feed = Feed::new(id.clone());
+    broker.register_silently(feed.clone(), crate::mcp::InstancePolicy::default()).await.unwrap();
+    (id, feed)
+}
+
+/// Resource access is the authority layer's: an unconverted context whose
+/// binding does not list an instance (and that no file bounds) still reads,
+/// subscribes and receives updates.
+#[test]
+fn an_unconverted_context_keeps_access_to_an_instance_it_does_not_list() {
+    crate::on_rc_thread(an_unconverted_context_keeps_access_to_an_instance_it_does_not_list_body);
+}
+
+async fn an_unconverted_context_keeps_access_to_an_instance_it_does_not_list_body() {
+    let rig = Rig::new(None).await;
+    let ctx = rig.create("plain").await;
+    let (id, feed) = plain_feed(&rig, "ext.plain").await;
+    assert!(!rig.effective(ctx).await.is_allowed(&id), "its stored grants do not list the instance");
+    subscribe(&rig, ctx, &id).await.expect("so it still subscribes");
+    let mut call = crate::mcp::CallContext::test();
+    call.inv.context_id = Some(ctx);
+    let broker = rig.d.kernel().broker().clone();
+    broker.read_resource(&id, FEED_URI, &call).await.expect("and reads");
+    broker.list_resources(&id, &call).await.expect("and lists");
+    feed.updated();
+    wait_for(&rig, ctx, "the update", |r| r.updates == 1).await;
+}
+
+/// A converted context whose ceiling permits an instance its stored grants
+/// lack (a session release, no revocation) subscribes and keeps receiving.
+#[test]
+fn a_converted_context_keeps_access_the_ceiling_permits_but_its_rows_lack() {
+    crate::on_rc_thread(a_converted_context_keeps_access_the_ceiling_permits_but_its_rows_lack_body);
+}
+
+async fn a_converted_context_keeps_access_the_ceiling_permits_but_its_rows_lack_body() {
+    let rig = Rig::new(Some(FILE_RESOURCES)).await;
+    let ctx = rig.create("c1").await;
+    let (id, feed) = plain_feed(&rig, "builtin.file").await;
+    let broker = rig.d.kernel().broker().clone();
+    broker.release_grant(ctx, &id).await.unwrap();
+    assert!(!rig.effective(ctx).await.is_allowed(&id), "the rows no longer list it");
+    assert!(rig.d.kernel_db().lock().binding_revocations(ctx).unwrap().is_empty(), "and nothing was revoked");
+    subscribe(&rig, ctx, &id).await.expect("the ceiling permits it");
+    feed.updated();
+    wait_for(&rig, ctx, "the update", |r| r.updates == 1).await;
+}
+
+/// A converted context with no binding row is not unbound: its ceiling still
+/// applies.
+#[test]
+fn a_converted_context_with_an_empty_binding_is_still_bounded_by_its_ceiling() {
+    crate::on_rc_thread(a_converted_context_with_an_empty_binding_is_still_bounded_by_its_ceiling_body);
+}
+
+async fn a_converted_context_with_an_empty_binding_is_still_bounded_by_its_ceiling_body() {
+    let rig = Rig::new(Some(FILE_RESOURCES)).await;
+    let ctx = rig.create("c1").await;
+    let (id, _feed) = plain_feed(&rig, "ext.elsewhere").await;
+    assert!(rig.run(&["binding", "reset"], &privileged(ctx)).await.is_ok());
+    assert!(rig.d.kernel().broker().binding(&ctx).await.is_none_or(|b| b.candidate_instances().is_empty()), "nothing stored");
+    let err = subscribe(&rig, ctx, &id).await.expect_err("the ceiling does not permit it");
+    assert!(err.to_string().contains("authority file"), "{err}");
+    assert_eq!(received(&rig, ctx), Received::default());
+}
+
+/// A revocation that lands during the upstream read of a plain `read_resource`
+/// writes nothing and returns nothing.
+#[test]
+fn a_revocation_during_a_plain_read_writes_no_block() {
+    crate::on_rc_thread(a_revocation_during_a_plain_read_writes_no_block_body);
+}
+
+async fn a_revocation_during_a_plain_read_writes_no_block_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let ctx = rig.create("c1").await;
+    let id = scoped_id(ctx, "feed");
+    let feed = Feed::new(id.clone());
+    let broker = rig.d.kernel().broker().clone();
+    broker.set_documents(rig.d.block_store().clone()).await;
+    broker.register_silently(feed.clone(), crate::mcp::InstancePolicy::default()).await.unwrap();
+    broker.bind(ctx, id.clone()).await.unwrap();
+    let before = rig.blocks(ctx);
+    let gate = Gate::new();
+    *feed.read_gate.lock().unwrap() = Some(gate.clone());
+    let pending = {
+        let broker = broker.clone();
+        let id = id.clone();
+        let mut call = crate::mcp::CallContext::test();
+        call.inv.context_id = Some(ctx);
+        tokio::spawn(async move { broker.read_resource(&id, FEED_URI, &call).await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(8), gate.entered.notified()).await.expect("the read started");
+    assert!(rig.run(&["binding", "revoke", "context-servers"], &privileged(ctx)).await.is_ok());
+    gate.release.notify_one();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(8), pending).await.expect("finishes").unwrap();
+    assert!(result.is_err(), "the read is refused, got {result:?}");
+    assert_eq!(rig.blocks(ctx), before, "no block was written");
+}
+
+/// A revocation that lands during a flush's upstream read, on an existing
+/// subscription, delivers nothing on the success path or the error path.
+#[test]
+fn a_revocation_during_a_flush_read_delivers_nothing() {
+    crate::on_rc_thread(a_revocation_during_a_flush_read_delivers_nothing_body);
+}
+
+async fn a_revocation_during_a_flush_read_delivers_nothing_body() {
+    for fails in [false, true] {
+        let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+        let held = hold_scoped_feed(&rig, "c1").await;
+        let before = rig.blocks(held.ctx);
+        held.feed.read_fails.store(fails, std::sync::atomic::Ordering::SeqCst);
+        let gate = Gate::new();
+        *held.feed.read_gate.lock().unwrap() = Some(gate.clone());
+        held.feed.updated();
+        tokio::time::timeout(std::time::Duration::from_secs(8), gate.entered.notified()).await.expect("the flush read started");
+        assert!(rig.run(&["binding", "revoke", "context-servers"], &privileged(held.ctx)).await.is_ok());
+        gate.release.notify_one();
+        settle().await;
+        assert_eq!(rig.blocks(held.ctx), before, "fails={fails}: no block was written");
+    }
+}
+
+/// Cleanup is not gated: a revoked context can unsubscribe, and the row is
+/// gone (a later lift does not resume delivery).
+#[test]
+fn a_revoked_context_can_unsubscribe() {
+    crate::on_rc_thread(a_revoked_context_can_unsubscribe_body);
+}
+
+async fn a_revoked_context_can_unsubscribe_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let held = hold_scoped_feed(&rig, "c1").await;
+    assert!(rig.run(&["binding", "revoke", "context-servers"], &privileged(held.ctx)).await.is_ok());
+    let mut call = crate::mcp::CallContext::test();
+    call.inv.context_id = Some(held.ctx);
+    let broker = rig.d.kernel().broker().clone();
+    broker.unsubscribe(&held.id, FEED_URI, &call).await.expect("a revoked context may unsubscribe");
+    let r = rig.run(&["binding", "allow", "context-servers", &held.ctx.to_hex()], &live_root(&rig.d, held.ctx)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    let before = received(&rig, held.ctx);
+    held.feed.updated();
+    settle().await;
+    assert_eq!(received(&rig, held.ctx), before, "the row is gone, so nothing resumes");
 }

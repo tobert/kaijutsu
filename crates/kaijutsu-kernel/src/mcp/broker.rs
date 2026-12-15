@@ -206,6 +206,30 @@ enum NotificationBlock {
     },
 }
 
+/// What the authority layer says about a context using an instance (see
+/// `Broker::resource_standing`).
+struct ResourceStanding {
+    /// A stored binding or an authority ceiling exists for the context.
+    bound: bool,
+    /// The stored binding lists the instance. Not part of the authority layer's answer;
+    /// a subscribe that began listed is refused if a narrowing removes it before its
+    /// row lands, as the narrowing's sweep would have removed the row.
+    listed: bool,
+    denial: Option<String>,
+}
+
+/// The check a notification block is re-run through at the moment it is written,
+/// after any hooks have had their await.
+#[derive(Clone, Copy)]
+enum DeliveryGate {
+    /// Written regardless of the binding (a bind or unbind diff for that context).
+    Never,
+    /// The full effective binding (notification fan-out).
+    Effective,
+    /// The authority layer only (resource updates to subscribers).
+    Resources,
+}
+
 /// A context's stored binding as the cache holds it, with the database's
 /// [`KernelDb::binding_generation`] it was read or written at. It is served
 /// only while that still equals the database's.
@@ -3021,24 +3045,105 @@ impl Broker {
             .ok_or_else(|| McpError::InstanceNotFound(instance.clone()))
     }
 
-    /// Refuse a resource request for `instance` from a context whose effective
-    /// binding does not allow it (stored, ceiling and revocations). Returns
-    /// whether the context has a binding at all: one with none is not gated,
-    /// and a failed read of the binding refuses.
-    async fn require_instance_access(&self, context: ContextId, instance: &InstanceId) -> McpResult<bool> {
-        let Some((binding, _)) = self.binding_with_generation(&context).await? else { return Ok(false) };
-        if binding.is_allowed(instance) {
-            return Ok(true);
-        }
+    /// The authority layer's answer for `instance` on `binding`, which must have its
+    /// checks attached: `Some(reason)` when a standing revocation covers the instance or
+    /// the context's authority ceiling does not permit it. Stored grants are not
+    /// consulted: a context that merely does not list an instance keeps access to its
+    /// resources.
+    fn authority_denial(binding: &ContextToolBinding, instance: &InstanceId) -> Option<String> {
         let cap = Capability::Instance(instance.clone());
-        let why = match binding.revoked.iter().find(|r| r.covers_in(&cap, binding.effective_scope())) {
-            Some(revoked) => format!(
+        if let Some(revoked) = binding.revoked.iter().find(|r| r.covers_in(&cap, binding.effective_scope())) {
+            return Some(format!(
                 "it was revoked from this context (revocation '{}'); only a person's `kj binding allow` lifts a revocation",
                 crate::kj::binding::cap_label(revoked),
-            ),
-            None => "this context's binding does not allow it (or it is above its authority ceiling)".to_string(),
+            ));
+        }
+        (!binding.ceiling_allows(&cap))
+            .then(|| "it is above what this character's authority file allows (its ceiling)".to_string())
+    }
+
+    /// What the authority layer says about `context` using `instance`, and whether the
+    /// context is bound at all.
+    ///
+    /// Three states, kept apart: a *denial* (a revocation covers the instance, or the
+    /// ceiling does not permit it); a binding that merely does not list the instance
+    /// (not a denial here); and a context that is *genuinely unbound*: no stored binding
+    /// and no authority ceiling. A converted context whose binding row is empty or absent
+    /// is not unbound, since its ceiling still applies. A failed read is an error, not
+    /// any of these.
+    async fn resource_standing(&self, context: &ContextId, instance: &InstanceId) -> McpResult<ResourceStanding> {
+        if let Some((binding, _)) = self.binding_with_generation(context).await? {
+            let listed = binding.is_allowed(instance);
+            return Ok(ResourceStanding { bound: true, listed, denial: Self::authority_denial(&binding, instance) });
+        }
+        let Some(db) = self.db.read().await.clone() else {
+            return Ok(ResourceStanding { bound: false, listed: false, denial: None });
         };
-        Err(McpError::Protocol(format!("instance {instance} is not available to context {context}: {why}")))
+        let attached = db
+            .lock()
+            .attach_ceiling(*context, ContextToolBinding::default())
+            .map_err(|e| McpError::BindingUnavailable { context: *context, reason: e.to_string() })?;
+        if attached.ceiling.is_none() {
+            return Ok(ResourceStanding { bound: false, listed: false, denial: None });
+        }
+        Ok(ResourceStanding { bound: true, listed: false, denial: Self::authority_denial(&attached, instance) })
+    }
+
+    /// Refuse a resource request for `instance` from a context the authority layer
+    /// denies it (see [`Self::resource_standing`]). Returns whether the context is
+    /// bound and lists it; a failed read of the binding refuses.
+    async fn require_instance_access(&self, context: ContextId, instance: &InstanceId) -> McpResult<ResourceStanding> {
+        let standing = self.resource_standing(&context, instance).await?;
+        match standing.denial {
+            Some(why) => Err(McpError::Protocol(format!("instance {instance} is not available to context {context}: {why}"))),
+            None => Ok(standing),
+        }
+    }
+
+    /// Whether resource content may still go to `context` (the authority layer does not
+    /// deny it). A failed read refuses and logs. Unlike [`Self::may_deliver`] this does
+    /// not ask whether the stored grants list the instance: a context that could
+    /// subscribe keeps receiving until the authority layer denies it.
+    async fn resource_access_open(&self, context: &ContextId, instance: &InstanceId) -> bool {
+        match self.resource_standing(context, instance).await {
+            Ok(standing) => standing.denial.is_none(),
+            Err(e) => {
+                tracing::error!(
+                    context_id = %context,
+                    instance = %instance,
+                    error = ?e,
+                    "could not read the binding to authorize a resource delivery; not delivering",
+                );
+                false
+            }
+        }
+    }
+
+    /// Whether a subscription for a context may be kept or recorded now. A subscribe
+    /// that began bound is refused if the binding has since been cleared.
+    async fn subscription_open(&self, context: &ContextId, instance: &InstanceId, start: &ResourceStanding) -> bool {
+        match self.resource_standing(context, instance).await {
+            Ok(now) => now.denial.is_none() && (now.bound || !start.bound) && (now.listed || !start.listed),
+            Err(e) => {
+                tracing::error!(
+                    context_id = %context,
+                    instance = %instance,
+                    error = ?e,
+                    "could not read the binding to authorize a subscription; refusing",
+                );
+                false
+            }
+        }
+    }
+
+    /// Re-run the check a delivery was admitted by, at the moment it is written.
+    async fn delivery_open(&self, gate: DeliveryGate, context: Option<ContextId>, instance: &InstanceId) -> bool {
+        match (gate, context) {
+            (DeliveryGate::Never, _) => true,
+            (_, None) => true,
+            (DeliveryGate::Effective, Some(c)) => self.may_deliver(&c, instance, false).await,
+            (DeliveryGate::Resources, Some(c)) => self.resource_access_open(&c, instance).await,
+        }
     }
 
     /// List resources advertised by `instance`.
@@ -3063,6 +3168,9 @@ impl Broker {
         self.require_instance_access(context, instance).await?;
         let server = self.resolve_instance(instance).await?;
         let result = server.read_resource(uri, ctx).await?;
+        // A revocation that landed during the upstream read refuses it: nothing is
+        // returned or written for a context the authority layer now denies.
+        self.require_instance_access(context, instance).await?;
 
         // First content chunk drives the block payload (synthesizes empty text if none).
         if let Some(docs) = self.documents.read().await.clone() {
@@ -3135,21 +3243,12 @@ impl Broker {
     ) -> McpResult<()> {
         let key = (context, instance.clone(), uri.to_string());
         // Loads and caches the binding, so the insert check below reads a warm cache.
-        // A context whose binding does not allow the instance never subscribes, and a
-        // failed read refuses. Only a context with no binding at all is not gated below.
-        let bound_at_start = self.require_instance_access(context, instance).await?;
+        // A context the authority layer denies never subscribes, and a failed read
+        // refuses. Only a context with no binding and no ceiling is not gated below.
+        let start = self.require_instance_access(context, instance).await?;
 
         // Subscribe first: a refused subscribe must leave no block or parent row.
         server.subscribe(uri, ctx).await?;
-
-        // A revocation that landed during the upstream subscribe refuses before the seed
-        // block is written; the check under the `subscriptions` lock below settles the rest.
-        if bound_at_start && !self.may_deliver(&context, instance, false).await {
-            self.rollback_subscribe(server, instance, uri, context).await;
-            return Err(McpError::Protocol(format!(
-                "subscribe {uri}: the binding for context {context} no longer allows {instance}",
-            )));
-        }
 
         let has_parent = self.resource_parents.lock().await.contains_key(&key);
         let seeded = if has_parent {
@@ -3186,9 +3285,9 @@ impl Broker {
             // `clear_binding` and `set_binding` install the new binding before they sweep
             // rows, so a row that lands after the sweep's snapshot sees the revocation here.
             // Only a revocation during this subscribe refuses; an unbound target is not gated.
-            // The effective binding, not the cached stored rows: a revocation that keeps
-            // the rows (`context-servers`, a facade, `*`, a ceiling cut) must refuse too.
-            let allowed = live && (!bound_at_start || self.may_deliver(&context, instance, false).await);
+            // The authority layer, read afresh: a revocation that keeps the stored rows
+            // (`context-servers`, a facade, `*`, a ceiling cut) must refuse too.
+            let allowed = live && self.subscription_open(&context, instance, &start).await;
             if live && allowed {
                 subs.entry(context)
                     .or_default()
@@ -3293,6 +3392,7 @@ impl Broker {
         instance: InstanceId,
         docs: SharedBlockStore,
         block: NotificationBlock,
+        gate: DeliveryGate,
     ) {
         let matching_hooks = {
             let hooks = self.hooks.read().await;
@@ -3302,7 +3402,9 @@ impl Broker {
         };
         let Some(dispatcher) = self.kj_dispatcher().await else {
             if matching_hooks == 0 {
-                Self::insert_notification_block(&ctx, &instance, &docs, block);
+                if self.delivery_open(gate, ctx.inv.context_id, &instance).await {
+                    Self::insert_notification_block(&ctx, &instance, &docs, block);
+                }
                 return;
             }
             tracing::error!(
@@ -3321,7 +3423,7 @@ impl Broker {
         let (settled, complete) = tokio::sync::oneshot::channel();
         let accepted = kernel.spawn_runtime_task(move |stop| async move {
             inherit_hook_depth(depth, broker.emit_notification_block_inner(
-                &params, &ctx, &instance, &docs, block, &stop,
+                &params, &ctx, &instance, &docs, block, gate, &stop,
             )).await;
             let _ = settled.send(());
         });
@@ -3344,6 +3446,7 @@ impl Broker {
         instance: &InstanceId,
         docs: &SharedBlockStore,
         block: NotificationBlock,
+        gate: DeliveryGate,
         cancel: &CancellationToken,
     ) {
         match self.evaluate_phase(
@@ -3375,6 +3478,10 @@ impl Broker {
                     "on_notification evaluation failed; emitting anyway",
                 );
             }
+        }
+        // The hooks above awaited; the binding is read again right before the write.
+        if !self.delivery_open(gate, ctx.inv.context_id, instance).await {
+            return;
         }
         Self::insert_notification_block(ctx, instance, docs, block);
     }
@@ -3519,7 +3626,7 @@ impl Broker {
         let summary = payload.summary_line();
         let synth_params = build_notification_synth(instance, &payload);
         for ctx in contexts {
-            self.emit_into_context(ctx, instance, &payload, &summary, &synth_params, &docs)
+            self.emit_into_context(ctx, instance, &payload, &summary, &synth_params, &docs, DeliveryGate::Effective)
                 .await;
         }
     }
@@ -3545,7 +3652,7 @@ impl Broker {
         };
         let summary = payload.summary_line();
         let synth_params = build_notification_synth(instance, &payload);
-        self.emit_into_context(context_id, instance, &payload, &summary, &synth_params, &docs)
+        self.emit_into_context(context_id, instance, &payload, &summary, &synth_params, &docs, DeliveryGate::Never)
         .await;
     }
 
@@ -3558,6 +3665,7 @@ impl Broker {
         summary: &str,
         synth_params: &KernelCallParams,
         docs: &SharedBlockStore,
+        gate: DeliveryGate,
     ) {
         self.emit_notification_block(
             synth_params.clone(),
@@ -3569,6 +3677,7 @@ impl Broker {
                 payload: payload.clone(),
                 summary: summary.to_string(),
             },
+            gate,
         ).await;
     }
 
@@ -4086,13 +4195,14 @@ async fn handle_resource_flush(broker: &Arc<Broker>, id: &InstanceId, uri: &str)
             })
             .collect()
     };
-    // Deliver only where the context's effective binding still allows the instance
-    // (stored rows outlive a revocation that keeps them). A context with no binding
-    // keeps its subscription; one that was denied is skipped and, if the person
-    // lifts the revocation, receives the next update without subscribing again.
+    // Deliver only where the authority layer still allows the instance (a revocation
+    // or ceiling cut leaves the stored rows). A context with no binding keeps its
+    // subscription; a denied one is skipped and, if the person lifts the revocation,
+    // receives the next update without subscribing again. Each delivery is checked
+    // again at the write (`DeliveryGate::Resources`), after the upstream read and hooks.
     let mut allowed = Vec::with_capacity(targets.len());
     for target in targets {
-        if broker.may_deliver(&target.0, id, true).await {
+        if broker.resource_access_open(&target.0, id).await {
             allowed.push(target);
         }
     }
@@ -4131,6 +4241,7 @@ async fn handle_resource_flush(broker: &Arc<Broker>, id: &InstanceId, uri: &str)
                     id.clone(),
                     docs.clone(),
                     NotificationBlock::Resource { parent: parent_block, payload, summary },
+                    DeliveryGate::Resources,
                 ).await;
             }
         }
@@ -4165,6 +4276,7 @@ async fn handle_resource_flush(broker: &Arc<Broker>, id: &InstanceId, uri: &str)
                         payload,
                         summary,
                     },
+                    DeliveryGate::Resources,
                 ).await;
             }
         }

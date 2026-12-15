@@ -67,20 +67,30 @@ the audit trail.
   stored revocation covers (revocations are read with the ceiling; a label
   that does not parse fails the read). The broker, `kj` dispatch,
   board policy, vi, fork, and context info all read it through one function.
-- **Resources.** `read_resource`, `list_resources` and `subscribe` refuse an
-  instance the calling context's effective binding does not allow, naming the
-  instance and the revocation that covers it; this covers `builtin.resources`
-  and every other caller. A context with no binding is not gated, and a failed
-  read of the binding refuses.
-- **Delivery.** What the broker sends into a context (notifications, resource
-  seeds and updates, re-read warnings) is checked against the effective binding
-  per context, not the stored rows: a revocation that keeps the rows
-  (`context-servers`, a facade, `*`, a ceiling cut not yet pruned) stops
-  delivery at once. A denied subscription is skipped, not torn down, so a
-  person's allow resumes it. A context with no binding keeps a subscription the
-  kernel already holds; a failed read of the binding delivers nothing and logs
-  at error. A subscribe refuses if the effective binding drops the instance
-  while it runs.
+- **Resources.** `read_resource`, `list_resources` and `subscribe` (so
+  `builtin.resources` and every other caller) are gated by the authority layer
+  only: they refuse an instance when a standing revocation covers it, or when
+  the context is converted and its ceiling does not permit it, naming the
+  revocation or the authority-file ceiling. Stored grants are not consulted: a
+  context that merely does not list an instance (a console reading an external
+  server, a tool-only grant) keeps its access, and so does an unconverted
+  context with no revocation. Three states are kept apart: denied (above);
+  a binding that does not list the instance (not a denial); and genuinely
+  unbound (no stored binding and no ceiling), which is not gated. A converted
+  context with an empty or absent binding is not unbound, since its ceiling
+  still applies. A failed read of the binding refuses. `unsubscribe`, and the
+  teardown of a release, clear or narrowing, are never gated.
+- **Delivery.** Resource updates follow the same rule as the entry check: a
+  context that may subscribe receives updates until the authority layer denies
+  it, so a denial skips delivery (the subscription is kept, and a person's
+  allow resumes it) and nothing else does. Notification fan-out (tool and log
+  notices), which reaches only contexts whose stored rows include the instance,
+  is checked against the full effective binding. Each check is repeated at the
+  moment of the write, after any upstream read or hook has awaited, so a
+  revocation that lands during one delivers and returns nothing. A subscribe that began with the instance listed is also refused if a
+  narrowing removes it before the row lands, as that narrowing's sweep would have
+  removed the row. A failed read
+  of the binding delivers nothing and logs at error.
 - **Revoke.** Removing an entry from the file takes effect at the next check
   and, once a check observes it, removes it from every context's stored
   binding, grant basis, and activations, so adding it back reaches a context
