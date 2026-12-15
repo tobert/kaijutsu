@@ -559,6 +559,31 @@ fn gemini_host_authority_file_enforces_distinct_ceilings_and_optional_exec() {
                 .await;
             assert_narrow_failure(&h, &root_caller, &narrow_attach, "", "editor", "client").await;
 
+            // A refusal after the failed create finished belongs to no create
+            // run: re-attaching reports the create's refusal only.
+            let narrow_client_ctx = result_data(&narrow_attach)["context_id"].as_str().unwrap().to_string();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let sys = KjCaller {
+                privileged: true,
+                ..KjCaller::new(Invocation::new(h.creator, None, SessionId::new()))
+            };
+            let later = h.dispatcher.dispatch(&argv(&["binding", "allow", "house", &narrow_client_ctx]), &sys).await;
+            assert!(!later.is_ok(), "house is above the file: {}", later.message());
+            let again = h
+                .dispatcher
+                .dispatch(
+                    &argv(&["session", "attach", "--agent", "antigravity", "--session", "agy-narrow-001", "--character", "gemini"]),
+                    &root_caller,
+                )
+                .await;
+            assert!(again.is_ok(), "{}", again.message());
+            assert_eq!(
+                result_data(&again)["create_lifecycle"]["authority_denials"],
+                serde_json::json!([{ "entry": "editor", "placement": "client", "file": "rc/gemini/authority.toml" }]),
+                "a later refusal is not the failed create's: {}",
+                again.message()
+            );
+
             // A file without the placement's table refuses the create outright:
             // no context, unlike the failed lifecycle above.
             let native_only = &HOST_AUTHORITY_TOML[..HOST_AUTHORITY_TOML.find("[client]").unwrap()];

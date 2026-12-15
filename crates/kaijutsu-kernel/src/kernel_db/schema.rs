@@ -1430,7 +1430,7 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
 
 -- Refusals by a character's host authority file of an rc lifecycle's
 -- `kj binding allow`: the cap label, placement, and file path only, never
--- text. A create report reads those at or after its run's start.
+-- text. A create report reads those within its run's start and finish.
 CREATE TABLE IF NOT EXISTS authority_denials (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     context_id BLOB NOT NULL REFERENCES contexts(context_id) ON DELETE CASCADE,

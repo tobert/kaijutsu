@@ -20,14 +20,16 @@ impl KernelDb {
         Ok(())
     }
 
-    /// Refusals for `context` recorded at or after `since_ms`, oldest first,
-    /// without repeats.
-    pub fn authority_denials_since(&self, context: ContextId, since_ms: i64) -> KernelDbResult<Vec<AuthorityDenial>> {
+    /// Refusals for `context` recorded within one rc run: at or after
+    /// `from_ms` and, for a finished run, at or before `until_ms`. Oldest
+    /// first, without repeats.
+    pub fn authority_denials_within(&self, context: ContextId, from_ms: i64, until_ms: Option<i64>) -> KernelDbResult<Vec<AuthorityDenial>> {
         let mut stmt = self.conn.prepare(
             "SELECT entry, placement, file FROM authority_denials
-             WHERE context_id = ?1 AND created_at >= ?2 GROUP BY entry, placement, file ORDER BY MIN(id)",
+             WHERE context_id = ?1 AND created_at >= ?2 AND (?3 IS NULL OR created_at <= ?3)
+             GROUP BY entry, placement, file ORDER BY MIN(id)",
         )?;
-        let rows = stmt.query_map(params![blob_param(context.as_bytes()), since_ms], |r| {
+        let rows = stmt.query_map(params![blob_param(context.as_bytes()), from_ms, until_ms], |r| {
             Ok(AuthorityDenial { entry: r.get(0)?, placement: r.get(1)?, file: r.get(2)? })
         })?;
         Ok(rows.collect::<SqliteResult<_>>()?)
