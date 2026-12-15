@@ -223,15 +223,14 @@ fn after_failed_create(
     }
 }
 
-/// For a client-driven context, its newest `create` rc run when that run did
-/// not finish ok: `{outcome, run_id, failed_scripts}`, where `outcome` is
-/// `failed`, `abandoned`, `unfinished`, or `missing` (no run recorded).
-/// `None` for a healthy run and for every other context.
-fn client_create_lifecycle(db: &KernelDb, context: ContextId) -> Result<Option<serde_json::Value>, String> {
+/// `context`'s newest `create` rc run when that run did not finish ok:
+/// `{outcome, run_id, failed_scripts, authority_denials}`, where `outcome` is
+/// `failed`, `abandoned`, `unfinished`, or `missing` (no run recorded) and
+/// `authority_denials` lists `{entry, placement, file}` for each entry the
+/// character's authority file refused the run. A script's own output never
+/// enters the report. `None` for a healthy run.
+pub(crate) fn create_lifecycle_report(db: &KernelDb, context: ContextId) -> Result<Option<serde_json::Value>, String> {
     use approval_ledger::types::RcOutcome;
-    if db.context_placement(context).map_err(|e| e.to_string())? != ContextPlacement::Client {
-        return Ok(None);
-    }
     let filter = approval_ledger::rc_runs::RunListFilter {
         context_id: Some(context.as_bytes().to_vec()),
         verb: Some(crate::rc::VERB_CREATE.to_string()),
@@ -240,7 +239,7 @@ fn client_create_lifecycle(db: &KernelDb, context: ContextId) -> Result<Option<s
     };
     let (runs, _) = approval_ledger::rc_runs::list_runs_filtered(db.conn_for_ledger(), &filter).map_err(|e| e.to_string())?;
     let Some(run) = runs.into_iter().next() else {
-        return Ok(Some(serde_json::json!({ "outcome": "missing", "run_id": null, "failed_scripts": [] })));
+        return Ok(Some(serde_json::json!({ "outcome": "missing", "run_id": null, "failed_scripts": [], "authority_denials": [] })));
     };
     let outcome = match run.outcome {
         Some(RcOutcome::Ok) => return Ok(None),
@@ -248,12 +247,39 @@ fn client_create_lifecycle(db: &KernelDb, context: ContextId) -> Result<Option<s
         None => "unfinished",
     };
     let scripts = approval_ledger::rc_runs::list_run_scripts(db.conn_for_ledger(), &run.run_id).map_err(|e| e.to_string())?;
-    let failed: Vec<String> = scripts
+    let failed_scripts: Vec<String> = scripts
         .into_iter()
         .filter(|s| !matches!(s.exit_code, Some(0) | Some(crate::rc::settlement::RC_EXIT_SKIP)))
         .map(|s| s.path)
         .collect();
-    Ok(Some(serde_json::json!({ "outcome": outcome, "run_id": run.run_id, "failed_scripts": failed })))
+    let denials: Vec<serde_json::Value> = db
+        .authority_denials_since(context, run.started_at)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|d| serde_json::json!({ "entry": d.entry, "placement": d.placement, "file": d.file }))
+        .collect();
+    Ok(Some(serde_json::json!({
+        "outcome": outcome, "run_id": run.run_id, "failed_scripts": failed_scripts, "authority_denials": denials,
+    })))
+}
+
+/// One reply line per authority refusal in a [`create_lifecycle_report`].
+pub(crate) fn authority_denial_lines(report: &serde_json::Value) -> String {
+    let mut out = String::new();
+    for d in report["authority_denials"].as_array().into_iter().flatten() {
+        let field = |k: &str| d[k].as_str().unwrap_or("?");
+        out.push_str(&format!("\n  {} (placement {}) refused '{}'", field("file"), field("placement"), field("entry")));
+    }
+    out
+}
+
+/// [`create_lifecycle_report`] for a client-driven context; `None` for any
+/// other.
+fn client_create_lifecycle(db: &KernelDb, context: ContextId) -> Result<Option<serde_json::Value>, String> {
+    if db.context_placement(context).map_err(|e| e.to_string())? != ContextPlacement::Client {
+        return Ok(None);
+    }
+    create_lifecycle_report(db, context)
 }
 
 impl KjDispatcher {
@@ -537,6 +563,7 @@ fn attached_result(agent: &str, session: &str, a: &Attached) -> KjResult {
             Some(run) => msg.push_str(&format!("; read it with `kj ledger runs '{run}'`")),
             None => msg.push_str("; no create run was recorded"),
         }
+        msg.push_str(&authority_denial_lines(lifecycle));
     }
     KjResult::ok_with_data(msg, a.data())
 }
@@ -1375,6 +1402,34 @@ mod tests {
             assert!(failed.iter().any(|s| s.as_str().is_some_and(|s| s.ends_with("S30-fail.kai"))), "{reply}");
         }
         assert_eq!(count(&d), 2);
+    }
+
+    /// A failing create script's own output never reaches the reply text or
+    /// its data; the reply carries the warning, the failed script's path,
+    /// and the run id. Covers both create paths.
+    ///
+    /// Falsified by putting a script's stdout/stderr (an excerpt) in the report.
+    #[tokio::test]
+    async fn a_failed_create_script_output_never_reaches_the_reply() {
+        let d = rc_dispatcher().await;
+        let (_, amy) = console(&d);
+        let (_, name) = performer_under(&d, "dual", Some(CLIENT_TOML)).await;
+        install_rc_script_file(&d, "/config/rc/dual/create/S30-noisy.kai",
+            "echo SENTINEL-OUT-7f3\necho SENTINEL-ERR-7f3 >&2\nfalse\n").await;
+        let native = d.dispatch(&argv(&["context", "create", &name, "--name", "dual-native"]), &privileged(&amy)).await;
+        let client = attach_as(&d, &amy, &name, &[]).await;
+        for (path, reply) in [("create", native), ("attach", client)] {
+            assert!(reply.is_ok(), "{path}: {}", reply.message());
+            let text = reply.message().to_string();
+            let json = serde_json::to_string(&data(&reply)).unwrap();
+            for sentinel in ["SENTINEL-OUT-7f3", "SENTINEL-ERR-7f3"] {
+                assert!(!text.contains(sentinel) && !json.contains(sentinel), "{path} leaked {sentinel}: {text}\n{json}");
+            }
+            assert!(text.contains("create lifecycle is failed"), "{path}: {text}");
+            assert!(text.contains("S30-noisy.kai"), "{path}: {text}");
+            let run = data(&reply)["create_lifecycle"]["run_id"].as_str().expect("run id").to_string();
+            assert!(text.contains(&run), "{path}: {text}");
+        }
     }
 
     /// A create whose rc lifecycle is cancelled after the insert committed

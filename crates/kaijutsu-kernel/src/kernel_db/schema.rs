@@ -1428,6 +1428,19 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
     PRIMARY KEY (agent, session_id, subagent_id)
 );
 
+-- Refusals by a character's host authority file of an rc lifecycle's
+-- `kj binding allow`: the cap label, placement, and file path only, never
+-- text. A create report reads those at or after its run's start.
+CREATE TABLE IF NOT EXISTS authority_denials (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    context_id BLOB NOT NULL REFERENCES contexts(context_id) ON DELETE CASCADE,
+    entry      TEXT NOT NULL CHECK (entry != ''),
+    placement  TEXT NOT NULL CHECK (placement IN ('native', 'client')),
+    file       TEXT NOT NULL CHECK (file != ''),
+    created_at INTEGER NOT NULL DEFAULT (CAST((unixepoch('subsec') * 1000) AS INTEGER))
+);
+CREATE INDEX IF NOT EXISTS idx_authority_denials_context ON authority_denials(context_id, created_at);
+
 -- A retired table is dropped, not left behind. Child before parent: this
 -- foreign-keys onto `gate_actions`, so it must go first.
 DROP TABLE IF EXISTS gate_action_argv;

@@ -1,0 +1,36 @@
+# gemini: minimal dual-mode fallback loadout until the operator authors a
+# host authority file (`<config-root>/rc/gemini/authority.toml`,
+# docs/character-authority.md). Neither placement inherits `exec`,
+# `operator`, `house`, `admin`, `config-write`, `system`, `transport`, or `cc`.
+# Once converted via host authority.toml, the kernel writes the placement's
+# grants and enforces its ceiling. Each allow below then repeats a grant; one
+# the file does not hold fails the create, naming the entry and the file, so
+# a host file narrower than this list must be matched by a local rc edit.
+set -e
+if test "${KJ_PLACEMENT:-native}" = "session"; then
+  kj binding profile 'session'
+  kj binding allow "facade:shell"
+  kj binding allow "builtin.file"
+  kj binding allow "builtin.tool_search"
+  kj binding allow "drift"
+  kj binding allow "drive"
+  kj binding allow "editor"
+  exit 0
+fi
+
+kj binding profile 'native'
+# Native (kernel-placed) loadout: VFS file tools, tasks, turn closure,
+# drift/drive/fork coordination, and writable kaish shell without host exec.
+kj binding allow "facade:shell"
+kj binding allow "builtin.file"
+kj binding allow "builtin.tasks"
+kj binding allow "builtin.tool_search"
+kj binding allow "builtin.turn"
+kj binding allow "drift"
+kj binding allow "drive"
+kj binding allow "fork"
+kj binding allow "editor"
+
+# Loaded tools for native model requests (docs/tools.md).
+kj tool load 'builtin.shell:shell' 'builtin.tool_search:tool_search' 'builtin.turn:done'
+kj tool load 'builtin.file:read' 'builtin.file:edit'
