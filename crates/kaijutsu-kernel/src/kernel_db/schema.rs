@@ -571,6 +571,19 @@ CREATE TABLE IF NOT EXISTS context_binding_activations (
     PRIMARY KEY (context_id, capability)
 );
 
+-- The file grants the kernel wrote into a converted context: at creation, in a
+-- fork's cut to the file's grants, at rotation, refresh and rebind. An rc
+-- `kj binding allow` of a grants entry succeeds only for an entry named here,
+-- so a reset context is repaired by its own script while an entry the file
+-- gained later still needs `kj binding refresh`. An observed file change
+-- deletes the rows the file no longer allows. An empty set on a context
+-- created before this table is seeded once from its stored entries.
+CREATE TABLE IF NOT EXISTS context_binding_basis (
+    context_id BLOB NOT NULL REFERENCES contexts(context_id) ON DELETE CASCADE,
+    capability TEXT NOT NULL,
+    PRIMARY KEY (context_id, capability)
+);
+
 CREATE TABLE IF NOT EXISTS context_env (
     context_id BLOB NOT NULL REFERENCES contexts(context_id) ON DELETE CASCADE,
     key        TEXT NOT NULL,

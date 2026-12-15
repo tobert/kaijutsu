@@ -286,10 +286,11 @@ async fn a_repeated_grant_does_not_undo_a_revocation_body() {
 
     assert!(rig.run(&["binding", "reset"], &rc).await.is_ok());
     let r = rig.run(&["binding", "allow", "fork"], &rc).await;
-    assert!(matches!(r, KjResult::Err(_)) && r.message().contains("binding refresh"), "rc does not restore a reset context: {r:?}");
-    assert!(!rig.stored(ctx).allows(&Capability::Fork));
+    assert!(r.is_ok(), "rc re-allows a file grant after a reset: {}", r.message());
+    assert!(rig.stored(ctx).allows(&Capability::Fork));
+    assert!(!rig.stored(ctx).allows(&Capability::Drift), "and the revocation still stands");
     rig.refresh_as_root(ctx).await;
-    assert!(rig.stored(ctx).allows(&Capability::Fork), "refresh repairs a reset context");
+    assert!(rig.stored(ctx).allows(&Capability::Fork) && rig.stored(ctx).allows(&Capability::Transport), "refresh repairs the rest");
     assert!(!rig.stored(ctx).allows(&Capability::Drift), "and keeps the revocation");
 }
 
@@ -569,20 +570,29 @@ fn show_and_info_report_the_effective_view_and_what_the_file_cuts() {
 async fn show_and_info_report_the_effective_view_and_what_the_file_cuts_body() {
     let rig = Rig::new(Some(FILE)).await;
     let ctx = rig.create("c1").await;
-    rig.write(&FILE.replace("\"editor\", ", ""));
+    // A stored entry the ceiling cuts without any file change to prune it:
+    // an optional entry that was never switched on.
+    {
+        let mut db = rig.d.kernel_db().lock();
+        let mut legacy = db.get_context_binding(ctx).unwrap().unwrap();
+        legacy.ceiling = None;
+        legacy.grant(Capability::Exec);
+        db.upsert_context_binding(ctx, &legacy).unwrap();
+    }
+    rig.d.kernel().broker().forget_cached_bindings_for_test().await;
     let shown = rig.run(&["binding", "show", &ctx.to_hex()], &privileged(ctx)).await;
     let KjResult::Ok { data: Some(data), message, .. } = &shown else { panic!("{shown:?}") };
     let authorities: Vec<&str> = data["authorities"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
-    assert!(!authorities.contains(&"editor") && authorities.contains(&"fork"), "{authorities:?}");
+    assert!(!authorities.contains(&"exec") && authorities.contains(&"fork"), "{authorities:?}");
     let cut: Vec<&str> = data["cut_by_authority_file"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
-    assert_eq!(cut, vec!["editor"]);
-    assert!(message.contains("cut by authority file") && message.contains("editor"), "{message}");
+    assert_eq!(cut, vec!["exec"]);
+    assert!(message.contains("cut by authority file") && message.contains("exec"), "{message}");
 
     let info = rig.run(&["context", "info", &ctx.to_hex()], &privileged(ctx)).await;
     let KjResult::Ok { data: Some(data), .. } = &info else { panic!("{info:?}") };
     let loadout = &data["loadout"];
-    assert!(!loadout["authorities"].as_array().unwrap().iter().any(|v| v == "editor"), "{loadout}");
-    assert_eq!(loadout["cut_by_authority_file"], serde_json::json!(["editor"]));
+    assert!(!loadout["authorities"].as_array().unwrap().iter().any(|v| v == "exec"), "{loadout}");
+    assert_eq!(loadout["cut_by_authority_file"], serde_json::json!(["exec"]));
 }
 
 /// Falsified by recording a revoke that changed nothing: `builtin.file:read`
@@ -706,7 +716,7 @@ async fn demoting_a_grant_to_optional_takes_effect_at_the_next_check_body() {
     assert!(rig.effective(ctx).await.allows(&Capability::Exec), "created while a grant");
     rig.write(FILE);
     assert!(!rig.effective(ctx).await.allows(&Capability::Exec), "demoted to optional: off with no operator call");
-    assert!(rig.stored(ctx).allows(&Capability::Exec), "the stored row is untouched");
+    assert!(!rig.stored(ctx).allows(&Capability::Exec), "the observed demotion prunes the unactivated row");
 }
 
 /// Falsified by an allow that records no activation, or by a binding-admin
@@ -1078,4 +1088,179 @@ async fn a_symlinked_character_directory_grants_nothing_body() {
     assert!(matches!(r, KjResult::Err(_)), "a planted file must not create a context: {r:?}");
     assert!(r.message().contains("unusable"), "{}", r.message());
     assert!(rig.d.kernel_db().lock().find_context_by_label("linked").unwrap().is_none());
+}
+
+// ── the grant basis and durable removal ─────────────────────────────────
+
+impl Rig {
+    pub fn basis(&self, ctx: ContextId) -> Vec<String> {
+        let mut labels: Vec<String> =
+            self.d.kernel_db().lock().binding_basis(ctx).unwrap().iter().map(crate::kj::binding::cap_label).collect();
+        labels.sort();
+        labels
+    }
+}
+
+const COMPANION_FILE: &str = r#"version = 1
+
+[native]
+grants = ["facade:shell", "facade:shell_readonly", "drift", "fork"]
+"#;
+
+/// The `kj` lines of the shipped companion fork script, as argv.
+fn companion_fork_script() -> Vec<Vec<String>> {
+    include_str!("../../../../assets/defaults/rc/companion/fork/S25-binding.kai")
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("kj binding "))
+        .map(|rest| rest.split_whitespace().map(|w| s(w.trim_matches('"'))).chain(std::iter::empty()).collect::<Vec<_>>())
+        .map(|mut argv| {
+            argv.insert(0, s("binding"));
+            argv
+        })
+        .collect()
+}
+
+/// Falsified by an rc allow that needs the context to hold the entry: the
+/// script resets first, so every check-in fork of a converted companion fails.
+#[test]
+fn the_companion_fork_script_works_on_a_converted_context() {
+    crate::on_rc_thread(the_companion_fork_script_works_on_a_converted_context_body);
+}
+
+async fn the_companion_fork_script_works_on_a_converted_context_body() {
+    let rig = Rig::new(Some(COMPANION_FILE)).await;
+    let src = rig.create("c1").await;
+    rig.d.block_store().create_document(src, crate::DocumentKind::Conversation, None).ok();
+    let script = companion_fork_script();
+    assert_eq!(script.len(), 2, "the shipped script is a reset and an allow: {script:?}");
+    let r = rig.run(&["fork", "--name", "child"], &privileged(src)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    let child = rig.d.kernel_db().lock().resolve_context("child").unwrap();
+    for ctx in [child, src] {
+        for argv in &script {
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let r = rig.run(&argv, &privileged(ctx)).await;
+            assert!(r.is_ok(), "{argv:?}: {}", r.message());
+        }
+        assert_eq!(rig.stored(ctx).capabilities(), vec![Capability::Facade("shell_readonly".into())], "exactly that entry");
+        assert!(!rig.effective(ctx).await.allows(&Capability::Drift));
+    }
+}
+
+/// Falsified by a basis that is not rewritten at refresh (the entry the file
+/// gained never becomes allowable by rc), or by one taken from the file as it
+/// is now rather than as it was written into the context.
+#[test]
+fn a_gained_grant_is_refused_after_a_reset_until_refresh() {
+    crate::on_rc_thread(a_gained_grant_is_refused_after_a_reset_until_refresh_body);
+}
+
+async fn a_gained_grant_is_refused_after_a_reset_until_refresh_body() {
+    let rig = Rig::new(Some(&file_without_editor())).await;
+    let ctx = rig.create("c1").await;
+    assert!(!rig.basis(ctx).contains(&s("editor")));
+    rig.write(FILE);
+    let rc = privileged(ctx);
+    assert!(rig.run(&["binding", "reset"], &rc).await.is_ok());
+    let r = rig.run(&["binding", "allow", "editor"], &rc).await;
+    assert!(matches!(r, KjResult::Err(_)) && r.message().contains("binding refresh"), "{r:?}");
+    let r = rig.run(&["binding", "allow", "fork"], &rc).await;
+    assert!(r.is_ok(), "a basis entry reset-then-allow works: {}", r.message());
+
+    rig.refresh_as_root(ctx).await;
+    assert!(rig.basis(ctx).contains(&s("editor")), "refresh rewrites the basis from the file");
+    assert!(rig.run(&["binding", "reset"], &rc).await.is_ok());
+    let r = rig.run(&["binding", "allow", "editor"], &rc).await;
+    assert!(r.is_ok(), "{}", r.message());
+    assert!(rig.stored(ctx).allows(&Capability::Editor));
+}
+
+/// Falsified by a stored binding the observed removal leaves alone: the
+/// cached or stored `drift` is live again the moment the file lists it.
+#[test]
+fn a_removed_entry_stays_removed_when_the_file_adds_it_back() {
+    crate::on_rc_thread(a_removed_entry_stays_removed_when_the_file_adds_it_back_body);
+}
+
+async fn a_removed_entry_stays_removed_when_the_file_adds_it_back_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    assert!(rig.effective(ctx).await.allows(&Capability::Drift), "held, and the broker cache is warm");
+    assert!(rig.basis(ctx).contains(&s("drift")));
+
+    rig.write(&FILE.replace("\"drift\", ", ""));
+    assert!(!rig.effective(ctx).await.allows(&Capability::Drift));
+    assert!(!rig.stored(ctx).allows(&Capability::Drift), "the observed removal is durable");
+    assert!(!rig.basis(ctx).contains(&s("drift")));
+    assert!(rig.stored(ctx).allows(&Capability::Fork), "nothing else was touched");
+
+    rig.write(FILE);
+    assert!(!rig.effective(ctx).await.allows(&Capability::Drift), "re-adding does not revive it");
+    assert!(!rig.stored(ctx).allows(&Capability::Drift));
+    let r = rig.run(&["binding", "allow", "drift"], &privileged(ctx)).await;
+    assert!(matches!(r, KjResult::Err(_)) && r.message().contains("binding refresh"), "{r:?}");
+
+    rig.refresh_as_root(ctx).await;
+    assert!(rig.effective(ctx).await.allows(&Capability::Drift), "refresh brings it back");
+    assert!(rig.basis(ctx).contains(&s("drift")));
+}
+
+/// Falsified by a prune that adds, or that treats an `optional` entry as
+/// removed: narrowing keeps everything the file still lists.
+#[test]
+fn the_removal_prune_keeps_what_the_file_still_lists() {
+    crate::on_rc_thread(the_removal_prune_keeps_what_the_file_still_lists_body);
+}
+
+async fn the_removal_prune_keeps_what_the_file_still_lists_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    assert!(rig.run(&["binding", "allow", "exec", &ctx.to_hex()], &live_root(&rig.d, ctx)).await.is_ok());
+    let before = rig.stored(ctx).capabilities();
+    rig.write(&format!("{FILE}\n# a comment changes the bytes\n"));
+    observe(&rig, ctx);
+    let mut after = rig.stored(ctx).capabilities();
+    let mut before = before;
+    before.sort_by_key(crate::kj::binding::cap_label);
+    after.sort_by_key(crate::kj::binding::cap_label);
+    assert_eq!(before, after, "an unrelated change removes nothing");
+
+    // An entry demoted from grants to optional, never activated, is gone
+    // from the stored binding and the basis once observed, so promoting it
+    // back cannot restore it, by check or by rc, before a refresh. The
+    // activated optional `exec` stays.
+    rig.write(&FILE.replace("\"transport\"]", "]").replace("optional = [\"exec\"]", "optional = [\"exec\", \"transport\"]"));
+    observe(&rig, ctx);
+    assert!(!rig.effective(ctx).await.allows(&Capability::Transport), "dark until activated");
+    assert!(!rig.stored(ctx).allows(&Capability::Transport), "a demoted, unactivated entry is pruned");
+    assert!(!rig.basis(ctx).contains(&s("transport")), "the basis keeps grants only");
+    assert!(rig.stored(ctx).allows(&Capability::Exec), "an activated optional entry stays");
+    rig.write(FILE);
+    observe(&rig, ctx);
+    assert!(!rig.effective(ctx).await.allows(&Capability::Transport), "promoting back does not revive it");
+    let r = rig.run(&["binding", "allow", "transport"], &privileged(ctx)).await;
+    assert!(matches!(r, KjResult::Err(_)) && r.message().contains("binding refresh"), "{r:?}");
+    rig.refresh_as_root(ctx).await;
+    assert!(rig.effective(ctx).await.allows(&Capability::Transport), "refresh brings it back");
+}
+
+/// Falsified by a lazy seed that never happens: a context from before the
+/// basis table is reset by its own rc script and cannot be repaired.
+#[test]
+fn a_context_with_no_basis_rows_is_seeded_from_its_stored_entries() {
+    crate::on_rc_thread(a_context_with_no_basis_rows_is_seeded_from_its_stored_entries_body);
+}
+
+async fn a_context_with_no_basis_rows_is_seeded_from_its_stored_entries_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    rig.d.kernel_db().lock().clear_binding_basis_for_test(ctx).unwrap();
+    assert!(rig.basis(ctx).is_empty(), "the simulated old database");
+    let rc = privileged(ctx);
+    assert!(rig.run(&["binding", "reset"], &rc).await.is_ok());
+    let r = rig.run(&["binding", "allow", "fork"], &rc).await;
+    assert!(r.is_ok(), "the held entry is the context's basis: {}", r.message());
+    assert_eq!(rig.stored(ctx).capabilities(), vec![Capability::Fork]);
+    let r = rig.run(&["binding", "allow", "exec"], &rc).await;
+    assert!(matches!(r, KjResult::Err(_)), "seeding never goes above grants: {r:?}");
 }

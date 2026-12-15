@@ -1293,6 +1293,12 @@ impl Broker {
             })
     }
 
+    /// Forget every cached binding, so the next read comes from the database.
+    #[cfg(test)]
+    pub(crate) async fn forget_cached_bindings_for_test(&self) {
+        self.bindings.write().await.clear();
+    }
+
     #[cfg(test)]
     pub(crate) async fn bindings_cached(&self, context_id: &ContextId) -> bool {
         self.bindings.read().await.contains_key(context_id)
@@ -1317,11 +1323,32 @@ impl Broker {
         }
     }
 
+    /// Drop the cached stored binding of every context the database narrowed
+    /// on its own (an observed authority-file change). Called before any
+    /// cached read, so a re-added file entry cannot revive a pruned one.
+    async fn evict_narrowed(&self) -> Vec<ContextId> {
+        let Some(db) = self.db.read().await.clone() else { return Vec::new() };
+        let narrowed = db.lock().take_narrowed_bindings();
+        if !narrowed.is_empty() {
+            let mut cache = self.bindings.write().await;
+            for id in &narrowed {
+                cache.remove(id);
+            }
+        }
+        narrowed
+    }
+
     /// Read a context's binding, hydrating from DB on cache miss (`None` if unbound or no DB).
     pub async fn binding(&self, context_id: &ContextId) -> Option<ContextToolBinding> {
-        let cached = self.bindings.read().await.get(context_id).cloned();
-        if let Some(b) = cached {
-            return Some(self.with_current_ceiling(context_id, b).await);
+        // The ceiling check can narrow this very context's stored rows; a value
+        // read from the cache before that is stale, so read again.
+        for _ in 0..2 {
+            self.evict_narrowed().await;
+            let Some(b) = self.bindings.read().await.get(context_id).cloned() else { break };
+            let with_ceiling = self.with_current_ceiling(context_id, b).await;
+            if !self.evict_narrowed().await.contains(context_id) {
+                return Some(with_ceiling);
+            }
         }
         let db = self.db.read().await.clone()?;
         let loaded = {
@@ -1352,9 +1379,13 @@ impl Broker {
 
     /// Like [`Self::binding`], surfacing DB read errors instead of treating them as unbound.
     pub async fn binding_checked(&self, context_id: &ContextId) -> McpResult<ContextToolBinding> {
-        let cached = self.bindings.read().await.get(context_id).cloned();
-        if let Some(b) = cached {
-            return Ok(self.with_current_ceiling(context_id, b).await);
+        for _ in 0..2 {
+            self.evict_narrowed().await;
+            let Some(b) = self.bindings.read().await.get(context_id).cloned() else { break };
+            let with_ceiling = self.with_current_ceiling(context_id, b).await;
+            if !self.evict_narrowed().await.contains(context_id) {
+                return Ok(with_ceiling);
+            }
         }
         let Some(db) = self.db.read().await.clone() else {
             return Ok(ContextToolBinding::default());

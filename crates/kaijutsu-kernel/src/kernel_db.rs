@@ -509,6 +509,10 @@ pub struct KernelDb {
     /// Character authority files; `None` leaves bindings unbounded by a
     /// ceiling (`docs/character-authority.md`).
     authority: Option<std::sync::Arc<crate::authority::AuthorityService>>,
+    /// Contexts whose stored binding the database narrowed on its own (an
+    /// observed authority-file change). The broker's cache of them is stale
+    /// and is dropped at its next read ([`KernelDb::take_narrowed_bindings`]).
+    narrowed_bindings: std::sync::Mutex<Vec<ContextId>>,
     /// Owns the throwaway directory a `temporary()` database was opened
     /// under; `None` for every `open()`. Held only for its `Drop` — removing
     /// the directory (and the `.db` file inside it) once nothing can reach
@@ -564,6 +568,7 @@ impl KernelDb {
         Ok(Self {
             conn,
             authority: None,
+            narrowed_bindings: std::sync::Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "test-util"))]
             _temp_dir: None,
         })
@@ -584,6 +589,7 @@ impl KernelDb {
         Ok(Self {
             conn,
             authority: None,
+            narrowed_bindings: std::sync::Mutex::new(Vec::new()),
             #[cfg(any(test, feature = "test-util"))]
             _temp_dir: None,
         })

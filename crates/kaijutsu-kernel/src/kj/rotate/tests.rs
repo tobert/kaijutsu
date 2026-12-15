@@ -1879,3 +1879,56 @@ async fn rotation_and_stale_activations_body() {
     write(root.path(), BANTO_FILE);
     assert!(!f.d.kernel_db().lock().get_context_binding(successor).unwrap().unwrap().allows(&Capability::Exec));
 }
+
+/// Removing an entry from the file prunes it from the stored binding for
+/// good; the successor is realized from the file as it stands at rotation, so
+/// an entry the file lists again reaches it then (a rotation is one of the
+/// ways back, with a fresh context and `kj binding refresh`). The pruned
+/// predecessor does not get it back.
+/// Falsified by a prune that leaves the stored entry, or a rotation that
+/// copies the predecessor's stored binding instead of the file's.
+#[test]
+fn a_removed_entry_returns_to_a_successor_only_from_the_file() {
+    crate::on_rc_thread(a_removed_entry_returns_to_a_successor_only_from_the_file_body);
+}
+
+async fn a_removed_entry_returns_to_a_successor_only_from_the_file_body() {
+    use crate::mcp::Capability;
+    let write = |root: &std::path::Path, text: &str| {
+        std::fs::create_dir_all(root.join("banto")).unwrap();
+        std::fs::write(root.join("banto").join("authority.toml"), text).unwrap();
+    };
+    let with_drift = "version = 1\n[native]\ngrants = [\"facade:shell\", \"builtin.file\", \"fork\", \"drift\"]\n";
+    let without_drift = "version = 1\n[native]\ngrants = [\"facade:shell\", \"builtin.file\", \"fork\"]\n";
+    let f = rotation_fixture().await;
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), with_drift);
+    f.d.kernel_db().lock().set_authority(std::sync::Arc::new(crate::authority::AuthorityService::with_root(root.path())));
+    // Realize the seat from the file, as a refresh would.
+    {
+        let mut db = f.d.kernel_db().lock();
+        let table = db.context_authority_table(f.seat).unwrap().unwrap();
+        let realized = db.realized_binding(f.seat, &table).unwrap();
+        db.upsert_context_binding(f.seat, &realized).unwrap();
+        db.write_binding_basis(f.seat, &table.grants).unwrap();
+        assert!(db.get_context_binding(f.seat).unwrap().unwrap().allows(&Capability::Drift));
+    }
+
+    write(root.path(), without_drift);
+    f.d.kernel_db().lock().get_context_binding(f.seat).unwrap();
+    write(root.path(), with_drift);
+    let db = f.d.kernel_db().lock();
+    let mut stored = db.get_context_binding(f.seat).unwrap().unwrap();
+    stored.ceiling = None;
+    assert!(!stored.allows(&Capability::Drift), "the observed removal stuck although the file lists it again");
+    drop(db);
+
+    let rotated = f.d.dispatch(&[s("context"), s("rotate")], &rotation_caller(f.seat, f.banto)).await;
+    assert!(rotated.is_ok(), "{}", rotated.message());
+    let KjResult::Ok { data: Some(data), .. } = &rotated else { panic!("rotate returns ids: {rotated:?}") };
+    let successor = ContextId::parse(data["context_id"].as_str().unwrap()).unwrap();
+    let db = f.d.kernel_db().lock();
+    assert!(db.get_context_binding(successor).unwrap().unwrap().allows(&Capability::Drift), "realized from the file as it stands");
+    assert!(db.binding_basis(successor).unwrap().contains(&Capability::Drift));
+    assert!(!db.get_context_binding(f.seat).unwrap().unwrap().allows(&Capability::Drift), "the predecessor stays pruned");
+}

@@ -288,12 +288,15 @@ impl AuthorityService {
     fn load_observed(&self, db: &KernelDb, character: PrincipalId, name: &str) -> Result<Option<Arc<AuthorityFile>>, String> {
         let Some((file, changed, path)) = self.load_tracked(name)? else { return Ok(None) };
         if changed {
-            match db.prune_stale_activations(character, &file) {
+            let pruned = db.prune_stale_activations(character, &file).and_then(|done| {
+                if done { db.prune_removed_grants(character, &file) } else { Ok(false) }
+            });
+            match pruned {
                 Ok(true) => {}
                 Ok(false) => self.forget(&path),
                 Err(e) => {
                     self.forget(&path);
-                    return Err(format!("rc/{name}/{AUTHORITY_FILE}: stale activations could not be cleared: {e}"));
+                    return Err(format!("rc/{name}/{AUTHORITY_FILE}: stale activations or removed grants could not be cleared: {e}"));
                 }
             }
         }

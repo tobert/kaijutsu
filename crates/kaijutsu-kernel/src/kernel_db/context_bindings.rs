@@ -142,7 +142,13 @@ impl KernelDb {
         &self,
         context_id: ContextId,
     ) -> KernelDbResult<Option<ContextToolBinding>> {
-        Ok(self.stored_context_binding(context_id)?.map(|b| self.attach_ceiling(context_id, b)))
+        // The ceiling check can narrow the stored rows (an observed file
+        // change), so it runs before they are read.
+        let ceiling = self.attach_ceiling(context_id, ContextToolBinding::new()).ceiling;
+        Ok(self.stored_context_binding(context_id)?.map(|mut b| {
+            b.ceiling = ceiling;
+            b
+        }))
     }
 
     /// `binding` bounded by the context's current authority ceiling, if any.
@@ -366,6 +372,142 @@ impl KernelDb {
         Ok(true)
     }
 
+    /// The file grants the kernel wrote into `context_id`, as stored. Unlike
+    /// [`Self::seeded_binding_basis`] this never seeds.
+    pub fn binding_basis(&self, context_id: ContextId) -> KernelDbResult<Vec<crate::mcp::Capability>> {
+        self.stored_labels("context_binding_basis", context_id)?
+            .iter()
+            .map(|label| {
+                crate::kj::binding::parse_capability(label)
+                    .map_err(|e| KernelDbError::Validation(format!("stored basis entry '{label}' on {}: {e}", context_id.short())))
+            })
+            .collect()
+    }
+
+    /// Replace `context_id`'s basis with the entries of `grants` (the binding
+    /// the kernel is writing from the file), in the caller's transaction where
+    /// there is one.
+    pub(crate) fn write_binding_basis(&self, context_id: ContextId, grants: &ContextToolBinding) -> KernelDbResult<()> {
+        Self::write_basis_on(&self.conn, context_id, grants)
+    }
+
+    pub(super) fn write_basis_on(conn: &Connection, context_id: ContextId, grants: &ContextToolBinding) -> KernelDbResult<()> {
+        conn.execute("DELETE FROM context_binding_basis WHERE context_id = ?1", params![blob_param(context_id.as_bytes())])?;
+        for cap in grants.capabilities() {
+            conn.execute(
+                "INSERT OR IGNORE INTO context_binding_basis (context_id, capability) VALUES (?1, ?2)",
+                params![blob_param(context_id.as_bytes()), crate::kj::binding::cap_label(&cap)],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The basis as a binding, so "is this entry in it" is the one capability
+    /// predicate. A context with no basis rows predates the table: its stored
+    /// entries that `table.grants` allows are taken as its basis, once, here.
+    /// An empty basis on a context whose stored binding is also empty seeds
+    /// nothing, so a file that dropped every entry stays dropped.
+    pub fn seeded_binding_basis(
+        &self,
+        context_id: ContextId,
+        table: &crate::authority::PlacementAuthority,
+    ) -> KernelDbResult<ContextToolBinding> {
+        let mut caps = self.binding_basis(context_id)?;
+        if caps.is_empty()
+            && let Some(stored) = self.stored_context_binding(context_id)?
+        {
+            let mut seed = ContextToolBinding::new();
+            for cap in stored.capabilities().into_iter().filter(|cap| table.grants.allows(cap)) {
+                seed.grant(cap);
+            }
+            if !seed.is_empty() {
+                self.write_binding_basis(context_id, &seed)?;
+                caps = seed.capabilities();
+            }
+        }
+        let mut out = ContextToolBinding::new();
+        for cap in caps {
+            out.grant(cap);
+        }
+        Ok(out)
+    }
+
+    /// Simulate a database from before the basis table existed.
+    #[cfg(test)]
+    pub(crate) fn clear_binding_basis_for_test(&self, context_id: ContextId) -> KernelDbResult<()> {
+        self.conn.execute("DELETE FROM context_binding_basis WHERE context_id = ?1", params![blob_param(context_id.as_bytes())])?;
+        Ok(())
+    }
+
+    /// Narrow, for every context `performer` performs, the stored binding to
+    /// that context's ceiling under `file` (its placement's `grants` plus its
+    /// activated optional entries) and the grant basis to `grants` (no table
+    /// allows nothing). It never adds. A stored entry the file dropped stays dropped when the file
+    /// lists it again: it comes back through a fresh context, a rotation, or
+    /// `kj binding refresh`. Idempotent. `Ok(false)` when an open transaction
+    /// means it was not done.
+    pub fn prune_removed_grants(
+        &self,
+        performer: PrincipalId,
+        file: &crate::authority::AuthorityFile,
+    ) -> KernelDbResult<bool> {
+        if !self.conn.is_autocommit() {
+            return Ok(false);
+        }
+        let contexts: Vec<ContextId> = {
+            let mut stmt = self.conn.prepare("SELECT context_id FROM contexts WHERE performer = ?1")?;
+            let rows = stmt
+                .query_map(params![blob_param(performer.as_bytes())], |row| read_context_id(row, 0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for context in contexts {
+            // Stored entries keep the context's own ceiling (grants plus its
+            // activated optional entries), so a demoted, unactivated entry
+            // cannot come back when the file promotes it again. The basis
+            // keeps grants only: rc may re-allow nothing that left them.
+            let (ceiling, grants) = match file.for_placement(self.context_placement(context)?) {
+                Some(table) => (self.context_ceiling(context, table)?, table.grants.clone()),
+                None => (ContextToolBinding::new(), ContextToolBinding::new()),
+            };
+            let stored = self.stored_context_binding(context)?;
+            let basis = self.binding_basis(context)?;
+            let cut_stored: Vec<_> = stored.iter().flat_map(|b| b.capabilities()).filter(|cap| !ceiling.allows(cap)).collect();
+            let cut_basis: Vec<_> = basis.iter().filter(|cap| !grants.allows(cap)).collect();
+            if cut_stored.is_empty() && cut_basis.is_empty() {
+                continue;
+            }
+            let tx = self.conn.unchecked_transaction()?;
+            if let Some(stored) = stored.filter(|_| !cut_stored.is_empty()) {
+                let mut kept = ContextToolBinding::new();
+                for cap in stored.capabilities().into_iter().filter(|cap| ceiling.allows(cap)) {
+                    kept.grant(cap);
+                }
+                let snapshot = kept.clone();
+                kept.name_map = stored.name_map;
+                kept.name_map.retain(|_, (instance, tool)| snapshot.allows_tool(instance, tool));
+                Self::write_binding(&tx, context, &kept)?;
+            }
+            for cap in cut_basis {
+                tx.execute(
+                    "DELETE FROM context_binding_basis WHERE context_id = ?1 AND capability = ?2",
+                    params![blob_param(context.as_bytes()), crate::kj::binding::cap_label(cap)],
+                )?;
+            }
+            tx.commit()?;
+            if !cut_stored.is_empty() {
+                self.narrowed_bindings.lock().unwrap_or_else(|p| p.into_inner()).push(context);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The contexts [`Self::prune_removed_grants`] narrowed since the last
+    /// call; the caller drops whatever it cached of their stored binding.
+    pub fn take_narrowed_bindings(&self) -> Vec<ContextId> {
+        std::mem::take(&mut *self.narrowed_bindings.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
     /// Copy `source`'s activations to `target` within the caller's transaction
     /// (rotation: the successor keeps what its predecessor had switched on).
     pub(crate) fn copy_binding_activations(&self, source: ContextId, target: ContextId) -> KernelDbResult<()> {
@@ -439,9 +581,10 @@ impl KernelDb {
         Ok(grants)
     }
 
-    /// The stored binding of a converted context, rebuilt: the placement's
-    /// `grants`, plus stored entries within its `ceiling` (activated optional
-    /// entries), minus recorded revocations. Nothing is written.
+    /// The stored binding of a converted context, rebuilt: its ceiling (the
+    /// placement's `grants` plus its activated optional entries, which need
+    /// no stored row), plus narrower stored entries within it, minus recorded
+    /// revocations. Nothing is written.
     pub fn realized_binding(
         &self,
         context_id: ContextId,
@@ -449,7 +592,7 @@ impl KernelDb {
     ) -> KernelDbResult<ContextToolBinding> {
         let stored = self.stored_context_binding(context_id)?.unwrap_or_default();
         let ceiling = self.context_ceiling(context_id, table)?;
-        let mut out = table.grants.clone();
+        let mut out = ceiling.clone();
         for cap in stored.capabilities() {
             if ceiling.allows(&cap) {
                 out.grant(cap);

@@ -797,6 +797,7 @@ impl KjDispatcher {
                 db.write_context_character(new_id, character, None, None)?;
                 if let Some(table) = db.placement_authority_for(character, crate::kernel_db::ContextPlacement::Kernel)? {
                     db.write_initial_binding(new_id, &table.grants)?;
+                    db.write_binding_basis(new_id, &table.grants)?;
                 }
                 db.set_character_root_ctx(character, Some(new_id))?;
                 Ok(())

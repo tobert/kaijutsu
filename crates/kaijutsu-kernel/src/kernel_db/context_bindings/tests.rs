@@ -404,8 +404,9 @@ mod authority {
         rig.db.authority = None;
         let stored = rig.effective(ctx);
         assert!(stored.ceiling.is_none());
-        assert!(stored.allows(&Capability::Drive), "stored grants survive the write-back");
-        assert!(stored.allows(&Capability::Cc));
+        assert!(stored.allows(&Capability::Drift), "stored grants survive the write-back");
+        // The first check observed the file and removed what it does not list.
+        assert!(!stored.allows(&Capability::Drive) && !stored.allows(&Capability::Cc));
     }
 
     /// Falsified by copying the source's raw stored grants: a fork may hold
@@ -508,15 +509,17 @@ mod authority {
     fn an_equal_length_edit_with_the_old_timestamp_is_seen() {
         let mut rig = Rig::new();
         let ctx = rig.context(false);
-        rig.write_file("version = 1\n[native]\ngrants = [\"drift\"]\n");
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"cc\"]\n");
         assert!(rig.effective(ctx).allows(&Capability::Drift));
         let path = rig.root.path().join(&rig.name).join("authority.toml");
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
-        std::fs::write(&path, "version = 1\n[native]\ngrants = [\"drive\"]\n").unwrap();
+        std::fs::write(&path, "version = 1\n[native]\ngrants = [\"drive\", \"cc\"]\n").unwrap();
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
         let b = rig.effective(ctx);
-        assert!(b.allows(&Capability::Drive) && !b.allows(&Capability::Drift));
+        assert!(b.allows(&Capability::Cc) && !b.allows(&Capability::Drift));
+        // `drive` was not in the first file, so the first read removed it for good.
+        assert!(!b.allows(&Capability::Drive));
     }
 
     /// Falsified by returning the file's ceiling when the latch did not persist.

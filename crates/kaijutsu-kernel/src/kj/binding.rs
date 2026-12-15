@@ -67,7 +67,8 @@ enum BindingCommand {
     },
     /// Grant a capability (widen the loadout). Privileged/admin only. A converted
     /// character's context takes grants from its authority file: the rc lifecycle
-    /// may only repeat one, and a live root may switch on an optional entry.
+    /// may only re-allow one the file gave this context, and a live root may switch
+    /// on an optional entry.
     #[command(alias = "grant")]
     Allow {
         /// Capability: <instance> | <instance>:<tool> | facade:<name> | * |
@@ -494,7 +495,7 @@ impl KjDispatcher {
     /// from its character's file (grants, activated optional entries, minus
     /// recorded revocations). A person's act; it runs no rc script.
     async fn binding_refresh(&self, ctx: Option<&str>, caller: &KjCaller) -> KjResult {
-        let (ctx_id, new, name, old) = {
+        let (ctx_id, new, name, old, file_grants) = {
             let db = self.kernel_db().lock();
             let ctx_id = match resolve_context_arg(ctx, caller, &db) {
                 Ok(id) => id,
@@ -522,7 +523,7 @@ impl KjDispatcher {
                 Err(e) => return KjResult::Err(format!("kj binding refresh: {e}")),
             };
             let old = db.get_context_binding(ctx_id).ok().flatten().unwrap_or_default();
-            (ctx_id, new, db.context_name(ctx_id), old)
+            (ctx_id, new, db.context_name(ctx_id), old, table.grants)
         };
         let labels = |b: &crate::mcp::ContextToolBinding| -> Vec<String> { b.capabilities().iter().map(cap_label).collect() };
         let (before, after) = (labels(&old), labels(&new));
@@ -530,6 +531,10 @@ impl KjDispatcher {
         let removed: Vec<_> = before.iter().filter(|l| !after.contains(l)).cloned().collect();
         if let Err(e) = self.kernel().broker().set_binding(ctx_id, new).await {
             return KjResult::Err(format!("kj binding refresh: {e}"));
+        }
+        // The file's grants are now in the context: an rc allow may repeat them.
+        if let Err(e) = self.kernel_db().lock().write_binding_basis(ctx_id, &file_grants) {
+            return KjResult::Err(format!("kj binding refresh: the binding was rewritten but its grant basis was not: {e}"));
         }
         KjResult::ok(format!(
             "refreshed context {name} from its authority file (no rc script ran); added: [{}], removed: [{}]",
@@ -586,11 +591,13 @@ impl KjDispatcher {
         let revoked = revocations.contains(cap);
         // A broader revocation stands over the entries it covers.
         let blocked_by = revocations.iter().find(|r| *r != cap && r.covers(cap)).map(cap_label);
-        // A grant the context lacks and never gave up is the file's gain: it
-        // reaches the context through a refresh, not through allow.
+        // A grant the kernel never wrote into this context (not in its basis)
+        // and the context never gave up is the file's gain: it reaches the
+        // context through a refresh, not through allow. Held or not: a reset
+        // context may take back what the file gave it.
         let gained = || -> Result<(), String> {
-            let held = db.get_context_binding(target).map_err(|e| format!("kj binding: {e}"))?.is_some_and(|b| b.allows(cap));
-            if !revoked && !held {
+            let in_basis = db.seeded_binding_basis(target, &table).map_err(|e| format!("kj binding: {e}"))?.allows(cap);
+            if !revoked && !in_basis {
                 return Err(format!(
                     "kj binding: '{label}' is a grant in {character}'s file ({file}) that context {name} does not hold; \
                      run `kj binding refresh '{name}'` to bring the file's grants in"
@@ -653,6 +660,19 @@ impl KjDispatcher {
         // context may reset itself; targeting another context still needs admin.
         if let Err(e) = self.authorize_binding_write(caller, ctx_id, false).await {
             return KjResult::Err(e);
+        }
+        // A context from before the grant basis is seeded from what it holds,
+        // while it still holds it: after the clear there is nothing to read.
+        {
+            let db = self.kernel_db().lock();
+            let seeded = match db.context_authority_table(ctx_id) {
+                Ok(Some(table)) => db.seeded_binding_basis(ctx_id, &table).map(|_| ()),
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = seeded {
+                return KjResult::Err(format!("kj binding reset: could not read the context's grant basis: {e}"));
+            }
         }
         if let Err(e) = self.kernel().broker().clear_binding(&ctx_id).await {
             return KjResult::Err(format!("kj binding reset: {e}"));

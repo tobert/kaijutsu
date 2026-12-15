@@ -39,31 +39,44 @@ the audit trail.
 ## What the kernel does
 
 - **Create.** Resolve the character and the placement once. In the transaction
-  that inserts the context, write its binding: the placement's `grants`. Rc
-  scripts then run and may only narrow it. A create script that fails leaves
+  that inserts the context, write its binding: the placement's `grants`, and
+  record those entries as the context's grant basis (what the file gave this
+  context). Rc scripts then run and may only narrow it. A create script that fails leaves
   the binding the kernel wrote; no required restriction depends on a script.
 - **Check.** Every check uses the effective binding: the context's stored
   binding intersected with the character's current `grants` plus any
   `optional` entries switched on for that context. The broker, `kj` dispatch,
   board policy, vi, fork, and context info all read it through one function.
-- **Revoke.** Removing an entry from the file takes effect at the next check.
-  Removing it from a context (`kj binding revoke`, or an MCP unbind) is stored
+- **Revoke.** Removing an entry from the file takes effect at the next check
+  and, once a check observes it, removes it from every context's stored
+  binding, grant basis, and activations, so adding it back reaches a context
+  only through a fresh context, rotation, or `kj binding refresh`. Demoting
+  an entry from `grants` to `optional` is observed the same way: the grant
+  basis keeps `grants` only, and the stored binding keeps `grants` plus the
+  context's activated optional entries, so promoting a demoted entry back
+  restores nothing, by check or by rc, before a refresh. Removing it from a context (`kj binding revoke`, or an MCP unbind) is stored
   and survives refresh, rebind, fork, and rotation. A revoke that changes
   nothing effective (the instance grant still covers the tool) is refused and
   not stored. `kj binding show` and `kj context info` report the effective
   view and list stored entries the file cuts.
 - **Add.** A new entry in the file reaches a context only through a fresh
   context, a rotation, or `kj binding refresh <ctx>` run from the console.
-  Refresh rewrites the binding from the file and re-applies the context's
-  stored revocations.
+  Refresh rewrites the binding and the grant basis from the file and
+  re-applies the context's stored revocations. A rotation realizes the
+  successor from the file as it stands, so an entry the file lists again
+  returns to the successor then.
 - **Rc scripts.** For a converted context `kj binding allow X` from the rc
-  lifecycle succeeds only when the context already holds X and `grants` list
-  it (a no-op repeat, so unmodified scripts under `set -e` keep working; the
-  kernel wrote the grants before the scripts ran). It never restores one the
-  context revoked, never brings in an entry the file gained after the context
-  was created (that is refused naming `kj binding refresh '<ctx>'`), and a
-  context reset with `kj binding reset` is repaired with `kj binding refresh`
-  or `kj context rebind`, not by rc. Any other entry is refused. A refusal
+  lifecycle succeeds only when `grants` list X and X is in the context's grant
+  basis: an entry the kernel wrote into this context from the file (create,
+  the cut a fork makes to the file's grants, rotation, refresh, rebind). Held
+  or not: a script that runs `kj binding reset` and then re-allows from the
+  file's grants (companion's check-in fork) works, and an unmodified script
+  that repeats a grant under `set -e` keeps working. It never restores one the
+  context revoked, and never brings in an entry the file gained after the
+  context was created (it is not in the basis; refused naming
+  `kj binding refresh '<ctx>'`). Any other entry is refused. A context created
+  before the basis existed has none recorded; its first reset (or rc allow)
+  takes the stored entries that `grants` list as its basis, once. A refusal
   fails the create lifecycle and is recorded (entry, placement, file) for the
   create or attach reply's `authority_denials`.
 - **Optional grants.** An `optional` entry is off until the console turns it
@@ -76,8 +89,9 @@ the audit trail.
   under `optional = ["builtin.file"]` is refused, naming the listed entry),
   and the ceiling counts an activation only when its exact label is listed.
   A person's `allow` of a `grants` entry only lifts a recorded revocation of
-  it (an entry the file gained after the context was created arrives through
-  `kj binding refresh`, which the refusal names). Binding-admin contexts and
+  it or repeats one in the context's basis (an entry the file gained after the
+  context was created arrives through `kj binding refresh`, which the refusal
+  names). Binding-admin contexts and
   the rc lifecycle cannot activate anything. `kj binding revoke` removes the
   activation, and revoking a broader entry (`builtin.file`) removes the
   activations it covers and keeps refusing a later allow of a covered entry

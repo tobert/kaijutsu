@@ -542,6 +542,7 @@ pub(crate) fn insert_new_context_rows(db: &KernelDb, row: &ContextRow, placement
         let grants = db.context_ceiling(row.context_id, &table)?;
         let grants = db.grants_minus_revocations(row.context_id, grants)?;
         db.write_initial_binding(row.context_id, &grants)?;
+        db.write_binding_basis(row.context_id, &table.grants)?;
     }
     if let Some(performer) = performer
         && !db.is_person(performer)?
@@ -1677,15 +1678,18 @@ impl KjDispatcher {
         let converted = {
             let db = self.kernel_db().lock();
             match db.context_authority_table(target_id) {
-                Ok(Some(table)) => db.realized_binding(target_id, &table).map(Some),
+                Ok(Some(table)) => db.realized_binding(target_id, &table).map(|b| Some((b, table.grants))),
                 Ok(None) => Ok(None),
                 Err(e) => Err(e),
             }
         };
         match converted {
-            Ok(Some(binding)) => {
+            Ok(Some((binding, file_grants))) => {
                 if let Err(e) = self.kernel().broker().set_binding(target_id, binding).await {
                     return KjResult::Err(format!("kj context rebind: {e}"));
+                }
+                if let Err(e) = self.kernel_db().lock().write_binding_basis(target_id, &file_grants) {
+                    return KjResult::Err(format!("kj context rebind: the binding was rewritten but its grant basis was not: {e}"));
                 }
                 return KjResult::ok(format!(
                     "rebound context {} from its character's authority file; no rc create lifecycle ran, \
