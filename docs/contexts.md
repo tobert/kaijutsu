@@ -97,6 +97,14 @@ separate batch before using relative paths in that directory.
   deferred rotation has it abandoned the same way as its lease ends. The
   turn's completion is published before the settlement, but `kj wait` on the
   context does not return until the settlement has finished.
+  A rotation writes its notes (what `--migrate` or `--compact` carried, and
+  an abandoned or failed rotation's outcome) as typed log notifications from
+  the kernel with instance `kernel.rotate`. They are receipts, not
+  instructions: clients show them as notifications, and the model reads them
+  as user-side notices like any typed notification. Only a payload-less
+  `(System, Notification)` block by the system principal hydrates as system or
+  developer text. The create lifecycle's stance is system text and is not
+  affected.
 - **Archive (`kj context archive '<id>' --confirm`) and promote
   (`kj context promote '<id>'`).** Contexts are never deleted. Archiving runs the
   performer's `archive` rc lifecycle, abandons pending asks for that context,
