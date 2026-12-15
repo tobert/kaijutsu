@@ -437,6 +437,30 @@ mod authority {
         assert!(!rig.effective(child.context_id).allows(&Capability::Drift), "the child's own file still bounds it");
     }
 
+    /// Falsified by a fork that reads its character's file inside its
+    /// transaction: an edit no check has seen yet would refuse the fork
+    /// instead of being observed and pruned before the copy.
+    #[test]
+    fn a_fork_after_an_unobserved_file_edit_settles_and_succeeds() {
+        let mut rig = Rig::new();
+        let src = rig.context(false);
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"cc\"]\n");
+        assert!(rig.effective(src).allows(&Capability::Cc), "latched and cached");
+        rig.write_file("version = 1\n[native]\ngrants = [\"drift\"]\n");
+        let child = make_context_row(None);
+        let ws = rig.db.get_context(src).unwrap().unwrap().workspace_id.unwrap_or_else(|| setup_test_db(&rig.db));
+        rig.db.insert_forked_context(&child, ws, src, None).expect("the fork observes the edited file first");
+
+        let stored = {
+            let service = rig.db.authority.take();
+            let stored = rig.effective(child.context_id);
+            rig.db.authority = service;
+            stored
+        };
+        assert!(stored.allows(&Capability::Drift));
+        assert!(!stored.capabilities().contains(&Capability::Cc), "the edit was observed before the copy");
+    }
+
     /// Falsified by a realization that drops the optional entries an operator
     /// switched on, keeps ones the file no longer allows, or forgets a revocation.
     #[test]

@@ -28,11 +28,7 @@ impl KernelDb {
         let egress = self.list_context_egress(source)?;
         // A parent's context-scoped MCP grants name servers declared for the
         // parent alone; the child keeps the rest of the loadout.
-        // A latched character's file is settled before the transaction that
-        // reads it (`docs/character-authority.md`, "Latch").
-        if let Some(performer) = self.get_context(source)?.and_then(|row| row.performer) {
-            self.settle_authority(performer)?;
-        }
+        // Read outside the transaction, where an observed file change is pruned.
         let (binding, basis) = self.forkable_binding(source)?;
 
         let ws_id = row.workspace_id.unwrap_or(default_workspace_id);
