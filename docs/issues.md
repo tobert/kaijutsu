@@ -33,6 +33,28 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   case-insensitive host would leave `Authority.toml` unprotected.
 - **Comparison report.** The read-only file-versus-live-bindings report in
   the rollout is not built yet.
+- **Stale activations.** An activation row outlives the file moving its
+  entry from `optional` to `grants` and back, or removing and re-adding it,
+  so the entry is on again without a new console allow; rotation copies
+  such rows too (`context_ceiling`).
+- **Activation and revocation by coverage.** `converted_widening` accepts
+  any capability the ceiling covers, so `optional = ["builtin.file"]` lets
+  the console activate `builtin.file:read`; revocation checks are exact, so
+  revoking `builtin.file` neither blocks `builtin.file:read` nor deletes
+  its activation.
+- **rc can bring in a gained grant.** A privileged rc allow on an existing
+  converted context accepts a `grants` entry the file gained after the
+  context was created, bypassing `kj binding refresh`; the live-root path
+  refuses it (`kj/binding.rs`, `converted_widening`).
+- **Revoke records before the write.** `binding_mutate` and
+  `Broker::unbind` record a revocation before `set_binding`; a failed write
+  leaves a live grant with a recorded revocation.
+- **Small gaps.** The guard's `readdir` does not run `check`, so a
+  directory named `authority.toml` lists; `ceiling_for` treats a performer
+  without a character sheet as unconverted instead of denying; `kj binding
+  refresh` does not realize an activation whose entry is not stored; the
+  `set_binding` notification diff compares a stored-only old binding with
+  a ceiling-attached new one.
 - **`/config` read-only.** Amy is inclined to make `/config` read-only or
   remove it, exposing plain files where transparency is wanted. Today it
   carries the rc runner's reads, `kj rc`, `kj config`, MIDI seeding, and
