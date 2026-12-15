@@ -634,3 +634,34 @@ async fn an_mcp_unbind_on_a_converted_context_is_recorded_body() {
     rig.refresh_as_root(ctx).await;
     assert!(!rig.stored(ctx).allows(&Capability::Instance(InstanceId::new("builtin.tasks"))));
 }
+
+/// Falsified by a refusal that echoes the authority file's text to the caller.
+#[test]
+fn an_unusable_file_refusal_does_not_echo_its_contents() {
+    crate::on_rc_thread(an_unusable_file_refusal_does_not_echo_its_contents_body);
+}
+
+async fn an_unusable_file_refusal_does_not_echo_its_contents_body() {
+    let rig = Rig::new(Some("version = 1\n[native]\ngrants = [\"SENTINEL-c0ffee:\"]\n")).await;
+    let r = rig.try_create("leak").await;
+    assert!(matches!(r, KjResult::Err(_)), "{r:?}");
+    assert!(r.message().contains("unusable") && r.message().contains("authority.toml"), "{}", r.message());
+    assert!(!r.message().contains("SENTINEL-c0ffee"), "{}", r.message());
+}
+
+/// Falsified by a symlinked character directory that converts or grants.
+#[test]
+fn a_symlinked_character_directory_grants_nothing() {
+    crate::on_rc_thread(a_symlinked_character_directory_grants_nothing_body);
+}
+
+async fn a_symlinked_character_directory_grants_nothing_body() {
+    let rig = Rig::new(None).await;
+    let out = tempfile::tempdir().unwrap();
+    std::fs::write(out.path().join("authority.toml"), FILE).unwrap();
+    std::os::unix::fs::symlink(out.path(), rig.root.path().join(TEST_PERFORMER)).unwrap();
+    let r = rig.try_create("linked").await;
+    assert!(matches!(r, KjResult::Err(_)), "a planted file must not create a context: {r:?}");
+    assert!(r.message().contains("unusable"), "{}", r.message());
+    assert!(rig.d.kernel_db().lock().find_context_by_label("linked").unwrap().is_none());
+}

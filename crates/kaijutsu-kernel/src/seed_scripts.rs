@@ -908,10 +908,15 @@ fn authority_status(root: &std::path::Path, rel: &str) -> std::io::Result<String
     Ok(format!("{rel} ({status})"))
 }
 
-/// True for a character's authority file, `<dir>/authority.toml` directly
-/// under the rc root. A diff names it and never reads it.
+/// True for a character's authority file: `authority.toml` at least one
+/// directory below the rc root (a character name may contain `/`). A diff
+/// names it and never reads it.
 pub fn is_authority_path(rel: &str) -> bool {
-    matches!(rel.split('/').collect::<Vec<_>>()[..], [dir, "authority.toml"] if !dir.is_empty())
+    let segments: Vec<&str> = rel.split('/').collect();
+    match segments.split_last() {
+        Some((&"authority.toml", dirs)) => !dirs.is_empty() && dirs.iter().all(|d| !d.is_empty()),
+        _ => false,
+    }
 }
 
 /// True if the symlink at `link_rel` (relative to the rc root) with target
@@ -2146,6 +2151,16 @@ mod tests {
         let seeds: Vec<String> = seed_files().into_iter().filter_map(|(p, _)| rc_relpath(&p).map(str::to_string)).collect();
         for rel in RETIRED_RC_SEEDS {
             assert!(!seeds.iter().any(|s| s == rel), "{rel} is both retired and embedded");
+        }
+    }
+
+    #[test]
+    fn a_slashed_character_authority_file_is_protected_in_the_diff() {
+        for rel in ["kohai/authority.toml", "audio/host/authority.toml", "a/b/c/authority.toml"] {
+            assert!(is_authority_path(rel), "{rel}");
+        }
+        for rel in ["authority.toml", "kohai/create/S10-x.kai", "kohai/authority.toml/x", "/authority.toml", "a//authority.toml"] {
+            assert!(!is_authority_path(rel), "{rel}");
         }
     }
 }
