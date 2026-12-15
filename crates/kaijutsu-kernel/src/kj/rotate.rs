@@ -133,6 +133,9 @@ fn count_phrase(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
+/// The `instance` of the typed payload on a rotation receipt.
+const ROTATION_RECEIPT_INSTANCE: &str = "kernel.rotate";
+
 /// The note a compact rotation leaves in the successor.
 fn compaction_note(name: &str, predecessor: &str, carry: &CompactCarry) -> String {
     use kaijutsu_types::BlockKind;
@@ -273,8 +276,29 @@ impl KjDispatcher {
         Ok(())
     }
 
+    /// Append `note` to `context` as a rotation receipt: a log notification
+    /// from the kernel with a typed payload. Without the payload a
+    /// `(System, Notification)` block by the system principal is a kernel
+    /// instruction and would reach the model as system or developer text
+    /// (`llm::hydrate::is_kernel_instruction`); with it the receipt hydrates as
+    /// a user-side notice like any other typed notification, and clients show
+    /// it as a notification.
+    fn write_receipt(&self, context: ContextId, note: String) -> Result<(), String> {
+        let payload = kaijutsu_types::NotificationPayload {
+            instance: ROTATION_RECEIPT_INSTANCE.to_string(),
+            kind: kaijutsu_types::NotificationKind::Log,
+            level: Some(kaijutsu_types::LogLevel::Info),
+            tools: Vec::new(),
+            count: None,
+            detail: None,
+        };
+        self.block_store()
+            .insert_notification_block_as(context, None, &payload, note, Some(PrincipalId::system()))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     fn note_migration(&self, predecessor: ContextId, successor: ContextId, report: &crate::blocks::DropReport, name: &str) -> Result<(), String> {
-        let store = self.block_store();
         let mut note = format!(
             "Rotated from '{name}' ({}) and migrated its conversation; its system instructions stayed behind, \
              and this context's create lifecycle wrote fresh ones.",
@@ -283,21 +307,7 @@ impl KjDispatcher {
         if let Some(dropped) = report.note() {
             note.push_str(&format!(" It {dropped}."));
         }
-        let after = store.last_block_id(successor);
-        store
-            .insert_block_as(
-                successor,
-                None,
-                after.as_ref(),
-                kaijutsu_types::Role::System,
-                kaijutsu_types::BlockKind::Notification,
-                note,
-                kaijutsu_types::Status::Done,
-                kaijutsu_types::ContentType::Plain,
-                Some(PrincipalId::system()),
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        self.write_receipt(successor, note)
     }
 
     /// Carry a summary and the recent conversation of `predecessor` into the
@@ -377,23 +387,8 @@ impl KjDispatcher {
 
     /// Record in the successor what `kj context rotate --compact` carried.
     fn note_compaction(&self, predecessor: ContextId, successor: ContextId, carry: &CompactCarry, name: &str) -> Result<(), String> {
-        let store = self.block_store();
         let note = compaction_note(name, &predecessor.short(), carry);
-        let after = store.last_block_id(successor);
-        store
-            .insert_block_as(
-                successor,
-                None,
-                after.as_ref(),
-                kaijutsu_types::Role::System,
-                kaijutsu_types::BlockKind::Notification,
-                note,
-                kaijutsu_types::Status::Done,
-                kaijutsu_types::ContentType::Plain,
-                Some(PrincipalId::system()),
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        self.write_receipt(successor, note)
     }
 
     /// `kj context rotate [<ctx>]` — replace a context with a fresh successor
@@ -1196,18 +1191,7 @@ impl KjDispatcher {
             // A context with no conversation document has nowhere to write.
             return;
         }
-        let after = store.last_block_id(predecessor);
-        if let Err(e) = store.insert_block_as(
-            predecessor,
-            None,
-            after.as_ref(),
-            kaijutsu_types::Role::System,
-            kaijutsu_types::BlockKind::Notification,
-            text,
-            kaijutsu_types::Status::Done,
-            kaijutsu_types::ContentType::Plain,
-            Some(PrincipalId::system()),
-        ) {
+        if let Err(e) = self.write_receipt(predecessor, text.to_string()) {
             tracing::error!(context = %predecessor.short(), "could not record the rotation's outcome: {e}");
         }
     }

@@ -190,6 +190,7 @@ async fn rotate_migrate_carries_the_conversation_without_the_bulk_body() {
         .find(|b| b.kind == BlockKind::Notification && b.content.contains("migrated"))
         .expect("a note says the conversation was migrated");
     assert!(note.content.contains("1 tool result bodies") && note.content.contains("1 images"), "{}", note.content);
+    assert_receipt(&blocks, note);
     let env: std::collections::HashMap<_, _> =
         f.d.kernel_db().lock().get_context_env(successor).unwrap().into_iter().map(|e| (e.key, e.value)).collect();
     assert_eq!(env.get("ROTATED_MIGRATED").map(String::as_str), Some("1"), "rc can tell the history came along");
@@ -407,6 +408,28 @@ async fn recording_mock_with_systems(
     (sent, systems)
 }
 
+/// A rotation receipt is a typed, kernel-authored notification: stored with
+/// a payload, never a kernel instruction, and hydrated as a user-side
+/// notice instead of system or developer text.
+fn assert_receipt(blocks: &[kaijutsu_types::BlockSnapshot], note: &kaijutsu_types::BlockSnapshot) {
+    use kaijutsu_types::{BlockKind, Role};
+    assert_eq!((note.role, note.kind), (Role::System, BlockKind::Notification), "{note:?}");
+    assert_eq!(note.id.principal_id, PrincipalId::system(), "the kernel wrote the receipt");
+    let payload = note.notification.as_ref().expect("a receipt carries a typed payload");
+    assert_eq!(payload.instance, "kernel.rotate");
+    assert_eq!(payload.kind, kaijutsu_types::NotificationKind::Log);
+    assert!(!crate::llm::hydrate::is_kernel_instruction(note), "a receipt is not a kernel instruction");
+    let messages = crate::llm::hydrate_from_blocks(blocks);
+    let holding = |role: crate::llm::Role| messages.iter().any(|m| m.role == role && m.as_text().is_some_and(|t| t.contains(&note.content)));
+    assert!(!holding(crate::llm::Role::System), "the receipt must not reach the system or developer slot");
+    assert!(holding(crate::llm::Role::User), "the model still sees the receipt as a user-side notice");
+    // The stance the create lifecycle wrote still reaches the system prompt.
+    let sections = crate::llm::system_prompt::extract_system_prompt_sections(blocks);
+    for stance in blocks.iter().filter(|b| crate::llm::system_prompt::is_system_prompt_section(b)) {
+        assert!(sections.iter().any(|s| s.contains(stance.content.trim())), "the stance is still a prompt section: {:?}", stance.content);
+    }
+}
+
 fn successor_of(rotated: &KjResult) -> ContextId {
     let KjResult::Ok { data: Some(data), .. } = rotated else { panic!("rotate returns ids: {rotated:?}") };
     ContextId::parse(data["context_id"].as_str().unwrap()).unwrap()
@@ -449,6 +472,7 @@ async fn rotate_compact_carries_a_summary_and_the_recent_text_body() {
     ] {
         assert!(note.content.contains(want), "{want} in {}", note.content);
     }
+    assert_receipt(&blocks, note);
     let carry_at = blocks.iter().position(|b| b.id == note.id).unwrap();
     let last_text = blocks.iter().rposition(|b| b.content == "M4").unwrap();
     assert!(carry_at > last_text, "the note follows the carried turns");
@@ -1426,10 +1450,8 @@ async fn a_rotation_abandons_the_unsettled_rotation_before_it_body() {
     assert!(db.unfinished_rotations().unwrap().is_empty(), "no record of a rotation is left");
     drop(db);
     let log = f.d.block_store().block_snapshots(f.seat).unwrap();
-    assert!(
-        log.iter().any(|b| b.content.contains("was never settled")),
-        "the predecessor's log says the earlier rotation was abandoned"
-    );
+    let notice = log.iter().find(|b| b.content.contains("was never settled")).expect("the predecessor's log says the earlier rotation was abandoned");
+    assert_receipt(&log, notice);
 }
 
 /// A deferred rotation whose turn ends without settling it is abandoned by

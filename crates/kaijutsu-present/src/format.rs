@@ -1360,6 +1360,29 @@ mod tests {
         }
     }
 
+    /// A rotation receipt is a typed log notification by the system
+    /// principal: it takes the notification tone and shows its note once, not
+    /// as a system instruction's dim text.
+    #[test]
+    fn a_rotation_receipt_renders_as_a_notification() {
+        let payload = kaijutsu_types::NotificationPayload {
+            instance: "kernel.rotate".into(),
+            kind: kaijutsu_types::NotificationKind::Log,
+            level: Some(kaijutsu_types::LogLevel::Info),
+            tools: Vec::new(),
+            count: None,
+            detail: None,
+        };
+        let block = BlockSnapshot::notification_block(
+            BlockId::new(ContextId::new(), PrincipalId::system(), 0),
+            None,
+            payload,
+            "Rotated from 'seat' (abc) and migrated its conversation.",
+        );
+        assert_eq!(block_tone(&block), BlockTone::Notification);
+        assert_eq!(format_single_block(&block, None, &|_| None), "Rotated from 'seat' (abc) and migrated its conversation.");
+    }
+
     #[test]
     fn failed_tool_result_takes_the_error_tone() {
         let ctx = ContextId::new();
