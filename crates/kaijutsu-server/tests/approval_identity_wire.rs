@@ -1,6 +1,6 @@
 //! Approval identity over the product SSH/RPC wire.
 
-mod common;
+use crate::common;
 use common::{create_context};
 
 use std::sync::Arc;

@@ -11,9 +11,9 @@
 //! manual (`rm -r target/live_eval/<ts>`).
 //!
 //! Re-run with:
-//!   KJ_LIVE_EVAL=1 cargo test -p kaijutsu-server --test live_eval -- --nocapture
+//!   KJ_LIVE_EVAL=1 cargo test -p kaijutsu-server -- live_eval:: --nocapture
 
-mod common;
+use crate::common;
 use common::*;
 
 use std::fs;
@@ -445,8 +445,8 @@ async fn shell_exec_wait_timeout_inner(
 /// `target/live_eval/slice_a-<ts>/` for inspection.
 ///
 /// Run with:
-///   KJ_LIVE_EVAL=1 cargo test -p kaijutsu-server --test live_eval \
-///       live_eval_conversation_session_slice_a -- --nocapture
+///   KJ_LIVE_EVAL=1 cargo test -p kaijutsu-server -- \
+///       live_eval::live_eval_conversation_session_slice_a --nocapture
 #[test]
 fn live_eval_conversation_session_slice_a() {
     if std::env::var("KJ_LIVE_EVAL").is_err() {

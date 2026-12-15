@@ -4,7 +4,7 @@
 //! <name> --no-root` raise one. The person answers it, an allow runs the
 //! command as confirmed, and a denial runs nothing.
 
-mod common;
+use crate::common;
 use common::*;
 
 use std::time::Duration;

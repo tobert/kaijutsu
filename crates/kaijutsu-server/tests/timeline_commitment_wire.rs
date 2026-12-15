@@ -1,6 +1,6 @@
 //! Controlled producers and manual beats, observed through the real SSH client.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 use tokio::time::Instant;

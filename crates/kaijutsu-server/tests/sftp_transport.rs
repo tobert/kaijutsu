@@ -10,7 +10,7 @@
 //! (`create_shared_kernel`), so a host file under `/tmp` is readable at the same
 //! path over SFTP — the transport is provable today, before `/v/cas` exists.
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};

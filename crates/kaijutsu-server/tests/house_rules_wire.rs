@@ -3,7 +3,7 @@
 //! above the context's cwd, up to the repository root, as a cached system
 //! instruction. `docs/prompts.md`, "Project house rules".
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 

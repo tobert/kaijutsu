@@ -17,7 +17,7 @@
 //! * Disconnect-flavored error (no peer registered under that nick) maps
 //!   to a clean RPC error rather than a hang.
 
-mod common;
+use crate::common;
 use common::*;
 
 use kaijutsu_client::PeerConfig;

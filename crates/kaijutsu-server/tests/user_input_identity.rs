@@ -23,7 +23,7 @@
 //!   * a model-bound credential that is neither the ask's actor nor its
 //!     reviewer cannot answer it either.
 
-mod common;
+use crate::common;
 use common::{create_context};
 
 use std::sync::Arc;

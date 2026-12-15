@@ -1,6 +1,6 @@
 //! Context-visible broker schemas must survive the retained shell path.
 
-mod common;
+use crate::common;
 
 use common::{connect_client, create_context, run_local, shell_exec_wait, start_server_with_kernel_handle};
 use kaijutsu_types::Status;

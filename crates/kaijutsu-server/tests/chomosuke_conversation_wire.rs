@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use std::{sync::Arc, time::Duration};
 use kaijutsu_client::{turn_events_channel, AuthorBlock, ServerEvent};

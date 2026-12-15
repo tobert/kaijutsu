@@ -2,7 +2,7 @@
 //! `facade:shell` (a toolie) gets the read-only shell, and a seat holding
 //! `facade:shell_write` gets the writable one.
 
-mod common;
+use crate::common;
 
 use common::{connect_client, create_context, create_context_with_rc_dir, run_local, shell_exec_wait,
     start_server};

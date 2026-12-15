@@ -1,6 +1,6 @@
 //! Archive refuses new execution while retaining explicit history reads.
 
-mod common;
+use crate::common;
 use common::*;
 
 #[test]

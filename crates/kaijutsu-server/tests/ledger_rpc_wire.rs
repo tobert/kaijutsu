@@ -3,7 +3,7 @@
 //! changed asks. None of them takes a context: the ledger is kernel-wide,
 //! and an answer is recorded in the ledger, not in a transcript.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration;

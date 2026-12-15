@@ -10,7 +10,7 @@
 //! second daemon's node is a separate directory, and that a dropped
 //! connection's node goes stale — never disappears — within the reap window.
 
-mod common;
+use crate::common;
 use common::*;
 
 use std::time::Duration;

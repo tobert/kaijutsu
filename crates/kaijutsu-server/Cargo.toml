@@ -3,6 +3,9 @@ name = "kaijutsu-server"
 version.workspace = true
 edition.workspace = true
 description = "SSH + Cap'n Proto server for kaijutsu"
+# Test targets are declared, not discovered: most of tests/ links into one binary
+# (`it`, from tests/it.rs); files that need their own process are listed below.
+autotests = false
 
 [lints]
 workspace = true
@@ -58,6 +61,28 @@ tracing-subscriber = { workspace = true }
 # ordinary (non-optional) dependency rather than one gated behind a
 # `test-util` feature.
 tempfile = { workspace = true }
+
+# One binary for the merged suite: every tests/*.rs file `mod`-declared in tests/it.rs.
+# Linking the kernel and server once instead of once per file is the point.
+[[test]]
+name = "it"
+path = "tests/it.rs"
+
+# Standalone test binaries; each owns process-global state the merged suite must not share:
+#   rpc_connection_fd_leak  counts this process's eventpoll fds
+#   flow_slow_subscriber_wire  sets KAIJUTSU_FLOW_QUEUE_DEPTH, read at kernel construction
+#   session_scenario  sets KJ_MOCK_SCRIPT_DIR, read by every mock backend
+[[test]]
+name = "rpc_connection_fd_leak"
+path = "tests/rpc_connection_fd_leak.rs"
+
+[[test]]
+name = "flow_slow_subscriber_wire"
+path = "tests/flow_slow_subscriber_wire.rs"
+
+[[test]]
+name = "session_scenario"
+path = "tests/session_scenario.rs"
 
 [build-dependencies]
 capnpc.workspace = true

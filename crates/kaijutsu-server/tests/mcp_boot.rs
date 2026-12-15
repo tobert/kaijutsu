@@ -22,7 +22,7 @@
 //! file exercises the "doesn't abort boot" / "visibly failed" guarantees
 //! with a deliberately-broken mcp.toml instead.
 
-mod support;
+use crate::support;
 
 use kaijutsu_kernel::mcp::InstanceId;
 

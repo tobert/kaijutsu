@@ -10,7 +10,7 @@
 //! the row straight out of `KernelDb` via the test-only kernel handle
 //! (`start_server_with_kernel_handle`).
 
-mod common;
+use crate::common;
 use common::*;
 
 use std::sync::Arc;

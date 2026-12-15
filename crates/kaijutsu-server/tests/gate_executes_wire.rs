@@ -27,7 +27,7 @@
 //!     drive that whole shipped path: the pair the human watched go
 //!     `Waiting` is the one that fills.
 
-mod common;
+use crate::common;
 use common::{create_context};
 
 use std::path::{Path, PathBuf};

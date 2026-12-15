@@ -4,7 +4,7 @@
 //! answering to the caller, then a context of the second answering to the
 //! first.
 
-mod common;
+use crate::common;
 
 use common::*;
 use kaijutsu_server::{SshServer, SshServerConfig};

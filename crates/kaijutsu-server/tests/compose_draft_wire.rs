@@ -12,7 +12,7 @@
 //! other block is — through `getBlocks` and through the change feed — because
 //! that is the point of making it a block.
 
-mod common;
+use crate::common;
 use common::{create_context};
 
 use std::time::Duration;

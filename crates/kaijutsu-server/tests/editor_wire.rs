@@ -3,7 +3,7 @@
 //! The kernel owns editor state. These tests verify remote input, file reads,
 //! shared input attribution, rollback, and updates delivered to renderers.
 
-mod common;
+use crate::common;
 use common::{create_context};
 
 use std::time::Duration;

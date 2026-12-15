@@ -1,7 +1,7 @@
 //! A client creates its context in its own directory when the kernel can see
 //! that directory, and says so when it cannot.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

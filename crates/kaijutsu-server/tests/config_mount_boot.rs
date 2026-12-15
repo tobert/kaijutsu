@@ -6,7 +6,7 @@
 //! fresh tree is seeded onto the host filesystem, and that `/config` lists its
 //! children with nothing serving `/config` itself.
 
-mod support;
+use crate::support;
 
 use kaijutsu_kernel::vfs::VfsOps;
 use kaijutsu_server::config_mounts::ConfigMounts;

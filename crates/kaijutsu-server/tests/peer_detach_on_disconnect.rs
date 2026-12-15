@@ -9,7 +9,7 @@
 //! connection attached, keyed by an attach token so a reconnect that already
 //! replaced the entry is never clobbered.
 
-mod common;
+use crate::common;
 use common::*;
 
 use kaijutsu_client::PeerConfig;

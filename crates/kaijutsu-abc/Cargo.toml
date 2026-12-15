@@ -3,6 +3,9 @@ name = "kaijutsu-abc"
 version.workspace = true
 edition.workspace = true
 description = "ABC music notation parser, engraver, and MIDI generator"
+# Test targets are declared, not discovered: tests/ links into one binary (`it`, from
+# tests/it.rs). A new file in tests/ must be added there or it never runs.
+autotests = false
 
 [lints]
 workspace = true
@@ -16,3 +19,7 @@ kurbo.workspace = true
 
 [dev-dependencies]
 pretty_assertions = "1"
+
+[[test]]
+name = "it"
+path = "tests/it.rs"

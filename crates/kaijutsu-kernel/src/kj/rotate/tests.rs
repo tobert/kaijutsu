@@ -1044,6 +1044,12 @@ fn rotation_copies_the_beat_attachment_to_the_successor() {
 }
 
 async fn rotation_copies_the_beat_attachment_to_the_successor_body() {
+    for playing in [false, true] {
+        check_rotation_attachment(playing).await;
+    }
+}
+
+async fn check_rotation_attachment(playing: bool) {
     use crate::hyoushigi::{BeatCommand, BeatRequest, Cadence};
     use crate::kernel_db::{PersistedAttachment, PersistedTrack};
 
@@ -1075,7 +1081,7 @@ async fn rotation_copies_the_beat_attachment_to_the_successor_body() {
         let db = f.d.kernel_db().lock();
         db.upsert_track(&PersistedTrack {
             track_id: s("kaiten"), period_ms: 1000, beats_per_phrase: 32,
-            playhead_tick: None, playing: false, score_context_id: None, clock_kind: s("system"),
+            playhead_tick: None, playing, score_context_id: None, clock_kind: s("system"),
         }).unwrap();
         db.upsert_attachment(&PersistedAttachment {
             track_id: s("kaiten"), context_id: f.seat, wakeup_every: 3600,
@@ -1102,13 +1108,13 @@ async fn rotation_copies_the_beat_attachment_to_the_successor_body() {
         );
     }
 
-    // Let the stub task forward all queued BeatCommands.
-    tokio::task::yield_now().await;
+    // The snapshot reply fences the preceding commands, including any Play.
+    f.d.kernel().request_track_snapshot().unwrap().await.unwrap();
     let mut cmds = Vec::new();
     while let Ok(cmd) = rx.try_recv() {
         cmds.push(cmd);
     }
-    let detach_idx = cmds.iter().position(|c| matches!(
+    let detach_idx = cmds.iter().rposition(|c| matches!(
         c,
         BeatCommand::Detach { track, context_id }
             if track.as_str() == "kaiten" && *context_id == f.seat
@@ -1122,6 +1128,16 @@ async fn rotation_copies_the_beat_attachment_to_the_successor_body() {
         detach_idx.is_some() && attach_idx.is_some() && detach_idx.unwrap() < attach_idx.unwrap(),
         "expected Detach(kaiten, predecessor) before Attach(kaiten, successor), got: {cmds:?}"
     );
+    let plays: Vec<_> = cmds.iter().enumerate().filter_map(|(i, cmd)| match cmd {
+        BeatCommand::Play(track) => Some((i, track.as_str())),
+        _ => None,
+    }).collect();
+    if playing {
+        assert!(matches!(plays.as_slice(), [(i, "kaiten")] if *i > attach_idx.unwrap()),
+            "a playing track resumes once after the successor attaches: {cmds:?}");
+    } else {
+        assert!(plays.is_empty(), "rotation must not start a stopped track: {cmds:?}");
+    }
     let BeatCommand::Attach { attachment, policy, .. } = &cmds[attach_idx.unwrap()] else {
         unreachable!()
     };

@@ -42,6 +42,11 @@ Stand up a kernel and drive its client when testing construction, identity,
 settlement, or lifecycle. Native broker tests stay on the broker when a
 same-named shell builtin exercises a different path.
 
+Integration tests for kaijutsu-server, -abc and -mcp are one binary per crate: add a new
+file to that crate's `tests/it.rs` (a guard test fails for an unlisted file), and give a
+test that sets env vars, changes the cwd, or counts process-wide resources its own
+`[[test]]` in Cargo.toml with a comment saying why.
+
 An unexpected edit is another player's work — coordinate overlapping changes.
 Working on `main` is normal here; pull requests use git worktrees under
 `~/src/wt/`. Hand well-defined tasks to Terra/Hydrogen subagents and ambiguous

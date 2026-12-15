@@ -3908,6 +3908,49 @@ mod tests {
         });
     }
 
+    #[tokio::test]
+    async fn cold_watch_needs_reattach_and_explicit_play() {
+        let (kernel, documents, db, ctx) = db_backed_kernel_and_docs().await;
+        let track = TrackId::new("watch").unwrap();
+        let attachment = Attachment { wakeup: Cadence::new(2), rotate: Some(Cadence::new(7)), ooda_armed: true, pulse: 0 };
+        let policy = BeatPolicy { period: Duration::from_millis(500), beats_per_phrase: 12 };
+        {
+            let mut first = BeatScheduler::new(kernel.clone(), documents.clone());
+            first.attach(track.clone(), ctx, attachment, policy).unwrap();
+            first.play(&track, Instant::now());
+            assert!(first.next_wake().is_some());
+        }
+
+        let mut cold = BeatScheduler::new(kernel, documents);
+        assert!(db.lock().get_track("watch").unwrap().unwrap().playing);
+        let row = db.lock().get_attachment("watch", ctx).unwrap().unwrap();
+        assert!(cold.snapshot_tracks().is_empty(), "a stored track is not a live clock");
+        assert!(cold.next_wake().is_none());
+        let now = Instant::now() + Duration::from_secs(10);
+        assert!(cold.fire_due(now).ooda_due.is_empty());
+
+        let restored = Attachment {
+            wakeup: Cadence::new(row.wakeup_every),
+            rotate: row.rotate_every_phrases.map(Cadence::new),
+            ooda_armed: row.ooda_armed,
+            pulse: 0,
+        };
+        cold.attach(track.clone(), ctx, restored, slow_policy()).unwrap();
+        let snap = cold.snapshot_tracks();
+        assert_eq!(snap[0].attached, vec![ctx]);
+        assert!(!snap[0].playing, "reattaching alone must not start the watch");
+        assert_eq!(snap[0].period, Duration::from_millis(500));
+        assert!(cold.next_wake().is_none());
+        assert!(cold.fire_due(now).ooda_due.is_empty());
+        assert_eq!(cold.snapshot_tracks()[0].beat_count, 0);
+
+        cold.play(&track, now);
+        assert!(cold.snapshot_tracks()[0].playing);
+        assert!(cold.fire_due(now + Duration::from_millis(500)).ooda_due.is_empty());
+        assert_eq!(cold.fire_due(now + Duration::from_secs(1)).ooda_due, vec![ctx]);
+        assert_eq!(cold.snapshot_tracks()[0].beat_count, 2);
+    }
+
     /// Attach + tempo + rotate write the live clock through to the `tracks` row and
     /// the binding through to the `attachments` row, so a kernel restart can recover
     /// the clock domain + binding with their real values. The durable half of "re-arm

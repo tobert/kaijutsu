@@ -1,7 +1,7 @@
 //! An MCP client's session binds under its root's MCP hub with no ask,
 //! and ends by archiving itself (`docs/contexts.md`, "Agent sessions").
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::time::Duration;

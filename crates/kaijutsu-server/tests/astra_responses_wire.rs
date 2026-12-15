@@ -1,6 +1,6 @@
 //! A real client, kernel and approval hold, with just the provider scripted.
 
-mod common;
+use crate::common;
 use common::*;
 
 use kaijutsu_client::KernelHandle;

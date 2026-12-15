@@ -3,7 +3,7 @@
 //! "Bootstrap: the person creates themself"). There is no `createContext`
 //! RPC.
 
-mod common;
+use crate::common;
 use common::*;
 
 use kaijutsu_client::{ParentSource, choose_parent, context_create_argv, context_id_from_create_result};
