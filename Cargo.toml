@@ -114,7 +114,7 @@ tokio-util = { version = "0.7", features = ["compat"] }
 futures = "0.3"
 
 # SSH
-russh = "0.65"
+russh = "0.65.3"
 russh-sftp = "2.4"
 
 # CLI
