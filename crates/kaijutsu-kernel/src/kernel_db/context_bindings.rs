@@ -226,6 +226,15 @@ impl KernelDb {
         performer: PrincipalId,
         placement: ContextPlacement,
     ) -> KernelDbResult<Option<crate::authority::PlacementAuthority>> {
+        self.placement_authority_outcome(performer, placement, "nothing was created")
+    }
+
+    fn placement_authority_outcome(
+        &self,
+        performer: PrincipalId,
+        placement: ContextPlacement,
+        outcome: &str,
+    ) -> KernelDbResult<Option<crate::authority::PlacementAuthority>> {
         let Some(service) = self.authority.as_ref() else { return Ok(None) };
         // Resolving an unsettled file would write the latch, and a latch
         // written in a transaction rolls back with a refused create.
@@ -239,7 +248,7 @@ impl KernelDb {
                 performer.short()
             )));
         }
-        service.placement_authority(self, performer, placement).map_err(KernelDbError::Validation)
+        service.placement_authority_with(self, performer, placement, outcome).map_err(KernelDbError::Validation)
     }
 
     /// Where a converted context's grants come from, for a denial:
@@ -263,7 +272,7 @@ impl KernelDb {
     ) -> KernelDbResult<Option<crate::authority::PlacementAuthority>> {
         let Some(row) = self.get_context(context_id)? else { return Ok(None) };
         let Some(performer) = row.performer else { return Ok(None) };
-        self.placement_authority_for(performer, self.context_placement(context_id)?)
+        self.placement_authority_outcome(performer, self.context_placement(context_id)?, "nothing was changed")
     }
 
     /// Whether `context_id`'s performer has an authority file or is latched.
@@ -297,37 +306,57 @@ impl KernelDb {
     /// Record that `capability` (a `kj binding allow` label) was revoked from a
     /// converted context.
     pub fn add_binding_revocation(&self, context_id: ContextId, capability: &str) -> KernelDbResult<()> {
-        self.conn.execute(
-            "INSERT OR IGNORE INTO context_binding_revocations (context_id, capability) VALUES (?1, ?2)",
-            params![blob_param(context_id.as_bytes()), capability],
-        )?;
-        // What was taken away, and what it covers, is no longer switched on.
+        // A label that does not parse is refused before anything is written.
         let revoked = crate::kj::binding::parse_capability(capability)
             .map_err(|e| KernelDbError::Validation(format!("revocation '{capability}': {e}")))?;
-        for label in self.stored_labels("context_binding_activations", context_id)? {
-            let covered = crate::kj::binding::parse_capability(&label).map(|c| revoked.covers(&c)).unwrap_or(label == capability);
-            if covered {
-                self.remove_binding_activation(context_id, &label)?;
+        self.in_savepoint("add_revocation", || {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO context_binding_revocations (context_id, capability) VALUES (?1, ?2)",
+                params![blob_param(context_id.as_bytes()), capability],
+            )?;
+            // What was taken away, and what it covers, is no longer switched on.
+            for label in self.stored_labels("context_binding_activations", context_id)? {
+                let covered = crate::kj::binding::parse_capability(&label).map(|c| revoked.covers(&c)).unwrap_or(label == capability);
+                if covered {
+                    self.remove_binding_activation(context_id, &label)?;
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// [`Self::add_binding_revocation`] that remembers what it changed, so a
     /// refused binding write can put the revocation and the activations it
-    /// deleted back.
+    /// deleted back. The reads and the writes are one unit: a fault in any of
+    /// them leaves no revocation row behind.
     pub fn record_binding_revocation(&self, context_id: ContextId, capability: &str) -> KernelDbResult<RevocationUndo> {
-        let added = !self.stored_labels("context_binding_revocations", context_id)?.iter().any(|l| l == capability);
-        let before = self.stored_labels("context_binding_activations", context_id)?;
-        let undo = |activations: Vec<String>| RevocationUndo { label: capability.to_string(), added, activations };
-        if let Err(e) = self.add_binding_revocation(context_id, capability) {
-            // A half-applied record must not outlive the error.
-            let after = self.stored_labels("context_binding_activations", context_id).unwrap_or_default();
-            let _ = self.undo_binding_revocation(context_id, &undo(before.into_iter().filter(|l| !after.contains(l)).collect()));
-            return Err(e);
+        self.in_savepoint("record_revocation", || {
+            let added = !self.stored_labels("context_binding_revocations", context_id)?.iter().any(|l| l == capability);
+            let before = self.stored_labels("context_binding_activations", context_id)?;
+            self.add_binding_revocation(context_id, capability)?;
+            let after = self.stored_labels("context_binding_activations", context_id)?;
+            Ok(RevocationUndo {
+                label: capability.to_string(),
+                added,
+                activations: before.into_iter().filter(|l| !after.contains(l)).collect(),
+            })
+        })
+    }
+
+    /// Run `body` as one unit inside the caller's transaction or alone: a
+    /// failure rolls back everything it wrote.
+    fn in_savepoint<T>(&self, name: &str, body: impl FnOnce() -> KernelDbResult<T>) -> KernelDbResult<T> {
+        self.conn.execute_batch(&format!("SAVEPOINT {name}"))?;
+        match body() {
+            Ok(v) => {
+                self.conn.execute_batch(&format!("RELEASE {name}"))?;
+                Ok(v)
+            }
+            Err(e) => {
+                let _ = self.conn.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name}"));
+                Err(e)
+            }
         }
-        let after = self.stored_labels("context_binding_activations", context_id)?;
-        Ok(undo(before.into_iter().filter(|l| !after.contains(l)).collect()))
     }
 
     /// Put back what [`Self::record_binding_revocation`] changed.

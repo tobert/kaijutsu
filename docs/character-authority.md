@@ -57,12 +57,16 @@ the audit trail.
   basis keeps `grants` only, and the stored binding keeps `grants` plus the
   context's activated optional entries, so promoting a demoted entry back
   restores nothing, by check or by rc, before a refresh. Removing it from a context (`kj binding revoke`, or an MCP unbind) is stored
-  and survives refresh, rebind, fork, and rotation. A revoke that changes
+  and survives refresh, rebind, fork, and rotation. The kernel retiring a
+  context-scoped MCP server when its last session ends removes the grant and
+  records no revocation, so the next attach succeeds while the file names that
+  server. A revoke that changes
   nothing effective (the instance grant still covers the tool) is refused and
   not stored. A revocation covers what it names and what that entry
   contains: an instance covers its tools, `*` every instance, `facade:*`
-  every facade, and a facade (`facade:shell`) the builtin tools it projects
-  (`builtin.shell:*`). The check subtracts what a revocation covers, so a
+  every facade, and a facade (`facade:shell`) the builtin instances and tools it
+  projects (`builtin.shell`, `builtin.shell:*`); an instance query and a tool
+  query on a projected instance always agree. The check subtracts what a revocation covers, so a
   stored entry that survives a crash between recording and writing, a
   covering grant realized again by a refresh or rotation, and a fork's copy
   of the source's rows stay denied. `kj binding show` and `kj context info` report the effective

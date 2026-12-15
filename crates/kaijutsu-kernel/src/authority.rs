@@ -207,6 +207,23 @@ pub struct AuthorityService {
     cache: Mutex<HashMap<PathBuf, (Vec<u8>, Arc<AuthorityFile>)>>,
 }
 
+/// Why [`AuthorityService::load_observed`] gave no file.
+#[derive(Debug)]
+enum ObservedError {
+    /// The file is missing its directory, unreadable, not UTF-8, or does not parse.
+    Unusable(String),
+    /// The file changed and the database could not clear what it no longer allows.
+    PruneFailed(String),
+}
+
+impl std::fmt::Display for ObservedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ObservedError::Unusable(e) | ObservedError::PruneFailed(e) => f.write_str(e),
+        }
+    }
+}
+
 impl AuthorityService {
     pub fn new(resolver: impl Fn() -> Option<PathBuf> + Send + Sync + 'static) -> Self {
         Self { resolver: Box::new(resolver), root: OnceLock::new(), cache: Mutex::new(HashMap::new()) }
@@ -285,8 +302,8 @@ impl AuthorityService {
     /// activations the new file no longer lists under `optional`. A prune the
     /// database cannot do now (an open transaction) or fails forgets the
     /// cache entry, so the next check sees the change again.
-    fn load_observed(&self, db: &KernelDb, character: PrincipalId, name: &str) -> Result<Option<Arc<AuthorityFile>>, String> {
-        let Some((file, changed, path)) = self.load_tracked(name)? else { return Ok(None) };
+    fn load_observed(&self, db: &KernelDb, character: PrincipalId, name: &str) -> Result<Option<Arc<AuthorityFile>>, ObservedError> {
+        let Some((file, changed, path)) = self.load_tracked(name).map_err(ObservedError::Unusable)? else { return Ok(None) };
         if changed {
             let pruned = db.prune_stale_activations(character, &file).and_then(|done| {
                 if done { db.prune_removed_grants(character, &file) } else { Ok(false) }
@@ -296,7 +313,9 @@ impl AuthorityService {
                 Ok(false) => self.forget(&path),
                 Err(e) => {
                     self.forget(&path);
-                    return Err(format!("rc/{name}/{AUTHORITY_FILE}: stale activations or removed grants could not be cleared: {e}"));
+                    return Err(ObservedError::PruneFailed(format!(
+                        "rc/{name}/{AUTHORITY_FILE}: stale activations or removed grants could not be cleared: {e}"
+                    )));
                 }
             }
         }
@@ -328,8 +347,8 @@ impl AuthorityService {
         }
         let Some(sheet) = db.get_character(character).map_err(|e| e.to_string())? else { return Ok(()) };
         match self.load_observed(db, character, &sheet.name) {
-            Err(e) if e.contains("could not be cleared") => Err(e),
-            _ => Ok(()),
+            Err(ObservedError::PruneFailed(e)) => Err(e),
+            Ok(_) | Err(ObservedError::Unusable(_)) => Ok(()),
         }
     }
 
@@ -375,6 +394,18 @@ impl AuthorityService {
         character: PrincipalId,
         placement: ContextPlacement,
     ) -> Result<Option<PlacementAuthority>, String> {
+        self.placement_authority_with(db, character, placement, "nothing was created")
+    }
+
+    /// [`Self::placement_authority`] whose refusal says what the refused act
+    /// left undone (`outcome`), for callers that are not creating a context.
+    pub fn placement_authority_with(
+        &self,
+        db: &KernelDb,
+        character: PrincipalId,
+        placement: ContextPlacement,
+        outcome: &str,
+    ) -> Result<Option<PlacementAuthority>, String> {
         if !self.converted(db, character)? {
             return Ok(None);
         }
@@ -385,7 +416,7 @@ impl AuthorityService {
         let table = placement_table(placement);
         let refusal = |why: &str| {
             format!(
-                "character '{name}' placement '{table}': {why} (rc/{name}/{AUTHORITY_FILE}); nothing was created. \
+                "character '{name}' placement '{table}': {why} (rc/{name}/{AUTHORITY_FILE}); {outcome}. \
                  Write the [{table}] table in that file",
                 name = sheet.name
             )
@@ -393,7 +424,7 @@ impl AuthorityService {
         let loaded = if db.in_transaction_open() {
             self.load_settled(&sheet.name)
         } else {
-            self.load_observed(db, character, &sheet.name)
+            self.load_observed(db, character, &sheet.name).map_err(|e| e.to_string())
         };
         match loaded {
             Ok(Some(file)) => file

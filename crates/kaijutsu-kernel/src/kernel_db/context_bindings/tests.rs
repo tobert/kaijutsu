@@ -220,7 +220,7 @@ fn context_binding_cascades_on_context_delete() {
     assert_eq!(name_rows, 0);
 }
 
-mod authority {
+pub(super) mod authority {
     use super::*;
     use crate::authority::AuthorityService;
     use crate::mcp::{Broker, Capability};
@@ -228,8 +228,8 @@ mod authority {
 
     const FILE: &str = "version = 1\n[native]\ngrants = [\"drift\"]\n[client]\ngrants = [\"*\", \"cc\"]\n";
 
-    struct Rig {
-        db: KernelDb,
+    pub(super) struct Rig {
+        pub(super) db: KernelDb,
         root: tempfile::TempDir,
         name: String,
         performer: PrincipalId,
@@ -244,7 +244,7 @@ mod authority {
     }
 
     impl Rig {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self::named(format!("p-{}", ContextId::new().short()))
         }
 
@@ -256,14 +256,14 @@ mod authority {
             Rig { db, root, name, performer }
         }
 
-        fn write_file(&self, text: &str) {
+        pub(super) fn write_file(&self, text: &str) {
             let dir = self.root.path().join(&self.name);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("authority.toml"), text).unwrap();
         }
 
         /// A context of the character storing `drive`, `drift` and `*`.
-        fn context(&mut self, client: bool) -> ContextId {
+        pub(super) fn context(&mut self, client: bool) -> ContextId {
             let ws = setup_test_db(&self.db);
             let senpai = make_context_row(None);
             insert_context_with_doc(&self.db, &senpai, ws);
@@ -278,7 +278,7 @@ mod authority {
             row.context_id
         }
 
-        fn effective(&self, ctx: ContextId) -> ContextToolBinding {
+        pub(super) fn effective(&self, ctx: ContextId) -> ContextToolBinding {
             self.db.get_context_binding(ctx).unwrap().unwrap()
         }
 
@@ -802,8 +802,8 @@ mod authority {
     async fn a_listing_in_flight_cannot_recache_a_pruned_binding() {
         let mut rig = Rig::new();
         let ctx = rig.context(false);
-        let mut stored = caps(&["drift", "drive", "gated"]);
-        stored.name_map.insert("t".into(), (InstanceId::new("gated"), "t".into()));
+        // No sticky name for "t" yet, so the listing has a name to write back.
+        let stored = caps(&["drift", "drive", "gated"]);
         rig.db.upsert_context_binding(ctx, &stored).unwrap();
         rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"drive\", \"gated\"]\n");
         let db = Arc::new(parking_lot::Mutex::new(rig.db));
@@ -834,6 +834,95 @@ mod authority {
 
         std::fs::write(&file, "version = 1\n[native]\ngrants = [\"drift\", \"drive\", \"gated\"]\n").unwrap();
         assert!(!broker.binding(&ctx).await.unwrap().allows(&Capability::Drive), "the listing did not revive the pruned entry");
+    }
+
+    /// Falsified by a sticky-name write that is not compare-and-set: a reset
+    /// that lands between the listing's read and its write is written back.
+    #[tokio::test]
+    async fn a_listing_cannot_revive_a_binding_reset_mid_write() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.db.upsert_context_binding(ctx, &caps(&["drift", "gated"])).unwrap();
+        let db = Arc::new(parking_lot::Mutex::new(rig.db));
+        let broker = Arc::new(Broker::new());
+        broker.set_db(db.clone()).await;
+        let (notif, _) = tokio::sync::broadcast::channel(8);
+        let server = GatedServer {
+            id: InstanceId::new("gated"),
+            entered: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            notif,
+        };
+        broker.register_silently(Arc::new(server), crate::mcp::policy::InstancePolicy::default()).await.unwrap();
+        let reset_db = db.clone();
+        *broker.sticky_write_hook.lock().unwrap() = Some(Box::new(move || {
+            assert!(reset_db.lock().delete_context_binding(ctx).unwrap(), "the reset lands in the window");
+        }));
+
+        let ctx_call = crate::mcp::CallContext::system_for_context(ctx);
+        let visible = tokio::time::timeout(std::time::Duration::from_secs(20), broker.list_visible_tools(ctx, &ctx_call))
+            .await
+            .expect("the listing finishes")
+            .unwrap();
+        assert_eq!(visible.len(), 1, "the listing itself still answers: {visible:?}");
+        assert!(db.lock().get_context_binding(ctx).unwrap().is_none(), "the reset was written back");
+        assert!(broker.binding(&ctx).await.is_none_or(|b| b.is_empty()), "the cache serves the revived binding");
+    }
+
+    /// Falsified by a revocation inserted before its label is parsed: a label
+    /// that cannot be read would leave a row that fails every later read.
+    #[test]
+    fn a_revocation_that_does_not_parse_leaves_no_row() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        assert!(rig.db.add_binding_revocation(ctx, "builtin.file:").is_err());
+        assert!(rig.db.record_binding_revocation(ctx, "builtin.file:").is_err());
+        assert!(rig.db.stored_labels("context_binding_revocations", ctx).unwrap().is_empty());
+    }
+
+    /// Falsified by a revocation whose activation deletes are not one unit
+    /// with its insert: a failed delete would leave the row recorded.
+    #[test]
+    fn a_failed_activation_delete_leaves_no_revocation() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.db.add_binding_activation(ctx, "builtin.file:read").unwrap();
+        rig.db
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_activation_delete BEFORE DELETE ON context_binding_activations \
+                 BEGIN SELECT RAISE(ABORT, 'simulated delete failure'); END;",
+            )
+            .unwrap();
+        for result in [
+            rig.db.add_binding_revocation(ctx, "builtin.file").map(|()| ()),
+            rig.db.record_binding_revocation(ctx, "builtin.file").map(|_| ()),
+        ] {
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("simulated delete failure"), "{e}");
+            assert!(rig.db.stored_labels("context_binding_revocations", ctx).unwrap().is_empty(), "the row outlived the error");
+            assert_eq!(rig.db.stored_labels("context_binding_activations", ctx).unwrap(), vec!["builtin.file:read".to_string()]);
+        }
+    }
+
+    /// An unusable file is not an error to `settle_authority`; a prune the
+    /// database cannot do is.
+    #[test]
+    fn settling_tolerates_an_unusable_file_but_not_a_failed_prune() {
+        let mut rig = Rig::new();
+        let ctx = rig.context(false);
+        rig.write_file(FILE);
+        rig.effective(ctx);
+        assert!(rig.latched());
+        rig.write_file("this is not toml [[[");
+        rig.db.settle_authority(rig.performer).expect("an unusable file is refused at the check, not at settle");
+        rig.write_file(FILE);
+        rig.db.settle_authority(rig.performer).unwrap();
+        rig.db.conn.execute_batch("DROP TABLE context_binding_activations").unwrap();
+        rig.write_file("version = 1\n[native]\ngrants = []\n");
+        let e = rig.db.settle_authority(rig.performer).unwrap_err().to_string();
+        assert!(e.contains("could not be cleared"), "{e}");
     }
 
     /// Falsified by an unmappable name latching.
@@ -868,5 +957,30 @@ fn every_binding_write_advances_the_generation() {
     let after_upsert = db.binding_generation(ctx.context_id);
     assert!(after_upsert > start, "upsert_context_binding");
     db.upsert_context_binding_and_basis(ctx.context_id, &binding, &ContextToolBinding::new()).unwrap();
-    assert!(db.binding_generation(ctx.context_id) > after_upsert, "upsert_context_binding_and_basis");
+    let after_basis = db.binding_generation(ctx.context_id);
+    assert!(after_basis > after_upsert, "upsert_context_binding_and_basis");
+    db.write_initial_binding(ctx.context_id, &binding).unwrap();
+    let after_initial = db.binding_generation(ctx.context_id);
+    assert!(after_initial > after_basis, "write_initial_binding");
+    assert!(db.delete_context_binding(ctx.context_id).unwrap());
+    assert!(db.binding_generation(ctx.context_id) > after_initial, "delete_context_binding");
+}
+
+/// Falsified by a prune that cuts stored entries without advancing the
+/// generation: a broker copy cached before the prune would be served after it.
+#[test]
+fn a_prune_that_cuts_entries_advances_the_generation() {
+    let mut rig = authority::Rig::new();
+    let ctx = rig.context(false);
+    rig.write_file("version = 1\n[native]\ngrants = [\"drift\", \"drive\", \"cc\", \"*\"]\n");
+    rig.effective(ctx);
+    let before = rig.db.binding_generation(ctx);
+    rig.write_file("version = 1\n[native]\ngrants = [\"drift\"]\n");
+    let pruned = rig.effective(ctx);
+    assert!(!pruned.allows(&crate::mcp::Capability::Drive));
+    assert!(rig.db.binding_generation(ctx) > before, "the prune did not advance the generation");
+    // A check that cuts nothing leaves it alone.
+    let settled = rig.db.binding_generation(ctx);
+    rig.effective(ctx);
+    assert_eq!(rig.db.binding_generation(ctx), settled);
 }

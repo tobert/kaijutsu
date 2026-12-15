@@ -721,6 +721,35 @@ async fn an_mcp_unbind_on_a_converted_context_is_recorded_body() {
     assert!(!rig.stored(ctx).allows(&Capability::Instance(InstanceId::new("builtin.tasks"))));
 }
 
+/// Falsified by a session-end release that records a revocation: the next
+/// attach is refused by the very revocation the disconnect left behind.
+#[test]
+fn a_session_release_of_a_context_server_leaves_no_revocation() {
+    crate::on_rc_thread(a_session_release_of_a_context_server_leaves_no_revocation_body);
+}
+
+async fn a_session_release_of_a_context_server_leaves_no_revocation_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let instance = crate::mcp::context_instance_id(ctx, "srv");
+    // The file names the server (a context-scoped id carries the context's
+    // id, so it can only be listed once the context exists).
+    rig.write(&FILE.replace("\"transport\"]\noptional", &format!("\"transport\", \"{instance}\"]\noptional")));
+    let broker = rig.d.kernel().broker();
+    broker.bind(ctx, instance.clone()).await.unwrap();
+    let owner = kaijutsu_types::SessionId::new();
+    rig.d.kernel().context_mcp().insert_for_test(ctx, "srv", owner).await;
+    rig.d.kernel().context_mcp().release_owner(rig.d.kernel(), owner).await;
+    assert!(!rig.effective(ctx).await.allows(&Capability::Instance(instance.clone())), "the release removes the grant");
+    assert!(rig.d.kernel_db().lock().binding_revocations(ctx).unwrap().is_empty(), "a release is not a revocation");
+    broker.bind(ctx, instance.clone()).await.expect("the next attach succeeds: the file still names the server");
+    // A person's or the context's own unbind is a revocation and blocks it.
+    broker.unbind(ctx, &instance).await.unwrap();
+    assert_eq!(rig.d.kernel_db().lock().binding_revocations(ctx).unwrap(), vec![Capability::Instance(instance.clone())]);
+    let e = broker.bind(ctx, instance).await.unwrap_err();
+    assert!(e.to_string().contains("revoked"), "{e}");
+}
+
 // ── activations ─────────────────────────────────────────────────────────
 
 /// FILE with `exec` a grant instead of optional.
@@ -977,6 +1006,86 @@ async fn revoking_an_instance_deletes_the_activations_it_covers_body() {
     let db = rig.d.kernel_db().lock();
     assert!(db.binding_activations(ctx).unwrap().is_empty(), "the covered activation is gone");
     assert_eq!(db.binding_revocations(ctx).unwrap(), vec![Capability::Instance(InstanceId::new("builtin.file"))]);
+}
+
+/// Falsified by a refresh that reuses the create refusal: nothing is being
+/// created, and the message must say what is true.
+#[test]
+fn refresh_on_an_unusable_file_does_not_claim_a_create() {
+    crate::on_rc_thread(refresh_on_an_unusable_file_does_not_claim_a_create_body);
+}
+
+async fn refresh_on_an_unusable_file_does_not_claim_a_create_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    rig.write("this is not toml [[[");
+    let r = rig.run(&["binding", "refresh", &ctx.to_hex()], &live_root(&rig.d, ctx)).await;
+    assert!(matches!(r, KjResult::Err(_)), "{r:?}");
+    assert!(r.message().contains("authority.toml") && r.message().contains("unusable"), "{}", r.message());
+    assert!(!r.message().contains("created"), "{}", r.message());
+    assert!(r.message().contains("nothing was changed"), "{}", r.message());
+}
+
+/// FILE with the projected shell tool also an optional entry.
+fn file_with_shell_tool_optional() -> String {
+    FILE.replace("optional = [\"exec\"]", "optional = [\"exec\", \"builtin.shell\"]")
+}
+
+/// Falsified by a `covers` that does not know a facade projects its tools:
+/// revoking `facade:shell` would leave the `builtin.shell` activation behind.
+#[test]
+fn revoking_a_facade_deletes_the_activations_of_the_tools_it_projects() {
+    crate::on_rc_thread(revoking_a_facade_deletes_the_activations_of_the_tools_it_projects_body);
+}
+
+async fn revoking_a_facade_deletes_the_activations_of_the_tools_it_projects_body() {
+    let rig = Rig::new(Some(&file_with_shell_tool_optional())).await;
+    let ctx = rig.create("c1").await;
+    rig.d.kernel_db().lock().add_binding_activation(ctx, "builtin.shell").unwrap();
+    let r = rig.run(&["binding", "revoke", "facade:shell", &ctx.to_hex()], &live_root(&rig.d, ctx)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    let db = rig.d.kernel_db().lock();
+    assert!(db.binding_activations(ctx).unwrap().is_empty(), "the projected tool's activation is gone");
+    assert_eq!(db.binding_revocations(ctx).unwrap(), vec![Capability::Facade("shell".into())]);
+}
+
+/// Falsified by a `blocked_by` that ignores facade projection: a projected
+/// tool would be allowed back while its facade stays revoked.
+#[test]
+fn a_revoked_facade_blocks_allowing_a_tool_it_projects() {
+    crate::on_rc_thread(a_revoked_facade_blocks_allowing_a_tool_it_projects_body);
+}
+
+async fn a_revoked_facade_blocks_allowing_a_tool_it_projects_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let root = live_root(&rig.d, ctx);
+    assert!(rig.run(&["binding", "revoke", "facade:shell", &ctx.to_hex()], &root).await.is_ok());
+    let r = rig.run(&["binding", "allow", "builtin.shell:run", &ctx.to_hex()], &root).await;
+    assert!(matches!(r, KjResult::Err(_)), "{r:?}");
+    assert!(r.message().contains("revoked") && r.message().contains("'facade:shell'"), "{}", r.message());
+    assert!(!rig.effective(ctx).await.allows_tool(&InstanceId::new("builtin.shell"), "run"));
+    // Allowing the facade lifts it, and the projected tool is back.
+    assert!(rig.run(&["binding", "allow", "facade:shell", &ctx.to_hex()], &root).await.is_ok());
+    assert!(rig.effective(ctx).await.allows_tool(&InstanceId::new("builtin.shell"), "run"));
+}
+
+/// Falsified by an Instance query that ignores projection: `revoke
+/// builtin.shell` would claim the context does not hold it, instead of
+/// naming the facade that keeps it allowed.
+#[test]
+fn revoking_a_projected_instance_names_the_facade_that_holds_it() {
+    crate::on_rc_thread(revoking_a_projected_instance_names_the_facade_that_holds_it_body);
+}
+
+async fn revoking_a_projected_instance_names_the_facade_that_holds_it_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    assert!(rig.effective(ctx).await.is_allowed(&InstanceId::new("builtin.shell")), "a facade-only context holds the instance");
+    let r = rig.run(&["binding", "revoke", "builtin.shell", &ctx.to_hex()], &live_root(&rig.d, ctx)).await;
+    assert!(matches!(r, KjResult::Err(_)), "{r:?}");
+    assert!(r.message().contains("facade:shell"), "{}", r.message());
+    assert!(rig.d.kernel_db().lock().binding_revocations(ctx).unwrap().is_empty(), "an inert revoke is not stored");
 }
 
 /// Falsified by an exact-label revocation check: `builtin.file:read` would

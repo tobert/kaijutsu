@@ -73,6 +73,7 @@ pub const KNOWN_AUTHORITIES: &[&str] = &[
     "exec",
     "editor",
     "system",
+    "house",
     "senpai",
 ];
 
@@ -492,7 +493,9 @@ impl ContextToolBinding {
     fn stored_allows(&self, cap: &Capability) -> bool {
         match cap {
             Capability::Instance(instance) => {
-                self.all_instances_cover(instance) || self.allowed_instances.contains(instance)
+                self.all_instances_cover(instance)
+                    || self.allowed_instances.contains(instance)
+                    || self.facade_projection_allows(instance)
             }
             Capability::Tool { instance, tool } => {
                 self.all_instances_cover(instance)
@@ -574,8 +577,6 @@ impl ContextToolBinding {
         }
     }
 
-    /// Remove one capability grant (idempotent if absent). Revoking an
-    /// instance also drops tool grants and `name_map` entries for it.
     /// Would revoking `cap` change what this binding allows?
     ///
     /// `allows` short-circuits on the broad flags, so an instance or tool
@@ -595,11 +596,11 @@ impl ContextToolBinding {
     /// revoked, as a `kj binding allow` label.
     pub fn revoke_cover(&self, cap: &Capability) -> Option<String> {
         match cap {
-            Capability::Instance(instance) => self.all_instances_cover(instance).then(|| "*".to_string()),
-            Capability::Tool { instance, .. } => {
+            Capability::Instance(instance) | Capability::Tool { instance, .. } => {
+                let tool = matches!(cap, Capability::Tool { .. });
                 if self.all_instances_cover(instance) {
                     Some("*".to_string())
-                } else if self.allowed_instances.contains(instance) {
+                } else if tool && self.allowed_instances.contains(instance) {
                     Some(instance.as_str().to_string())
                 } else {
                     FACADE_PROJECTED_INSTANCES
@@ -618,6 +619,8 @@ impl ContextToolBinding {
         self.capabilities().into_iter().filter(|cap| !self.ceiling_allows(cap)).collect()
     }
 
+    /// Remove one capability grant (idempotent if absent). Revoking an
+    /// instance also drops tool grants and `name_map` entries for it.
     pub fn revoke_cap(&mut self, cap: &Capability) {
         match cap {
             Capability::Instance(instance) => self.revoke(instance),
@@ -736,6 +739,38 @@ mod tests {
         assert!(!Capability::Facade("edit_input".into()).covers(&tool("builtin.shell")));
         assert!(!tool("builtin.shell").covers(&shell), "the relation is not symmetric");
         assert!(!Capability::AllFacades.covers(&Capability::AllInstances));
+    }
+
+    /// Falsified by an Instance query that ignores facade projection while the
+    /// Tool query honors it: the two must agree for every projected instance.
+    #[test]
+    fn instance_and_tool_queries_agree_for_a_facade_projected_instance() {
+        for (instance, facade) in FACADE_PROJECTED_INSTANCES {
+            let id = InstanceId::new(*instance);
+            let mut b = ContextToolBinding::new();
+            b.grant(Capability::Facade((*facade).into()));
+            assert!(b.allows_tool(&id, "x"), "{instance}: tool");
+            assert!(b.allows(&Capability::Instance(id.clone())), "{instance}: instance");
+            assert!(b.is_allowed(&id), "{instance}: is_allowed");
+            // The cover a revoke of the instance would need is the facade.
+            assert_eq!(
+                b.revoke_cover(&Capability::Instance(id.clone())),
+                b.revoke_cover(&Capability::Tool { instance: id.clone(), tool: "x".into() }),
+                "{instance}: revoke_cover"
+            );
+            assert_eq!(b.revoke_cover(&Capability::Instance(id.clone())), Some(format!("facade:{facade}")));
+            // Revoking the facade denies both.
+            let revoked = b.clone().with_revocations(vec![Capability::Facade((*facade).into())]);
+            assert!(!revoked.allows_tool(&id, "x"), "{instance}: tool after revoke");
+            assert!(!revoked.allows(&Capability::Instance(id.clone())), "{instance}: instance after revoke");
+            // Under a ceiling that holds the facade, both pass; under one without, both fail.
+            let mut ceiling = ContextToolBinding::new();
+            ceiling.grant(Capability::Facade((*facade).into()));
+            let under = b.clone().with_ceiling(ceiling);
+            assert!(under.allows_tool(&id, "x") && under.is_allowed(&id), "{instance}: ceiling holds the facade");
+            let bare = b.clone().with_ceiling(ContextToolBinding::new());
+            assert!(!bare.allows_tool(&id, "x") && !bare.is_allowed(&id), "{instance}: empty ceiling");
+        }
     }
 
     /// Falsified by a check that reads the stored grants and the ceiling only.
@@ -926,6 +961,9 @@ mod tests {
             Capability::ConfigWrite,
             Capability::Exec,
             Capability::Editor,
+            Capability::System,
+            Capability::House,
+            Capability::Senpai,
         ] {
             assert!(
                 !b.allows(&cap),
@@ -947,6 +985,9 @@ mod tests {
             Capability::ConfigWrite,
             Capability::Exec,
             Capability::Editor,
+            Capability::System,
+            Capability::House,
+            Capability::Senpai,
         ] {
             let mut b = ContextToolBinding::new();
             assert!(!b.allows(&cap), "{cap:?} granted on a fresh binding");

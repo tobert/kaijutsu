@@ -350,7 +350,7 @@ async fn release(
     if let Err(e) = broker.unregister(&instance).await {
         tracing::error!(%instance, error = %e, "context MCP server: unregister failed");
     }
-    if let Err(e) = broker.unbind(context, &instance).await {
+    if let Err(e) = broker.release_grant(context, &instance).await {
         tracing::error!(%instance, error = %e, "context MCP server: revoking the grant failed");
     }
     tracing::info!(context = %context.short(), %instance, "context MCP server stopped");

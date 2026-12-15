@@ -243,6 +243,10 @@ pub struct Broker {
     /// `(server name, error)` from the most recent external-MCP reconcile pass;
     /// `None` before the first reconcile. Queryable via `kj mcp list`.
     external_mcp_failures: RwLock<Option<Vec<(String, String)>>>,
+    /// Runs between `list_visible_tools` reading a binding and writing its
+    /// sticky names, so a test can land a write in that window.
+    #[cfg(test)]
+    pub(crate) sticky_write_hook: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Default for Broker {
@@ -378,6 +382,8 @@ impl Broker {
             kj_dispatcher: RwLock::new(None),
             enforce_unbound_deny: std::sync::atomic::AtomicBool::new(false),
             external_mcp_failures: RwLock::new(None),
+            #[cfg(test)]
+            sticky_write_hook: std::sync::Mutex::new(None),
         }
     }
 
@@ -1037,6 +1043,23 @@ impl Broker {
 
     /// Remove an instance from a context's binding (idempotent) and evict its `name_map` entries.
     pub async fn unbind(self: &Arc<Self>, context_id: ContextId, instance: &InstanceId) -> McpResult<()> {
+        self.remove_instance_grant(context_id, instance, true).await
+    }
+
+    /// [`Self::unbind`] for a grant the kernel itself retires (a context MCP
+    /// server whose last session ended). It records no revocation on a
+    /// converted context: nobody took the entry away, so the next attach is
+    /// not refused for it.
+    pub async fn release_grant(self: &Arc<Self>, context_id: ContextId, instance: &InstanceId) -> McpResult<()> {
+        self.remove_instance_grant(context_id, instance, false).await
+    }
+
+    async fn remove_instance_grant(
+        self: &Arc<Self>,
+        context_id: ContextId,
+        instance: &InstanceId,
+        record_revocation: bool,
+    ) -> McpResult<()> {
         let mut binding = self.binding_checked(&context_id).await?;
         let cap = Capability::Instance(instance.clone());
         let held = binding.allows(&cap);
@@ -1044,7 +1067,7 @@ impl Broker {
         // A converted context keeps what was taken from it, as `kj binding
         // revoke` does; a revoke that changes nothing effective is not recorded.
         let mut undo = None;
-        if held && !binding.allows(&cap) {
+        if record_revocation && held && !binding.allows(&cap) {
             if let Some(db) = self.db.read().await.clone() {
                 let guard = db.lock();
                 let recorded = guard.context_is_converted(context_id).and_then(|converted| {
@@ -1243,9 +1266,24 @@ impl Broker {
         binding: &ContextToolBinding,
         basis: Option<&ContextToolBinding>,
     ) -> McpResult<u64> {
+        Ok(self.persist_binding_at(context_id, binding, basis, None).await?.unwrap_or(0))
+    }
+
+    /// [`Self::persist_binding`] as a compare-and-set: with `expected`, the
+    /// write happens only when the context's binding generation is still that
+    /// value, else nothing is written and the result is `None`. A caller that
+    /// derived `binding` from a read at `expected` cannot then undo a write or
+    /// reset that landed after the read.
+    async fn persist_binding_at(
+        &self,
+        context_id: ContextId,
+        binding: &ContextToolBinding,
+        basis: Option<&ContextToolBinding>,
+        expected: Option<u64>,
+    ) -> McpResult<Option<u64>> {
         let db = match self.db.read().await.clone() {
             Some(h) => h,
-            None => return Ok(0),
+            None => return Ok(Some(0)),
         };
         let mut guard = db.lock();
         // A converted context's stored grants may not gain an entry its
@@ -1257,6 +1295,9 @@ impl Broker {
         let read = guard
             .binding_read(context_id)
             .map_err(|e| McpError::BindingNotPersisted { context: context_id, reason: e.to_string() })?;
+        if expected.is_some_and(|g| g != read.generation) {
+            return Ok(None);
+        }
         let old = read.binding.as_ref().map(|b| b.capabilities()).unwrap_or_default();
         for cap in binding.capabilities().into_iter().filter(|c| !old.contains(c)) {
             if read.checks.ceiling.as_ref().is_some_and(|ceiling| !ceiling.allows(&cap)) {
@@ -1288,7 +1329,7 @@ impl Broker {
                 context: context_id,
                 reason: e.to_string(),
             })?;
-        Ok(guard.binding_generation(context_id))
+        Ok(Some(guard.binding_generation(context_id)))
     }
 
     /// Drop a context's binding and best-effort unsubscribe on each server when no sibling watches.
@@ -1516,14 +1557,23 @@ impl Broker {
         // Merge stickily into a binding read afresh: a prune or write that
         // landed while the servers were listing must not be undone by the
         // copy read before it.
-        let mut binding = self.binding_checked(&context_id).await?;
+        let (mut binding, read_at) = self.binding_with_generation(&context_id).await?.unwrap_or_default();
         all.retain(|kt| binding.allows_tool(&kt.instance, &kt.name));
         resolutions.retain(|((instance, tool), _)| binding.allows_tool(instance, tool));
         let names_before = binding.name_map.len();
         binding.apply_resolutions(resolutions);
         if binding.name_map.len() != names_before {
-            let generation = self.persist_binding(context_id, &binding, None).await?;
-            self.cache_binding(context_id, generation, Self::stored_only(binding.clone())).await;
+            #[cfg(test)]
+            if let Some(hook) = self.sticky_write_hook.lock().unwrap().as_ref() {
+                hook();
+            }
+            // Only if nothing else wrote the binding since the read: a reset
+            // or prune that landed meanwhile must not be written back. The
+            // names are resolved again by the next listing.
+            match self.persist_binding_at(context_id, &binding, None, Some(read_at)).await? {
+                Some(generation) => self.cache_binding(context_id, generation, Self::stored_only(binding.clone())).await,
+                None => tracing::debug!(context = %context_id.short(), "binding changed during a tool listing; sticky names not written"),
+            }
         }
 
         // Build the visible-name → KernelTool map.
@@ -5852,6 +5902,7 @@ mod tests {
                 enforce_unbound_deny: std::sync::atomic::AtomicBool::new(false),
                 db: RwLock::new(None),
                 external_mcp_failures: RwLock::new(None),
+                sticky_write_hook: std::sync::Mutex::new(None),
             }
         });
         let store = shared_block_store(PrincipalId::system());
@@ -6132,6 +6183,7 @@ mod tests {
                 enforce_unbound_deny: std::sync::atomic::AtomicBool::new(false),
                 db: RwLock::new(None),
                 external_mcp_failures: RwLock::new(None),
+                sticky_write_hook: std::sync::Mutex::new(None),
             }
         });
         let store = shared_block_store(PrincipalId::system());
@@ -8615,6 +8667,7 @@ mod tests {
                 enforce_unbound_deny: std::sync::atomic::AtomicBool::new(false),
                 db: RwLock::new(None),
                 external_mcp_failures: RwLock::new(None),
+                sticky_write_hook: std::sync::Mutex::new(None),
             }
         });
         let store = shared_block_store(PrincipalId::system());
