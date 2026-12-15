@@ -405,6 +405,26 @@ impl KjDispatcher {
                     cap_label(&cap),
                 ));
             }
+            // On a converted context the revocation is stored, so one for an
+            // entry the effective binding does not allow, and no activation
+            // admits, would be stored for nothing.
+            let (is_converted, activated) = {
+                let db = self.kernel_db().lock();
+                match db.context_is_converted(ctx_id).and_then(|c| {
+                    let activated = c && db.binding_activations(ctx_id)?.contains(&cap);
+                    Ok((c, activated))
+                }) {
+                    Ok(v) => v,
+                    Err(e) => return KjResult::Err(format!("kj binding: could not read the context's authority state: {e}")),
+                }
+            };
+            if is_converted && !activated && !binding.allows(&cap) {
+                return KjResult::Err(format!(
+                    "kj binding revoke: nothing revoked — context {} does not hold '{}'",
+                    ctx_id.short(),
+                    cap_label(&cap),
+                ));
+            }
             binding.revoke_cap(&cap);
             // A converted context keeps what was taken from it across refresh,
             // rebind, fork and rotation. Recorded first: a failed write

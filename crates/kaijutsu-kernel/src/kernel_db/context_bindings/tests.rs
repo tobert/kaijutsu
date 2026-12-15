@@ -484,10 +484,20 @@ mod authority {
     /// that cannot map to a file being read as an error.
     #[test]
     fn a_character_name_cannot_leave_the_rc_root() {
-        let svc = AuthorityService::with_root("/work/rc");
+        let outer = tempfile::tempdir().unwrap();
+        let rc = outer.path().join("rc");
+        // A file at every place a path-joining loader would reach for these names.
+        let ok = "version = 1\n[native]\ngrants = [\"drift\"]\n";
+        for dir in ["rc", "rc/..", "x", "rc/a", "rc/a/b", "rc/b"] {
+            let dir = outer.path().join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("authority.toml"), ok).unwrap();
+        }
+        let svc = AuthorityService::with_root(&rc);
         for bad in ["", ".", "..", "../x", "a/../b", "a//b", "/a", "a/", "a\\b"] {
             assert!(svc.load(bad).unwrap().is_none(), "{bad:?} maps to no file");
         }
+        assert!(svc.load("a").unwrap().is_some(), "the planted file is loadable under its real name");
         assert!(svc.load("absent-character").unwrap().is_none());
         assert!(svc.load("audio/absent").unwrap().is_none());
     }
@@ -542,6 +552,12 @@ mod authority {
     #[test]
     fn an_unmappable_name_never_latches() {
         let mut rig = Rig::named("..".into());
+        // Plant the file where a traversal from the rc root would find it.
+        let outer = tempfile::tempdir().unwrap();
+        let rc = outer.path().join("rc");
+        std::fs::create_dir(&rc).unwrap();
+        std::fs::write(outer.path().join("authority.toml"), FILE).unwrap();
+        rig.db.set_authority(Arc::new(AuthorityService::with_root(&rc)));
         let ctx = rig.context(false);
         let b = rig.effective(ctx);
         assert!(b.ceiling.is_none() && b.allows(&Capability::Drive));

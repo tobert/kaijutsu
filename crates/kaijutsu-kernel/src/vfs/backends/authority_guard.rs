@@ -25,6 +25,12 @@ use crate::vfs::types::{DirEntry, FileAttr, MountKind, SetAttr, StatFs};
 /// the rc host root.
 const AUTHORITY_FILE: &str = "authority.toml";
 
+/// Any ASCII-case spelling counts: a case-insensitive host opens
+/// `Authority.toml` as the file itself.
+fn is_authority_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| n.eq_ignore_ascii_case(AUTHORITY_FILE))
+}
+
 /// Symlink hops chased while resolving a dangling link before failing closed.
 const MAX_LINK_HOPS: usize = 40;
 
@@ -122,7 +128,7 @@ impl Judge {
         // Character names may contain `/`, so any depth below the rc root counts.
         rel.components().count() >= 2
             && rel.components().all(|c| matches!(c, Component::Normal(_)))
-            && rel.file_name().is_some_and(|n| n == AUTHORITY_FILE)
+            && rel.file_name().is_some_and(is_authority_name)
     }
 
     /// A directory below the rc root, where `authority.toml` is hidden.
@@ -164,7 +170,7 @@ impl Judge {
                 if Self::contains_authority(&entry.path(), links, depth + 1) {
                     return true;
                 }
-            } else if entry.file_name() == AUTHORITY_FILE || (links && Self::is_risky_link(&entry.path())) {
+            } else if is_authority_name(&entry.file_name()) || (links && Self::is_risky_link(&entry.path())) {
                 return true;
             }
         }
@@ -294,7 +300,7 @@ impl VfsOps for AuthorityGuard {
             .await?;
         let mut entries = self.inner.readdir(path).await?;
         if hide {
-            entries.retain(|e| e.name != AUTHORITY_FILE);
+            entries.retain(|e| !e.name.eq_ignore_ascii_case(AUTHORITY_FILE));
         }
         Ok(entries)
     }
@@ -745,10 +751,52 @@ mod tests {
         assert_refused(t.unlink(&f).await, "unlink");
         assert_refused(t.create(&f, 0o644).await, "create");
         // the backend may refuse the listing itself; if it answers, the file is hidden
-        if let Ok(entries) = t.readdir(&p("ghost")).await {
-            assert!(!entries.iter().any(|e| e.name == AUTHORITY_FILE), "listing shows the file");
+        // The backend refuses to list through the escaping link; any other
+        // outcome must at least hide the file.
+        match t.readdir(&p("ghost")).await {
+            Ok(entries) => assert!(!entries.iter().any(|e| e.name == AUTHORITY_FILE), "listing shows the file"),
+            Err(e) => assert!(matches!(e, VfsError::PathEscapesRoot(_)), "listing failed for the wrong reason: {e:?}"),
         }
         assert_eq!(std::fs::read_to_string(out.path().join(AUTHORITY_FILE)).unwrap(), "planted = true\n");
+    }
+
+    /// The names a case-insensitive host folds onto `authority.toml`.
+    const VARIANTS: [&str; 3] = ["Authority.toml", "AUTHORITY.TOML", "authority.TOML"];
+
+    #[tokio::test]
+    async fn a_case_variant_of_the_authority_file_is_protected_too() {
+        let (t, d) = rc().await;
+        for v in VARIANTS {
+            let f = p(&format!("claude/{v}"));
+            assert_refused(t.create(&f, 0o644).await, &format!("create {v}"));
+            assert_refused(t.write_all(&f, b"x").await, &format!("write_all {v}"));
+            assert_refused(t.rename(&p("claude/rc.toml"), &f).await, &format!("rename onto {v}"));
+            assert_refused(t.unlink(&f).await, &format!("unlink {v}"));
+            assert!(!d.path().join("claude").join(v).exists(), "{v} was created on the host");
+        }
+        assert_eq!(std::fs::read_to_string(d.path().join("claude/rc.toml")).unwrap(), "ok\n");
+    }
+
+    #[tokio::test]
+    async fn listing_hides_case_variants() {
+        let (t, d) = rc().await;
+        for (i, v) in VARIANTS.iter().enumerate() {
+            std::fs::write(d.path().join("kohai").join(v), format!("v{i}\n")).unwrap();
+        }
+        let names: Vec<_> = t.readdir(&p("kohai")).await.unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(names, ["create", "rc.toml"]);
+    }
+
+    #[tokio::test]
+    async fn a_directory_carrying_a_case_variant_cannot_be_renamed_into_the_rc_tree() {
+        let d = host_tree();
+        let t = MountTable::new();
+        t.mount("/w", AuthorityGuard::new(LocalBackend::new(d.path()).workspace(), rc_of(&d))).await;
+        let evil = d.path().join("stash/evil");
+        std::fs::create_dir_all(&evil).unwrap();
+        std::fs::write(evil.join("Authority.toml"), "planted\n").unwrap();
+        assert_denied(t.rename(Path::new("/w/stash/evil"), Path::new("/w/cfg/rc/newchar")).await, "case variant");
+        assert!(!rc_of(&d).join("newchar").exists());
     }
 
     #[tokio::test]

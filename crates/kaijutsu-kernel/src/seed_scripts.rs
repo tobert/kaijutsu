@@ -914,7 +914,7 @@ fn authority_status(root: &std::path::Path, rel: &str) -> std::io::Result<String
 pub fn is_authority_path(rel: &str) -> bool {
     let segments: Vec<&str> = rel.split('/').collect();
     match segments.split_last() {
-        Some((&"authority.toml", dirs)) => !dirs.is_empty() && dirs.iter().all(|d| !d.is_empty()),
+        Some((last, dirs)) if last.eq_ignore_ascii_case("authority.toml") => !dirs.is_empty() && dirs.iter().all(|d| !d.is_empty()),
         _ => false,
     }
 }
@@ -2157,6 +2157,9 @@ mod tests {
     #[test]
     fn a_slashed_character_authority_file_is_protected_in_the_diff() {
         for rel in ["kohai/authority.toml", "audio/host/authority.toml", "a/b/c/authority.toml"] {
+            assert!(is_authority_path(rel), "{rel}");
+        }
+        for rel in ["kohai/Authority.toml", "a/b/AUTHORITY.TOML"] {
             assert!(is_authority_path(rel), "{rel}");
         }
         for rel in ["authority.toml", "kohai/create/S10-x.kai", "kohai/authority.toml/x", "/authority.toml", "a//authority.toml"] {

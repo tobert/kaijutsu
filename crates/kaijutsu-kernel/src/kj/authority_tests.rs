@@ -597,6 +597,29 @@ async fn an_inert_revoke_is_refused_and_not_recorded_body() {
     assert!(rig.d.kernel_db().lock().binding_revocations(ctx).unwrap().is_empty());
 }
 
+/// Falsified by storing a revocation for an entry the context never held:
+/// `cc` is not in the native grants and `exec` is optional and not activated.
+#[test]
+fn revoking_an_entry_the_context_never_held_is_refused_and_not_recorded() {
+    crate::on_rc_thread(revoking_an_entry_the_context_never_held_is_refused_and_not_recorded_body);
+}
+
+async fn revoking_an_entry_the_context_never_held_is_refused_and_not_recorded_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let root = live_root(&rig.d, ctx);
+    for cap in ["cc", "exec"] {
+        let r = rig.run(&["binding", "revoke", cap, &ctx.to_hex()], &root).await;
+        assert!(matches!(r, KjResult::Err(_)), "{cap}: {r:?}");
+        assert!(r.message().contains("nothing revoked") && r.message().contains("does not hold"), "{cap}: {}", r.message());
+    }
+    assert!(rig.d.kernel_db().lock().binding_revocations(ctx).unwrap().is_empty());
+    // a held entry still revokes, and is stored
+    let r = rig.run(&["binding", "revoke", "fork", &ctx.to_hex()], &root).await;
+    assert!(r.is_ok(), "{}", r.message());
+    assert_eq!(rig.d.kernel_db().lock().binding_revocations(ctx).unwrap(), vec![Capability::Fork]);
+}
+
 /// Falsified by a denial that sends a converted context to a binding-admin
 /// context, or one that omits the character's file and placement.
 #[test]
@@ -758,11 +781,14 @@ async fn a_refused_allow_leaves_the_revocation_and_activations_alone_body() {
     let ctx = rig.create("c1").await;
     let root = live_root(&rig.d, ctx);
     assert!(rig.run(&["binding", "revoke", "fork", &ctx.to_hex()], &root).await.is_ok());
+    // exec is optional: it can only be revoked once it has been activated
+    assert!(rig.run(&["binding", "allow", "exec", &ctx.to_hex()], &root).await.is_ok());
     assert!(rig.run(&["binding", "revoke", "exec", &ctx.to_hex()], &root).await.is_ok());
     rig.d.kernel_db().lock().fail_context_binding_writes_for_test().unwrap();
     for cap in ["fork", "exec"] {
         let r = rig.run(&["binding", "allow", cap, &ctx.to_hex()], &root).await;
         assert!(matches!(r, KjResult::Err(_)), "{cap}: {r:?}");
+        assert!(r.message().contains("simulated write failure"), "{cap}: refused for the wrong reason: {}", r.message());
     }
     let db = rig.d.kernel_db().lock();
     assert_eq!(db.binding_revocations(ctx).unwrap(), vec![Capability::Exec, Capability::Fork], "revocations survive a refused write");

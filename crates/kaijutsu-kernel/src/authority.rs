@@ -158,6 +158,22 @@ fn read_beneath(root: &Path, character: &str) -> Result<Option<Vec<u8>>, String>
             Err(e) => return denied(segment, e).map_or(Ok(None), Err),
         };
     }
+    // A host that folds case would open `Authority.toml` for the exact name
+    // below, so any other spelling makes the directory unusable.
+    let mut exact = 0;
+    for entry in rustix::fs::Dir::read_from(&dir).map_err(|e| format!("listing the directory: {}", std::io::Error::from(e)))? {
+        let entry = entry.map_err(|e| format!("listing the directory: {}", std::io::Error::from(e)))?;
+        let name = entry.file_name().to_bytes();
+        if name.eq_ignore_ascii_case(AUTHORITY_FILE.as_bytes()) {
+            if name != AUTHORITY_FILE.as_bytes() {
+                return Err(format!("the directory holds a case variant of {AUTHORITY_FILE}"));
+            }
+            exact += 1;
+        }
+    }
+    if exact > 1 {
+        return Err(format!("the directory holds more than one {AUTHORITY_FILE}"));
+    }
     let fd = match openat(&dir, AUTHORITY_FILE, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
         Ok(fd) => fd,
         Err(e) => return denied(AUTHORITY_FILE, e).map_or(Ok(None), Err),
@@ -225,12 +241,14 @@ impl AuthorityService {
         let mut path = root.to_path_buf();
         path.extend(character.split('/'));
         path.push(AUTHORITY_FILE);
+        // Callers see the rc-relative name; the host path stays in the log.
+        let shown = format!("rc/{character}/{AUTHORITY_FILE}");
         let bytes = match read_beneath(root, character) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return Ok(None),
             Err(e) => {
                 tracing::error!(path = %path.display(), error = %e, "authority file path refused");
-                return Err(format!("{}: {e}", path.display()));
+                return Err(format!("{shown}: {e}"));
             }
         };
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -239,10 +257,13 @@ impl AuthorityService {
         {
             return Ok(Some(file.clone()));
         }
-        let text = std::str::from_utf8(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = std::str::from_utf8(&bytes).map_err(|e| {
+            tracing::warn!(path = %path.display(), error = %e, "authority file is not UTF-8");
+            format!("{shown}: {e}")
+        })?;
         let file = Arc::new(parse(text).map_err(|e| {
             tracing::warn!(path = %path.display(), detail = %e.detail, "authority file does not parse");
-            format!("{}: {e}", path.display())
+            format!("{shown}: {e}")
         })?);
         cache.insert(path, (bytes, file.clone()));
         Ok(Some(file))
@@ -492,6 +513,52 @@ grants = ["*", "cc"]
         assert!(svc.load("dirchar").is_err());
     }
 
+    /// On a case-insensitive host `Authority.toml` opens as `authority.toml`,
+    /// so any other spelling next to (or instead of) the real name is unusable.
+    #[test]
+    fn load_fails_closed_on_a_case_variant_of_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        let svc = AuthorityService::with_root(root.path());
+        for (name, variant) in [("only", "Authority.toml"), ("upper", "AUTHORITY.TOML")] {
+            std::fs::create_dir(root.path().join(name)).unwrap();
+            std::fs::write(root.path().join(name).join(variant), OK_FILE).unwrap();
+            assert!(svc.load(name).is_err(), "{variant} alone must not load or read as absent");
+        }
+        std::fs::create_dir(root.path().join("both")).unwrap();
+        std::fs::write(root.path().join("both").join(AUTHORITY_FILE), OK_FILE).unwrap();
+        assert!(svc.load("both").unwrap().is_some(), "the exact name alone loads");
+        std::fs::write(root.path().join("both").join("Authority.toml"), OK_FILE).unwrap();
+        assert!(svc.load("both").is_err(), "an exact file plus a variant is refused");
+    }
+
+    /// The text reaches `kj` callers; the host path stays in the log.
+    #[test]
+    fn load_errors_do_not_name_the_host_path() {
+        let root = tempfile::tempdir().unwrap();
+        let needle = root.path().to_string_lossy().into_owned();
+        let out = planted();
+        std::fs::create_dir(root.path().join("bad")).unwrap();
+        std::fs::write(root.path().join("bad").join(AUTHORITY_FILE), "version = 9\n").unwrap();
+        std::fs::create_dir(root.path().join("binary")).unwrap();
+        std::fs::write(root.path().join("binary").join(AUTHORITY_FILE), [0xff, 0xfe]).unwrap();
+        std::os::unix::fs::symlink(out.path(), root.path().join("link")).unwrap();
+        std::fs::create_dir(root.path().join("dirchar")).unwrap();
+        std::fs::create_dir(root.path().join("dirchar").join(AUTHORITY_FILE)).unwrap();
+        let svc = AuthorityService::with_root(root.path());
+        for name in ["bad", "binary", "link", "dirchar"] {
+            let err = svc.load(name).unwrap_err();
+            assert!(!err.contains(&needle), "{name}: {err}");
+            assert!(err.contains(&format!("rc/{name}/{AUTHORITY_FILE}")), "{name}: names the file: {err}");
+        }
+    }
+
+    #[test]
+    fn the_unsupported_version_message_omits_the_number() {
+        let err = parse("version = 2\n").unwrap_err();
+        assert_eq!(err.to_string(), "authority file: version is not supported; expected 1");
+        assert!(err.detail.contains("version 2"));
+    }
+
     /// The refusal text reaches `kj` callers; it names place and position, never content.
     #[test]
     fn parse_errors_do_not_echo_file_contents() {
@@ -503,7 +570,7 @@ grants = ["*", "cc"]
         ] {
             let err = parse(text).unwrap_err();
             assert!(!err.to_string().contains("SENTINEL-c0ffee"), "{text:?}: {err}");
-            assert!(err.detail.contains("SENTINEL-c0ffee") || !err.detail.is_empty(), "detail kept for logs");
+            assert!(err.detail.contains("SENTINEL-c0ffee"), "detail kept for logs: {text:?}: {}", err.detail);
         }
         let err = parse("version = 1\n[native]\ngrants = [\"ok\", \"SENTINEL-c0ffee:\"]\n").unwrap_err();
         assert!(err.to_string().contains("[native]") && err.to_string().contains("entry 2"), "{err}");

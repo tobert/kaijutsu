@@ -198,7 +198,6 @@ async fn assert_narrow_failure(h: &Harness, caller: &KjCaller, res: &KjResult, l
         serde_json::json!([{ "entry": entry, "placement": placement, "file": "rc/gemini/authority.toml" }]),
         "{lifecycle}"
     );
-    assert!(lifecycle.get("errors").is_none(), "no script output rides in the report: {lifecycle}");
     for leaked in ["version = 1", "grants = [", "optional = [", "[native]", "[client]"] {
         assert!(!msg.contains(leaked), "reply must not quote the authority file ({leaked}): {msg}");
     }

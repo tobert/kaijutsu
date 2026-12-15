@@ -162,8 +162,8 @@ struct Attached {
     parent: Option<ContextId>,
     senpai: Option<ContextId>,
     cwd_refused: Option<String>,
-    /// For a client-driven context whose newest create lifecycle did not
-    /// finish ok: what happened to it. Always `None` for any other context.
+    /// For a context whose newest create lifecycle did not finish ok, of any
+    /// placement: what happened to it.
     create_lifecycle: Option<serde_json::Value>,
 }
 
@@ -273,15 +273,6 @@ pub(crate) fn authority_denial_lines(report: &serde_json::Value) -> String {
     out
 }
 
-/// [`create_lifecycle_report`] for a client-driven context; `None` for any
-/// other.
-fn client_create_lifecycle(db: &KernelDb, context: ContextId) -> Result<Option<serde_json::Value>, String> {
-    if db.context_placement(context).map_err(|e| e.to_string())? != ContextPlacement::Client {
-        return Ok(None);
-    }
-    create_lifecycle_report(db, context)
-}
-
 impl KjDispatcher {
     pub(crate) async fn dispatch_session(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         if argv.is_empty() {
@@ -349,7 +340,7 @@ impl KjDispatcher {
                     parent: ctx.forked_from,
                     senpai: db.senpai_of(row.context_id).map_err(|e| e.to_string())?,
                     cwd_refused: None,
-                    create_lifecycle: client_create_lifecycle(&db, row.context_id)?,
+                    create_lifecycle: create_lifecycle_report(&db, row.context_id)?,
                 });
             }
             let placement = if subagent.is_empty() {
@@ -428,7 +419,7 @@ impl KjDispatcher {
             parent: Some(placement.parent),
             senpai: Some(placement.senpai.unwrap_or(placement.senpai_ctx)),
             cwd_refused,
-            create_lifecycle: client_create_lifecycle(&db, context)?,
+            create_lifecycle: create_lifecycle_report(&db, context)?,
         })
     }
 
@@ -1402,6 +1393,27 @@ mod tests {
             assert!(failed.iter().any(|s| s.as_str().is_some_and(|s| s.ends_with("S30-fail.kai"))), "{reply}");
         }
         assert_eq!(count(&d), 2);
+    }
+
+    /// A kernel-placed session reports a failed create lifecycle on create and
+    /// on every reattach, as a client-placed one does.
+    ///
+    /// Falsified by reporting the lifecycle for client placement only.
+    #[tokio::test]
+    async fn a_failed_kernel_create_is_reported_on_create_and_reattach() {
+        let d = rc_dispatcher().await;
+        let (_, amy) = console(&d);
+        let (_, name) = performer_under(&d, "plain", None).await;
+        install_rc_script_file(&d, "/config/rc/plain/create/S30-fail.kai", "false\n").await;
+        for created in [true, false] {
+            let reply = attach_as(&d, &amy, &name, &[]).await;
+            assert!(reply.is_ok(), "{}", reply.message());
+            let msg = reply.message().to_string();
+            let reply = data(&reply);
+            assert_eq!(reply["created"], created, "{reply}");
+            assert!(msg.contains("create lifecycle is failed") && msg.contains("S30-fail.kai"), "{msg}");
+            assert_eq!(reply["create_lifecycle"]["outcome"], "failed", "{reply}");
+        }
     }
 
     /// A failing create script's own output never reaches the reply text or
