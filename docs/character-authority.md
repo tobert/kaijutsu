@@ -67,6 +67,15 @@ the audit trail.
   stored revocation covers (revocations are read with the ceiling; a label
   that does not parse fails the read). The broker, `kj` dispatch,
   board policy, vi, fork, and context info all read it through one function.
+- **Delivery.** What the broker sends into a context (notifications, resource
+  seeds and updates, re-read warnings) is checked against the effective binding
+  per context, not the stored rows: a revocation that keeps the rows
+  (`context-servers`, a facade, `*`, a ceiling cut not yet pruned) stops
+  delivery at once. A denied subscription is skipped, not torn down, so a
+  person's allow resumes it. A context with no binding keeps a subscription the
+  kernel already holds; a failed read of the binding delivers nothing and logs
+  at error. A subscribe refuses if the effective binding drops the instance
+  while it runs.
 - **Revoke.** Removing an entry from the file takes effect at the next check
   and, once a check observes it, removes it from every context's stored
   binding, grant basis, and activations, so adding it back reaches a context

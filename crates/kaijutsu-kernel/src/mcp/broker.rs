@@ -1491,6 +1491,32 @@ impl Broker {
         self.load_binding(context_id).await
     }
 
+    /// Whether `context` may still be sent something that came from `instance`:
+    /// the effective permission (stored, ceiling and revocations, through the
+    /// generation-checked cached read), not the stored rows alone.
+    ///
+    /// A context with no binding at all is `unbound`: delivery to it is what
+    /// the caller says (a subscription the kernel holds for an unbound
+    /// context keeps flowing; fan-out only ever reaches bound contexts). A
+    /// binding that does not allow the instance is a denial. A failed read
+    /// of the binding is neither: it is logged and refuses, since the answer
+    /// is unknown.
+    async fn may_deliver(&self, context: &ContextId, instance: &InstanceId, unbound: bool) -> bool {
+        match self.binding_with_generation(context).await {
+            Ok(Some((binding, _))) => binding.is_allowed(instance),
+            Ok(None) => unbound,
+            Err(e) => {
+                tracing::error!(
+                    context_id = %context,
+                    instance = %instance,
+                    error = ?e,
+                    "could not read the binding to authorize a delivery; not delivering",
+                );
+                false
+            }
+        }
+    }
+
     /// Capability gate for non-broker RPC facades (`shell`, `edit_input`, `submit_input`).
     pub async fn check_facade(&self, context_id: &ContextId, facade: &str) -> McpResult<()> {
         // Warm cache and surface any DB read error before falling back to `binding()`.
@@ -3087,10 +3113,23 @@ impl Broker {
     ) -> McpResult<()> {
         let key = (context, instance.clone(), uri.to_string());
         // Loads and caches the binding, so the insert check below reads a warm cache.
-        let bound_at_start = self.binding(&context).await.is_some_and(|b| b.is_allowed(instance));
+        // A failed read refuses: treating it as unbound would skip the gates below.
+        let bound_at_start = self
+            .binding_with_generation(&context)
+            .await?
+            .is_some_and(|(b, _)| b.is_allowed(instance));
 
         // Subscribe first: a refused subscribe must leave no block or parent row.
         server.subscribe(uri, ctx).await?;
+
+        // A revocation that landed during the upstream subscribe refuses before the seed
+        // block is written; the check under the `subscriptions` lock below settles the rest.
+        if bound_at_start && !self.may_deliver(&context, instance, false).await {
+            self.rollback_subscribe(server, instance, uri, context).await;
+            return Err(McpError::Protocol(format!(
+                "subscribe {uri}: the binding for context {context} no longer allows {instance}",
+            )));
+        }
 
         let has_parent = self.resource_parents.lock().await.contains_key(&key);
         let seeded = if has_parent {
@@ -3127,14 +3166,9 @@ impl Broker {
             // `clear_binding` and `set_binding` install the new binding before they sweep
             // rows, so a row that lands after the sweep's snapshot sees the revocation here.
             // Only a revocation during this subscribe refuses; an unbound target is not gated.
-            let allowed = live
-                && (!bound_at_start
-                    || self
-                        .bindings
-                        .read()
-                        .await
-                        .get(&context)
-                        .is_some_and(|b| b.binding.is_allowed(instance)));
+            // The effective binding, not the cached stored rows: a revocation that keeps
+            // the rows (`context-servers`, a facade, `*`, a ceiling cut) must refuse too.
+            let allowed = live && (!bound_at_start || self.may_deliver(&context, instance, false).await);
             if live && allowed {
                 subs.entry(context)
                     .or_default()
@@ -3443,7 +3477,9 @@ impl Broker {
             Some(d) => d,
             None => return,
         };
-        let contexts: Vec<ContextId> = {
+        // Candidates from the stored rows (a superset of the effective
+        // permission); the lock is released before each effective check.
+        let candidates: Vec<ContextId> = {
             let guard = self.bindings.read().await;
             guard
                 .iter()
@@ -3451,6 +3487,12 @@ impl Broker {
                 .map(|(id, _)| *id)
                 .collect()
         };
+        let mut contexts = Vec::with_capacity(candidates.len());
+        for ctx in candidates {
+            if self.may_deliver(&ctx, instance, false).await {
+                contexts.push(ctx);
+            }
+        }
         if contexts.is_empty() {
             return;
         }
@@ -4024,6 +4066,17 @@ async fn handle_resource_flush(broker: &Arc<Broker>, id: &InstanceId, uri: &str)
             })
             .collect()
     };
+    // Deliver only where the context's effective binding still allows the instance
+    // (stored rows outlive a revocation that keeps them). A context with no binding
+    // keeps its subscription; one that was denied is skipped and, if the person
+    // lifts the revocation, receives the next update without subscribing again.
+    let mut allowed = Vec::with_capacity(targets.len());
+    for target in targets {
+        if broker.may_deliver(&target.0, id, true).await {
+            allowed.push(target);
+        }
+    }
+    let targets = allowed;
     if targets.is_empty() {
         return;
     }

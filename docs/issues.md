@@ -8,12 +8,11 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 
 ## Character authority: what the first build leaves open (2026-12-14)
 
-- **Subscribe reads the raw cache.** `Broker::subscribe_locked`'s
-  post-subscribe revocation check reads `self.bindings` (stored only), so a
-  ceiling change mid-subscribe goes unseen (`mcp/broker.rs`, near
-  `bound_at_start`). `emit_for_bindings` uses the same cache for
-  notification fan-out. A `context-servers` revocation is such a case: it
-  keeps the stored scoped rows, so neither path sees it.
+- **A seed block can land in a subscribe's race window.** `Broker::subscribe_locked`
+  refuses a subscribe whose binding stops allowing the instance, but
+  `read_resource` writes the root block before the final check, so a
+  revocation landing during that read leaves one seed block behind
+  (`mcp/broker.rs`). Delivery after the refusal does not follow.
 - **Denial names no file.** `require_cap` sends an empty converted binding to
   `unbound_denial`, which blames the rc create lifecycle and names neither
   the character, placement, nor `authority.toml` (`kj/mod.rs`).

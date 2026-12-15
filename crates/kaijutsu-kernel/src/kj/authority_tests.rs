@@ -1857,3 +1857,369 @@ async fn optional_context_servers_counts_only_after_activation_body() {
     broker.bind(ctx, mine.clone()).await.expect("activated");
     assert!(rig.effective(ctx).await.is_allowed(&mine));
 }
+
+// ── delivery honors the effective binding ───────────────────────────────
+
+/// A server with one text resource at `file:///a`, whose notifications a test
+/// sends by hand and whose upstream subscribe and resource read can be held
+/// open, so a revocation lands mid-subscribe.
+struct Feed {
+    id: InstanceId,
+    tx: tokio::sync::broadcast::Sender<crate::mcp::ServerNotification>,
+    read_fails: std::sync::atomic::AtomicBool,
+    subscribe_gate: std::sync::Mutex<Option<Gate>>,
+    read_gate: std::sync::Mutex<Option<Gate>>,
+}
+
+/// `entered` is signalled when the server reaches the held call; the call
+/// resumes when `release` is.
+#[derive(Clone)]
+struct Gate {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl Gate {
+    fn new() -> Gate {
+        Gate { entered: Arc::new(tokio::sync::Notify::new()), release: Arc::new(tokio::sync::Notify::new()) }
+    }
+
+    async fn pass(&self) {
+        self.entered.notify_one();
+        self.release.notified().await;
+    }
+}
+
+impl Feed {
+    fn new(id: InstanceId) -> Arc<Feed> {
+        Arc::new(Feed {
+            id,
+            tx: tokio::sync::broadcast::channel(16).0,
+            read_fails: std::sync::atomic::AtomicBool::new(false),
+            subscribe_gate: std::sync::Mutex::new(None),
+            read_gate: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn log(&self, message: &str) {
+        let _ = self.tx.send(crate::mcp::ServerNotification::Log {
+            level: crate::mcp::LogLevel::Info,
+            message: message.into(),
+            tool: None,
+        });
+    }
+
+    fn updated(&self) {
+        let _ = self.tx.send(crate::mcp::ServerNotification::ResourceUpdated { uri: FEED_URI.into() });
+    }
+}
+
+const FEED_URI: &str = "file:///a";
+
+#[async_trait::async_trait]
+impl crate::mcp::McpServerLike for Feed {
+    fn instance_id(&self) -> &InstanceId {
+        &self.id
+    }
+    async fn list_tools(&self, _ctx: &crate::mcp::CallContext) -> crate::mcp::McpResult<Vec<crate::mcp::KernelTool>> {
+        Ok(Vec::new())
+    }
+    async fn call_tool(
+        &self,
+        _params: crate::mcp::KernelCallParams,
+        _ctx: &crate::mcp::CallContext,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> crate::mcp::McpResult<crate::mcp::KernelToolResult> {
+        Err(crate::mcp::McpError::Unsupported)
+    }
+    fn notifications(&self) -> tokio::sync::broadcast::Receiver<crate::mcp::ServerNotification> {
+        self.tx.subscribe()
+    }
+    async fn read_resource(
+        &self,
+        uri: &str,
+        _ctx: &crate::mcp::CallContext,
+    ) -> crate::mcp::McpResult<crate::mcp::KernelReadResource> {
+        let gate = self.read_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.pass().await;
+        }
+        if self.read_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::mcp::McpError::Protocol("feed read refused".into()));
+        }
+        Ok(crate::mcp::KernelReadResource {
+            contents: vec![crate::mcp::KernelResourceContents::Text {
+                uri: uri.into(),
+                mime_type: Some("text/plain".into()),
+                text: "body".into(),
+            }],
+        })
+    }
+    async fn subscribe(&self, _uri: &str, _ctx: &crate::mcp::CallContext) -> crate::mcp::McpResult<()> {
+        let gate = self.subscribe_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.pass().await;
+        }
+        Ok(())
+    }
+    async fn unsubscribe(&self, _uri: &str, _ctx: &crate::mcp::CallContext) -> crate::mcp::McpResult<()> {
+        Ok(())
+    }
+}
+
+/// What a context has been sent: Log notification blocks, resource update
+/// blocks (children of the seeded root), and failed-re-read warnings.
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+struct Received {
+    logs: usize,
+    updates: usize,
+    reread_failures: usize,
+    seeds: usize,
+}
+
+fn received(rig: &Rig, ctx: ContextId) -> Received {
+    let mut got = Received::default();
+    for b in rig.d.block_store().block_snapshots(ctx).unwrap() {
+        if let Some(n) = &b.notification {
+            if n.detail.as_deref().is_some_and(|d| d.starts_with("re-read of")) {
+                got.reread_failures += 1;
+            } else if n.kind == kaijutsu_types::NotificationKind::Log {
+                got.logs += 1;
+            }
+        }
+        if b.resource.is_some() {
+            if b.parent_id.is_some() { got.updates += 1 } else { got.seeds += 1 }
+        }
+    }
+    got
+}
+
+/// Wait (bounded) until `ctx` has received `want` of something.
+async fn wait_for(rig: &Rig, ctx: ContextId, what: &str, want: impl Fn(Received) -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !want(received(rig, ctx)) {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}: {:?}", received(rig, ctx));
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// Time for a wrongly delivered event to land after the coalescing window.
+async fn settle() {
+    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+}
+
+/// A context holding its own scoped `Feed`, subscribed and seeded.
+struct Held {
+    ctx: ContextId,
+    id: InstanceId,
+    feed: Arc<Feed>,
+}
+
+async fn hold_scoped_feed(rig: &Rig, label: &str) -> Held {
+    let ctx = rig.create(label).await;
+    let id = scoped_id(ctx, "feed");
+    let feed = Feed::new(id.clone());
+    hold(rig, ctx, feed.clone()).await;
+    Held { ctx, id, feed }
+}
+
+/// Register `feed`, bind `ctx` to it, and subscribe `ctx` to its resource.
+async fn hold(rig: &Rig, ctx: ContextId, feed: Arc<Feed>) {
+    let broker = rig.d.kernel().broker().clone();
+    broker.set_documents(rig.d.block_store().clone()).await;
+    broker.register_silently(feed.clone(), crate::mcp::InstancePolicy::default()).await.unwrap();
+    broker.bind(ctx, feed.id.clone()).await.unwrap();
+    subscribe(rig, ctx, &feed.id).await.unwrap();
+}
+
+async fn subscribe(rig: &Rig, ctx: ContextId, id: &InstanceId) -> crate::mcp::McpResult<()> {
+    let mut call = crate::mcp::CallContext::test();
+    call.inv.context_id = Some(ctx);
+    let broker = rig.d.kernel().broker().clone();
+    tokio::time::timeout(std::time::Duration::from_secs(8), async move { broker.subscribe(id, FEED_URI, &call).await })
+        .await
+        .expect("subscribe finishes")
+}
+
+/// Falsified by delivery that reads the stored rows: `context-servers` stays
+/// in the rows of a context that holds its own scoped server, so notifications
+/// and resource updates (and the warning for a failed re-read) kept flowing
+/// into it after the revocation, while a sibling's server must be unaffected.
+#[test]
+fn a_scoped_revocation_stops_notifications_and_resource_updates_for_that_context_only() {
+    crate::on_rc_thread(a_scoped_revocation_stops_notifications_and_resource_updates_for_that_context_only_body);
+}
+
+async fn a_scoped_revocation_stops_notifications_and_resource_updates_for_that_context_only_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let mine = hold_scoped_feed(&rig, "c1").await;
+    let theirs = hold_scoped_feed(&rig, "c2").await;
+    assert_eq!(received(&rig, mine.ctx).seeds, 1, "the subscribe seeded a root block");
+
+    // Before the revocation both are served.
+    for h in [&mine, &theirs] {
+        h.feed.log("before");
+        h.feed.updated();
+    }
+    for h in [&mine, &theirs] {
+        wait_for(&rig, h.ctx, "the first notification and update", |r| r.logs == 1 && r.updates == 1).await;
+    }
+
+    let r = rig.run(&["binding", "revoke", "context-servers"], &privileged(mine.ctx)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    assert!(!rig.effective(mine.ctx).await.is_allowed(&mine.id), "revoked");
+    assert!(rig.stored(mine.ctx).allowed_instances.contains(&mine.id), "the stored row remains");
+    let frozen = received(&rig, mine.ctx);
+
+    // A notification, a successful update, then a failed re-read.
+    for h in [&mine, &theirs] {
+        h.feed.log("after");
+        h.feed.updated();
+    }
+    wait_for(&rig, theirs.ctx, "the sibling's notification and update", |r| r.logs == 2 && r.updates == 2).await;
+    for h in [&mine, &theirs] {
+        h.feed.read_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        h.feed.updated();
+    }
+    wait_for(&rig, theirs.ctx, "the sibling's re-read warning", |r| r.reread_failures == 1).await;
+    settle().await;
+    assert_eq!(received(&rig, mine.ctx), frozen, "nothing reached the revoked context");
+    assert_eq!(received(&rig, theirs.ctx).logs, 2, "the sibling kept its notifications");
+}
+
+/// Falsified by an existing subscription that outlives the effective
+/// permission: a facade revocation keeps the stored `builtin.shell` row (the
+/// facade projects it), so the stream kept delivering.
+#[test]
+fn a_facade_revocation_stops_an_existing_subscription() {
+    crate::on_rc_thread(a_facade_revocation_stops_an_existing_subscription_body);
+}
+
+async fn a_facade_revocation_stops_an_existing_subscription_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let ctx = rig.create("c1").await;
+    let feed = Feed::new(InstanceId::new("builtin.shell"));
+    let broker = rig.d.kernel().broker().clone();
+    broker.set_documents(rig.d.block_store().clone()).await;
+    broker.register_silently(feed.clone(), crate::mcp::InstancePolicy::default()).await.unwrap();
+    assert!(rig.effective(ctx).await.is_allowed(&feed.id), "the shell facade projects the instance");
+    subscribe(&rig, ctx, &feed.id).await.unwrap();
+
+    feed.log("before");
+    feed.updated();
+    wait_for(&rig, ctx, "delivery while allowed", |r| r.logs == 1 && r.updates == 1).await;
+
+    let r = rig.run(&["binding", "revoke", "facade:shell"], &privileged(ctx)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    assert!(!rig.effective(ctx).await.is_allowed(&feed.id), "revoked");
+    let frozen = received(&rig, ctx);
+    feed.log("after");
+    feed.updated();
+    settle().await;
+    assert_eq!(received(&rig, ctx), frozen, "an already-active stream stops with the permission");
+}
+
+/// Falsified by the post-subscribe check reading the cached stored rows: a
+/// `context-servers` revocation that lands while the upstream subscribe is
+/// held keeps the row, so the subscribe succeeded and a seed block was written.
+#[test]
+fn a_revocation_during_the_upstream_subscribe_refuses_it() {
+    crate::on_rc_thread(a_revocation_during_the_upstream_subscribe_refuses_it_body);
+}
+
+async fn a_revocation_during_the_upstream_subscribe_refuses_it_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let ctx = rig.create("c1").await;
+    let id = scoped_id(ctx, "feed");
+    let feed = Feed::new(id.clone());
+    let broker = rig.d.kernel().broker().clone();
+    broker.set_documents(rig.d.block_store().clone()).await;
+    broker.register_silently(feed.clone(), crate::mcp::InstancePolicy::default()).await.unwrap();
+    broker.bind(ctx, id.clone()).await.unwrap();
+
+    let gate = Gate::new();
+    *feed.subscribe_gate.lock().unwrap() = Some(gate.clone());
+    let pending = {
+        let broker = broker.clone();
+        let id = id.clone();
+        let mut call = crate::mcp::CallContext::test();
+        call.inv.context_id = Some(ctx);
+        tokio::spawn(async move { broker.subscribe(&id, FEED_URI, &call).await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(8), gate.entered.notified()).await.expect("subscribe reached the server");
+    let r = rig.run(&["binding", "revoke", "context-servers"], &privileged(ctx)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    gate.release.notify_one();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(8), pending).await.expect("finishes").unwrap();
+    assert!(result.is_err(), "a revocation during the subscribe refuses it, got {result:?}");
+    assert_eq!(received(&rig, ctx).seeds, 0, "and no seed block was written");
+    feed.updated();
+    settle().await;
+    assert_eq!(received(&rig, ctx), Received::default(), "no row was kept");
+}
+
+/// Falsified by the check under the `subscriptions` lock reading the cached
+/// stored rows: a revocation that lands while the seed read is held keeps the
+/// row, so the subscribe succeeded and updates flowed.
+#[test]
+fn a_revocation_during_the_seed_read_refuses_the_subscribe() {
+    crate::on_rc_thread(a_revocation_during_the_seed_read_refuses_the_subscribe_body);
+}
+
+async fn a_revocation_during_the_seed_read_refuses_the_subscribe_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let ctx = rig.create("c1").await;
+    let id = scoped_id(ctx, "feed");
+    let feed = Feed::new(id.clone());
+    let broker = rig.d.kernel().broker().clone();
+    broker.set_documents(rig.d.block_store().clone()).await;
+    broker.register_silently(feed.clone(), crate::mcp::InstancePolicy::default()).await.unwrap();
+    broker.bind(ctx, id.clone()).await.unwrap();
+
+    let gate = Gate::new();
+    *feed.read_gate.lock().unwrap() = Some(gate.clone());
+    let pending = {
+        let broker = broker.clone();
+        let id = id.clone();
+        let mut call = crate::mcp::CallContext::test();
+        call.inv.context_id = Some(ctx);
+        tokio::spawn(async move { broker.subscribe(&id, FEED_URI, &call).await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(8), gate.entered.notified()).await.expect("the seed read started");
+    let r = rig.run(&["binding", "revoke", "context-servers"], &privileged(ctx)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    gate.release.notify_one();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(8), pending).await.expect("finishes").unwrap();
+    assert!(result.is_err(), "a revocation during the seed refuses the subscribe, got {result:?}");
+    let before = received(&rig, ctx);
+    feed.updated();
+    settle().await;
+    assert_eq!(received(&rig, ctx), before, "no row was kept, so no update follows");
+}
+
+/// Falsified by a lift that leaves delivery cut: a person's allow restores the
+/// permission, and the existing subscription and the notifications resume
+/// without subscribing again.
+#[test]
+fn a_persons_allow_resumes_delivery() {
+    crate::on_rc_thread(a_persons_allow_resumes_delivery_body);
+}
+
+async fn a_persons_allow_resumes_delivery_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let mine = hold_scoped_feed(&rig, "c1").await;
+    let root = live_root(&rig.d, mine.ctx);
+
+    assert!(rig.run(&["binding", "revoke", "context-servers"], &privileged(mine.ctx)).await.is_ok());
+    mine.feed.log("while revoked");
+    mine.feed.updated();
+    settle().await;
+    assert_eq!(received(&rig, mine.ctx).logs + received(&rig, mine.ctx).updates, 0, "cut while revoked");
+
+    let r = rig.run(&["binding", "allow", "context-servers", &mine.ctx.to_hex()], &root).await;
+    assert!(r.is_ok(), "{}", r.message());
+    assert!(rig.effective(mine.ctx).await.is_allowed(&mine.id), "allowed again");
+    mine.feed.log("after the lift");
+    mine.feed.updated();
+    wait_for(&rig, mine.ctx, "delivery after the lift", |r| r.logs == 1 && r.updates == 1).await;
+}
