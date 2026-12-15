@@ -1559,6 +1559,27 @@ impl KjDispatcher {
         if let Some(refused) = &cwd_refused {
             msg.push_str(&format!("\n{refused}; created without it"));
         }
+        // A failed create script is the cause of whatever the checks below
+        // find, so it is named first, with its own words.
+        let lifecycle = super::session::create_lifecycle_report(&self.kernel_db().lock(), &self.blocks, new_id);
+        match &lifecycle {
+            Ok(None) => {}
+            Ok(Some(report)) => {
+                let outcome = report["outcome"].as_str().unwrap_or("unknown");
+                let failed: Vec<&str> = report["failed_scripts"].as_array().into_iter().flatten().filter_map(|s| s.as_str()).collect();
+                msg.push_str(&format!("\nWARNING: its rc create lifecycle is {outcome}"));
+                if !failed.is_empty() {
+                    msg.push_str(&format!(" (failed: {})", failed.join(", ")));
+                }
+                if let Some(run) = report["run_id"].as_str() {
+                    msg.push_str(&format!("; read it with `kj ledger runs '{run}'`"));
+                }
+                for error in report["errors"].as_array().into_iter().flatten().filter_map(|e| e.as_str()) {
+                    msg.push_str(&format!("\n  {error}"));
+                }
+            }
+            Err(e) => msg.push_str(&format!("\nWARNING: could not read back its rc create lifecycle: {e}")),
+        }
         // Report whether the retained context received a usable loadout.
         match self.has_usable_loadout(new_id) {
             Ok(true) => {}
@@ -1590,6 +1611,7 @@ impl KjDispatcher {
             "context_id": new_id.to_hex(),
             "no_model": no_model,
             "cwd_refused": cwd_refused,
+            "create_lifecycle": lifecycle.ok().flatten(),
         }))
     }
 

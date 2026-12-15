@@ -2,34 +2,34 @@
 # host authority file (`<config-root>/rc/gemini/authority.toml`,
 # docs/character-authority.md). Neither placement inherits `exec`,
 # `operator`, `house`, `admin`, `config-write`, `system`, `transport`, or `cc`.
-# Once converted via host authority.toml, the kernel enforces the per-placement
-# ceiling directly; `kj binding profile` still fails closed on a placement
-# mismatch, while `|| true` on individual allows keeps context creation green
-# if the host authority file narrows below this fallback list.
+# Once converted via host authority.toml, the kernel writes the placement's
+# grants and enforces its ceiling. Each allow below then repeats a grant; one
+# the file does not hold fails the create, naming the entry and the file, so
+# a host file narrower than this list must be matched by a local rc edit.
 set -e
 if test "${KJ_PLACEMENT:-native}" = "session"; then
   kj binding profile 'session'
-  kj binding allow "facade:shell" || true
-  kj binding allow "builtin.file" || true
-  kj binding allow "builtin.tool_search" || true
-  kj binding allow "drift" || true
-  kj binding allow "drive" || true
-  kj binding allow "editor" || true
+  kj binding allow "facade:shell"
+  kj binding allow "builtin.file"
+  kj binding allow "builtin.tool_search"
+  kj binding allow "drift"
+  kj binding allow "drive"
+  kj binding allow "editor"
   exit 0
 fi
 
 kj binding profile 'native'
 # Native (kernel-placed) loadout: VFS file tools, tasks, turn closure,
 # drift/drive/fork coordination, and writable kaish shell without host exec.
-kj binding allow "facade:shell" || true
-kj binding allow "builtin.file" || true
-kj binding allow "builtin.tasks" || true
-kj binding allow "builtin.tool_search" || true
-kj binding allow "builtin.turn" || true
-kj binding allow "drift" || true
-kj binding allow "drive" || true
-kj binding allow "fork" || true
-kj binding allow "editor" || true
+kj binding allow "facade:shell"
+kj binding allow "builtin.file"
+kj binding allow "builtin.tasks"
+kj binding allow "builtin.tool_search"
+kj binding allow "builtin.turn"
+kj binding allow "drift"
+kj binding allow "drive"
+kj binding allow "fork"
+kj binding allow "editor"
 
 # Loaded tools for native model requests (docs/tools.md).
 kj tool load 'builtin.shell:shell' 'builtin.tool_search:tool_search' 'builtin.turn:done'

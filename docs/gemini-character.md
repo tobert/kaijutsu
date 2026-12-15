@@ -93,9 +93,11 @@ Minimal per-placement grants, with no inherited administration (`operator`,
 `house`, `admin`, `config-write`, `system`, `transport`, `cc`, `*`, and
 `facade:*` are all omitted). Once this file exists on the host, the kernel
 writes the placement's `grants` at context creation and enforces the ceiling on
-every check; `S10-binding.kai` enforces `kj binding profile` under `set -e` and
-tolerates narrower host ceilings on individual `kj binding allow` lines so
-tightening `authority.toml` never aborts context creation:
+every check. `S10-binding.kai` runs under `set -e`: its `kj binding profile`
+fails closed on a placement mismatch, and each `kj binding allow` repeats a
+grant. A file narrower than the shipped loadout fails the create loudly,
+naming the refused entry and the file; narrow the local `rc/gemini/` scripts
+to match (`rc reseed` leaves local edits alone):
 
 ```toml
 version = 1

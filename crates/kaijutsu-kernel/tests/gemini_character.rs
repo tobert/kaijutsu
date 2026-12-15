@@ -171,6 +171,26 @@ async fn setup_root_and_gemini(h: &Harness, with_model: bool) -> (ContextId, KjC
     (root_ctx, root_caller)
 }
 
+/// A create under an authority file narrower than the rc loadout must fail
+/// loudly: the caller's reply warns that the create lifecycle failed and
+/// quotes the refusal, naming the entry and the authority file, and the
+/// ledger records the run as failed.
+async fn assert_narrow_failure(h: &Harness, caller: &KjCaller, res: &KjResult, label: &str, entry: &str) {
+    let msg = res.message().to_string();
+    if res.is_ok() {
+        let ctx = if label.is_empty() {
+            ContextId::parse(result_data(res)["context_id"].as_str().unwrap()).unwrap()
+        } else {
+            h.db.lock().resolve_context(label).unwrap()
+        };
+        let (outcome, detail) = latest_rc_outcome(h, caller, ctx, "create").await;
+        assert_eq!(outcome.as_deref(), Some("failed"), "{detail}");
+        assert!(msg.contains("rc create lifecycle is failed"), "reply must warn of the failed create: {msg}");
+    }
+    assert!(msg.contains(&format!("'{entry}'")), "reply must name '{entry}': {msg}");
+    assert!(msg.contains("authority.toml"), "reply must name the authority file: {msg}");
+}
+
 fn result_data(res: &KjResult) -> &serde_json::Value {
     match res {
         KjResult::Ok { data: Some(d), .. } => d,
@@ -501,24 +521,30 @@ fn gemini_host_authority_file_enforces_distinct_ceilings_and_optional_exec() {
                 .await;
             assert!(!wrong_native.is_ok(), "native context must refuse session profile");
 
-            // Narrowing host authority.toml below S10's fallback list still creates
-            // a healthy native context and enforces the narrower ceiling.
-            let narrower = HOST_AUTHORITY_TOML
-                .replace("  \"fork\",\n", "")
-                .replace("  \"editor\",\n", "");
-            std::fs::write(h.rc_dir.join("gemini/authority.toml"), narrower).unwrap();
+            // Narrowing host authority.toml below what S10 asks for fails the
+            // create loudly, naming the entry and the file, for both placements.
+            let narrow_native = HOST_AUTHORITY_TOML.replacen("  \"fork\",\n", "", 1);
+            std::fs::write(h.rc_dir.join("gemini/authority.toml"), narrow_native).unwrap();
             let narrow_res = h
                 .dispatcher
                 .dispatch(&argv(&["context", "create", "gemini", "--name", "gemini-narrow"]), &root_caller)
                 .await;
-            assert!(narrow_res.is_ok(), "narrow native create failed: {}", narrow_res.message());
-            let narrow_ctx = h.db.lock().resolve_context("gemini-narrow").unwrap();
-            let (outcome, detail) = latest_rc_outcome(&h, &root_caller, narrow_ctx, "create").await;
-            assert_eq!(outcome.as_deref(), Some("ok"), "{detail}");
-            let narrow_b = h.kernel.broker().binding(&narrow_ctx).await.unwrap();
-            assert!(!narrow_b.allows(&Capability::Fork), "narrow authority must drop fork");
-            assert!(!narrow_b.allows(&Capability::Editor), "narrow authority must drop editor");
-            assert!(narrow_b.allows(&Capability::Drift), "narrow authority keeps drift");
+            assert_narrow_failure(&h, &root_caller, &narrow_res, "gemini-narrow", "fork").await;
+
+            let narrow_client = HOST_AUTHORITY_TOML.replace(
+                "  \"drive\",\n  \"editor\",\n]\noptional = [\"exec\", \"senpai\"]",
+                "  \"drive\",\n]\noptional = [\"exec\", \"senpai\"]",
+            );
+            assert_ne!(narrow_client, HOST_AUTHORITY_TOML, "fixture edit must drop client editor");
+            std::fs::write(h.rc_dir.join("gemini/authority.toml"), narrow_client).unwrap();
+            let narrow_attach = h
+                .dispatcher
+                .dispatch(
+                    &argv(&["session", "attach", "--agent", "antigravity", "--session", "agy-narrow-001", "--character", "gemini"]),
+                    &root_caller,
+                )
+                .await;
+            assert_narrow_failure(&h, &root_caller, &narrow_attach, "", "editor").await;
         });
     });
 }

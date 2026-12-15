@@ -223,15 +223,16 @@ fn after_failed_create(
     }
 }
 
-/// For a client-driven context, its newest `create` rc run when that run did
-/// not finish ok: `{outcome, run_id, failed_scripts}`, where `outcome` is
-/// `failed`, `abandoned`, `unfinished`, or `missing` (no run recorded).
-/// `None` for a healthy run and for every other context.
-fn client_create_lifecycle(db: &KernelDb, context: ContextId) -> Result<Option<serde_json::Value>, String> {
+/// `context`'s newest `create` rc run when that run did not finish ok:
+/// `{outcome, run_id, failed_scripts, errors}`, where `outcome` is `failed`,
+/// `abandoned`, `unfinished`, or `missing` (no run recorded) and `errors`
+/// excerpts each failed script's output block. `None` for a healthy run.
+pub(crate) fn create_lifecycle_report(
+    db: &KernelDb,
+    blocks: &crate::block_store::SharedBlockStore,
+    context: ContextId,
+) -> Result<Option<serde_json::Value>, String> {
     use approval_ledger::types::RcOutcome;
-    if db.context_placement(context).map_err(|e| e.to_string())? != ContextPlacement::Client {
-        return Ok(None);
-    }
     let filter = approval_ledger::rc_runs::RunListFilter {
         context_id: Some(context.as_bytes().to_vec()),
         verb: Some(crate::rc::VERB_CREATE.to_string()),
@@ -240,7 +241,7 @@ fn client_create_lifecycle(db: &KernelDb, context: ContextId) -> Result<Option<s
     };
     let (runs, _) = approval_ledger::rc_runs::list_runs_filtered(db.conn_for_ledger(), &filter).map_err(|e| e.to_string())?;
     let Some(run) = runs.into_iter().next() else {
-        return Ok(Some(serde_json::json!({ "outcome": "missing", "run_id": null, "failed_scripts": [] })));
+        return Ok(Some(serde_json::json!({ "outcome": "missing", "run_id": null, "failed_scripts": [], "errors": [] })));
     };
     let outcome = match run.outcome {
         Some(RcOutcome::Ok) => return Ok(None),
@@ -248,12 +249,57 @@ fn client_create_lifecycle(db: &KernelDb, context: ContextId) -> Result<Option<s
         None => "unfinished",
     };
     let scripts = approval_ledger::rc_runs::list_run_scripts(db.conn_for_ledger(), &run.run_id).map_err(|e| e.to_string())?;
-    let failed: Vec<String> = scripts
+    let failed: Vec<_> = scripts
         .into_iter()
         .filter(|s| !matches!(s.exit_code, Some(0) | Some(crate::rc::settlement::RC_EXIT_SKIP)))
-        .map(|s| s.path)
         .collect();
-    Ok(Some(serde_json::json!({ "outcome": outcome, "run_id": run.run_id, "failed_scripts": failed })))
+    let errors: Vec<String> = failed
+        .iter()
+        .filter_map(|s| {
+            let id = kaijutsu_types::BlockId::from_key(s.output_block_id.as_deref()?)?;
+            let text = blocks.get_block_snapshot(context, &id).ok().flatten()?.content;
+            let excerpt = rc_error_excerpt(&text)?;
+            Some(format!("{}: {excerpt}", s.path))
+        })
+        .collect();
+    let failed_scripts: Vec<String> = failed.into_iter().map(|s| s.path).collect();
+    Ok(Some(serde_json::json!({
+        "outcome": outcome, "run_id": run.run_id, "failed_scripts": failed_scripts, "errors": errors,
+    })))
+}
+
+/// A failed script's own words, bounded for a reply: the start of its stderr
+/// section when it has one, else the last lines of its output (where a
+/// failing command's error lands).
+fn rc_error_excerpt(text: &str) -> Option<String> {
+    const LINES: usize = 4;
+    const LINE_CHARS: usize = 240;
+    let nonempty = |t: &str| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    let picked: Vec<String> = match text.split_once("--- stderr ---") {
+        Some((_, stderr)) => nonempty(stderr).into_iter().take(LINES).collect(),
+        None => {
+            let all = nonempty(text);
+            all[all.len().saturating_sub(LINES)..].to_vec()
+        }
+    };
+    let lines: Vec<String> = picked
+        .into_iter()
+        .map(|l| if l.chars().count() > LINE_CHARS { format!("{}…", l.chars().take(LINE_CHARS).collect::<String>()) } else { l.to_string() })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join(" | "))
+}
+
+/// [`create_lifecycle_report`] for a client-driven context; `None` for any
+/// other.
+fn client_create_lifecycle(
+    db: &KernelDb,
+    blocks: &crate::block_store::SharedBlockStore,
+    context: ContextId,
+) -> Result<Option<serde_json::Value>, String> {
+    if db.context_placement(context).map_err(|e| e.to_string())? != ContextPlacement::Client {
+        return Ok(None);
+    }
+    create_lifecycle_report(db, blocks, context)
 }
 
 impl KjDispatcher {
@@ -323,7 +369,7 @@ impl KjDispatcher {
                     parent: ctx.forked_from,
                     senpai: db.senpai_of(row.context_id).map_err(|e| e.to_string())?,
                     cwd_refused: None,
-                    create_lifecycle: client_create_lifecycle(&db, row.context_id)?,
+                    create_lifecycle: client_create_lifecycle(&db, &self.blocks, row.context_id)?,
                 });
             }
             let placement = if subagent.is_empty() {
@@ -402,7 +448,7 @@ impl KjDispatcher {
             parent: Some(placement.parent),
             senpai: Some(placement.senpai.unwrap_or(placement.senpai_ctx)),
             cwd_refused,
-            create_lifecycle: client_create_lifecycle(&db, context)?,
+            create_lifecycle: client_create_lifecycle(&db, &self.blocks, context)?,
         })
     }
 
@@ -536,6 +582,9 @@ fn attached_result(agent: &str, session: &str, a: &Attached) -> KjResult {
         match lifecycle["run_id"].as_str() {
             Some(run) => msg.push_str(&format!("; read it with `kj ledger runs '{run}'`")),
             None => msg.push_str("; no create run was recorded"),
+        }
+        for error in lifecycle["errors"].as_array().into_iter().flatten().filter_map(|e| e.as_str()) {
+            msg.push_str(&format!("\n  {error}"));
         }
     }
     KjResult::ok_with_data(msg, a.data())
