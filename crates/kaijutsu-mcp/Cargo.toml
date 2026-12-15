@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "MCP server exposing kaijutsu CRDT kernel to Claude Code, Gemini CLI, and opencode"
+# Test targets are declared, not discovered: tests/ links into one binary (`it`, from
+# tests/it.rs). A new file in tests/ must be added there or it never runs.
+autotests = false
 
 [[bin]]
 name = "kaijutsu-mcp"
@@ -63,3 +66,7 @@ log = { workspace = true }
 # doc_task's unit tests implement DocSyncBackend for a fake backend, mirroring
 # the CasFetch test-double pattern in kaijutsu-client's sftp.rs.
 async-trait = { workspace = true }
+
+[[test]]
+name = "it"
+path = "tests/it.rs"

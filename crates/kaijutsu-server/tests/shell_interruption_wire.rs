@@ -1,6 +1,6 @@
 //! Startup interruption reaches both block readers and durable operation polls.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 use kaijutsu_client::{CallError, KeySource, SshConfig, spawn_actor};

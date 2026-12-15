@@ -1,6 +1,6 @@
 //! Offline bootstrap and the human console across SSH reconnects.
 
-mod common;
+use crate::common;
 
 use common::run_local;
 use kaijutsu_kernel::KernelDb;

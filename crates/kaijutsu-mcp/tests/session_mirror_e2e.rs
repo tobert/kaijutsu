@@ -6,7 +6,7 @@
 //! else. A session gets a context when its first event names it, a cleared
 //! session's context is archived, and a subagent is a child context.
 
-mod common;
+use crate::common;
 use common::*;
 
 use std::time::Duration;

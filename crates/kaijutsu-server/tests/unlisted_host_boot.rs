@@ -6,7 +6,7 @@
 //! covers what an unlisted path does to a walk; this covers the half only a
 //! real boot can show, that the production kernel unlists them.
 
-mod support;
+use crate::support;
 
 use kaijutsu_kernel::vfs::VfsOps;
 use kaijutsu_server::config_mounts::ConfigMounts;

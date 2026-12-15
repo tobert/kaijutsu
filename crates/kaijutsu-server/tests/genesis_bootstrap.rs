@@ -3,7 +3,7 @@
 //! to start and names `kaijutsu-server init`. A kernel with one creates that
 //! character's root context at start, once.
 
-mod support;
+use crate::support;
 
 use kaijutsu_types::PrincipalId;
 

@@ -15,7 +15,7 @@
 //! path that used to announce nothing whatsoever — the turn an app or an ACP
 //! frontend most needs to hear about.
 
-mod common;
+use crate::common;
 use common::{create_context, grant};
 
 use std::time::Duration;

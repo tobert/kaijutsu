@@ -1,7 +1,7 @@
 //! Context lifecycle RPCs keep the drift router in step with the kernel DB,
 //! even while another thread is reading the router.
 
-mod common;
+use crate::common;
 use common::*;
 
 /// Hold a read guard on the drift router from another thread for a short

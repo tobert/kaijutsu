@@ -3,7 +3,7 @@
 //! Exercises the full SSH + Cap'n Proto stack with a mock LLM provider.
 //! Each test starts a fresh ephemeral server + client.
 
-mod common;
+use crate::common;
 use common::*;
 
 use kaijutsu_client::KernelHandle;

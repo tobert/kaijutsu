@@ -15,7 +15,7 @@
 //! `append_text_as`, and `kj block edit replace` reaches `edit_text_as` with a
 //! mid-text splice.
 
-mod common;
+use crate::common;
 use common::{create_context};
 
 use std::time::Duration;

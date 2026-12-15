@@ -2,7 +2,7 @@
 //! agent session and its context, so a second attach finds the first
 //! context, and the binding survives a kernel restart.
 
-mod common;
+use crate::common;
 use common::*;
 
 use kaijutsu_client::KernelHandle;

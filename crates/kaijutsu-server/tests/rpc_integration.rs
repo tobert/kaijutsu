@@ -4,7 +4,7 @@
 
 use std::net::SocketAddr;
 
-mod common;
+use crate::common;
 use common::*;
 
 /// The ephemeral server's `init` step binds the connecting key to a live

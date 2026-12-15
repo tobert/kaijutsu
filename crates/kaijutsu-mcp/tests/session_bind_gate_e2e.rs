@@ -2,7 +2,7 @@
 //! from a root console: does the first event of a session bind, or is the
 //! attach held for approval?
 
-mod common;
+use crate::common;
 use common::*;
 
 use kaijutsu_client::KeySource;

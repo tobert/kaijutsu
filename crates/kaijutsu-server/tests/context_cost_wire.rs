@@ -3,7 +3,7 @@
 //! the result to the client. A turn with no price is counted apart, never
 //! shown as free.
 
-mod common;
+use crate::common;
 use common::*;
 
 use kaijutsu_kernel::kernel_db::{NewModelPrice, TurnStart};

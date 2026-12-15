@@ -1,6 +1,6 @@
 //! Command completion is published only after result hooks settle.
 
-mod common;
+use crate::common;
 use common::*;
 use std::sync::Arc;
 use kaijutsu_kernel::mcp::{CallContext, Hook, HookAction, HookBody, HookEntry, HookId, KernelCallParams, McpResult};

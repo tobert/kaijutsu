@@ -1,6 +1,6 @@
 //! Integration tests for RPC and Shell context synchronization.
 
-mod common;
+use crate::common;
 use common::*;
 use kaijutsu_client::OutputEvent;
 

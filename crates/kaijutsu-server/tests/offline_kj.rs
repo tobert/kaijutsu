@@ -2,7 +2,7 @@
 //! `kj` verb against a stopped kernel — the real compiled binary against a
 //! temporary `$HOME`, with no server running.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};

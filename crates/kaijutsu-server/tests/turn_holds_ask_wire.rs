@@ -8,7 +8,7 @@
 //! the call inside `kj drive`, and the assigned reviewer answers with
 //! `kj ledger allow|deny` from its own authenticated connection.
 
-mod common;
+use crate::common;
 use common::create_context;
 
 use std::path::PathBuf;

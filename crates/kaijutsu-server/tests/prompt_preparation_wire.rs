@@ -1,6 +1,6 @@
 //! Interactive prompt preparation belongs to the kernel after admission.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

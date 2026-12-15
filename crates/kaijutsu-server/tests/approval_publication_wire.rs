@@ -1,6 +1,6 @@
 //! Publication retirement survives startup and the typed SSH client.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 use approval_ledger::{ask::create_ask_recorded, decide::{decide, DecideInput}, types::{NewAsk, Origin}};

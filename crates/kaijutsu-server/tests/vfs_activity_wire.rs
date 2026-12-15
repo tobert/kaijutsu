@@ -8,7 +8,7 @@
 //! activity total climb (never reset to a bare delta) as real VFS mutations
 //! land, and the server's global epoch climbs alongside it.
 
-mod common;
+use crate::common;
 
 use std::time::Duration;
 

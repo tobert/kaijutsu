@@ -4,7 +4,7 @@
 //! reviewer answers asks with `kj ledger` from its own connection.
 //! `docs/gate-policy-tuning.md` and `docs/gate-resume.md`, "The turn holds".
 
-mod common;
+use crate::common;
 use common::create_context;
 
 use std::path::{Path, PathBuf};

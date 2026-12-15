@@ -21,7 +21,7 @@
 //!    shared state, the cycle would keep `Drop` from running and this test
 //!    would catch it.
 
-mod support;
+use crate::support;
 
 use std::time::Duration;
 

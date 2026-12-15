@@ -1,6 +1,6 @@
 //! Ephemeral server fixtures deny host subprocesses unless a test opts in.
 
-mod common;
+use crate::common;
 
 use common::{
     connect_client, create_context, run_local, shell_exec_wait, start_server,

@@ -1,6 +1,6 @@
 //! Inline rc re-entry shares retained command ownership.
 
-mod common;
+use crate::common;
 
 use common::{connect_client, create_context, rc_performer, run_local, start_server_with_kernel_handle};
 use kaijutsu_kernel::vfs::VfsOps;

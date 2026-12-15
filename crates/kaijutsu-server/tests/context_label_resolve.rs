@@ -16,7 +16,7 @@
 //! really does not survive a restart, and that's the real, narrow gap
 //! `joinContext`'s heal (added alongside this fix) closes.
 
-mod common;
+use crate::common;
 use common::*;
 
 /// `resolveContextLabel` must find a context by label straight from

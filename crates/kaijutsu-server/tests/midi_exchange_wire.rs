@@ -14,7 +14,7 @@
 //! Deliberately no ALSA anywhere: the "sink" here is a task answering the
 //! seat, which is exactly the seam the app's hardware worker occupies.
 
-mod common;
+use crate::common;
 use common::{create_context};
 
 use std::sync::Arc;
