@@ -101,10 +101,11 @@ separate batch before using relative paths in that directory.
   an abandoned or failed rotation's outcome) as typed log notifications from
   the kernel with instance `kernel.rotate`. They are receipts, not
   instructions: clients show them as notifications, and the model reads them
-  as user-side notices like any typed notification. Only a payload-less
-  `(System, Notification)` block by the system principal hydrates as system or
-  developer text. The create lifecycle's stance is system text and is not
-  affected.
+  as user-side notices like any typed notification. A typed payload is what
+  keeps a `(System, Notification)` block from hydrating as system or
+  developer text (`llm/hydrate.rs`, `is_kernel_instruction` and
+  `is_turn_scoped_instruction`). The create lifecycle's stance is system text
+  and is not affected.
 - **Archive (`kj context archive '<id>' --confirm`) and promote
   (`kj context promote '<id>'`).** Contexts are never deleted. Archiving runs the
   performer's `archive` rc lifecycle, abandons pending asks for that context,

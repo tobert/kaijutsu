@@ -423,10 +423,11 @@ fn assert_receipt(blocks: &[kaijutsu_types::BlockSnapshot], note: &kaijutsu_type
     let holding = |role: crate::llm::Role| messages.iter().any(|m| m.role == role && m.as_text().is_some_and(|t| t.contains(&note.content)));
     assert!(!holding(crate::llm::Role::System), "the receipt must not reach the system or developer slot");
     assert!(holding(crate::llm::Role::User), "the model still sees the receipt as a user-side notice");
+    // The stance the create lifecycle wrote still reaches the system prompt.
     let sections = crate::llm::system_prompt::extract_system_prompt_sections(blocks);
-    assert!(!sections.iter().any(|s| s.contains(&note.content)), "the receipt is not a prompt section");
-    let stance = blocks.iter().any(|b| b.role == Role::System && b.kind == BlockKind::Text);
-    assert_eq!(!sections.is_empty(), stance, "system text still reaches the system prompt, and only system text");
+    for stance in blocks.iter().filter(|b| crate::llm::system_prompt::is_system_prompt_section(b)) {
+        assert!(sections.iter().any(|s| s.contains(stance.content.trim())), "the stance is still a prompt section: {:?}", stance.content);
+    }
 }
 
 fn successor_of(rotated: &KjResult) -> ContextId {

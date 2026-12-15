@@ -5290,6 +5290,43 @@ mod tests {
         assert!(write.is_err(), "a failed document cannot accept another mutation");
     }
 
+    /// Falsified by an unanchored notification (a rotation receipt, a
+    /// broker notice with no parent) published with no anchor: the change
+    /// feed reads that as the start of the document, while the document
+    /// appended it, so a client mirror would show it first.
+    #[tokio::test]
+    async fn an_unanchored_notification_is_published_after_the_block_before_it() {
+        let (store, bus) = store_with_flows();
+        let mut sub = bus.subscribe("block.>");
+        let ctx = ContextId::new();
+        store.create_document(ctx, DocumentKind::Conversation, None).unwrap();
+        let first = store
+            .insert_block(ctx, None, None, Role::User, BlockKind::Text, "hello", Status::Done, ContentType::Plain)
+            .unwrap();
+        while sub.try_recv().is_some() {}
+
+        let payload = kaijutsu_types::NotificationPayload {
+            instance: "kernel.rotate".into(),
+            kind: kaijutsu_types::NotificationKind::Log,
+            level: Some(kaijutsu_types::LogLevel::Info),
+            tools: Vec::new(),
+            count: None,
+            detail: None,
+        };
+        let receipt = store
+            .insert_notification_block_as(ctx, None, &payload, "Rotated from 'seat'.", Some(PrincipalId::system()))
+            .unwrap();
+        assert_eq!(store.last_block_id(ctx), Some(receipt), "the document appends it");
+        let msg = sub.try_recv().expect("the insert is published");
+        match msg.payload {
+            BlockFlow::Inserted { block, after_id, .. } => {
+                assert_eq!(block.id, receipt);
+                assert_eq!(after_id, Some(first), "published after the block it follows, not at the start");
+            }
+            other => panic!("expected an insert, got {other:?}"),
+        }
+    }
+
     /// `set_output` must publish a dedicated `OutputChanged` flow event — not
     /// piggyback the output on `StatusChanged`. A subscriber on the bus should
     /// see the structured output ride its own event, which is what the server
