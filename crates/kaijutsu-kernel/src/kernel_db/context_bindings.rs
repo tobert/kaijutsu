@@ -318,7 +318,7 @@ impl KernelDb {
             )?;
             // What was taken away, and what it covers, is no longer switched on.
             for label in self.stored_labels("context_binding_activations", context_id)? {
-                let covered = crate::kj::binding::parse_capability(&label).map(|c| revoked.covers(&c)).unwrap_or(label == capability);
+                let covered = crate::kj::binding::parse_capability(&label).map(|c| revoked.covers_in(&c, Some(context_id))).unwrap_or(label == capability);
                 if covered {
                     self.remove_binding_activation(context_id, &label)?;
                 }

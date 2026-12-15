@@ -246,12 +246,12 @@ impl McpServerLike for BuiltinBindingsServer {
                 // reporting a removal and sending tool_removed events that
                 // will never come.
                 let current = broker.binding(&context).await.unwrap_or_default();
-                if current.revoke_is_inert(&Capability::Instance(instance.clone())) {
+                if let Some(cover) = current.revoke_cover(&Capability::Instance(instance.clone())) {
                     return Ok(KernelToolResult {
                         is_error: true,
                         content: vec![ToolContent::Text(format!(
-                            "nothing unbound — this context holds '*', which allows \
-                             '{}' regardless of instance grants. Revoke '*' first, then \
+                            "nothing unbound — this context holds '{cover}', which allows \
+                             '{}' regardless of instance grants. Revoke '{cover}' first, then \
                              bind back only what it should keep.",
                             p.instance
                         ))],
@@ -652,6 +652,36 @@ mod tests {
             after.allows(&Capability::Instance(InstanceId::new("target"))),
             "precondition of the whole finding: `*` still allows it"
         );
+    }
+
+    /// The inert-unbind refusal names the entry that actually holds the
+    /// instance: a facade-only context holds `builtin.shell` through
+    /// `facade:shell`, not through `*`.
+    #[tokio::test]
+    async fn unbind_of_a_facade_projected_instance_names_the_facade() {
+        let broker = Arc::new(Broker::new());
+        let server = Arc::new(BuiltinBindingsServer::new(Arc::downgrade(&broker)));
+        broker.register_silently(server, InstancePolicy::default()).await.unwrap();
+        let ctx_id = ContextId::new();
+        let mut binding = crate::mcp::ContextToolBinding::new();
+        binding.grant(Capability::Facade("shell".into()));
+        binding.allow(InstanceId::new(BuiltinBindingsServer::INSTANCE));
+        broker.set_binding(ctx_id, binding).await.unwrap();
+        let out = broker
+            .call_tool(
+                call_params("unbind", serde_json::json!({ "instance": "builtin.shell" })),
+                &call_ctx_for(ctx_id),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(out.is_error);
+        let text = match out.content.first() {
+            Some(ToolContent::Text(t)) => t.clone(),
+            other => panic!("expected a text refusal, got {other:?}"),
+        };
+        assert!(text.contains("holds 'facade:shell'") && text.contains("Revoke 'facade:shell' first"), "{text}");
+        assert!(!text.contains("'*'"), "{text}");
     }
 
     /// `show` on a never-bound context returns empty rather than erroring.

@@ -1626,6 +1626,209 @@ async fn revoking_context_servers_is_recorded_and_survives_refresh_body() {
     assert!(err.contains("revoked"), "{err}");
 }
 
+/// A scoped server that advertises one tool `t`, for tests that watch the
+/// broker's roster notifications.
+struct ScopedTool {
+    id: InstanceId,
+}
+
+#[async_trait::async_trait]
+impl crate::mcp::McpServerLike for ScopedTool {
+    fn instance_id(&self) -> &InstanceId {
+        &self.id
+    }
+    async fn list_tools(&self, _ctx: &crate::mcp::CallContext) -> crate::mcp::McpResult<Vec<crate::mcp::KernelTool>> {
+        Ok(vec![crate::mcp::KernelTool {
+            instance: self.id.clone(),
+            name: "t".into(),
+            description: None,
+            input_schema: serde_json::json!({ "type": "object" }),
+        }])
+    }
+    async fn call_tool(
+        &self,
+        _params: crate::mcp::KernelCallParams,
+        _ctx: &crate::mcp::CallContext,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> crate::mcp::McpResult<crate::mcp::KernelToolResult> {
+        Err(crate::mcp::McpError::Unsupported)
+    }
+    fn notifications(&self) -> tokio::sync::broadcast::Receiver<crate::mcp::ServerNotification> {
+        let (_tx, rx) = tokio::sync::broadcast::channel(1);
+        rx
+    }
+}
+
+/// Falsified by an allow gate that checks the file's table without the
+/// target context: `context-servers` would never admit the context's own
+/// scoped instance, so a revoked one could never be lifted.
+#[test]
+fn a_person_lifts_a_scoped_revocation_and_the_server_binds_again() {
+    crate::on_rc_thread(a_person_lifts_a_scoped_revocation_and_the_server_binds_again_body);
+}
+
+async fn a_person_lifts_a_scoped_revocation_and_the_server_binds_again_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let ctx = rig.create("c1").await;
+    let other = rig.create("c2").await;
+    let broker = rig.d.kernel().broker().clone();
+    let (a, b) = (scoped_id(ctx, "a"), scoped_id(ctx, "b"));
+    broker.bind(ctx, a.clone()).await.unwrap();
+    broker.bind(ctx, b.clone()).await.unwrap();
+    let root = live_root(&rig.d, ctx);
+
+    let r = rig.run(&["binding", "revoke", a.as_str()], &privileged(ctx)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    assert!(!rig.effective(ctx).await.is_allowed(&a));
+    // A person's allow lifts it, and the server binds again.
+    let r = rig.run(&["binding", "allow", a.as_str(), &ctx.to_hex()], &root).await;
+    assert!(r.is_ok(), "{}", r.message());
+    assert!(rig.d.kernel_db().lock().binding_revocations(ctx).unwrap().is_empty(), "the revocation is lifted");
+    assert!(rig.effective(ctx).await.is_allowed(&a), "allowed again");
+    broker.bind(ctx, a.clone()).await.expect("binds again");
+
+    // Another context's scoped instance stays above the file.
+    let theirs = scoped_id(other, "srv");
+    let r = rig.run(&["binding", "allow", theirs.as_str(), &ctx.to_hex()], &root).await;
+    assert!(matches!(r, KjResult::Err(_)), "{r:?}");
+    assert!(r.message().contains("above"), "{}", r.message());
+
+    // A standing `context-servers` revocation blocks an allow of one instance
+    // and names the entry to allow first.
+    assert!(rig.run(&["binding", "revoke", a.as_str()], &privileged(ctx)).await.is_ok());
+    assert!(rig.run(&["binding", "revoke", "context-servers"], &privileged(ctx)).await.is_ok());
+    let r = rig.run(&["binding", "allow", a.as_str(), &ctx.to_hex()], &root).await;
+    assert!(matches!(r, KjResult::Err(_)), "{r:?}");
+    assert!(r.message().contains("allow 'context-servers' first"), "{}", r.message());
+    assert!(rig.run(&["binding", "allow", "context-servers", &ctx.to_hex()], &root).await.is_ok());
+    assert!(rig.run(&["binding", "allow", a.as_str(), &ctx.to_hex()], &root).await.is_ok());
+    assert!(rig.effective(ctx).await.is_allowed(&a));
+}
+
+/// Falsified by an `optional` context-servers that admits an allow before
+/// the entry is activated, or one that refuses after.
+#[test]
+fn an_optional_context_servers_must_be_activated_before_a_scoped_allow() {
+    crate::on_rc_thread(an_optional_context_servers_must_be_activated_before_a_scoped_allow_body);
+}
+
+async fn an_optional_context_servers_must_be_activated_before_a_scoped_allow_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let senpai = register_rooted_context(&rig.d, Some("senpai"), PrincipalId::new());
+    let row = new_row("session");
+    let ctx = row.context_id;
+    {
+        let db = rig.d.kernel_db().lock();
+        db.settle_authority(rig.performer).unwrap();
+        db.in_transaction(|db| {
+            insert_new_context_rows(db, &row, CharacterPlacement::Session { performer: rig.performer, senpai })
+        })
+        .unwrap();
+    }
+    let root = live_root(&rig.d, ctx);
+    let mine = scoped_id(ctx, "srv");
+    let r = rig.run(&["binding", "allow", mine.as_str(), &ctx.to_hex()], &root).await;
+    assert!(matches!(r, KjResult::Err(_)), "{r:?}");
+    assert!(r.message().contains("'context-servers'"), "names the entry to allow: {}", r.message());
+    assert!(rig.run(&["binding", "allow", "context-servers", &ctx.to_hex()], &root).await.is_ok());
+    let broker = rig.d.kernel().broker().clone();
+    broker.bind(ctx, mine.clone()).await.unwrap();
+    assert!(rig.run(&["binding", "revoke", mine.as_str()], &privileged(ctx)).await.is_ok());
+    let r = rig.run(&["binding", "allow", mine.as_str(), &ctx.to_hex()], &root).await;
+    assert!(r.is_ok(), "activated, so the person's allow lifts it: {}", r.message());
+    assert!(rig.effective(ctx).await.is_allowed(&mine));
+}
+
+/// Falsified by a revocation of `context-servers` that diffs against the
+/// binding read before the revocation was recorded: the tools go dark with
+/// no ToolRemoved.
+#[test]
+fn revoking_context_servers_announces_the_tools_it_removes() {
+    crate::on_rc_thread(revoking_context_servers_announces_the_tools_it_removes_body);
+}
+
+async fn revoking_context_servers_announces_the_tools_it_removes_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let ctx = rig.create("c1").await;
+    let broker = rig.d.kernel().broker().clone();
+    broker.set_documents(rig.d.block_store().clone()).await;
+    let mine = scoped_id(ctx, "srv");
+    broker
+        .register_silently(Arc::new(ScopedTool { id: mine.clone() }), crate::mcp::InstancePolicy::default())
+        .await
+        .unwrap();
+    rig.d
+        .block_store()
+        .insert_block_as(
+            ctx, None, None, kaijutsu_types::Role::Model, kaijutsu_types::BlockKind::Text,
+            "earlier reply", kaijutsu_types::Status::Done, kaijutsu_types::ContentType::Plain, None,
+        )
+        .unwrap();
+    broker.bind(ctx, mine.clone()).await.unwrap();
+    assert!(rig.effective(ctx).await.allows_tool(&mine, "t"));
+    let notifications = || -> Vec<kaijutsu_types::NotificationKind> {
+        let filter = kaijutsu_types::BlockFilter { kinds: vec![kaijutsu_types::BlockKind::Notification], ..Default::default() };
+        rig.d
+            .block_store()
+            .query_blocks(ctx, &filter)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|b| b.notification.map(|n| n.kind))
+            .collect()
+    };
+    assert!(notifications().contains(&kaijutsu_types::NotificationKind::ToolAdded), "the bind was announced: {:?}", notifications());
+    let r = rig.run(&["binding", "revoke", "context-servers"], &privileged(ctx)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    assert!(!rig.effective(ctx).await.allows_tool(&mine, "t"));
+    assert!(
+        notifications().contains(&kaijutsu_types::NotificationKind::ToolRemoved),
+        "revoking context-servers removed the tool, so the model hears of it: {:?}",
+        notifications()
+    );
+}
+
+/// Falsified by a bind that only checks entries absent from the stored set:
+/// a revoked instance whose row is still stored reports success while every
+/// tool is denied.
+#[test]
+fn bind_refuses_a_stored_instance_a_standing_revocation_covers() {
+    crate::on_rc_thread(bind_refuses_a_stored_instance_a_standing_revocation_covers_body);
+}
+
+async fn bind_refuses_a_stored_instance_a_standing_revocation_covers_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let ctx = rig.create("c1").await;
+    let broker = rig.d.kernel().broker().clone();
+    let mine = scoped_id(ctx, "srv");
+    broker.bind(ctx, mine.clone()).await.unwrap();
+    assert!(rig.run(&["binding", "revoke", "context-servers"], &privileged(ctx)).await.is_ok());
+    assert!(rig.stored(ctx).allowed_instances.contains(&mine), "the broad revocation keeps the stored row");
+    let err = broker.bind(ctx, mine.clone()).await.expect_err("the row is stored, but revoked").to_string();
+    assert!(err.contains("revoked") && err.contains("`kj binding allow`"), "{err}");
+}
+
+/// Falsified by an activation prune that uses the unscoped `covers`: an
+/// activation of a concrete own scoped id survives a `context-servers`
+/// revocation.
+#[test]
+fn revoking_context_servers_deletes_an_activation_of_an_own_scoped_id() {
+    crate::on_rc_thread(revoking_context_servers_deletes_an_activation_of_an_own_scoped_id_body);
+}
+
+async fn revoking_context_servers_deletes_an_activation_of_an_own_scoped_id_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let ctx = rig.create("c1").await;
+    let mine = scoped_id(ctx, "srv");
+    let db = rig.d.kernel_db().lock();
+    db.add_binding_activation(ctx, mine.as_str()).unwrap();
+    assert!(db.binding_activations(ctx).unwrap().contains(&Capability::Instance(mine.clone())));
+    db.add_binding_revocation(ctx, "context-servers").unwrap();
+    assert!(
+        !db.binding_activations(ctx).unwrap().contains(&Capability::Instance(mine)),
+        "context-servers covers the context's own scoped id"
+    );
+}
+
 /// Falsified by an `optional` entry that counts before it is activated.
 #[test]
 fn optional_context_servers_counts_only_after_activation() {

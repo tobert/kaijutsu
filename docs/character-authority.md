@@ -39,7 +39,12 @@ for another, so a fork's child never uses its parent's. It raises the ceiling
 only: the declaring path still writes the explicit instance grant. It implies
 no other instance, `*` does not imply it, and revocations apply:
 `kj binding revoke context-servers` denies all of the context's own scoped
-servers, and revoking one `context.<hex>.<name>` denies only that one. Without
+servers (the tools leave the model's roster at once, though the stored rows
+stay), and revoking one `context.<hex>.<name>` denies only that one. A person's
+`kj binding allow context.<hex>.<name>` lifts a revocation of that instance
+when `context-servers` is in `grants` or activated; while `context-servers`
+itself stays revoked the allow is refused until it is allowed first, and
+another context's scoped instance is always refused. Without
 the entry a declared server is refused on a converted character, naming the
 file.
 
@@ -137,8 +142,11 @@ the audit trail.
   context-scoped server attach on a converted context therefore fails loudly
   unless the file names that server. The same write refuses an entry a stored
   revocation covers, naming the entry and the revocation: only a person's
-  `kj binding allow` lifts a revocation. The ceiling, the revocations and the
-  rows the write is compared with come from one read. A context no
+  `kj binding allow` lifts a revocation. `bind` applies the same refusal to an
+  instance whose row is already stored, so a context-scoped server a standing
+  revocation covers never reports success while every tool is denied. The
+  ceiling, the revocations and the rows the write is compared with come from
+  one read. A context no
   authority file bounds ignores revocation rows.
 - **Fork and rotation.** The child's binding is the source's effective binding
   cut to the child's placement `grants` (an activated optional entry does not

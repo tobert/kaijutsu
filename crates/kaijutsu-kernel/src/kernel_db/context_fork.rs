@@ -125,7 +125,7 @@ impl KernelDb {
                 let revoked = self.binding_revocations(source)?;
                 let mut basis = crate::mcp::ContextToolBinding::new();
                 for cap in self.binding_basis(source)? {
-                    if table.grants.allows(&cap) && !revoked.iter().any(|r| r.covers(&cap)) {
+                    if table.grants.allows(&cap) && !revoked.iter().any(|r| r.covers_in(&cap, Some(source))) {
                         basis.grant(cap);
                     }
                 }

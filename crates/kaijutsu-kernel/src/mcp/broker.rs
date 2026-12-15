@@ -28,6 +28,15 @@ use super::types::{
 };
 use crate::block_store::{DbHandle, SharedBlockStore};
 
+/// Why a write that would hold `cap` is refused while `revoked` stands.
+fn revoked_reason(cap: &Capability, revoked: &Capability) -> String {
+    format!(
+        "'{}' was revoked from this context (revocation '{}'); only a person's `kj binding allow` lifts a revocation",
+        crate::kj::binding::cap_label(cap),
+        crate::kj::binding::cap_label(revoked),
+    )
+}
+
 /// Coerce a visible tool name to Anthropic's `[a-zA-Z0-9_-]{1,128}` alphabet
 /// so `name_map` stays canonical across providers.
 fn clean_visible_tool_name(raw: &str) -> String {
@@ -1037,6 +1046,13 @@ impl Broker {
     /// Add an instance to a context's binding (idempotent).
     pub async fn bind(self: &Arc<Self>, context_id: ContextId, instance: InstanceId) -> McpResult<()> {
         let mut binding = self.binding_checked(&context_id).await?;
+        // The write check only sees entries new to the stored rows. A revoked
+        // instance whose row is still stored (a `context-servers` revocation
+        // keeps its rows) must not report success while every tool is denied.
+        let cap = Capability::Instance(instance.clone());
+        if let Some(revoked) = binding.revoked.iter().find(|r| r.covers_in(&cap, binding.effective_scope())) {
+            return Err(McpError::BindingNotPersisted { context: context_id, reason: revoked_reason(&cap, revoked) });
+        }
         binding.allow(instance);
         self.set_binding(context_id, binding).await
     }
@@ -1313,11 +1329,7 @@ impl Broker {
             if let Some(revoked) = read.checks.revoked.iter().find(|r| r.covers_in(&cap, Some(context_id))) {
                 return Err(McpError::BindingNotPersisted {
                     context: context_id,
-                    reason: format!(
-                        "'{}' was revoked from this context (revocation '{}'); only a person's `kj binding allow` lifts a revocation",
-                        crate::kj::binding::cap_label(&cap),
-                        crate::kj::binding::cap_label(revoked),
-                    ),
+                    reason: revoked_reason(&cap, revoked),
                 });
             }
         }

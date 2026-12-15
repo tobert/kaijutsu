@@ -452,6 +452,12 @@ impl KjDispatcher {
                 Ok(undo) => revocation_undo = undo,
                 Err(e) => return KjResult::Err(format!("kj binding: could not record the revocation: {e}")),
             }
+            // The write below diffs this binding against the cached one to
+            // announce removed tools, so it carries the revocation just
+            // recorded (`revoked` is a check, never stored).
+            if revocation_undo.is_some() && !binding.revoked.contains(&cap) {
+                binding.revoked.push(cap.clone());
+            }
         }
         // A person's allow lifts the revocation and records the activation
         // before the write, which the ceiling must admit. A refused write puts
@@ -561,10 +567,15 @@ impl KjDispatcher {
         if !db.context_is_converted(target).map_err(|e| format!("kj binding: {e}"))? {
             return Ok(None);
         }
-        let table = db
+        let mut table = db
             .context_authority_table(target)
             .map_err(|e| format!("kj binding: {e}"))?
             .ok_or_else(|| "kj binding: the context has no performer to take authority from".to_string())?;
+        // The file's entries are read for the target: `context-servers`
+        // admits the target's own scoped instances and no other context's.
+        table.grants = table.grants.with_scope(target);
+        table.ceiling = table.ceiling.with_scope(target);
+        let own_scoped = Capability::ContextServers.covers_in(cap, Some(target));
         let label = cap_label(cap);
         let name = db.context_name(target);
         let character = db
@@ -590,7 +601,7 @@ impl KjDispatcher {
                 Err(e) => Err(format!("{reply}; recording the refusal for the create report also failed: {e}")),
             }
         };
-        if !table.ceiling.allows(cap) {
+        if !table.ceiling.ceiling_permits(cap) {
             return deny(format!(
                 "kj binding: '{label}' is above what {character}'s authority file ({file}) allows context {name}; \
                  grants come from that file for every caller"
@@ -599,14 +610,16 @@ impl KjDispatcher {
         let revocations = db.binding_revocations(target).map_err(|e| format!("kj binding: {e}"))?;
         let revoked = revocations.contains(cap);
         // A broader revocation stands over the entries it covers.
-        let blocked_by = revocations.iter().find(|r| *r != cap && r.covers(cap)).map(cap_label);
+        let blocked_by = revocations.iter().find(|r| *r != cap && r.covers_in(cap, Some(target))).map(cap_label);
         // A grant the kernel never wrote into this context (not in its basis)
         // and the context never gave up is the file's gain: it reaches the
         // context through a refresh, not through allow. Held or not: a reset
         // context may take back what the file gave it.
         let gained = || -> Result<(), String> {
             let in_basis = db.seeded_binding_basis(target, &table).map_err(|e| format!("kj binding: {e}"))?.allows(cap);
-            if !revoked && !in_basis {
+            // A context's own scoped instance is never a grant the file
+            // names; `context-servers` raising the ceiling is the file's part.
+            if !revoked && !in_basis && !own_scoped {
                 return Err(format!(
                     "kj binding: '{label}' is a grant in {character}'s file ({file}) that context {name} does not hold; \
                      run `kj binding refresh '{name}'` to bring the file's grants in"
@@ -615,7 +628,7 @@ impl KjDispatcher {
             Ok(())
         };
         if caller.privileged {
-            if table.grants.allows(cap) {
+            if table.grants.ceiling_permits(cap) {
                 if blocked_by.is_some() {
                     return Ok(Some(ConvertedGate { revoked, blocked_by, activate: false }));
                 }
@@ -636,12 +649,16 @@ impl KjDispatcher {
                      allow '{broader}' first"
                 ));
             }
-            if !table.grants.allows(cap) {
+            // An optional `context-servers` that was switched on admits the
+            // context's own scoped instances like a grant would.
+            let activated_context_servers = own_scoped
+                && db.binding_activations(target).map_err(|e| format!("kj binding: {e}"))?.contains(&Capability::ContextServers);
+            if !table.grants.ceiling_permits(cap) && !activated_context_servers {
                 // Only an entry listed under `optional`, exactly, is switched on.
                 if table.optional.contains(cap) {
                     return Ok(Some(ConvertedGate { revoked, blocked_by, activate: true }));
                 }
-                let listed: Vec<String> = table.optional.iter().filter(|o| o.covers(cap)).map(cap_label).collect();
+                let listed: Vec<String> = table.optional.iter().filter(|o| o.covers_in(cap, Some(target))).map(cap_label).collect();
                 return Err(format!(
                     "kj binding: '{label}' is not listed under optional in {character}'s file ({file}); \
                      only a listed entry can be switched on{}",

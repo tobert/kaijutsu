@@ -20,7 +20,8 @@
 //! context; the newest spec wins and the process is restarted only when the
 //! spec changed.
 //!
-//! See `docs/acp.md`, "Client-declared MCP servers".
+//! See `docs/character-authority.md` for the `context-servers` authority that
+//! admits them on a converted character.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

@@ -115,7 +115,8 @@ pub const FACADE_PROJECTED_INSTANCES: &[(&str, &str)] = &[
 /// Instance-id prefix for MCP servers a connected client declared for one
 /// context: `context.<context id hex>.<server name>`. `*` never covers these
 /// instances; the declaring context holds an explicit instance grant while
-/// the server runs. See `docs/acp.md`, "Client-declared MCP servers".
+/// the server runs. See `docs/character-authority.md` for the `context-servers`
+/// authority that admits them.
 pub const CONTEXT_SCOPED_PREFIX: &str = "context.";
 
 /// True if `instance` is a context-scoped MCP server instance.
@@ -872,7 +873,9 @@ mod tests {
         assert!(!b.allows(&Capability::Facade("shell".into())));
         assert!(!b.allows_tool(&InstanceId::new("builtin.shell"), "run"), "a revoked facade denies the tool it projects");
         assert!(b.cut_by_ceiling().is_empty(), "a revocation is not a ceiling cut");
-        assert!(b.effective_stored().capabilities().iter().all(|c| *c != Capability::Drive));
+        let effective = b.effective_stored().capabilities();
+        assert!(effective.contains(&Capability::Instance(InstanceId::new("builtin.file"))), "the copy keeps what is not revoked: {effective:?}");
+        assert!(!effective.contains(&Capability::Drive), "and drops what is: {effective:?}");
     }
     /// Falsified by an effective copy that keeps what the ceiling cuts.
     #[test]
