@@ -98,8 +98,9 @@ fails closed on a placement mismatch, and each `kj binding allow` repeats a
 grant. A file narrower than the shipped loadout fails the rc create
 lifecycle loudly: the context is still created, with the file's grants but
 without the tools `S10` would have loaded, and the reply to `kj context
-create` or `kj session attach` warns that the lifecycle failed and quotes the
-refusal, naming the entry and the file. Narrow the local `rc/gemini/` scripts
+create` or `kj session attach` warns that the lifecycle failed and names the
+refused entry, placement, and file (also as `authority_denials` in its data),
+never a script's output. Narrow the local `rc/gemini/` scripts
 to match (`rc reseed` leaves local edits alone), then archive the context
 and create it again, or load its tools by hand with `kj tool load -c`. A missing or unusable file, or one without the
 placement's table, is different: the create is refused and no context

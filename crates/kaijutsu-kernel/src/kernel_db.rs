@@ -69,6 +69,7 @@ mod contexts;
 mod context_ring;
 mod boards;
 mod agent_sessions;
+mod authority_denials;
 mod context_placement;
 mod shadows;
 #[cfg(any(test, feature = "test-util"))]
@@ -113,6 +114,7 @@ pub use review::{ReviewFrom, GovernedAct, Authority, ReviewQuery, EffectiveRevie
 pub use contexts::ContextRow;
 pub use boards::{BoardRow, BoardTopicRow};
 pub use agent_sessions::AgentSessionRow;
+pub use authority_denials::AuthorityDenial;
 pub use context_placement::ContextPlacement;
 pub use shadows::{IndexKey, Rendition, DESCRIBE as DESCRIBE_SHADOW, JUDGE as JUDGE_SHADOW};
 pub use editor_recovery::{CorruptRecovery, RecoveryEntry, RecoveryFile, RecoveryId, RecoverySession};

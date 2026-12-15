@@ -1560,8 +1560,9 @@ impl KjDispatcher {
             msg.push_str(&format!("\n{refused}; created without it"));
         }
         // A failed create script is the cause of whatever the checks below
-        // find, so it is named first, with its own words.
-        let lifecycle = super::session::create_lifecycle_report(&self.kernel_db().lock(), &self.blocks, new_id);
+        // find, so it is named first: its path, the run, and any authority
+        // refusals, never the script's output.
+        let lifecycle = super::session::create_lifecycle_report(&self.kernel_db().lock(), new_id);
         match &lifecycle {
             Ok(None) => {}
             Ok(Some(report)) => {
@@ -1574,9 +1575,7 @@ impl KjDispatcher {
                 if let Some(run) = report["run_id"].as_str() {
                     msg.push_str(&format!("; read it with `kj ledger runs '{run}'`"));
                 }
-                for error in report["errors"].as_array().into_iter().flatten().filter_map(|e| e.as_str()) {
-                    msg.push_str(&format!("\n  {error}"));
-                }
+                msg.push_str(&super::session::authority_denial_lines(report));
             }
             Err(e) => msg.push_str(&format!("\nWARNING: could not read back its rc create lifecycle: {e}")),
         }

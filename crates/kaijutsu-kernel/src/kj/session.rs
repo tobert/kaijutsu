@@ -224,14 +224,12 @@ fn after_failed_create(
 }
 
 /// `context`'s newest `create` rc run when that run did not finish ok:
-/// `{outcome, run_id, failed_scripts, errors}`, where `outcome` is `failed`,
-/// `abandoned`, `unfinished`, or `missing` (no run recorded) and `errors`
-/// excerpts each failed script's output block. `None` for a healthy run.
-pub(crate) fn create_lifecycle_report(
-    db: &KernelDb,
-    blocks: &crate::block_store::SharedBlockStore,
-    context: ContextId,
-) -> Result<Option<serde_json::Value>, String> {
+/// `{outcome, run_id, failed_scripts, authority_denials}`, where `outcome` is
+/// `failed`, `abandoned`, `unfinished`, or `missing` (no run recorded) and
+/// `authority_denials` lists `{entry, placement, file}` for each entry the
+/// character's authority file refused the run. A script's own output never
+/// enters the report. `None` for a healthy run.
+pub(crate) fn create_lifecycle_report(db: &KernelDb, context: ContextId) -> Result<Option<serde_json::Value>, String> {
     use approval_ledger::types::RcOutcome;
     let filter = approval_ledger::rc_runs::RunListFilter {
         context_id: Some(context.as_bytes().to_vec()),
@@ -241,7 +239,7 @@ pub(crate) fn create_lifecycle_report(
     };
     let (runs, _) = approval_ledger::rc_runs::list_runs_filtered(db.conn_for_ledger(), &filter).map_err(|e| e.to_string())?;
     let Some(run) = runs.into_iter().next() else {
-        return Ok(Some(serde_json::json!({ "outcome": "missing", "run_id": null, "failed_scripts": [], "errors": [] })));
+        return Ok(Some(serde_json::json!({ "outcome": "missing", "run_id": null, "failed_scripts": [], "authority_denials": [] })));
     };
     let outcome = match run.outcome {
         Some(RcOutcome::Ok) => return Ok(None),
@@ -249,57 +247,39 @@ pub(crate) fn create_lifecycle_report(
         None => "unfinished",
     };
     let scripts = approval_ledger::rc_runs::list_run_scripts(db.conn_for_ledger(), &run.run_id).map_err(|e| e.to_string())?;
-    let failed: Vec<_> = scripts
+    let failed_scripts: Vec<String> = scripts
         .into_iter()
         .filter(|s| !matches!(s.exit_code, Some(0) | Some(crate::rc::settlement::RC_EXIT_SKIP)))
+        .map(|s| s.path)
         .collect();
-    let errors: Vec<String> = failed
-        .iter()
-        .filter_map(|s| {
-            let id = kaijutsu_types::BlockId::from_key(s.output_block_id.as_deref()?)?;
-            let text = blocks.get_block_snapshot(context, &id).ok().flatten()?.content;
-            let excerpt = rc_error_excerpt(&text)?;
-            Some(format!("{}: {excerpt}", s.path))
-        })
+    let denials: Vec<serde_json::Value> = db
+        .authority_denials_since(context, run.started_at)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|d| serde_json::json!({ "entry": d.entry, "placement": d.placement, "file": d.file }))
         .collect();
-    let failed_scripts: Vec<String> = failed.into_iter().map(|s| s.path).collect();
     Ok(Some(serde_json::json!({
-        "outcome": outcome, "run_id": run.run_id, "failed_scripts": failed_scripts, "errors": errors,
+        "outcome": outcome, "run_id": run.run_id, "failed_scripts": failed_scripts, "authority_denials": denials,
     })))
 }
 
-/// A failed script's own words, bounded for a reply: the start of its stderr
-/// section when it has one, else the last lines of its output (where a
-/// failing command's error lands).
-fn rc_error_excerpt(text: &str) -> Option<String> {
-    const LINES: usize = 4;
-    const LINE_CHARS: usize = 240;
-    let nonempty = |t: &str| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect::<Vec<_>>();
-    let picked: Vec<String> = match text.split_once("--- stderr ---") {
-        Some((_, stderr)) => nonempty(stderr).into_iter().take(LINES).collect(),
-        None => {
-            let all = nonempty(text);
-            all[all.len().saturating_sub(LINES)..].to_vec()
-        }
-    };
-    let lines: Vec<String> = picked
-        .into_iter()
-        .map(|l| if l.chars().count() > LINE_CHARS { format!("{}…", l.chars().take(LINE_CHARS).collect::<String>()) } else { l.to_string() })
-        .collect();
-    (!lines.is_empty()).then(|| lines.join(" | "))
+/// One reply line per authority refusal in a [`create_lifecycle_report`].
+pub(crate) fn authority_denial_lines(report: &serde_json::Value) -> String {
+    let mut out = String::new();
+    for d in report["authority_denials"].as_array().into_iter().flatten() {
+        let field = |k: &str| d[k].as_str().unwrap_or("?");
+        out.push_str(&format!("\n  {} (placement {}) refused '{}'", field("file"), field("placement"), field("entry")));
+    }
+    out
 }
 
 /// [`create_lifecycle_report`] for a client-driven context; `None` for any
 /// other.
-fn client_create_lifecycle(
-    db: &KernelDb,
-    blocks: &crate::block_store::SharedBlockStore,
-    context: ContextId,
-) -> Result<Option<serde_json::Value>, String> {
+fn client_create_lifecycle(db: &KernelDb, context: ContextId) -> Result<Option<serde_json::Value>, String> {
     if db.context_placement(context).map_err(|e| e.to_string())? != ContextPlacement::Client {
         return Ok(None);
     }
-    create_lifecycle_report(db, blocks, context)
+    create_lifecycle_report(db, context)
 }
 
 impl KjDispatcher {
@@ -369,7 +349,7 @@ impl KjDispatcher {
                     parent: ctx.forked_from,
                     senpai: db.senpai_of(row.context_id).map_err(|e| e.to_string())?,
                     cwd_refused: None,
-                    create_lifecycle: client_create_lifecycle(&db, &self.blocks, row.context_id)?,
+                    create_lifecycle: client_create_lifecycle(&db, row.context_id)?,
                 });
             }
             let placement = if subagent.is_empty() {
@@ -448,7 +428,7 @@ impl KjDispatcher {
             parent: Some(placement.parent),
             senpai: Some(placement.senpai.unwrap_or(placement.senpai_ctx)),
             cwd_refused,
-            create_lifecycle: client_create_lifecycle(&db, &self.blocks, context)?,
+            create_lifecycle: client_create_lifecycle(&db, context)?,
         })
     }
 
@@ -583,9 +563,7 @@ fn attached_result(agent: &str, session: &str, a: &Attached) -> KjResult {
             Some(run) => msg.push_str(&format!("; read it with `kj ledger runs '{run}'`")),
             None => msg.push_str("; no create run was recorded"),
         }
-        for error in lifecycle["errors"].as_array().into_iter().flatten().filter_map(|e| e.as_str()) {
-            msg.push_str(&format!("\n  {error}"));
-        }
+        msg.push_str(&authority_denial_lines(lifecycle));
     }
     KjResult::ok_with_data(msg, a.data())
 }
@@ -1424,6 +1402,34 @@ mod tests {
             assert!(failed.iter().any(|s| s.as_str().is_some_and(|s| s.ends_with("S30-fail.kai"))), "{reply}");
         }
         assert_eq!(count(&d), 2);
+    }
+
+    /// A failing create script's own output never reaches the reply text or
+    /// its data; the reply carries the warning, the failed script's path,
+    /// and the run id. Covers both create paths.
+    ///
+    /// Falsified by putting a script's stdout/stderr (an excerpt) in the report.
+    #[tokio::test]
+    async fn a_failed_create_script_output_never_reaches_the_reply() {
+        let d = rc_dispatcher().await;
+        let (_, amy) = console(&d);
+        let (_, name) = performer_under(&d, "dual", Some(CLIENT_TOML)).await;
+        install_rc_script_file(&d, "/config/rc/dual/create/S30-noisy.kai",
+            "echo SENTINEL-OUT-7f3\necho SENTINEL-ERR-7f3 >&2\nfalse\n").await;
+        let native = d.dispatch(&argv(&["context", "create", &name, "--name", "dual-native"]), &privileged(&amy)).await;
+        let client = attach_as(&d, &amy, &name, &[]).await;
+        for (path, reply) in [("create", native), ("attach", client)] {
+            assert!(reply.is_ok(), "{path}: {}", reply.message());
+            let text = reply.message().to_string();
+            let json = serde_json::to_string(&data(&reply)).unwrap();
+            for sentinel in ["SENTINEL-OUT-7f3", "SENTINEL-ERR-7f3"] {
+                assert!(!text.contains(sentinel) && !json.contains(sentinel), "{path} leaked {sentinel}: {text}\n{json}");
+            }
+            assert!(text.contains("create lifecycle is failed"), "{path}: {text}");
+            assert!(text.contains("S30-noisy.kai"), "{path}: {text}");
+            let run = data(&reply)["create_lifecycle"]["run_id"].as_str().expect("run id").to_string();
+            assert!(text.contains(&run), "{path}: {text}");
+        }
     }
 
     /// A create whose rc lifecycle is cancelled after the insert committed

@@ -174,9 +174,9 @@ async fn setup_root_and_gemini(h: &Harness, with_model: bool) -> (ContextId, KjC
 /// A create under an authority file narrower than the rc loadout fails its
 /// rc create lifecycle loudly while the context survives (unlike a missing or
 /// unusable file, which refuses the create): the reply warns that the
-/// lifecycle failed and quotes the refusal, naming the entry and the file but
-/// none of the file's text, and the ledger records the run as failed.
-async fn assert_narrow_failure(h: &Harness, caller: &KjCaller, res: &KjResult, label: &str, entry: &str) {
+/// lifecycle failed and names the refused entry, placement, and file, both
+/// in its text and as structured `authority_denials`, with none of the file's text, and the ledger records the run as failed.
+async fn assert_narrow_failure(h: &Harness, caller: &KjCaller, res: &KjResult, label: &str, entry: &str, placement: &str) {
     let msg = res.message().to_string();
     assert!(res.is_ok(), "the context survives a failed rc lifecycle: {msg}");
     let ctx = if label.is_empty() {
@@ -190,6 +190,15 @@ async fn assert_narrow_failure(h: &Harness, caller: &KjCaller, res: &KjResult, l
     assert!(msg.contains("rc create lifecycle is failed"), "reply must warn of the failed create: {msg}");
     assert!(msg.contains(&format!("'{entry}'")), "reply must name '{entry}': {msg}");
     assert!(msg.contains("authority.toml"), "reply must name the authority file: {msg}");
+    let line = format!("  rc/gemini/authority.toml (placement {placement}) refused '{entry}'");
+    assert!(msg.contains(&line), "reply must carry the refusal line `{line}`: {msg}");
+    let lifecycle = &result_data(res)["create_lifecycle"];
+    assert_eq!(
+        lifecycle["authority_denials"],
+        serde_json::json!([{ "entry": entry, "placement": placement, "file": "rc/gemini/authority.toml" }]),
+        "{lifecycle}"
+    );
+    assert!(lifecycle.get("errors").is_none(), "no script output rides in the report: {lifecycle}");
     for leaked in ["version = 1", "grants = [", "optional = [", "[native]", "[client]"] {
         assert!(!msg.contains(leaked), "reply must not quote the authority file ({leaked}): {msg}");
     }
@@ -533,7 +542,7 @@ fn gemini_host_authority_file_enforces_distinct_ceilings_and_optional_exec() {
                 .dispatcher
                 .dispatch(&argv(&["context", "create", "gemini", "--name", "gemini-narrow"]), &root_caller)
                 .await;
-            assert_narrow_failure(&h, &root_caller, &narrow_res, "gemini-narrow", "fork").await;
+            assert_narrow_failure(&h, &root_caller, &narrow_res, "gemini-narrow", "fork", "native").await;
 
             let narrow_client = HOST_AUTHORITY_TOML.replace(
                 "  \"drive\",\n  \"editor\",\n]\noptional = [\"exec\", \"senpai\"]",
@@ -548,7 +557,7 @@ fn gemini_host_authority_file_enforces_distinct_ceilings_and_optional_exec() {
                     &root_caller,
                 )
                 .await;
-            assert_narrow_failure(&h, &root_caller, &narrow_attach, "", "editor").await;
+            assert_narrow_failure(&h, &root_caller, &narrow_attach, "", "editor", "client").await;
 
             // A file without the placement's table refuses the create outright:
             // no context, unlike the failed lifecycle above.

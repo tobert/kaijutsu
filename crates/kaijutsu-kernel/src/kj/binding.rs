@@ -537,9 +537,22 @@ impl KjDispatcher {
             .map(|c| c.name)
             .unwrap_or_default();
         let placement = db.context_placement(target).map(crate::authority::placement_table).unwrap_or("native");
-        let file = format!("rc/{character}/authority.toml, placement {placement}");
+        let path = format!("rc/{character}/authority.toml");
+        let file = format!("{path}, placement {placement}");
+        // The rc lifecycle's refusals are kept for the create report; the
+        // record carries the entry, placement, and path, never text.
+        let deny = |reply: String| -> Result<Option<ConvertedGate>, String> {
+            if !caller.privileged {
+                return Err(reply);
+            }
+            let denial = crate::kernel_db::AuthorityDenial { entry: label.clone(), placement: placement.to_string(), file: path.clone() };
+            match db.record_authority_denial(target, &denial) {
+                Ok(()) => Err(reply),
+                Err(e) => Err(format!("{reply}; recording the refusal for the create report also failed: {e}")),
+            }
+        };
         if !table.ceiling.allows(cap) {
-            return Err(format!(
+            return deny(format!(
                 "kj binding: '{label}' is above what {character}'s authority file ({file}) allows context {name}; \
                  grants come from that file for every caller"
             ));
@@ -549,7 +562,7 @@ impl KjDispatcher {
             if table.grants.allows(cap) {
                 return Ok(Some(ConvertedGate { revoked, activate: false }));
             }
-            return Err(format!(
+            return deny(format!(
                 "kj binding: '{label}' is not in {character}'s grants ({file}); grants come from that file, not from rc scripts. \
                  A person turns on an optional entry with `kj binding allow` from the console"
             ));

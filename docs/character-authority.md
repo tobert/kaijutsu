@@ -59,7 +59,9 @@ the audit trail.
 - **Rc scripts.** For a converted context `kj binding allow X` from the rc
   lifecycle succeeds when `grants` already hold X (it restores X after a
   `kj binding reset`, but never one the context revoked) and is refused
-  otherwise, so unmodified scripts under `set -e` keep working.
+  otherwise, so unmodified scripts under `set -e` keep working. A refusal fails
+  the create lifecycle and is recorded (entry, placement, file) for the
+  create or attach reply's `authority_denials`.
 - **Optional grants.** An `optional` entry is off until the console turns it
   on for one context with `kj binding allow <grant> <ctx>`, which records an
   activation. A context's ceiling is the placement's `grants` plus its
