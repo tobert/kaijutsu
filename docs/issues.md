@@ -6,6 +6,38 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 
 ---
 
+## Character authority: what the first build leaves open (2026-12-14)
+
+- **Subscribe reads the raw cache.** `Broker::subscribe_locked`'s
+  post-subscribe revocation check reads `self.bindings` (stored only), so a
+  ceiling change mid-subscribe goes unseen (`mcp/broker.rs`, near
+  `bound_at_start`). `emit_for_bindings` uses the same cache for
+  notification fan-out.
+- **Denial names no file.** `require_cap` sends an empty converted binding to
+  `unbound_denial`, which blames the rc create lifecycle and names neither
+  the character, placement, nor `authority.toml` (`kj/mod.rs`).
+- **Empty realized binding blocks rotation and rebind.** `has_usable_loadout`
+  reads `is_empty()`, which ignores the ceiling; a successor that realizes to
+  nothing aborts rotation, and `kj context rebind` refuses a converted
+  context whose stored grants the file cuts (`kj/rotate.rs`,
+  `kj/context.rs`).
+- **Boot repair runs rc for a converted root.**
+  `rebind_root_context_if_unbound` calls the create lifecycle instead of
+  realizing from the file; entries the scripts do not repeat are lost
+  (`kj/character.rs`).
+- **MCP bindings show is stored, not effective.** `builtin.bindings.show` and
+  the `kj://kernel/tools` `bound` flag ignore ceiling cuts, unlike `kj
+  binding show` (`mcp/servers/bindings_builtin.rs`).
+- **Guard edge cases.** `AuthorityGuard::new` falls back to the literal rc
+  path when `canonicalize` fails; names compare byte-exactly, so a
+  case-insensitive host would leave `Authority.toml` unprotected.
+- **Comparison report.** The read-only file-versus-live-bindings report in
+  the rollout is not built yet.
+- **`/config` read-only.** Amy is inclined to make `/config` read-only or
+  remove it, exposing plain files where transparency is wanted. Today it
+  carries the rc runner's reads, `kj rc`, `kj config`, MIDI seeding, and
+  gate policy.
+
 ## Client status and console follow-up (2026-12-13)
 
 - **Old console label migration.** A pre-fold database with both a model
