@@ -8,6 +8,7 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 
 ## Character authority: what the first build leaves open (2026-12-14)
 
+- **Fan-out reads each candidate's binding twice per notification.** `emit_for_bindings` checks `may_deliver` per candidate and again at the write (`emit_notification_block_inner`); each is a cached read plus a ceiling attach (`mcp/broker.rs`). Batch or cache per event if notification volume grows.
 - **Allow does not diff tools.** A person's `kj binding allow` that lifts a revocation does not announce the returning tools (ToolAdded); the revoke side does announce ToolRemoved (`mcp/broker.rs` `emit_binding_diff`).
 - **Denial names no file.** `require_cap` sends an empty converted binding to
   `unbound_denial`, which blames the rc create lifecycle and names neither

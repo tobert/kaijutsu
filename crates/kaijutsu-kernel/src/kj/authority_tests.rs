@@ -2122,9 +2122,11 @@ async fn a_facade_revocation_stops_an_existing_subscription_body() {
     assert_eq!(received(&rig, ctx), frozen, "an already-active stream stops with the permission");
 }
 
-/// Falsified by the post-subscribe check reading the cached stored rows: a
-/// `context-servers` revocation that lands while the upstream subscribe is
-/// held keeps the row, so the subscribe succeeded and a seed block was written.
+/// Guards the seed: a `context-servers` revocation that lands while the upstream
+/// subscribe is held keeps the stored row, so a check on the stored rows let the
+/// subscribe succeed and write a seed block. `read_resource`'s entry check
+/// refuses it before the seed; the check under the `subscriptions` lock is
+/// covered by `a_revocation_while_the_subscribe_waits_for_its_row_refuses_it`.
 #[test]
 fn a_revocation_during_the_upstream_subscribe_refuses_it() {
     crate::on_rc_thread(a_revocation_during_the_upstream_subscribe_refuses_it_body);
@@ -2161,9 +2163,10 @@ async fn a_revocation_during_the_upstream_subscribe_refuses_it_body() {
     assert_eq!(received(&rig, ctx), Received::default(), "no row was kept");
 }
 
-/// Falsified by the check under the `subscriptions` lock reading the cached
-/// stored rows: a revocation that lands while the seed read is held keeps the
-/// row, so the subscribe succeeded and updates flowed.
+/// Guards the seed read: a revocation that lands while the upstream seed read is
+/// held keeps the stored row, so the subscribe succeeded and wrote the seed.
+/// `read_resource`'s recheck after the upstream read refuses it and writes
+/// nothing (the row check is covered by the parked-subscribe test).
 #[test]
 fn a_revocation_during_the_seed_read_refuses_the_subscribe() {
     crate::on_rc_thread(a_revocation_during_the_seed_read_refuses_the_subscribe_body);
@@ -2290,6 +2293,7 @@ async fn builtin_resources_refuses_an_instance_the_binding_does_not_allow_body()
     for tool in ["read", "subscribe", "list"] {
         let err = resources_tool(&rig, ctx, tool, &elsewhere).await.expect_err(tool);
         assert!(err.to_string().contains("ext.elsewhere"), "{tool}: names the instance: {err}");
+        assert!(err.to_string().contains("rc/") && err.to_string().contains("authority.toml") && err.to_string().contains("placement"), "{tool}: names the character, file and placement: {err}");
     }
     assert_eq!(received(&rig, ctx), Received::default(), "no seed block");
     feed.updated();
@@ -2331,7 +2335,7 @@ async fn a_revoked_scoped_server_cannot_be_read_or_subscribed_body() {
 
     for tool in ["read", "subscribe"] {
         let err = resources_tool(&rig, ctx, tool, &mine).await.expect_err(tool);
-        assert!(err.to_string().contains("context-servers"), "{tool}: names the revocation: {err}");
+        assert!(err.to_string().contains("context-servers") && err.to_string().contains("authority.toml"), "{tool}: names the revocation and the file: {err}");
     }
     assert_eq!(received(&rig, ctx), Received::default(), "no seed block");
     feed.updated();
@@ -2533,4 +2537,160 @@ async fn a_revoked_context_can_unsubscribe_body() {
     held.feed.updated();
     settle().await;
     assert_eq!(received(&rig, held.ctx), before, "the row is gone, so nothing resumes");
+}
+
+/// Starts a subscribe and waits until its seed is written. The caller holds the
+/// subscription table, so the subscribe then waits for its row.
+async fn subscribe_until_the_row(
+    rig: &Rig,
+    ctx: ContextId,
+    id: &InstanceId,
+    feed: &Arc<Feed>,
+) -> tokio::task::JoinHandle<crate::mcp::McpResult<()>> {
+    let broker = rig.d.kernel().broker().clone();
+    let gate = Gate::new();
+    *feed.read_gate.lock().unwrap() = Some(gate.clone());
+    let pending = {
+        let id = id.clone();
+        let mut call = crate::mcp::CallContext::test();
+        call.inv.context_id = Some(ctx);
+        tokio::spawn(async move { broker.subscribe(&id, FEED_URI, &call).await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(8), gate.entered.notified()).await.expect("the seed read started");
+    gate.release.notify_one();
+    wait_for(rig, ctx, "the seed", |r| r.seeds == 1).await;
+    pending
+}
+
+/// Guards the check under the `subscriptions` lock: a revocation that lands after
+/// the seed and before the row refuses the subscribe, naming why. Falsified by a
+/// row check that drops the authority denial.
+#[test]
+fn a_revocation_while_the_subscribe_waits_for_its_row_refuses_it() {
+    crate::on_rc_thread(a_revocation_while_the_subscribe_waits_for_its_row_refuses_it_body);
+}
+
+async fn a_revocation_while_the_subscribe_waits_for_its_row_refuses_it_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let ctx = rig.create("c1").await;
+    let id = scoped_id(ctx, "feed");
+    let feed = Feed::new(id.clone());
+    let broker = rig.d.kernel().broker().clone();
+    broker.set_documents(rig.d.block_store().clone()).await;
+    broker.register_silently(feed.clone(), crate::mcp::InstancePolicy::default()).await.unwrap();
+    broker.bind(ctx, id.clone()).await.unwrap();
+    let guard = tokio::time::timeout(std::time::Duration::from_secs(8), broker.lock_subscriptions_for_test()).await.expect("free");
+    let pending = subscribe_until_the_row(&rig, ctx, &id, &feed).await;
+    assert!(rig.run(&["binding", "revoke", "context-servers"], &privileged(ctx)).await.is_ok());
+    drop(guard);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(8), pending).await.expect("finishes").unwrap();
+    let err = result.expect_err("refused at the row");
+    let msg = err.to_string();
+    assert!(msg.contains("context-servers") && msg.contains("authority"), "names the revocation and the file: {msg}");
+    feed.updated();
+    let before = received(&rig, ctx);
+    settle().await;
+    assert_eq!(received(&rig, ctx), before, "no row was kept");
+}
+
+/// A failed read of the binding at the row refuses the subscribe. Falsified by
+/// a row check that treats a read failure as open.
+#[test]
+fn a_binding_that_cannot_be_read_at_the_row_refuses_the_subscribe() {
+    crate::on_rc_thread(a_binding_that_cannot_be_read_at_the_row_refuses_the_subscribe_body);
+}
+
+async fn a_binding_that_cannot_be_read_at_the_row_refuses_the_subscribe_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let ctx = rig.create("c1").await;
+    let id = scoped_id(ctx, "feed");
+    let feed = Feed::new(id.clone());
+    let broker = rig.d.kernel().broker().clone();
+    broker.set_documents(rig.d.block_store().clone()).await;
+    broker.register_silently(feed.clone(), crate::mcp::InstancePolicy::default()).await.unwrap();
+    broker.bind(ctx, id.clone()).await.unwrap();
+    let guard = tokio::time::timeout(std::time::Duration::from_secs(8), broker.lock_subscriptions_for_test()).await.expect("free");
+    let pending = subscribe_until_the_row(&rig, ctx, &id, &feed).await;
+    rig.d.kernel_db().lock().corrupt_binding_revocation_for_test(ctx).unwrap();
+    drop(guard);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(8), pending).await.expect("finishes").unwrap();
+    let err = result.expect_err("refused: the binding cannot be read");
+    assert!(err.to_string().contains("could not be read"), "{err}");
+}
+
+/// A binding that cannot be read refuses every resource path and delivers
+/// nothing to an existing subscriber. Falsified by an unreadable binding that
+/// counts as open (entry checks, or the flush's check).
+#[test]
+fn an_unreadable_binding_refuses_resource_access_and_delivery() {
+    crate::on_rc_thread(an_unreadable_binding_refuses_resource_access_and_delivery_body);
+}
+
+async fn an_unreadable_binding_refuses_resource_access_and_delivery_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let held = hold_scoped_feed(&rig, "c1").await;
+    let before = rig.blocks(held.ctx);
+    rig.d.kernel_db().lock().corrupt_binding_revocation_for_test(held.ctx).unwrap();
+    let broker = rig.d.kernel().broker().clone();
+    let mut call = crate::mcp::CallContext::test();
+    call.inv.context_id = Some(held.ctx);
+    assert!(broker.read_resource(&held.id, FEED_URI, &call).await.is_err(), "read refuses");
+    assert!(broker.list_resources(&held.id, &call).await.is_err(), "list refuses");
+    assert!(subscribe(&rig, held.ctx, &held.id).await.is_err(), "subscribe refuses");
+    held.feed.updated();
+    settle().await;
+    assert_eq!(rig.blocks(held.ctx), before, "and nothing reached the existing subscriber");
+}
+
+/// A hook that holds an OnNotification evaluation on a gate.
+struct HoldHook(Gate);
+
+#[async_trait::async_trait]
+impl crate::mcp::Hook for HoldHook {
+    async fn invoke(
+        &self,
+        _params: &crate::mcp::KernelCallParams,
+        _ctx: &crate::mcp::CallContext,
+        _cancel: &tokio_util::sync::CancellationToken,
+    ) -> crate::mcp::McpResult<()> {
+        self.0.pass().await;
+        Ok(())
+    }
+}
+
+/// Guards the recheck after the OnNotification hooks: a revocation that lands
+/// while a hook is running delivers nothing. Falsified by writing the block
+/// the hooks admitted without reading the binding again.
+#[test]
+fn a_revocation_during_an_on_notification_hook_delivers_nothing() {
+    crate::on_rc_thread(a_revocation_during_an_on_notification_hook_delivers_nothing_body);
+}
+
+async fn a_revocation_during_an_on_notification_hook_delivers_nothing_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let broker = rig.d.kernel().broker().clone();
+    broker.set_kernel(rig.d.kernel()).await;
+    broker.set_kj_dispatcher(&rig.d).await;
+    let held = hold_scoped_feed(&rig, "c1").await;
+    let gate = Gate::new();
+    broker.hooks().write().await.on_notification.entries.push(crate::mcp::HookEntry {
+        id: crate::mcp::HookId("hold".into()),
+        match_instance: None,
+        match_tool: Some(crate::mcp::GlobPattern("__notification.resource_updated".into())),
+        match_context: None,
+        match_principal: None,
+        action: crate::mcp::HookAction::Invoke(crate::mcp::HookBody::Builtin {
+            name: "test.hold".into(),
+            hook: Arc::new(HoldHook(gate.clone())),
+        }),
+        priority: 0,
+        kaish_script_id: None,
+    });
+    let before = rig.blocks(held.ctx);
+    held.feed.updated();
+    tokio::time::timeout(std::time::Duration::from_secs(8), gate.entered.notified()).await.expect("the hook is running");
+    assert!(rig.run(&["binding", "revoke", "context-servers"], &privileged(held.ctx)).await.is_ok());
+    gate.release.notify_one();
+    settle().await;
+    assert_eq!(rig.blocks(held.ctx), before, "the update the hook admitted was not written");
 }

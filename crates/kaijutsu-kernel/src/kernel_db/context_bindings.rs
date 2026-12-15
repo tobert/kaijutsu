@@ -865,6 +865,18 @@ impl KernelDb {
         Ok(())
     }
 
+    /// Store a revocation whose label does not parse, so every read of the
+    /// context's checks fails (`binding_revocations`). Never compiled outside
+    /// test builds.
+    #[cfg(test)]
+    pub(crate) fn corrupt_binding_revocation_for_test(&self, context_id: ContextId) -> KernelDbResult<()> {
+        self.conn.execute(
+            "INSERT INTO context_binding_revocations (context_id, capability) VALUES (?1, 'facade:')",
+            params![blob_param(context_id.as_bytes())],
+        )?;
+        Ok(())
+    }
+
     /// Make `delete_context_binding` fail, to exercise `Broker::clear_binding`'s
     /// ordering. Never compiled outside test builds.
     #[cfg(test)]

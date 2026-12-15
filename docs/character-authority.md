@@ -90,7 +90,8 @@ the audit trail.
   revocation that lands during one delivers and returns nothing. A subscribe that began with the instance listed is also refused if a
   narrowing removes it before the row lands, as that narrowing's sweep would have
   removed the row. A failed read
-  of the binding delivers nothing and logs at error.
+  of the binding delivers nothing and logs at error. The flush's failed-reread warning is part of the
+  subscription's delivery and follows the resource rule above, not fan-out's.
 - **Revoke.** Removing an entry from the file takes effect at the next check
   and, once a check observes it, removes it from every context's stored
   binding, grant basis, and activations, so adding it back reaches a context
@@ -222,3 +223,13 @@ as granting nothing; it never falls back to rc grants.
    file.
 3. Convert one character at a time by writing its file by hand. A converted
    character's rc scripts stop granting.
+
+Compatibility caveat while characters are unconverted: resource access
+(`builtin.resources` list, read and subscribe) is refused only by the
+authority layer, a revocation or a converted context's ceiling. An
+unconverted context has neither, so it keeps the access it has on a kernel
+without this file: it can read and subscribe any registered instance's
+resources, including another context's `context.<hex>.*` servers. A
+converted context is bounded by its file, and `context-servers` admits only
+its own scoped servers. A rehearsal on a mixed install should expect both
+behaviours side by side until every character is converted.
