@@ -68,21 +68,55 @@ struct RawPlacement {
     optional: Vec<String>,
 }
 
+/// Why an authority file did not parse. `Display` is safe to show a `kj`
+/// caller: it names the table and position, never the file's text. `detail`
+/// carries the full parser message and is for logs only.
+#[derive(Debug, Clone)]
+pub struct AuthorityParseError {
+    public: String,
+    pub detail: String,
+}
+
+impl std::fmt::Display for AuthorityParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.public)
+    }
+}
+
+/// 1-based line of byte offset `at` in `text`.
+fn line_of(text: &str, at: usize) -> usize {
+    text.as_bytes()[..at.min(text.len())].iter().filter(|b| **b == b'\n').count() + 1
+}
+
 /// Parse an authority file. Every entry must parse as a `kj binding allow`
 /// capability; anything unknown refuses the whole file.
-pub fn parse(text: &str) -> Result<AuthorityFile, String> {
-    let raw: RawFile = toml::from_str(text).map_err(|e| format!("authority file: {e}"))?;
+pub fn parse(text: &str) -> Result<AuthorityFile, AuthorityParseError> {
+    let raw: RawFile = toml::from_str(text).map_err(|e| AuthorityParseError {
+        public: match e.span() {
+            Some(span) => format!("authority file: not valid at line {}", line_of(text, span.start)),
+            None => "authority file: not valid".to_string(),
+        },
+        detail: format!("authority file: {e}"),
+    })?;
     if raw.version != 1 {
-        return Err(format!("authority file: version {} is not supported; expected 1", raw.version));
+        return Err(AuthorityParseError {
+            public: "authority file: version is not supported; expected 1".to_string(),
+            detail: format!("authority file: version {} is not supported; expected 1", raw.version),
+        });
     }
-    let placement = |name: &str, raw: Option<RawPlacement>| -> Result<Option<PlacementAuthority>, String> {
+    let placement = |name: &str, raw: Option<RawPlacement>| -> Result<Option<PlacementAuthority>, AuthorityParseError> {
         let Some(raw) = raw else { return Ok(None) };
         let mut grants = ContextToolBinding::new();
         let mut ceiling = ContextToolBinding::new();
-        for (list, optional) in [(&raw.grants, false), (&raw.optional, true)] {
-            for entry in list {
-                let cap = crate::kj::binding::parse_capability(entry)
-                    .map_err(|e| format!("authority file: [{name}] '{entry}': {e}"))?;
+        for (list_name, list, optional) in [("grants", &raw.grants, false), ("optional", &raw.optional, true)] {
+            for (index, entry) in list.iter().enumerate() {
+                let cap = crate::kj::binding::parse_capability(entry).map_err(|e| AuthorityParseError {
+                    public: format!(
+                        "authority file: [{name}] {list_name} entry {} is not a recognised capability",
+                        index + 1
+                    ),
+                    detail: format!("authority file: [{name}] {list_name} entry {} '{entry}': {e}", index + 1),
+                })?;
                 if !optional {
                     grants.grant(cap.clone());
                 }
@@ -92,6 +126,49 @@ pub fn parse(text: &str) -> Result<AuthorityFile, String> {
         Ok(Some(PlacementAuthority { grants, ceiling }))
     };
     Ok(AuthorityFile { native: placement("native", raw.native)?, client: placement("client", raw.client)? })
+}
+
+/// Read `<root>/<character>/authority.toml` without following a symlink at any
+/// component below `root`: each directory is opened with `O_NOFOLLOW` relative
+/// to its parent's descriptor, so nothing can be swapped in between a check and
+/// the read. `Ok(None)` only when a component is absent. A link, or a non-file
+/// where the file belongs, is an error: a path a context could have steered
+/// outside the rc tree must never be loaded.
+fn read_beneath(root: &Path, character: &str) -> Result<Option<Vec<u8>>, String> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, open, openat};
+    use rustix::io::Errno;
+    use std::io::Read;
+
+    let denied = |component: &str, errno: Errno| match errno {
+        Errno::NOENT => None,
+        Errno::LOOP => Some(format!("'{component}' is a symlink; authority files are never read through links")),
+        // `O_DIRECTORY|O_NOFOLLOW` on a link reports ENOTDIR.
+        Errno::NOTDIR => Some(format!("'{component}' is not a real directory (a symlink is never followed)")),
+        e => Some(format!("'{component}': {}", std::io::Error::from(e))),
+    };
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir = match open(root, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(format!("the rc root: {}", std::io::Error::from(e))),
+    };
+    for segment in character.split('/') {
+        dir = match openat(&dir, segment, dir_flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(e) => return denied(segment, e).map_or(Ok(None), Err),
+        };
+    }
+    let fd = match openat(&dir, AUTHORITY_FILE, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(e) => return denied(AUTHORITY_FILE, e).map_or(Ok(None), Err),
+    };
+    let stat = fstat(&fd).map_err(|e| format!("{AUTHORITY_FILE}: {}", std::io::Error::from(e)))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(format!("{AUTHORITY_FILE} is not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::from(fd).read_to_end(&mut bytes).map_err(|e| format!("{AUTHORITY_FILE}: {e}"))?;
+    Ok(Some(bytes))
 }
 
 type RootResolver = Box<dyn Fn() -> Option<PathBuf> + Send + Sync>;
@@ -148,10 +225,13 @@ impl AuthorityService {
         let mut path = root.to_path_buf();
         path.extend(character.split('/'));
         path.push(AUTHORITY_FILE);
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("{}: {e}", path.display())),
+        let bytes = match read_beneath(root, character) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                tracing::error!(path = %path.display(), error = %e, "authority file path refused");
+                return Err(format!("{}: {e}", path.display()));
+            }
         };
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         if let Some((cached, file)) = cache.get(&path)
@@ -160,7 +240,10 @@ impl AuthorityService {
             return Ok(Some(file.clone()));
         }
         let text = std::str::from_utf8(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-        let file = Arc::new(parse(text).map_err(|e| format!("{}: {e}", path.display()))?);
+        let file = Arc::new(parse(text).map_err(|e| {
+            tracing::warn!(path = %path.display(), detail = %e.detail, "authority file does not parse");
+            format!("{}: {e}", path.display())
+        })?);
         cache.insert(path, (bytes, file.clone()));
         Ok(Some(file))
     }
@@ -344,14 +427,86 @@ grants = ["*", "cc"]
     fn anything_unknown_refuses_the_whole_file() {
         for (text, needle) in [
             ("version = 2\n", "version 2"),
-            ("version = 1\n[native]\ngrants = [\"\"]\n", "[native] ''"),
+            ("version = 1\n[native]\ngrants = [\"\"]\n", "entry 1 ''"),
             ("version = 1\n[native]\ngrants = []\nextra = 1\n", "unknown field"),
             ("version = 1\n[hosted]\ngrants = []\n", "unknown field"),
             ("[native]\ngrants = []\n", "version"),
             ("version = 1\n[client]\noptional = [\"exec\"]\n", "grants"),
         ] {
-            let err = parse(text).unwrap_err();
+            let err = parse(text).unwrap_err().detail;
             assert!(err.contains(needle), "{text:?}: {err}");
         }
+    }
+
+    const OK_FILE: &str = "version = 1\n[native]\ngrants = [\"drift\"]\n";
+
+    fn planted() -> tempfile::TempDir {
+        let out = tempfile::tempdir().unwrap();
+        std::fs::write(out.path().join(AUTHORITY_FILE), OK_FILE).unwrap();
+        out
+    }
+
+    #[test]
+    fn load_reads_a_real_file_and_a_slashed_name() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("audio/host")).unwrap();
+        std::fs::write(root.path().join("audio/host").join(AUTHORITY_FILE), OK_FILE).unwrap();
+        let svc = AuthorityService::with_root(root.path());
+        assert!(svc.load("audio/host").unwrap().is_some());
+        assert!(svc.load("absent").unwrap().is_none());
+    }
+
+    /// Falsified by a load that follows a linked character directory.
+    #[test]
+    fn load_refuses_a_symlinked_character_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let out = planted();
+        std::os::unix::fs::symlink(out.path(), root.path().join("evil")).unwrap();
+        std::fs::create_dir(root.path().join("audio")).unwrap();
+        std::os::unix::fs::symlink(out.path(), root.path().join("audio/host")).unwrap();
+        let svc = AuthorityService::with_root(root.path());
+        for name in ["evil", "audio/host"] {
+            let err = svc.load(name).unwrap_err();
+            assert!(err.contains("symlink"), "{name}: {err}");
+        }
+        // a link in the middle of a slashed name
+        std::os::unix::fs::symlink(out.path(), root.path().join("mid")).unwrap();
+        std::fs::create_dir(out.path().join("host")).unwrap();
+        std::fs::write(out.path().join("host").join(AUTHORITY_FILE), OK_FILE).unwrap();
+        assert!(svc.load("mid/host").unwrap_err().contains("symlink"));
+    }
+
+    /// Falsified by a load that follows a linked authority file.
+    #[test]
+    fn load_refuses_a_symlinked_authority_file() {
+        let root = tempfile::tempdir().unwrap();
+        let out = planted();
+        std::fs::create_dir(root.path().join("kohai")).unwrap();
+        std::os::unix::fs::symlink(out.path().join(AUTHORITY_FILE), root.path().join("kohai").join(AUTHORITY_FILE))
+            .unwrap();
+        let svc = AuthorityService::with_root(root.path());
+        assert!(svc.load("kohai").unwrap_err().contains("symlink"));
+        // a directory where the file belongs is no file either
+        std::fs::create_dir(root.path().join("dirchar")).unwrap();
+        std::fs::create_dir(root.path().join("dirchar").join(AUTHORITY_FILE)).unwrap();
+        assert!(svc.load("dirchar").is_err());
+    }
+
+    /// The refusal text reaches `kj` callers; it names place and position, never content.
+    #[test]
+    fn parse_errors_do_not_echo_file_contents() {
+        for text in [
+            "version = 1\n[native]\ngrants = [\"SENTINEL-c0ffee:\"]\n",
+            "version = 1\n[native]\ngrants = []\nSENTINEL-c0ffee = 1\n",
+            "version = 1\n[SENTINEL-c0ffee\n",
+            "version = \"SENTINEL-c0ffee\"\n",
+        ] {
+            let err = parse(text).unwrap_err();
+            assert!(!err.to_string().contains("SENTINEL-c0ffee"), "{text:?}: {err}");
+            assert!(err.detail.contains("SENTINEL-c0ffee") || !err.detail.is_empty(), "detail kept for logs");
+        }
+        let err = parse("version = 1\n[native]\ngrants = [\"ok\", \"SENTINEL-c0ffee:\"]\n").unwrap_err();
+        assert!(err.to_string().contains("[native]") && err.to_string().contains("entry 2"), "{err}");
+        assert!(err.detail.contains("SENTINEL-c0ffee"));
     }
 }

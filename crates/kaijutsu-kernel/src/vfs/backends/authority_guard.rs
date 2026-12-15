@@ -95,6 +95,28 @@ impl Judge {
         }
     }
 
+    /// `path` joined under the mount root and normalised without touching the
+    /// filesystem: `.` dropped, `..` pops (never above the root).
+    fn lexical(&self, path: &Path) -> PathBuf {
+        let mut out = self.root.clone();
+        let floor = out.components().count();
+        for c in path.components() {
+            match c {
+                Component::Normal(n) => out.push(n),
+                Component::ParentDir if out.components().count() > floor => {
+                    out.pop();
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Inside the rc tree, rc root included.
+    fn in_rc(&self, host: &Path) -> bool {
+        host.starts_with(&self.rc)
+    }
+
     fn is_authority(&self, host: &Path) -> bool {
         let Ok(rel) = host.strip_prefix(&self.rc) else { return false };
         // Character names may contain `/`, so any depth below the rc root counts.
@@ -115,12 +137,19 @@ impl Judge {
         if self.rc.starts_with(host) {
             return true;
         }
-        self.hides_authority(host) && Self::contains_authority(host, 0)
+        self.hides_authority(host) && Self::contains_authority(host, false, 0)
+    }
+
+    /// A symlink that is not known to point at an existing non-directory.
+    fn is_risky_link(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+            && !std::fs::metadata(path).is_ok_and(|m| !m.is_dir())
     }
 
     /// Whether `dir` (not followed through links) holds an `authority.toml`
-    /// anywhere below it. Unreadable directories count as holding one.
-    fn contains_authority(dir: &Path, depth: usize) -> bool {
+    /// anywhere below it, or with `links` a symlink that could lead to a
+    /// directory. Unreadable directories count as holding one.
+    fn contains_authority(dir: &Path, links: bool, depth: usize) -> bool {
         if depth > MAX_LINK_HOPS {
             return true;
         }
@@ -132,10 +161,10 @@ impl Judge {
             let Ok(entry) = entry else { return true };
             let Ok(kind) = entry.file_type() else { return true };
             if kind.is_dir() {
-                if Self::contains_authority(&entry.path(), depth + 1) {
+                if Self::contains_authority(&entry.path(), links, depth + 1) {
                     return true;
                 }
-            } else if entry.file_name() == AUTHORITY_FILE {
+            } else if entry.file_name() == AUTHORITY_FILE || (links && Self::is_risky_link(&entry.path())) {
                 return true;
             }
         }
@@ -175,7 +204,9 @@ impl AuthorityGuard {
             return Ok(());
         }
         let owned = path.to_path_buf();
-        let protected = self.judge(move |j| Ok(j.is_authority(&j.resolve(&owned, mode)?))).await?;
+        let protected = self
+            .judge(move |j| Ok(j.is_authority(&j.lexical(&owned)) || j.is_authority(&j.resolve(&owned, mode)?)))
+            .await?;
         if protected { Err(Self::refusal(path)) } else { Ok(()) }
     }
 
@@ -187,6 +218,62 @@ impl AuthorityGuard {
         let owned = path.to_path_buf();
         let holds = self.judge(move |j| Ok(j.holds_authority(&j.resolve(&owned, Resolve::Name)?))).await?;
         if holds { Err(Self::refusal(&path.join(AUTHORITY_FILE))) } else { Ok(()) }
+    }
+
+    /// A rename into the rc tree may not bring an authority file, or a link
+    /// that could lead to a directory, with it.
+    async fn check_rename_into_rc(&self, from: &Path, to: &Path) -> VfsResult<()> {
+        if !self.active {
+            return Ok(());
+        }
+        let (owned_from, to) = (from.to_path_buf(), to.to_path_buf());
+        let refused = self
+            .judge(move |j| {
+                let dest = j.resolve(&to, Resolve::Name)?;
+                if !(j.in_rc(&j.lexical(&to)) || j.in_rc(&dest)) {
+                    return Ok(false);
+                }
+                let src = j.resolve(&owned_from, Resolve::Name)?;
+                Ok(Judge::is_risky_link(&src) || Judge::contains_authority(&src, true, 0))
+            })
+            .await?;
+        if refused {
+            Err(VfsError::permission_denied(format!(
+                "{}: cannot be moved into the rc tree; it carries a character authority file or a link that could reach one",
+                from.display()
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// A link inside the rc tree must point at an existing non-directory.
+    async fn check_symlink(&self, path: &Path, target: &Path) -> VfsResult<()> {
+        if !self.active {
+            return Ok(());
+        }
+        let (owned, target) = (path.to_path_buf(), target.to_path_buf());
+        let refused = self
+            .judge(move |j| {
+                let at = j.resolve(&owned, Resolve::Name)?;
+                if !(j.in_rc(&j.lexical(&owned)) || j.in_rc(&at)) {
+                    return Ok(false);
+                }
+                let dest = match at.parent() {
+                    Some(parent) => parent.join(&target),
+                    None => target.clone(),
+                };
+                Ok(std::fs::metadata(&dest).map_or(true, |m| m.is_dir()))
+            })
+            .await?;
+        if refused {
+            Err(VfsError::permission_denied(format!(
+                "{}: a link inside the rc tree must point at an existing file, not a directory",
+                path.display()
+            )))
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -202,7 +289,9 @@ impl VfsOps for AuthorityGuard {
             return self.inner.readdir(path).await;
         }
         let owned = path.to_path_buf();
-        let hide = self.judge(move |j| Ok(j.hides_authority(&j.resolve(&owned, Resolve::Follow)?))).await?;
+        let hide = self
+            .judge(move |j| Ok(j.hides_authority(&j.lexical(&owned)) || j.hides_authority(&j.resolve(&owned, Resolve::Follow)?)))
+            .await?;
         let mut entries = self.inner.readdir(path).await?;
         if hide {
             entries.retain(|e| e.name != AUTHORITY_FILE);
@@ -249,6 +338,7 @@ impl VfsOps for AuthorityGuard {
         self.check(from, Resolve::Name).await?;
         self.check(to, Resolve::Name).await?;
         self.check_rename_source(from).await?;
+        self.check_rename_into_rc(from, to).await?;
         self.inner.rename(from, to).await
     }
 
@@ -264,6 +354,7 @@ impl VfsOps for AuthorityGuard {
 
     async fn symlink(&self, path: &Path, target: &Path) -> VfsResult<FileAttr> {
         self.check(path, Resolve::Name).await?;
+        self.check_symlink(path, target).await?;
         self.inner.symlink(path, target).await
     }
 
@@ -608,5 +699,76 @@ mod tests {
         t.write_all(Path::new("/o/x/authority.toml"), b"edited\n").await.unwrap();
         let names: Vec<_> = t.readdir(Path::new("/o/x")).await.unwrap().into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["authority.toml"]);
+    }
+
+    /// A directory holding an authority file, outside the rc tree.
+    fn outside_with_authority() -> TempDir {
+        let out = TempDir::new().unwrap();
+        std::fs::write(out.path().join(AUTHORITY_FILE), "planted = true\n").unwrap();
+        out
+    }
+
+    fn assert_denied<T: std::fmt::Debug>(r: VfsResult<T>, what: &str) {
+        match r {
+            Err(e) => assert!(e.is_permission_denied(), "{what}: wrong error kind: {e:?}"),
+            Ok(v) => panic!("{what}: was allowed: {v:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_symlink_to_a_directory_cannot_be_made_in_the_rc_tree() {
+        let (t, d) = rc().await;
+        let out = outside_with_authority();
+        // a fresh character name, and a character whose directory was emptied away
+        assert_denied(t.symlink(&p("fresh"), out.path()).await, "symlink at fresh name");
+        std::fs::remove_dir_all(d.path().join("kohai")).unwrap();
+        assert_denied(t.symlink(&p("kohai"), out.path()).await, "symlink over removed dir");
+        assert_denied(t.symlink(&p("claude/sub"), out.path()).await, "symlink nested");
+        assert_denied(t.symlink(&p("dangling"), Path::new("/nonexistent-c0ffee")).await, "dangling");
+        assert!(std::fs::symlink_metadata(d.path().join("fresh")).is_err());
+        assert!(std::fs::symlink_metadata(d.path().join("kohai")).is_err());
+        // a link to a regular file, like the shipped rc seeds, is fine
+        t.symlink(&p("claude/create/S11-x.kai"), Path::new("S10-x.kai")).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_ancestor_symlink_planted_on_the_host_is_judged_lexically() {
+        let (t, d) = rc().await;
+        let out = outside_with_authority();
+        std::fs::write(out.path().join("rc.toml"), "ok\n").unwrap();
+        symlink(out.path(), d.path().join("ghost")).unwrap();
+        let f = p("ghost/authority.toml");
+        assert_refused(t.read_all(&f).await, "read_all");
+        assert_refused(t.read(&f, 0, 10).await, "read");
+        assert_refused(t.getattr(&f).await, "getattr");
+        assert_refused(t.write_all(&f, b"x").await, "write_all");
+        assert_refused(t.unlink(&f).await, "unlink");
+        assert_refused(t.create(&f, 0o644).await, "create");
+        // the backend may refuse the listing itself; if it answers, the file is hidden
+        if let Ok(entries) = t.readdir(&p("ghost")).await {
+            assert!(!entries.iter().any(|e| e.name == AUTHORITY_FILE), "listing shows the file");
+        }
+        assert_eq!(std::fs::read_to_string(out.path().join(AUTHORITY_FILE)).unwrap(), "planted = true\n");
+    }
+
+    #[tokio::test]
+    async fn a_directory_with_an_authority_file_cannot_be_renamed_into_the_rc_tree() {
+        let d = host_tree();
+        let t = MountTable::new();
+        t.mount("/w", AuthorityGuard::new(LocalBackend::new(d.path()).workspace(), rc_of(&d))).await;
+        let evil = d.path().join("stash/evil");
+        std::fs::create_dir_all(evil.join("deep")).unwrap();
+        std::fs::write(evil.join("deep").join(AUTHORITY_FILE), "planted\n").unwrap();
+        std::fs::create_dir_all(d.path().join("stash/plain")).unwrap();
+        symlink(&evil, d.path().join("stash/lnk")).unwrap();
+        let e = Path::new("/w/stash/evil");
+        assert_denied(t.rename(e, Path::new("/w/cfg/rc/newchar")).await, "to a character");
+        assert_denied(t.rename(e, Path::new("/w/cfg/rc/audio/host")).await, "to a nested character");
+        assert_denied(t.rename(Path::new("/w/stash/lnk"), Path::new("/w/cfg/rc/viaLink")).await, "symlinked dir");
+        assert!(!rc_of(&d).join("newchar").exists());
+        assert!(!rc_of(&d).join("audio").exists());
+        assert!(std::fs::symlink_metadata(rc_of(&d).join("viaLink")).is_err());
+        // a directory with nothing to carry still moves in
+        t.rename(Path::new("/w/stash/plain"), Path::new("/w/cfg/rc/plain2")).await.unwrap();
     }
 }
