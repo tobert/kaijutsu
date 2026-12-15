@@ -166,7 +166,18 @@ impl KernelDb {
     /// latch written inside a refused transaction rolls back with it.
     pub fn settle_authority(&self, performer: PrincipalId) -> KernelDbResult<()> {
         let Some(service) = self.authority.as_ref() else { return Ok(()) };
-        service.converted(self, performer).map(|_| ()).map_err(KernelDbError::Validation)
+        service.converted(self, performer).map_err(KernelDbError::Validation)?;
+        // A latched character's file is read here too, so a change is pruned
+        // outside the transaction rather than skipped inside it.
+        if self.character_authority_latched(performer)? {
+            service.observe(self, performer).map_err(KernelDbError::Validation)?;
+        }
+        Ok(())
+    }
+
+    /// Whether a transaction is open on this connection.
+    pub(crate) fn in_transaction_open(&self) -> bool {
+        !self.conn.is_autocommit()
     }
 
     /// The authority table for a new context of `performer` in `placement`:
@@ -391,14 +402,39 @@ impl KernelDb {
         Self::write_basis_on(&self.conn, context_id, grants)
     }
 
+    /// One unit even when called alone: a failed insert keeps the old rows.
     pub(super) fn write_basis_on(conn: &Connection, context_id: ContextId, grants: &ContextToolBinding) -> KernelDbResult<()> {
-        conn.execute("DELETE FROM context_binding_basis WHERE context_id = ?1", params![blob_param(context_id.as_bytes())])?;
-        for cap in grants.capabilities() {
-            conn.execute(
-                "INSERT OR IGNORE INTO context_binding_basis (context_id, capability) VALUES (?1, ?2)",
-                params![blob_param(context_id.as_bytes()), crate::kj::binding::cap_label(&cap)],
-            )?;
+        conn.execute_batch("SAVEPOINT basis_write")?;
+        let written = (|| {
+            conn.execute("DELETE FROM context_binding_basis WHERE context_id = ?1", params![blob_param(context_id.as_bytes())])?;
+            for cap in grants.capabilities() {
+                conn.execute(
+                    "INSERT OR IGNORE INTO context_binding_basis (context_id, capability) VALUES (?1, ?2)",
+                    params![blob_param(context_id.as_bytes()), crate::kj::binding::cap_label(&cap)],
+                )?;
+            }
+            Ok::<(), KernelDbError>(())
+        })();
+        match written {
+            Ok(()) => Ok(conn.execute_batch("RELEASE basis_write")?),
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK TO basis_write; RELEASE basis_write");
+                Err(e)
+            }
         }
+    }
+
+    /// [`Self::upsert_context_binding`] and the grant basis, in one transaction.
+    pub fn upsert_context_binding_and_basis(
+        &mut self,
+        context_id: ContextId,
+        binding: &ContextToolBinding,
+        basis: &ContextToolBinding,
+    ) -> KernelDbResult<()> {
+        let tx = self.conn.transaction()?;
+        Self::write_binding(&tx, context_id, binding)?;
+        Self::write_basis_on(&tx, context_id, basis)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -775,6 +811,17 @@ impl KernelDb {
              BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END; \
              CREATE TRIGGER fail_binding_delete_w BEFORE DELETE ON context_bindings \
              BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+        )?;
+        Ok(())
+    }
+
+    /// Make every write of a grant basis row fail. Never compiled outside
+    /// test builds.
+    #[cfg(test)]
+    pub(crate) fn fail_binding_basis_writes_for_test(&self) -> KernelDbResult<()> {
+        self.conn.execute_batch(
+            "CREATE TRIGGER fail_basis_insert BEFORE INSERT ON context_binding_basis \
+             BEGIN SELECT RAISE(ABORT, 'simulated basis failure'); END",
         )?;
         Ok(())
     }

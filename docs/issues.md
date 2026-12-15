@@ -45,13 +45,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   live too, and a fork copies the source's stored entries without
   subtracting revocations (`mcp/binding.rs` `allows`, `broker.rs`
   `persist_binding`, `context_fork.rs`).
-- **Prune skipped inside a transaction.** Rotation, shadow creation, and a
-  latched root create read the file inside their transaction, where both
-  prunes return without running and the cache entry is forgotten; if the
-  file is reverted before the next autocommit check, the observed removal
-  is lost and rotation copies an unpruned activation (`authority.rs`
-  `load_observed`, `kj/rotate.rs`, `kj/shadow.rs`, `kj/character.rs`).
-  Resolve the file before the transaction for latched characters too.
 - **Broker cache races.** `take_narrowed_bindings` drains a shared list,
   so a second reader can return a pre-prune stored binding, and
   `list_visible_tools` re-caches it; `persist_binding` reads its ceiling
@@ -60,18 +53,12 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   that `facade:shell` covers `builtin.shell:*` tools, so a revoked facade
   does not block re-allowing a projected tool, and a narrow tool
   revocation is undone by a covering grant on refresh or rotation.
-- **Partial basis writes.** Refresh and rebind write the basis after the
-  binding, outside its transaction; `write_basis_on` deletes and inserts
-  without one when called alone. A fork of a converted source with no
+- **Partial basis writes.** A fork of a converted source with no
   binding row writes no basis, so a companion-style reset and re-allow is
   refused.
-- **Narrowing on an unusable file.** `kj binding reset` and `revoke` on a
-  converted context with a missing or broken file fail, though narrowing
-  should pass.
-- **Weak tests.** The lazy-seed test's last refusal comes from `grants`,
-  not the seed; the fork-revocation test never asserts the child lacks the
-  revoked entry; no test covers the in-transaction prune skip, concurrent
-  eviction, projected-tool revocation, or `bind` restoring a revocation.
+- **Weak tests.** The fork-revocation test never asserts the child lacks
+  the revoked entry; no test covers concurrent eviction, projected-tool
+  revocation, or `bind` restoring a revocation.
 - **Small gaps.** The guard's `readdir` does not run `check`, so a
   directory named `authority.toml` lists; `ceiling_for` treats a performer
   without a character sheet as unconverted instead of denying; `kj binding

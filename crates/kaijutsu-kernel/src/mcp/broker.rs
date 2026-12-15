@@ -844,6 +844,26 @@ impl Broker {
         context_id: ContextId,
         binding: ContextToolBinding,
     ) -> McpResult<()> {
+        self.set_binding_inner(context_id, binding, None).await
+    }
+
+    /// [`Self::set_binding`] that also replaces the context's grant basis, in
+    /// the same transaction as the binding.
+    pub async fn set_binding_with_basis(
+        self: &Arc<Self>,
+        context_id: ContextId,
+        binding: ContextToolBinding,
+        basis: &ContextToolBinding,
+    ) -> McpResult<()> {
+        self.set_binding_inner(context_id, binding, Some(basis)).await
+    }
+
+    async fn set_binding_inner(
+        self: &Arc<Self>,
+        context_id: ContextId,
+        binding: ContextToolBinding,
+        basis: Option<&ContextToolBinding>,
+    ) -> McpResult<()> {
         let old = self
             .bindings
             .read()
@@ -864,7 +884,7 @@ impl Broker {
             .collect();
 
         // Persist first so `Ok` guarantees durability across restarts.
-        self.persist_binding(context_id, &binding).await?;
+        self.persist_binding(context_id, &binding, basis).await?;
 
         self.bindings
             .write()
@@ -1215,6 +1235,7 @@ impl Broker {
         &self,
         context_id: ContextId,
         binding: &ContextToolBinding,
+        basis: Option<&ContextToolBinding>,
     ) -> McpResult<()> {
         let db = match self.db.read().await.clone() {
             Some(h) => h,
@@ -1242,8 +1263,10 @@ impl Broker {
                 });
             }
         }
-        guard
-            .upsert_context_binding(context_id, binding)
+        match basis {
+            Some(basis) => guard.upsert_context_binding_and_basis(context_id, binding, basis),
+            None => guard.upsert_context_binding(context_id, binding),
+        }
             .map_err(|e| McpError::BindingNotPersisted {
                 context: context_id,
                 reason: e.to_string(),
@@ -1492,7 +1515,7 @@ impl Broker {
         let names_before = binding.name_map.len();
         binding.apply_resolutions(resolutions);
         if binding.name_map.len() != names_before {
-            self.persist_binding(context_id, &binding).await?;
+            self.persist_binding(context_id, &binding, None).await?;
         }
         self.bindings
             .write()

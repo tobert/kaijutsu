@@ -488,6 +488,53 @@ async fn a_transaction_may_not_resolve_an_unsettled_authority_file_body() {
     .unwrap();
 }
 
+/// Settling observes a latched character's file too, so the prunes run
+/// outside the transaction. Falsified by a settle that returns for a latched
+/// character: the in-transaction read skips the prune and forgets the cache,
+/// and an edit reverted before the next check loses the observed removal.
+#[test]
+fn settling_a_latched_character_observes_the_file_before_the_transaction() {
+    crate::on_rc_thread(settling_a_latched_character_observes_the_file_before_the_transaction_body);
+}
+
+async fn settling_a_latched_character_observes_the_file_before_the_transaction_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    assert!(rig.run(&["binding", "allow", "exec", &ctx.to_hex()], &live_root(&rig.d, ctx)).await.is_ok());
+    rig.write(&file_with_exec_granted());
+    let db = rig.d.kernel_db().lock();
+    db.settle_authority(rig.performer).unwrap();
+    db.in_transaction(|db| db.placement_authority_for(rig.performer, crate::kernel_db::ContextPlacement::Kernel).map(|_| ()))
+        .unwrap();
+    rig.write(FILE);
+    assert!(db.binding_activations(ctx).unwrap().is_empty(), "the removal settle observed was applied");
+}
+
+/// A file that changed after it was settled is refused inside the
+/// transaction, where it could not be pruned. Falsified by a transaction that
+/// uses whatever it reads.
+#[test]
+fn a_transaction_refuses_a_file_that_changed_after_it_was_settled() {
+    crate::on_rc_thread(a_transaction_refuses_a_file_that_changed_after_it_was_settled_body);
+}
+
+async fn a_transaction_refuses_a_file_that_changed_after_it_was_settled_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    assert!(rig.run(&["binding", "allow", "exec", &ctx.to_hex()], &live_root(&rig.d, ctx)).await.is_ok());
+    let db = rig.d.kernel_db().lock();
+    db.settle_authority(rig.performer).unwrap();
+    rig.write(&file_with_exec_granted());
+    let err = db
+        .in_transaction(|db| db.placement_authority_for(rig.performer, crate::kernel_db::ContextPlacement::Kernel).map(|_| ()))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("settle"), "{err}");
+    // The next check still sees the change and prunes.
+    db.settle_authority(rig.performer).unwrap();
+    assert!(db.binding_activations(ctx).unwrap().is_empty());
+}
+
 /// Falsified by broker writes that persist stored grants the ceiling does not
 /// allow (`bind`, the bindings tool, and context-scoped server attach all go
 /// through `set_binding`); narrowing and unchanged entries still pass.
@@ -1263,4 +1310,81 @@ async fn a_context_with_no_basis_rows_is_seeded_from_its_stored_entries_body() {
     assert_eq!(rig.stored(ctx).capabilities(), vec![Capability::Fork]);
     let r = rig.run(&["binding", "allow", "exec"], &rc).await;
     assert!(matches!(r, KjResult::Err(_)), "seeding never goes above grants: {r:?}");
+}
+
+// ── unusable file, partial writes ───────────────────────────────────────
+
+/// Narrowing needs no file: `reset` and `revoke` on a converted context pass
+/// when the file is missing or broken, and a revoke is still recorded;
+/// widening keeps failing closed and names the file. Falsified by a verb
+/// that reads the file to narrow.
+#[test]
+fn narrowing_passes_on_an_unusable_file_and_widening_does_not() {
+    crate::on_rc_thread(narrowing_passes_on_an_unusable_file_and_widening_does_not_body);
+}
+
+async fn narrowing_passes_on_an_unusable_file_and_widening_does_not_body() {
+    for unusable in [None, Some("version = 9\n")] {
+        let rig = Rig::new(Some(FILE)).await;
+        let ctx = rig.create("c1").await;
+        let root = live_root(&rig.d, ctx);
+        let path = rig.root.path().join(TEST_PERFORMER).join("authority.toml");
+        match unusable {
+            None => std::fs::remove_file(&path).unwrap(),
+            Some(text) => std::fs::write(&path, text).unwrap(),
+        }
+        let r = rig.run(&["binding", "revoke", "fork", &ctx.to_hex()], &root).await;
+        assert!(r.is_ok(), "{unusable:?}: revoke narrows: {}", r.message());
+        assert_eq!(rig.d.kernel_db().lock().binding_revocations(ctx).unwrap(), vec![Capability::Fork], "{unusable:?}");
+        assert!(!rig.stored(ctx).allows(&Capability::Fork));
+        let r = rig.run(&["binding", "reset"], &privileged(ctx)).await;
+        assert!(r.is_ok(), "{unusable:?}: reset narrows: {}", r.message());
+        assert!(rig.stored(ctx).capabilities().is_empty());
+        for argv in [vec!["binding", "allow", "drift"], vec!["binding", "refresh"]] {
+            let r = rig.run(&argv, &root).await;
+            assert!(matches!(r, KjResult::Err(_)) && r.message().contains("authority.toml"), "{unusable:?} {argv:?}: {r:?}");
+        }
+        assert!(rig.stored(ctx).capabilities().is_empty(), "widening wrote nothing");
+    }
+}
+
+/// Refresh writes the binding and the basis together: a failed basis write
+/// leaves the old binding and the old basis. Falsified by a basis written
+/// after the binding outside its transaction.
+#[test]
+fn a_refresh_whose_basis_write_fails_leaves_no_half_state() {
+    crate::on_rc_thread(a_refresh_whose_basis_write_fails_leaves_no_half_state_body);
+}
+
+async fn a_refresh_whose_basis_write_fails_leaves_no_half_state_body() {
+    let rig = Rig::new(Some(&file_without_editor())).await;
+    let ctx = rig.create("c1").await;
+    let (stored, basis) = (rig.stored(ctx).capabilities(), rig.basis(ctx));
+    rig.write(FILE);
+    rig.d.kernel_db().lock().fail_binding_basis_writes_for_test().unwrap();
+    let r = rig.run(&["binding", "refresh", &ctx.to_hex()], &live_root(&rig.d, ctx)).await;
+    assert!(matches!(r, KjResult::Err(_)) && r.message().contains("simulated basis failure"), "{r:?}");
+    assert_eq!(rig.stored(ctx).capabilities(), stored, "the binding was not rewritten");
+    assert_eq!(rig.basis(ctx), basis, "the basis is as it was");
+    assert!(!rig.effective(ctx).await.allows(&Capability::Editor), "the broker cache agrees");
+}
+
+/// `write_binding_basis` alone is one unit: a failed insert keeps the old rows.
+#[test]
+fn a_failed_basis_write_keeps_the_old_basis() {
+    crate::on_rc_thread(a_failed_basis_write_keeps_the_old_basis_body);
+}
+
+async fn a_failed_basis_write_keeps_the_old_basis_body() {
+    let rig = Rig::new(Some(FILE)).await;
+    let ctx = rig.create("c1").await;
+    let before = rig.basis(ctx);
+    assert!(!before.is_empty());
+    let db = rig.d.kernel_db().lock();
+    db.fail_binding_basis_writes_for_test().unwrap();
+    let mut grants = ContextToolBinding::new();
+    grants.grant(Capability::Drive);
+    assert!(db.write_binding_basis(ctx, &grants).is_err());
+    drop(db);
+    assert_eq!(rig.basis(ctx), before, "the delete rolled back with the failed insert");
 }

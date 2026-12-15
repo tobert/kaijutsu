@@ -1685,11 +1685,8 @@ impl KjDispatcher {
         };
         match converted {
             Ok(Some((binding, file_grants))) => {
-                if let Err(e) = self.kernel().broker().set_binding(target_id, binding).await {
+                if let Err(e) = self.kernel().broker().set_binding_with_basis(target_id, binding, &file_grants).await {
                     return KjResult::Err(format!("kj context rebind: {e}"));
-                }
-                if let Err(e) = self.kernel_db().lock().write_binding_basis(target_id, &file_grants) {
-                    return KjResult::Err(format!("kj context rebind: the binding was rewritten but its grant basis was not: {e}"));
                 }
                 return KjResult::ok(format!(
                     "rebound context {} from its character's authority file; no rc create lifecycle ran, \
