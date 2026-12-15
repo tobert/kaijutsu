@@ -1,0 +1,6 @@
+# Native Gemini contexts accept person compose input; bridged client sessions
+# receive prompts in the external client host.
+set -e
+if test "${KJ_PLACEMENT:-native}" != "session"; then
+  . /config/rc/lib/create/S11-person-input.kai
+fi

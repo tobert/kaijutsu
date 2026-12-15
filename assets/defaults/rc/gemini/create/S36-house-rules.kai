@@ -1,0 +1,6 @@
+# Native contexts load workspace AGENTS.md into the cached system prompt;
+# bridged client sessions already load workspace rules in the host client.
+set -e
+if test "${KJ_PLACEMENT:-native}" != "session"; then
+  . /config/rc/lib/create/S36-house-rules.kai
+fi
