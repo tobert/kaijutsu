@@ -556,3 +556,132 @@ fn an_immediate_drift_into_the_session_reaches_the_next_hook_reply_once() {
         assert!(!again.contains("look at the beat"), "delivered once: {again:?}");
     });
 }
+
+/// `kj drift push <label> <text>` from the root context; `--stage` queues it.
+async fn push_drift(mcp: &kaijutsu_mcp::KaijutsuMcp, label: &str, text: &str, stage: bool) {
+    let contexts = remote(mcp).actor.list_contexts().await.unwrap();
+    let root = kaijutsu_client::choose_parent(None, &contexts).unwrap();
+    let mut args = vec!["drift".to_string(), "push".to_string()];
+    if stage {
+        args.push("--stage".to_string());
+    }
+    args.extend([label.to_string(), text.to_string()]);
+    let pushed = remote(mcp).actor.execute_kj_quiet(root.context_id, args).await.unwrap();
+    assert_eq!(pushed.exit_code, 0, "drift push: {} {}", pushed.stdout, pushed.stderr);
+}
+
+/// Replies to `make()` events until one carries `needle`, or the wait ends.
+async fn delivered_to(listener: &kaijutsu_mcp::hook_listener::HookListener, make: impl Fn() -> kaijutsu_mcp::hook_types::HookEvent, needle: &str) -> bool {
+    for _ in 0..100 {
+        if note(&listener.handle_event(make()).await).contains(needle) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+/// A subagent's tool call fires the parent's hooks. Drift for the session's
+/// main context is not the subagent's to take: it waits for the main agent's
+/// next hook, whether it was pushed straight or staged.
+/// Falsified by draining the main context on an event that names a principal.
+#[test]
+fn a_subagents_tool_hook_leaves_the_main_contexts_drift_for_the_main_agent() {
+    run_local(async {
+        let server = start_server().await;
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        assert_mirrored(&listener.handle_event(prompt(SID, "delegate")).await);
+        assert_mirrored(&listener.handle_event(subagent_start(SID, "agent-drift001", "Explore")).await);
+        let session = remote(&mcp).bound("claude-code", SID).await.unwrap();
+
+        push_drift(&mcp, &session.label, "immediate-main", false).await;
+        push_drift(&mcp, &session.label, "staged-main", true).await;
+
+        for _ in 0..20 {
+            let reply = note(&listener.handle_event(bash_before_in(SID, "agent-drift001", "Explore")).await);
+            assert!(!reply.contains("immediate-main"), "the subagent took the main agent's drift: {reply:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let mut delivered = String::new();
+        for _ in 0..100 {
+            delivered = note(&listener.handle_event(bash_before(SID)).await);
+            if delivered.contains("immediate-main") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(delivered.contains("[Drift from"), "the main agent still gets its drift: {delivered:?}");
+        assert!(delivered.contains("staged-main"), "staged too: {delivered:?}");
+        let again = note(&listener.handle_event(bash_before(SID)).await);
+        assert!(!again.contains("immediate-main"), "delivered once: {again:?}");
+    });
+}
+
+/// Drift addressed to a subagent's child context goes to that subagent's
+/// hooks, not the main agent's, and not another subagent's.
+/// Falsified by delivering by session rather than by principal.
+#[test]
+fn drift_for_a_subagents_context_reaches_that_subagents_next_hook_only() {
+    run_local(async {
+        let server = start_server().await;
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        assert_mirrored(&listener.handle_event(prompt(SID, "delegate")).await);
+        assert_mirrored(&listener.handle_event(subagent_start(SID, "agent-drift002", "Explore")).await);
+        assert_mirrored(&listener.handle_event(subagent_start(SID, "agent-drift003", "Plan")).await);
+        let bindings = subagent_bindings(&mcp, SID).await;
+        let label = bindings.iter().find(|b| b["subagent_id"] == "agent-drift002").unwrap()["label"].as_str().unwrap().to_string();
+
+        push_drift(&mcp, &label, "immediate-child", false).await;
+        push_drift(&mcp, &label, "staged-child", true).await;
+
+        for _ in 0..20 {
+            assert!(!note(&listener.handle_event(bash_before(SID)).await).contains("immediate-child"), "the main agent took it");
+            let other = note(&listener.handle_event(bash_before_in(SID, "agent-drift003", "Plan")).await);
+            assert!(!other.contains("immediate-child"), "another subagent took it: {other:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Staged drift reaches the addressed subagent. Immediate drift into a
+        // child is not delivered yet: the client watches only the joined
+        // context (docs/issues.md, "Hook drift into a subagent's child").
+        // Flip the immediate assertions when that is fixed.
+        let mut delivered = String::new();
+        for _ in 0..100 {
+            delivered = note(&listener.handle_event(bash_before_in(SID, "agent-drift002", "Explore")).await);
+            if delivered.contains("staged-child") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(delivered.contains("staged-child"), "the addressed subagent gets staged drift: {delivered:?}");
+        assert!(!delivered.contains("immediate-child"), "immediate child drift is a known gap; if this fails, flip it: {delivered:?}");
+        let again = note(&listener.handle_event(bash_before_in(SID, "agent-drift002", "Explore")).await);
+        assert!(!again.contains("staged-child"), "delivered once: {again:?}");
+    });
+}
+
+/// A principal with no bound child context takes nothing, binds nothing, and
+/// leaves the main agent's drift queued.
+/// Falsified by falling back to the main context, or by binding from a tool hook.
+#[test]
+fn a_principal_with_no_bound_context_takes_no_drift_and_binds_none() {
+    run_local(async {
+        let server = start_server().await;
+        let mcp = connect_mcp(&server, None);
+        let listener = listener_for(&mcp);
+        wait_connected(&mcp).await;
+        assert_mirrored(&listener.handle_event(prompt(SID, "listening")).await);
+        let session = remote(&mcp).bound("claude-code", SID).await.unwrap();
+        push_drift(&mcp, &session.label, "still queued", true).await;
+
+        for _ in 0..5 {
+            let reply = note(&listener.handle_event(bash_before_in(SID, "agent-unbound1", "Explore")).await);
+            assert!(!reply.contains("still queued"), "{reply:?}");
+        }
+        assert!(subagent_bindings(&mcp, SID).await.is_empty(), "a tool hook binds nothing");
+        assert!(delivered_to(&listener, || bash_before(SID), "still queued").await, "the main agent's drift was left queued");
+    });
+}

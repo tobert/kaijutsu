@@ -250,3 +250,12 @@ pub async fn wait_connected(mcp: &KaijutsuMcp) {
 }
 
 pub type SharedSession = Arc<Mutex<Option<String>>>;
+
+/// A tool call fired from inside a subagent: Claude Code runs the parent
+/// session's hooks and names the subagent in `agent_id`/`agent_type`.
+pub fn bash_before_in(sid: &str, agent_id: &str, kind: &str) -> HookEvent {
+    adapt(serde_json::json!({
+        "session_id": sid, "hook_event_name": "PreToolUse", "tool_name": "Bash",
+        "tool_input": {"command": "ls"}, "agent_id": agent_id, "agent_type": kind,
+    }))
+}

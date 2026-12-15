@@ -247,6 +247,24 @@ impl HookListener {
         remote.bound(&agent, &session_id).await.map(|bound| bound.context_id)
     }
 
+    /// The context whose drift this event may take. An event from the main
+    /// agent takes the session's context. One from a subagent (Claude Code
+    /// fires the parent's hooks for its tool calls) takes only that
+    /// subagent's already-bound child, and nothing when none is bound.
+    async fn drift_target(&self, event: &HookEvent) -> Option<ContextId> {
+        let Some(principal) = event.principal_id.as_deref().filter(|p| !p.trim().is_empty()) else {
+            return self.current_context().await;
+        };
+        // A helper (no agent type) shares the session's `misc` child.
+        let id = if is_helper(event) { MISC_SUBAGENT } else { principal };
+        let remote = self.remote.as_ref()?;
+        let session_id = self.session_for(event).ok()?;
+        remote
+            .bound_subagent(&self.agent_name_for(event), &session_id, id)
+            .await
+            .map(|bound| bound.context_id)
+    }
+
     /// Create a listener backed by a local-only store.
     pub fn local(store: SharedBlockStore, context_id: ContextId) -> Self {
         Self {
@@ -659,7 +677,7 @@ impl HookListener {
         // names takes drift on every event, as before adapters existed.
         let carries = crate::hook_adapter::HookSource::from_event_source(&event.source)
             .is_none_or(|source| source.carries_context(&event.event));
-        let response = if carries { self.maybe_inject_drift().await } else { HookResponse::allow() };
+        let response = if carries { self.maybe_inject_drift(event).await } else { HookResponse::allow() };
         match author_error {
             Some(err) => {
                 let note = format!("[kaijutsu-mcp mirror error] {err}");
@@ -989,8 +1007,8 @@ impl HookListener {
         }
     }
 
-    async fn maybe_inject_drift(&self) -> HookResponse {
-        let Some(ctx_id) = self.current_context().await else {
+    async fn maybe_inject_drift(&self, event: &HookEvent) -> HookResponse {
+        let Some(ctx_id) = self.drift_target(event).await else {
             return HookResponse::allow();
         };
 
@@ -2159,11 +2177,15 @@ mod tests {
                 );
                 assert_eq!(source.response(name, &reply), None, "{source:?} {name}");
             }
-            let reply = listener.handle_event(event("UserPromptSubmit")).await;
+            // A prompt is the main agent's: no principal.
+            let prompt = || source.adapt(serde_json::json!({
+                "session_id": "session-a", "hook_event_name": "UserPromptSubmit", "prompt": "next",
+            })).unwrap();
+            let reply = listener.handle_event(prompt()).await;
             let output = source.response("UserPromptSubmit", &reply)
                 .expect("the next eligible hook receives the drift");
             assert!(output.contains("check the score"), "{source:?}: {output}");
-            let again = listener.handle_event(event("UserPromptSubmit")).await;
+            let again = listener.handle_event(prompt()).await;
             assert!(!again.context.as_deref().unwrap_or_default().contains("check the score"), "{source:?}");
         }
 
@@ -2182,6 +2204,45 @@ mod tests {
         raw.source = "raw-producer".to_string();
         let reply = listener.handle_event(raw).await;
         assert!(reply.context.as_deref().unwrap_or_default().contains("raw producer"), "{reply:?}");
+    }
+
+    /// Claude's `agent_id` and Codex's `agent_id`/`subagent_id` name a
+    /// principal; its drift is not the main context's to give away.
+    #[tokio::test]
+    async fn an_event_naming_a_principal_leaves_the_main_contexts_drift_queued() {
+        use crate::hook_adapter::HookSource;
+        let payloads = [
+            (HookSource::Claude, serde_json::json!({"agent_id": "a-1", "agent_type": "Explore"})),
+            (HookSource::Codex, serde_json::json!({"agent_id": "a-1", "agent_type": "Explore"})),
+            (HookSource::Codex, serde_json::json!({"subagent_id": "a-1", "subagent_type": "Explore"})),
+        ];
+        for (source, extra) in payloads {
+            let (listener, _store, ctx) = local_listener_with_context();
+            listener.subscriptions.push_local_drift(ctx, crate::subscriptions::DriftRecord {
+                id: 1,
+                source_ctx: ContextId::new().to_hex(),
+                target_ctx: ctx.to_hex(),
+                content: "main only".into(),
+                source_model: "test-model".into(),
+                drift_kind: "push".into(),
+                created_at: 100,
+            });
+            let mut native = serde_json::json!({
+                "session_id": "session-a", "hook_event_name": "PostToolUse",
+                "tool_name": "Bash", "tool_input": {"command": "ls"},
+            });
+            native.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let from_subagent = listener.handle_event(source.adapt(native).unwrap()).await;
+            assert_eq!(from_subagent.context, None, "{source:?}: a principal takes no main-context drift");
+
+            let main = source.adapt(serde_json::json!({
+                "session_id": "session-a", "hook_event_name": "PostToolUse",
+                "tool_name": "Bash", "tool_input": {"command": "ls"},
+            })).unwrap();
+            let delivered = listener.handle_event(main.clone()).await;
+            assert!(delivered.context.as_deref().unwrap_or_default().contains("main only"), "{source:?}: {delivered:?}");
+            assert_eq!(listener.handle_event(main).await.context, None, "{source:?}: once");
+        }
     }
 
     #[tokio::test]
@@ -2208,7 +2269,7 @@ mod tests {
         let guard = hub.register_subscriber(vec![
             crate::subscriptions::SubscriptionUri::Drift(ctx_id),
         ]);
-        let suppressed = listener.maybe_inject_drift().await;
+        let suppressed = listener.maybe_inject_drift(&empty_hook_event("tool.before")).await;
         assert_eq!(
             suppressed.context, None,
             "hook drift injection must be suppressed while a drift subscriber is active"

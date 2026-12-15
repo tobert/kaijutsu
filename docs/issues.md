@@ -80,11 +80,14 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - A drift resource read consumes drifts (`drift_cancel` remotely,
   `drain_local_drifts` locally). Decide whether a read is idempotent; if so,
   move consumption to an explicit acknowledgment.
-- Hook drift is taken only on events the host prints context for
-  (`HookSource::carries_context`), but only local drift is tested. Add an e2e
-  beside `session_mirror_e2e.rs`'s once-only drift test: `kj drift push
-  --stage`, drive `Stop`, assert the queue still holds it, then `PostToolUse`
-  delivers it once.
+- Hook drift into a subagent's child context: an immediate (non `--stage`)
+  `kj drift push` into a bound subagent's child is never delivered by hooks in
+  remote mode. The MCP client's block subscription covers only the joined top
+  context, so `drain_local_drifts(child)` is always empty; only staged drift
+  reaches a child. Fix by watching the child while its binding is live, or by
+  fetching the child's drift blocks on demand. `session_mirror_e2e.rs` pins
+  today's behavior. Unknown: a typed subagent's tool hooks must carry
+  `agent_type`, else `is_helper` routes them to the `misc` child.
 - `maybe_inject_drift` drains local drift before awaiting the staged queue;
   a hook-budget timeout in between drops the drained lines. A failed
   `drift_cancel` after a staged drift is copied delivers it again next hook.

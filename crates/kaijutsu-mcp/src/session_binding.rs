@@ -182,6 +182,13 @@ impl RemoteState {
         state.bound.get(&Key { agent: agent.into(), session_id: session_id.into(), subagent_id: None }).cloned()
     }
 
+    /// The cached binding for one subagent of a session, without attaching.
+    pub async fn bound_subagent(&self, agent: &str, session_id: &str, subagent_id: &str) -> Option<Bound> {
+        let mut state = self.bindings.lock().await;
+        state.sync_epoch(self.actor.connection_epoch());
+        state.bound.get(&Key { agent: agent.into(), session_id: session_id.into(), subagent_id: Some(subagent_id.into()) }).cloned()
+    }
+
     /// Archive one subagent's context and drop its binding, bounded by
     /// `timeout`.
     pub async fn archive_subagent(

@@ -199,6 +199,12 @@ names its own: `kaijutsu-mcp --connect --session <name>` binds as agent
 (`contrib/kjmcp.py`). `kj whoami` names the context and the session it
 mirrors.
 
+Hook drift is routed by principal. Claude Code fires the parent session's
+hooks for a subagent's tool calls, so an event with no `agent_id` takes the
+main context's drift, and one that names a subagent takes only its already
+bound child's staged drift (nothing, if none is bound) and never the main
+context's.
+
 `kjc` (`crates/kaijutsu-cli`) is a portal for occasional work from outside:
 `kjc kj <verb>` or `kjc sh '<command>'`. With no `--context` it binds the
 session `kjc` (agent `kjc`, or `--session <name>`), so every call lands in one
