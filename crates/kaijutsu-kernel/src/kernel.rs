@@ -116,6 +116,10 @@ pub struct Kernel {
     track_timelines: dashmap::DashMap<kaijutsu_types::TrackId, crate::hyoushigi::SharedTimeline>,
     /// Ingress to the server's beat scheduler (`None` in embedded/test setups).
     beat_ingress: OnceLock<tokio::sync::mpsc::UnboundedSender<crate::hyoushigi::BeatRequest>>,
+    // Only the disposable lab constructor supplies a guest. Feature unification
+    // alone must not put an interpreter in a normal kernel.
+    #[cfg(all(feature = "monty-experiment", feature = "test-util"))]
+    pub(crate) monty_lab: Option<fn(std::sync::Weak<crate::mcp::Broker>, kaijutsu_types::ContextId) -> Arc<dyn kaish_kernel::Tool>>,
     /// RAII guard that removes `new_ephemeral()`'s temp dir on drop.
     temp_cleanup: Option<std::sync::Arc<TempDirGuard>>,
     /// Synced council server state.
@@ -250,6 +254,18 @@ impl Kernel {
         ).await
     }
 
+    /// Build a disposable lab only. Never install a guest on an existing kernel.
+    #[cfg(all(feature = "monty-experiment", feature = "test-util"))]
+    pub async fn new_monty_lab(
+        tool: fn(std::sync::Weak<crate::mcp::Broker>, kaijutsu_types::ContextId) -> Arc<dyn kaish_kernel::Tool>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(monty_types::BASELINE_MEMORY.load(std::sync::atomic::Ordering::Relaxed) != usize::MAX,
+            "the disposable Monty allocator is not armed");
+        let mut kernel = Self::new_ephemeral_with_threads("monty-lab", 1).await;
+        kernel.monty_lab = Some(tool);
+        Ok(kernel)
+    }
+
     /// Create an ephemeral kernel rooted at a unique temp dir (removed on drop).
     pub async fn new_ephemeral(name: impl Into<String>) -> Self {
         Self::new_ephemeral_with_threads(name, crate::runtime::worker::default_pool_threads()).await
@@ -350,6 +366,8 @@ impl Kernel {
             timelines: dashmap::DashMap::new(),
             track_timelines: dashmap::DashMap::new(),
             beat_ingress: OnceLock::new(),
+            #[cfg(all(feature = "monty-experiment", feature = "test-util"))]
+            monty_lab: None,
             temp_cleanup: None,
             council_sync: crate::council::sync::CouncilSync::default(),
             endpoints: crate::llm::endpoint::Endpoints::default(),

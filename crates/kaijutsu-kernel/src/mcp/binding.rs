@@ -127,7 +127,11 @@ pub fn is_context_scoped(instance: &InstanceId) -> bool {
 /// Builtin instances `*` never covers; an rc directory grants them by name.
 /// `builtin.turn` offers `done`, which changes how a turn ends.
 /// `builtin.notes` grants access to a performer's track notes.
-pub const OPT_IN_INSTANCES: &[&str] = &["builtin.turn", "builtin.notes"];
+pub const OPT_IN_INSTANCES: &[&str] = &[
+    "builtin.turn", "builtin.notes",
+    #[cfg(all(feature = "monty-experiment", feature = "test-util"))]
+    "builtin.monty",
+];
 
 /// True if `*` covers `instance`.
 fn star_covers(instance: &InstanceId) -> bool {
