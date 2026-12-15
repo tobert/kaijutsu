@@ -253,7 +253,7 @@ pub(crate) fn create_lifecycle_report(db: &KernelDb, context: ContextId) -> Resu
         .map(|s| s.path)
         .collect();
     let denials: Vec<serde_json::Value> = db
-        .authority_denials_since(context, run.started_at)
+        .authority_denials_within(context, run.started_at, run.finished_at)
         .map_err(|e| e.to_string())?
         .into_iter()
         .map(|d| serde_json::json!({ "entry": d.entry, "placement": d.placement, "file": d.file }))
