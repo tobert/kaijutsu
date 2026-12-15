@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use super::types::InstanceId;
+use kaijutsu_types::ContextId;
 
 /// Resolved tool name → (instance, original tool name).
 pub type ResolvedName = (InstanceId, String);
@@ -75,6 +76,7 @@ pub const KNOWN_AUTHORITIES: &[&str] = &[
     "system",
     "house",
     "senpai",
+    "context-servers",
 ];
 
 /// Builtin broker instances that are the in-kernel **projection** of a facade,
@@ -244,9 +246,45 @@ pub enum Capability {
     /// ledger and character list, and see those verbs in `kj help` without
     /// holding `house` or `operator`.
     Senpai,
+    /// Hold the MCP servers a client declared for *this* context
+    /// (`context.<this context's hex>.<name>`, [`CONTEXT_SCOPED_PREFIX`]),
+    /// and nothing scoped to another context. An authority file cannot name
+    /// such an instance (its id embeds a context id that does not exist yet),
+    /// and `*` never covers them, so this entry is how a converted character
+    /// lets a context run the servers its own client declares. It only
+    /// raises the ceiling: the stored binding still needs the explicit
+    /// instance grant `declare_here` writes. Needs the context the binding
+    /// was read for ([`ContextToolBinding::scope`]); with none it covers
+    /// nothing. Like every authority, not implied by `*`, and it implies no
+    /// other instance.
+    ContextServers,
+}
+
+/// True if `instance` is a context-scoped server declared for `scope`.
+fn is_scoped_to(instance: &InstanceId, scope: Option<ContextId>) -> bool {
+    scope.is_some_and(|ctx| {
+        instance
+            .as_str()
+            .strip_prefix(CONTEXT_SCOPED_PREFIX)
+            .and_then(|rest| rest.strip_prefix(ctx.to_hex().as_str()))
+            .is_some_and(|rest| rest.starts_with('.'))
+    })
 }
 
 impl Capability {
+    /// [`Self::covers`] for a context whose own scoped servers are in play:
+    /// `context-servers` also covers instances and tools declared for
+    /// `scope`. Without a scope it covers none (fail closed for a grant;
+    /// callers deciding a revocation must pass the scope).
+    pub fn covers_in(&self, other: &Capability, scope: Option<ContextId>) -> bool {
+        match (self, other) {
+            (Capability::ContextServers, Capability::Instance(i) | Capability::Tool { instance: i, .. }) => {
+                is_scoped_to(i, scope)
+            }
+            _ => self.covers(other),
+        }
+    }
+
     /// Whether holding or revoking `self` also settles `other`: the entry
     /// itself, an instance over its tools, `*` over instances and their
     /// tools, `facade:*` over facades, and a facade over the builtin
@@ -287,6 +325,7 @@ impl Capability {
             Capability::System => "system",
             Capability::House => "house",
             Capability::Senpai => "senpai",
+            Capability::ContextServers => "context-servers",
             _ => return None,
         })
     }
@@ -307,6 +346,7 @@ impl Capability {
             "system" => Capability::System,
             "house" => Capability::House,
             "senpai" => Capability::Senpai,
+            "context-servers" => Capability::ContextServers,
             _ => return None,
         })
     }
@@ -357,6 +397,11 @@ pub struct ContextToolBinding {
     /// the authority service does not bound.
     #[serde(skip)]
     pub revoked: Vec<Capability>,
+    /// The context this binding was read for, attached with the ceiling and
+    /// never stored (so a fork cannot copy it to another context). It is what
+    /// `context-servers` is scoped to; `None` makes that entry cover nothing.
+    #[serde(skip)]
+    pub scope: Option<ContextId>,
 }
 
 impl ContextToolBinding {
@@ -369,6 +414,25 @@ impl ContextToolBinding {
         ceiling.ceiling = None;
         self.ceiling = Some(Box::new(ceiling));
         self
+    }
+
+    /// This binding (and its ceiling) read for `context`.
+    pub fn with_scope(mut self, context: ContextId) -> Self {
+        self.scope = Some(context);
+        if let Some(c) = self.ceiling.as_mut() {
+            c.scope = Some(context);
+        }
+        self
+    }
+
+    /// The context this binding answers for: its own, else its ceiling's.
+    pub fn effective_scope(&self) -> Option<ContextId> {
+        self.scope.or_else(|| self.ceiling.as_ref().and_then(|c| c.scope))
+    }
+
+    /// True if this binding's `context-servers` entry covers `instance`.
+    fn context_servers_cover(&self, instance: &InstanceId, scope: Option<ContextId>) -> bool {
+        self.authorities.contains("context-servers") && is_scoped_to(instance, scope)
     }
 
     /// This binding with `revoked` recorded as denied at every check.
@@ -481,12 +545,25 @@ impl ContextToolBinding {
     /// facade gate at the RPC layer. Deny-by-default: anything not positively
     /// granted is denied.
     pub fn allows(&self, cap: &Capability) -> bool {
-        self.stored_allows(cap) && self.ceiling_allows(cap) && !self.revoked.iter().any(|r| r.covers(cap))
+        self.stored_allows(cap) && self.ceiling_allows(cap) && !self.revoked.iter().any(|r| r.covers_in(cap, self.effective_scope()))
     }
 
     /// The ceiling's answer alone (true with none attached).
-    fn ceiling_allows(&self, cap: &Capability) -> bool {
-        self.ceiling.as_ref().is_none_or(|c| c.stored_allows(cap))
+    pub fn ceiling_allows(&self, cap: &Capability) -> bool {
+        self.ceiling.as_ref().is_none_or(|c| c.ceiling_permits(cap))
+    }
+
+    /// This binding read as a ceiling: its stored grants, plus the context's
+    /// own scoped servers when it holds `context-servers`. Whoever checks a
+    /// ceiling directly (rather than through [`Self::allows`]) comes here.
+    pub fn ceiling_permits(&self, cap: &Capability) -> bool {
+        self.stored_allows(cap)
+            || match cap {
+                Capability::Instance(i) | Capability::Tool { instance: i, .. } => {
+                    self.context_servers_cover(i, self.scope)
+                }
+                _ => false,
+            }
     }
 
     /// [`Self::allows`] against the stored grants alone.
@@ -524,7 +601,8 @@ impl ContextToolBinding {
             | Capability::Editor
             | Capability::System
             | Capability::House
-            | Capability::Senpai => {
+            | Capability::Senpai
+            | Capability::ContextServers => {
                 cap.authority_name().is_some_and(|n| self.authorities.contains(n))
             }
         }
@@ -569,7 +647,8 @@ impl ContextToolBinding {
             | Capability::Editor
             | Capability::System
             | Capability::House
-            | Capability::Senpai) => {
+            | Capability::Senpai
+            | Capability::ContextServers) => {
                 if let Some(n) = c.authority_name() {
                     self.authorities.insert(n.to_string());
                 }
@@ -645,7 +724,8 @@ impl ContextToolBinding {
             | Capability::Editor
             | Capability::System
             | Capability::House
-            | Capability::Senpai => {
+            | Capability::Senpai
+            | Capability::ContextServers => {
                 if let Some(n) = cap.authority_name() {
                     self.authorities.remove(n);
                 }
@@ -964,6 +1044,7 @@ mod tests {
             Capability::System,
             Capability::House,
             Capability::Senpai,
+            Capability::ContextServers,
         ] {
             assert!(
                 !b.allows(&cap),
@@ -988,6 +1069,7 @@ mod tests {
             Capability::System,
             Capability::House,
             Capability::Senpai,
+            Capability::ContextServers,
         ] {
             let mut b = ContextToolBinding::new();
             assert!(!b.allows(&cap), "{cap:?} granted on a fresh binding");
@@ -1005,6 +1087,99 @@ mod tests {
             assert!(!b.allows(&cap), "{cap:?} survived revoke");
             assert!(b.is_empty(), "binding not empty after revoking sole authority");
         }
+    }
+
+    fn scoped(ctx: ContextId, name: &str) -> InstanceId {
+        InstanceId::new(format!("{CONTEXT_SCOPED_PREFIX}{}.{name}", ctx.to_hex()))
+    }
+
+    /// A converted-style binding: `stored` holds the instance, the ceiling
+    /// names only `context-servers`, both read for `ctx`.
+    fn read_for(ctx: ContextId, held: &[InstanceId], ceiling_has: bool) -> ContextToolBinding {
+        let mut stored = ContextToolBinding::new();
+        for i in held {
+            stored.grant(Capability::Instance(i.clone()));
+        }
+        let mut ceiling = ContextToolBinding::new();
+        if ceiling_has {
+            ceiling.grant(Capability::ContextServers);
+        }
+        stored.with_ceiling(ceiling).with_scope(ctx)
+    }
+
+    /// Falsified by a ceiling that cannot admit a context-scoped instance, or
+    /// one that admits another context's.
+    #[test]
+    fn context_servers_admits_only_this_contexts_scoped_instances() {
+        let (me, other) = (ContextId::new(), ContextId::new());
+        let mine = scoped(me, "srv");
+        let theirs = scoped(other, "srv");
+        let b = read_for(me, &[mine.clone(), theirs.clone()], true);
+        assert!(b.is_allowed(&mine), "own scoped instance");
+        assert!(b.allows_tool(&mine, "t"), "Instance and Tool queries agree");
+        assert!(!b.is_allowed(&theirs), "another context's instance is never admitted");
+        assert!(!b.allows_tool(&theirs, "t"));
+        // The prefix match is exact: a hex that merely starts with ours, or no
+        // separator, is not ours.
+        let longer = InstanceId::new(format!("{CONTEXT_SCOPED_PREFIX}{}x.srv", me.to_hex()));
+        assert!(!read_for(me, &[longer.clone()], true).is_allowed(&longer));
+        // Without the entry in the ceiling the stored grant is cut.
+        assert!(!read_for(me, &[mine.clone()], false).is_allowed(&mine));
+        // The entry raises the ceiling only: the stored binding must hold it.
+        assert!(!read_for(me, &[], true).is_allowed(&mine));
+        // Nothing but context-scoped instances of this context rides on it.
+        let mut stored = ContextToolBinding::new();
+        stored.grant(Capability::Instance(InstanceId::new("builtin.file")));
+        let mut ceiling = ContextToolBinding::new();
+        ceiling.grant(Capability::ContextServers);
+        assert!(!stored.with_ceiling(ceiling).with_scope(me).is_allowed(&InstanceId::new("builtin.file")));
+    }
+
+    /// Falsified by a binding with no scope treating `context-servers` as
+    /// covering something.
+    #[test]
+    fn context_servers_without_a_scope_covers_nothing() {
+        let me = ContextId::new();
+        let mine = scoped(me, "srv");
+        let mut stored = ContextToolBinding::new();
+        stored.grant(Capability::Instance(mine.clone()));
+        let mut ceiling = ContextToolBinding::new();
+        ceiling.grant(Capability::ContextServers);
+        let b = stored.with_ceiling(ceiling);
+        assert!(b.scope.is_none() && !b.is_allowed(&mine));
+        assert!(!Capability::ContextServers.covers(&Capability::Instance(mine.clone())));
+        assert!(!Capability::ContextServers.covers_in(&Capability::Instance(mine), None));
+    }
+
+    /// Falsified by `*` implying `context-servers` or the reverse.
+    #[test]
+    fn star_and_context_servers_imply_nothing_of_each_other() {
+        let me = ContextId::new();
+        let mut star = ContextToolBinding::new();
+        star.grant(Capability::AllInstances);
+        assert!(!star.allows(&Capability::ContextServers));
+        assert!(!star.clone().with_scope(me).is_allowed(&scoped(me, "srv")), "`*` still excludes scoped ids");
+        let mut cs = ContextToolBinding::new();
+        cs.grant(Capability::ContextServers);
+        assert!(!cs.allows(&Capability::AllInstances));
+        assert!(!cs.is_allowed(&InstanceId::new("builtin.file")));
+        assert!(!Capability::AllInstances.covers(&Capability::ContextServers));
+        assert!(!Capability::ContextServers.covers(&Capability::AllInstances));
+        assert!(!Capability::ContextServers.covers_in(&Capability::Instance(InstanceId::new("builtin.file")), Some(me)));
+    }
+
+    /// Falsified by a revocation of `context-servers` that leaves the
+    /// context's own scoped servers allowed, or one that widens to others.
+    #[test]
+    fn revoking_context_servers_denies_the_scoped_servers_it_covers() {
+        let me = ContextId::new();
+        let (a, b_) = (scoped(me, "a"), scoped(me, "b"));
+        let held = read_for(me, &[a.clone(), b_.clone()], true);
+        assert!(held.is_allowed(&a) && held.is_allowed(&b_));
+        let broad = held.clone().with_revocations(vec![Capability::ContextServers]);
+        assert!(!broad.is_allowed(&a) && !broad.is_allowed(&b_) && !broad.allows_tool(&a, "t"));
+        let one = held.with_revocations(vec![Capability::Instance(a.clone())]);
+        assert!(!one.is_allowed(&a) && one.is_allowed(&b_), "an instance revocation denies just that one");
     }
 
     #[test]

@@ -1300,7 +1300,7 @@ impl Broker {
         }
         let old = read.binding.as_ref().map(|b| b.capabilities()).unwrap_or_default();
         for cap in binding.capabilities().into_iter().filter(|c| !old.contains(c)) {
-            if read.checks.ceiling.as_ref().is_some_and(|ceiling| !ceiling.allows(&cap)) {
+            if !read.checks.ceiling_allows(&cap) {
                 let origin = guard.authority_origin(context_id).ok().flatten().unwrap_or_default();
                 return Err(McpError::BindingNotPersisted {
                     context: context_id,
@@ -1310,7 +1310,7 @@ impl Broker {
                     ),
                 });
             }
-            if let Some(revoked) = read.checks.revoked.iter().find(|r| r.covers(&cap)) {
+            if let Some(revoked) = read.checks.revoked.iter().find(|r| r.covers_in(&cap, Some(context_id))) {
                 return Err(McpError::BindingNotPersisted {
                     context: context_id,
                     reason: format!(
@@ -1395,6 +1395,7 @@ impl Broker {
     fn stored_only(mut binding: ContextToolBinding) -> ContextToolBinding {
         binding.ceiling = None;
         binding.revoked.clear();
+        binding.scope = None;
         binding
     }
 

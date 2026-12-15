@@ -73,7 +73,8 @@ enum BindingCommand {
     Allow {
         /// Capability: <instance> | <instance>:<tool> | facade:<name> | * |
         /// facade:* | admin | drive | fork | drift | transport | cc | senpai |
-        /// operator | config-write | exec | editor | system | house
+        /// operator | config-write | exec | editor | system | house |
+        /// context-servers
         cap: String,
         /// Target context: . (default) | .parent | <label> | <hex prefix>
         ctx: Option<String>,
@@ -768,7 +769,8 @@ pub(crate) fn cap_label(cap: &Capability) -> String {
         | Capability::House
         | Capability::Senpai
         | Capability::Exec
-        | Capability::Editor => cap
+        | Capability::Editor
+        | Capability::ContextServers => cap
             .authority_name()
             .expect("authority variant has a token")
             .to_string(),
@@ -1012,6 +1014,8 @@ mod tests {
         assert_eq!(cap_label(&Capability::Cc), "cc");
         assert_eq!(parse_capability("operator").unwrap(), Capability::Operator);
         assert_eq!(parse_capability("editor").unwrap(), Capability::Editor);
+        assert_eq!(parse_capability("context-servers").unwrap(), Capability::ContextServers);
+        assert_eq!(cap_label(&Capability::ContextServers), "context-servers");
         assert!(parse_capability("").is_err());
         assert!(parse_capability("builtin.file:").is_err());
         assert!(parse_capability("facade:").is_err());

@@ -18,7 +18,7 @@ and changing a character's `rc_dir` never changes its authority.
 version = 1
 
 [native]                  # a kernel-placed context
-grants = ["facade:shell", "drive", "drift", "fork"]
+grants = ["facade:shell", "drive", "drift", "fork", "context-servers"]
 optional = ["exec"]       # off until the operator turns it on for one context
 
 [client]                  # a client-driven context (contexts.placement = client)
@@ -29,6 +29,19 @@ Each entry uses the `kj binding allow` vocabulary (`docs/tools.md`). A
 placement without a table is unsupported: the kernel refuses to create a
 context there. Nothing falls back from one table to the other, and nothing is
 implied: `*` still does not imply authorities such as `drive` or `house`.
+
+`context-servers` is the entry for MCP servers a client declares for a context
+(`declareContextMcpServers`). Each runs as `context.<context hex>.<name>`, an id
+no file can list because the context does not exist yet, and `*` never covers
+it. With `context-servers` in `grants` (or activated from `optional`), a
+context may hold the servers declared for that same context and none declared
+for another, so a fork's child never uses its parent's. It raises the ceiling
+only: the declaring path still writes the explicit instance grant. It implies
+no other instance, `*` does not imply it, and revocations apply:
+`kj binding revoke context-servers` denies all of the context's own scoped
+servers, and revoking one `context.<hex>.<name>` denies only that one. Without
+the entry a declared server is refused on a converted character, naming the
+file.
 
 The kernel reads the file from the host. The `/config` mount refuses
 `rc/*/authority.toml` for read and write, so no context and no `kj` verb can

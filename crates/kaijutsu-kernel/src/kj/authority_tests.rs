@@ -1497,3 +1497,160 @@ async fn a_failed_basis_write_keeps_the_old_basis_body() {
     drop(db);
     assert_eq!(rig.basis(ctx), before, "the delete rolled back with the failed insert");
 }
+
+// ── context-servers ─────────────────────────────────────────────────────
+
+/// `FILE` plus the `context-servers` entry as a grant (native) and as an
+/// optional entry (client).
+const FILE_CONTEXT_SERVERS: &str = r#"version = 1
+
+[native]
+grants = ["facade:shell", "builtin.file", "fork", "context-servers"]
+
+[client]
+grants = ["cc"]
+optional = ["context-servers"]
+"#;
+
+fn scoped_id(ctx: ContextId, name: &str) -> InstanceId {
+    InstanceId::new(format!("context.{}.{name}", ctx.to_hex()))
+}
+
+/// Falsified by a file that cannot admit a client-declared server: the bind
+/// `declare_here` makes is refused naming the file, and with `context-servers`
+/// listed it passes for this context's own instance only.
+#[test]
+fn context_servers_lets_a_context_hold_its_own_declared_servers() {
+    crate::on_rc_thread(context_servers_lets_a_context_hold_its_own_declared_servers_body);
+}
+
+async fn context_servers_lets_a_context_hold_its_own_declared_servers_body() {
+    // Without the entry: refused, naming the file.
+    let without = Rig::new(Some(FILE)).await;
+    let c0 = without.create("c0").await;
+    let err = without.d.kernel().broker().bind(c0, scoped_id(c0, "srv")).await.unwrap_err().to_string();
+    assert!(err.contains("authority"), "{err}");
+
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let ctx = rig.create("c1").await;
+    let other = rig.create("c2").await;
+    let broker = rig.d.kernel().broker().clone();
+    let mine = scoped_id(ctx, "srv");
+    broker.bind(ctx, mine.clone()).await.expect("own scoped server is under the ceiling");
+    let eff = rig.effective(ctx).await;
+    assert!(eff.is_allowed(&mine) && eff.allows_tool(&mine, "t"));
+    // Another context's instance: refused to bind, and never allowed.
+    let theirs = scoped_id(other, "srv");
+    assert!(broker.bind(ctx, theirs.clone()).await.is_err(), "another context's server is above the ceiling");
+    assert!(!rig.effective(ctx).await.is_allowed(&theirs));
+    // `*` stays out of it, and so does every non-scoped instance.
+    assert!(broker.bind(ctx, InstanceId::new("builtin.block")).await.is_err());
+    // Even if a row for the other context's instance is forced into the
+    // stored binding, the ceiling cuts it.
+    {
+        let mut db = rig.d.kernel_db().lock();
+        let mut forced = db.get_context_binding(ctx).unwrap().unwrap();
+        forced.ceiling = None;
+        forced.grant(Capability::Instance(theirs.clone()));
+        db.upsert_context_binding(ctx, &forced).unwrap();
+    }
+    broker.forget_cached_bindings_for_test().await;
+    let eff = rig.effective(ctx).await;
+    assert!(!eff.is_allowed(&theirs) && eff.is_allowed(&mine));
+    assert!(eff.cut_by_ceiling().contains(&Capability::Instance(theirs)));
+}
+
+/// Falsified by a fork child that keeps, or may use, its parent's
+/// context-scoped server.
+#[test]
+fn a_fork_child_cannot_use_the_parents_scoped_server() {
+    crate::on_rc_thread(a_fork_child_cannot_use_the_parents_scoped_server_body);
+}
+
+async fn a_fork_child_cannot_use_the_parents_scoped_server_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let src = rig.create("c1").await;
+    rig.d.block_store().create_document(src, crate::DocumentKind::Conversation, None).ok();
+    let mine = scoped_id(src, "srv");
+    rig.d.kernel().broker().bind(src, mine.clone()).await.unwrap();
+    assert!(rig.effective(src).await.is_allowed(&mine));
+    let r = rig.run(&["fork", "--name", "child"], &privileged(src)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    let child = rig.d.kernel_db().lock().resolve_context("child").unwrap();
+    assert!(!rig.stored(child).allowed_instances.contains(&mine), "the grant does not follow the fork");
+    assert!(!rig.effective(child).await.is_allowed(&mine));
+    // Forced in, the child's ceiling still refuses the parent's id.
+    assert!(rig.d.kernel().broker().bind(child, mine.clone()).await.is_err());
+    assert!(rig.d.kernel().broker().bind(child, scoped_id(child, "srv")).await.is_ok(), "its own are fine");
+}
+
+/// Falsified by revocation that does not know what `context-servers` covers:
+/// the broad revoke denies every own scoped server across refresh, the
+/// instance revoke denies one, and a session release records nothing.
+#[test]
+fn revoking_context_servers_is_recorded_and_survives_refresh() {
+    crate::on_rc_thread(revoking_context_servers_is_recorded_and_survives_refresh_body);
+}
+
+async fn revoking_context_servers_is_recorded_and_survives_refresh_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let ctx = rig.create("c1").await;
+    let broker = rig.d.kernel().broker().clone();
+    let (a, b) = (scoped_id(ctx, "a"), scoped_id(ctx, "b"));
+    broker.bind(ctx, a.clone()).await.unwrap();
+    broker.bind(ctx, b.clone()).await.unwrap();
+
+    // Instance revoke: just that one.
+    let r = rig.run(&["binding", "revoke", a.as_str()], &privileged(ctx)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    let eff = rig.effective(ctx).await;
+    assert!(!eff.is_allowed(&a) && eff.is_allowed(&b));
+
+    // Session release: no revocation recorded, and the next attach succeeds.
+    broker.release_grant(ctx, &b).await.unwrap();
+    let labels: Vec<String> = rig.d.kernel_db().lock().binding_revocations(ctx).unwrap().iter().map(crate::kj::binding::cap_label).collect();
+    assert_eq!(labels, vec![a.as_str().to_string()], "release records no revocation");
+    broker.bind(ctx, b.clone()).await.expect("re-attach after release");
+
+    // Broad revoke: every own scoped server, recorded, kept across refresh.
+    let r = rig.run(&["binding", "revoke", "context-servers"], &privileged(ctx)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    assert!(rig.d.kernel_db().lock().binding_revocations(ctx).unwrap().contains(&Capability::ContextServers));
+    let eff = rig.effective(ctx).await;
+    assert!(!eff.is_allowed(&a) && !eff.is_allowed(&b) && !eff.allows_tool(&b, "t"));
+    assert!(!eff.allows(&Capability::ContextServers));
+    rig.refresh_as_root(ctx).await;
+    let eff = rig.effective(ctx).await;
+    assert!(!eff.is_allowed(&b) && !eff.allows(&Capability::ContextServers), "still denied after refresh");
+    let err = broker.bind(ctx, scoped_id(ctx, "c")).await.unwrap_err().to_string();
+    assert!(err.contains("revoked"), "{err}");
+}
+
+/// Falsified by an `optional` entry that counts before it is activated.
+#[test]
+fn optional_context_servers_counts_only_after_activation() {
+    crate::on_rc_thread(optional_context_servers_counts_only_after_activation_body);
+}
+
+async fn optional_context_servers_counts_only_after_activation_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    // The [client] table lists it as optional; make a client-placed context.
+    let senpai = register_rooted_context(&rig.d, Some("senpai"), PrincipalId::new());
+    let row = new_row("session");
+    let ctx = row.context_id;
+    {
+        let db = rig.d.kernel_db().lock();
+        db.settle_authority(rig.performer).unwrap();
+        db.in_transaction(|db| {
+            insert_new_context_rows(db, &row, CharacterPlacement::Session { performer: rig.performer, senpai })
+        })
+        .unwrap();
+    }
+    let broker = rig.d.kernel().broker().clone();
+    let mine = scoped_id(ctx, "srv");
+    assert!(broker.bind(ctx, mine.clone()).await.is_err(), "optional and not activated");
+    let r = rig.run(&["binding", "allow", "context-servers", &ctx.to_hex()], &live_root(&rig.d, ctx)).await;
+    assert!(r.is_ok(), "{}", r.message());
+    broker.bind(ctx, mine.clone()).await.expect("activated");
+    assert!(rig.effective(ctx).await.is_allowed(&mine));
+}

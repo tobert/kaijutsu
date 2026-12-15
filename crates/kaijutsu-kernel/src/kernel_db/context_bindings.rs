@@ -179,6 +179,7 @@ impl KernelDb {
         let binding = self.stored_context_binding(context_id)?.map(|mut b| {
             b.ceiling = checks.ceiling.clone();
             b.revoked = checks.revoked.clone();
+            b.scope = checks.scope;
             b
         });
         Ok(BindingRead { binding, checks, generation: self.binding_generation(context_id) })
@@ -192,8 +193,9 @@ impl KernelDb {
     pub fn attach_ceiling(&self, context_id: ContextId, mut binding: ContextToolBinding) -> KernelDbResult<ContextToolBinding> {
         binding.ceiling = None;
         binding.revoked.clear();
+        binding.scope = None;
         match self.authority.as_ref().and_then(|a| a.ceiling_for(self, context_id)) {
-            Some(ceiling) => Ok(binding.with_ceiling(ceiling).with_revocations(self.binding_revocations(context_id)?)),
+            Some(ceiling) => Ok(binding.with_ceiling(ceiling).with_revocations(self.binding_revocations(context_id)?).with_scope(context_id)),
             None => Ok(binding),
         }
     }
@@ -577,7 +579,7 @@ impl KernelDb {
             };
             let stored = self.stored_context_binding(context)?;
             let basis = self.binding_basis(context)?;
-            let cut_stored: Vec<_> = stored.iter().flat_map(|b| b.capabilities()).filter(|cap| !ceiling.allows(cap)).collect();
+            let cut_stored: Vec<_> = stored.iter().flat_map(|b| b.capabilities()).filter(|cap| !ceiling.ceiling_permits(cap)).collect();
             let cut_basis: Vec<_> = basis.iter().filter(|cap| !grants.allows(cap)).collect();
             if cut_stored.is_empty() && cut_basis.is_empty() {
                 continue;
@@ -585,7 +587,7 @@ impl KernelDb {
             let tx = self.conn.unchecked_transaction()?;
             if let Some(stored) = stored.filter(|_| !cut_stored.is_empty()) {
                 let mut kept = ContextToolBinding::new();
-                for cap in stored.capabilities().into_iter().filter(|cap| ceiling.allows(cap)) {
+                for cap in stored.capabilities().into_iter().filter(|cap| ceiling.ceiling_permits(cap)) {
                     kept.grant(cap);
                 }
                 let snapshot = kept.clone();
@@ -627,6 +629,7 @@ impl KernelDb {
         table: &crate::authority::PlacementAuthority,
     ) -> KernelDbResult<ContextToolBinding> {
         let mut out = table.grants.clone();
+        out.scope = Some(context_id);
         for cap in self.binding_activations(context_id)? {
             if table.optional.contains(&cap) {
                 out.grant(cap);
@@ -681,7 +684,7 @@ impl KernelDb {
         // An entry a broader revocation covers goes too: the stored rows
         // never hold what a write of them would be refused for.
         for cap in grants.capabilities() {
-            if revoked.iter().any(|r| r.covers(&cap)) {
+            if revoked.iter().any(|r| r.covers_in(&cap, Some(context_id))) {
                 grants.revoke_cap(&cap);
             }
         }
@@ -701,7 +704,7 @@ impl KernelDb {
         let ceiling = self.context_ceiling(context_id, table)?;
         let mut out = ceiling.clone();
         for cap in stored.capabilities() {
-            if ceiling.allows(&cap) {
+            if ceiling.ceiling_permits(&cap) {
                 out.grant(cap);
             }
         }
@@ -834,6 +837,7 @@ impl KernelDb {
             name_map,
             ceiling: None,
             revoked: Vec::new(),
+            scope: None,
         }))
     }
 
