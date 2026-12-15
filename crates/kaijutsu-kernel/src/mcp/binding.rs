@@ -686,7 +686,7 @@ impl ContextToolBinding {
                     FACADE_PROJECTED_INSTANCES
                         .iter()
                         .find(|(inst, facade)| *inst == instance.as_str() && self.facade_granted(facade))
-                        .map(|(_, facade)| format!("facade:{facade}"))
+                        .map(|(_, facade)| if self.all_facades { "facade:*".to_string() } else { format!("facade:{facade}") })
                 }
             }
             Capability::Facade(_) => self.all_facades.then(|| "facade:*".to_string()),
@@ -840,6 +840,11 @@ mod tests {
                 "{instance}: revoke_cover"
             );
             assert_eq!(b.revoke_cover(&Capability::Instance(id.clone())), Some(format!("facade:{facade}")));
+            // `facade:*` is the cover when it is what holds the facade.
+            let mut all = ContextToolBinding::new();
+            all.grant(Capability::AllFacades);
+            assert_eq!(all.revoke_cover(&Capability::Instance(id.clone())), Some("facade:*".to_string()), "{instance}: all facades");
+            assert_eq!(all.revoke_cover(&Capability::Facade((*facade).into())), Some("facade:*".to_string()));
             // Revoking the facade denies both.
             let revoked = b.clone().with_revocations(vec![Capability::Facade((*facade).into())]);
             assert!(!revoked.allows_tool(&id, "x"), "{instance}: tool after revoke");

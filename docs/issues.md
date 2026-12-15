@@ -13,6 +13,7 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   `read_resource` writes the root block before the final check, so a
   revocation landing during that read leaves one seed block behind
   (`mcp/broker.rs`). Delivery after the refusal does not follow.
+- **Allow does not diff tools.** A person's `kj binding allow` that lifts a revocation does not announce the returning tools (ToolAdded); the revoke side does announce ToolRemoved (`mcp/broker.rs` `emit_binding_diff`).
 - **Denial names no file.** `require_cap` sends an empty converted binding to
   `unbound_denial`, which blames the rc create lifecycle and names neither
   the character, placement, nor `authority.toml` (`kj/mod.rs`).

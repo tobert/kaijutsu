@@ -67,6 +67,11 @@ the audit trail.
   stored revocation covers (revocations are read with the ceiling; a label
   that does not parse fails the read). The broker, `kj` dispatch,
   board policy, vi, fork, and context info all read it through one function.
+- **Resources.** `read_resource`, `list_resources` and `subscribe` refuse an
+  instance the calling context's effective binding does not allow, naming the
+  instance and the revocation that covers it; this covers `builtin.resources`
+  and every other caller. A context with no binding is not gated, and a failed
+  read of the binding refuses.
 - **Delivery.** What the broker sends into a context (notifications, resource
   seeds and updates, re-read warnings) is checked against the effective binding
   per context, not the stored rows: a revocation that keeps the rows
@@ -118,6 +123,9 @@ the audit trail.
   takes the stored entries that `grants` list as its basis, once. A refusal
   fails the create lifecycle and is recorded (entry, placement, file) for the
   create or attach reply's `authority_denials`.
+  The basis check is waived for a context's own scoped instances
+  (`context.<ctx>.<name>`) when `context-servers` is in its ceiling: the file
+  never names such an id, so the ceiling entry admits it.
 - **Optional grants.** An `optional` entry is off until the console turns it
   on for one context with `kj binding allow <grant> <ctx>`, which records an
   activation. A context's ceiling is the placement's `grants` plus its
@@ -130,7 +138,9 @@ the audit trail.
   A person's `allow` of a `grants` entry only lifts a recorded revocation of
   it or repeats one in the context's basis (an entry the file gained after the
   context was created arrives through `kj binding refresh`, which the refusal
-  names). Binding-admin contexts and
+  names). The exception is a context's own scoped
+  instance under `context-servers`: it needs neither a revocation nor a basis
+  entry. Binding-admin contexts and
   the rc lifecycle cannot activate anything. `kj binding revoke` removes the
   activation, and revoking a broader entry (`builtin.file`) removes the
   activations it covers and keeps refusing a later allow of a covered entry
@@ -166,6 +176,8 @@ the audit trail.
   child's `grants`, minus its revocations. A fork of a character with no usable table for the child's
   placement is refused, like a create. Rotation realizes the successor from
   the file and applies the predecessor's revocations and activations.
+  Rotation copies activations and does not strip context-scoped grants as a
+  fork does; that is safe because a file cannot name a scoped id in advance.
 - **Latch.** The kernel resolves and latches a character's file before the
   transaction that creates its context, and for a character already latched it
   reads the file again there, so the prunes run outside the transaction. A

@@ -3021,12 +3021,33 @@ impl Broker {
             .ok_or_else(|| McpError::InstanceNotFound(instance.clone()))
     }
 
+    /// Refuse a resource request for `instance` from a context whose effective
+    /// binding does not allow it (stored, ceiling and revocations). Returns
+    /// whether the context has a binding at all: one with none is not gated,
+    /// and a failed read of the binding refuses.
+    async fn require_instance_access(&self, context: ContextId, instance: &InstanceId) -> McpResult<bool> {
+        let Some((binding, _)) = self.binding_with_generation(&context).await? else { return Ok(false) };
+        if binding.is_allowed(instance) {
+            return Ok(true);
+        }
+        let cap = Capability::Instance(instance.clone());
+        let why = match binding.revoked.iter().find(|r| r.covers_in(&cap, binding.effective_scope())) {
+            Some(revoked) => format!(
+                "it was revoked from this context (revocation '{}'); only a person's `kj binding allow` lifts a revocation",
+                crate::kj::binding::cap_label(revoked),
+            ),
+            None => "this context's binding does not allow it (or it is above its authority ceiling)".to_string(),
+        };
+        Err(McpError::Protocol(format!("instance {instance} is not available to context {context}: {why}")))
+    }
+
     /// List resources advertised by `instance`.
     pub async fn list_resources(
         &self,
         instance: &InstanceId,
         ctx: &CallContext,
     ) -> McpResult<KernelResourceList> {
+        self.require_instance_access(ctx.require_context()?, instance).await?;
         let server = self.resolve_instance(instance).await?;
         server.list_resources(ctx).await
     }
@@ -3039,6 +3060,7 @@ impl Broker {
         ctx: &CallContext,
     ) -> McpResult<KernelReadResource> {
         let context = ctx.require_context()?;
+        self.require_instance_access(context, instance).await?;
         let server = self.resolve_instance(instance).await?;
         let result = server.read_resource(uri, ctx).await?;
 
@@ -3113,11 +3135,9 @@ impl Broker {
     ) -> McpResult<()> {
         let key = (context, instance.clone(), uri.to_string());
         // Loads and caches the binding, so the insert check below reads a warm cache.
-        // A failed read refuses: treating it as unbound would skip the gates below.
-        let bound_at_start = self
-            .binding_with_generation(&context)
-            .await?
-            .is_some_and(|(b, _)| b.is_allowed(instance));
+        // A context whose binding does not allow the instance never subscribes, and a
+        // failed read refuses. Only a context with no binding at all is not gated below.
+        let bound_at_start = self.require_instance_access(context, instance).await?;
 
         // Subscribe first: a refused subscribe must leave no block or parent row.
         server.subscribe(uri, ctx).await?;

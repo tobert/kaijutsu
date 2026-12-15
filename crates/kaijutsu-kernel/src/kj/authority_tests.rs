@@ -1955,6 +1955,9 @@ impl crate::mcp::McpServerLike for Feed {
             }],
         })
     }
+    async fn list_resources(&self, _ctx: &crate::mcp::CallContext) -> crate::mcp::McpResult<crate::mcp::KernelResourceList> {
+        Ok(crate::mcp::KernelResourceList { resources: Vec::new() })
+    }
     async fn subscribe(&self, _uri: &str, _ctx: &crate::mcp::CallContext) -> crate::mcp::McpResult<()> {
         let gate = self.subscribe_gate.lock().unwrap().take();
         if let Some(gate) = gate {
@@ -2222,4 +2225,159 @@ async fn a_persons_allow_resumes_delivery_body() {
     mine.feed.log("after the lift");
     mine.feed.updated();
     wait_for(&rig, mine.ctx, "delivery after the lift", |r| r.logs == 1 && r.updates == 1).await;
+}
+
+// ── resource requests honor the effective binding ───────────────────────
+
+const FILE_RESOURCES: &str = r#"version = 1
+
+[native]
+grants = ["facade:shell", "builtin.file", "builtin.resources", "fork", "context-servers"]
+"#;
+
+/// The `builtin.resources` server, registered on the rig's broker (the test
+/// kernel does not register it).
+async fn register_resources_builtin(rig: &Rig) {
+    let broker = rig.d.kernel().broker().clone();
+    let server = Arc::new(crate::mcp::servers::BuiltinResourcesServer::new(Arc::downgrade(&broker)));
+    broker.register_silently(server, crate::mcp::InstancePolicy::default()).await.unwrap();
+}
+
+/// `builtin.resources` `tool` for `instance` as `ctx`, through the broker's
+/// call path (so the binding gates the tool itself first).
+async fn resources_tool(rig: &Rig, ctx: ContextId, tool: &str, instance: &InstanceId) -> crate::mcp::McpResult<crate::mcp::KernelToolResult> {
+    let mut call = crate::mcp::CallContext::test();
+    call.inv.context_id = Some(ctx);
+    let broker = rig.d.kernel().broker().clone();
+    let params = crate::mcp::KernelCallParams {
+        instance: InstanceId::new("builtin.resources"),
+        tool: tool.into(),
+        arguments: if tool == "list" {
+            serde_json::json!({ "instance": instance.as_str() })
+        } else {
+            serde_json::json!({ "instance": instance.as_str(), "uri": FEED_URI })
+        },
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        async move { broker.call_tool(params, &call, tokio_util::sync::CancellationToken::new()).await },
+    )
+    .await
+    .expect("the tool call finishes")
+}
+
+/// Falsified by `read_resource` / `subscribe` that never consult the calling
+/// context's binding: a context denied a server could read it, and subscribe
+/// to get its first update, through `builtin.resources`.
+#[test]
+fn builtin_resources_refuses_an_instance_the_binding_does_not_allow() {
+    crate::on_rc_thread(builtin_resources_refuses_an_instance_the_binding_does_not_allow_body);
+}
+
+async fn builtin_resources_refuses_an_instance_the_binding_does_not_allow_body() {
+    let rig = Rig::new(Some(FILE_RESOURCES)).await;
+    let ctx = rig.create("c1").await;
+    let sibling = rig.create("c2").await;
+    let broker = rig.d.kernel().broker().clone();
+    broker.set_documents(rig.d.block_store().clone()).await;
+    register_resources_builtin(&rig).await;
+    let elsewhere = InstanceId::new("ext.elsewhere");
+    let feed = Feed::new(elsewhere.clone());
+    broker.register_silently(feed.clone(), crate::mcp::InstancePolicy::default()).await.unwrap();
+    assert!(!rig.effective(ctx).await.is_allowed(&elsewhere), "the file does not name it");
+
+    for tool in ["read", "subscribe", "list"] {
+        let err = resources_tool(&rig, ctx, tool, &elsewhere).await.expect_err(tool);
+        assert!(err.to_string().contains("ext.elsewhere"), "{tool}: names the instance: {err}");
+    }
+    assert_eq!(received(&rig, ctx), Received::default(), "no seed block");
+    feed.updated();
+    settle().await;
+    assert_eq!(received(&rig, ctx), Received::default(), "and no subscription");
+
+    // A sibling allowed the instance still can.
+    let theirs = scoped_id(sibling, "feed");
+    let theirs_feed = Feed::new(theirs.clone());
+    broker.register_silently(theirs_feed.clone(), crate::mcp::InstancePolicy::default()).await.unwrap();
+    broker.bind(sibling, theirs.clone()).await.unwrap();
+    resources_tool(&rig, sibling, "read", &theirs).await.expect("a context holding it reads");
+    resources_tool(&rig, sibling, "subscribe", &theirs).await.expect("and subscribes");
+    assert_eq!(received(&rig, sibling).seeds, 1);
+    // Another context's scoped server stays out of reach.
+    assert!(resources_tool(&rig, ctx, "read", &theirs).await.is_err());
+}
+
+/// Falsified by a subscribe that treats a denying binding as unbound: after
+/// `context-servers` is revoked the stored row remains, and the context could
+/// still subscribe to its own scoped server and get the seed block.
+#[test]
+fn a_revoked_scoped_server_cannot_be_read_or_subscribed() {
+    crate::on_rc_thread(a_revoked_scoped_server_cannot_be_read_or_subscribed_body);
+}
+
+async fn a_revoked_scoped_server_cannot_be_read_or_subscribed_body() {
+    let rig = Rig::new(Some(FILE_RESOURCES)).await;
+    let ctx = rig.create("c1").await;
+    let broker = rig.d.kernel().broker().clone();
+    broker.set_documents(rig.d.block_store().clone()).await;
+    register_resources_builtin(&rig).await;
+    let mine = scoped_id(ctx, "feed");
+    let feed = Feed::new(mine.clone());
+    broker.register_silently(feed.clone(), crate::mcp::InstancePolicy::default()).await.unwrap();
+    broker.bind(ctx, mine.clone()).await.unwrap();
+    assert!(rig.run(&["binding", "revoke", "context-servers"], &privileged(ctx)).await.is_ok());
+    assert!(rig.stored(ctx).allowed_instances.contains(&mine), "the row remains");
+
+    for tool in ["read", "subscribe"] {
+        let err = resources_tool(&rig, ctx, tool, &mine).await.expect_err(tool);
+        assert!(err.to_string().contains("context-servers"), "{tool}: names the revocation: {err}");
+    }
+    assert_eq!(received(&rig, ctx), Received::default(), "no seed block");
+    feed.updated();
+    settle().await;
+    assert_eq!(received(&rig, ctx), Received::default(), "no subscription row");
+}
+
+/// A context with no binding is not gated: the broker entry points keep
+/// working for it as they did.
+#[test]
+fn an_unbound_context_keeps_its_resource_access() {
+    crate::on_rc_thread(an_unbound_context_keeps_its_resource_access_body);
+}
+
+async fn an_unbound_context_keeps_its_resource_access_body() {
+    let rig = Rig::new(Some(FILE_RESOURCES)).await;
+    let broker = rig.d.kernel().broker().clone();
+    broker.set_documents(rig.d.block_store().clone()).await;
+    let ctx = ContextId::new();
+    rig.d.block_store().create_document(ctx, crate::DocumentKind::Conversation, None).unwrap();
+    let id = InstanceId::new("ext.plain");
+    let feed = Feed::new(id.clone());
+    broker.register_silently(feed.clone(), crate::mcp::InstancePolicy::default()).await.unwrap();
+    assert!(broker.binding(&ctx).await.is_none(), "no binding");
+    subscribe(&rig, ctx, &id).await.expect("an unbound context subscribes");
+    let mut call = crate::mcp::CallContext::test();
+    call.inv.context_id = Some(ctx);
+    broker.read_resource(&id, FEED_URI, &call).await.expect("and reads");
+    broker.list_resources(&id, &call).await.expect("and lists");
+}
+
+/// Falsified by a basis check that does not know a context's own scoped
+/// instance is never a grant the file names: with `context-servers` in the
+/// file, a person's allow of the context's own scoped id has no revocation to
+/// lift and no basis entry to find, and must still be admitted by the ceiling.
+#[test]
+fn a_person_allows_an_own_scoped_server_that_was_never_revoked() {
+    crate::on_rc_thread(a_person_allows_an_own_scoped_server_that_was_never_revoked_body);
+}
+
+async fn a_person_allows_an_own_scoped_server_that_was_never_revoked_body() {
+    let rig = Rig::new(Some(FILE_CONTEXT_SERVERS)).await;
+    let ctx = rig.create("c1").await;
+    let mine = scoped_id(ctx, "srv");
+    assert!(rig.d.kernel_db().lock().binding_revocations(ctx).unwrap().is_empty(), "never revoked");
+    assert!(!rig.stored(ctx).allowed_instances.contains(&mine), "not held yet");
+    let r = rig.run(&["binding", "allow", mine.as_str(), &ctx.to_hex()], &live_root(&rig.d, ctx)).await;
+    assert!(r.is_ok(), "the ceiling admits it, the basis does not apply: {}", r.message());
+    assert!(rig.stored(ctx).allowed_instances.contains(&mine));
 }
