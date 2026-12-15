@@ -18,16 +18,13 @@ rc-scripted grants, `kj binding profile`, and the `rc.toml` declaration.
 The character names who acts. The context's persisted placement decides where
 inference runs. The rc loadout and gate layers decide what the context may do.
 
-## What blocks this today
+## Status
 
-Each character has one rc directory and one model, and context creation copies
-both into every context the character performs. Nothing marks a context as
-client-driven; a bridge character stays turn-free only because it has no
-model. Give `claude` a model and every bridged session context gets a `model`
-slot, so `kj ping`, `kj drive`, a kohai's `done` script (`kj drive .senpai
---if-idle`), and `kj context rotate` can each start a duplicate kernel turn.
-The session marker (`agent_sessions` row) is written after `context_create`
-and its rc create lifecycle, so create scripts cannot tell the modes apart.
+The kernel change below is built: persisted placement, the turn-start refusal,
+the ping outcome, and the rotation refusal, each with tests. Grants come from
+the character's `authority.toml` (`docs/character-authority.md`). Not yet
+shipped: `assets/defaults/rc/claude/`, `character.toml` model selection, and
+the per-installation activation steps.
 
 ## Scope: opt-in per rc directory
 
@@ -86,13 +83,27 @@ metadata such as the model lives in `character.toml`.
 
 ## Authority
 
-- **Bridged profile:** drive, drift, transport, exec, editor, and the `cc`
-  grant for `kj cc`. No `fork`: `kj fork` refuses a client-driven context,
-  and a subagent attaches through the session instead. No `house`, no `operator`, no config-write, no
-  system.
-- **Native profile:** facade:shell, builtin.file, drift, editor. No exec, no
-  `cc`, no `house`, no `operator`. Exec is a per-context grant an operator
-  adds; it is never inherited from a bridged session.
+Grants come from `rc/claude/authority.toml` on the host
+(`docs/character-authority.md`). The file is the ceiling; rc scripts cannot
+widen it.
+
+```toml
+version = 1
+
+[client]   # bridged sessions
+grants = ["*", "facade:*", "drive", "drift", "transport", "exec", "editor", "cc"]
+
+[native]   # kernel-run contexts
+grants = ["facade:shell", "builtin.file", "drift", "editor"]
+optional = ["exec"]   # the console turns it on for one context
+```
+
+- **Client:** no `fork` (`kj fork` refuses a client-driven context, and a
+  subagent attaches through the session instead), no `house`, no `operator`,
+  no config-write, no system.
+- **Native:** no `cc`, no `house`, no `operator`. `exec` is off until the
+  console enables it for one context; it is never inherited from a bridged
+  session, and an activated optional grant does not follow a fork.
 - **`gate.toml`:** `[rc.claude]` starts from `[rc.mcp]` with `uncovered =
   "ask"` instead of `"allow"`.
 
@@ -141,8 +152,8 @@ Each step has a one-command reverse.
 
 1. Land the kernel change and `rc/claude/`. Inert: no character uses the rc
    directory, and `rc/mcp/` does not opt in.
-2. Per installation: `kj character set 'claude' --rc 'claude'` (reverse:
-   `--rc 'mcp'`). New sessions are client-placed with the bridged profile,
+2. Per installation: write `rc/claude/authority.toml` on the host, then
+   `kj character set 'claude' --rc 'claude'` (reverse: `--rc 'mcp'`). New sessions are client-placed with the bridged profile,
    which is narrower than `mcp`: they lose `operator`, `house`, config-write,
    and system. Existing contexts keep their loadout.
 3. Per installation, optional: `kj character model set 'claude' '<model>'`
