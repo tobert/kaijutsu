@@ -171,24 +171,28 @@ async fn setup_root_and_gemini(h: &Harness, with_model: bool) -> (ContextId, KjC
     (root_ctx, root_caller)
 }
 
-/// A create under an authority file narrower than the rc loadout must fail
-/// loudly: the caller's reply warns that the create lifecycle failed and
-/// quotes the refusal, naming the entry and the authority file, and the
-/// ledger records the run as failed.
+/// A create under an authority file narrower than the rc loadout fails its
+/// rc create lifecycle loudly while the context survives (unlike a missing or
+/// unusable file, which refuses the create): the reply warns that the
+/// lifecycle failed and quotes the refusal, naming the entry and the file but
+/// none of the file's text, and the ledger records the run as failed.
 async fn assert_narrow_failure(h: &Harness, caller: &KjCaller, res: &KjResult, label: &str, entry: &str) {
     let msg = res.message().to_string();
-    if res.is_ok() {
-        let ctx = if label.is_empty() {
-            ContextId::parse(result_data(res)["context_id"].as_str().unwrap()).unwrap()
-        } else {
-            h.db.lock().resolve_context(label).unwrap()
-        };
-        let (outcome, detail) = latest_rc_outcome(h, caller, ctx, "create").await;
-        assert_eq!(outcome.as_deref(), Some("failed"), "{detail}");
-        assert!(msg.contains("rc create lifecycle is failed"), "reply must warn of the failed create: {msg}");
-    }
+    assert!(res.is_ok(), "the context survives a failed rc lifecycle: {msg}");
+    let ctx = if label.is_empty() {
+        ContextId::parse(result_data(res)["context_id"].as_str().unwrap()).unwrap()
+    } else {
+        h.db.lock().resolve_context(label).unwrap()
+    };
+    assert!(h.db.lock().get_context(ctx).unwrap().is_some(), "the context row exists");
+    let (outcome, detail) = latest_rc_outcome(h, caller, ctx, "create").await;
+    assert_eq!(outcome.as_deref(), Some("failed"), "{detail}");
+    assert!(msg.contains("rc create lifecycle is failed"), "reply must warn of the failed create: {msg}");
     assert!(msg.contains(&format!("'{entry}'")), "reply must name '{entry}': {msg}");
     assert!(msg.contains("authority.toml"), "reply must name the authority file: {msg}");
+    for leaked in ["version = 1", "grants = [", "optional = [", "[native]", "[client]"] {
+        assert!(!msg.contains(leaked), "reply must not quote the authority file ({leaked}): {msg}");
+    }
 }
 
 fn result_data(res: &KjResult) -> &serde_json::Value {
@@ -545,6 +549,22 @@ fn gemini_host_authority_file_enforces_distinct_ceilings_and_optional_exec() {
                 )
                 .await;
             assert_narrow_failure(&h, &root_caller, &narrow_attach, "", "editor").await;
+
+            // A file without the placement's table refuses the create outright:
+            // no context, unlike the failed lifecycle above.
+            let native_only = &HOST_AUTHORITY_TOML[..HOST_AUTHORITY_TOML.find("[client]").unwrap()];
+            std::fs::write(h.rc_dir.join("gemini/authority.toml"), native_only).unwrap();
+            let before = h.db.lock().list_all_contexts().unwrap().len();
+            let refused = h
+                .dispatcher
+                .dispatch(
+                    &argv(&["session", "attach", "--agent", "antigravity", "--session", "agy-notable-001", "--character", "gemini"]),
+                    &root_caller,
+                )
+                .await;
+            assert!(!refused.is_ok(), "a file without [client] must refuse the attach: {}", refused.message());
+            assert!(refused.message().contains("[client]"), "{}", refused.message());
+            assert_eq!(h.db.lock().list_all_contexts().unwrap().len(), before, "a refused create leaves no context");
         });
     });
 }
