@@ -134,7 +134,9 @@ def prepare(stage, data, rc, context, console, clients, migrate_as=None):
 ISOLATE = ('unshare', '-rn')
 
 
-def migrated_schemas(stage, data, root, expected):
+def migrated_schemas(stage, data, root, expected, *, isolate=None):
+    if isolate is None:
+        isolate = ISOLATE
     # A candidate that migrates changes the schema the after and release
     # checks read. Predict it exactly: migrate a consistent copy of the live
     # databases with the staged candidate, then hash the copy. The live files
@@ -158,7 +160,7 @@ def migrated_schemas(stage, data, root, expected):
         with (stage / 'migrate.log').open('w') as log:
             for args, out in (((server, '--config-root', str(home / 'config-root'), 'kj', '--as', root, '--', 'system', 'status'), log),
                               ((server, 'list-keys'), subprocess.DEVNULL)):
-                subprocess.run([*ISOLATE, *args], env=env, cwd=home, stdin=subprocess.DEVNULL,
+                subprocess.run([*isolate, *args], env=env, cwd=home, stdin=subprocess.DEVNULL,
                                stdout=out, stderr=log, timeout=900, check=True)
         return schemas(copy)
 
