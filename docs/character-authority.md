@@ -1,6 +1,6 @@
 # Character authority
 
-Status: design, accepted 2026-12-14; building on branch `character-authority`.
+Status: built. Characters without a file keep rc grants (see Opting in).
 
 A character's authority file answers one question: what may contexts this
 character performs do? The kernel enforces the answer. Rc scripts start a
@@ -106,14 +106,21 @@ the audit trail.
   server. A revoke that changes
   nothing effective (the instance grant still covers the tool) is refused and
   not stored. A revocation covers what it names and what that entry
-  contains: an instance covers its tools, `*` every instance, `facade:*`
+  contains: an instance covers its tools, `*` every instance `*` grants (not
+  opt-in instances such as `builtin.turn` or `builtin.monty`, nor
+  context-scoped servers), `facade:*`
   every facade, and a facade (`facade:shell`) the builtin instances and tools it
   projects (`builtin.shell`, `builtin.shell:*`); an instance query and a tool
   query on a projected instance always agree. The check subtracts what a revocation covers, so a
   stored entry that survives a crash between recording and writing, a
   covering grant realized again by a refresh or rotation, and a fork's copy
   of the source's rows stay denied. `kj binding show` and `kj context info` report the effective
-  view and list stored entries the file cuts.
+  view and list stored entries the file does not permit that no check has
+  pruned yet, such as an optional entry no one activated. The first check
+  that reads a character's file counts as a change, so converting a
+  character prunes every stored entry the file does not allow, on every
+  context it performs, and leaves no list of what was cut. Save
+  `kj binding show` for each context before converting.
 - **Add.** A new entry in the file reaches a context only through a fresh
   context, a rotation, or `kj binding refresh <ctx>` run from the console.
   Refresh rewrites the binding and the grant basis from the file and
@@ -178,8 +185,9 @@ the audit trail.
   ceiling, the revocations and the rows the write is compared with come from
   one read. A context no
   authority file bounds ignores revocation rows.
-- **Fork and rotation.** The child's binding is the source's effective binding
-  cut to the child's placement `grants` (an activated optional entry does not
+- **Fork and rotation.** The child's binding is the source's effective binding,
+  without instances a child never inherits (`builtin.monty`), cut to the
+  child's placement `grants` (an activated optional entry does not
   follow a fork; activations are not copied), so a derived context never holds more than its source or its
   own file allows, and the child carries the source's revocations. The
   child's grant basis is written whenever the source is converted: a source

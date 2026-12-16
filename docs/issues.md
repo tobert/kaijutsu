@@ -54,14 +54,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - **Name map keeps revoked tools under `*`.** `effective_stored` and
   `realized_binding` filter `name_map` with a binding that has no
   revocations; harmless for gating, untidy for `show`.
-- **Conversion leaves no cut list.** The first check that reads a file
-  counts an empty cache as a change and prunes the stored entries the file
-  does not allow from every context of the character (`authority.rs`
-  `load_observed`, `kernel_db/context_bindings.rs` `prune_removed_grants`).
-  `kj binding show` then lists no cut entries, although
-  `character-authority.md` says it does. Either document that the first
-  read prunes, or record what it cut. Found by the 2026-12-16 upgrade
-  rehearsal (check P3.2).
 - **No unconvert.** Nothing clears `characters.authority_latched`. Going
   back means writing a file that restates the old loadout, then running
   `kj binding refresh` on each context.
@@ -71,9 +63,6 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - **Denial lines run together.** `authority_denial_lines` (`kj/session.rs`)
   ends without a newline, so the create reply appends the next warning to
   the last refusal (`kj/context.rs`).
-- **`*` revocation wording.** `character-authority.md` says a `*`
-  revocation covers every instance. It covers what `*` covers, which leaves
-  out opt-in instances and context-scoped servers.
 - **`/config` read-only.** Amy is inclined to make `/config` read-only or
   remove it, exposing plain files where transparency is wanted. Today it
   carries the rc runner's reads, `kj rc`, `kj config`, MIDI seeding, and
