@@ -31,8 +31,32 @@ class DeployCheckTests(unittest.TestCase):
         self.previous = self.backup / 'server.running'
         self.previous.write_text('old server')
         self.server = self.stage / 'kaijutsu-server'
-        self.server.write_text("""#!/bin/sh
+        self.server.write_text(f"""#!/bin/sh
 set -eu
+isolated() {{
+  test -z "${{DEPLOY_CHECK_SECRET:-}}"
+  test "$HOME" != "{Path.home()}"
+  test "$PWD" = "$HOME"
+  for dir in "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"; do
+    case "$dir" in "$HOME"/*) ;; *) exit 9 ;; esac
+  done
+}}
+migrate() {{
+  {sys.executable} -c 'import os, sys, sqlite3; db = sqlite3.connect(os.environ["XDG_DATA_HOME"] + "/kaijutsu/" + sys.argv[1]); db.execute(f"ALTER TABLE {{sys.argv[2]}} ADD COLUMN {{sys.argv[3]}} INTEGER"); db.commit()' "$@"
+}}
+if [ "$1" = --config-root ]; then
+  # The migration probe: an isolated environment and a copy of the databases.
+  test "$3 $4 $5 $6 $7 $8" = "kj --as console -- system status"
+  test -z "$(ls -A "$2")"
+  isolated
+  migrate kernel/kernel.db kernel_migrations applied
+  exit 0
+fi
+if [ "$1" = list-keys ]; then
+  isolated
+  migrate auth.db credentials probed
+  exit 0
+fi
 test "$1 $2 $3" = "rc reseed --dir"
 echo v2 > "$4/stance"
 echo new > "$4/new"
@@ -233,6 +257,85 @@ print(pathlib.Path(__file__).with_name('-'.join(args[4:])).read_text())
         (self.rc / 'new').write_text('different\n')
         with self.assertRaisesRegex(RuntimeError, 'rc'):
             check.verify(self.stage, self.pin, 'after')
+
+    def migrate_live(self, column='applied', auth='probed'):
+        for path, table, name in ((self.kernel, 'kernel_migrations', column), (self.data / 'auth.db', 'credentials', auth)):
+            if name:
+                db = sqlite3.connect(path)
+                db.execute(f'ALTER TABLE {table} ADD COLUMN {name} INTEGER')
+                db.commit()
+                db.close()
+
+    def test_a_migrated_copy_sets_the_schema_after_and_release_expect(self):
+        self.enterContext(patch.object(check, 'ISOLATE', ()))
+        self.enterContext(patch.dict('os.environ', DEPLOY_CHECK_SECRET='leaked'))
+        live = check.database_pin(self.data)
+        pin = self.cli('prepare', '--context', 'probe', '--data', self.data, '--rc', self.rc, '--migrate-as', 'console')
+        record = json.loads((self.stage / 'deployment.json').read_text())
+        self.assertEqual(check.database_pin(self.data), live, 'the probe wrote the live databases')
+        for name in ('kernel', 'auth'):
+            self.assertNotEqual(record['schemas_after'][name], record['schemas'][name], f'{name} was not migrated')
+        self.assertEqual(list(self.stage.glob('migrate.*/')), [], 'the copy outlived prepare')
+        self.cli('hold', pin)
+        self.cli('before', pin)
+        self.image.return_value = self.server
+        (self.rc / 'new').write_text('new\n')
+        with self.assertRaisesRegex(RuntimeError, 'schema'):
+            self.cli('after', pin)
+        self.migrate_live(auth=None)
+        with self.assertRaisesRegex(RuntimeError, 'schema'):
+            self.cli('after', pin)
+        self.migrate_live(column=None)
+        self.reply('context-info-console', dict(context_id='e' * 32, performer='d' * 32, label='console'))
+        with self.assertRaisesRegex(RuntimeError, 'console'):
+            self.cli('after', pin)
+        self.reply('context-info-console', dict(context_id='c' * 32, performer='d' * 32, label='console'))
+        self.cli('after', pin)
+        self.cli('release', pin)
+        self.assertFalse(json.loads((self.stage / 'system-status').read_text())['quiesced'])
+
+    def test_backups_and_recovery_keep_the_schema_before_the_restart(self):
+        self.enterContext(patch.object(check, 'ISOLATE', ()))
+        pin = self.cli('prepare', '--context', 'probe', '--data', self.data, '--rc', self.rc, '--migrate-as', 'console')
+        self.image.return_value = None
+        sealed = self.cli('seal', pin, self.backup)
+        self.cli('recover', pin, self.backup, sealed)
+        self.migrate_live()
+        with self.assertRaisesRegex(RuntimeError, 'schema'):
+            self.cli('recover', pin, self.backup, sealed)
+
+    def test_the_probe_runs_in_a_private_network_namespace(self):
+        self.assertEqual(check.ISOLATE, ('unshare', '-rn'))
+
+    def unplanned_migration_stops_after(self, migrate_as, column):
+        self.enterContext(patch.object(check, 'ISOLATE', ()))
+        pin = check.prepare(self.stage, self.data, self.rc, 'probe', 'console', [], migrate_as)
+        hold = json.loads((self.stage / 'deployment.json').read_text())['hold']
+        self.reply('system-status', {**self.status, 'quiesced': True, 'quiesce_reason': hold, 'quiesced_by_caller': True})
+        self.image.return_value = self.server
+        (self.rc / 'new').write_text('new\n')
+        self.migrate_live(column)
+        with self.assertRaisesRegex(RuntimeError, 'schema'):
+            check.verify(self.stage, pin, 'after')
+
+    def test_without_a_probe_any_migration_stops_after(self):
+        self.unplanned_migration_stops_after(None, 'applied')
+
+    def test_a_migration_other_than_the_probed_one_stops_after(self):
+        self.unplanned_migration_stops_after('console', 'other')
+
+    def test_a_copy_that_differs_from_the_recorded_schema_is_refused(self):
+        self.enterContext(patch.object(check, 'ISOLATE', ()))
+        recorded = check.schemas(self.data)
+        self.migrate_live()
+        with self.assertRaisesRegex(RuntimeError, 'copying'):
+            check.migrated_schemas(self.stage, self.data, 'console', recorded)
+
+    def test_a_failed_migration_probe_fails_prepare(self):
+        self.enterContext(patch.object(check, 'ISOLATE', ()))
+        with self.assertRaises(check.subprocess.CalledProcessError):
+            check.prepare(self.stage, self.data, self.rc, 'probe', 'console', [], 'not-the-root')
+        self.assertFalse((self.stage / 'deployment.json').exists())
 
     def test_changed_auth_schema_and_active_restart_block_recovery(self):
         self.prepare()

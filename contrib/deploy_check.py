@@ -105,7 +105,7 @@ def probe(stage, context, console, hold):
     return {key: info[key] for key in ('label', 'context_id', 'performer')}
 
 
-def prepare(stage, data, rc, context, console, clients):
+def prepare(stage, data, rc, context, console, clients, migrate_as=None):
     revision = (stage / 'COMMIT').read_text().strip()
     require(re.fullmatch('[0-9a-f]{40}', revision), 'COMMIT must name the full Git revision')
     files = {}
@@ -120,12 +120,47 @@ def prepare(stage, data, rc, context, console, clients):
                   schemas=schemas(data), rc=rc_changes(stage / 'kaijutsu-server', rc),
                   context=context, console=probe(stage, context, console, None),
                   hold='deploy-' + secrets.token_hex(16))
+    if migrate_as:
+        record.update(migrate_as=migrate_as, schemas_after=migrated_schemas(stage, data, migrate_as, record['schemas']))
     require(image == running_image(), 'service restarted during preparation')
     manifest = stage / 'deployment.json'
     with manifest.open('x') as out:
         json.dump(record, out, indent=2, sort_keys=True)
         out.write('\n')
     return digest(manifest)
+
+
+# The probe runs with no network and none of the operator's environment.
+ISOLATE = ('unshare', '-rn')
+
+
+def migrated_schemas(stage, data, root, expected):
+    # A candidate that migrates changes the schema the after and release
+    # checks read. Predict it exactly: migrate a consistent copy of the live
+    # databases with the staged candidate, then hash the copy. The live files
+    # are only read. The kernel opens kernel.db; list-keys opens auth.db with
+    # the initializer the server runs. The copied database can still name
+    # absolute host paths (key files, watched paths), which the probe may read.
+    with tempfile.TemporaryDirectory(dir=stage, prefix='migrate.') as temp:
+        home = Path(temp).resolve()
+        copy = home / 'data/kaijutsu'
+        for path in (copy / 'kernel', home / 'config', home / 'config-root', home / 'state', home / 'cache', home / 'run'):
+            path.mkdir(parents=True, mode=0o700)
+        for source, target in ((data / 'kernel/kernel.db', copy / 'kernel/kernel.db'), (data / 'auth.db', copy / 'auth.db')):
+            with closing(sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True)) as live, \
+                    closing(sqlite3.connect(target)) as out:
+                live.backup(out)
+        require(schemas(copy) == expected, 'schema changed while copying, prepare again')
+        env = dict(HOME=str(home), PATH='/usr/bin:/bin', XDG_DATA_HOME=str(home / 'data'),
+                   XDG_CONFIG_HOME=str(home / 'config'), XDG_STATE_HOME=str(home / 'state'),
+                   XDG_CACHE_HOME=str(home / 'cache'), XDG_RUNTIME_DIR=str(home / 'run'))
+        server = str(stage.resolve() / 'kaijutsu-server')
+        with (stage / 'migrate.log').open('w') as log:
+            for args, out in (((server, '--config-root', str(home / 'config-root'), 'kj', '--as', root, '--', 'system', 'status'), log),
+                              ((server, 'list-keys'), subprocess.DEVNULL)):
+                subprocess.run([*ISOLATE, *args], env=env, cwd=home, stdin=subprocess.DEVNULL,
+                               stdout=out, stderr=log, timeout=900, check=True)
+        return schemas(copy)
 
 
 def database_pin(data, backup=False):
@@ -178,7 +213,9 @@ def verify(stage, pin, phase, backup=None, backup_pin=None, installed=None):
     candidate = phase in ('after', 'release')
     expected = record['files']['kaijutsu-server'] if candidate else record['previous']
     require(digest(image) == expected, 'running image mismatch')
-    require(schemas(data) == record['schemas'], 'schema changed, review migrations before proceeding')
+    # Only a schema prepare migrated a copy to may follow the candidate.
+    expected_schemas = record.get('schemas_after', record['schemas']) if candidate else record['schemas']
+    require(schemas(data) == expected_schemas, 'schema changed, review migrations before proceeding')
     expected_rc = record['rc']
     if candidate:
         expected_rc = {**expected_rc, 'add': []}
@@ -209,6 +246,9 @@ def main():
     stage.add_argument('--context', required=True, help='existing context label for kjc')
     stage.add_argument('--console', default='console', help='console label to verify')
     stage.add_argument('--client', action='append', default=[], help='additional staged executable, repeatable')
+    stage.add_argument('--migrate-as', metavar='ROOT',
+                       help='root character for migrating a copy of the databases with the candidate; '
+                            'after and release then expect the migrated schema')
     for phase in ['hold', 'before', 'after', 'release', 'seal', 'recover', 'restored']:
         check = modes.add_parser(phase)
         check.add_argument('stage', type=Path)
@@ -221,7 +261,7 @@ def main():
             check.add_argument('installed', type=Path, help='server executable configured in the service unit')
     args = parser.parse_args()
     if args.phase == 'prepare':
-        print(prepare(args.stage, args.data, args.rc, args.context, args.console, args.client))
+        print(prepare(args.stage, args.data, args.rc, args.context, args.console, args.client, args.migrate_as))
     else:
         result = verify(args.stage, args.pin, args.phase, getattr(args, 'backup', None),
                         getattr(args, 'backup_pin', None), getattr(args, 'installed', None))

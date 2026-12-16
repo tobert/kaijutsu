@@ -36,6 +36,21 @@ verify (`--console`, default `console`). Add `--client 'kaijutsu-tui'` for
 each additional staged executable to pin. Review `deployment.json`, including
 the running image, client hashes and rc differences. Record the printed
 SHA-256 outside the stage as `pin`. Keep the entire stage for recovery.
+
+A candidate that migrates the databases changes the schema that `after`
+and `release` read. Pass `--migrate-as 'console'`, naming the root
+character, to predict it. `prepare` copies both databases into the stage
+with SQLite's backup API, reading the live files only. It requires the copy
+to match the recorded schema, and migrates the copy in a private network
+namespace with an empty environment and home: the staged server's offline
+`kj` opens `kernel.db` and its `list-keys` opens `auth.db`, each with the
+initializer the service runs. It records the result as `schemas_after`.
+Output goes to `migrate.log`; the copy is removed. The copy can still name
+absolute host paths, such as key files, which the probe may read. `after` and `release` then require
+exactly that schema and keep every other check. Every other phase still
+requires the schema recorded before the restart. Without the option, any
+schema change stops `after`. The probe needs user namespaces (`unshare -rn`)
+and room for one more copy of the databases.
 A failed check exits nonzero. Read the error and inspect pending work with
 `kj system status` and `kj system ps`. A turn cannot check its own idleness.
 
