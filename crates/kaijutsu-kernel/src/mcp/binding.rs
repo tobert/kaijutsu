@@ -127,11 +127,10 @@ pub fn is_context_scoped(instance: &InstanceId) -> bool {
 /// Builtin instances `*` never covers; an rc directory grants them by name.
 /// `builtin.turn` offers `done`, which changes how a turn ends.
 /// `builtin.notes` grants access to a performer's track notes.
-pub const OPT_IN_INSTANCES: &[&str] = &[
-    "builtin.turn", "builtin.notes",
-    #[cfg(all(feature = "monty-experiment", feature = "test-util"))]
-    "builtin.monty",
-];
+/// `builtin.monty` is the Monty lab's guest. It is listed in every build,
+/// including those without the lab, so that a stored `*` grant, revocation
+/// or authority ceiling means the same thing in every binary.
+pub const OPT_IN_INSTANCES: &[&str] = &["builtin.turn", "builtin.notes", "builtin.monty"];
 
 /// True if `*` covers `instance`.
 fn star_covers(instance: &InstanceId) -> bool {
@@ -1392,6 +1391,24 @@ mod tests {
 
         b.grant(Capability::Instance(turn.clone()));
         assert!(b.allows_tool(&turn, "done"), "an rc directory grants it by name");
+    }
+
+    /// The Monty lab's instance is opt-in in every build, not only where the
+    /// lab is compiled: a stored `*` grant, revocation or authority ceiling
+    /// must mean the same thing whichever binary reads it.
+    #[test]
+    fn all_instances_never_covers_builtin_monty_in_any_build() {
+        let monty = inst("builtin.monty");
+        let mut b = ContextToolBinding::new();
+        b.grant(Capability::AllInstances);
+        assert!(!b.allows_tool(&monty, "monty"));
+        assert!(!b.ceiling_permits(&Capability::Instance(monty.clone())));
+        assert!(!Capability::AllInstances.covers(&Capability::Instance(monty.clone())));
+        assert_eq!(b.revoke_cover(&Capability::Instance(monty.clone())), None, "revoking it is not inert under *");
+        assert!(b.allows_tool(&inst("builtin.file"), "read"), "control: * still covers the rest");
+
+        b.grant(Capability::Instance(monty.clone()));
+        assert!(b.allows_tool(&monty, "monty"), "only an explicit grant names it");
     }
 
     #[test]
