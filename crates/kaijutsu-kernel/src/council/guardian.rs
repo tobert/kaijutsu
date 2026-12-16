@@ -221,6 +221,7 @@ pub(crate) struct Judged {
     /// could not be gathered.
     pub(crate) policy_digest: String,
     pub(crate) deadline_ms: u64,
+    pub(crate) attempts: u32,
     pub(crate) elapsed: std::time::Duration,
     /// Operational weather glyphs from an auxiliary `vibe` choice question.
     pub(crate) vibe: Option<String>,
@@ -267,6 +268,7 @@ impl Judged {
             model: guardian.model.clone(),
             policy_digest: String::new(),
             deadline_ms: config.deadline_ms,
+            attempts: 0,
             elapsed: std::time::Duration::ZERO,
             vibe: None,
             evidence: None,
@@ -607,28 +609,31 @@ pub(crate) async fn judge(
             .with_origin(crate::llm::session::Origin::context(context)),
         &resolved.tunables,
     );
-    let deadline = std::time::Duration::from_millis(config.deadline_ms);
-    let reply = match tokio::time::timeout(deadline, provider.prompt_with_system(opts, &text)).await {
-        Ok(reply) => reply,
-        Err(_) => return judged.missed(started, format!("no answer within the {} ms deadline", config.deadline_ms)),
+    let call = |_| async {
+        let reply = provider.prompt_with_system(opts.clone(), &text).await;
+        let usage = match &reply {
+            Ok(reply) => Some(&reply.usage),
+            Err(failed) => failed.usage.as_ref(),
+        };
+        if let Some(usage) = usage
+            && let Err(e) = crate::runtime::llm_stream::record_turn_spend(
+                kernel.kernel_db(), None, provider.name(), &resolved.model, usage.input_tokens, usage.output_tokens, &usage.extra,
+            )
+        {
+            tracing::error!(target: "kaijutsu::council", error = %e, "the guardian's spend could not be recorded");
+        }
+        reply
     };
-    let usage = match &reply {
-        Ok(reply) => Some(&reply.usage),
-        Err(failed) => failed.usage.as_ref(),
-    };
-    if let Some(usage) = usage
-        && let Err(e) = crate::runtime::llm_stream::record_turn_spend(
-            kernel.kernel_db(), None, provider.name(), &resolved.model, usage.input_tokens, usage.output_tokens, &usage.extra,
-        )
-    {
-        tracing::error!(target: "kaijutsu::council", error = %e, "the guardian's spend could not be recorded");
-    }
-    let reply = match reply {
-        Ok(reply) => reply,
-        Err(e) => {
+    let reply = match super::retry::infer(
+        config, &mut judged.attempts, provider.endpoint().map(AsRef::as_ref),
+        call, |r| r.as_ref().is_err_and(|e| e.retryable),
+    ).await {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(e)) => {
             let cause = format!("{} failed: {e}", judged.name());
             return judged.missed(started, cause);
         }
+        Err(cause) => return judged.missed(started, cause),
     };
     if let Err(cause) = judged.keep_reply(kernel, &reply.text) {
         return judged.missed(started, cause);

@@ -112,7 +112,8 @@
 #
 #   [guardian]                              # optional; these are the defaults
 #   character = "guardian"                  # optional default guardian character for all non-console contexts
-#   deadline_ms = 30000                     # integer > 0; bounds the model call
+#   deadline_ms = 30000                     # integer > 0; bounds all model attempts and waits together
+#   max_attempts = 3                        # 1..=3 including the first call; 1 disables retries
 #   transcript_tokens = 8000                # the transcript tail it reads, at four bytes a token
 #   house_rules_tokens = 30000              # the AGENTS.md it reads, whole; a longer file is a miss, not a cut
 #   allow_at = 0.9                          # decisions judge threshold; 0 < x <= 1

@@ -932,6 +932,10 @@ fn retry_backoff(attempt: u32, entropy: u64) -> std::time::Duration {
     std::time::Duration::from_millis(floor_ms + jitter_ms)
 }
 
+pub(crate) fn retry_delay(attempt: u32) -> std::time::Duration {
+    retry_backoff(attempt, backoff_entropy())
+}
+
 /// Entropy for [`retry_backoff`].
 fn backoff_entropy() -> u64 {
     uuid::Uuid::new_v4().as_u128() as u64
@@ -2435,7 +2439,7 @@ async fn run_llm_stream(
                     Err(e) if attempt <= MAX_LLM_RETRIES
                         && !signoff_call
                         && retry_disposition(&e) == RetryDisposition::Transient => {
-                        let delay = retry_backoff(attempt, backoff_entropy());
+                        let delay = retry_delay(attempt);
                         tracing::warn!(
                             "LLM stream failed (attempt {}/{}): {}, retrying in {:?}",
                             attempt,
@@ -2876,7 +2880,7 @@ async fn run_llm_stream(
                         && tokio::time::Instant::now() < total_deadline.deadline()
                     {
                         stream_retries += 1;
-                        let delay = retry_backoff(stream_retries, backoff_entropy());
+                        let delay = retry_delay(stream_retries);
                         tracing::info!(
                             %context_id, step = iteration, kind = ?err.kind,
                             "sending the step again, retry {stream_retries}/{MAX_LLM_RETRIES} in {delay:?}"

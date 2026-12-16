@@ -515,6 +515,7 @@ pub(crate) struct CouncilConfig {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GuardianConfig {
     pub(crate) deadline_ms: u64,
+    pub(crate) max_attempts: u32,
     pub(crate) transcript_tokens: u64,
     /// Budget for workspace `AGENTS.md` (4 bytes/token). Exceeding it skips judging.
     pub(crate) house_rules_tokens: u64,
@@ -526,6 +527,7 @@ impl Default for GuardianConfig {
     fn default() -> Self {
         GuardianConfig {
             deadline_ms: 30_000,
+            max_attempts: 3,
             transcript_tokens: 8_000,
             house_rules_tokens: DEFAULT_GUARDIAN_HOUSE_RULES_TOKENS,
             allow_at: 0.9,
@@ -669,6 +671,7 @@ struct CouncilSwitchToml {
 struct GuardianToml {
     character: Option<String>,
     deadline_ms: Option<i64>,
+    max_attempts: Option<i64>,
     transcript_tokens: Option<i64>,
     house_rules_tokens: Option<i64>,
     allow_at: Option<f64>,
@@ -879,6 +882,11 @@ impl GateConfig {
         };
         let cfg = GuardianConfig {
             deadline_ms: positive("deadline_ms", raw.deadline_ms, defaults.deadline_ms)?,
+            max_attempts: match raw.max_attempts {
+                None => defaults.max_attempts,
+                Some(n @ 1..=3) => n as u32,
+                Some(n) => return Err(GateConfigError::Parse(format!("[guardian] max_attempts: {n} must be in 1..=3"))),
+            },
             transcript_tokens: positive("transcript_tokens", raw.transcript_tokens, defaults.transcript_tokens)?,
             house_rules_tokens: positive("house_rules_tokens", raw.house_rules_tokens, defaults.house_rules_tokens)?,
             allow_at: match raw.allow_at {
@@ -4251,6 +4259,18 @@ enabled = false
         for bad in ["0", "-0.5", "1.5", "nan"] {
             let m = council_err(&format!("[guardian]\nallow_at = {bad}\n"));
             assert!(m.contains("[guardian] allow_at") && m.contains("0 < allow_at <= 1"), "{bad}: {m}");
+        }
+    }
+
+    #[test]
+    fn guardian_attempts_include_the_first_call() {
+        assert_eq!(config("").guardian_config().max_attempts, 3);
+        for n in 1..=3 {
+            assert_eq!(config(&format!("[guardian]\nmax_attempts = {n}\n")).guardian_config().max_attempts, n);
+        }
+        for bad in [0, -1, 4] {
+            let m = council_err(&format!("[guardian]\nmax_attempts = {bad}\n"));
+            assert!(m.contains("max_attempts") && m.contains("1..=3"), "{m}");
         }
     }
 

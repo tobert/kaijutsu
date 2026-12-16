@@ -201,10 +201,16 @@ pub(crate) async fn judge(
         let cause = format!("backend {} has no decisions client in the kernel's registry", resolved.backend);
         return judged.missed(started, cause);
     };
-    let deadline = std::time::Duration::from_millis(config.deadline_ms);
     let state = serde_json::Value::String(evidence.prompt);
     let origin = crate::llm::session::Origin::context(context);
-    let decided = client.decide_kept(&resolved.model, state, questions, deadline, Some(origin)).await;
+    let decided = match super::retry::infer(
+        config, &mut judged.attempts, client.endpoint().map(AsRef::as_ref),
+        |left| client.decide_kept(&resolved.model, state.clone(), questions.clone(), left, Some(origin)),
+        |reply| reply.result.as_ref().is_err_and(|e| e.retryable()),
+    ).await {
+        Ok(reply) => reply,
+        Err(cause) => return judged.missed(started, cause),
+    };
     if let Some(raw) = &decided.raw
         && let Err(cause) = judged.keep_reply(kernel, raw)
     {

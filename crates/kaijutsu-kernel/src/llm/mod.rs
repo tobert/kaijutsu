@@ -612,13 +612,22 @@ pub struct OneShotReply {
 #[derive(Debug)]
 pub struct OneShotError {
     pub error: LlmError,
+    /// Keep the stream's classification before conversion loses the failure kind.
+    pub retryable: bool,
     /// `None` when the call failed before the provider reported counts.
     pub usage: Option<SpentUsage>,
 }
 
 impl From<LlmError> for OneShotError {
     fn from(error: LlmError) -> Self {
-        Self { error, usage: None }
+        // A one-shot needs a complete reply. Do not retry a broken completion.
+        let retryable = match error {
+            LlmError::RateLimited(_) | LlmError::ApiError(_) | LlmError::NetworkError(_) => true,
+            LlmError::Unavailable(_) | LlmError::AuthError(_) | LlmError::InvalidRequest(_)
+            | LlmError::InsufficientBalance(_) | LlmError::Protocol(_) | LlmError::CompletionError(_)
+            | LlmError::ContextFull(_) => false,
+        };
+        Self { error, retryable, usage: None }
     }
 }
 
@@ -947,13 +956,14 @@ impl Provider {
                     // reply paused inside one: it is incomplete.
                     if stop_reason.as_deref() == Some("pause_turn") {
                         let error = LlmError::CompletionError("the reply paused inside a hosted tool loop, which a one-shot prompt does not resume".into());
-                        return Err(OneShotError { error, usage: Some(usage) });
+                        return Err(OneShotError { error, retryable: false, usage: Some(usage) });
                     }
                     return Ok(OneShotReply { text, usage, stop_reason });
                 }
                 StreamEvent::Error(error) => {
                     let usage = error.usage.clone();
-                    return Err(OneShotError { error: error.into(), usage });
+                    let retryable = error.kind.retry_disposition() == RetryDisposition::Transient;
+                    return Err(OneShotError { error: error.into(), retryable, usage });
                 }
                 StreamEvent::ToolUse { name, .. } | StreamEvent::ToolUseInvalid { name, .. } => {
                     tracing::warn!(tool = %name, "a one-shot prompt offers no tools; dropping the call the model made");
@@ -1976,6 +1986,7 @@ mod tests {
                 let (base, _) = serve(vec![sse(openai_sse("par", finish))]).await;
                 let failed = openai(&base).prompt_with_system(BuildOpts::new("m", 64), "hi").await.expect_err(label);
                 assert!(failed.to_string().contains(label), "{label}: {failed}");
+                assert_eq!(failed.retryable, label == "insufficient_system_resource", "{label}");
                 let usage = failed.usage.unwrap_or_else(|| panic!("{label}: the error carries the usage"));
                 assert_eq!((usage.input_tokens, usage.output_tokens), (Some(30), Some(9)), "{label}");
             }

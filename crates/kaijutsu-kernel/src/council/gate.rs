@@ -2015,11 +2015,17 @@ pub(crate) fn model_judge_verdict(
         control_text: Vec::new(),
     };
     let word = other_word(&judged.outcome);
-    let note = match (&judged.outcome, &judged.answer) {
+    let mut note = match (&judged.outcome, &judged.answer) {
         (Outcome::Miss(cause), _) => format!("{noun} ({name}) gave no answer: {cause}"),
         (_, Some(a)) => format!("{noun} ({name}) answered {word}: {}", a.summary()),
         (_, None) => format!("{noun} ({name}) answered {word}"),
     };
+    let retry_note = if judged.attempts > 1 {
+        format!(" ({} attempts in {} ms)", judged.attempts, judged.elapsed.as_millis())
+    } else {
+        String::new()
+    };
+    note.push_str(&retry_note);
     let label = match (&judged.outcome, &judged.answer) {
         (Outcome::Miss(cause), _) => format!("miss: {cause}"),
         (_, Some(Answer::Assessment(a))) => {
@@ -2052,8 +2058,8 @@ pub(crate) fn model_judge_verdict(
         },
     });
     let allow_by = match &judged.answer {
-        Some(Answer::Assessment(a)) => Some(format!("by {name} at {} risk", a.risk_level.as_str())),
-        Some(Answer::Choice { p, .. }) => Some(format!("by {name} at p(allow) {:.3}", p.allow)),
+        Some(Answer::Assessment(a)) => Some(format!("by {name} at {} risk{retry_note}", a.risk_level.as_str())),
+        Some(Answer::Choice { p, .. }) => Some(format!("by {name} at p(allow) {:.3}{retry_note}", p.allow)),
         None => None,
     };
     let assessment = judged.assessment().cloned();
@@ -2280,6 +2286,7 @@ async fn consult_model_judge(
         guardian = %resolved.guardian_name,
         model = %judged.name(),
         outcome = other_word(&judged.outcome),
+        attempts = judged.attempts,
         ms = judged.elapsed.as_millis() as u64,
         context_id = %context_id,
         "model judge consulted on a submission"
@@ -2344,6 +2351,7 @@ pub(crate) async fn consult(
                 model: guardian_name,
                 policy_digest: String::new(),
                 deadline_ms: config.guardian_config().deadline_ms,
+                attempts: 0,
                 elapsed: Duration::ZERO,
                 vibe: None,
                 evidence: None,

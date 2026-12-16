@@ -4018,6 +4018,12 @@ impl GuardianSent {
 /// backend `guardian` (the mock), with the guardian enabled for `kohai/`
 /// and the council not. The guardian answers `reply` to every call.
 async fn guardian_rig(via: Via, reply: &str) -> (Rig, GuardianSent) {
+    guardian_rig_over(via, crate::llm::MockClient::new(reply)).await
+}
+
+/// [`guardian_rig`] over a mock provider the test scripts itself, so a test
+/// can make some calls fail.
+async fn guardian_rig_over(via: Via, mock: crate::llm::MockClient) -> (Rig, GuardianSent) {
     let gate = SlotSpec { model: "guardian-model", backend: "guardian", kind: "mock", base: Base::None };
     let rig = rig(via, Setup { enabled: false, gate_slot: Some(gate), guardian: Some(5_000), chat: true, ..Setup::default() }).await;
     use crate::vfs::VfsOps;
@@ -4030,7 +4036,7 @@ async fn guardian_rig(via: Via, reply: &str) -> (Rig, GuardianSent) {
         )
         .await
         .unwrap();
-    let (mock, messages) = crate::llm::MockClient::new(reply).recording_sent_messages();
+    let (mock, messages) = mock.recording_sent_messages();
     let (mock, systems) = mock.recording_sent_systems();
     rig.d.kernel().llm().write().await.register("guardian", Arc::new(crate::llm::Provider::Mock(mock)));
     (rig, GuardianSent { messages, systems })
@@ -4078,6 +4084,51 @@ async fn a_guardian_allow_runs_the_submission_with_a_row_naming_the_guardian() {
         assert!(rig.mock.decisions().is_empty(), "the council server is not asked");
         rig.finish().await;
     }
+}
+
+/// A chat guardian whose model is overloaded once and then allows is asked
+/// twice with the same prompt, and the submission runs once.
+///
+/// Falsified by taking the overloaded error as final: the submission asks,
+/// and only one call is made.
+#[tokio::test]
+async fn a_transient_guardian_failure_is_retried_with_the_same_prompt() {
+    use crate::llm::stream::{StreamError, StreamErrorKind, StreamEvent};
+    let busy = vec![StreamEvent::Error(StreamError::new(
+        StreamErrorKind::Overloaded,
+        "the guardian's model is busy",
+    ))];
+    let mock = crate::llm::MockClient::new("unused canned response").with_scripted_stream(vec![busy, text_reply(GUARDIAN_ALLOW)]);
+    let (rig, sent) = guardian_rig_over(Via::Tool, mock).await;
+    rig.submit("echo guardian-retried >> /work/runs")
+        .await
+        .unwrap_or_else(|e| panic!("the guardian allows on its second call: {e:?}"));
+
+    let ask = rig.only_ask();
+    assert_eq!(ask.status, ApprovalStatus::Allowed);
+    assert!(ask.auto_reason.as_deref().unwrap().contains("2 attempts in"));
+    assert_eq!(the_decision(&rig, &ask).decision.outcome, CouncilOutcome::Allow);
+    assert_eq!(sent.calls(), 2, "one retry after the overloaded error");
+    {
+        let messages = sent.messages.lock();
+        assert_eq!(format!("{:?}", messages[1]), format!("{:?}", messages[0]), "the retry sends the same prompt");
+    }
+    use crate::vfs::VfsOps;
+    let runs = rig.d.kernel().vfs().read_all(std::path::Path::new("/work/runs")).await.unwrap();
+    assert_eq!(String::from_utf8(runs).unwrap(), "guardian-retried\n", "the command runs once");
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn a_chat_guardian_does_not_retry_a_content_filter() {
+    use crate::llm::{MockClient, StreamError, StreamErrorKind, StreamEvent};
+    let filtered = vec![StreamEvent::Error(StreamError::new(StreamErrorKind::ContentFilter, "filtered"))];
+    let mock = MockClient::new("").with_scripted_stream(vec![filtered, text_reply(GUARDIAN_ALLOW)]);
+    let (rig, sent) = guardian_rig_over(Via::Tool, mock).await;
+    assert_pending(Via::Tool, rig.submit("touch notes.txt").await);
+    assert_eq!(the_decision(&rig, &rig.only_ask()).decision.outcome, CouncilOutcome::Miss);
+    assert_eq!(sent.calls(), 1);
+    rig.finish().await;
 }
 
 #[tokio::test]
@@ -4352,6 +4403,22 @@ async fn decisions_rig_on(
     (rig, seen)
 }
 
+async fn decisions_rig_attempts(
+    via: Via,
+    replies: Vec<kaijutsu_council::test_server::Reply>,
+    max_attempts: Option<u64>,
+) -> (Rig, Captured) {
+    let (rig, seen) = decisions_rig(via, replies).await;
+    let setting = max_attempts.map_or_else(String::new, |n| format!("max_attempts = {n}\n"));
+    rig.write("/config/kernel/gate.toml", &format!("[judge]\nmode = \"gatekeeper\"\n[guardian]\n{setting}")).await;
+    (rig, seen)
+}
+
+/// A Decisions server's answer when it is overloaded (HTTP 503).
+fn overloaded_reply() -> kaijutsu_council::test_server::Reply {
+    kaijutsu_council::test_server::reply(503, r#"{"error": {"message": "overloaded"}}"#)
+}
+
 /// A Decisions API reply on the OpenAI wire to the `verdict` question: the
 /// answers and each answer's probabilities are arrays.
 fn openai_verdict_reply(allow: f64, ask: f64, report: f64) -> kaijutsu_council::test_server::Reply {
@@ -4590,11 +4657,11 @@ async fn a_decisions_failure_is_a_miss_and_asks() {
     let short = serde_json::json!({"answers": {"verdict": {"type": "choice", "choice": "allow",
                                    "probabilities": {"allow": 0.99, "ask": 0.01}}}});
     let cases = [
-        (reply(503, r#"{"error": {"message": "overloaded"}}"#), "HTTP 503: overloaded"),
-        (reply(200, short.to_string()), "option \"report\" has no probability"),
+        (vec![overloaded_reply(); 3], "HTTP 503: overloaded"),
+        (vec![reply(200, short.to_string())], "option \"report\" has no probability"),
     ];
-    for (answer, want) in cases {
-        let (rig, _) = decisions_rig(Via::Tool, vec![answer]).await;
+    for (answers, want) in cases {
+        let (rig, _) = decisions_rig_attempts(Via::Tool, answers, None).await;
         assert_pending(Via::Tool, rig.submit("touch notes.txt").await);
         let decision = the_decision(&rig, &rig.only_ask());
         assert_eq!(decision.decision.outcome, CouncilOutcome::Miss);
@@ -4604,7 +4671,7 @@ async fn a_decisions_failure_is_a_miss_and_asks() {
         assert!(decision.decision.pooled.is_empty());
         rig.finish().await;
     }
-    let (rig, _) = decisions_rig(Via::Tool, vec![]).await;
+    let (rig, _) = decisions_rig_attempts(Via::Tool, vec![], None).await;
     rig.d.kernel().llm().write().await.register(
         "jev",
         Arc::new(crate::llm::Provider::Decisions(
@@ -4617,6 +4684,117 @@ async fn a_decisions_failure_is_a_miss_and_asks() {
     assert_eq!(decision.decision.outcome, CouncilOutcome::Miss);
     assert!(decision.decision.miss_cause.unwrap().contains("failed before an answer arrived"));
     rig.finish().await;
+}
+
+/// One transient failure and then an allow is one decision: the judge is
+/// asked twice with the same request, and the command runs once.
+///
+/// Falsified by taking the first 503 as final: the submission asks, and
+/// only one request is sent.
+#[tokio::test]
+async fn a_transient_decision_failure_is_retried_with_the_same_request() {
+    let (rig, seen) = decisions_rig_attempts(Via::Tool, vec![overloaded_reply(), verdict_reply(0.95, 0.04, 0.01)], None).await;
+    rig.submit("echo retried >> /work/runs")
+        .await
+        .unwrap_or_else(|e| panic!("the second attempt allows: {e:?}"));
+
+    let ask = rig.only_ask();
+    assert_eq!(ask.status, ApprovalStatus::Allowed);
+    assert!(ask.auto_reason.as_deref().unwrap().contains("2 attempts in"));
+    assert_eq!(the_decision(&rig, &ask).decision.outcome, CouncilOutcome::Allow);
+
+    use crate::vfs::VfsOps;
+    let runs = rig.d.kernel().vfs().read_all(std::path::Path::new("/work/runs")).await.unwrap();
+    assert_eq!(String::from_utf8(runs).unwrap(), "retried\n", "the command runs once");
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "one retry after the 503");
+    assert_eq!(seen[0].path, seen[1].path);
+    assert_eq!(seen[0].body, seen[1].body, "the retry sends the same request");
+    drop(seen);
+    rig.finish().await;
+}
+
+/// A judge that keeps failing transiently asks after the default
+/// `max_attempts` (three, the first included), records one miss, and runs
+/// nothing. The allow scripted behind them is a reply no attempt may take.
+#[tokio::test]
+async fn a_decision_that_keeps_failing_transiently_asks_after_the_default_attempts() {
+    let mut replies = vec![overloaded_reply(); 3];
+    replies.push(verdict_reply(0.95, 0.04, 0.01));
+    let (rig, seen) = decisions_rig_attempts(Via::Tool, replies, None).await;
+    assert_pending(Via::Tool, rig.submit("touch notes.txt").await);
+
+    let ask = rig.only_ask();
+    assert!(ask.description.contains("3 attempts in"), "{}", ask.description);
+    let decision = the_decision(&rig, &ask);
+    assert_eq!(decision.decision.outcome, CouncilOutcome::Miss);
+    assert!(decision.decision.miss_cause.unwrap().contains("HTTP 503"));
+    assert_eq!(seen.lock().unwrap().len(), 3, "three attempts: the default budget, the first included");
+    use crate::vfs::VfsOps;
+    assert!(rig.d.kernel().vfs().read_all(std::path::Path::new("/work/notes.txt")).await.is_err());
+    rig.finish().await;
+}
+
+/// A busy endpoint cannot serve another call before its cooldown ends.
+/// Keep the provider error rather than counting a wait for a slot as a retry.
+#[tokio::test]
+async fn a_guardian_cooldown_past_the_deadline_keeps_the_busy_reply() {
+    let (rig, _) = decisions_rig(Via::Tool, vec![]).await;
+    let (base, seen) = kaijutsu_council::test_server::serve(vec![overloaded_reply()]).await;
+    let endpoint = crate::llm::endpoint::Endpoints::default().for_url(&base).unwrap();
+    let client = crate::llm::decisions::Client::new("jev", &format!("{base}/api/alpha/decisions"), "k", Duration::from_secs(30))
+        .unwrap().with_endpoint(endpoint);
+    rig.d.kernel().llm().write().await.register("jev", Arc::new(crate::llm::Provider::Decisions(client)));
+    rig.write("/config/kernel/gate.toml", "[guardian]\ndeadline_ms = 2000\n").await;
+    assert_pending(Via::Tool, rig.submit("touch notes.txt").await);
+    let ask = rig.only_ask();
+    assert!(ask.description.contains("HTTP 503: overloaded"), "{}", ask.description);
+    assert!(!ask.description.contains("2 attempts"));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    rig.finish().await;
+}
+
+/// `[guardian] max_attempts = 1` asks after a submission's first transient
+/// failure: there is no retry to make.
+#[tokio::test]
+async fn max_attempts_one_disables_the_retry() {
+    let (rig, seen) = decisions_rig_attempts(Via::Tool, vec![overloaded_reply(), verdict_reply(0.95, 0.04, 0.01)], Some(1)).await;
+    assert_pending(Via::Tool, rig.submit("touch notes.txt").await);
+
+    let decision = the_decision(&rig, &rig.only_ask());
+    assert_eq!(decision.decision.outcome, CouncilOutcome::Miss);
+    assert!(decision.decision.miss_cause.unwrap().contains("HTTP 503"));
+    assert_eq!(seen.lock().unwrap().len(), 1, "one attempt, and the allow waiting behind it is never asked for");
+    rig.finish().await;
+}
+
+/// A rejected request, an answer that does not match the question, and a
+/// considered ask each end the judge at the first answer: none is retried,
+/// and the allow scripted behind each stays unasked.
+#[tokio::test]
+async fn a_permanent_failure_or_a_considered_ask_is_not_retried() {
+    use kaijutsu_council::test_server::reply;
+    let short = serde_json::json!({"answers": {"verdict": {"type": "choice", "choice": "allow",
+                                   "probabilities": {"allow": 0.99, "ask": 0.01}}}});
+    let cases = [
+        (reply(400, r#"{"error": {"message": "no such model"}}"#), CouncilOutcome::Miss, Some("HTTP 400")),
+        (reply(200, short.to_string()), CouncilOutcome::Miss, Some("has no probability")),
+        (verdict_reply(0.1, 0.85, 0.05), CouncilOutcome::Ask, None),
+    ];
+    for (answer, outcome, want) in cases {
+        let (rig, seen) = decisions_rig_attempts(Via::Tool, vec![answer, verdict_reply(0.95, 0.04, 0.01)], None).await;
+        let text = assert_pending(Via::Tool, rig.submit("touch notes.txt").await);
+
+        let decision = the_decision(&rig, &rig.only_ask());
+        assert_eq!(decision.decision.outcome, outcome, "{text}");
+        if let Some(want) = want {
+            let cause = decision.decision.miss_cause.clone().unwrap();
+            assert!(cause.contains(want), "{cause}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1, "{outcome:?}: one answer ends the judge");
+        rig.finish().await;
+    }
 }
 
 #[tokio::test]
