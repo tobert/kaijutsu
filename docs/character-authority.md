@@ -1,6 +1,7 @@
 # Character authority
 
-Status: built. Characters without a file keep rc grants (see Opting in).
+Status: built. Characters never converted to file authority keep rc grants
+(see Opting in).
 
 A character's authority file answers one question: what may contexts this
 character performs do? The kernel enforces the answer. Rc scripts start a
