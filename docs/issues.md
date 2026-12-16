@@ -54,10 +54,51 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - **Name map keeps revoked tools under `*`.** `effective_stored` and
   `realized_binding` filter `name_map` with a binding that has no
   revocations; harmless for gating, untidy for `show`.
+- **Conversion leaves no cut list.** The first check that reads a file
+  counts an empty cache as a change and prunes the stored entries the file
+  does not allow from every context of the character (`authority.rs`
+  `load_observed`, `kernel_db/context_bindings.rs` `prune_removed_grants`).
+  `kj binding show` then lists no cut entries, although
+  `character-authority.md` says it does. Either document that the first
+  read prunes, or record what it cut. Found by the 2026-12-16 upgrade
+  rehearsal (check P3.2).
+- **No unconvert.** Nothing clears `characters.authority_latched`. Going
+  back means writing a file that restates the old loadout, then running
+  `kj binding refresh` on each context.
+- **A binary rollback drops authority silently.** A pre-authority binary
+  serves an upgraded database, and a converted character's rc scripts grant
+  again. Nothing reports it.
+- **Denial lines run together.** `authority_denial_lines` (`kj/session.rs`)
+  ends without a newline, so the create reply appends the next warning to
+  the last refusal (`kj/context.rs`).
+- **`*` revocation wording.** `character-authority.md` says a `*`
+  revocation covers every instance. It covers what `*` covers, which leaves
+  out opt-in instances and context-scoped servers.
 - **`/config` read-only.** Amy is inclined to make `/config` read-only or
   remove it, exposing plain files where transparency is wanted. Today it
   carries the rc runner's reads, `kj rc`, `kj config`, MIDI seeding, and
   gate policy.
+
+## Monty lab: what the first experiment leaves open (2026-12-16)
+
+- **Guest cancellation is untested.** `cancellation_reaches_both_calls`
+  (`tests/monty_lab.rs`) passes on the broker's own cancellation race in
+  `call_tool`, whether or not the guest sees the token
+  (`bin/monty_lab/guest.rs`). Nothing checks that admission is released or
+  that a request after a cancel succeeds. If the guest finishes first, the
+  test panics on a null `error` instead of failing.
+- **The value bound is off by one for a root container.** The root counts
+  as one of the 128 visits, so a 128-item list is refused;
+  `monty-lab.md` says 128 values (`guest.rs` `project`).
+- **The builtin keeps its construction context.** The shell registers
+  `monty` with the context it was built for (`runtime/context_shell.rs`),
+  so after `kj context switch` it checks the old context's binding.
+- **The lab has no authority service.** `Kernel::new_monty_lab` never
+  reaches `register_builtin_mcp_servers`, which installs it, so the lab
+  tests run no ceiling or revocation check on `builtin.monty`.
+- **Reader errors end the run.** A malformed or oversized request line
+  exits 1 instead of answering with a per-request error, and lines after
+  the sixteenth are ignored without notice (`bin/monty_lab/main.rs`).
 
 ## Client status and console follow-up (2026-12-13)
 
