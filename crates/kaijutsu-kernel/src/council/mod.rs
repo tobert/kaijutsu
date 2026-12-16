@@ -19,6 +19,7 @@ pub(crate) mod observe;
 pub(crate) mod programs;
 mod projection;
 pub(crate) mod report_stop;
+mod retry;
 pub(crate) mod reviewer_contexts;
 mod seat;
 pub(crate) mod shadow;

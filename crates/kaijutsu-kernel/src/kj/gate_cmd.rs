@@ -167,8 +167,9 @@ impl KjDispatcher {
             let gc = cfg.guardian_config();
             lines.push(format!(
                 "gate.toml: ok  [judge] mode={mode} bump_limit={limit_str} escalate=({esc_str})  \
-                 [guardian] deadline={}ms allow_at={}  [council]={}",
+                 [guardian] deadline={}ms max_attempts={} allow_at={}  [council]={}",
                 gc.deadline_ms,
+                gc.max_attempts,
                 gc.allow_at,
                 if cfg.has_council() { "configured" } else { "off" }
             ));
