@@ -62,6 +62,41 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.kaijutsu-server.pl
 
 The agent's environment holds only `PATH`, `RUST_LOG`, and any `XDG_DATA_HOME` or `XDG_CONFIG_HOME` from the installing shell, so backend keys come from files. launchd restarts a failing server every 5 seconds without limit.
 
+### Upgrade an existing LaunchAgent
+
+Run [deploy-macos.py](../contrib/deploy-macos.py) from a separate Mac terminal
+as the logged-in owner, with Python 3.11+, Cargo and your usual SSH identity.
+Use a clean, reviewed checkout and an exclusive maintenance window. This is
+for the installer above on localhost:2222 with no custom config mounts.
+It preserves the plist and replaces only the server, not your clients.
+
+```sh
+python3 contrib/deploy-macos.py --context probe --migrate-as console --deploy
+```
+
+Replace `probe` with an idle, existing context for `kjc` with system access,
+and `console` with the root character. Use `--console LABEL` if the console
+context has another name. Omit `--deploy` to preview without taking a hold.
+Each run builds locked release binaries in an isolated target and keeps a
+private stage under your home directory. Probes leave command receipts.
+`--migrate-as` is required to deploy. It tests both migrations on disposable
+copies with networking denied by `sandbox-exec`. As with the [Linux
+checker](../contrib/deploy-check.md), the copies can name host paths and
+schema checks cannot detect data-only changes. Review migrations first.
+
+Review the revision, hashes and rc changes before typing `deploy`. Keep the
+printed stage path and hold reason. The tool checks idleness, takes the hold,
+stops the job, backs up the stopped databases and sidecars, config, executable
+and plist, and reseeds without force. It checks the new process, schema,
+console and guardians before releasing its hold. Reconnect and try a turn.
+
+On failure, inspect `launchctl print gui/$(id -u)/local.kaijutsu-server`,
+the log and, if reachable, `kj system status`. A hold survives a restart.
+Check `plan.json`, `backup/database.sha256` and `backup/reseed.log` in the
+stage. A partial backup is not a restore point. Keep failed state separately;
+follow the [database recovery precautions](../contrib/deploy-check.md#failed-startup-or-changed-schema)
+before any manual restore. Do not resume until you verify the installation.
+
 ## Rootless Podman and container setup
 
 The Kaijutsu container image (`localhost/kaijutsu:dev`) runs as the non-root `kaijutsu` user (UID/GID 10001).
