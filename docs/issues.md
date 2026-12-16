@@ -96,6 +96,18 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 - **The lab has no authority service.** `Kernel::new_monty_lab` never
   reaches `register_builtin_mcp_servers`, which installs it, so the lab
   tests run no ceiling or revocation check on `builtin.monty`.
+- **The council misreads `monty`.** With the server experiment on, a
+  writable shell registers `monty` beyond `CONTEXT_SHELL_BUILTINS`
+  (`runtime/context_shell.rs`), so the council's shell case classifies it
+  as a tool or refused command, not a kaijutsu builtin
+  (`council/shell_case.rs`).
+- **A stuck guest holds the permit and can stall shutdown.** The worker
+  thread's runtime waits for a blocking task that keeps running after its
+  caller gave up (`runtime/worker.rs`, `Kernel::shutdown_runtime_worker`).
+- **Untested wiring.** No test covers `--monty-experiment` reaching
+  `SshServerConfig` (`kaijutsu-server/src/main.rs`), the guest's own
+  shell-grant check (always preceded by the broker's), or that `compute`
+  sets no memory limit when unarmed (`monty/guest.rs`).
 - **Reader errors end the run.** A malformed or oversized request line
   exits 1 instead of answering with a per-request error, and lines after
   the sixteenth are ignored without notice (`bin/monty_lab/main.rs`).

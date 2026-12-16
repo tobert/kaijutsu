@@ -81,7 +81,9 @@ With both on, the kernel registers the `builtin.monty` instance and the
 `monty` kaish builtin in model-facing writable shells. Neither runs for a
 context until that context holds a `builtin.monty` grant by name and the
 writable shell. Both are checked on every call against the effective binding
-of the calling context, so a revocation applies at once. `*` never grants it.
+the broker reads at that moment, so a revocation applies at once. The
+`monty` shell command checks the context its shell was made for, which
+`kj context switch` inside that shell does not change. `*` never grants it.
 A fork's child does not inherit the grant, in any build. Rotation starts a
 fresh context, so the character's `create` rc grants it again. The gate sees
 the literal command `monty` with the Python on stdin. See
@@ -95,13 +97,21 @@ memory limit into the code.
 
 Still enforced: the 100 ms execution budget, recursion depth 32, input of
 1 to 4096 bytes, and a result of 4096 JSON bytes, 128 values and six levels.
-One interpreter runs at a time per process.
+One interpreter runs at a time per process; a second call while one runs is
+refused ("Monty is busy"), not queued.
 
 Not enforced: memory. The time budget cannot interrupt one large native
-allocation. A source such as `[0]*10**10` or `'a'*10**11` can abort the
-kernel process when the allocation fails. Under memory overcommit it can
-instead push the host into memory pressure. Both lose in-flight work.
+allocation. On a host that overcommits memory (`vm.overcommit_memory` 1, or
+the default heuristic for a size it accepts), a source such as `[0]*10**10`
+or `'a'*10**11` gets its allocation, then faults pages in until the host
+runs short: swap fills, the machine slows, and the kernel's OOM killer ends
+a process, most likely this kernel. Where the allocation is refused, the
+kernel process aborts at once. Either way in-flight work is lost.
 
-Before activating this on a service, set `MemoryMax=` in its systemd unit so
-the kernel, not the host, takes the failure. This repo does not change the
-unit.
+An interpreter that never returns keeps the one-interpreter permit until
+the process ends, so every later `monty` call is refused, and it can keep
+the kernel from shutting down cleanly: the worker that runs it waits for it.
+
+Before activating this on a service, set `MemoryMax=` (and a small
+`MemorySwapMax=`) in its systemd unit so the kernel's cgroup, not the host,
+takes the failure. This repo does not change the unit.

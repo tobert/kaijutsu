@@ -129,7 +129,7 @@ impl KernelDb {
                         basis.grant(cap);
                     }
                 }
-                Some(basis)
+                Some(basis.without_not_inherited())
             }
         };
         Ok((binding, basis))
