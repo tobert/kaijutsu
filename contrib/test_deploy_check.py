@@ -304,6 +304,11 @@ print(pathlib.Path(__file__).with_name('-'.join(args[4:])).read_text())
         with self.assertRaisesRegex(RuntimeError, 'schema'):
             self.cli('recover', pin, self.backup, sealed)
 
+    def test_platform_isolation_wraps_both_probes(self):
+        with patch.object(check.subprocess, 'run') as run:
+            check.migrated_schemas(self.stage, self.data, 'console', check.schemas(self.data), isolate=('sandbox', '-n'))
+        self.assertEqual([call.args[0][:2] for call in run.call_args_list], [['sandbox', '-n']] * 2)
+
     def test_the_probe_runs_in_a_private_network_namespace(self):
         self.assertEqual(check.ISOLATE, ('unshare', '-rn'))
 
