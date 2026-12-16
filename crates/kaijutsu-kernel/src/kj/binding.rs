@@ -864,6 +864,24 @@ mod tests {
         );
     }
 
+    /// An rc script under `set -e` may name `builtin.monty` on a server that
+    /// never registered it (a default build, or a Monty build started without
+    /// the flag). The grant must succeed and stay inert, or that server could
+    /// not create the character's contexts.
+    #[tokio::test]
+    async fn rc_may_allow_builtin_monty_on_a_kernel_without_it() {
+        let d = test_dispatcher().await;
+        let ctx = register_context(&d, Some("monty-absent"), None, PrincipalId::system());
+        d.kernel().broker().clear_binding(&ctx).await.unwrap();
+        let monty = InstanceId::new("builtin.monty");
+        assert!(!d.kernel().broker().list_instances().await.contains(&monty), "precondition: not registered");
+        let caller = KjCaller { privileged: true, ..caller_with_context(ctx) };
+        let r = d.dispatch(&argv(&["binding", "allow", "builtin.monty"]), &caller).await;
+        assert!(!matches!(r, KjResult::Err(_)), "allow of an unregistered builtin.monty failed: {r:?}");
+        let b = d.kernel().broker().binding(&ctx).await.expect("bound");
+        assert!(b.allows_tool(&monty, "monty"), "the grant is stored, though nothing serves it");
+    }
+
     #[tokio::test]
     async fn kj_binding_allow_show_revoke_reset_round_trip() {
         let d = test_dispatcher().await;

@@ -132,6 +132,11 @@ pub fn is_context_scoped(instance: &InstanceId) -> bool {
 /// or authority ceiling means the same thing in every binary.
 pub const OPT_IN_INSTANCES: &[&str] = &["builtin.turn", "builtin.notes", "builtin.monty"];
 
+/// Instances a fork's child does not inherit; rc or a person grants them by
+/// name to each context. `builtin.monty` runs in-process Python (see
+/// `docs/monty-lab.md`). Listed in every build, like [`OPT_IN_INSTANCES`].
+pub const NOT_INHERITED_INSTANCES: &[&str] = &["builtin.monty"];
+
 /// True if `*` covers `instance`.
 fn star_covers(instance: &InstanceId) -> bool {
     !is_context_scoped(instance) && !OPT_IN_INSTANCES.contains(&instance.as_str())
@@ -526,6 +531,17 @@ impl ContextToolBinding {
         self.allowed_instances.retain(|i| !is_context_scoped(i));
         self.allowed_tools.retain(|(i, _)| !is_context_scoped(i));
         self.name_map.retain(|_, (i, _)| !is_context_scoped(i));
+        self
+    }
+
+    /// This binding without any grant or sticky name for an instance in
+    /// [`NOT_INHERITED_INSTANCES`]. A fork copies its parent's binding through
+    /// this, so an experiment granted to one context stays with it.
+    pub fn without_not_inherited(mut self) -> Self {
+        let kept = |i: &InstanceId| !NOT_INHERITED_INSTANCES.contains(&i.as_str());
+        self.allowed_instances.retain(kept);
+        self.allowed_tools.retain(|(i, _)| kept(i));
+        self.name_map.retain(|_, (i, _)| kept(i));
         self
     }
 

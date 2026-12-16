@@ -3,13 +3,21 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use kaish_kernel::{ExecContext, Tool, ast::Value, interpreter::ExecResult, tools::{ToolArgs, ToolCtx, ToolSchema}};
-use kaijutsu_kernel::mcp::{Broker, InstanceId};
+use crate::mcp::{Broker, InstanceId};
 use kaijutsu_types::ContextId;
+
+use super::INSTANCE;
 use monty::{MontyRun, RunProgress};
 use monty_types::{CompileOptions, DateTimeSource, MontyException, ObjectRef, OsPolicy, PrintWriter,
     RandomStart, ResourceLimits, ResourceTracker, SleepMode};
 use serde_json::Value as Json;
 use tokio::sync::Semaphore;
+
+/// True when the process installed and armed `monty-alloc` (the lab only).
+/// A server build never does, so memory is not bounded there.
+pub fn memory_is_bounded() -> bool {
+    monty_types::BASELINE_MEMORY.load(std::sync::atomic::Ordering::Relaxed) != usize::MAX
+}
 
 pub const MAX_BYTES: usize = 4096;
 static ADMISSION: Semaphore = Semaphore::const_new(1);
@@ -54,8 +62,11 @@ fn compute(python: String) -> Result<Json, String> {
             datetime: DateTimeSource::CallHost, random_start: RandomStart::CallHost,
             sleep: SleepMode::CallHost, ..Default::default()
         });
-    let limits = ResourceLimits::default().max_feed_duration(Duration::from_millis(100))
-        .max_memory(8 * 1024 * 1024).max_recursion_depth(32);
+    let mut limits = ResourceLimits::default().max_feed_duration(Duration::from_millis(100)).max_recursion_depth(32);
+    // Monty counts memory through its allocator. Without `monty-alloc` as the
+    // global allocator a `max_memory` is silently ignored, so set none rather
+    // than imply a bound that is not there.
+    if memory_is_bounded() { limits = limits.max_memory(8 * 1024 * 1024); }
     let RunProgress::Complete(result) = vm.start(vec![], ResourceTracker::new(limits), PrintWriter::Disabled)
         .map_err(error)? else { return Err("host requests are not allowed".into()) };
     let result = project(result.as_ref(), 0, &mut 128)?;
@@ -79,7 +90,7 @@ impl Tool for Builtin {
     async fn execute(&self, args: ToolArgs, ctx: &mut dyn ToolCtx) -> ExecResult {
         let Some(broker) = self.broker.upgrade() else { return ExecResult::failure(1, "broker unavailable") };
         let Ok(binding) = broker.binding_checked(&self.context).await else { return ExecResult::failure(1, "binding unavailable") };
-        if !binding.allows_tool(&InstanceId::new(super::INSTANCE), "monty")
+        if !binding.allows_tool(&InstanceId::new(INSTANCE), "monty")
             || !binding.allows_tool(&InstanceId::new("builtin.shell"), "shell") {
             return ExecResult::failure(1, "monty requires both the monty and shell tools");
         }

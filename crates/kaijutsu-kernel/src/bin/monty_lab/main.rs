@@ -1,21 +1,17 @@
 //! Disposable local experiment, not a server. No SSH, model, or live state.
-mod guest;
-
-use std::{io::{BufRead, Read}, path::Path, sync::{Arc, Weak}};
+use std::{io::{BufRead, Read}, path::Path, sync::Arc};
 use anyhow::{Context, Result};
 use clap::Parser;
 use kaijutsu_kernel::{Kernel, KjDispatcher, drift::shared_drift_router, kernel_db::ContextRow,
-    mcp::{Broker, CallContext, Capability, ContextToolBinding, InstanceId, InstancePolicy, KernelCallParams,
-        KernelTool, KernelToolResult, McpError, McpResult, McpServerLike, ServerNotification,
-        schema::tool_input_schema, servers::ShellServer}, vfs::{MemoryBackend, VfsOps}};
+    mcp::{CallContext, Capability, ContextToolBinding, InstanceId, InstancePolicy, KernelCallParams,
+        McpServerLike, servers::ShellServer},
+    monty::{self, Adapter, INSTANCE, guest, shell_request}, vfs::{MemoryBackend, VfsOps}};
 use kaijutsu_types::{ContextId, ContextState, DocKind, PrincipalId, SessionId};
-use serde_json::{Value, json};
-use tokio::sync::broadcast;
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 #[global_allocator]
 static ALLOC: monty_alloc::LimitedAllocator = monty_alloc::LimitedAllocator;
-const INSTANCE: &str = "builtin.monty";
 
 #[derive(Parser)]
 #[command(about = "Disposable Monty experiment. Read one JSON object per line (up to 16 KiB). A memory fault can end this process.")]
@@ -43,48 +39,6 @@ struct Args {
     schema: bool,
 }
 
-#[derive(serde::Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Input {
-    /// Python subset source, 1 to 4096 UTF-8 bytes. The last expression is the result.
-    python: String,
-}
-
-fn shell_request(arguments: Value) -> McpResult<KernelCallParams> {
-    let Input { python } = serde_json::from_value(arguments).map_err(McpError::InvalidParams)?;
-    if python.is_empty() || python.len() > guest::MAX_BYTES {
-        return Err(McpError::Protocol("expected 1..4096 bytes of Python".into()));
-    }
-    Ok(KernelCallParams { instance: InstanceId::new(ShellServer::INSTANCE), tool: ShellServer::TOOL.into(),
-        arguments: json!({"command":"monty", "stdin":python, "timeout_ms":2000}) })
-}
-
-struct Adapter {
-    id: InstanceId,
-    broker: Weak<Broker>,
-    notices: broadcast::Sender<ServerNotification>,
-}
-
-#[async_trait::async_trait]
-impl McpServerLike for Adapter {
-    fn instance_id(&self) -> &InstanceId { &self.id }
-    fn notifications(&self) -> broadcast::Receiver<ServerNotification> { self.notices.subscribe() }
-    async fn list_tools(&self, _: &CallContext) -> McpResult<Vec<KernelTool>> {
-        Ok(vec![KernelTool { instance: self.id.clone(), name: "monty".into(),
-            description: Some("Experimental Python computation. No host calls. Print is discarded. Returns the shell envelope with a JSON result in data (4096 bytes, 128 values, depth 6).".into()),
-            input_schema: tool_input_schema::<Input>() }])
-    }
-    async fn call_tool(&self, params: KernelCallParams, ctx: &CallContext, cancel: CancellationToken) -> McpResult<KernelToolResult> {
-        if params.tool != "monty" {
-            return Err(McpError::ToolNotFound { instance: self.id.clone(), tool: params.tool });
-        }
-        let broker = self.broker.upgrade().ok_or_else(|| McpError::Protocol("broker unavailable".into()))?;
-        // Re-enter the broker, not ShellServer directly: shell grants, hooks,
-        // admission, ledger and cancellation must run for both entry points.
-        broker.call_tool(shell_request(params.arguments)?, ctx, cancel).await
-    }
-}
-
 fn lab_context(kernel: &Kernel) -> Result<CallContext> {
     let actor = PrincipalId::new();
     let context = ContextId::new();
@@ -110,7 +64,7 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     anyhow::ensure!(args.arm, "disposable lab requires --arm");
     monty_alloc::set_hard_limit(Some(128 * 1024 * 1024)).map_err(anyhow::Error::msg)?;
-    let kernel = Arc::new(Kernel::new_monty_lab(guest::make).await?);
+    let kernel = Arc::new(Kernel::new_monty_lab(monty::make).await?);
     kernel.mount("/config/kernel", MemoryBackend::new()).await;
     let rule = if args.review { "ask" } else { "allow" };
     kernel.vfs().write_all(Path::new("/config/kernel/gate.toml"),
@@ -120,7 +74,7 @@ async fn main() -> Result<()> {
     let broker = kernel.broker();
     broker.set_kj_dispatcher(&d).await;
     let ctx = lab_context(&kernel)?;
-    let adapter = Arc::new(Adapter { id: InstanceId::new(INSTANCE), broker: Arc::downgrade(broker), notices: broadcast::channel(1).0 });
+    let adapter = Arc::new(Adapter::new(Arc::downgrade(broker)));
     if args.schema {
         println!("{}", adapter.list_tools(&ctx).await?[0].input_schema);
     } else {

@@ -126,6 +126,34 @@ fn insert_forked_context_rolls_back_rows_on_config_failure() {
     );
 }
 
+/// `builtin.monty` is an experiment granted by name to one context. A fork
+/// copies the loadout but not that grant, in every build, whether the grant
+/// is the whole instance or one tool. Rotation and the rc lifecycle grant it
+/// again by name.
+#[test]
+fn insert_forked_context_drops_the_monty_grant() {
+    use crate::mcp::{Capability, ContextToolBinding, InstanceId};
+    let mut db = KernelDb::temporary().unwrap();
+    let ws_id = setup_test_db(&db);
+    let src = make_context_row(Some("ifc-monty-src"));
+    insert_context_with_doc(&db, &src, ws_id);
+    let monty = InstanceId::new("builtin.monty");
+    let mut binding = ContextToolBinding::new();
+    binding.grant(Capability::Facade("shell".into()));
+    binding.grant(Capability::Instance(monty.clone()));
+    binding.grant(Capability::Tool { instance: monty.clone(), tool: "monty".into() });
+    db.upsert_context_binding(src.context_id, &binding).unwrap();
+    assert!(db.get_context_binding(src.context_id).unwrap().unwrap().allows_tool(&monty, "monty"));
+
+    let tgt = make_context_row(Some("ifc-monty-tgt"));
+    db.insert_forked_context(&tgt, ws_id, src.context_id, None).unwrap();
+
+    let child = db.get_context_binding(tgt.context_id).unwrap().unwrap();
+    assert!(child.allows(&Capability::Facade("shell".into())), "the loadout follows the fork");
+    assert!(!child.allows_tool(&monty, "monty"), "the Monty grant must not follow the fork");
+    assert!(!child.allows(&Capability::Instance(monty)), "no instance grant either");
+}
+
 /// A fork keeps its parent's loadout but not the grants for MCP servers
 /// a client declared for the parent alone.
 #[test]

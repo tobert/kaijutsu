@@ -49,6 +49,13 @@ struct Cli {
     /// when a person prompted it. Only the serving default reads this.
     #[arg(long)]
     headless: bool,
+    /// EXPERIMENTAL. Let contexts granted `builtin.monty` run Python inside
+    /// this kernel process (the `monty` shell command and the `builtin.monty`
+    /// tool). Memory is not bounded; a fault or a huge allocation can crash the
+    /// whole server. Needs a build with the `monty` feature. Only the serving
+    /// default reads this.
+    #[arg(long)]
+    monty_experiment: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -294,7 +301,7 @@ async fn async_main() -> ExitCode {
     match cli.command {
         None => {
             let mode = if cli.headless { KernelMode::Headless } else { KernelMode::Interactive };
-            run_server(port, config_root, mount, rw_mount, mode).await
+            run_server(port, config_root, mount, rw_mount, mode, cli.monty_experiment).await
         }
         Some(Command::Bootstrap(args)) => cmd_bootstrap(args, config_root, &mount, rw_mount).await,
         Some(Command::ConsolidateConsole { owner, replace }) => {
@@ -353,6 +360,7 @@ async fn run_server(
     mount: Vec<String>,
     rw_mount: Vec<PathBuf>,
     mode: KernelMode,
+    monty_experiment: bool,
 ) -> ExitCode {
     // Resolve config mounts before announcing startup.
     let mounts = match into_mounts(config_root, &mount) {
@@ -374,6 +382,7 @@ async fn run_server(
     };
     config.config_mounts = mounts;
     config.mode = mode;
+    config.monty_experiment = monty_experiment;
     let server = SshServer::new(config);
 
     if let Err(e) = server.run().await {

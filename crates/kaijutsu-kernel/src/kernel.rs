@@ -116,10 +116,10 @@ pub struct Kernel {
     track_timelines: dashmap::DashMap<kaijutsu_types::TrackId, crate::hyoushigi::SharedTimeline>,
     /// Ingress to the server's beat scheduler (`None` in embedded/test setups).
     beat_ingress: OnceLock<tokio::sync::mpsc::UnboundedSender<crate::hyoushigi::BeatRequest>>,
-    // Only the disposable lab constructor supplies a guest. Feature unification
-    // alone must not put an interpreter in a normal kernel.
-    #[cfg(all(feature = "monty-experiment", feature = "test-util"))]
-    pub(crate) monty_lab: Option<fn(std::sync::Weak<crate::mcp::Broker>, kaijutsu_types::ContextId) -> Arc<dyn kaish_kernel::Tool>>,
+    // Set once, by `enable_monty_experiment` or the disposable lab. Feature
+    // unification alone must not put an interpreter in a normal kernel.
+    #[cfg(feature = "monty-experiment")]
+    pub(crate) monty_guest: OnceLock<fn(std::sync::Weak<crate::mcp::Broker>, kaijutsu_types::ContextId) -> Arc<dyn kaish_kernel::Tool>>,
     /// RAII guard that removes `new_ephemeral()`'s temp dir on drop.
     temp_cleanup: Option<std::sync::Arc<TempDirGuard>>,
     /// Synced council server state.
@@ -261,9 +261,30 @@ impl Kernel {
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(monty_types::BASELINE_MEMORY.load(std::sync::atomic::Ordering::Relaxed) != usize::MAX,
             "the disposable Monty allocator is not armed");
-        let mut kernel = Self::new_ephemeral_with_threads("monty-lab", 1).await;
-        kernel.monty_lab = Some(tool);
+        let kernel = Self::new_ephemeral_with_threads("monty-lab", 1).await;
+        anyhow::ensure!(kernel.monty_guest.set(tool).is_ok(), "a fresh kernel has no guest");
         Ok(kernel)
+    }
+
+    /// Turn on the experimental in-process Monty guest: the `monty` kaish
+    /// builtin in model-facing writable shells and the `builtin.monty` broker
+    /// instance. Neither does anything for a context until that context is
+    /// granted `builtin.monty` by name and holds the writable shell.
+    ///
+    /// Memory is not bounded here: no allocator is armed, so only the time,
+    /// recursion, input and output limits apply, and a large allocation can
+    /// abort the process (`docs/monty-lab.md`). Call once, at start-up.
+    #[cfg(feature = "monty-experiment")]
+    pub async fn enable_monty_experiment(&self) -> crate::mcp::McpResult<()> {
+        if self.monty_guest.set(crate::monty::make).is_err() {
+            return Err(crate::mcp::McpError::Protocol("the Monty experiment is already enabled".into()));
+        }
+        self.broker
+            .register(
+                Arc::new(crate::monty::Adapter::new(Arc::downgrade(&self.broker))),
+                crate::mcp::InstancePolicy::for_shell(self),
+            )
+            .await
     }
 
     /// Create an ephemeral kernel rooted at a unique temp dir (removed on drop).
@@ -366,8 +387,8 @@ impl Kernel {
             timelines: dashmap::DashMap::new(),
             track_timelines: dashmap::DashMap::new(),
             beat_ingress: OnceLock::new(),
-            #[cfg(all(feature = "monty-experiment", feature = "test-util"))]
-            monty_lab: None,
+            #[cfg(feature = "monty-experiment")]
+            monty_guest: OnceLock::new(),
             temp_cleanup: None,
             council_sync: crate::council::sync::CouncilSync::default(),
             endpoints: crate::llm::endpoint::Endpoints::default(),

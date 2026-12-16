@@ -105,7 +105,7 @@ impl KernelDb {
         };
         let binding = self.get_context_binding(source)?.map(|binding| {
             let binding = if binding.ceiling.is_some() || table.is_some() { binding.effective_stored() } else { binding };
-            let mut binding = binding.without_context_scoped();
+            let mut binding = binding.without_context_scoped().without_not_inherited();
             if let Some(table) = &table {
                 let mut cut = crate::mcp::ContextToolBinding::new();
                 for cap in binding.capabilities().into_iter().filter(|cap| table.grants.allows(cap)) {

@@ -3,7 +3,9 @@
 This experiment may change, disappear, or move out of process. Use only
 small, trusted examples. A fault can terminate the **entire lab kernel**.
 Do not use the allocator in a running server. The ordinary kernel neither
-arms it nor registers the tool, even when Cargo unifies features.
+arms it nor registers the tool, even when Cargo unifies features. The
+server path below runs the same guest without the allocator, and without a
+memory bound.
 
 ## Try the two entry points
 
@@ -58,3 +60,48 @@ The hard ceiling can abort the process. Keep an external timeout.
 ```sh
 cargo test --locked -p kaijutsu-kernel --features monty-experiment,test-util --test monty_lab -- --test-threads=1
 ```
+
+## Server path (experimental, no memory bound)
+
+One character can run Monty inside the live kernel process. This can crash
+the kernel. Subprocess isolation is later work.
+
+Two switches, both off by default:
+
+```sh
+cargo build --locked -p kaijutsu-server --features monty
+kaijutsu-server --monty-experiment
+```
+
+The default server build does not compile Monty. A `monty` build that starts
+without the flag behaves exactly like a default build. The flag on a build
+without the feature refuses to start.
+
+With both on, the kernel registers the `builtin.monty` instance and the
+`monty` kaish builtin in model-facing writable shells. Neither runs for a
+context until that context holds a `builtin.monty` grant by name and the
+writable shell. Both are checked on every call against the effective binding
+of the calling context, so a revocation applies at once. `*` never grants it.
+A fork's child does not inherit the grant, in any build. Rotation starts a
+fresh context, so the character's `create` rc grants it again. The gate sees
+the literal command `monty` with the Python on stdin. See
+`docs/monty-astra-rc.md` for the grant and the gate rule.
+
+### Memory is not bounded
+
+The server does not install `monty_alloc`. Monty's `max_memory` needs it and
+is otherwise silently ignored, so the server path sets none. Do not read a
+memory limit into the code.
+
+Still enforced: the 100 ms execution budget, recursion depth 32, input of
+1 to 4096 bytes, and a result of 4096 JSON bytes, 128 values and six levels.
+One interpreter runs at a time per process.
+
+Not enforced: memory. The time budget cannot interrupt one large native
+allocation. A source such as `[0]*10**10` or `'a'*10**11` can abort the
+kernel process when the allocation fails. Under memory overcommit it can
+instead push the host into memory pressure. Both lose in-flight work.
+
+Before activating this on a service, set `MemoryMax=` in its systemd unit so
+the kernel, not the host, takes the failure. This repo does not change the
+unit.
