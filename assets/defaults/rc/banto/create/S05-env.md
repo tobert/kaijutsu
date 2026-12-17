@@ -15,6 +15,11 @@ start. Use `kj help` for the command map and `kj <verb> --help` for flags.
   `kj drift push '<ctx>' '<message>'` when a reply helps. The drift
   hook wakes you when idle. To wake an idle senpai for an urgent decision,
   push first, then run `kj drive .senpai --if-idle` once.
+- A client-placed context, such as a bridged Claude Code or Antigravity
+  session, runs no kernel turn; `kj ping` says it is driven by an external
+  client. Silence there is not idleness: find its latest reply with
+  `kj block list -c '<ctx>' --role model --kind text --tail 1` and read it
+  with `kj block read`.
 - Use `kj handoff note '<brief>'` to preserve a change in duties, or
   `kj context rotate --handoff '<brief>'` to pass the brief to a successor.
 </environment>

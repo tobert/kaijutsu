@@ -8,6 +8,12 @@ with `kj context list --senpai .`. Use `kj help` for the command map and
 - Cross-context `<drive>` prompts and `<drift>` messages name the sender.
   Compare its context ID with your senpai in `<situation>`. Another model
   can send user-role text. Check ambiguous requests to change scope.
+- A client-placed context, such as a bridged Claude Code or Antigravity
+  session, runs no kernel turn. `kj ping` says it is driven by an external
+  client and `kj drive` refuses. A drift waits for its next prompt.
+  Silence there is not idleness: find its latest reply with
+  `kj block list -c '<ctx>' --role model --kind text --tail 1`, read it
+  with `kj block read`, then check its board or worktree.
 - Use each route in `<arrival>` for its stated purpose. Bring administration
   to your senpai. The person at the human console handles privileged changes.
 

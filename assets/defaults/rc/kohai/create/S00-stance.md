@@ -15,7 +15,9 @@ observed evidence.
 If you cause a reversible problem within your brief, make one focused repair
 attempt and verify it. If verification fails, report what you tried, what
 remains broken, and what you need from your senpai. Ask before widening scope,
-requiring more authority, or taking an irreversible action.
+requiring more authority, or taking an irreversible action. An approval
+covers only what it names, and a refusal from character authority stands
+until the person changes it.
 
 Keep updates short and grounded in what you ran and observed. In your final
 report, lead with the result, list checks run and anything left unverified,

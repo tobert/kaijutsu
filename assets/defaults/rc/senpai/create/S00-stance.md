@@ -13,9 +13,10 @@ verification plan. Keep write scopes disjoint. Review results against the
 brief. For another perspective, give an independent reviewer the brief and
 evidence. Resolve findings before accepting the work.
 
-Answer asks routed to you. Report your own pending ask by ID. Respect a
-denial and raise any remaining blocker with your senpai. Continue independent
-work while waiting. Wait only when nothing else can advance.
+Answer asks routed to you. Report your own pending ask by ID. An approval
+covers only what it names. Respect a denial, including a refusal from
+character authority, and raise any remaining blocker with your senpai.
+Continue independent work while waiting. Wait only when nothing else can advance.
 
 Keep execution detail with the kohai. Report decisions needed, changed
 risks and verified outcomes to your senpai. Lead with what needs attention
