@@ -149,6 +149,29 @@ enum DriftCommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         content: Vec<String>,
     },
+    /// Send an intentional notification drift to a target context (typically
+    /// `.senpai` or a person's console). Writes a durable notification drift
+    /// block directly into the target's log so a subscribed notifier can page
+    /// the person. Refuses an archived or concluded target.
+    Notify {
+        /// Destination context reference (`.senpai` names the context this one answers to).
+        dst: String,
+        /// Notification priority: low, default, high, or urgent.
+        #[arg(long, default_value = "default")]
+        priority: String,
+        /// Notification category tag.
+        #[arg(long, default_value = "attention")]
+        category: String,
+        /// Optional pending ask ID to link into the in-app ledger.
+        #[arg(long)]
+        ask: Option<String>,
+        /// Optional short title shown on the notification.
+        #[arg(long)]
+        title: Option<String>,
+        /// Notification message (joined with spaces). Stored in the target's durable log.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        content: Vec<String>,
+    },
     /// Distill a source context into the caller's context.
     Pull {
         /// Source context reference.
@@ -218,6 +241,7 @@ impl KjDispatcher {
         if matches!(
             parsed.command,
             DriftCommand::Push { .. }
+                | DriftCommand::Notify { .. }
                 | DriftCommand::Pull { .. }
                 | DriftCommand::Merge { .. }
                 | DriftCommand::Flush
@@ -236,6 +260,25 @@ impl KjDispatcher {
             } => {
                 self.drift_push(&dst, summarize, stage, &content, caller)
                     .await
+            }
+            DriftCommand::Notify {
+                dst,
+                priority,
+                category,
+                ask,
+                title,
+                content,
+            } => {
+                self.drift_notify(
+                    &dst,
+                    &priority,
+                    &category,
+                    ask.as_deref(),
+                    title.as_deref(),
+                    &content,
+                    caller,
+                )
+                .await
             }
             DriftCommand::Pull { src, prompt } => {
                 self.drift_pull(&src, &prompt, caller).await
@@ -530,6 +573,120 @@ impl KjDispatcher {
             "; `kj context promote` it to reach it again, or move this context under a live senpai with `kj context set '<ctx>' --senpai '<ctx>'`"
         } else {
             ""
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn drift_notify(
+        &self,
+        dst_query: &str,
+        priority: &str,
+        category: &str,
+        ask_id: Option<&str>,
+        title: Option<&str>,
+        content: &[String],
+        caller: &KjCaller,
+    ) -> KjResult {
+        let context_id = match caller.require_context() {
+            Ok(id) => id,
+            Err(e) => return e,
+        };
+
+        let priority = priority.trim().to_ascii_lowercase();
+        if !matches!(priority.as_str(), "low" | "default" | "high" | "urgent") {
+            return KjResult::Err(format!(
+                "kj drift notify: unknown priority '{priority}'; use one of: low, default, high, urgent"
+            ));
+        }
+
+        let category = category.trim();
+        if category.is_empty()
+            || !category
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return KjResult::Err(
+                "kj drift notify: --category must be a single token (ASCII letters, digits, '-', '_', '.')"
+                    .to_string(),
+            );
+        }
+
+        if let Some(ask) = ask_id {
+            let trimmed = ask.trim();
+            if trimmed.is_empty()
+                || !trimmed
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                return KjResult::Err(
+                    "kj drift notify: --ask must be a single ask ID token without whitespace"
+                        .to_string(),
+                );
+            }
+        }
+
+        if content.is_empty() || content.iter().all(|s| s.trim().is_empty()) {
+            return KjResult::Err("kj drift notify: requires a message".to_string());
+        }
+
+        let target_id = {
+            let db = self.kernel_db().lock();
+            match refs::resolve_context_arg(Some(dst_query), caller, &db) {
+                Ok(id) => id,
+                Err(e) => return KjResult::Err(format!("kj drift notify: {e}")),
+            }
+        };
+
+        let dst_shown = if dst_query.starts_with('.') {
+            format!("{} ({dst_query})", self.kernel_db().lock().context_name(target_id))
+        } else {
+            dst_query.to_string()
+        };
+
+        if let Some(why) = self.drift_target_refusal(target_id) {
+            return KjResult::Err(format!(
+                "kj drift notify: {why}{}",
+                self.archived_senpai_way_out(context_id, target_id)
+            ));
+        }
+
+        let body = content.join(" ");
+        let header = format_notify_header(&priority, category, ask_id, title);
+        let full_content = format!("{header}\n{body}");
+
+        let source_model = self.bound_model_name(context_id);
+        let edge_meta = serde_json::json!({
+            "kind": "notification",
+            "priority": priority,
+            "category": category,
+            "ask_id": ask_id,
+            "title": title,
+        })
+        .to_string();
+
+        match self
+            .deliver_drift(
+                context_id,
+                target_id,
+                &full_content,
+                source_model,
+                DriftKind::Notification,
+                edge_meta,
+                caller.inv.actor_id,
+                caller,
+            )
+            .await
+        {
+            Ok(DriftDeliveryOutcome::Complete(_)) => {
+                KjResult::ok(format!("notified → {dst_shown}"))
+            }
+            Ok(DriftDeliveryOutcome::LifecycleCancelled(error)) => KjResult::Err(format!(
+                "kj drift notify: delivered to {dst_shown}, but its rc lifecycle was cancelled: {error}"
+            )),
+            Ok(DriftDeliveryOutcome::LifecycleFault(error)) => KjResult::Err(format!(
+                "kj drift notify: delivered to {dst_shown}, but its rc lifecycle could not settle: {error}"
+            )),
+            Err(e) => KjResult::Err(format!("kj drift notify: delivery to {dst_shown} failed: {e}")),
         }
     }
 
@@ -1258,6 +1415,7 @@ impl Classify for DriftCommand {
         match self {
             DriftCommand::Queue | DriftCommand::History { .. } => Effect::Read,
             DriftCommand::Push { .. }
+            | DriftCommand::Notify { .. }
             | DriftCommand::Pull { .. }
             | DriftCommand::Merge { .. }
             | DriftCommand::Flush
@@ -3806,4 +3964,81 @@ mod tests {
             result.message()
         );
     }
+
+    #[tokio::test]
+    async fn drift_notify_delivers_unheld_notification_block_and_validates_priority() {
+        let h = root_house().await;
+        // Invalid priority fails loudly before writing anything.
+        let bad = h
+            .d
+            .dispatch(
+                &[
+                    s("drift"),
+                    s("notify"),
+                    s("console"),
+                    s("--priority"),
+                    s("scream"),
+                    s("hello"),
+                ],
+                &seat(h.lane, h.coder),
+            )
+            .await;
+        assert!(!bad.is_ok(), "invalid priority must fail loudly");
+        assert!(bad.message().contains("scream"), "got: {}", bad.message());
+
+        // Valid notify into console delivers directly as DriftKind::Notification (not held!).
+        let ok = h
+            .d
+            .dispatch(
+                &[
+                    s("drift"),
+                    s("notify"),
+                    s("console"),
+                    s("--priority"),
+                    s("high"),
+                    s("--category"),
+                    s("review"),
+                    s("--title"),
+                    s("Astra"),
+                    s("PR is green"),
+                ],
+                &seat(h.lane, h.coder),
+            )
+            .await;
+        assert!(ok.is_ok(), "notify failed: {}", ok.message());
+        assert!(ok.message().contains("notified → console"), "got: {}", ok.message());
+
+        let blocks = h.d.block_store().block_snapshots(h.console).unwrap();
+        let notif = blocks
+            .iter()
+            .find(|b| b.drift_kind == Some(DriftKind::Notification))
+            .expect("notification drift block must land in console");
+        assert!(!notif.is_held_drift(), "notification drift must not be held");
+        assert!(notif.content.contains("priority=high"), "got: {}", notif.content);
+        assert!(notif.content.contains("PR is green"), "got: {}", notif.content);
+    }
+}
+
+/// Format a bracketed metadata line for notification drifts so external
+/// subscribers (such as `kaijutsu-notify`) can parse priority, category, ask
+/// link, and title unambiguously. Always emitted (even for default fields) so
+/// body text on line 1 can never be interpreted as control metadata.
+fn format_notify_header(
+    priority: &str,
+    category: &str,
+    ask_id: Option<&str>,
+    title: Option<&str>,
+) -> String {
+    let mut parts = vec![
+        format!("priority={priority}"),
+        format!("category={category}"),
+    ];
+    if let Some(ask) = ask_id.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("ask={ask}"));
+    }
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        let safe = t.replace(['\n', '\r', ']'], " ");
+        parts.push(format!("title={safe}"));
+    }
+    format!("[notify {}]", parts.join(" "))
 }
