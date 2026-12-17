@@ -1963,7 +1963,9 @@ impl Kernel {
         Ok(state)
     }
 
-    /// Current state of an open session.
+    /// Current state of an open session, whoever asks. Test inspection only:
+    /// callers acting for someone use [`Self::editor_state_for`].
+    #[cfg(test)]
     pub fn editor_state(
         &self,
         id: crate::editor::EditorSessionId,
@@ -1971,9 +1973,39 @@ impl Kernel {
         self.editor_sessions.lock().0.state(id)
     }
 
-    /// A census of every open editor session — `kj vi list`'s data source.
+    /// Current state of an open session, for `actor`, one of its typists. A
+    /// session's text reaches only the people who type into it.
+    pub fn editor_state_for(
+        &self,
+        id: crate::editor::EditorSessionId,
+        actor: PrincipalId,
+    ) -> Result<crate::editor::EditorState, String> {
+        self.require_editor_opener(id, actor)?;
+        self.editor_sessions.lock().0.state(id)
+    }
+
+    /// A census of every open editor session. Test inspection only: `kj vi
+    /// list` uses [`Self::editor_list_for`].
+    #[cfg(test)]
     pub fn editor_list(&self) -> Vec<crate::editor::EditorSessionInfo> {
         self.editor_sessions.lock().0.list()
+    }
+
+    /// The open editor sessions `actor` types into — `kj vi list`'s data
+    /// source. Another person's sessions, paths included, are not shown.
+    pub fn editor_list_for(&self, actor: PrincipalId) -> Vec<crate::editor::EditorSessionInfo> {
+        let sessions = self.editor_sessions.lock();
+        sessions
+            .0
+            .list()
+            .into_iter()
+            .filter(|s| {
+                sessions
+                    .0
+                    .session_typists(crate::editor::EditorSessionId::from_u64(s.session))
+                    .contains(&actor)
+            })
+            .collect()
     }
 
     /// Flush the current editor buffer to disk (W12-guarded, unforced) and
@@ -2285,24 +2317,28 @@ impl Kernel {
         principal: PrincipalId,
         sender: tokio::sync::mpsc::Sender<crate::audio_nodes::AudioRequest>,
     ) -> Result<(PeerInfo, crate::audio_nodes::AudioNodeInfo), String> {
-        let presence = self
-            .peers
-            .write()
+        // Both registries change in one critical section (audio_nodes, then
+        // peers, the only order either is nested in): two attaches of the
+        // same instance must not interleave, or the roster would keep one
+        // attach's token and the node the other's, and either connection's
+        // teardown would leave a node without presence or presence without
+        // a node.
+        let mut audio = self.audio_nodes.write();
+        let mut peers = self.peers.write();
+        let presence = peers
             .attach_audio_presence(PeerConfig {
                 nick: node.to_string(),
                 instance: instance.to_string(),
                 principal: Some(principal),
             })
             .map_err(|e| e.to_string())?;
-        let mut audio = self.audio_nodes.write();
         let info = match audio.attach(node, instance, principal, sender) {
             Ok(info) => info,
             Err(e) => {
-                self.peers.write().detach_attachment(&peer_key(node, instance), presence.attach_id);
+                peers.detach_attachment(&peer_key(node, instance), presence.attach_id);
                 return Err(e.to_string());
             }
         };
-        let mut peers = self.peers.write();
         for old in audio.displace_siblings(&info) {
             peers.detach_instance(node, &old.instance);
         }

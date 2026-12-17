@@ -363,6 +363,41 @@ mod tests {
         assert!(receiver.try_recv().is_err() && stranger_rx.try_recv().is_err(), "nothing was sent");
     }
 
+    /// A node whose character is retired after it attached is sent nothing:
+    /// the attach checked a live character and every send checks again, so a
+    /// retire racing an attach leaves stale presence, never a working node.
+    #[tokio::test]
+    async fn a_node_retired_after_attach_is_sent_nothing() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(2);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        let principal = d.kernel().kernel_db().lock().get_character_by_name("audio/test").unwrap().unwrap().principal_id;
+        assert!(d.kernel().kernel_db().lock().retire_character(principal, 1).unwrap());
+        for action in ["inventory", "keep", "keep_status", "keep_release"] {
+            let err = invoke(d.kernel(), "audio/test", "one", action, json!({})).await.unwrap_err();
+            assert!(err.contains("live character"), "{action}: {err}");
+        }
+        assert!(receiver.try_recv().is_err(), "a retired node must receive nothing");
+    }
+
+    /// After a restarted daemon displaces its old instance, a job still naming
+    /// the old instance reaches neither connection, and new work selects the
+    /// new one.
+    #[tokio::test]
+    async fn a_displaced_instance_is_sent_nothing() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let (old_tx, mut old_rx) = tokio::sync::mpsc::channel::<AudioRequest>(2);
+        attach_node(&d, "audio/test", "old", Some(old_tx));
+        let principal = d.kernel().kernel_db().lock().get_character_by_name("audio/test").unwrap().unwrap().principal_id;
+        let (new_tx, mut new_rx) = tokio::sync::mpsc::channel::<AudioRequest>(2);
+        d.kernel().attach_audio_node("audio/test", "new", principal, new_tx).unwrap();
+
+        let err = invoke(d.kernel(), "audio/test", "old", "keep_status", json!({})).await.unwrap_err();
+        assert!(err.contains("disconnected"), "{err}");
+        assert!(old_rx.try_recv().is_err() && new_rx.try_recv().is_err(), "nothing was sent");
+        assert_eq!(select_instance(d.kernel(), "audio/test").await.unwrap(), "new");
+    }
+
     #[tokio::test]
     async fn staging_requires_real_tmp_and_uses_private_unique_directories() {
         let d = crate::kj::test_helpers::test_dispatcher().await;

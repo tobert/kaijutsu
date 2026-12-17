@@ -51,8 +51,9 @@ fn editor_input_and_rollback_use_the_authenticated_player() {
     });
 }
 
-/// A connection whose principal did not open the session cannot type into it:
-/// `editorKeys` and `editorInsert` refuse and the buffer stays as it was.
+/// A connection whose principal did not open the session cannot type into it
+/// or read it: `editorKeys`, `editorInsert`, `editorSave`, `editorQuit` and
+/// `editorState` refuse and the buffer stays as it was.
 #[test]
 fn another_principals_connection_cannot_type_into_an_editor_over_the_wire() {
     run_local(|| async {
@@ -74,7 +75,9 @@ fn another_principals_connection_cannot_type_into_an_editor_over_the_wire() {
         assert!(save.contains("only its opener"), "{save}");
         let quit = handle.editor_quit(session.as_u64()).await.unwrap_err().to_string();
         assert!(quit.contains("only its opener"), "{quit}");
-        assert_eq!(owner.kernel.editor_state(session).unwrap().text, initial.text, "the session survives");
+        let read = handle.editor_state(session.as_u64()).await.unwrap_err().to_string();
+        assert!(read.contains("only its opener") && !read.contains(&initial.text), "{read}");
+        assert_eq!(owner.kernel.editor_state_for(session, opener).unwrap().text, initial.text, "the session survives");
         owner.kernel.shutdown_runtime_worker().await.unwrap();
     });
 }
@@ -106,8 +109,11 @@ fn a_headless_wire_session_refuses_another_principals_keys() {
         assert!(err.contains("only its opener"), "{err}");
         let err = p.other.editor_insert(session, "B").await.unwrap_err().to_string();
         assert!(err.contains("only its opener"), "{err}");
+        let err = p.other.editor_state(session).await.unwrap_err().to_string();
+        assert!(err.contains("only its opener"), "{err}");
         let st = p.a2.editor_keys(session, "iA<Esc>").await.unwrap();
         assert!(st.text.starts_with('A'), "the owner's other connection types");
+        assert_eq!(p.a2.editor_state(session).await.unwrap().text, st.text, "and reads it");
         p.a1.editor_quit(session).await.unwrap();
     });
 }

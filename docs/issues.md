@@ -12,12 +12,40 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   `mcp/<label>` are shared nicks, so a second player's attach under one is
   refused (the client logs and goes on without roster presence). Derive the
   nick from the principal, or key presence by principal plus instance, before
-  two players share a kernel.
+  two players share a kernel. The registry key has the same first-come
+  shape: an instance-less peer's key is its nick, so another principal that
+  first attaches with that string as its instance token holds the key, and
+  the instance-less attach is refused. Presence only; nothing is invoked
+  through the roster.
 - **Retiring a character leaves its live peers and audio nodes attached.**
   `kj character retire` does not detach the roster entries or the audio node a
   retired character's connection still holds; the node stops answering `kj
   audio` only because the send re-checks the live character. Detach them on
-  retire.
+  retire. The kernel attach also does not re-check the character after the
+  RPC's identity check, so a retire racing an attach can still register a
+  node that will not answer.
+- **audiod's re-attach on reconnect fails quietly.** The startup attach is
+  loud, but `connect_handshake` logs and goes on when a re-attach is refused
+  (a retired character, a kernel that refuses the node), so the daemon sits
+  `Connected` while the kernel holds no node for it. A refused re-attach
+  should stop the daemon.
+- **An editor subscription can end without the client knowing.** The editor
+  bridge stops after a failure streak (three failed callbacks within 15 s)
+  without cancelling the connection, unlike the fell-behind branch; the
+  client keeps its connection and never resubscribes. A newer kernel sending
+  a register shape an older client cannot decode would end its editor feed
+  this way. Cancel the connection as the fell-behind branch does.
+- **Two tests fail under a parallel build and pass alone.**
+  `turn_holds_ask_wire::a_hold_outlasts_the_tool_call_timeout` (server `it`,
+  a 20 s deadline) and `council::gate_e2e::a_council_miss_asks_and_records_its_cause`
+  (kernel lib) each failed once while another workspace build or suite ran
+  on zorak, then passed alone (13/13, 3/3). Find what each waits on and
+  bound it by the work, not the wall clock.
+- **A missing mandatory subscription retries forever.** The client joins the
+  mandatory subscriptions (`subscribeEditor`, `subscribeTurnEvents`, ...) and
+  treats any failure, `Unimplemented` included, as transient. A kernel of the
+  same `WIRE_VERSION` that lacks one loops Connecting/Cooldown with a warning
+  instead of settling `Terminal` with a version diagnosis.
 - **`contrib/install-audiod.py` cannot create its character on a seeded tree.**
   It prints `kj character create audio/<host>`, but `rc_dir` defaults to the
   name and no `audio/<host>` rc directory exists, so the create fails. Give

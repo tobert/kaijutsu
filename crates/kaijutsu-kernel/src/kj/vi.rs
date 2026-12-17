@@ -282,7 +282,7 @@ impl KjDispatcher {
             }
             EditorCommand::State { session } => {
                 let id = EditorSessionId::from_u64(session);
-                match kernel.editor_state(id) {
+                match kernel.editor_state_for(id, caller.inv.actor_id) {
                     Ok(st) => KjResult::ok_with_data(
                         format!(
                             "session {session}: {} mode{}",
@@ -365,7 +365,7 @@ impl KjDispatcher {
                 Err(e) => KjResult::Err(format!("kj vi registers: {e}")),
             },
             EditorCommand::List => {
-                let sessions = kernel.editor_list();
+                let sessions = kernel.editor_list_for(caller.inv.actor_id);
                 let line = if sessions.is_empty() {
                     "no open editor sessions".to_string()
                 } else {
@@ -857,6 +857,37 @@ mod tests {
         assert!(st.dirty, "the stranger's save checkpointed nothing");
         let quit = d.dispatch(&[s("vi"), s("quit"), id.to_string()], &opener).await;
         assert!(matches!(quit, KjResult::Ok { .. }), "the opener can quit: {quit:?}");
+    }
+
+    /// `kj vi state` and `kj vi list` show a session only to its typists: a
+    /// stranger can neither read its text nor learn its path.
+    #[tokio::test]
+    async fn kj_vi_state_and_list_show_a_session_only_to_its_typists() {
+        use kaijutsu_types::PrincipalId;
+        let d = test_dispatcher_rc().await;
+        let opener = test_caller();
+        let stranger = opener.clone().with_actor(PrincipalId::new(), None);
+        let s = |v: &str| v.to_string();
+        d.dispatch(&[s("rc"), s("add"), s(P), s("--content"), s("secret text")], &opener).await;
+        let id = session_of(&d.dispatch(&[s("vi"), s("open"), s(P)], &opener).await);
+
+        match d.dispatch(&[s("vi"), s("state"), id.to_string()], &stranger).await {
+            KjResult::Err(e) => assert!(e.contains("only its opener") && !e.contains("secret"), "{e}"),
+            other => panic!("a stranger must not read the session: {other:?}"),
+        }
+        match d.dispatch(&[s("vi"), s("list")], &stranger).await {
+            KjResult::Ok { message, data, .. } => {
+                assert!(!message.contains(P), "a stranger's list names no one else's file: {message}");
+                assert!(data.is_none_or(|v| !v.to_string().contains(P)), "nor does its data");
+            }
+            other => panic!("list: {other:?}"),
+        }
+        let st = d.dispatch(&[s("vi"), s("state"), id.to_string()], &opener).await;
+        assert!(matches!(st, KjResult::Ok { .. }), "the opener reads its own session: {st:?}");
+        match d.dispatch(&[s("vi"), s("list")], &opener).await {
+            KjResult::Ok { message, .. } => assert!(message.contains(P), "the opener's list has it: {message}"),
+            other => panic!("list: {other:?}"),
+        }
     }
 
     /// A caller with no joined context opens a session with no opener; the

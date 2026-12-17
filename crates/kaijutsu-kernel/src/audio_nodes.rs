@@ -230,12 +230,15 @@ mod tests {
         let mut reg = AudioNodeRegistry::new();
         let p = PrincipalId::new();
         reg.attach("audio/zorak", "old", p, channel()).unwrap();
-        reg.attach("audio/moltar", "other-node", PrincipalId::new(), channel()).unwrap();
+        reg.attach("audio/moltar", "same-principal-other-node", p, channel()).unwrap();
+        reg.attach("audio/zorak", "other-principal-same-node", PrincipalId::new(), channel()).unwrap();
         let new = reg.attach("audio/zorak", "new", p, channel()).unwrap();
         let displaced = reg.displace_siblings(&new);
         assert_eq!(displaced.iter().map(|i| i.instance.as_str()).collect::<Vec<_>>(), ["old"]);
-        assert_eq!(reg.instances_of("audio/zorak").len(), 1);
-        assert_eq!(reg.instances_of("audio/moltar").len(), 1, "another node is untouched");
+        let mut zorak: Vec<_> = reg.instances_of("audio/zorak").into_iter().map(|i| i.instance).collect();
+        zorak.sort();
+        assert_eq!(zorak, ["new", "other-principal-same-node"], "another principal's instance is untouched");
+        assert_eq!(reg.instances_of("audio/moltar").len(), 1, "the same principal's other node is untouched");
     }
 
     #[test]

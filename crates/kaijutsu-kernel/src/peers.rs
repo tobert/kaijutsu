@@ -252,7 +252,7 @@ impl PeerRegistry {
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum PeerError {
     /// Another principal holds this nick.
-    #[error("nick '{nick}' is held by another principal ({holder:?}); pick a different nick")]
+    #[error("nick '{nick}' is held by another principal; pick a different nick")]
     NickHeld {
         nick: String,
         holder: Option<PrincipalId>,

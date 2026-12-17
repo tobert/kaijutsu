@@ -2665,7 +2665,8 @@ impl kernel::Server for KernelImpl {
         let _guard = extract_rpc_trace(p.get_trace(), "editor_state").entered();
         let session_id = p.get_session_id();
         let id = kaijutsu_kernel::editor::EditorSessionId::from_u64(session_id);
-        match self.kernel.kernel.editor_state(id) {
+        let actor = self.connection.borrow().principal;
+        match self.kernel.kernel.editor_state_for(id, actor) {
             Ok(state) => {
                 set_editor_state(results.get().init_state(), session_id, &state);
                 Promise::ok(())
