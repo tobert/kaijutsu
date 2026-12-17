@@ -25,6 +25,7 @@ import androidx.lifecycle.lifecycleScope
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import dev.kaijutsu.android.core.ContextRotation
 import dev.kaijutsu.android.core.DeviceIdentity
 import dev.kaijutsu.android.core.DraftPhaseUi
 import dev.kaijutsu.android.core.KeypairMaterial
@@ -36,6 +37,7 @@ import dev.kaijutsu.android.core.MobileContextSummary
 import dev.kaijutsu.android.core.MobileTranscriptSnapshot
 import dev.kaijutsu.android.core.NativeBridge
 import dev.kaijutsu.android.core.PairUriParser
+import dev.kaijutsu.android.core.RotatedSuccessor
 import dev.kaijutsu.android.core.SavedServer
 import dev.kaijutsu.android.core.ServerProfileStore
 import dev.kaijutsu.android.core.TailscaleDetector
@@ -96,6 +98,9 @@ class MainActivity : ComponentActivity() {
     private val dictatedByContext = mutableMapOf<String, Boolean>()
     private var draftWasDictated = false
     private var pendingDeepLinkContextId: String? = null
+    private val dismissedRotationContexts = mutableSetOf<String>()
+    private var activeContextLiveLabel: String? = null
+    private var activeContextPerformer: String? = null
 
     private var selectedTab by mutableStateOf(RootTab.Chat)
     private var showPairingSheet by mutableStateOf(false)
@@ -105,6 +110,7 @@ class MainActivity : ComponentActivity() {
     private var prefillVersion by mutableLongStateOf(0L)
     private var activeContextId by mutableStateOf<String?>(null)
     private var activeContextLabel by mutableStateOf("")
+    private var detectedRotation by mutableStateOf<RotatedSuccessor?>(null)
     private var connectionSummary by mutableStateOf("Offline")
     private var blocks by mutableStateOf<List<MobileBlock>>(emptyList())
     private var contexts by mutableStateOf<List<MobileContextSummary>>(emptyList())
@@ -241,7 +247,12 @@ class MainActivity : ComponentActivity() {
             KaijutsuTheme {
                 KaijutsuApp(
                     selectedTab = selectedTab,
-                    onSelectTab = { selectedTab = it },
+                    onSelectTab = { tab ->
+                        selectedTab = tab
+                        if (tab == RootTab.Contexts) {
+                            refreshContexts()
+                        }
+                    },
                     showPairingSheet = showPairingSheet,
                     onShowPairingSheetChange = { open ->
                         if (open) {
@@ -265,6 +276,7 @@ class MainActivity : ComponentActivity() {
                     draftText = draftText,
                     partialText = partialText,
                     draftPhase = draftPhase,
+                    detectedRotation = detectedRotation,
                     speakerEnabled = speakerEnabled,
                     isSpeaking = isSpeaking,
                     publicKeyOpenssh = publicKeyOpenssh,
@@ -312,16 +324,23 @@ class MainActivity : ComponentActivity() {
                     onReconcilePending = ::reconcilePending,
                     onConfirmRotatedSuccessor = {
                         val rotated = draftPhase as? DraftPhaseUi.DestinationRotated ?: return@KaijutsuApp
-                        val oldCtx = activeContextId
-                        val newCtx = rotated.successorId
-                        if (newCtx != null) {
-                            oldCtx?.let { draftsByContext.remove(it) }
-                            activeContextId = newCtx
-                            saveContextDraft(newCtx, draftText)
-                        }
-                        rotated.successorLabel?.let { activeContextLabel = it }
-                        draftPhase = if (draftText.isBlank()) DraftPhaseUi.Idle else DraftPhaseUi.Draft
-                        newCtx?.let { refreshTranscript(it, resetBaseline = true) }
+                        followRotatedSuccessor(
+                            successorId = rotated.successorId,
+                            successorLabel = rotated.successorLabel,
+                            moveDraft = true,
+                        )
+                    },
+                    onFollowRotatedSuccessor = {
+                        val rotated = detectedRotation ?: return@KaijutsuApp
+                        followRotatedSuccessor(
+                            successorId = rotated.successorId,
+                            successorLabel = rotated.successorLabel,
+                            moveDraft = draftText.isNotBlank() || partialText.isNotBlank(),
+                        )
+                    },
+                    onDismissRotatedNotice = {
+                        detectedRotation?.let { dismissedRotationContexts.add(it.oldContextId) }
+                        detectedRotation = null
                     },
                     onToggleSpeaker = {
                         speakerEnabled = !speakerEnabled
@@ -338,6 +357,9 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onSelectContext = { ctx ->
+                        if (ctx.archived) {
+                            dismissedRotationContexts.add(ctx.contextId)
+                        }
                         switchActiveContext(ctx.contextId, ctx.label)
                         selectedTab = RootTab.Chat
                     },
@@ -424,10 +446,15 @@ class MainActivity : ComponentActivity() {
 
         activeContextId = newContextId
         activeContextLabel = newLabel
+        val targetInfo = contexts.firstOrNull { it.contextId == newContextId }
+        activeContextLiveLabel = targetInfo?.takeIf { !it.archived }?.label ?: newLabel.takeIf { it.isNotBlank() }
+        activeContextPerformer = targetInfo?.performer
+        detectedRotation = null
         blocks = emptyList()
         getSharedPreferences("kaijutsu_conn", MODE_PRIVATE)
             .edit()
             .putString("last_context_id", newContextId)
+            .putString("last_context_label", newLabel)
             .apply()
 
         val restored = draftsByContext[newContextId].orEmpty()
@@ -438,6 +465,57 @@ class MainActivity : ComponentActivity() {
         draftPhase = if (restored.isBlank()) DraftPhaseUi.Idle else DraftPhaseUi.Draft
 
         refreshTranscript(newContextId, resetBaseline = true)
+    }
+
+    /**
+     * Explicit user confirmation to jump from a rotated/archived context to its
+     * live successor. When [moveDraft] is true (user clicked "Use new" / "Move draft"),
+     * the unsent draft and its dictation flag carry over cleanly to the successor.
+     */
+    private fun followRotatedSuccessor(
+        successorId: String?,
+        successorLabel: String?,
+        moveDraft: Boolean,
+    ) {
+        if (successorId == null) {
+            detectedRotation = null
+            if (draftPhase is DraftPhaseUi.DestinationRotated) {
+                draftPhase = if (draftText.isBlank()) DraftPhaseUi.Idle else DraftPhaseUi.Draft
+            }
+            return
+        }
+        val resolvedLabel = successorLabel
+            ?: contexts.firstOrNull { it.contextId == successorId }?.label
+            ?: successorId.take(8)
+        if (!moveDraft) {
+            switchActiveContext(successorId, resolvedLabel)
+            return
+        }
+        closeMicPreservingDraft()
+        val oldCtx = activeContextId
+        val carriedDraft = draftText
+        val carriedDictated = draftWasDictated
+        oldCtx?.let {
+            draftsByContext.remove(it)
+            dictatedByContext.remove(it)
+        }
+        activeContextId = successorId
+        activeContextLabel = resolvedLabel
+        val targetInfo = contexts.firstOrNull { it.contextId == successorId }
+        activeContextLiveLabel = targetInfo?.label ?: resolvedLabel
+        activeContextPerformer = targetInfo?.performer
+        detectedRotation = null
+        blocks = emptyList()
+        getSharedPreferences("kaijutsu_conn", MODE_PRIVATE)
+            .edit()
+            .putString("last_context_id", successorId)
+            .putString("last_context_label", resolvedLabel)
+            .apply()
+        draftWasDictated = carriedDictated
+        draftText = carriedDraft
+        saveContextDraft(successorId, carriedDraft)
+        draftPhase = if (carriedDraft.isBlank()) DraftPhaseUi.Idle else DraftPhaseUi.Draft
+        refreshTranscript(successorId, resetBaseline = true)
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
@@ -681,6 +759,7 @@ class MainActivity : ComponentActivity() {
         pollJob?.cancel()
         pollJob = lifecycleScope.launch {
             var hydratedOnce = false
+            var ticksSinceContextRefresh = 0
             while (isActive) {
                 val handle = sessionHandle.get()
                 if (handle == 0L) break
@@ -707,9 +786,15 @@ class MainActivity : ComponentActivity() {
                                 refreshContextsAndAutoSelectSuspend(handle)
                                 refreshAsksSuspend(handle, false)
                                 hydratedOnce = true
+                                ticksSinceContextRefresh = 0
                             } else {
                                 activeContextId?.let { refreshTranscriptSuspend(handle, it, resetBaseline = false) }
                                 refreshAsksSuspend(handle, false)
+                                ticksSinceContextRefresh += 1
+                                if (ticksSinceContextRefresh >= 3) {
+                                    refreshContextsSuspend(handle)
+                                    ticksSinceContextRefresh = 0
+                                }
                             }
                         }
                         "connecting" -> {
@@ -740,41 +825,83 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private suspend fun refreshContextsAndAutoSelectSuspend(handle: Long) {
+    private fun applyContextList(list: List<MobileContextSummary>) {
+        val currentId = activeContextId
+        val prevLive = currentId?.let { id ->
+            contexts.firstOrNull { it.contextId == id && !it.archived }
+        }
+        contexts = list
+        if (currentId == null) {
+            detectedRotation = null
+            return
+        }
+        val current = list.firstOrNull { it.contextId == currentId }
+        if (current != null && !current.archived) {
+            if (current.label.isNotBlank()) {
+                activeContextLabel = current.label
+                activeContextLiveLabel = current.label
+            }
+            activeContextPerformer = current.performer
+            detectedRotation = null
+        } else if (currentId !in dismissedRotationContexts) {
+            detectedRotation = ContextRotation.findRotatedSuccessor(
+                contexts = list,
+                currentContextId = currentId,
+                previousLiveLabel = prevLive?.label ?: activeContextLiveLabel ?: activeContextLabel,
+                previousPerformer = prevLive?.performer ?: activeContextPerformer,
+            )
+        } else {
+            detectedRotation = null
+        }
+    }
+
+    private suspend fun refreshContextsSuspend(handle: Long): List<MobileContextSummary>? {
         val raw = withContext(Dispatchers.IO) { NativeBridge.listContexts(handle) }
-        val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
-        if (root["ok"]?.jsonPrimitive?.content == "true") {
-            val list = runCatching {
-                json.decodeFromString<List<MobileContextSummary>>(root["data"].toString())
-            }.getOrNull() ?: return
-            contexts = list
+        val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
+        if (root["ok"]?.jsonPrimitive?.content != "true") return null
+        val list = runCatching {
+            json.decodeFromString<List<MobileContextSummary>>(root["data"].toString())
+        }.getOrNull() ?: return null
+        applyContextList(list)
+        return list
+    }
 
-            val deepLinkTarget = pendingDeepLinkContextId?.let { req ->
-                list.firstOrNull { it.contextId == req }
-            }
-            if (deepLinkTarget != null) {
-                pendingDeepLinkContextId = null
-                switchActiveContext(deepLinkTarget.contextId, deepLinkTarget.label)
-                return
-            }
+    private suspend fun refreshContextsAndAutoSelectSuspend(handle: Long) {
+        val list = refreshContextsSuspend(handle) ?: return
+
+        val deepLinkTarget = pendingDeepLinkContextId?.let { req ->
+            list.firstOrNull { it.contextId == req }
+        }
+        if (deepLinkTarget != null) {
             pendingDeepLinkContextId = null
+            switchActiveContext(deepLinkTarget.contextId, deepLinkTarget.label)
+            return
+        }
+        pendingDeepLinkContextId = null
 
-            if (activeContextId == null) {
-                val savedContextId = getSharedPreferences("kaijutsu_conn", MODE_PRIVATE)
-                    .getString("last_context_id", null)
-                val preferred = savedContextId?.let { id ->
-                    list.firstOrNull { !it.archived && it.contextId == id }
-                }
-                    ?: list.firstOrNull { !it.archived && it.isRootConsole }
-                    ?: list.firstOrNull { !it.archived }
-                if (preferred != null) {
-                    activeContextId = preferred.contextId
-                    activeContextLabel = preferred.label
-                    refreshTranscriptSuspend(handle, preferred.contextId, resetBaseline = true)
-                }
-            } else {
-                activeContextId?.let { refreshTranscriptSuspend(handle, it, resetBaseline = true) }
+        if (activeContextId == null) {
+            val connPrefs = getSharedPreferences("kaijutsu_conn", MODE_PRIVATE)
+            val savedContextId = connPrefs.getString("last_context_id", null)
+            val savedContextLabel = connPrefs.getString("last_context_label", null)
+            val preferred = ContextRotation.resolveInitialContext(
+                contexts = list,
+                savedContextId = savedContextId,
+                savedContextLabel = savedContextLabel,
+            )
+            if (preferred != null) {
+                activeContextId = preferred.contextId
+                activeContextLabel = preferred.label
+                activeContextLiveLabel = preferred.label
+                activeContextPerformer = preferred.performer
+                detectedRotation = null
+                connPrefs.edit()
+                    .putString("last_context_id", preferred.contextId)
+                    .putString("last_context_label", preferred.label)
+                    .apply()
+                refreshTranscriptSuspend(handle, preferred.contextId, resetBaseline = true)
             }
+        } else {
+            activeContextId?.let { refreshTranscriptSuspend(handle, it, resetBaseline = true) }
         }
     }
 
@@ -860,12 +987,7 @@ class MainActivity : ComponentActivity() {
         val handle = sessionHandle.get()
         if (handle == 0L || !NativeBridge.isLoaded) return
         lifecycleScope.launch {
-            val raw = withContext(Dispatchers.IO) { NativeBridge.listContexts(handle) }
-            val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return@launch
-            if (root["ok"]?.jsonPrimitive?.content == "true") {
-                runCatching { json.decodeFromString<List<MobileContextSummary>>(root["data"].toString()) }
-                    .onSuccess { contexts = it }
-            }
+            refreshContextsSuspend(handle)
         }
     }
 

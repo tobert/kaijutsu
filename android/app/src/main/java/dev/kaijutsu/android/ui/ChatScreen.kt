@@ -28,6 +28,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -64,6 +65,7 @@ import androidx.compose.ui.unit.em
 import dev.kaijutsu.android.core.DraftPhaseUi
 import dev.kaijutsu.android.core.MobileBlock
 import dev.kaijutsu.android.core.MobileSpan
+import dev.kaijutsu.android.core.RotatedSuccessor
 
 /**
  * Primary "Within earshot" Chat & Speech screen.
@@ -84,6 +86,7 @@ fun ChatScreen(
     draftText: String,
     partialText: String,
     draftPhase: DraftPhaseUi,
+    detectedRotation: RotatedSuccessor? = null,
     speakerEnabled: Boolean,
     isSpeaking: Boolean,
     showContextSwitcher: Boolean = true,
@@ -98,6 +101,8 @@ fun ChatScreen(
     onSendDraft: () -> Unit,
     onReconcilePending: (String) -> Unit,
     onConfirmRotatedSuccessor: () -> Unit,
+    onFollowRotatedSuccessor: () -> Unit = {},
+    onDismissRotatedNotice: () -> Unit = {},
     onToggleSpeaker: () -> Unit,
     onStopSpeaking: () -> Unit,
     onInterruptModelTurn: () -> Unit,
@@ -216,6 +221,17 @@ fun ChatScreen(
 
             // In full-screen reading mode, tapping the top or bottom edge strip restores header + composer.
             if (immersiveReading) {
+                if (detectedRotation != null) {
+                    RotationFollowBanner(
+                        rotation = detectedRotation,
+                        hasDraft = draftText.isNotBlank() || partialText.isNotBlank(),
+                        onFollow = onFollowRotatedSuccessor,
+                        onDismiss = onDismissRotatedNotice,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(start = 16.dp, end = 16.dp, bottom = 44.dp),
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -327,7 +343,17 @@ fun ChatScreen(
                         }
                     }
                 }
-                else -> Unit
+                else -> {
+                    if (detectedRotation != null) {
+                        RotationFollowBanner(
+                            rotation = detectedRotation,
+                            hasDraft = draftText.isNotBlank() || partialText.isNotBlank(),
+                            onFollow = onFollowRotatedSuccessor,
+                            onDismiss = onDismissRotatedNotice,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
             }
 
             // Live status strip (words + state, never color alone)
@@ -554,6 +580,87 @@ private fun TranscriptBlockCard(
                     } else {
                         FontFamily.Default
                     },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RotationFollowBanner(
+    rotation: RotatedSuccessor,
+    hasDraft: Boolean,
+    onFollow: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val headline = if (rotation.oldLabel == rotation.successorLabel) {
+        "${rotation.oldLabel} rotated"
+    } else {
+        "${rotation.oldLabel} → ${rotation.successorLabel}"
+    }
+    val subtitle = if (hasDraft) {
+        "Draft stays here until you switch"
+    } else {
+        "New context ready · tap to switch"
+    }
+    Surface(
+        onClick = onFollow,
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        tonalElevation = 4.dp,
+        shadowElevation = 2.dp,
+        modifier = modifier,
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Refresh,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.size(18.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = headline,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Button(
+                onClick = onFollow,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    text = if (hasDraft) "Move draft" else "Switch",
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Dismiss rotation notice",
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(18.dp),
                 )
             }
         }

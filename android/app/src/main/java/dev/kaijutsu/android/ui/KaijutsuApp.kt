@@ -43,6 +43,7 @@ import dev.kaijutsu.android.core.DraftPhaseUi
 import dev.kaijutsu.android.core.MobileAskRow
 import dev.kaijutsu.android.core.MobileBlock
 import dev.kaijutsu.android.core.MobileContextSummary
+import dev.kaijutsu.android.core.RotatedSuccessor
 import dev.kaijutsu.android.core.SavedServer
 import dev.kaijutsu.android.core.TailscaleStatus
 
@@ -80,6 +81,7 @@ fun KaijutsuApp(
     draftText: String,
     partialText: String,
     draftPhase: DraftPhaseUi,
+    detectedRotation: RotatedSuccessor? = null,
     speakerEnabled: Boolean,
     isSpeaking: Boolean,
     publicKeyOpenssh: String?,
@@ -97,6 +99,8 @@ fun KaijutsuApp(
     onSendDraft: () -> Unit,
     onReconcilePending: (String) -> Unit,
     onConfirmRotatedSuccessor: () -> Unit,
+    onFollowRotatedSuccessor: () -> Unit = {},
+    onDismissRotatedNotice: () -> Unit = {},
     onToggleSpeaker: () -> Unit,
     onStopSpeaking: () -> Unit,
     onInterruptModelTurn: () -> Unit,
@@ -235,6 +239,7 @@ fun KaijutsuApp(
                             draftText = draftText,
                             partialText = partialText,
                             draftPhase = draftPhase,
+                            detectedRotation = detectedRotation,
                             speakerEnabled = speakerEnabled,
                             isSpeaking = isSpeaking,
                             showContextSwitcher = false,
@@ -249,6 +254,8 @@ fun KaijutsuApp(
                             onSendDraft = onSendDraft,
                             onReconcilePending = onReconcilePending,
                             onConfirmRotatedSuccessor = onConfirmRotatedSuccessor,
+                            onFollowRotatedSuccessor = onFollowRotatedSuccessor,
+                            onDismissRotatedNotice = onDismissRotatedNotice,
                             onToggleSpeaker = onToggleSpeaker,
                             onStopSpeaking = onStopSpeaking,
                             onInterruptModelTurn = onInterruptModelTurn,
@@ -266,6 +273,7 @@ fun KaijutsuApp(
                         draftText = draftText,
                         partialText = partialText,
                         draftPhase = draftPhase,
+                        detectedRotation = detectedRotation,
                         speakerEnabled = speakerEnabled,
                         isSpeaking = isSpeaking,
                         showContextSwitcher = !isExpandedTablet,
@@ -280,6 +288,8 @@ fun KaijutsuApp(
                         onSendDraft = onSendDraft,
                         onReconcilePending = onReconcilePending,
                         onConfirmRotatedSuccessor = onConfirmRotatedSuccessor,
+                        onFollowRotatedSuccessor = onFollowRotatedSuccessor,
+                        onDismissRotatedNotice = onDismissRotatedNotice,
                         onToggleSpeaker = onToggleSpeaker,
                         onStopSpeaking = onStopSpeaking,
                         onInterruptModelTurn = onInterruptModelTurn,
