@@ -7,7 +7,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use crate::{Kernel, peers::InvokeRequest, vfs::VfsOps};
+use crate::{Kernel, audio_nodes::{AUDIO_ACTIONS, AudioRequest}, vfs::VfsOps};
 use super::{KjDispatcher, KjResult};
 
 const MAX_ACTIVE: usize = 8;
@@ -68,19 +68,23 @@ impl KeepJobs {
 }
 
 async fn select_instance(kernel: &Kernel, node: &str) -> Result<String, String> {
-    let peers: Vec<_> = kernel.list_peers().await.into_iter().filter(|p| p.nick == node).collect();
-    if peers.len() != 1 { return Err(format!("'{node}' has {} connected instances; exactly one is required", peers.len())); }
-    Ok(crate::peers::peer_key(&peers[0].nick, &peers[0].instance))
+    let nodes = kernel.audio_nodes().read().instances_of(node);
+    if nodes.len() == 1 { return Ok(nodes[0].instance.clone()); }
+    if nodes.is_empty() && kernel.list_peers().await.iter().any(|p| p.nick == node) {
+        return Err(format!("the audiod on '{node}' is too old to accept keeps (it attached only as a roster peer); upgrade and restart it"));
+    }
+    Err(format!("'{node}' has {} connected instances; exactly one is required", nodes.len()))
 }
 
 async fn invoke(kernel: &Kernel, instance: &str, action: &str, params: Value) -> Result<Value, String> {
-    let sender = kernel.peers().read().get_invoke_sender_by_instance(instance)
+    if !AUDIO_ACTIONS.contains(&action) { return Err(format!("'{action}' is not an audio node action")); }
+    let sender = kernel.audio_nodes().read().sender(instance)
         .ok_or_else(|| format!("audio instance '{instance}' is disconnected; protected material has not been released"))?;
     let (reply, receiver) = tokio::sync::oneshot::channel();
-    let request = InvokeRequest { action: action.into(), params: serde_json::to_vec(&params).map_err(|e| e.to_string())?, reply };
+    let request = AudioRequest { action: action.into(), params: serde_json::to_vec(&params).map_err(|e| e.to_string())?, reply };
     let response = tokio::time::timeout(kaijutsu_types::timeout::peer::KERNEL_WAIT, async {
         sender.send(request).await.map_err(|_| "audio peer disconnected".to_string())?;
-        receiver.await.map_err(|_| "audio peer dropped reply".to_string())?.result.map_err(|e| e.to_string())
+        receiver.await.map_err(|_| "audio peer dropped reply".to_string())?.map_err(|e| e.to_string())
     }).await.map_err(|_| "audio peer timed out; keep acknowledgement may be pending".to_string())??;
     serde_json::from_slice(&response).map_err(|e| format!("invalid audio peer reply: {e}"))
 }
@@ -286,12 +290,16 @@ fn accept_file(cas: &kaijutsu_cas::FileStore, path: &Path, bytes: u64, expected:
 mod tests {
     use super::*;
 
+    /// Attach a fake audio daemon: `sender` receives the kernel's requests.
+    fn attach_node(d: &crate::kj::KjDispatcher, node: &str, instance: &str, sender: Option<tokio::sync::mpsc::Sender<AudioRequest>>) {
+        let sender = sender.unwrap_or_else(|| tokio::sync::mpsc::channel(1).0);
+        d.kernel().audio_nodes().write().attach(node, instance, kaijutsu_types::PrincipalId::new(), sender).unwrap();
+    }
+
     #[tokio::test]
     async fn instance_selection_rejects_ambiguous_nodes() {
         let d = crate::kj::test_helpers::test_dispatcher().await;
-        for instance in ["one", "two"] {
-            d.kernel().attach_peer(crate::peers::PeerConfig { nick:"audio/test".into(), instance:instance.into(), principal:None }, None).await.unwrap();
-        }
+        for instance in ["one", "two"] { attach_node(&d, "audio/test", instance, None); }
         assert!(select_instance(d.kernel(), "audio/test").await.unwrap_err().contains("2 connected instances"));
     }
 
@@ -299,9 +307,32 @@ mod tests {
     async fn old_job_never_invokes_replacement_instance() {
         let d = crate::kj::test_helpers::test_dispatcher().await;
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        d.kernel().attach_peer(crate::peers::PeerConfig { nick:"audio/test".into(), instance:"replacement".into(), principal:None }, Some(sender)).await.unwrap();
+        attach_node(&d, "audio/test", "replacement", Some(sender));
         assert!(invoke(d.kernel(), "original", "keep_release", json!({})).await.is_err());
         assert!(receiver.try_recv().is_err());
+    }
+
+    /// Only the closed action set reaches a daemon; nothing is sent for anything else.
+    #[tokio::test]
+    async fn actions_outside_the_closed_set_are_refused_before_sending() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(2);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        for action in ["switch_context", "open_editor", "keep ", "KEEP", "", "shell"] {
+            let err = invoke(d.kernel(), "one", action, json!({})).await.unwrap_err();
+            assert!(err.contains("not an audio node action"), "{action:?}: {err}");
+        }
+        assert!(receiver.try_recv().is_err(), "a refused action must not reach the daemon");
+    }
+
+    /// A node present only as an old-style roster peer is told apart from an absent one.
+    #[tokio::test]
+    async fn an_old_roster_only_daemon_is_reported_as_too_old() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        assert!(select_instance(d.kernel(), "audio/test").await.unwrap_err().contains("0 connected instances"));
+        d.kernel().attach_peer(crate::peers::PeerConfig { nick: "audio/test".into(), instance: "old".into(), principal: None }).await.unwrap();
+        let err = select_instance(d.kernel(), "audio/test").await.unwrap_err();
+        assert!(err.contains("too old"), "{err}");
     }
 
     #[tokio::test]
@@ -333,19 +364,19 @@ mod tests {
         let hash = kaijutsu_cas::ContentHash::from_data(b"take");
         let job = Arc::new(Job { id:Uuid::new_v4(), node:"audio/test".into(), instance:"one".into(), path:Mutex::new(path.clone()), retired_paths:Mutex::new(Vec::new()),
             state:Mutex::new(State { phase:"uploading",bytes:4,hash:None,error:None }),operation:tokio::sync::Mutex::new(()) });
-        let (sender, mut receiver) = tokio::sync::mpsc::channel::<InvokeRequest>(2);
-        d.kernel().attach_peer(crate::peers::PeerConfig { nick:"audio/test".into(),instance:"one".into(),principal:None },Some(sender)).await.unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(2);
+        attach_node(&d, "audio/test", "one", Some(sender));
         let cas = d.kernel().cas().clone();
         let id = job.id;
         let expected = hash.clone();
         let daemon = tokio::spawn(async move {
             let request = receiver.recv().await.unwrap();
             assert_eq!(request.action, "keep_status");
-            request.reply.send(crate::peers::InvokeResponse { result:Ok(serde_json::to_vec(&json!({"id":id,"state":"uploaded","bytes":4,"hash":expected,"upload_path":path})).unwrap()) }).unwrap();
+            request.reply.send(Ok(serde_json::to_vec(&json!({"id":id,"state":"uploaded","bytes":4,"hash":expected,"upload_path":path})).unwrap())).unwrap();
             let request = receiver.recv().await.unwrap();
             assert_eq!(request.action, "keep_release");
             assert!(cas.exists(&expected), "CAS must contain verified material before release");
-            request.reply.send(crate::peers::InvokeResponse { result:Ok(serde_json::to_vec(&json!({"id":id,"state":"released"})).unwrap()) }).unwrap();
+            request.reply.send(Ok(serde_json::to_vec(&json!({"id":id,"state":"released"})).unwrap())).unwrap();
         });
         advance(d.kernel(), &job).await.unwrap();
         advance(d.kernel(), &job).await.unwrap();
@@ -366,15 +397,15 @@ mod tests {
         let job = Arc::new(Job { id:Uuid::new_v4(),node:"audio/test".into(),instance:"one".into(),path:Mutex::new(path.clone()),retired_paths:Mutex::new(Vec::new()),
             state:Mutex::new(State { phase:"uploading",bytes:4,hash:None,error:None }),operation:tokio::sync::Mutex::new(()) });
         d.audio_keeps.insert(job.clone()).unwrap();
-        let (sender, mut receiver) = tokio::sync::mpsc::channel::<InvokeRequest>(2);
-        d.kernel().attach_peer(crate::peers::PeerConfig { nick:"audio/test".into(),instance:"one".into(),principal:None },Some(sender)).await.unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(2);
+        attach_node(&d, "audio/test", "one", Some(sender));
         let id = job.id;
         let remote_path = path.clone();
         let daemon = tokio::spawn(async move {
             for (action, state) in [("keep_cancel","cancelling"),("keep_status","cancelled")] {
                 let request = receiver.recv().await.unwrap();
                 assert_eq!(request.action, action);
-                request.reply.send(crate::peers::InvokeResponse { result:Ok(serde_json::to_vec(&json!({"id":id,"state":state,"bytes":4,"upload_path":remote_path})).unwrap()) }).unwrap();
+                request.reply.send(Ok(serde_json::to_vec(&json!({"id":id,"state":state,"bytes":4,"upload_path":remote_path})).unwrap())).unwrap();
             }
         });
         assert!(d.audio_keep_cancel(id).await.is_ok());

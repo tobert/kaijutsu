@@ -144,7 +144,7 @@ impl FlowTopics for TurnFlow {
 }
 
 impl FlowTopics for EditorFlow {
-    const TOPICS: &[&'static str] = &["editor.state_changed", "editor.closed", "editor.register_write"];
+    const TOPICS: &[&'static str] = &["editor.state_changed", "editor.closed", "editor.register_write", "editor.open_requested"];
 }
 
 /// Block-related flow events emitted by the block store (plus live directives).
@@ -1104,6 +1104,13 @@ pub enum EditorFlow {
         seq: u64,
         write: kaijutsu_types::editor::RegisterWrite,
     },
+    /// `principal` opened `session_id`; their renderers take the screen.
+    /// Delivered only to that principal's editor subscriptions.
+    OpenRequested {
+        principal: kaijutsu_types::PrincipalId,
+        session_id: u64,
+        state: crate::editor::EditorState,
+    },
 }
 
 impl EditorFlow {
@@ -1112,12 +1119,15 @@ impl EditorFlow {
             Self::StateChanged { .. } => "editor.state_changed",
             Self::Closed { .. } => "editor.closed",
             Self::RegisterWrite { .. } => "editor.register_write",
+            Self::OpenRequested { .. } => "editor.open_requested",
         }
     }
 
     pub fn session_id(&self) -> Option<u64> {
         match self {
-            Self::StateChanged { session_id, .. } | Self::Closed { session_id } => Some(*session_id),
+            Self::StateChanged { session_id, .. }
+            | Self::Closed { session_id }
+            | Self::OpenRequested { session_id, .. } => Some(*session_id),
             Self::RegisterWrite { .. } => None,
         }
     }

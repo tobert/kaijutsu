@@ -11,12 +11,12 @@ use kaijutsu_types::{ContextId, PrincipalId};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::time::Duration;
 use tokio::sync::RwLock;
 
 use kaijutsu_cas::FileStore;
 
-use crate::peers::{InvokeRequest, PeerConfig, PeerError, PeerInfo, PeerRegistry};
+use crate::audio_nodes::AudioNodeRegistry;
+use crate::peers::{PeerConfig, PeerError, PeerInfo, PeerRegistry};
 use crate::drift::{SharedDriftRouter, shared_drift_router};
 use crate::execution::ExecResult;
 use crate::mcp::CallContext;
@@ -77,6 +77,8 @@ pub struct Kernel {
     llm: RwLock<LlmRegistry>,
     /// Peer registry. Sync lock: never await while held (connection Drop detaches through it).
     peers: parking_lot::RwLock<PeerRegistry>,
+    /// Audio daemons `kj audio` reaches. Sync lock: never await while held.
+    audio_nodes: parking_lot::RwLock<AudioNodeRegistry>,
     /// FlowBus for block events.
     block_flows: SharedBlockFlowBus,
     /// FlowBus for autonomous turn requests; drained by the server.
@@ -363,6 +365,7 @@ impl Kernel {
             name: RwLock::new(name),
             llm: RwLock::new(LlmRegistry::new()),
             peers: parking_lot::RwLock::new(PeerRegistry::new()),
+            audio_nodes: parking_lot::RwLock::new(AudioNodeRegistry::new()),
             block_flows,
             turn_flows: shared_turn_flow_bus(default_flow_capacity()),
             drift: shared_drift_router(),
@@ -2154,116 +2157,38 @@ impl Kernel {
             .collect()
     }
 
-    // Peers (drift navigation transport)
+    // Peers (roster presence)
 
-    pub async fn attach_peer(
-        &self,
-        config: PeerConfig,
-        invoke_sender: Option<tokio::sync::mpsc::Sender<InvokeRequest>>,
-    ) -> Result<PeerInfo, PeerError> {
-        self.peers.write().attach(config, invoke_sender)
+    pub async fn attach_peer(&self, config: PeerConfig) -> Result<PeerInfo, PeerError> {
+        self.peers.write().attach(config)
     }
 
-    /// Invoke a peer by nick (30s kernel timeout backstops the 15s client timeout).
-    pub async fn invoke_peer(
-        &self,
-        nick: &str,
-        action: &str,
-        params: Vec<u8>,
-    ) -> Result<Vec<u8>, PeerError> {
-        let sender = {
-            let registry = self.peers.read();
-            registry
-                .get_invoke_sender(nick)
-                .ok_or_else(|| PeerError::NotFound(nick.to_string()))?
-        };
-        let result = Self::send_invoke(&sender, action, params, nick).await;
-        if matches!(result, Err(PeerError::Disconnected(_))) {
-            // Reap dead senders in case connection Drop hasn't run yet.
-            self.peers.write().reap_closed();
-        }
-        result
-    }
-
-    async fn send_invoke(
-        sender: &tokio::sync::mpsc::Sender<InvokeRequest>,
-        action: &str,
-        params: Vec<u8>,
-        label: &str,
-    ) -> Result<Vec<u8>, PeerError> {
-        const PEER_INVOKE_TIMEOUT: Duration = kaijutsu_types::timeout::peer::KERNEL_WAIT;
-
-        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        let request = InvokeRequest {
-            action: action.to_string(),
-            params,
-            reply: reply_tx,
-        };
-
-        if sender.send(request).await.is_err() {
-            return Err(PeerError::Disconnected(format!("{label}: channel closed")));
-        }
-
-        let response = tokio::time::timeout(PEER_INVOKE_TIMEOUT, reply_rx)
-            .await
-            .map_err(|_| {
-                PeerError::Timeout(format!(
-                    "{label}: no reply after {}s",
-                    PEER_INVOKE_TIMEOUT.as_secs()
-                ))
-            })?
-            .map_err(|_| PeerError::Disconnected(format!("{label}: handler dropped reply")))?;
-
-        response.result.map_err(PeerError::InvocationFailed)
-    }
-
-    /// Best-effort signal to app renderers to open `session` (fans out to the
-    /// submitter's windows, or falls back to `APP_PEER_NICK`).
-    // TODO: narrow to the submitter's app instance once threaded through CallContext.
+    /// Ask `submitter`'s editor subscriptions to take the screen for `session`.
+    ///
+    /// Published on the editor feed with the opener's principal; the server
+    /// delivers it only to subscriptions whose connection principal matches.
+    /// There is no fallback: with no opener nobody is signalled (the session
+    /// stays open; `kj vi keys` drives it), and an opener with no subscribed
+    /// renderer simply has none to pop.
     pub async fn signal_open_editor(
         &self,
         session: crate::editor::EditorSessionId,
         state: &crate::editor::EditorState,
         submitter: Option<kaijutsu_types::PrincipalId>,
     ) {
-        let params_json = state.to_json(session);
-        let params = match serde_json::to_vec(&params_json) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::error!("open_editor: failed to encode signal params: {e}");
-                return;
-            }
-        };
-
-        let targets = {
-            let reg = self.peers.read();
-            let by_principal = submitter
-                .map(|p| reg.senders_by_principal(p))
-                .unwrap_or_default();
-            if by_principal.is_empty() {
-                reg.get_invoke_sender(crate::editor::APP_PEER_NICK)
-                    .into_iter()
-                    .collect()
-            } else {
-                by_principal
-            }
-        };
-
-        if targets.is_empty() {
+        let Some(principal) = submitter else {
             tracing::warn!(
-                "open_editor: no app peer to signal for session {} (headless?) — \
-                 the session is open; drive it with `kj vi keys '{0}' …`",
+                "open_editor: session {} has no opener to signal; drive it with \
+                 `kj vi keys '{0}' …`",
                 session.as_u64()
             );
             return;
-        }
-
-        for sender in &targets {
-            if let Err(e) = Self::send_invoke(sender, "open_editor", params.clone(), "open_editor").await
-            {
-                tracing::warn!("open_editor: signal to an app window failed (non-fatal): {e}");
-            }
-        }
+        };
+        self.editor_flows.publish(crate::flows::EditorFlow::OpenRequested {
+            principal,
+            session_id: session.as_u64(),
+            state: state.clone(),
+        });
     }
 
     /// Open `paths` and signal app renderers to display the session.
@@ -2304,8 +2229,14 @@ impl Kernel {
         Ok((id, state))
     }
 
-    pub async fn detach_peer(&self, nick: &str) -> Option<PeerInfo> {
-        self.peers.write().detach(nick)
+    /// Detach every peer `principal` holds under `nick`; refused when another
+    /// principal holds it.
+    pub async fn detach_peer(
+        &self,
+        nick: &str,
+        principal: kaijutsu_types::PrincipalId,
+    ) -> Result<Vec<PeerInfo>, PeerError> {
+        self.peers.write().detach_owned(nick, principal)
     }
 
     /// Detach a peer synchronously if it still carries `attach_id` (safe in `Drop`).
@@ -2333,6 +2264,17 @@ impl Kernel {
 
     pub async fn peer_count(&self) -> usize {
         self.peers.read().count()
+    }
+
+    /// The audio-node registry. Sync lock: never await while held.
+    pub fn audio_nodes(&self) -> &parking_lot::RwLock<AudioNodeRegistry> {
+        &self.audio_nodes
+    }
+
+    /// Detach an audio node synchronously if it still carries `attach_id`
+    /// (safe in `Drop`).
+    pub fn detach_audio_node_attachment(&self, instance: &str, attach_id: u64) -> bool {
+        self.audio_nodes.write().detach_attachment(instance, attach_id)
     }
 }
 

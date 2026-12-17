@@ -27,7 +27,7 @@ Crates live under `crates/`; names below omit `kaijutsu-` except `approval-ledge
 
 | Need | Start here | Contract |
 |---|---|---|
-| SSH identity, RPC, reconnect | `server` (`auth.db`, `rpc.rs`), `client` (`ActorHandle`, outboxes, subscriptions), `types`, `kaijutsu.capnp` | Cap'n Proto over `kaijutsu-rpc`; reverse calls via `PeerCommands` |
+| SSH identity, RPC, reconnect | `server` (`auth.db`, `rpc.rs`), `client` (`ActorHandle`, outboxes, subscriptions), `types`, `kaijutsu.capnp` | Cap'n Proto over `kaijutsu-rpc`; the kernel calls clients back only on subscription feeds (editor pop-ups ride `EditorEvents.onEditorOpen`) and `AudioNodeCommands` |
 | Fork, drift, ping, boards, rotation, shadows | `kernel` (`kj/`, `KernelDb`, block store, hydration) | `docs/contexts.md` |
 | Characters, loadouts, prompts | `kernel` (`authority.rs`, `mcp/`, `rc/`), `assets/defaults/rc/` | `docs/character.md`, `docs/character-authority.md`, `docs/rc.md`, `docs/tools.md` |
 | Approval, guardians, replay | `approval-ledger`, `kernel` (`council/`, broker hooks), `council` | `docs/approval-identity.md`, `docs/luna.md` |

@@ -122,6 +122,10 @@ pub enum ServerEvent {
     EditorStateChanged { state: EditorState },
     /// An in-app editor session closed (`ZQ`/quit). Renderers drop it.
     EditorClosed { session_id: u64 },
+    /// This player opened an editor session (`vi <path>`, `kj vi open`, `fg`);
+    /// the renderer takes the screen with `state`. Only the opener's
+    /// connections receive it.
+    EditorOpen { state: EditorState },
     /// Kernel accepted a write into this connection's principal's vi registers
     /// from another connection or kernel vi session (`seq` orders writes).
     RegisterWrite { seq: u64, write: kaijutsu_types::editor::RegisterWrite },
@@ -436,6 +440,28 @@ impl editor_events::Server for EditorEventsForwarder {
             .is_err()
         {
             tracing::warn!("Event channel closed, dropping EditorClosed event");
+        }
+        Promise::ok(())
+    }
+
+    fn on_editor_open(
+        self: Rc<Self>,
+        params: editor_events::OnEditorOpenParams,
+        _results: editor_events::OnEditorOpenResults,
+    ) -> Promise<(), capnp::Error> {
+        let params = match params.get() {
+            Ok(p) => p,
+            Err(e) => return Promise::err(e),
+        };
+        let state: EditorState = match params.get_state() {
+            Ok(r) => match parse_editor_state(r) {
+                Ok(s) => s,
+                Err(e) => return Promise::err(rpc_to_capnp(e)),
+            },
+            Err(e) => return Promise::err(e),
+        };
+        if self.event_tx.send(ServerEvent::EditorOpen { state }).is_err() {
+            tracing::warn!("Event channel closed, dropping EditorOpen event");
         }
         Promise::ok(())
     }

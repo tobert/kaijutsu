@@ -1,10 +1,8 @@
-//! The full-screen surfaces: the editor peer and its pushes, and the diff
-//! viewer.
+//! The full-screen surfaces: the editor pushes and the diff viewer.
 
 use anyhow::{Context, Result};
 use kaijutsu_client::ServerEvent;
 use kaijutsu_types::ContextId;
-use tokio::sync::mpsc;
 
 use crate::app::App;
 use crate::bridge::KernelBridge;
@@ -12,14 +10,13 @@ use kaijutsu_client::editor_outbox;
 use crate::render;
 use super::terminal::{TermLock, write_osc52};
 
-use kaijutsu_client::{PeerConfig, PeerInvocation};
+use kaijutsu_client::PeerConfig;
 
-use crate::editor::{self, EditorOpen, ScreenMode};
+use crate::editor::{self, ScreenMode};
 
 // Full-screen surfaces: editor and diff
 
-/// Peer registry nick (distinct from `kaijutsu-app`, which acts as fallback
-/// when no principal peer is attached).
+/// Roster nick, distinct from `kaijutsu-app`.
 const PEER_NICK: &str = "kaijutsu-tui";
 
 /// Apply an answer from the editor outbox; forwards this client's yanks over OSC 52
@@ -62,55 +59,21 @@ fn land_editor_answer_with(
     drew || noted
 }
 
-/// Attach as a peer so `vi <path>` and `kj vi` reach this terminal.
-/// `open_editor` invoke is the only open notification (`subscribeEditor` only
-/// carries state changes and closes) and fans out by submitter principal.
-pub(super) async fn attach_editor_peer(bridge: &KernelBridge, tx: mpsc::Sender<EditorOpen>) -> Result<()> {
-    let (invocation_tx, invocation_rx) = std::sync::mpsc::channel::<PeerInvocation>();
+/// Announce this terminal on the kernel's roster. `vi <path>` and `kj vi`
+/// reach it through `onEditorOpen` on the editor subscription, not through the
+/// roster, so this is presence only.
+pub(super) async fn attach_editor_peer(bridge: &KernelBridge) -> Result<()> {
     bridge
         .actor()
-        .attach_peer(
-            PeerConfig {
-                // Per-process, so two terminals for one user coexist in the
-                // registry instead of evicting each other.
-                nick: PEER_NICK.to_string(),
-                instance: uuid::Uuid::new_v4().to_string(),
-            },
-            invocation_tx,
-        )
+        .attach_peer(PeerConfig {
+            // Per-process, so two terminals for one user coexist in the
+            // registry instead of evicting each other.
+            nick: PEER_NICK.to_string(),
+            instance: uuid::Uuid::new_v4().to_string(),
+        })
         .await
-        .context("attach as a peer for open_editor signals")?;
-    // A plain thread, not a task: `PeerInvocation` arrives on a std channel and
-    // `blocking_send` would panic on a runtime thread.
-    std::thread::spawn(move || serve_invocations(invocation_rx, tx));
+        .context("attach to the roster")?;
     Ok(())
-}
-
-/// Answer peer invocations until the kernel drops the channel.
-///
-/// The reply is sent as soon as the signal is decoded and forwarded, which is
-/// what it claims: the signal was received. The kernel bounds its wait on this
-/// reply, so it must never wait for a frame.
-fn serve_invocations(rx: std::sync::mpsc::Receiver<PeerInvocation>, tx: mpsc::Sender<EditorOpen>) {
-    while let Ok(invocation) = rx.recv() {
-        let answer = match invocation.action.as_str() {
-            "open_editor" => match editor::parse_open_signal(&invocation.params) {
-                Ok(open) => {
-                    let echo = serde_json::json!({
-                        "session": open.state.session,
-                        "path": open.state.path,
-                    });
-                    if tx.blocking_send(open).is_err() {
-                        return;
-                    }
-                    serde_json::to_vec(&echo).map_err(|e| format!("serialize: {e}"))
-                }
-                Err(e) => Err(e),
-            },
-            other => Err(format!("kaijutsu-tui serves open_editor, not {other}")),
-        };
-        let _ = invocation.reply.send(answer);
-    }
 }
 
 /// Apply an editor push to the screen. Returns whether the frame changed.

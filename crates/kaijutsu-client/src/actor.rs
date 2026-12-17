@@ -659,16 +659,12 @@ enum RpcCommand {
     },
 
     // ── Peers ────────────────────────────────────────────────────────────
+    /// Roster presence; with `audio_tx`, an audio node registration
+    /// (`attachAudioNode`) whose kernel requests arrive on that channel.
     AttachPeer {
         config: PeerConfig,
-        invocation_tx: std::sync::mpsc::Sender<PeerInvocation>,
+        audio_tx: Option<std::sync::mpsc::Sender<AudioNodeInvocation>>,
         reply: oneshot::Sender<Result<PeerAttachResult, CallError>>,
-    },
-    InvokePeer {
-        nick: String,
-        action: String,
-        params: Vec<u8>,
-        reply: oneshot::Sender<Result<Vec<u8>, CallError>>,
     },
     ListPeers {
         reply: oneshot::Sender<Result<Vec<PeerInfo>, CallError>>,
@@ -706,8 +702,8 @@ pub struct PeerAttachResult {
     pub nick: String,
 }
 
-/// An invocation received from the kernel via the PeerCommands callback.
-pub struct PeerInvocation {
+/// A request the kernel sent an audio node daemon over `AudioNodeCommands`.
+pub struct AudioNodeInvocation {
     pub action: String,
     pub params: Vec<u8>,
     pub reply: oneshot::Sender<Result<Vec<u8>, String>>,
@@ -790,7 +786,6 @@ impl RpcCommand {
             Self::ResubscribeBlocks { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::WatchContexts { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::AttachPeer { reply, .. } => { let _ = reply.send(Err(err)); }
-            Self::InvokePeer { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ListPeers { reply } => { let _ = reply.send(Err(err)); }
             Self::Suspend { reply } => { let _ = reply.send(Err(err)); }
             Self::Resume { reply } => { let _ = reply.send(Err(err)); }
@@ -1927,31 +1922,32 @@ impl ActorHandle {
 
     // ── Peers ────────────────────────────────────────────────────────────
 
-    #[tracing::instrument(skip(self, config, invocation_tx))]
-    pub async fn attach_peer(
-        &self,
-        config: PeerConfig,
-        invocation_tx: std::sync::mpsc::Sender<PeerInvocation>,
-    ) -> Result<PeerAttachResult, CallError> {
+    /// Announce this client on the kernel's roster. Presence only: the kernel
+    /// never calls back. The nick belongs to this principal; another
+    /// principal's attach under it is refused. Re-attached on every reconnect.
+    #[tracing::instrument(skip(self, config))]
+    pub async fn attach_peer(&self, config: PeerConfig) -> Result<PeerAttachResult, CallError> {
         self.send(|reply| RpcCommand::AttachPeer {
             config,
-            invocation_tx,
+            audio_tx: None,
             reply,
         })
         .await
     }
 
-    #[tracing::instrument(skip(self, params))]
-    pub async fn invoke_peer(
+    /// Register as the audio daemon for node `config.nick` (`audio/<host>`)
+    /// and serve the kernel's `kj audio` requests on `audio_tx`. Refused unless
+    /// this connection authenticated as the character of that name, and by a
+    /// kernel too old to know the method. Re-attached on every reconnect.
+    #[tracing::instrument(skip(self, config, audio_tx))]
+    pub async fn attach_audio_node(
         &self,
-        nick: &str,
-        action: &str,
-        params: &[u8],
-    ) -> Result<Vec<u8>, CallError> {
-        self.send(|reply| RpcCommand::InvokePeer {
-            nick: nick.to_string(),
-            action: action.to_string(),
-            params: params.to_vec(),
+        config: PeerConfig,
+        audio_tx: std::sync::mpsc::Sender<AudioNodeInvocation>,
+    ) -> Result<PeerAttachResult, CallError> {
+        self.send(|reply| RpcCommand::AttachPeer {
+            config,
+            audio_tx: Some(audio_tx),
             reply,
         })
         .await
@@ -2089,7 +2085,7 @@ struct RpcActor {
     /// Context returned by the most recent `join_context`.
     joined_context_id: Option<ContextId>,
     /// Peer registration re-established on every reconnect (kernel PeerRegistry resets on restart).
-    peer_registration: Option<(PeerConfig, std::sync::mpsc::Sender<PeerInvocation>)>,
+    peer_registration: Option<(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)>,
     /// True if peer intent changed after the current handshake snapshot; replayed on Connected.
     peer_attach_pending: bool,
     /// Requested VFS activity digest tick interval; also guards duplicate subscribes.
@@ -2195,7 +2191,7 @@ impl RpcActor {
     /// `peer_attach_pending` again and is replayed on the Connected edge.
     fn peer_registration_for_handshake(
         &mut self,
-    ) -> Option<(PeerConfig, std::sync::mpsc::Sender<PeerInvocation>)> {
+    ) -> Option<(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)> {
         self.peer_attach_pending = false;
         self.peer_registration.clone()
     }
@@ -2204,7 +2200,7 @@ impl RpcActor {
     /// makes replay edge-triggered: one declaration produces one attach.
     fn take_pending_peer_registration(
         &mut self,
-    ) -> Option<(PeerConfig, std::sync::mpsc::Sender<PeerInvocation>)> {
+    ) -> Option<(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)> {
         if !self.peer_attach_pending {
             return None;
         }
@@ -2375,12 +2371,12 @@ impl RpcActor {
         self.resubscribe_context_feeds();
 
         // Replay any AttachPeer that arrived while this handshake was in flight.
-        if let Some((config, invocation_tx)) = self.take_pending_peer_registration() {
+        if let Some((config, audio_tx)) = self.take_pending_peer_registration() {
             let kernel = built.kernel.clone();
             tokio::task::spawn_local(async move {
                 match tokio::time::timeout(
                     RPC_CALL_TIMEOUT,
-                    kernel.attach_peer(&config, invocation_tx),
+                    kernel.attach_registration(&config, audio_tx),
                 )
                 .await
                 {
@@ -2554,10 +2550,10 @@ impl RpcActor {
             }
             RpcCommand::AttachPeer {
                 ref config,
-                ref invocation_tx,
+                ref audio_tx,
                 ..
             } => {
-                self.peer_registration = Some((config.clone(), invocation_tx.clone()));
+                self.peer_registration = Some((config.clone(), audio_tx.clone()));
                 self.peer_attach_pending = true;
             }
             _ => {}
@@ -2713,7 +2709,7 @@ impl RpcActor {
             }
             RpcCommand::AttachPeer {
                 config,
-                invocation_tx,
+                audio_tx,
                 reply,
             } => {
                 // Remember the registration so the actor re-attaches on every
@@ -2723,13 +2719,13 @@ impl RpcActor {
                 // borrow is released first.
                 let client = conn.client.clone();
                 let kernel = conn.kernel.clone();
-                self.peer_registration = Some((config.clone(), invocation_tx.clone()));
+                self.peer_registration = Some((config.clone(), audio_tx.clone()));
                 self.peer_attach_pending = false;
                 tokio::task::spawn_local(
                     dispatch_kernel_command(
                         RpcCommand::AttachPeer {
                             config,
-                            invocation_tx,
+                            audio_tx,
                             reply,
                         },
                         client,
@@ -3144,7 +3140,7 @@ fn spawn_handshake(
     instance: String,
     watched: Vec<ContextId>,
     event_tx: broadcast::Sender<ServerEvent>,
-    peer_registration: Option<(PeerConfig, std::sync::mpsc::Sender<PeerInvocation>)>,
+    peer_registration: Option<(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)>,
     vfs_activity_interval_ms: Option<u32>,
     midi_exchange: Arc<crate::midi_exchange::MidiExchangeSlot>,
     ledger_tx: watch::Sender<crate::ledger::LedgerState>,
@@ -3202,7 +3198,7 @@ async fn connect_handshake(
     instance: String,
     watched: Vec<ContextId>,
     event_tx: broadcast::Sender<ServerEvent>,
-    peer_registration: Option<(PeerConfig, std::sync::mpsc::Sender<PeerInvocation>)>,
+    peer_registration: Option<(PeerConfig, Option<std::sync::mpsc::Sender<AudioNodeInvocation>>)>,
     vfs_activity_interval_ms: Option<u32>,
     midi_exchange: Arc<crate::midi_exchange::MidiExchangeSlot>,
     ledger_tx: watch::Sender<crate::ledger::LedgerState>,
@@ -3282,8 +3278,8 @@ async fn connect_handshake(
     };
 
     // 3.5. Re-attach as a peer if remembered (best-effort; kernel PeerRegistry resets on restart).
-    if let Some((cfg, inv_tx)) = &peer_registration {
-        match tokio::time::timeout(RPC_CALL_TIMEOUT, kernel.attach_peer(cfg, inv_tx.clone())).await
+    if let Some((cfg, audio_tx)) = &peer_registration {
+        match tokio::time::timeout(RPC_CALL_TIMEOUT, kernel.attach_registration(cfg, audio_tx.clone())).await
         {
             Ok(Ok(_)) => log::info!("Re-attached peer '{}' on connect", cfg.nick),
             Ok(Err(e)) => log::warn!("peer re-attach failed (non-fatal): {e}"),
@@ -3930,13 +3926,12 @@ async fn dispatch_kernel_command(
 
         // ── Peers ──
         RpcCommand::AttachPeer {
-            config, invocation_tx, reply,
+            config, audio_tx, reply,
         } => {
-            // attach_peer has its own bridge task; if it errors we still want
-            // to surface disconnect to the actor.
+            // If the attach errors we still want to surface disconnect to the actor.
             let result = match tokio::time::timeout(
                 RPC_CALL_TIMEOUT,
-                kernel.attach_peer(&config, invocation_tx),
+                kernel.attach_registration(&config, audio_tx),
             )
             .await
             {
@@ -3945,14 +3940,6 @@ async fn dispatch_kernel_command(
                 Err(_) => Err(CallError::Timeout(RPC_CALL_TIMEOUT)),
             };
             let _ = reply.send(result);
-        }
-        RpcCommand::InvokePeer {
-            nick, action, params, reply,
-        } => {
-            dispatch!(
-                kernel, reply, close_tx, k,
-                k.invoke_peer(&nick, &action, &params)
-            );
         }
         RpcCommand::ListPeers { reply } => {
             dispatch!(kernel, reply, close_tx, k, k.list_peers());
@@ -4925,7 +4912,7 @@ mod tests {
                 nick: "amy".into(),
                 instance: "inst-1".into(),
             },
-            peer_tx,
+            Some(peer_tx),
         ));
         actor.vfs_activity_interval_ms = Some(500);
         actor.context_id = Some(ContextId::new());
@@ -4976,7 +4963,7 @@ mod tests {
                 nick: "acp/toad".into(),
                 instance: "toad-1".into(),
             },
-            invocation_tx: peer_tx,
+            audio_tx: Some(peer_tx),
             reply: reply_tx,
         });
 
@@ -4995,7 +4982,8 @@ mod tests {
 
         let (invocation_reply, _invocation_result) = oneshot::channel();
         replay_tx
-            .send(PeerInvocation {
+            .expect("an audio node registration keeps its request channel")
+            .send(AudioNodeInvocation {
                 action: "ping".into(),
                 params: vec![],
                 reply: invocation_reply,
@@ -5019,7 +5007,7 @@ mod tests {
                 nick: "mcp".into(),
                 instance: "mcp-1".into(),
             },
-            invocation_tx: peer_tx,
+            audio_tx: Some(peer_tx),
             reply: reply_tx,
         });
 
@@ -5050,7 +5038,7 @@ mod tests {
                 nick: "acp/toad".into(),
                 instance: "toad-1".into(),
             },
-            invocation_tx: peer_tx,
+            audio_tx: Some(peer_tx),
             reply: reply_tx,
         });
 
@@ -5102,7 +5090,7 @@ mod tests {
                 nick: "acp/toad".into(),
                 instance: "toad-1".into(),
             },
-            invocation_tx: peer_tx,
+            audio_tx: Some(peer_tx),
             reply: reply_tx,
         });
         match reply_rx.blocking_recv() {

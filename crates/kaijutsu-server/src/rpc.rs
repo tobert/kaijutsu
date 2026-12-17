@@ -35,12 +35,10 @@ use kaijutsu_kernel::kernel_db::{
 use kaijutsu_kernel::{
     // FlowBus
     BlockFlow,
-    InvokeRequest,
-    InvokeResponse,
     Kernel,
     KernelMode,
     AuthorityGuard, LocalBackend,
-    // Peers (drift navigation transport)
+    // Peers (roster presence)
     peer_key,
     PeerConfig,
     PeerInfo,
@@ -417,6 +415,8 @@ pub struct ConnectionState {
     /// `(registry key, attach token)` pairs detached by `Drop` (the bridge task on
     /// `LocalSet` is dropped when the session returns without running tail code).
     peer_attachments: Option<PeerAttachments>,
+    /// `(instance, attach token)` pairs of audio nodes this connection attached; detached by `Drop`.
+    audio_attachments: Option<PeerAttachments>,
     /// Kernel where this connection declared context MCP servers; withdrawn on `Drop`.
     context_mcp: Option<Arc<Kernel>>,
 }
@@ -441,6 +441,7 @@ impl ConnectionState {
             audio_inventory: None,
             midi_exchange: None,
             peer_attachments: None,
+            audio_attachments: None,
             context_mcp: None,
         }
     }
@@ -453,6 +454,15 @@ impl ConnectionState {
         match attachments.iter_mut().find(|(k, _)| *k == key) {
             Some(entry) => entry.1 = attach_id,
             None => attachments.push((key, attach_id)),
+        }
+    }
+
+    /// Remember an audio node this connection attached so `Drop` can detach it.
+    fn record_audio_attachment(&mut self, kernel: Arc<Kernel>, instance: String, attach_id: u64) {
+        let (_, attachments) = self.audio_attachments.get_or_insert_with(|| (kernel, Vec::new()));
+        match attachments.iter_mut().find(|(k, _)| *k == instance) {
+            Some(entry) => entry.1 = attach_id,
+            None => attachments.push((instance, attach_id)),
         }
     }
 
@@ -614,6 +624,16 @@ impl Drop for ConnectionState {
                     self.session_id.short(),
                     detached.join(", ")
                 );
+            }
+        }
+        if let Some((kernel, attachments)) = self.audio_attachments.take() {
+            for (instance, attach_id) in attachments {
+                if kernel.detach_audio_node_attachment(&instance, attach_id) {
+                    log::info!(
+                        "audio nodes: connection {} closed — detached {instance}",
+                        self.session_id.short()
+                    );
+                }
             }
         }
         // Run MCP shutdown on the kernel runtime, not this dropping connection.
@@ -2733,6 +2753,8 @@ impl kernel::Server for KernelImpl {
             tokio::task::spawn_local(async move {
                 let mut sub = editor_flows.subscribe("editor.*");
                 let mut health = SubscriberHealth::new(SUBSCRIBER_FAILURE_STREAK_TIMEOUT);
+                // An older client answers `onEditorOpen` as unimplemented: it cannot pop editors.
+                let mut cannot_pop_editors = false;
                 const CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
                 log::debug!("Started editor subscription for kernel {}", kernel_id);
 
@@ -2767,6 +2789,20 @@ impl kernel::Server for KernelImpl {
                                     let mut req = callback.on_editor_closed_request();
                                     req.get().set_session_id(session_id);
                                     await_editor_callback(req.send().promise, CALLBACK_TIMEOUT, kernel_id).await
+                                }
+                                // An open goes only to the opener's own subscriptions.
+                                EditorFlow::OpenRequested { principal, .. }
+                                    if principal != conn_principal || cannot_pop_editors =>
+                                {
+                                    true
+                                }
+                                EditorFlow::OpenRequested { session_id, ref state, .. } => {
+                                    let mut req = callback.on_editor_open_request();
+                                    set_editor_state(req.get().init_state(), session_id, state);
+                                    await_editor_open(
+                                        req.send().promise, CALLBACK_TIMEOUT, kernel_id,
+                                        &mut cannot_pop_editors,
+                                    ).await
                                 }
                                 // Register writes go only to other connections of the same principal.
                                 EditorFlow::RegisterWrite { principal, origin, .. }
@@ -4152,72 +4188,18 @@ impl kernel::Server for KernelImpl {
             principal: Some(principal),
         };
 
-        let commands_callback = params_reader.get_commands().ok();
-
+        // `commands` is accepted for old clients and dropped: the kernel never
+        // calls a peer.
         let kernel_arc = self.kernel.kernel.clone();
-        // `conn_cancel` wakes the bridge task on teardown; `ConnectionState::drop` detaches.
-        let conn_cancel = self.connection.borrow().cancel_token();
         let connection = self.connection.clone();
 
         let span = tracing::info_span!("rpc", method = "attach_peer");
         Promise::from_future(
             async move {
-                let invoke_sender = if let Some(callback) = commands_callback {
-                    let (tx, mut rx) = tokio::sync::mpsc::channel::<InvokeRequest>(32);
-                    let nick_for_task = nick.clone();
-                    // Keep `rx` open so the task exits on `conn_cancel`, not transient drops.
-                    let keep_rx_open = tx.clone();
-
-                    const PEER_INVOKE_TIMEOUT: std::time::Duration =
-                        kaijutsu_types::timeout::peer::SERVER_FORWARD;
-                    tokio::task::spawn_local(async move {
-                        loop {
-                            let request = tokio::select! {
-                                // Connection dropped: stop waiting and self-detach.
-                                _ = conn_cancel.cancelled() => break,
-                                maybe = rx.recv() => match maybe {
-                                    Some(request) => request,
-                                    None => break,
-                                },
-                            };
-                            let mut req = callback.invoke_request();
-                            {
-                                let mut p = req.get();
-                                p.set_action(&request.action);
-                                p.set_params(&request.params);
-                            }
-                            let result = match tokio::time::timeout(
-                                PEER_INVOKE_TIMEOUT, req.send().promise,
-                            ).await {
-                                Ok(Ok(response)) => match response.get().and_then(|r| r.get_result()) {
-                                    Ok(data) => Ok(data.to_vec()),
-                                    Err(e) => Err(format!("capnp read error: {e}")),
-                                },
-                                Ok(Err(e)) => Err(format!("RPC error: {e}")),
-                                Err(_) => Err(format!(
-                                    "peer invoke timed out after {:?}", PEER_INVOKE_TIMEOUT,
-                                )),
-                            };
-                            if request.reply.send(InvokeResponse { result }).is_err() {
-                                tracing::debug!(
-                                    nick = %nick_for_task,
-                                    "Peer invoke reply dropped (caller likely timed out)",
-                                );
-                            }
-                        }
-                        drop(keep_rx_open);
-                        log::debug!("Peer invoke bridge for '{}' ended", nick_for_task);
-                    });
-
-                    Some(tx)
-                } else {
-                    None
-                };
-
                 let peer_info = kernel_arc
-                    .attach_peer(config, invoke_sender)
+                    .attach_peer(config)
                     .await
-                    .map_err(|e| capnp::Error::failed(format!("failed to attach peer: {}", e)))?;
+                    .map_err(|e| capnp::Error::failed(format!("attachPeer: {}", e)))?;
                 connection.borrow_mut().record_peer_attachment(
                     kernel_arc.clone(),
                     detach_key,
@@ -4263,42 +4245,150 @@ impl kernel::Server for KernelImpl {
         _results: kernel::DetachPeerResults,
     ) -> Promise<(), capnp::Error> {
         let nick = pry!(pry!(pry!(params.get()).get_nick()).to_str()).to_owned();
+        let principal = self.connection.borrow().principal;
 
         let kernel_arc = self.kernel.kernel.clone();
 
         let span = tracing::info_span!("rpc", method = "detach_peer");
         Promise::from_future(
             async move {
-                kernel_arc.detach_peer(&nick).await;
+                kernel_arc
+                    .detach_peer(&nick, principal)
+                    .await
+                    .map_err(|e| capnp::Error::failed(format!("detachPeer: {e}")))?;
                 Ok(())
             }
             .instrument(span),
         )
     }
 
-    fn invoke_peer(
+    /// Register an audio daemon for `kj audio`. The node is the daemon's
+    /// authenticated identity: `audio/<host>` and the connection's principal
+    /// must be the live character of exactly that name.
+    fn attach_audio_node(
         self: Rc<Self>,
-        params: kernel::InvokePeerParams,
-        mut results: kernel::InvokePeerResults,
+        params: kernel::AttachAudioNodeParams,
+        mut results: kernel::AttachAudioNodeResults,
     ) -> Promise<(), capnp::Error> {
+        use kaijutsu_kernel::audio_nodes::{AudioRequest, is_audio_node_name};
+
         let params_reader = pry!(params.get());
-        let nick = pry!(pry!(params_reader.get_nick()).to_str()).to_owned();
-        let action = pry!(pry!(params_reader.get_action()).to_str()).to_owned();
-        let invoke_params = pry!(params_reader.get_params()).to_vec();
+        let node = pry!(pry!(params_reader.get_node()).to_str()).to_owned();
+        let instance = pry!(pry!(params_reader.get_instance()).to_str()).to_owned();
+        let callback = pry!(params_reader.get_commands());
+
+        if !is_audio_node_name(&node) {
+            return Promise::err(capnp::Error::failed(format!(
+                "attachAudioNode: '{node}' is not an audio node name; expected audio/<host>"
+            )));
+        }
+        if instance.is_empty() {
+            return Promise::err(capnp::Error::failed(
+                "attachAudioNode: an instance token is required".into(),
+            ));
+        }
+        let principal = self.connection.borrow().principal;
+        let character = self.kernel.kernel_db.lock().get_character(principal);
+        match character {
+            Ok(Some(row)) if row.retired_at.is_none() && row.name == node => {}
+            Ok(_) => {
+                let who = self.kernel.kernel_db.lock().name_for(principal);
+                return Promise::err(capnp::Error::failed(format!(
+                    "attachAudioNode: this connection is '{who}', not the character '{node}'; \
+                     the audio daemon must authenticate as its node identity \
+                     (kaijutsu-audiod --user '{node}' with a key bound to that character)"
+                )));
+            }
+            Err(e) => {
+                return Promise::err(capnp::Error::failed(format!(
+                    "attachAudioNode: cannot read the character table: {e}"
+                )));
+            }
+        }
 
         let kernel_arc = self.kernel.kernel.clone();
+        let conn_cancel = self.connection.borrow().cancel_token();
+        let connection = self.connection.clone();
 
-        let span = tracing::info_span!("rpc", method = "invoke_peer");
+        let span = tracing::info_span!("rpc", method = "attach_audio_node");
         Promise::from_future(
             async move {
-                let result = kernel_arc.invoke_peer(&nick, &action, invoke_params).await;
-                match result {
-                    Ok(data) => {
-                        results.get().set_result(&data);
-                        Ok(())
+                // Roster presence first: a held nick is refused before a channel exists.
+                let peer_info = kernel_arc
+                    .attach_peer(PeerConfig {
+                        nick: node.clone(),
+                        instance: instance.clone(),
+                        principal: Some(principal),
+                    })
+                    .await
+                    .map_err(|e| capnp::Error::failed(format!("attachAudioNode: {e}")))?;
+
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<AudioRequest>(32);
+                let attached = kernel_arc
+                    .audio_nodes()
+                    .write()
+                    .attach(&node, &instance, principal, tx.clone());
+                let audio_info = match attached {
+                    Ok(info) => info,
+                    Err(e) => {
+                        kernel_arc.detach_peer_attachment(&peer_key(&node, &instance), peer_info.attach_id);
+                        return Err(capnp::Error::failed(format!("attachAudioNode: {e}")));
                     }
-                    Err(e) => Err(capnp::Error::failed(format!("invoke_peer: {e}"))),
+                };
+
+                const FORWARD_TIMEOUT: std::time::Duration =
+                    kaijutsu_types::timeout::peer::SERVER_FORWARD;
+                let node_for_task = node.clone();
+                // Keep a sender alive so the task ends on `conn_cancel`, not a transient drop.
+                let keep_rx_open = tx;
+                tokio::task::spawn_local(async move {
+                    loop {
+                        let request = tokio::select! {
+                            _ = conn_cancel.cancelled() => break,
+                            maybe = rx.recv() => match maybe {
+                                Some(request) => request,
+                                None => break,
+                            },
+                        };
+                        let mut req = callback.request_request();
+                        {
+                            let mut p = req.get();
+                            p.set_action(&request.action);
+                            p.set_params(&request.params);
+                        }
+                        let result = match tokio::time::timeout(FORWARD_TIMEOUT, req.send().promise).await {
+                            Ok(Ok(response)) => match response.get().and_then(|r| r.get_result()) {
+                                Ok(data) => Ok(data.to_vec()),
+                                Err(e) => Err(format!("capnp read error: {e}")),
+                            },
+                            Ok(Err(e)) => Err(format!("RPC error: {e}")),
+                            Err(_) => Err(format!("audio node request timed out after {FORWARD_TIMEOUT:?}")),
+                        };
+                        if request.reply.send(result).is_err() {
+                            tracing::debug!(node = %node_for_task, "audio node reply dropped (caller likely timed out)");
+                        }
+                    }
+                    drop(keep_rx_open);
+                    log::debug!("audio node bridge for '{}' ended", node_for_task);
+                });
+
+                {
+                    let mut conn = connection.borrow_mut();
+                    conn.record_peer_attachment(
+                        kernel_arc.clone(),
+                        peer_key(&node, &instance),
+                        peer_info.attach_id,
+                    );
+                    conn.record_audio_attachment(
+                        kernel_arc.clone(),
+                        instance.clone(),
+                        audio_info.attach_id,
+                    );
                 }
+
+                let mut info = results.get().init_info();
+                set_peer_info(&mut info, &peer_info);
+                Ok(())
             }
             .instrument(span),
         )
@@ -7917,6 +8007,40 @@ async fn await_editor_callback<T>(
         Err(_) => {
             log::warn!(
                 "editor callback timed out after {timeout:?} for kernel {kernel_id} \
+                 — peer is not reading; dropping subscriber"
+            );
+            false
+        }
+    }
+}
+
+/// `onEditorOpen` delivery. A client that predates the method answers
+/// `unimplemented`; that is not a failure of the subscription, only a note
+/// that this client cannot pop editors, so the subscription stays alive and
+/// later opens skip it without logging again.
+async fn await_editor_open<T>(
+    promise: impl std::future::Future<Output = Result<T, capnp::Error>>,
+    timeout: std::time::Duration,
+    kernel_id: impl std::fmt::Display,
+    cannot_pop_editors: &mut bool,
+) -> bool {
+    match tokio::time::timeout(timeout, promise).await {
+        Ok(Err(e)) if e.kind == capnp::ErrorKind::Unimplemented => {
+            log::info!(
+                "editor subscriber for kernel {kernel_id} does not implement onEditorOpen; \
+                 it will not be asked to pop editors"
+            );
+            *cannot_pop_editors = true;
+            true
+        }
+        Ok(Ok(_)) => true,
+        Ok(Err(e)) => {
+            log::debug!("editor open callback failed for {kernel_id}: {e}");
+            false
+        }
+        Err(_) => {
+            log::warn!(
+                "editor open callback timed out after {timeout:?} for kernel {kernel_id} \
                  — peer is not reading; dropping subscriber"
             );
             false

@@ -55,20 +55,3 @@ mod shell_request_tests {
         assert!(!parsed.run_in_background, "omitting run_in_background must wait for completion by default");
     }
 }
-
-// Peer Coordination
-
-/// Invoke a peer through the kernel.
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-pub struct InvokePeerRequest {
-    /// Peer nick to invoke (e.g., "kaijutsu-app")
-    #[schemars(description = "Peer nick to invoke (e.g., \"kaijutsu-app\")")]
-    pub nick: String,
-    /// Action to perform (e.g., "switch_context", "active_context")
-    #[schemars(description = "Action to perform (e.g., \"switch_context\", \"active_context\")")]
-    pub action: String,
-    /// JSON parameters for the action
-    #[schemars(description = "JSON parameters for the action (e.g., {\"context_id\": \"019d1631\"})")]
-    #[serde(default)]
-    pub params: serde_json::Value,
-}

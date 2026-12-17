@@ -177,7 +177,7 @@ pub enum ContextHydration {
 /// Drain-once channel for [`ContextHydration`] results — see its doc comment
 /// for why this can't be `RpcResultMessage`. `rx` uses `std::sync::mpsc`
 /// (not tokio) because nothing here needs an async receiver: it is drained
-/// synchronously, once a frame, exactly like `peers::PeerInvocationChannel`.
+/// synchronously, once a frame, exactly like the other drain-once channels here.
 #[derive(Resource)]
 pub struct ContextHydrationChannel {
     tx: std::sync::mpsc::Sender<ContextHydration>,
@@ -990,7 +990,6 @@ fn poll_bootstrap_results(
     channel: Res<BootstrapChannel>,
     result_channel: Res<RpcResultChannel>,
     hydration_channel: Res<ContextHydrationChannel>,
-    invocation_channel: Res<crate::peers::PeerInvocationChannel>,
     event_loop_proxy: Res<EventLoopProxyWrapper>,
     client_id: Res<crate::connection::client_id::ClientId>,
 ) {
@@ -1028,7 +1027,6 @@ fn poll_bootstrap_results(
                 let h = handle.clone();
                 let tx = result_channel.sender();
                 let hydration_tx = hydration_channel.sender();
-                let inv_tx = invocation_channel.tx.clone();
                 let ctx_id = context_id;
                 let client_id = client_id.0.to_string();
                 bevy::tasks::IoTaskPool::get()
@@ -1115,12 +1113,10 @@ fn poll_bootstrap_results(
                             }
                         };
 
-                        // 1b. Register as a peer so the kernel can invoke us.
-                        // The invocation_tx sender goes into the capnp callback;
-                        // invocations arrive directly in PeerInvocationChannel.
+                        // 1b. Announce on the kernel's roster (presence only;
+                        // the kernel never calls the app back).
                         {
                             let h2 = h.clone();
-                            let inv_tx2 = inv_tx;
                             bevy::tasks::IoTaskPool::get()
                                 .spawn(async move {
                                     let config = kaijutsu_client::PeerConfig {
@@ -1131,7 +1127,7 @@ fn poll_bootstrap_results(
                                         // across reconnects (same instance → replaces).
                                         instance: app_peer_instance().to_string(),
                                     };
-                                    match h2.attach_peer(config, inv_tx2).await {
+                                    match h2.attach_peer(config).await {
                                         Ok(info) => {
                                             log::info!(
                                                 "App registered as peer: {}",

@@ -26,7 +26,7 @@ pub enum Screen {
     Conversation,
     /// In-app vi editor — an MSDF panel rendering a kernel editor session.
     /// Full-viewport; conversation chrome is hidden while it is active. Entered
-    /// by the `open_editor` peer signal (see `view::editor`).
+    /// by the `onEditorOpen` push (see `view::editor`).
     Editor,
     /// The room level above the well — the shell's station carousel
     /// (`view::room`). Reached by Up-Up at the well's mouth ring;

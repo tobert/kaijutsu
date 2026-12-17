@@ -40,7 +40,6 @@ use kaijutsu_client::editor_outbox;
 use crate::picker;
 use crate::refresh;
 
-use crate::editor::{self, EditorOpen};
 
 use self::act::KeyState;
 use self::asks_io::AskLanded;
@@ -76,9 +75,6 @@ struct Wires {
     /// it lands ([`start_hydrate`]).
     hydrated_rx: mpsc::Receiver<Hydrated>,
     server_events: tokio::sync::broadcast::Receiver<ServerEvent>,
-    /// `open_editor` peer signals — the only notification that a vi session
-    /// opened. See [`attach_editor_peer`].
-    editor_opens: mpsc::Receiver<EditorOpen>,
     /// Acks for our own draft edits ([`kaijutsu_client::draft_outbox`]).
     draft_landed: mpsc::UnboundedReceiver<Landed>,
     /// Answers to our own editor keys and pastes ([`kaijutsu_client::editor_outbox`]).
@@ -139,12 +135,10 @@ pub async fn run(
         eprintln!("kaijutsu-tui: {e}");
     }
 
-    // Attached before the terminal is touched: a `vi` that runs during startup
-    // must find a peer to signal, and a failure here is a plain message rather
-    // than one written over a raw-mode screen.
-    let (open_tx, open_rx) = mpsc::channel::<EditorOpen>(8);
-    if let Err(e) = attach_editor_peer(&bridge, open_tx).await {
-        tracing::warn!(error = %e, "no open_editor peer; `vi` will not open a screen here");
+    // Attached before the terminal is touched: a failure here is a plain
+    // message rather than one written over a raw-mode screen.
+    if let Err(e) = attach_editor_peer(&bridge).await {
+        tracing::warn!(error = %e, "not on the roster");
     }
 
     // The draft block is per (context, principal), so compose needs to know
@@ -206,7 +200,6 @@ pub async fn run(
         feeds,
         hydrated_rx,
         server_events,
-        editor_opens: open_rx,
         draft_landed,
         editor_landed,
         register_failed,
@@ -392,10 +385,6 @@ async fn event_loop(
             }
             received = wires.server_events.recv() => {
                 on_server_event(bridge, app, &mut ls.frame, &mut ls.refresh, received).await;
-            }
-            Some(open) = wires.editor_opens.recv() => {
-                editor::enter_editor(app, open);
-                ls.frame.dirty = true;
             }
             Some(landed) = ls.repl.landed.recv() => {
                 match landed {

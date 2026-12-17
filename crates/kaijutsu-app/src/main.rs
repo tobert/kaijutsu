@@ -67,7 +67,6 @@ mod connection;
 mod constants;
 mod input;
 mod kaish;
-mod peers;
 mod shaders;
 mod text;
 mod ui;
@@ -208,7 +207,6 @@ fn main() {
         // Must come after CellPlugin (anchors to sync_conversation_geometry / smooth_scroll).
         .add_plugins(view::surface::ConversationSurfacePlugin)
         .add_plugins(view::block_render::BlockRenderPlugin)
-        .add_plugins(peers::PeersPlugin)
         .add_plugins(shaders::ShaderFxPlugin)
         .insert_resource(connection::client_id::ClientId(client_id))
         .add_plugins(connection::ActorPlugin { ssh_config: ssh_config.clone() })

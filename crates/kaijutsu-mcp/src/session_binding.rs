@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use kaijutsu_client::{AttachError, AttachedSession, ParentSource, PeerConfig, PeerInvocation, SessionAttach};
+use kaijutsu_client::{AttachError, AttachedSession, ParentSource, PeerConfig, SessionAttach};
 use kaijutsu_types::ContextId;
 
 use crate::RemoteState;
@@ -396,19 +396,8 @@ impl RemoteState {
     /// replaces the registration in place.
     async fn attach_peer(&self, label: &str) {
         let nick = crate::peer_nick_for_label(label);
-        let (peer_tx, peer_rx) = std::sync::mpsc::channel::<PeerInvocation>();
-        // A detached OS thread rather than `spawn_blocking`, so a
-        // `current_thread` runtime shutdown does not wait on it.
-        std::thread::spawn(move || {
-            while let Ok(invocation) = peer_rx.recv() {
-                let _ = invocation.reply.send(Err(format!(
-                    "mcp peer does not implement action '{}' yet",
-                    invocation.action
-                )));
-            }
-        });
         let config = PeerConfig { nick: nick.clone(), instance: crate::mcp_peer_instance().to_string() };
-        match self.actor.attach_peer(config, peer_tx).await {
+        match self.actor.attach_peer(config).await {
             Ok(info) => tracing::info!(nick = %info.nick, "MCP session attached as peer"),
             Err(e) => tracing::warn!(nick = %nick, "peer attach failed (non-fatal): {e}"),
         }

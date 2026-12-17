@@ -1937,24 +1937,19 @@ impl KernelHandle {
     }
 
     // =========================================================================
-    // Peer Invocation
+    // Peer roster and audio nodes
     // =========================================================================
 
-    /// Attach as a peer with a commands callback.
-    ///
-    /// The `invocation_tx` sender receives incoming invocations from the
-    /// kernel. Use `std::sync::mpsc` so the receiver can be polled from
-    /// any executor (including Bevy's non-tokio task pool).
-    #[tracing::instrument(skip(self, config, invocation_tx), name = "rpc_client.attach_peer")]
+    /// Announce this client on the kernel's roster. Presence only: the kernel
+    /// never calls back. The `commands` capability the schema still carries is
+    /// an empty server.
+    #[tracing::instrument(skip(self, config), name = "rpc_client.attach_peer")]
     pub async fn attach_peer(
         &self,
         config: &crate::actor::PeerConfig,
-        invocation_tx: std::sync::mpsc::Sender<crate::actor::PeerInvocation>,
     ) -> Result<crate::actor::PeerAttachResult, RpcError> {
-        // Create capnp server for the callback
-        let commands_impl = PeerCommandsImpl { tx: invocation_tx };
         let commands_client: crate::kaijutsu_capnp::peer_commands::Client =
-            capnp_rpc::new_client(commands_impl);
+            capnp_rpc::new_client(NoPeerCommands);
 
         let mut request = self.kernel.attach_peer_request();
         {
@@ -1966,11 +1961,59 @@ impl KernelHandle {
 
         let response = request.send().promise.await?;
         let info = response.get()?.get_info()?;
-        let result = crate::actor::PeerAttachResult {
+        Ok(crate::actor::PeerAttachResult {
             nick: info.get_nick()?.to_string()?,
-        };
+        })
+    }
 
-        Ok(result)
+    /// Register as the audio daemon for node `config.nick`, serving the
+    /// kernel's requests on `audio_tx`. Use `std::sync::mpsc` so the receiver
+    /// can be polled from any executor.
+    #[tracing::instrument(skip(self, config, audio_tx), name = "rpc_client.attach_audio_node")]
+    pub async fn attach_audio_node(
+        &self,
+        config: &crate::actor::PeerConfig,
+        audio_tx: std::sync::mpsc::Sender<crate::actor::AudioNodeInvocation>,
+    ) -> Result<crate::actor::PeerAttachResult, RpcError> {
+        let commands_client: crate::kaijutsu_capnp::audio_node_commands::Client =
+            capnp_rpc::new_client(AudioNodeCommandsImpl { tx: audio_tx });
+
+        let mut request = self.kernel.attach_audio_node_request();
+        {
+            let mut p = request.get();
+            p.set_node(&config.nick);
+            p.set_instance(&config.instance);
+            p.set_commands(commands_client);
+        }
+
+        let response = request.send().promise.await.map_err(|e| {
+            if e.kind == capnp::ErrorKind::Unimplemented {
+                RpcError::Other(
+                    "this kernel is too old: it does not implement attachAudioNode; \
+                     upgrade the kernel before running this audio daemon"
+                        .to_string(),
+                )
+            } else {
+                e.into()
+            }
+        })?;
+        let info = response.get()?.get_info()?;
+        Ok(crate::actor::PeerAttachResult {
+            nick: info.get_nick()?.to_string()?,
+        })
+    }
+
+    /// Dispatch the `attach_peer` or `attach_audio_node` a registration asks
+    /// for; the actor replays it on every reconnect.
+    pub async fn attach_registration(
+        &self,
+        config: &crate::actor::PeerConfig,
+        audio_tx: Option<std::sync::mpsc::Sender<crate::actor::AudioNodeInvocation>>,
+    ) -> Result<crate::actor::PeerAttachResult, RpcError> {
+        match audio_tx {
+            Some(tx) => self.attach_audio_node(config, tx).await,
+            None => self.attach_peer(config).await,
+        }
     }
 
     /// List all peers currently attached to this kernel.
@@ -1985,25 +2028,6 @@ impl KernelHandle {
             result.push(parse_peer_info(&p)?);
         }
         Ok(result)
-    }
-
-    /// Invoke another peer through the kernel.
-    #[tracing::instrument(skip(self, params), name = "rpc_client.invoke_peer")]
-    pub async fn invoke_peer(
-        &self,
-        nick: &str,
-        action: &str,
-        params: &[u8],
-    ) -> Result<Vec<u8>, RpcError> {
-        let mut request = self.kernel.invoke_peer_request();
-        {
-            let mut p = request.get();
-            p.set_nick(nick);
-            p.set_action(action);
-            p.set_params(params);
-        }
-        let response = request.send().promise.await?;
-        Ok(response.get()?.get_result()?.to_vec())
     }
 
     // =========================================================================
@@ -4522,17 +4546,23 @@ pub enum RpcError {
     Other(String),
 }
 
-/// Client-side `PeerCommands` Cap'n Proto server (`!Send`, runs in `spawn_local`).
-/// Forwards invocations via `std::sync::mpsc` so any executor can process them.
-struct PeerCommandsImpl {
-    tx: std::sync::mpsc::Sender<crate::actor::PeerInvocation>,
+/// The `PeerCommands` capability `attachPeer` still carries. The kernel never
+/// calls it, and its one method is retired, so this serves nothing.
+struct NoPeerCommands;
+
+impl crate::kaijutsu_capnp::peer_commands::Server for NoPeerCommands {}
+
+/// Client-side `AudioNodeCommands` Cap'n Proto server (`!Send`, runs in `spawn_local`).
+/// Forwards the kernel's requests via `std::sync::mpsc` so any executor can process them.
+struct AudioNodeCommandsImpl {
+    tx: std::sync::mpsc::Sender<crate::actor::AudioNodeInvocation>,
 }
 
-impl crate::kaijutsu_capnp::peer_commands::Server for PeerCommandsImpl {
-    async fn invoke(
+impl crate::kaijutsu_capnp::audio_node_commands::Server for AudioNodeCommandsImpl {
+    async fn request(
         self: capnp::capability::Rc<Self>,
-        params: crate::kaijutsu_capnp::peer_commands::InvokeParams,
-        mut results: crate::kaijutsu_capnp::peer_commands::InvokeResults,
+        params: crate::kaijutsu_capnp::audio_node_commands::RequestParams,
+        mut results: crate::kaijutsu_capnp::audio_node_commands::RequestResults,
     ) -> Result<(), capnp::Error> {
         let action = params
             .get()?
@@ -4540,22 +4570,21 @@ impl crate::kaijutsu_capnp::peer_commands::Server for PeerCommandsImpl {
             .to_str()
             .unwrap_or_default()
             .to_string();
-        let invoke_params = params.get()?.get_params()?.to_vec();
+        let request_params = params.get()?.get_params()?.to_vec();
 
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        let invocation = crate::actor::PeerInvocation {
+        let invocation = crate::actor::AudioNodeInvocation {
             action,
-            params: invoke_params,
+            params: request_params,
             reply: reply_tx,
         };
 
         // std::sync::mpsc::Sender::send is non-blocking and works from any executor
         self.tx
             .send(invocation)
-            .map_err(|_| capnp::Error::failed("peer handler disconnected".into()))?;
+            .map_err(|_| capnp::Error::failed("audio node handler disconnected".into()))?;
 
-        // Await the reply with timeout — prevents indefinite hang if the app
-        // stalls or crashes. 15s is generous for a frame-rate-driven poll loop.
+        // Bounded wait: a stalled handler must not hang the kernel's request.
         let response = tokio::time::timeout(
             crate::constants::PEER_INVOCATION_TIMEOUT,
             reply_rx,
@@ -4563,11 +4592,11 @@ impl crate::kaijutsu_capnp::peer_commands::Server for PeerCommandsImpl {
         .await
         .map_err(|_| {
             capnp::Error::failed(format!(
-                "peer invocation timed out after {}s waiting for app dispatch",
+                "audio node request timed out after {}s waiting for the daemon",
                 crate::constants::PEER_INVOCATION_TIMEOUT.as_secs()
             ))
         })?
-        .map_err(|_| capnp::Error::failed("peer handler dropped reply".into()))?;
+        .map_err(|_| capnp::Error::failed("audio node handler dropped reply".into()))?;
 
         match response {
             Ok(data) => {

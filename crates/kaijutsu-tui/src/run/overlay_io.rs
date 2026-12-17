@@ -197,7 +197,7 @@ pub(super) fn land_overlay(app: &mut App, landed: OverlayLanded) -> bool {
         }
         OverlayLanded::ViOpened(result) => {
             let Some(m) = app.overlay.boards_mut() else { return false };
-            // The kernel's `open_editor` peer signal switches the screen to
+            // The kernel's `onEditorOpen` push switches the screen to
             // the editor; a refusal is the only thing to say here.
             m.status = result.err();
             true

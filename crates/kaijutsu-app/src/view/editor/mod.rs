@@ -1,7 +1,7 @@
 //! In-app vi editor — the renderer + key-forwarder side (Design A).
 //!
 //! The kernel owns the editor session; the app is one *renderer* of it. The
-//! `open_editor` peer signal lands here as [`EditorOpenRequested`], drives
+//! kernel's `onEditorOpen` push lands here as [`EditorOpenRequested`], drives
 //! `Screen::Editor`, and stores the live session in [`ActiveEditor`]. This
 //! module is also home to the dedicated editor surface renderer (`render`,
 //! fed by the `editor_state` subscription) and key forwarding to
@@ -90,11 +90,11 @@ impl EditorOutboxState {
     }
 }
 
-/// A kernel `open_editor` signal landed: the submitter ran `vi <path>` and the
-/// kernel opened session `session`. Written by the peer dispatcher
-/// (`peers::systems`), consumed by [`handle_editor_open`]. Carries the **initial
-/// `EditorState`** (the signal is self-contained), so the renderer has text to
-/// draw the instant it lands — subsequent `editor_state` pushes carry updates.
+/// A kernel `onEditorOpen` push landed: this player ran `vi <path>` and the
+/// kernel opened session `session`. Written by [`handle_editor_events`],
+/// consumed by [`handle_editor_open`]. Carries the **initial `EditorState`**
+/// (the push is self-contained), so the renderer has text to draw the instant
+/// it lands — subsequent `editor_state` pushes carry updates.
 #[derive(Message, Clone, Debug)]
 pub struct EditorOpenRequested {
     /// The initial editor state from the signal (carries the session id, the
@@ -103,7 +103,7 @@ pub struct EditorOpenRequested {
 }
 
 /// The editor session the app is currently rendering, if any. Set when an
-/// `open_editor` signal lands; cleared on exit/close. The MSDF renderer reads
+/// `onEditorOpen` push lands; cleared on exit/close. The MSDF renderer reads
 /// `state` (text/cursor/mode) each frame.
 #[derive(Resource, Default, Debug)]
 pub struct ActiveEditor {
@@ -130,7 +130,7 @@ pub struct EditorSessionView {
     pub state: EditorState,
 }
 
-/// Land an `open_editor` signal: store the session + its initial state and reveal
+/// Land an `onEditorOpen` push: store the session + its initial state and reveal
 /// `Screen::Editor`. The mirror of `handle_context_switch`'s screen reveal — the
 /// editor drives its own screen from its own landing handler, not via `view/sync`.
 fn handle_editor_open(
@@ -168,9 +168,13 @@ fn handle_editor_events(
     mut server_events: MessageReader<ServerEventMessage>,
     mut active: ResMut<ActiveEditor>,
     mut next_screen: ResMut<NextState<Screen>>,
+    mut open_writer: MessageWriter<EditorOpenRequested>,
 ) {
     for ServerEventMessage(event) in server_events.read() {
         match event {
+            ServerEvent::EditorOpen { state } => {
+                open_writer.write(EditorOpenRequested { state: state.clone() });
+            }
             ServerEvent::EditorStateChanged { state } => {
                 if let Some(view) = active.session.as_mut()
                     && view.session == state.session

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use kaijutsu_client::{
-    ActorHandle, ContextInfo, ContextMirror, FeedEvent, PeerConfig, PeerInvocation, SshConfig,
+    ActorHandle, ContextInfo, ContextMirror, FeedEvent, PeerConfig, SshConfig,
     connect_ssh, spawn_actor,
 };
 use kaijutsu_client::rpc::{KjCommandInfo, KjExecutionResult};
@@ -182,22 +182,12 @@ impl KernelBridge {
     /// removes the server-side registration at process teardown.
     pub async fn attach_client_peer(&self, client_name: &str) -> Result<String> {
         let nick = peer_nick_for_client(client_name);
-        let (peer_tx, peer_rx) = std::sync::mpsc::channel::<PeerInvocation>();
-        std::thread::spawn(move || {
-            while let Ok(invocation) = peer_rx.recv() {
-                let _ = invocation.reply.send(Err(format!(
-                    "ACP client peer does not implement action '{}'",
-                    invocation.action
-                )));
-            }
-        });
         self.actor
             .attach_peer(
                 PeerConfig {
                     nick: nick.clone(),
                     instance: acp_peer_instance().to_string(),
                 },
-                peer_tx,
             )
             .await
             .context("attach ACP client peer")?;

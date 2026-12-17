@@ -55,7 +55,7 @@ impl ScreenMode {
 pub struct EditorScreen {
     /// The kernel session handle — the currency of `editor_keys`.
     pub session: u64,
-    /// The latest renderer-facing snapshot, seeded from the `open_editor`
+    /// The latest renderer-facing snapshot, seeded from the `onEditorOpen`
     /// signal and kept fresh by the `subscribeEditor` push. Its `path` is the
     /// current file, which `:n` and `:N` move.
     pub state: EditorState,
@@ -321,57 +321,13 @@ pub fn key_notation(key: &KeyEvent) -> Option<String> {
     Some(c.to_string())
 }
 
-/// The kernel's `open_editor` peer signal, decoded.
+/// An open the kernel pushed to this player.
 ///
-/// **This is the only notification that a session opened.** The
-/// `subscribeEditor` push channel carries `StateChanged` and `Closed` only —
-/// `Kernel::editor_open_as` publishes neither — so a client that watches the
-/// push stream alone never learns that `vi <path>` ran. The signal fans out to
-/// the *submitter principal's* attached peers, which is why the TUI attaches
-/// as one.
+/// Arrives as `onEditorOpen` on the editor subscription, which the kernel
+/// sends only to the principal that opened the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditorOpen {
     pub state: EditorState,
-}
-
-/// Decode an `open_editor` signal's JSON parameters.
-///
-/// The shape is the kernel's `EditorState::to_json` plus `path`, the same
-/// payload the Bevy app's peer dispatcher reads. An open carries no transient
-/// message — that field is set only when a later `:`-line errors, and it
-/// arrives on the push channel.
-pub fn parse_open_signal(params: &[u8]) -> Result<EditorOpen, String> {
-    #[derive(serde::Deserialize)]
-    struct Signal {
-        session: u64,
-        path: String,
-        text: String,
-        cursor: u64,
-        mode: Option<String>,
-        dirty: bool,
-        #[serde(default)]
-        command_line: Option<String>,
-        arg_index: u32,
-        arg_count: u32,
-    }
-    let signal: Signal =
-        serde_json::from_slice(params).map_err(|e| format!("invalid open_editor params: {e}"))?;
-    Ok(EditorOpen {
-        state: EditorState {
-            session: signal.session,
-            text: signal.text,
-            cursor: signal.cursor,
-            mode: signal.mode,
-            dirty: signal.dirty,
-            command_line: signal.command_line,
-            message: None,
-            // A fresh session is in normal mode, so it selects nothing.
-            selection: None,
-            path: signal.path,
-            arg_index: signal.arg_index,
-            arg_count: signal.arg_count,
-        },
-    })
 }
 
 // Screen-mode transitions (pure on `App`)
@@ -395,7 +351,7 @@ pub fn route_key(app: &crate::app::App, claimed: bool) -> KeyRoute {
     }
 }
 
-/// Land an `open_editor` signal: the alternate screen's editor takes over.
+/// Land an open: the alternate screen's editor takes over.
 pub fn enter_editor(app: &mut crate::app::App, open: EditorOpen) {
     app.screen = ScreenMode::Editor(EditorScreen::new(open.state.session, open.state));
 }
@@ -410,6 +366,10 @@ pub fn apply_push(app: &mut crate::app::App, event: &kaijutsu_client::ServerEven
     use kaijutsu_client::ServerEvent;
     match event {
         ServerEvent::EditorStateChanged { state } => apply_state(app, state.clone()),
+        ServerEvent::EditorOpen { state } => {
+            enter_editor(app, EditorOpen { state: state.clone() });
+            true
+        }
         ServerEvent::EditorClosed { session_id } => {
             if app.screen.editor().is_some_and(|s| s.session == *session_id) {
                 app.screen = ScreenMode::Conversation;
@@ -838,21 +798,13 @@ mod tests {
     // ── the open signal ─────────────────────────────────────────────────────
 
     #[test]
-    fn an_open_signal_decodes_into_a_session_and_a_state() {
-        let params = br#"{"session":4,"path":"/config/rc/coder/create/S00-stance.kai",
-            "text":"hello\n","cursor":0,"mode":null,"dirty":false,"arg_index":1,"arg_count":2}"#;
-        let open = parse_open_signal(params).expect("decodes");
-        assert_eq!(open.state.path, "/config/rc/coder/create/S00-stance.kai");
-        assert_eq!((open.state.arg_index, open.state.arg_count), (1, 2));
-        assert_eq!(open.state.session, 4);
-        assert_eq!(open.state.text, "hello\n");
-        assert_eq!(open.state.message, None, "an open carries no message");
-    }
-
-    #[test]
-    fn a_malformed_open_signal_fails_loudly() {
-        assert!(parse_open_signal(b"{\"session\":4}").is_err());
-        assert!(parse_open_signal(b"not json").is_err());
+    fn an_open_push_takes_the_screen_with_its_state() {
+        let mut app = crate::app::App::new("amy");
+        let open = ServerEvent::EditorOpen { state: state("hello\n", 0) };
+        assert!(apply_push(&mut app, &open), "an open changes the frame");
+        let screen = app.screen.editor().expect("the editor owns the screen");
+        assert_eq!(screen.session, 7);
+        assert_eq!(app.screen.editor().unwrap().state.text, "hello\n");
     }
 
     // ── screen mode ─────────────────────────────────────────────────────────

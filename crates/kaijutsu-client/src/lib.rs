@@ -36,7 +36,7 @@ pub mod kaijutsu_capnp {
 }
 
 pub use actor::{
-    ActorHandle, CallError, NotReadyReason, PeerAttachResult, PeerConfig, PeerInvocation,
+    ActorHandle, AudioNodeInvocation, CallError, NotReadyReason, PeerAttachResult, PeerConfig,
     UnansweredCommands, spawn_actor, spawn_actor_thread,
 };
 pub use rpc::{

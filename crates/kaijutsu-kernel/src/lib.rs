@@ -11,6 +11,7 @@
 
 pub mod ansi_ingest;
 pub mod audio_inventory;
+pub mod audio_nodes;
 pub mod shell_operations;
 pub mod block_store;
 pub mod blocks;
@@ -120,7 +121,7 @@ pub(crate) fn on_rc_thread<F: std::future::Future<Output = ()> + 'static>(body: 
 }
 
 pub use peers::{
-    InvokeRequest, InvokeResponse, PeerConfig, PeerError, PeerInfo, PeerRegistry,
+    PeerConfig, PeerError, PeerInfo, PeerRegistry,
     SharedPeerRegistry, peer_key, shared_peer_registry,
 };
 pub use block_store::DocumentKind;

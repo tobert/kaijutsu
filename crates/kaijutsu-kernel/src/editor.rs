@@ -20,12 +20,6 @@ use kaijutsu_types::{PrincipalId, SessionId};
 use crate::block_store::SharedBlockStore;
 use crate::file_tools::FileDocumentCache;
 
-/// The well-known nick the Bevy app registers under (see `peers/mod.rs`). The
-/// `open_editor` signal targets it. Pass 1 addresses this single app peer; the
-/// submitting-peer addressing refinement (multi-user) is tracked in `docs/vi.md`
-/// risk #1.
-pub const APP_PEER_NICK: &str = "kaijutsu-app";
-
 /// Status-line message for a write batch (`ZZ`, `:w`, `:wq`, `:x`) refused
 /// because the caller's seat lacks `Capability::Editor`. Vim's read-only-
 /// buffer shape (E45): the buffer stays open and dirty, nothing is

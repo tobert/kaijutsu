@@ -28,7 +28,7 @@ pub struct RehydrateState(pub RehydrateTracker);
 /// user actually sees the context they (or the kernel) switched to. This is the
 /// *general* fix for the switch-doesn't-drive-Screen gap: it keys on the screen
 /// being left, not on which writer requested the switch, so every switch path
-/// (peer `switch_context`, server-pushed `ContextSwitched` from fork / `kj
+/// (server-pushed `ContextSwitched` from fork / `kj
 /// context switch`, the dock, …) reveals the context uniformly. The editor-open
 /// signal is the mirror of this: it drives `Screen::Editor` from its *own*
 /// landing handler, not through here.

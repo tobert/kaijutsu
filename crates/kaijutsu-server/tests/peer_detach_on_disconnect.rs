@@ -1,6 +1,6 @@
 //! A connection that drops takes its peer registration with it.
 //!
-//! The peer-invoke bridge task lives on the connection's `LocalSet`, which is
+//! The audio-node bridge task lives on the connection's `LocalSet`, which is
 //! dropped the moment the RPC session returns. Any cleanup written *after*
 //! that task's loop never runs, so the registry entry outlives the process
 //! that made it. The kernel then reports two instances for a node that has
@@ -48,11 +48,9 @@ fn a_dropped_connection_takes_its_peer_registration_with_it() {
 
         let client = connect_client(addr).await;
         let (handle, _) = client.bind_kernel().await.unwrap();
-        let (tx, _rx) = std::sync::mpsc::channel();
         handle
             .attach_peer(
-                &PeerConfig { nick: "audio/test".to_string(), instance: "one".to_string() },
-                tx,
+                &PeerConfig { nick: "audio/test".to_string(), instance: "one".to_string() }
             )
             .await
             .expect("attach_peer should succeed");
@@ -78,9 +76,8 @@ fn a_restarted_node_leaves_exactly_one_registration() {
         // First daemon process.
         let old = connect_client(addr).await;
         let (old_handle, _) = old.bind_kernel().await.unwrap();
-        let (tx, _rx_old) = std::sync::mpsc::channel();
         old_handle
-            .attach_peer(&PeerConfig { nick: "audio/node".to_string(), instance: "proc-a".to_string() }, tx)
+            .attach_peer(&PeerConfig { nick: "audio/node".to_string(), instance: "proc-a".to_string() })
             .await
             .unwrap();
 
@@ -88,9 +85,8 @@ fn a_restarted_node_leaves_exactly_one_registration() {
         // the old connection is still being torn down.
         let new = connect_client(addr).await;
         let (new_handle, _) = new.bind_kernel().await.unwrap();
-        let (tx, _rx_new) = std::sync::mpsc::channel();
         new_handle
-            .attach_peer(&PeerConfig { nick: "audio/node".to_string(), instance: "proc-b".to_string() }, tx)
+            .attach_peer(&PeerConfig { nick: "audio/node".to_string(), instance: "proc-b".to_string() })
             .await
             .unwrap();
         drop(old_handle);
@@ -119,17 +115,15 @@ fn a_reconnect_under_the_same_instance_survives_the_old_connections_drop() {
         // connection.
         let old = connect_client(addr).await;
         let (old_handle, _) = old.bind_kernel().await.unwrap();
-        let (tx, _rx_old) = std::sync::mpsc::channel();
         old_handle
-            .attach_peer(&PeerConfig { nick: "audio/node".to_string(), instance: "same".to_string() }, tx)
+            .attach_peer(&PeerConfig { nick: "audio/node".to_string(), instance: "same".to_string() })
             .await
             .unwrap();
 
         let new = connect_client(addr).await;
         let (new_handle, _) = new.bind_kernel().await.unwrap();
-        let (tx, _rx_new) = std::sync::mpsc::channel();
         new_handle
-            .attach_peer(&PeerConfig { nick: "audio/node".to_string(), instance: "same".to_string() }, tx)
+            .attach_peer(&PeerConfig { nick: "audio/node".to_string(), instance: "same".to_string() })
             .await
             .unwrap();
 

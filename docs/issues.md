@@ -6,6 +6,17 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 
 ---
 
+## Peer roster and audio nodes
+
+- **A roster nick belongs to one principal.** `kaijutsu-app`, `kaijutsu-tui` and
+  `mcp/<label>` are shared nicks, so a second player's attach under one is
+  refused (the client logs and goes on without roster presence). Derive the
+  nick from the principal, or key presence by principal plus instance, before
+  two players share a kernel.
+- **`kj audio keep-retry`, `keep-cancel` and `keep-status` act on any job id.**
+  House gates the verb on every call, but a job is not tied to the caller that
+  started it. Tie it if players other than the House ever hold the verb.
+
 ## Deploy of a8b9e9e63 on zorak: what it surfaced (2026-12-17)
 
 - **External commands share the kernel's cgroup.** Host commands that kaish
@@ -461,7 +472,7 @@ A player's text registers are shared through the kernel's register store: compos
 
 ## A kernel ledger ask for agent control
 
-An agent asks for control with `kaijutsu/request_control`, and only the player at that app sees the request (`docs/input.md`, "Agent control over BRP"). A ledger ask would also reach the tui and other clients, and leave a record. It needs a gated kernel verb that flips the latch on a named app peer, so it waits on the peer route and a design conversation about the identity rules in `docs/approval-identity.md`. `AgentControl` is one resource, so the approval only has to write it.
+An agent asks for control with `kaijutsu/request_control`, and only the player at that app sees the request (`docs/input.md`, "Agent control over BRP"). A ledger ask would also reach the tui and other clients, and leave a record. It needs a gated kernel verb that flips the latch on a named app peer, so it waits on a dedicated principal-checked route to the app (the generic peer invoke is gone) and a design conversation about the identity rules in `docs/approval-identity.md`. `AgentControl` is one resource, so the approval only has to write it.
 
 The footer line grows leftward over the badge cluster when a request is pending at 1280 px, and the dock's connection text clips at the right edge at 800 and 1280 px.
 

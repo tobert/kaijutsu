@@ -153,14 +153,12 @@ fn peer_attach_connect_disconnect_does_not_leak_eventpoll_fds() {
         for i in 0..2 {
             let client = connect_client(addr).await;
             let (handle, _) = client.bind_kernel().await.expect("bind_kernel");
-            let (tx, _rx) = std::sync::mpsc::channel();
             handle
                 .attach_peer(
                     &kaijutsu_client::PeerConfig {
                         nick: "fd-leak-test".to_string(),
                         instance: format!("warm-{i}"),
-                    },
-                    tx,
+                    }
                 )
                 .await
                 .expect("attach_peer");
@@ -175,7 +173,6 @@ fn peer_attach_connect_disconnect_does_not_leak_eventpoll_fds() {
         for i in 0..CYCLES {
             let client = connect_client(addr).await;
             let (handle, _) = client.bind_kernel().await.expect("bind_kernel");
-            let (tx, _rx) = std::sync::mpsc::channel();
             let instance = format!("cycle-{i}");
             seen_instances.insert(instance.clone());
             handle
@@ -183,8 +180,7 @@ fn peer_attach_connect_disconnect_does_not_leak_eventpoll_fds() {
                     &kaijutsu_client::PeerConfig {
                         nick: "fd-leak-test".to_string(),
                         instance,
-                    },
-                    tx,
+                    }
                 )
                 .await
                 .expect("attach_peer");
@@ -321,14 +317,12 @@ fn full_audiod_shape_connect_disconnect_does_not_leak_eventpoll_fds() {
         async fn one_cycle(addr: std::net::SocketAddr, i: usize) {
             let client = connect_client(addr).await;
             let (handle, _) = client.bind_kernel().await.expect("bind_kernel");
-            let (tx, _rx) = std::sync::mpsc::channel();
             handle
                 .attach_peer(
                     &kaijutsu_client::PeerConfig {
                         nick: "fd-leak-audiod".to_string(),
                         instance: format!("cycle-{i}"),
-                    },
-                    tx,
+                    }
                 )
                 .await
                 .expect("attach_peer");
@@ -391,14 +385,12 @@ fn concurrent_reconnect_loops_do_not_leak_eventpoll_fds() {
         {
             let client = connect_client(addr).await;
             let (handle, _) = client.bind_kernel().await.expect("bind_kernel");
-            let (tx, _rx) = std::sync::mpsc::channel();
             handle
                 .attach_peer(
                     &kaijutsu_client::PeerConfig {
                         nick: "fd-leak-concurrent".to_string(),
                         instance: "warm".to_string(),
-                    },
-                    tx,
+                    }
                 )
                 .await
                 .expect("attach_peer");
@@ -414,14 +406,12 @@ fn concurrent_reconnect_loops_do_not_leak_eventpoll_fds() {
             for i in 0..CYCLES {
                 let client = connect_client(addr).await;
                 let (handle, _) = client.bind_kernel().await.expect("bind_kernel");
-                let (tx, _rx) = std::sync::mpsc::channel();
                 handle
                     .attach_peer(
                         &kaijutsu_client::PeerConfig {
                             nick: "fd-leak-concurrent".to_string(),
                             instance: format!("race-{i}"),
-                        },
-                        tx,
+                        }
                     )
                     .await
                     .expect("attach_peer");

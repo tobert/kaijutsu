@@ -1202,7 +1202,7 @@ struct RegisterCell {
 # The push channel exists so a peer's write to an open block reaches every
 # renderer the instant it lands — collaborative editing, not poll lag.
 interface EditorEvents {
-  # Next free ordinal: 3. Ordinals are dense and permanent — never
+  # Next free ordinal: 4. Ordinals are dense and permanent — never
   # reuse one, and never renumber outside a flag day; retiring a method
   # leaves a `retiredNN @NN ();` stub instead.
 
@@ -1213,6 +1213,12 @@ interface EditorEvents {
   # the principal's writes. The client applies it between keys and does not
   # send it back.
   onRegisterWrite @2 (seq :UInt64, write :RegisterWrite);
+  # A session the connection's principal opened (`vi <path>`, `kj vi open`,
+  # `fg`): the renderer takes the screen. The kernel sends it only to editor
+  # subscriptions whose connection principal opened the session — never to
+  # another principal's windows. A client that lacks this method answers with
+  # an unimplemented error, which the kernel reads as "cannot pop editors".
+  onEditorOpen @3 (state :EditorState);
 }
 
 # ============================================================================
@@ -1934,11 +1940,12 @@ interface KernelOutput {
 # ============================================================================
 # Peers
 # ============================================================================
-# Named RPC participants the kernel can dispatch invocations to (the app, MCP servers, future clients).
+# Named roster entries for attached clients (the app, TUI, MCP servers). The
+# kernel never calls a peer back: a peer is presence, not an endpoint.
 
 # Configuration for attaching a peer.
 struct PeerConfig {
-  nick @0 :Text;              # Stable address / role (e.g. "kaijutsu-app"); shared across windows.
+  nick @0 :Text;              # Stable role (e.g. "kaijutsu-app"); shared across windows of one principal.
   instance @1 :Text;          # Unique-per-process token (a UUID the peer mints once), so two
                               # windows of the same nick coexist. Empty → keyed by nick (back-compat).
 }
@@ -1949,15 +1956,27 @@ struct PeerInfo {
   attachedAt @1 :UInt64;      # Unix timestamp ms
 }
 
-# Callback for receiving peer invocations (reverse RPC).
-# Registered via attachPeer; the kernel calls back to dispatch work.
-# Same pattern as MCP sampling: server holds callback to client.
+# Retained so `attachPeer` keeps its parameter list. The kernel holds the
+# capability only for the connection's lifetime and never invokes it.
 interface PeerCommands {
   # Next free ordinal: 1. Ordinals are dense and permanent — never
   # reuse one, and never renumber outside a flag day; retiring a method
   # leaves a `retiredNN @NN ();` stub instead.
 
-  invoke @0 (action :Text, params :Data) -> (result :Data);
+  retired0 @0 ();
+}
+
+# The one kernel→daemon request channel: an audio node's daemon serves the
+# kernel's `kj audio` verbs. Only kernel code holds the capability and the
+# kernel sends it a closed action set (status, inventory, keep, keep_status,
+# keep_retry, keep_cancel, keep_release); no client can forward a request.
+interface AudioNodeCommands {
+  # Next free ordinal: 1. Ordinals are dense and permanent — never
+  # reuse one, and never renumber outside a flag day; retiring a method
+  # leaves a `retiredNN @NN ();` stub instead.
+
+  # `params` and `result` are JSON bytes.
+  request @0 (action :Text, params :Data) -> (result :Data);
 }
 
 # ============================================================================
@@ -2168,7 +2187,7 @@ interface World {
 }
 
 interface Kernel {
-  # Next free ordinal: 113. Ordinals are dense and permanent — never
+  # Next free ordinal: 118. Ordinals are dense and permanent — never
   # reuse one, and never renumber outside a flag day; retiring a method
   # leaves a `retiredNN @NN ();` stub instead.
 
@@ -2650,25 +2669,28 @@ interface Kernel {
   cancelMcpRequest @69 (server :Text, requestId :Text);
 
   # ==========================================================================
-  # Peer registry (drift navigation transport)
+  # Peer roster
   # ==========================================================================
 
-  # Peers are named RPC participants (the Bevy app, MCP servers, future
-  # clients) that the kernel can dispatch invocations to. The transport is
-  # how MCP-driven agents tell the app to switch contexts, etc.
+  # Peers are named roster entries (the Bevy app, TUI, MCP servers). A nick
+  # belongs to the principal holding it: an attach under a held nick by a
+  # different principal is refused, and only the owner detaches it. The same
+  # principal re-attaching replaces its own entry. `commands` is accepted for
+  # wire compatibility and never called.
 
-  # Attach a peer to this kernel.
-  # `commands` is the callback the kernel uses to invoke this peer.
+  # Attach a peer to this kernel's roster.
   attachPeer @70 (config :PeerConfig, commands :PeerCommands) -> (info :PeerInfo);
 
   # List all attached peers on this kernel.
   listPeers @71 () -> (peers :List(PeerInfo));
 
-  # Detach a peer from this kernel.
+  # Detach every peer the caller holds under `nick`. Refused when another
+  # principal holds it.
   detachPeer @72 (nick :Text);
 
-  # Invoke a peer. Params and result are JSON bytes.
-  invokePeer @73 (nick :Text, action :Text, params :Data) -> (result :Data);
+  # Retired: the kernel no longer invokes peers. Editor pop-ups ride
+  # `EditorEvents.onEditorOpen`; the audio daemon uses `attachAudioNode`.
+  retired73 @73 ();
 
   # ==========================================================================
   # In-app editor sessions (the vi/edit builtin; see docs/vi.md)
@@ -2869,4 +2891,15 @@ interface Kernel {
 
   # Replace a REPL session with a fresh shell while keeping its context binding.
   replReset @116 (replId :UInt64, trace :TraceContext) -> (snapshot :ReplSnapshot);
+
+  # ── Audio node daemons ──────────────────────────────────────────────────
+
+  # Register an audio daemon so `kj audio` verbs can reach it. `node` is
+  # `audio/<host>` and must equal the name of the character the connection
+  # authenticated as: the daemon's SSH identity IS its node. The kernel calls
+  # `commands` only from its own audio verbs. `instance` is a unique-per-process
+  # token; the same principal re-attaching an instance replaces its entry, and
+  # a stale connection's teardown never removes the newer attach.
+  attachAudioNode @117 (node :Text, instance :Text, commands :AudioNodeCommands)
+      -> (info :PeerInfo);
 }

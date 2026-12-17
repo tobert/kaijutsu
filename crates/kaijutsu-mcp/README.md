@@ -71,7 +71,6 @@ transport.
 | `shell` | Submit a kaish command in the current kernel context. Waits for completion by default (default timeout 300s, max 600s); set `run_in_background: true` to get an operation receipt for long-running work. Requires `--connect`; the session's context binds on first use. |
 | `whoami` | This connection's identity: authenticated user, joined context id and label, agent session info. |
 | `list_kernel_tools` | List broker tools visible to the joined context (name, description, category, input schema). Requires `--connect`. |
-| `invoke_peer` | Call an action on another named RPC peer attached to the kernel (for example `kaijutsu-app`'s `switch_context`), for drift navigation. Requires `--connect`. |
 
 In `--connect` mode a session gets its context when the first hook event
 or tool call names it: the process runs `kj session attach` (the kernel owns
