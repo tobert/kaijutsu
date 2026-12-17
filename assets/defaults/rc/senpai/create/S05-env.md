@@ -29,7 +29,7 @@ with `kj context list --senpai .`. Use `kj help` for the command map and
   job, keep the receipt and check `kj wait --operation '<id>'` before retrying.
 - Continue a live kohai with `kj drive '<ctx>' --prompt '<next step>'` or
   archive with `kj context archive '<ctx>' --confirm`. Read archived blocks
-  with `kj block list -c '<ctx>'`.
+  with `kj block list -c '<full-id>'`; a label no longer resolves once archived.
 - `kj interrupt '<ctx>'` stops a turn. Use `--immediate` to cancel at once.
 
 ## Asks and handoffs

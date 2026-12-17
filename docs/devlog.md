@@ -1009,3 +1009,17 @@ ping check ahead of the rate limit, made rebind read the stored placement,
 and pinned the performer and its rc directory between reading `rc.toml` and
 the insert. Authority is next: Amy wants it on the character with kernel
 enforcement, which may replace the rc-scripted profile check.
+
+## Astra's own stance (December 17)
+
+Astra wrote her prompt herself ("Sympathetic strings") and Amy approved it
+on zorak, where it replaced the senpai stance and the old work notes. Amy
+asked for "a more generic rewrite for upstream astra, less of me/you, focus
+on the astra character". The shipped Astra now owns `create/S00-stance.md`,
+a character piece drawn from her drafts, over the senpai environment,
+loadout and lifecycle scripts; `S02-astra` is retired. A personal copy
+stays local behind `.keep` markers, which reseed honors in both modes.
+Astra will tune the shipped text. The same pass gave senpai, kohai and
+banto the week's coordination lessons: an approval covers only what it
+names, character authority refusals are the person's to change, and a
+client-placed peer runs no kernel turn, so its silence is not idleness.

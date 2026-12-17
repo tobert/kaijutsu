@@ -210,7 +210,8 @@ pub struct RcSeedReport {
 /// moved into its own binding. The toolie holds no exec, so it ships no shell
 /// guard. Each context type now owns its whole stance, so the shared base and
 /// its links are gone; the mcp stance went because an outside agent's own
-/// system prompt is the only one its model reads.
+/// system prompt is the only one its model reads. Astra's `S02-astra`
+/// instructions gave way to her own `S00-stance.md`.
 pub const RETIRED_RC_SEEDS: &[&str] = &[
     "lib/create/S00-base.kai",
     "lib/create/S00-base.md",
@@ -1016,8 +1017,8 @@ mod tests {
         );
     }
 
-    /// Characters compose their own instructions. Astra explicitly shares
-    /// the senpai stance and adds its own instructions.
+    /// Characters compose their own instructions. Astra owns her stance and
+    /// shares the senpai environment.
     #[test]
     fn rc_ships_no_shared_base_and_each_character_selects_a_stance() {
         let seeds = seed_files();

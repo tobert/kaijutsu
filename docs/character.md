@@ -213,8 +213,9 @@ ssh-add ~/.ssh/kaijutsu-lead
 ### One senpai per initiative
 
 The daily lead agrees on priorities with the person. An initiative lead
-owns one outcome and coordinates its kohai. Both use the senpai stance.
-Astra also receives the instructions for working directly with the person.
+owns one outcome and coordinates its kohai. An initiative lead uses the
+senpai stance. Astra, the daily lead, has her own stance on the senpai
+environment and loadout.
 A peer request can fit the scope and still displace a commitment. Surface
 that conflict before accepting it.
 

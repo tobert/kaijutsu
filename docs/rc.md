@@ -53,7 +53,10 @@ character.
 - `astra/` shares the senpai environment, loadout, and lifecycle scripts
   under its own stance. To personalize it, edit the installed
   `astra/create/S00-stance.md` and put a `S00-stance.md.keep` beside it so
-  neither reseed mode replaces it. See [Astra](astra.md) for the console
+  neither reseed mode replaces it. `S00-stance.kai` is what loads it: a
+  `.keep` beside an absent `S00-stance.kai` silences the shipped stance in
+  both modes, which suits an install that loads its own prompt from another
+  script. See [Astra](astra.md) for the console
   setup and verification plan.
 - `banto/`, `companion/`, `storyteller/`, `musician/`, `toolie/`, `assistant/`,
   `chomosuke/`, `council/`, `guardian/`: other shipped model characters.
