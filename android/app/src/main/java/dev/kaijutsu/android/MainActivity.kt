@@ -21,6 +21,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import dev.kaijutsu.android.core.DeviceIdentity
 import dev.kaijutsu.android.core.DraftPhaseUi
 import dev.kaijutsu.android.core.KeypairMaterial
 import dev.kaijutsu.android.core.KeystoreVault
@@ -86,7 +87,7 @@ class MainActivity : ComponentActivity() {
 
     private var selectedTab by mutableStateOf(RootTab.Chat)
     private var activeContextId by mutableStateOf<String?>(null)
-    private var activeContextLabel by mutableStateOf("Astra")
+    private var activeContextLabel by mutableStateOf("")
     private var connectionSummary by mutableStateOf("Offline")
     private var blocks by mutableStateOf<List<MobileBlock>>(emptyList())
     private var contexts by mutableStateOf<List<MobileContextSummary>>(emptyList())
@@ -194,11 +195,15 @@ class MainActivity : ComponentActivity() {
         val prefs = getSharedPreferences("kaijutsu_conn", MODE_PRIVATE)
         val pushPrefs = getSharedPreferences(KaijutsuPushReceiver.PREFS_NAME, MODE_PRIVATE)
 
-        // Auto-connect if device key and server host are already saved.
+        // Auto-connect if device key and server host are already saved;
+        // otherwise open the setup sheet directly so an empty startup never
+        // lands on a blank transcript.
         val savedHost = prefs.getString("host", "") ?: ""
         val savedPort = prefs.getInt("port", 2222)
         val savedUser = prefs.getString("username", "console") ?: "console"
-        if (savedHost.isNotBlank() && vault.hasKeypair()) {
+        val needsInitialSetup = savedHost.isBlank() || !vault.hasKeypair()
+        val deviceName = DeviceIdentity.displayName(this)
+        if (!needsInitialSetup) {
             connectToServer(savedHost, savedPort, savedUser)
         }
 
@@ -209,6 +214,8 @@ class MainActivity : ComponentActivity() {
                 KaijutsuApp(
                     selectedTab = selectedTab,
                     onSelectTab = { selectedTab = it },
+                    initialShowPairingSheet = needsInitialSetup,
+                    deviceDisplayName = deviceName,
                     contextLabel = activeContextLabel,
                     activeContextId = activeContextId,
                     connectionSummary = connectionSummary,
@@ -365,6 +372,10 @@ class MainActivity : ComponentActivity() {
         activeContextId = newContextId
         activeContextLabel = newLabel
         blocks = emptyList()
+        getSharedPreferences("kaijutsu_conn", MODE_PRIVATE)
+            .edit()
+            .putString("last_context_id", newContextId)
+            .apply()
 
         val restored = draftsByContext[newContextId].orEmpty()
         editRevision += 1
@@ -510,9 +521,10 @@ class MainActivity : ComponentActivity() {
 
     private fun generateDeviceKey() {
         if (!NativeBridge.isLoaded) return
+        val keyComment = DeviceIdentity.sshKeyComment(this)
         lifecycleScope.launch {
             val raw = withContext(Dispatchers.IO) {
-                NativeBridge.generateKeypair("pixel11-kaijutsu")
+                NativeBridge.generateKeypair(keyComment)
             }
             val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return@launch
             if (root["ok"]?.jsonPrimitive?.content == "true") {
@@ -651,7 +663,12 @@ class MainActivity : ComponentActivity() {
             pendingDeepLinkContextId = null
 
             if (activeContextId == null) {
-                val preferred = list.firstOrNull { !it.archived && it.label.equals("astra", ignoreCase = true) }
+                val savedContextId = getSharedPreferences("kaijutsu_conn", MODE_PRIVATE)
+                    .getString("last_context_id", null)
+                val preferred = savedContextId?.let { id ->
+                    list.firstOrNull { !it.archived && it.contextId == id }
+                }
+                    ?: list.firstOrNull { !it.archived && it.isRootConsole }
                     ?: list.firstOrNull { !it.archived }
                 if (preferred != null) {
                     activeContextId = preferred.contextId

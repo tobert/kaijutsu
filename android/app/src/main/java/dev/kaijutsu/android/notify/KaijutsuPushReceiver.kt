@@ -113,7 +113,7 @@ class KaijutsuPushReceiver : MessagingReceiver() {
             "Kaijutsu Attention",
             NotificationManager.IMPORTANCE_DEFAULT,
         ).apply {
-            description = "Intentional notifications from Astra and Kaijutsu characters"
+            description = "Intentional notifications from Kaijutsu characters"
         }
         nm.createNotificationChannel(channel)
     }

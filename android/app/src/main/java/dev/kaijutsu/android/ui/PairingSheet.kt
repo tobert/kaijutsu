@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
  */
 @Composable
 fun PairingSheet(
+    deviceDisplayName: String,
     initialHost: String,
     initialPort: String,
     initialUsername: String,
@@ -59,7 +60,7 @@ fun PairingSheet(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
-            text = "Pair Pixel with Kaijutsu",
+            text = "Pair $deviceDisplayName with Kaijutsu",
             style = MaterialTheme.typography.titleLarge,
         )
 
@@ -91,13 +92,23 @@ fun PairingSheet(
                 ) {
                     Text("Copy public key")
                 }
+                OutlinedButton(
+                    onClick = {
+                        val user = username.trim().ifEmpty { "console" }
+                        val cmd = "kaijutsu-server add-key --as '$user' '$publicKeyOpenssh'"
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("Kaijutsu add-key command", cmd))
+                    },
+                ) {
+                    Text("Copy add-key cmd")
+                }
             }
         }
 
         OutlinedTextField(
             value = host,
             onValueChange = { host = it },
-            label = { Text("Tailnet host") },
+            label = { Text("Server host (tailnet or IP)") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )

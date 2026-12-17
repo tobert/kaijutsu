@@ -1,5 +1,6 @@
 package dev.kaijutsu.android.ui
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -11,11 +12,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -67,32 +72,37 @@ fun LedgerScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            FilterChip(
-                selected = filter == LedgerFilter.NeedsYou,
-                onClick = { filter = LedgerFilter.NeedsYou },
-                label = { Text("Needs you") },
-            )
-            FilterChip(
-                selected = filter == LedgerFilter.Open,
-                onClick = { filter = LedgerFilter.Open },
-                label = { Text("Open") },
-            )
-            FilterChip(
-                selected = filter == LedgerFilter.History,
-                onClick = {
-                    filter = LedgerFilter.History
-                    onRefresh(true)
-                },
-                label = { Text("History") },
-            )
-            Spacer(Modifier.weight(1f))
-            AssistChip(
-                onClick = { onRefresh(filter == LedgerFilter.History) },
-                label = { Text("Refresh") },
-            )
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = filter == LedgerFilter.NeedsYou,
+                    onClick = { filter = LedgerFilter.NeedsYou },
+                    label = { Text("Needs you") },
+                )
+                FilterChip(
+                    selected = filter == LedgerFilter.Open,
+                    onClick = { filter = LedgerFilter.Open },
+                    label = { Text("Open") },
+                )
+                FilterChip(
+                    selected = filter == LedgerFilter.History,
+                    onClick = {
+                        filter = LedgerFilter.History
+                        onRefresh(true)
+                    },
+                    label = { Text("History") },
+                )
+            }
+            IconButton(onClick = { onRefresh(filter == LedgerFilter.History) }) {
+                Icon(Icons.Default.Refresh, contentDescription = "Refresh asks")
+            }
         }
 
         LazyColumn(

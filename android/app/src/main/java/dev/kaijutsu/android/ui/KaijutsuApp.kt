@@ -42,8 +42,8 @@ enum class RootTab { Chat, Contexts, Ledger }
 
 /**
  * Adaptive Material 3 root shell:
- * - Compact (Pixel 11 Pro): 3-tab bottom [NavigationBar].
- * - Expanded (Pixel Tablet landscape / ambient display, >= 840dp): left [NavigationRail]
+ * - Compact (phones): 3-tab bottom [NavigationBar].
+ * - Expanded (tablets landscape / ambient display, >= 840dp): left [NavigationRail]
  *   plus side-by-side Contexts + Chat panes when on the Chat view.
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -51,6 +51,8 @@ enum class RootTab { Chat, Contexts, Ledger }
 fun KaijutsuApp(
     selectedTab: RootTab,
     onSelectTab: (RootTab) -> Unit,
+    initialShowPairingSheet: Boolean,
+    deviceDisplayName: String,
     contextLabel: String,
     activeContextId: String?,
     connectionSummary: String,
@@ -90,7 +92,7 @@ fun KaijutsuApp(
     onGenerateKey: () -> Unit,
     onConnect: (String, Int, String) -> Unit,
 ) {
-    var showPairingSheet by remember { mutableStateOf(false) }
+    var showPairingSheet by remember { mutableStateOf(initialShowPairingSheet) }
     val answerableCount = remember(asks) { asks.count { it.isOpen && it.offer.review } }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -185,6 +187,7 @@ fun KaijutsuApp(
                             draftPhase = draftPhase,
                             speakerEnabled = speakerEnabled,
                             isSpeaking = isSpeaking,
+                            showContextSwitcher = false,
                             onOpenContextSwitcher = { onSelectTab(RootTab.Contexts) },
                             onToggleBlockFold = onToggleBlockFold,
                             onDraftTextChange = onDraftTextChange,
@@ -254,6 +257,7 @@ fun KaijutsuApp(
             sheetState = sheetState,
         ) {
             PairingSheet(
+                deviceDisplayName = deviceDisplayName,
                 initialHost = initialHost,
                 initialPort = initialPort,
                 initialUsername = initialUsername,

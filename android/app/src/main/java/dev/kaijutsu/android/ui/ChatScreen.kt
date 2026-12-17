@@ -69,6 +69,7 @@ fun ChatScreen(
     draftPhase: DraftPhaseUi,
     speakerEnabled: Boolean,
     isSpeaking: Boolean,
+    showContextSwitcher: Boolean = true,
     onOpenContextSwitcher: () -> Unit,
     onToggleBlockFold: (String) -> Unit,
     onDraftTextChange: (String) -> Unit,
@@ -96,15 +97,17 @@ fun ChatScreen(
                 Column(modifier = Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = contextLabel,
+                            text = contextLabel.ifBlank { "No context selected" },
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.SemiBold,
                         )
-                        Spacer(Modifier.width(8.dp))
-                        AssistChip(
-                            onClick = onOpenContextSwitcher,
-                            label = { Text("Switch") },
-                        )
+                        if (showContextSwitcher) {
+                            Spacer(Modifier.width(8.dp))
+                            AssistChip(
+                                onClick = onOpenContextSwitcher,
+                                label = { Text("Switch") },
+                            )
+                        }
                     }
                     Text(
                         text = buildString {
