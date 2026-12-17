@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -34,12 +35,14 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -54,6 +57,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
@@ -335,6 +339,11 @@ fun ChatScreen(
                 Text(
                     text = draftPhaseLabel(draftPhase),
                     style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
                     color = if (draftPhase is DraftPhaseUi.Listening) {
                         MaterialTheme.colorScheme.primary
                     } else {
@@ -350,7 +359,13 @@ fun ChatScreen(
                             modifier = Modifier.size(18.dp),
                         )
                     },
-                    label = { Text(if (speakerEnabled) "Speaker: on" else "Speaker: off") },
+                    label = {
+                        Text(
+                            text = if (speakerEnabled) "Speaker: on" else "Speaker: off",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    },
                 )
             }
 
@@ -372,55 +387,90 @@ fun ChatScreen(
                 maxLines = 5,
             )
 
-            // Large, flat-on-piano reachable controls: Discard | Listen/Finish | Send
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                OutlinedButton(
-                    onClick = onDiscardDraft,
-                    enabled = draftText.isNotBlank() || partialText.isNotBlank() || draftPhase is DraftPhaseUi.Listening,
-                ) {
-                    Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Discard")
-                }
+            // Large, flat-on-piano reachable controls: Discard | Listen/Finish | Send.
+            // On compact phones, drop button text so icons stay crisp on one row without wrapping.
+            val canDiscard = draftText.isNotBlank() || partialText.isNotBlank() || draftPhase is DraftPhaseUi.Listening
+            val isListening = draftPhase is DraftPhaseUi.Listening
+            val canSend = draftText.isNotBlank() &&
+                draftPhase !is DraftPhaseUi.Sending &&
+                draftPhase !is DraftPhaseUi.DestinationRotated &&
+                draftPhase !is DraftPhaseUi.OutcomeUnknown
 
-                val isListening = draftPhase is DraftPhaseUi.Listening
-                if (isListening) {
-                    Button(
-                        onClick = onFinishListening,
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.error,
-                        ),
-                    ) {
-                        Icon(Icons.Default.Stop, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("Finish")
-                    }
-                } else {
-                    FilledTonalButton(
-                        onClick = onStartListening,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(Icons.Default.Mic, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("Listen")
-                    }
-                }
-
-                Button(
-                    onClick = onSendDraft,
-                    enabled = draftText.isNotBlank() &&
-                        draftPhase !is DraftPhaseUi.Sending &&
-                        draftPhase !is DraftPhaseUi.DestinationRotated &&
-                        draftPhase !is DraftPhaseUi.OutcomeUnknown,
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val showButtonLabels = maxWidth >= 460.dp
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Send")
+                    if (showButtonLabels) {
+                        OutlinedButton(
+                            onClick = onDiscardDraft,
+                            enabled = canDiscard,
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Discard", maxLines = 1, softWrap = false)
+                        }
+                    } else {
+                        OutlinedIconButton(
+                            onClick = onDiscardDraft,
+                            enabled = canDiscard,
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Discard draft")
+                        }
+                    }
+
+                    if (isListening) {
+                        Button(
+                            onClick = onFinishListening,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                            ),
+                        ) {
+                            Icon(Icons.Default.Stop, contentDescription = if (showButtonLabels) null else "Finish listening")
+                            if (showButtonLabels) {
+                                Spacer(Modifier.width(6.dp))
+                                Text("Finish", maxLines = 1, softWrap = false)
+                            }
+                        }
+                    } else {
+                        FilledTonalButton(
+                            onClick = onStartListening,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp),
+                        ) {
+                            Icon(Icons.Default.Mic, contentDescription = if (showButtonLabels) null else "Listen")
+                            if (showButtonLabels) {
+                                Spacer(Modifier.width(6.dp))
+                                Text("Listen", maxLines = 1, softWrap = false)
+                            }
+                        }
+                    }
+
+                    if (showButtonLabels) {
+                        Button(
+                            onClick = onSendDraft,
+                            enabled = canSend,
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Send", maxLines = 1, softWrap = false)
+                        }
+                    } else {
+                        FilledIconButton(
+                            onClick = onSendDraft,
+                            enabled = canSend,
+                            modifier = Modifier.size(48.dp),
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send message")
+                        }
+                    }
                 }
             }
         }
