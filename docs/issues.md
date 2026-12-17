@@ -6,6 +6,29 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
 
 ---
 
+## Deploy of a8b9e9e63 on zorak: what it surfaced (2026-12-17)
+
+- **External commands share the kernel's cgroup.** Host commands that kaish
+  starts (`cargo test` from a kohai) run inside the kernel unit's cgroup.
+  The unit's memory peak (36 GB, cache and anon not separable afterwards)
+  came from them, not from the kernel heap (about 0.7 GB anon). The new
+  Monty guard (`MemoryMax=40G`, `OOMPolicy=continue`) therefore bounds
+  builds too, and an OOM kill picks the largest process. Give external
+  commands their own transient scope or sub-cgroup with its own limits,
+  so the kernel's bound covers only the kernel and its in-process guests.
+- **Gate statement redemption fails closed on a label mismatch.** Reported
+  by Astra after the deploy, not yet reproduced: redeeming a
+  `statement_digest` for `kj transport list | head -3` failed with
+  `gate.unavailable` because the stored label came from an earlier compound
+  command, while the redemption presented a different compound command
+  containing the same pipeline. Failing closed is correct; matching the
+  label of the wrong statement is the bug.
+- **`kj transport list` is unreachable without the transport authority.**
+  `kj/transport.rs` lets `list` run without the capability check ("a
+  context that can't drive the beat can still see what's on it"), but
+  `house::allows` (`kj/house.rs`) refuses the whole verb first, so banto,
+  senpai and kohai cannot list tracks. Decide which intent stands.
+
 ## Character authority: what the first build leaves open (2026-12-14)
 
 - **Fan-out reads each candidate's binding twice per notification.** `emit_for_bindings` checks `may_deliver` per candidate and again at the write (`emit_notification_block_inner`); each is a cached read plus a ceiling attach (`mcp/broker.rs`). Batch or cache per event if notification volume grows.
