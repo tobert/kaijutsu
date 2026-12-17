@@ -230,6 +230,8 @@ pub const RETIRED_RC_SEEDS: &[&str] = &[
     "toolie/create/S50-lfm2d.kai",
     "toolie/create/S45-shell-guard.kai",
     "musician/create/S05-chair.md",
+    "astra/create/S02-astra.kai",
+    "astra/create/S02-astra.md",
 ];
 
 /// Directories, relative to the rc root, that earlier seeds installed and the
@@ -1032,7 +1034,7 @@ mod tests {
             let path = format!("/config/rc/{dir}/create/S00-stance.md");
             let stance = seed_body(&path).unwrap_or_else(|| panic!("missing {path}"));
             if dir == "astra" {
-                assert_eq!(stance.trim(), "/config/rc/senpai/create/S00-stance.md");
+                assert!(stance.starts_with("You are Astra"), "astra owns her stance: {stance}");
             }
             assert!(
                 !stance.trim().is_empty(),

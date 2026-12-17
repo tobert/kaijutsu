@@ -109,8 +109,10 @@ all three base URLs. Keep the ChatGPT plan login on its own backend.
 
 ### 3. Give Astra a character and a working team
 
-- [x] Reuse the shared [senpai stance and rc lifecycle](rc.md) in an Astra
-  rc directory. Keep exploration, proposed changes and authorized execution
+- [x] Reuse the shared [senpai environment and rc lifecycle](rc.md) in an
+  Astra rc directory, under Astra's own stance (`create/S00-stance.md`).
+  Personalize the stance locally by editing the installed file and adding
+  `S00-stance.md.keep` beside it. Keep exploration, proposed changes and authorized execution
   distinguishable. Include kaish, review, steering, progress and handoff
   conventions. Check gate inheritance, loadout and emitted tool schemas.
   Binding tests and a disposable bootstrap verified the shared senpai

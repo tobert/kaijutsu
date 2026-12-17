@@ -50,9 +50,11 @@ character.
 - `senpai/`, `kohai/`: the core characters — `senpai` coordinates and keeps
   state, `kohai` executes bounded work. Both split loop stance
   (`S00-stance.md`) from Kaijutsu mechanics (`S05-env.md`).
-- `astra/` shares the senpai stance, loadout, and lifecycle scripts. Its
-  additional instructions cover exploration, live receipts and handoffs.
-  See [Astra](astra.md) for the console setup and verification plan.
+- `astra/` shares the senpai environment, loadout, and lifecycle scripts
+  under its own stance. To personalize it, edit the installed
+  `astra/create/S00-stance.md` and put a `S00-stance.md.keep` beside it so
+  neither reseed mode replaces it. See [Astra](astra.md) for the console
+  setup and verification plan.
 - `banto/`, `companion/`, `storyteller/`, `musician/`, `toolie/`, `assistant/`,
   `chomosuke/`, `council/`, `guardian/`: other shipped model characters.
   `banto` supervises long-running work and review queues (`S00-stance.md` +

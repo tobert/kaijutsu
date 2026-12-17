@@ -617,7 +617,7 @@ async fn senpai_loadout_is_a_narrow_orchestration_loadout_body() {
 }
 
 #[test]
-fn astra_uses_the_senpai_loadout_and_adds_console_instructions() {
+fn astra_uses_the_senpai_loadout_with_her_own_stance() {
     run_on_rc_stack(|| {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let h = harness().await;
@@ -631,8 +631,11 @@ fn astra_uses_the_senpai_loadout_and_adds_console_instructions() {
             let instructions = blocks.iter()
                 .filter(|block| block.role == kaijutsu_types::Role::System && block.kind == kaijutsu_types::BlockKind::Text)
                 .map(|block| block.content.as_str()).collect::<Vec<_>>();
-            for phrase in ["You are the senpai", "You are Astra", "kj wait", "Work with other contexts as peers", "Steering comes from the person", "Before rotation"] {
+            for phrase in ["You are Astra", "plays by ear", "kj wait", "kj drift push .senpai"] {
                 assert_eq!(instructions.iter().filter(|s| s.contains(phrase)).count(), 1, "{phrase}: {instructions:?}");
+            }
+            for phrase in ["You are the senpai", "Steering comes from the person"] {
+                assert!(!instructions.iter().any(|s| s.contains(phrase)), "{phrase}: {instructions:?}");
             }
         });
     });
