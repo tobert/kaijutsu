@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.Kaijutsu" parent="android:Theme.Material.NoActionBar" />
+</resources>

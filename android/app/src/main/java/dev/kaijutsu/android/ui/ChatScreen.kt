@@ -1,0 +1,418 @@
+package dev.kaijutsu.android.ui
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import dev.kaijutsu.android.core.DraftPhaseUi
+import dev.kaijutsu.android.core.MobileBlock
+
+/**
+ * Primary "Within earshot" Chat & Speech screen.
+ *
+ * Designed to answer three questions with words and shape (not color alone),
+ * usable one-handed or lying flat on a piano:
+ * 1. Who can hear me? (destination context + device identity in the header)
+ * 2. Is the mic open? (explicit Listening / Finish control; defaults closed)
+ * 3. Did it land? (Listening -> Transcribing -> Draft -> Sending -> Sent / OutcomeUnknown)
+ */
+@Composable
+fun ChatScreen(
+    contextLabel: String,
+    connectionSummary: String,
+    deviceIdentity: String?,
+    turnInFlight: Boolean,
+    blocks: List<MobileBlock>,
+    draftText: String,
+    partialText: String,
+    draftPhase: DraftPhaseUi,
+    speakerEnabled: Boolean,
+    isSpeaking: Boolean,
+    onOpenContextSwitcher: () -> Unit,
+    onToggleBlockFold: (String) -> Unit,
+    onDraftTextChange: (String) -> Unit,
+    onStartListening: () -> Unit,
+    onFinishListening: () -> Unit,
+    onDiscardDraft: () -> Unit,
+    onSendDraft: () -> Unit,
+    onReconcilePending: (String) -> Unit,
+    onConfirmRotatedSuccessor: () -> Unit,
+    onToggleSpeaker: () -> Unit,
+    onStopSpeaking: () -> Unit,
+    onInterruptModelTurn: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier.fillMaxSize()) {
+        // Destination & identity header ("Who can hear me?")
+        Surface(tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = contextLabel,
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        AssistChip(
+                            onClick = onOpenContextSwitcher,
+                            label = { Text("Switch") },
+                        )
+                    }
+                    Text(
+                        text = buildString {
+                            append(connectionSummary)
+                            if (!deviceIdentity.isNullOrBlank()) {
+                                append(" · ")
+                                append(deviceIdentity)
+                            }
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                // Separate controls: Stop local playback vs Interrupt remote model turn
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (isSpeaking) {
+                        FilledTonalButton(
+                            onClick = onStopSpeaking,
+                            modifier = Modifier.semantics {
+                                contentDescription = "Stop speaking aloud"
+                            },
+                        ) {
+                            Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Quiet")
+                        }
+                    }
+                    if (turnInFlight) {
+                        OutlinedButton(
+                            onClick = onInterruptModelTurn,
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error,
+                            ),
+                        ) {
+                            Text("Interrupt turn")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Transcript — auto-scrolls only when a new block arrives, never on partial STT syllables.
+        val listState = rememberLazyListState()
+        val tailId = blocks.lastOrNull()?.id
+        LaunchedEffect(tailId) {
+            if (blocks.isNotEmpty()) {
+                listState.animateScrollToItem(blocks.lastIndex)
+            }
+        }
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (blocks.isEmpty()) {
+                item {
+                    Text(
+                        text = "No messages loaded yet. Connect to your server or switch contexts.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 24.dp),
+                    )
+                }
+            } else {
+                items(blocks, key = { it.id }) { block ->
+                    TranscriptBlockCard(
+                        block = block,
+                        onToggleFold = { onToggleBlockFold(block.id) },
+                    )
+                }
+            }
+        }
+
+        HorizontalDivider()
+
+        // Local-only draft + speech control deck (anchored at bottom for piano/one-hand reach)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            // Explicit delivery / rotation / reconciliation banner ("Did it land?")
+            when (draftPhase) {
+                is DraftPhaseUi.OutcomeUnknown -> {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "Outcome unknown: ${draftPhase.reason}",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Button(onClick = { onReconcilePending(draftPhase.pendingId) }) {
+                                Text("Check")
+                            }
+                        }
+                    }
+                }
+                is DraftPhaseUi.DestinationRotated -> {
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "Context rotated → ${draftPhase.successorLabel ?: "successor"}. Confirm destination before sending.",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Button(onClick = onConfirmRotatedSuccessor) {
+                                Text("Use new")
+                            }
+                        }
+                    }
+                }
+                else -> Unit
+            }
+
+            // Live status strip (words + state, never color alone)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = draftPhaseLabel(draftPhase),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = if (draftPhase is DraftPhaseUi.Listening) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+                AssistChip(
+                    onClick = onToggleSpeaker,
+                    leadingIcon = {
+                        Icon(
+                            imageVector = if (speakerEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    label = { Text(if (speakerEnabled) "Speaker: on" else "Speaker: off") },
+                )
+            }
+
+            // Provisional partial words render in place without scrolling transcript.
+            if (partialText.isNotBlank()) {
+                Text(
+                    text = partialText,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+
+            OutlinedTextField(
+                value = draftText,
+                onValueChange = onDraftTextChange,
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text("Dictate or type a local draft (silence never sends)…") },
+                minLines = 1,
+                maxLines = 5,
+            )
+
+            // Large, flat-on-piano reachable controls: Discard | Listen/Finish | Send
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedButton(
+                    onClick = onDiscardDraft,
+                    enabled = draftText.isNotBlank() || partialText.isNotBlank() || draftPhase is DraftPhaseUi.Listening,
+                ) {
+                    Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Discard")
+                }
+
+                val isListening = draftPhase is DraftPhaseUi.Listening
+                if (isListening) {
+                    Button(
+                        onClick = onFinishListening,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                        ),
+                    ) {
+                        Icon(Icons.Default.Stop, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Finish")
+                    }
+                } else {
+                    FilledTonalButton(
+                        onClick = onStartListening,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.Mic, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Listen")
+                    }
+                }
+
+                Button(
+                    onClick = onSendDraft,
+                    enabled = draftText.isNotBlank() &&
+                        draftPhase !is DraftPhaseUi.Sending &&
+                        draftPhase !is DraftPhaseUi.DestinationRotated &&
+                        draftPhase !is DraftPhaseUi.OutcomeUnknown,
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Send")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TranscriptBlockCard(
+    block: MobileBlock,
+    onToggleFold: () -> Unit,
+) {
+    if (block.collapsed && block.canFold) {
+        AssistChip(
+            onClick = onToggleFold,
+            label = {
+                Text(
+                    text = block.foldSummary ?: "${block.kind} (tap to expand)",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            },
+        )
+        return
+    }
+
+    val container = when (block.tone) {
+        "user" -> MaterialTheme.colorScheme.primaryContainer
+        "assistant" -> MaterialTheme.colorScheme.surfaceContainerLow
+        "tool_error", "error_severity", "error_fatal" -> MaterialTheme.colorScheme.errorContainer
+        "drift_push", "drift_pull", "drift_merge", "notification" -> MaterialTheme.colorScheme.secondaryContainer
+        else -> MaterialTheme.colorScheme.surfaceContainer
+    }
+
+    ElevatedCard(
+        colors = CardDefaults.elevatedCardColors(containerColor = container),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "${block.role} · ${block.kind}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (block.canFold) {
+                    IconButton(onClick = onToggleFold, modifier = Modifier.size(28.dp)) {
+                        Text("–", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = block.text,
+                style = MaterialTheme.typography.bodyLarge,
+                fontFamily = if (block.kind == "tool_call" || block.kind == "tool_result") {
+                    FontFamily.Monospace
+                } else {
+                    FontFamily.Default
+                },
+            )
+        }
+    }
+}
+
+private fun draftPhaseLabel(phase: DraftPhaseUi): String = when (phase) {
+    DraftPhaseUi.Idle -> "Mic closed"
+    is DraftPhaseUi.Listening -> "Listening · ${phase.elapsedSec}s (mic open)"
+    is DraftPhaseUi.Transcribing -> "Transcribing… (mic closed)"
+    DraftPhaseUi.Draft -> "Draft ready · tap Send when ready"
+    is DraftPhaseUi.Sending -> "Sending to kernel…"
+    is DraftPhaseUi.Sent -> "Sent ✓"
+    is DraftPhaseUi.OutcomeUnknown -> "Outcome unknown · check before retrying"
+    is DraftPhaseUi.DestinationRotated -> "Destination rotated · confirm before retrying"
+}

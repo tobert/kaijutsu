@@ -1,0 +1,458 @@
+//! Mobile presentation projections over `kaijutsu-present` and `kaijutsu-client`.
+//!
+//! Pure, serializable view models sent across the Rust → Kotlin seam:
+//! - [`MobileBlock`]: formatted block text, semantic tone, fold state, and
+//!   whether the block is a public assistant reply eligible for TTS.
+//! - [`FreshReplyTracker`]: enforces the invariant that Android TTS speaks ONLY
+//!   fresh settled public assistant responses (`BlockKind::Text`, `Role::Model`)
+//!   — never old history on attach/reconnect, tool chatter, thinking, or drifts.
+//! - [`MobileContextSummary`]: ranked context row with lineage, activity, fill %,
+//!   and ask flags for the Contexts tab and quick switcher.
+//! - [`MobileAskRow`]: open or historical ask with shared [`Offer`] flags.
+
+use std::collections::{HashMap, HashSet};
+
+use kaijutsu_client::{ContextInfo, ranked_seats};
+use kaijutsu_present::asks::Offer;
+use kaijutsu_present::context::{active, model_route};
+use kaijutsu_present::fold::{AutoFold, collapses_by_default, has_fold};
+use kaijutsu_present::format::{BlockTone, block_tone, fold_line, format_single_block};
+use kaijutsu_types::{
+    AskDetail, AskSummary, BlockId, BlockKind, BlockSnapshot, ContextId, PrincipalId, Role, Status,
+};
+use serde::{Deserialize, Serialize};
+
+/// Semantic color/style tone mapped from [`kaijutsu_present::format::BlockTone`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MobileBlockTone {
+    User,
+    Assistant,
+    Thinking,
+    ToolCall,
+    ToolResult,
+    ToolError,
+    ErrorWarning,
+    ErrorSeverity,
+    ErrorFatal,
+    DriftPush,
+    DriftPull,
+    DriftMerge,
+    Notification,
+    Resource,
+    Foreground,
+    Dim,
+}
+
+impl From<BlockTone> for MobileBlockTone {
+    fn from(tone: BlockTone) -> Self {
+        match tone {
+            BlockTone::User => Self::User,
+            BlockTone::Assistant => Self::Assistant,
+            BlockTone::Thinking => Self::Thinking,
+            BlockTone::ToolCall => Self::ToolCall,
+            BlockTone::ToolResult => Self::ToolResult,
+            BlockTone::ToolError => Self::ToolError,
+            BlockTone::ErrorWarning => Self::ErrorWarning,
+            BlockTone::ErrorSeverity => Self::ErrorSeverity,
+            BlockTone::ErrorFatal => Self::ErrorFatal,
+            BlockTone::DriftPush => Self::DriftPush,
+            BlockTone::DriftPull => Self::DriftPull,
+            BlockTone::DriftMerge => Self::DriftMerge,
+            BlockTone::Notification => Self::Notification,
+            BlockTone::Resource => Self::Resource,
+            BlockTone::Foreground => Self::Foreground,
+            BlockTone::Dim => Self::Dim,
+        }
+    }
+}
+
+/// One projected block for the Android transcript list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileBlock {
+    pub id: String,
+    pub role: String,
+    pub kind: String,
+    pub status: String,
+    pub tone: MobileBlockTone,
+    pub collapsed: bool,
+    pub can_fold: bool,
+    /// Compact one-line summary shown on a folded chip (e.g. `thinking · 12 lines · ...`).
+    pub fold_summary: Option<String>,
+    /// Full formatted text rendered when expanded (or in the detail sheet).
+    pub text: String,
+    /// True only for `Role::Model` + `BlockKind::Text` (public assistant prose).
+    pub is_public_assistant_reply: bool,
+    pub created_at_ms: u64,
+}
+
+/// Per-context fold state and transcript projection.
+#[derive(Default)]
+pub struct MobileTranscriptProjector {
+    collapsed: HashMap<BlockId, bool>,
+    folds: AutoFold,
+}
+
+impl MobileTranscriptProjector {
+    pub fn toggle_fold(&mut self, block_id: BlockId, blocks: &[BlockSnapshot]) -> bool {
+        let Some(block) = blocks.iter().find(|b| b.id == block_id) else {
+            return false;
+        };
+        let currently_collapsed = self.is_collapsed(block);
+        self.collapsed.insert(block_id, !currently_collapsed);
+        self.folds.decide(block_id);
+        true
+    }
+
+    pub fn project(&mut self, context_id: ContextId, blocks: &[BlockSnapshot]) -> Vec<MobileBlock> {
+        for block in blocks {
+            self.collapsed
+                .entry(block.id)
+                .or_insert_with(|| block.collapsed || collapses_by_default(block.kind));
+        }
+        for id in self.folds.sweep(blocks, None) {
+            self.collapsed.insert(id, true);
+        }
+        let live: HashSet<BlockId> = blocks.iter().map(|b| b.id).collect();
+        self.folds.retain(&live);
+
+        let by_id: HashMap<BlockId, &BlockSnapshot> = blocks.iter().map(|b| (b.id, b)).collect();
+        let resolve = |id: &BlockId| by_id.get(id).copied().cloned();
+
+        blocks
+            .iter()
+            .filter(|b| b.status != Status::Draft && !b.excluded)
+            .map(|block| {
+                let folded = self.is_collapsed(block);
+                let mut view_block = block.clone();
+                view_block.collapsed = folded;
+                let text = format_single_block(&view_block, Some(context_id), &resolve);
+                let fold_summary = if has_fold(block, folded) {
+                    fold_line(block).or_else(|| first_line_preview(&text))
+                } else {
+                    None
+                };
+                MobileBlock {
+                    id: block.id.to_key(),
+                    role: role_label(block.role).to_string(),
+                    kind: block.kind.as_str().to_string(),
+                    status: status_label(block.status).to_string(),
+                    tone: block_tone(block).into(),
+                    collapsed: folded,
+                    can_fold: has_fold(block, folded),
+                    fold_summary,
+                    text,
+                    is_public_assistant_reply: is_public_assistant_block(block),
+                    created_at_ms: block.created_at,
+                }
+            })
+            .collect()
+    }
+
+    fn is_collapsed(&self, block: &BlockSnapshot) -> bool {
+        self.collapsed
+            .get(&block.id)
+            .copied()
+            .unwrap_or_else(|| block.collapsed || collapses_by_default(block.kind))
+    }
+}
+
+/// Whether `block` is a public assistant reply eligible to be spoken aloud.
+pub fn is_public_assistant_block(block: &BlockSnapshot) -> bool {
+    block.role == Role::Model
+        && block.kind == BlockKind::Text
+        && !block.excluded
+        && !block.content.trim().is_empty()
+}
+
+/// Tracks which assistant blocks existed at attach/reconnect so Android TTS
+/// only ever speaks *fresh* settled public responses.
+#[derive(Debug, Default)]
+pub struct FreshReplyTracker {
+    seen_or_spoken: HashSet<BlockId>,
+    hydrated: bool,
+}
+
+impl FreshReplyTracker {
+    /// Whether this tracker has already recorded its attach/reconnect baseline.
+    pub fn is_hydrated(&self) -> bool {
+        self.hydrated
+    }
+
+    /// Seed the baseline on attach or reconnect: every existing block is marked
+    /// seen and will NEVER trigger automatic speech playback.
+    pub fn seed_baseline(&mut self, blocks: &[BlockSnapshot]) {
+        for block in blocks {
+            self.seen_or_spoken.insert(block.id);
+        }
+        self.hydrated = true;
+    }
+
+    /// Inspect current blocks and return any newly settled public assistant
+    /// replies (`Status::Done`) that arrived after baseline seeding.
+    pub fn drain_fresh_replies(&mut self, blocks: &[BlockSnapshot]) -> Vec<(String, String)> {
+        if !self.hydrated {
+            return Vec::new();
+        }
+        let mut fresh = Vec::new();
+        for block in blocks {
+            if !is_public_assistant_block(block) || block.status != Status::Done {
+                continue;
+            }
+            if self.seen_or_spoken.insert(block.id) {
+                fresh.push((block.id.to_key(), block.content.trim().to_string()));
+            }
+        }
+        fresh
+    }
+}
+
+/// Context summary row for the Contexts tab, quick switcher, and tree view.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MobileContextSummary {
+    pub context_id: String,
+    pub label: String,
+    pub performer: Option<String>,
+    pub model_route: Option<String>,
+    pub forked_from: Option<String>,
+    pub running: bool,
+    pub errored: bool,
+    pub archived: bool,
+    pub has_open_ask: bool,
+    pub is_root_console: bool,
+    pub performed_by_person: bool,
+    pub context_used_pct: Option<f32>,
+    pub last_activity_at_ms: u64,
+    pub tail_preview: Option<String>,
+    /// Rank position among live contexts (`None` when archived or unranked).
+    pub rank: Option<usize>,
+}
+
+/// Project `list_contexts` into mobile summaries ordered by `kaijutsu_client::rank`.
+pub fn project_contexts(
+    contexts: &[ContextInfo],
+    open_ask_contexts: &HashSet<ContextId>,
+) -> Vec<MobileContextSummary> {
+    let ranked = ranked_seats(contexts);
+    let rank_by_id: HashMap<ContextId, usize> = ranked
+        .iter()
+        .enumerate()
+        .map(|(idx, seat)| (seat.context_id, idx))
+        .collect();
+
+    let mut rows: Vec<MobileContextSummary> = contexts
+        .iter()
+        .map(|info| {
+            let label = if info.label.is_empty() {
+                info.id.short()
+            } else {
+                info.label.clone()
+            };
+            let route = model_route(&info.provider, &info.model, None);
+            MobileContextSummary {
+                context_id: info.id.to_string(),
+                label,
+                performer: info.performer.clone(),
+                model_route: route,
+                forked_from: info.forked_from.map(|id| id.to_string()),
+                running: active(info.live_status, &info.hud),
+                errored: info.live_status == Status::Error,
+                archived: info.archived,
+                has_open_ask: open_ask_contexts.contains(&info.id),
+                is_root_console: info.is_root_console,
+                performed_by_person: info.performed_by_person,
+                context_used_pct: info.context_used_pct,
+                last_activity_at_ms: info.last_activity_at.unwrap_or(info.created_at),
+                tail_preview: info.top_block_preview.clone(),
+                rank: rank_by_id.get(&info.id).copied(),
+            }
+        })
+        .collect();
+
+    rows.sort_by(|a, b| {
+        a.archived
+            .cmp(&b.archived)
+            .then_with(|| a.rank.unwrap_or(usize::MAX).cmp(&b.rank.unwrap_or(usize::MAX)))
+            .then_with(|| b.last_activity_at_ms.cmp(&a.last_activity_at_ms))
+    });
+    rows
+}
+
+/// Serializable mirror of [`kaijutsu_present::asks::Offer`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileAskOffer {
+    pub review: bool,
+    pub always: bool,
+    pub remember: bool,
+    pub escalate: bool,
+    pub take_over: bool,
+}
+
+impl From<Offer> for MobileAskOffer {
+    fn from(o: Offer) -> Self {
+        Self {
+            review: o.review,
+            always: o.always,
+            remember: o.remember,
+            escalate: o.escalate,
+            take_over: o.take_over,
+        }
+    }
+}
+
+/// One row for the Android Ledger tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileAskRow {
+    pub request_id: String,
+    pub status: String,
+    pub is_open: bool,
+    pub origin: String,
+    pub context_id: Option<String>,
+    pub context_label: Option<String>,
+    pub performer: Option<String>,
+    pub reviewer: Option<String>,
+    pub description: String,
+    pub statements: Vec<String>,
+    pub created_at_ms: i64,
+    pub decided_at_ms: Option<i64>,
+    pub offer: MobileAskOffer,
+}
+
+pub fn project_ask_summary(
+    summary: &AskSummary,
+    me: Option<PrincipalId>,
+    context_labels: &HashMap<ContextId, String>,
+) -> MobileAskRow {
+    MobileAskRow {
+        request_id: summary.request_id.clone(),
+        status: summary.status.as_str().to_string(),
+        is_open: summary.status.is_open(),
+        origin: summary.origin.as_str().to_string(),
+        context_id: summary.context_id.map(|id| id.to_string()),
+        context_label: summary
+            .context_id
+            .and_then(|id| context_labels.get(&id).cloned()),
+        performer: summary.performer.as_ref().map(|p| p.name.clone()),
+        reviewer: summary.reviewer.as_ref().map(|p| p.name.clone()),
+        description: summary.description.clone(),
+        statements: summary.statements.clone(),
+        created_at_ms: summary.created_at_ms,
+        decided_at_ms: summary.decided_at_ms,
+        offer: Offer::of(summary, me).into(),
+    }
+}
+
+/// Detailed ask payload for the in-app Ledger detail sheet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileAskDetail {
+    pub row: MobileAskRow,
+    pub tool: Option<String>,
+    pub exec_source: Option<String>,
+    pub cwd: Option<String>,
+    pub decision_option: Option<String>,
+    pub decision_reason: Option<String>,
+    pub decision_by: Option<String>,
+}
+
+pub fn project_ask_detail(
+    detail: &AskDetail,
+    me: Option<PrincipalId>,
+    context_labels: &HashMap<ContextId, String>,
+) -> MobileAskDetail {
+    MobileAskDetail {
+        row: project_ask_summary(&detail.summary, me, context_labels),
+        tool: detail.tool.clone(),
+        exec_source: detail.exec_source.clone(),
+        cwd: detail.cwd.clone(),
+        decision_option: detail.decision.as_ref().and_then(|d| d.option.clone()),
+        decision_reason: detail.decision.as_ref().and_then(|d| d.auto_reason.clone()),
+        decision_by: detail
+            .decision
+            .as_ref()
+            .and_then(|d| d.decided_by.as_ref().map(|p| p.name.clone())),
+    }
+}
+
+fn first_line_preview(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(80).collect())
+}
+
+fn role_label(role: Role) -> &'static str {
+    match role {
+        Role::User => "user",
+        Role::Model => "model",
+        Role::System => "system",
+        Role::Tool => "tool",
+        Role::Asset => "asset",
+    }
+}
+
+fn status_label(status: Status) -> &'static str {
+    match status {
+        Status::Pending => "pending",
+        Status::Running => "running",
+        Status::Done => "done",
+        Status::Error => "error",
+        Status::Draft => "draft",
+        Status::Waiting => "waiting",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_block(
+        ctx: ContextId,
+        seq: u64,
+        role: Role,
+        kind: BlockKind,
+        status: Status,
+        text: &str,
+    ) -> BlockSnapshot {
+        let mut b = BlockSnapshot::text(
+            BlockId::new(ctx, PrincipalId::new(), seq),
+            None,
+            role,
+            text,
+        );
+        b.kind = kind;
+        b.status = status;
+        b
+    }
+
+    #[test]
+    fn fresh_reply_tracker_never_speaks_history_thinking_or_tools() {
+        let ctx = ContextId::new();
+        let old_reply = mk_block(ctx, 1, Role::Model, BlockKind::Text, Status::Done, "Old history");
+        let thinking = mk_block(ctx, 2, Role::Model, BlockKind::Thinking, Status::Done, "hmm");
+        let tool = mk_block(ctx, 3, Role::Model, BlockKind::ToolCall, Status::Done, "cargo test");
+        let streaming = mk_block(ctx, 4, Role::Model, BlockKind::Text, Status::Running, "Half");
+
+        let mut tracker = FreshReplyTracker::default();
+        tracker.seed_baseline(&[old_reply.clone()]);
+
+        // History, thinking, tool calls, and still-streaming text produce nothing.
+        let out = tracker.drain_fresh_replies(&[
+            old_reply.clone(),
+            thinking.clone(),
+            tool.clone(),
+            streaming.clone(),
+        ]);
+        assert!(out.is_empty(), "expected no spoken replies yet, got {out:?}");
+
+        // Once the streaming reply settles to Done, it fires exactly once.
+        let mut settled = streaming;
+        settled.status = Status::Done;
+        settled.content = "Try it once without the bass.".into();
+        let out = tracker.drain_fresh_replies(&[old_reply.clone(), thinking, tool, settled.clone()]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].1, "Try it once without the bass.");
+
+        // Second poll does not repeat the spoken reply.
+        assert!(tracker.drain_fresh_replies(&[old_reply, settled]).is_empty());
+    }
+}

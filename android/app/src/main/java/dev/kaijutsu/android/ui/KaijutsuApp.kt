@@ -1,0 +1,284 @@
+package dev.kaijutsu.android.ui
+
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.FactCheck
+import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import dev.kaijutsu.android.core.DraftPhaseUi
+import dev.kaijutsu.android.core.MobileAskRow
+import dev.kaijutsu.android.core.MobileBlock
+import dev.kaijutsu.android.core.MobileContextSummary
+
+enum class RootTab { Chat, Contexts, Ledger }
+
+/**
+ * Adaptive Material 3 root shell:
+ * - Compact (Pixel 11 Pro): 3-tab bottom [NavigationBar].
+ * - Expanded (Pixel Tablet landscape / ambient display, >= 840dp): left [NavigationRail]
+ *   plus side-by-side Contexts + Chat panes when on the Chat view.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun KaijutsuApp(
+    selectedTab: RootTab,
+    onSelectTab: (RootTab) -> Unit,
+    contextLabel: String,
+    activeContextId: String?,
+    connectionSummary: String,
+    deviceIdentity: String?,
+    turnInFlight: Boolean,
+    blocks: List<MobileBlock>,
+    contexts: List<MobileContextSummary>,
+    asks: List<MobileAskRow>,
+    draftText: String,
+    partialText: String,
+    draftPhase: DraftPhaseUi,
+    speakerEnabled: Boolean,
+    isSpeaking: Boolean,
+    publicKeyOpenssh: String?,
+    fingerprint: String?,
+    unifiedPushEndpoint: String?,
+    initialHost: String,
+    initialPort: String,
+    initialUsername: String,
+    onToggleBlockFold: (String) -> Unit,
+    onDraftTextChange: (String) -> Unit,
+    onStartListening: () -> Unit,
+    onFinishListening: () -> Unit,
+    onDiscardDraft: () -> Unit,
+    onSendDraft: () -> Unit,
+    onReconcilePending: (String) -> Unit,
+    onConfirmRotatedSuccessor: () -> Unit,
+    onToggleSpeaker: () -> Unit,
+    onStopSpeaking: () -> Unit,
+    onInterruptModelTurn: () -> Unit,
+    onSelectContext: (MobileContextSummary) -> Unit,
+    onRefreshContexts: () -> Unit,
+    onAllowAskOnce: (String) -> Unit,
+    onDenyAsk: (String, String?) -> Unit,
+    onJumpToContext: (String) -> Unit,
+    onRefreshAsks: (Boolean) -> Unit,
+    onGenerateKey: () -> Unit,
+    onConnect: (String, Int, String) -> Unit,
+) {
+    var showPairingSheet by remember { mutableStateOf(false) }
+    val answerableCount = remember(asks) { asks.count { it.isOpen && it.offer.review } }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isExpandedTablet = maxWidth >= 840.dp
+        val useRail = maxWidth >= 600.dp
+
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = { Text("Kaijutsu") },
+                    actions = {
+                        IconButton(onClick = { showPairingSheet = true }) {
+                            Icon(Icons.Default.Settings, contentDescription = "Pairing and connection")
+                        }
+                    },
+                )
+            },
+            bottomBar = {
+                if (!useRail) {
+                    NavigationBar {
+                        NavigationBarItem(
+                            selected = selectedTab == RootTab.Chat,
+                            onClick = { onSelectTab(RootTab.Chat) },
+                            icon = { Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null) },
+                            label = { Text("Chat") },
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == RootTab.Contexts,
+                            onClick = { onSelectTab(RootTab.Contexts) },
+                            icon = { Icon(Icons.Default.AccountTree, contentDescription = null) },
+                            label = { Text("Contexts") },
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == RootTab.Ledger,
+                            onClick = { onSelectTab(RootTab.Ledger) },
+                            icon = { LedgerBadgeIcon(answerableCount) },
+                            label = { Text("Ledger") },
+                        )
+                    }
+                }
+            },
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                if (useRail) {
+                    NavigationRail {
+                        NavigationRailItem(
+                            selected = selectedTab == RootTab.Chat,
+                            onClick = { onSelectTab(RootTab.Chat) },
+                            icon = { Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null) },
+                            label = { Text("Chat") },
+                        )
+                        NavigationRailItem(
+                            selected = selectedTab == RootTab.Contexts,
+                            onClick = { onSelectTab(RootTab.Contexts) },
+                            icon = { Icon(Icons.Default.AccountTree, contentDescription = null) },
+                            label = { Text("Contexts") },
+                        )
+                        NavigationRailItem(
+                            selected = selectedTab == RootTab.Ledger,
+                            onClick = { onSelectTab(RootTab.Ledger) },
+                            icon = { LedgerBadgeIcon(answerableCount) },
+                            label = { Text("Ledger") },
+                        )
+                    }
+                    VerticalDivider()
+                }
+
+                when {
+                    isExpandedTablet && selectedTab == RootTab.Chat -> {
+                        ContextsScreen(
+                            contexts = contexts,
+                            activeContextId = activeContextId,
+                            onSelectContext = onSelectContext,
+                            onRefresh = onRefreshContexts,
+                            modifier = Modifier
+                                .width(320.dp)
+                                .fillMaxHeight(),
+                        )
+                        VerticalDivider()
+                        ChatScreen(
+                            contextLabel = contextLabel,
+                            connectionSummary = connectionSummary,
+                            deviceIdentity = deviceIdentity,
+                            turnInFlight = turnInFlight,
+                            blocks = blocks,
+                            draftText = draftText,
+                            partialText = partialText,
+                            draftPhase = draftPhase,
+                            speakerEnabled = speakerEnabled,
+                            isSpeaking = isSpeaking,
+                            onOpenContextSwitcher = { onSelectTab(RootTab.Contexts) },
+                            onToggleBlockFold = onToggleBlockFold,
+                            onDraftTextChange = onDraftTextChange,
+                            onStartListening = onStartListening,
+                            onFinishListening = onFinishListening,
+                            onDiscardDraft = onDiscardDraft,
+                            onSendDraft = onSendDraft,
+                            onReconcilePending = onReconcilePending,
+                            onConfirmRotatedSuccessor = onConfirmRotatedSuccessor,
+                            onToggleSpeaker = onToggleSpeaker,
+                            onStopSpeaking = onStopSpeaking,
+                            onInterruptModelTurn = onInterruptModelTurn,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        )
+                    }
+                    selectedTab == RootTab.Chat -> ChatScreen(
+                        contextLabel = contextLabel,
+                        connectionSummary = connectionSummary,
+                        deviceIdentity = deviceIdentity,
+                        turnInFlight = turnInFlight,
+                        blocks = blocks,
+                        draftText = draftText,
+                        partialText = partialText,
+                        draftPhase = draftPhase,
+                        speakerEnabled = speakerEnabled,
+                        isSpeaking = isSpeaking,
+                        onOpenContextSwitcher = { onSelectTab(RootTab.Contexts) },
+                        onToggleBlockFold = onToggleBlockFold,
+                        onDraftTextChange = onDraftTextChange,
+                        onStartListening = onStartListening,
+                        onFinishListening = onFinishListening,
+                        onDiscardDraft = onDiscardDraft,
+                        onSendDraft = onSendDraft,
+                        onReconcilePending = onReconcilePending,
+                        onConfirmRotatedSuccessor = onConfirmRotatedSuccessor,
+                        onToggleSpeaker = onToggleSpeaker,
+                        onStopSpeaking = onStopSpeaking,
+                        onInterruptModelTurn = onInterruptModelTurn,
+                        modifier = Modifier.weight(1f),
+                    )
+                    selectedTab == RootTab.Contexts -> ContextsScreen(
+                        contexts = contexts,
+                        activeContextId = activeContextId,
+                        onSelectContext = onSelectContext,
+                        onRefresh = onRefreshContexts,
+                        modifier = Modifier.weight(1f),
+                    )
+                    selectedTab == RootTab.Ledger -> LedgerScreen(
+                        asks = asks,
+                        onAllowOnce = onAllowAskOnce,
+                        onDeny = onDenyAsk,
+                        onJumpToContext = onJumpToContext,
+                        onRefresh = onRefreshAsks,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+        }
+    }
+
+    if (showPairingSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showPairingSheet = false },
+            sheetState = sheetState,
+        ) {
+            PairingSheet(
+                initialHost = initialHost,
+                initialPort = initialPort,
+                initialUsername = initialUsername,
+                publicKeyOpenssh = publicKeyOpenssh,
+                fingerprint = fingerprint,
+                unifiedPushEndpoint = unifiedPushEndpoint,
+                onGenerateKey = onGenerateKey,
+                onConnect = { host, port, user ->
+                    onConnect(host, port, user)
+                    showPairingSheet = false
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun LedgerBadgeIcon(answerableCount: Int) {
+    BadgedBox(
+        badge = {
+            if (answerableCount > 0) {
+                Badge { Text(answerableCount.toString()) }
+            }
+        },
+    ) {
+        Icon(Icons.AutoMirrored.Filled.FactCheck, contentDescription = null)
+    }
+}

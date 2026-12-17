@@ -1,0 +1,853 @@
+package dev.kaijutsu.android
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.ProcessLifecycleOwner
+import androidx.lifecycle.lifecycleScope
+import dev.kaijutsu.android.core.DraftPhaseUi
+import dev.kaijutsu.android.core.KeypairMaterial
+import dev.kaijutsu.android.core.KeystoreVault
+import dev.kaijutsu.android.core.MobileAskRow
+import dev.kaijutsu.android.core.MobileBlock
+import dev.kaijutsu.android.core.MobileConnectConfig
+import dev.kaijutsu.android.core.MobileContextSummary
+import dev.kaijutsu.android.core.MobileTranscriptSnapshot
+import dev.kaijutsu.android.core.NativeBridge
+import dev.kaijutsu.android.notify.KaijutsuPushReceiver
+import dev.kaijutsu.android.speech.MlKitGenAiSpeechEngine
+import dev.kaijutsu.android.speech.OnDeviceSpeechEngine
+import dev.kaijutsu.android.speech.SpeechEvent
+import dev.kaijutsu.android.speech.SpeechPlayer
+import dev.kaijutsu.android.ui.KaijutsuApp
+import dev.kaijutsu.android.ui.KaijutsuTheme
+import dev.kaijutsu.android.ui.RootTab
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.unifiedpush.android.connector.UnifiedPush
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Main Activity hosting Kaijutsu Android's Compose UI, lifecycle suspend/resume,
+ * network-handoff `reconnectNow`, on-device speech capture, and opt-in TTS.
+ */
+class MainActivity : ComponentActivity() {
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    private lateinit var vault: KeystoreVault
+    private lateinit var speechPlayer: SpeechPlayer
+    private var speechEngine: OnDeviceSpeechEngine? = null
+    private var listenJob: Job? = null
+    private var pollJob: Job? = null
+
+    private val sessionHandle = AtomicLong(0L)
+    private val sessionMutex = Mutex()
+    private val isForegrounded = AtomicBoolean(true)
+
+    private var editRevision: Long = 0L
+    private var activeCaptureId: Long = 0L
+    private var activeCaptureEditRevision: Long = -1L
+
+    /** Per-context unsent drafts so context switches and deep links never silently retarget a draft. */
+    private val draftsByContext = mutableMapOf<String, String>()
+    private var pendingDeepLinkContextId: String? = null
+
+    private var selectedTab by mutableStateOf(RootTab.Chat)
+    private var activeContextId by mutableStateOf<String?>(null)
+    private var activeContextLabel by mutableStateOf("Astra")
+    private var connectionSummary by mutableStateOf("Offline")
+    private var blocks by mutableStateOf<List<MobileBlock>>(emptyList())
+    private var contexts by mutableStateOf<List<MobileContextSummary>>(emptyList())
+    private var asks by mutableStateOf<List<MobileAskRow>>(emptyList())
+    private var draftText by mutableStateOf("")
+    private var partialText by mutableStateOf("")
+    private var draftPhase by mutableStateOf<DraftPhaseUi>(DraftPhaseUi.Idle)
+    private var speakerEnabled by mutableStateOf(false)
+    private var publicKeyOpenssh by mutableStateOf<String?>(null)
+    private var fingerprint by mutableStateOf<String?>(null)
+    private var nextCaptureId by mutableLongStateOf(1L)
+
+    private val requestMicPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) startListeningInternal()
+        }
+
+    private val requestNotificationPermission =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* no-op */ }
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            if (!isForegrounded.get() || !NativeBridge.isLoaded) return
+            lifecycleScope.launch(Dispatchers.IO) {
+                sessionMutex.withLock {
+                    if (!isForegrounded.get()) return@withLock
+                    val handle = sessionHandle.get()
+                    if (handle != 0L) {
+                        NativeBridge.reconnectNow(handle)
+                    }
+                }
+            }
+        }
+    }
+
+    private val appLifecycleObserver = object : DefaultLifecycleObserver {
+        override fun onStop(owner: LifecycleOwner) {
+            isForegrounded.set(false)
+            // Invariant: mic always closes on backgrounding, preserving any partial draft visibly.
+            closeMicPreservingDraft()
+            speechPlayer.stopImmediately()
+            if (NativeBridge.isLoaded) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    sessionMutex.withLock {
+                        val handle = sessionHandle.get()
+                        if (handle != 0L) {
+                            NativeBridge.suspend(handle)
+                        }
+                    }
+                }
+            }
+        }
+
+        override fun onStart(owner: LifecycleOwner) {
+            isForegrounded.set(true)
+            // Invariant: mic NEVER opens on resume.
+            if (NativeBridge.isLoaded) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    sessionMutex.withLock {
+                        val handle = sessionHandle.get()
+                        if (handle != 0L) {
+                            NativeBridge.resume(handle)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        vault = KeystoreVault(this)
+        publicKeyOpenssh = vault.publicKeyOpenssh()
+        fingerprint = vault.fingerprint()
+
+        speechPlayer = SpeechPlayer(this).apply { init() }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            speechEngine = MlKitGenAiSpeechEngine(this)
+        }
+
+        ProcessLifecycleOwner.get().lifecycle.addObserver(appLifecycleObserver)
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+        runCatching { cm.registerDefaultNetworkCallback(networkCallback) }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            requestNotificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        // Register with UnifiedPush (ntfy distributor) if installed.
+        runCatching {
+            UnifiedPush.tryUseCurrentOrDefaultDistributor(this) { ok ->
+                if (ok) {
+                    UnifiedPush.register(this)
+                }
+            }
+        }
+
+        handleIncomingIntent(intent)
+
+        val prefs = getSharedPreferences("kaijutsu_conn", MODE_PRIVATE)
+        val pushPrefs = getSharedPreferences(KaijutsuPushReceiver.PREFS_NAME, MODE_PRIVATE)
+
+        // Auto-connect if device key and server host are already saved.
+        val savedHost = prefs.getString("host", "") ?: ""
+        val savedPort = prefs.getInt("port", 2222)
+        val savedUser = prefs.getString("username", "console") ?: "console"
+        if (savedHost.isNotBlank() && vault.hasKeypair()) {
+            connectToServer(savedHost, savedPort, savedUser)
+        }
+
+        setContent {
+            val isSpeaking by speechPlayer.isSpeaking.collectAsState()
+
+            KaijutsuTheme {
+                KaijutsuApp(
+                    selectedTab = selectedTab,
+                    onSelectTab = { selectedTab = it },
+                    contextLabel = activeContextLabel,
+                    activeContextId = activeContextId,
+                    connectionSummary = connectionSummary,
+                    deviceIdentity = fingerprint?.take(18),
+                    turnInFlight = contexts.firstOrNull { it.contextId == activeContextId }?.running == true,
+                    blocks = blocks,
+                    contexts = contexts,
+                    asks = asks,
+                    draftText = draftText,
+                    partialText = partialText,
+                    draftPhase = draftPhase,
+                    speakerEnabled = speakerEnabled,
+                    isSpeaking = isSpeaking,
+                    publicKeyOpenssh = publicKeyOpenssh,
+                    fingerprint = fingerprint,
+                    unifiedPushEndpoint = pushPrefs.getString(KaijutsuPushReceiver.KEY_ENDPOINT, null),
+                    initialHost = prefs.getString("host", "") ?: "",
+                    initialPort = (prefs.getInt("port", 2222)).toString(),
+                    initialUsername = prefs.getString("username", "console") ?: "console",
+                    onToggleBlockFold = ::toggleBlockFold,
+                    onDraftTextChange = { updated ->
+                        // Close active mic cleanly on manual edit so mic indicator never lies
+                        // and late recognizer callbacks cannot overwrite the edit.
+                        if (listenJob != null) {
+                            listenJob?.cancel()
+                            listenJob = null
+                        }
+                        editRevision += 1
+                        draftText = updated
+                        partialText = ""
+                        activeContextId?.let { saveContextDraft(it, updated) }
+                        if (draftPhase !is DraftPhaseUi.Sending &&
+                            draftPhase !is DraftPhaseUi.OutcomeUnknown &&
+                            draftPhase !is DraftPhaseUi.DestinationRotated
+                        ) {
+                            draftPhase = if (updated.isBlank()) DraftPhaseUi.Idle else DraftPhaseUi.Draft
+                        }
+                    },
+                    onStartListening = ::onRequestStartListening,
+                    onFinishListening = ::closeMicPreservingDraft,
+                    onDiscardDraft = {
+                        listenJob?.cancel()
+                        listenJob = null
+                        editRevision += 1
+                        draftText = ""
+                        partialText = ""
+                        activeContextId?.let { draftsByContext.remove(it) }
+                        draftPhase = DraftPhaseUi.Idle
+                    },
+                    onSendDraft = ::sendCurrentDraft,
+                    onReconcilePending = ::reconcilePending,
+                    onConfirmRotatedSuccessor = {
+                        val rotated = draftPhase as? DraftPhaseUi.DestinationRotated ?: return@KaijutsuApp
+                        val oldCtx = activeContextId
+                        val newCtx = rotated.successorId
+                        if (newCtx != null) {
+                            oldCtx?.let { draftsByContext.remove(it) }
+                            activeContextId = newCtx
+                            saveContextDraft(newCtx, draftText)
+                        }
+                        rotated.successorLabel?.let { activeContextLabel = it }
+                        draftPhase = if (draftText.isBlank()) DraftPhaseUi.Idle else DraftPhaseUi.Draft
+                        newCtx?.let { refreshTranscript(it, resetBaseline = true) }
+                    },
+                    onToggleSpeaker = {
+                        speakerEnabled = !speakerEnabled
+                        if (!speakerEnabled) speechPlayer.stopImmediately()
+                    },
+                    onStopSpeaking = { speechPlayer.stopImmediately() },
+                    onInterruptModelTurn = {
+                        val ctx = activeContextId ?: return@KaijutsuApp
+                        val handle = sessionHandle.get()
+                        if (handle != 0L && NativeBridge.isLoaded) {
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                NativeBridge.interruptTurn(handle, ctx, false)
+                            }
+                        }
+                    },
+                    onSelectContext = { ctx ->
+                        switchActiveContext(ctx.contextId, ctx.label)
+                        selectedTab = RootTab.Chat
+                    },
+                    onRefreshContexts = ::refreshContexts,
+                    onAllowAskOnce = { reqId -> decideAsk(reqId, "\"allow_once\"", "") },
+                    onDenyAsk = { reqId, reason -> decideAsk(reqId, "\"deny\"", reason ?: "") },
+                    onJumpToContext = { ctxId ->
+                        val label = contexts.firstOrNull { it.contextId == ctxId }?.label ?: ctxId.take(8)
+                        switchActiveContext(ctxId, label)
+                        selectedTab = RootTab.Chat
+                    },
+                    onRefreshAsks = { includeHistory -> refreshAsks(includeHistory) },
+                    onGenerateKey = ::generateDeviceKey,
+                    onConnect = { host, port, user ->
+                        prefs.edit()
+                            .putString("host", host)
+                            .putInt("port", port)
+                            .putString("username", user)
+                            .apply()
+                        connectToServer(host, port, user)
+                    },
+                )
+            }
+        }
+    }
+
+    override fun onPause() {
+        // Close mic immediately on activity pause (no 700ms ProcessLifecycleOwner lag).
+        closeMicPreservingDraft()
+        speechPlayer.stopImmediately()
+        super.onPause()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    override fun onDestroy() {
+        isForegrounded.set(false)
+        pollJob?.cancel()
+        listenJob?.cancel()
+        speechEngine?.close()
+        speechPlayer.shutdown()
+        ProcessLifecycleOwner.get().lifecycle.removeObserver(appLifecycleObserver)
+        val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+        runCatching { cm.unregisterNetworkCallback(networkCallback) }
+        val handle = sessionHandle.getAndSet(0L)
+        if (handle != 0L && NativeBridge.isLoaded) {
+            // Drop Tokio runtime off the main thread to avoid ANR.
+            Thread({ NativeBridge.disconnect(handle) }, "kaijutsu-disconnect").start()
+        }
+        super.onDestroy()
+    }
+
+    private fun saveContextDraft(contextId: String, text: String) {
+        if (text.isBlank()) {
+            draftsByContext.remove(contextId)
+        } else {
+            draftsByContext[contextId] = text
+        }
+    }
+
+    private fun switchActiveContext(newContextId: String, newLabel: String) {
+        if (activeContextId == newContextId) {
+            activeContextLabel = newLabel
+            refreshTranscript(newContextId, resetBaseline = true)
+            return
+        }
+        // Close mic and stash any unsent draft under the previous context so
+        // switching contexts never silently retargets a draft.
+        closeMicPreservingDraft()
+        activeContextId?.let { prev -> saveContextDraft(prev, draftText) }
+
+        activeContextId = newContextId
+        activeContextLabel = newLabel
+        blocks = emptyList()
+
+        val restored = draftsByContext[newContextId].orEmpty()
+        editRevision += 1
+        draftText = restored
+        partialText = ""
+        draftPhase = if (restored.isBlank()) DraftPhaseUi.Idle else DraftPhaseUi.Draft
+
+        refreshTranscript(newContextId, resetBaseline = true)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_VIEW -> {
+                val uri = intent.data ?: return
+                if (uri.scheme == "kaijutsu") {
+                    when (uri.host) {
+                        "ask" -> selectedTab = RootTab.Ledger
+                        "context" -> {
+                            val requested = uri.pathSegments.firstOrNull()?.trim()
+                            if (!requested.isNullOrEmpty()) {
+                                val known = contexts.firstOrNull { it.contextId == requested }
+                                if (known != null) {
+                                    switchActiveContext(known.contextId, known.label)
+                                } else {
+                                    // Defer until contexts load so bogus deep links cannot hijack activeContextId.
+                                    pendingDeepLinkContextId = requested
+                                }
+                                selectedTab = RootTab.Chat
+                            }
+                        }
+                    }
+                }
+            }
+            Intent.ACTION_SEND -> {
+                if (intent.type == "text/plain") {
+                    val shared = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
+                    if (!shared.isNullOrBlank()) {
+                        closeMicPreservingDraft()
+                        editRevision += 1
+                        draftText = if (draftText.isBlank()) shared else "$draftText\n$shared"
+                        activeContextId?.let { saveContextDraft(it, draftText) }
+                        if (draftPhase !is DraftPhaseUi.Sending &&
+                            draftPhase !is DraftPhaseUi.OutcomeUnknown &&
+                            draftPhase !is DraftPhaseUi.DestinationRotated
+                        ) {
+                            draftPhase = DraftPhaseUi.Draft
+                        }
+                        selectedTab = RootTab.Chat
+                    }
+                }
+            }
+        }
+    }
+
+    private fun onRequestStartListening() {
+        if (draftPhase is DraftPhaseUi.Sending ||
+            draftPhase is DraftPhaseUi.OutcomeUnknown ||
+            draftPhase is DraftPhaseUi.DestinationRotated
+        ) {
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            startListeningInternal()
+        } else {
+            requestMicPermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    private fun startListeningInternal() {
+        val engine = speechEngine ?: return
+        if (draftPhase is DraftPhaseUi.Sending ||
+            draftPhase is DraftPhaseUi.OutcomeUnknown ||
+            draftPhase is DraftPhaseUi.DestinationRotated
+        ) {
+            return
+        }
+        // Invariant: stop speaker playback BEFORE opening the mic.
+        speechPlayer.stopImmediately()
+        val previousJob = listenJob
+
+        val capId = nextCaptureId
+        nextCaptureId += 1
+        activeCaptureId = capId
+        activeCaptureEditRevision = editRevision
+        partialText = ""
+        draftPhase = DraftPhaseUi.Listening(captureId = capId)
+
+        listenJob = lifecycleScope.launch {
+            // Ensure prior recognizer flow fully closed its AudioSource before reopening.
+            previousJob?.cancelAndJoin()
+            try {
+                engine.listen().collect { event ->
+                    if (activeCaptureId != capId) return@collect
+                    when (event) {
+                        is SpeechEvent.Partial -> {
+                            if (activeCaptureEditRevision == editRevision) {
+                                partialText = event.text.trim()
+                            }
+                        }
+                        is SpeechEvent.FinalSegment -> {
+                            // Invariant: late finals cannot overwrite manual edits; silence NEVER sends.
+                            if (activeCaptureEditRevision == editRevision) {
+                                val trimmed = event.text.trim()
+                                if (trimmed.isNotEmpty()) {
+                                    draftText = if (draftText.isBlank()) trimmed else "$draftText $trimmed"
+                                    activeContextId?.let { saveContextDraft(it, draftText) }
+                                }
+                                partialText = ""
+                            }
+                        }
+                        is SpeechEvent.Error -> {
+                            closeMicPreservingDraft()
+                        }
+                        SpeechEvent.Completed -> {
+                            closeMicPreservingDraft()
+                        }
+                        is SpeechEvent.AudioLevel -> Unit
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                closeMicPreservingDraft()
+            }
+        }
+    }
+
+    private fun closeMicPreservingDraft() {
+        listenJob?.cancel()
+        listenJob = null
+        if (partialText.isNotBlank() && activeCaptureEditRevision == editRevision) {
+            draftText = if (draftText.isBlank()) partialText else "$draftText $partialText"
+            activeContextId?.let { saveContextDraft(it, draftText) }
+        }
+        partialText = ""
+        if (draftPhase is DraftPhaseUi.Listening || draftPhase is DraftPhaseUi.Transcribing) {
+            draftPhase = if (draftText.isBlank()) DraftPhaseUi.Idle else DraftPhaseUi.Draft
+        }
+    }
+
+    private fun generateDeviceKey() {
+        if (!NativeBridge.isLoaded) return
+        lifecycleScope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                NativeBridge.generateKeypair("pixel11-kaijutsu")
+            }
+            val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return@launch
+            if (root["ok"]?.jsonPrimitive?.content == "true") {
+                val kp = json.decodeFromString<KeypairMaterial>(root["data"].toString())
+                runCatching { vault.storeKeypair(kp) }.onSuccess {
+                    publicKeyOpenssh = kp.publicKeyOpenssh
+                    fingerprint = kp.fingerprint
+                }.onFailure { e ->
+                    connectionSummary = "Keystore error: ${e.message}"
+                }
+            }
+        }
+    }
+
+    private fun connectToServer(host: String, port: Int, username: String) {
+        if (!NativeBridge.isLoaded) {
+            connectionSummary = "Native library not built yet (run android/scripts/build-rust-arm64.sh)"
+            return
+        }
+        val pem = runCatching { vault.loadPrivateKeyOpenssh() }.getOrElse { e ->
+            connectionSummary = "Keystore unlock failed (${e.message}); regenerate device key"
+            return
+        } ?: return
+
+        lifecycleScope.launch {
+            sessionMutex.withLock {
+                // Stop previous poll loop before replacing session handle.
+                pollJob?.cancelAndJoin()
+                pollJob = null
+
+                val cfg = MobileConnectConfig(
+                    host = host,
+                    port = port,
+                    username = username,
+                    privateKeyOpenssh = pem,
+                    knownHostsPath = vault.knownHostsPath,
+                )
+                val prevHandle = sessionHandle.getAndSet(0L)
+                val raw = withContext(Dispatchers.IO) {
+                    if (prevHandle != 0L) NativeBridge.disconnect(prevHandle)
+                    NativeBridge.connect(json.encodeToString(cfg))
+                }
+                val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+                if (root?.get("ok")?.jsonPrimitive?.content == "true") {
+                    val newHandle = root["data"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0L
+                    sessionHandle.set(newHandle)
+                    connectionSummary = "Connecting to $host:$port…"
+                    startLivePollLoop(host, port)
+                } else {
+                    connectionSummary = "Connect failed: ${root?.get("error")?.jsonPrimitive?.content ?: "invalid native reply"}"
+                }
+            }
+        }
+    }
+
+    private fun startLivePollLoop(host: String, port: Int) {
+        pollJob?.cancel()
+        pollJob = lifecycleScope.launch {
+            var hydratedOnce = false
+            while (isActive) {
+                val handle = sessionHandle.get()
+                if (handle == 0L) break
+
+                val stateRaw = withContext(Dispatchers.IO) {
+                    NativeBridge.connectionState(handle)
+                }
+                val root = runCatching { json.parseToJsonElement(stateRaw).jsonObject }.getOrNull()
+                if (root?.get("ok")?.jsonPrimitive?.content == "true") {
+                    val data = root["data"]?.jsonObject
+                    when (val state = data?.get("state")?.jsonPrimitive?.content) {
+                        "connected" -> {
+                            val who = data["principal_name"]?.jsonPrimitive?.content
+                            connectionSummary = if (!who.isNullOrBlank()) {
+                                "Connected ($who)"
+                            } else {
+                                "Connected to $host:$port"
+                            }
+                            if (!hydratedOnce) {
+                                // Wait up to 1000ms for whoami so principal_name is populated.
+                                withContext(Dispatchers.IO) {
+                                    NativeBridge.waitConnected(handle, 1000L)
+                                }
+                                refreshContextsAndAutoSelectSuspend(handle)
+                                refreshAsksSuspend(handle, false)
+                                hydratedOnce = true
+                            } else {
+                                activeContextId?.let { refreshTranscriptSuspend(handle, it, resetBaseline = false) }
+                                refreshAsksSuspend(handle, false)
+                            }
+                        }
+                        "connecting" -> {
+                            val attempt = data["attempt"]?.jsonPrimitive?.content ?: "1"
+                            connectionSummary = "Connecting to $host:$port (attempt $attempt)…"
+                        }
+                        "cooldown" -> {
+                            val err = data["last_error"]?.jsonPrimitive?.content ?: "retrying"
+                            connectionSummary = "Retrying ($err)"
+                            hydratedOnce = false
+                        }
+                        "suspended" -> {
+                            connectionSummary = "Suspended"
+                            hydratedOnce = false
+                        }
+                        "terminal" -> {
+                            val reason = data["reason"]?.jsonPrimitive?.content ?: "failed"
+                            connectionSummary = "Disconnected: $reason"
+                            break
+                        }
+                        else -> {
+                            if (state != null) connectionSummary = state
+                        }
+                    }
+                }
+                delay(1500L)
+            }
+        }
+    }
+
+    private suspend fun refreshContextsAndAutoSelectSuspend(handle: Long) {
+        val raw = withContext(Dispatchers.IO) { NativeBridge.listContexts(handle) }
+        val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
+        if (root["ok"]?.jsonPrimitive?.content == "true") {
+            val list = runCatching {
+                json.decodeFromString<List<MobileContextSummary>>(root["data"].toString())
+            }.getOrNull() ?: return
+            contexts = list
+
+            val deepLinkTarget = pendingDeepLinkContextId?.let { req ->
+                list.firstOrNull { it.contextId == req }
+            }
+            if (deepLinkTarget != null) {
+                pendingDeepLinkContextId = null
+                switchActiveContext(deepLinkTarget.contextId, deepLinkTarget.label)
+                return
+            }
+            pendingDeepLinkContextId = null
+
+            if (activeContextId == null) {
+                val preferred = list.firstOrNull { !it.archived && it.label.equals("astra", ignoreCase = true) }
+                    ?: list.firstOrNull { !it.archived }
+                if (preferred != null) {
+                    activeContextId = preferred.contextId
+                    activeContextLabel = preferred.label
+                    refreshTranscriptSuspend(handle, preferred.contextId, resetBaseline = true)
+                }
+            } else {
+                activeContextId?.let { refreshTranscriptSuspend(handle, it, resetBaseline = true) }
+            }
+        }
+    }
+
+    private suspend fun refreshTranscriptSuspend(handle: Long, contextId: String, resetBaseline: Boolean) {
+        val raw = withContext(Dispatchers.IO) {
+            NativeBridge.refreshTranscript(handle, contextId, resetBaseline)
+        }
+        val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
+        if (root["ok"]?.jsonPrimitive?.content == "true") {
+            val snap = runCatching {
+                json.decodeFromString<MobileTranscriptSnapshot>(root["data"].toString())
+            }.getOrNull() ?: return
+            if (activeContextId == snap.contextId) {
+                blocks = snap.blocks
+                // Invariant: never start TTS while mic is open or app is backgrounded.
+                if (speakerEnabled && !resetBaseline && listenJob == null && isForegrounded.get()) {
+                    snap.freshPublicReplies.forEach { reply ->
+                        speechPlayer.speak(reply.blockId, reply.text)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun refreshTranscript(contextId: String, resetBaseline: Boolean) {
+        val handle = sessionHandle.get()
+        if (handle == 0L || !NativeBridge.isLoaded) return
+        lifecycleScope.launch {
+            refreshTranscriptSuspend(handle, contextId, resetBaseline)
+        }
+    }
+
+    private fun toggleBlockFold(blockKey: String) {
+        val ctx = activeContextId ?: return
+        val handle = sessionHandle.get()
+        if (handle == 0L || !NativeBridge.isLoaded) return
+        lifecycleScope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                NativeBridge.toggleBlockFold(handle, ctx, blockKey)
+            }
+            val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return@launch
+            if (root["ok"]?.jsonPrimitive?.content == "true" && activeContextId == ctx) {
+                runCatching { json.decodeFromString<List<MobileBlock>>(root["data"].toString()) }
+                    .onSuccess { blocks = it }
+            }
+        }
+    }
+
+    private fun reconcilePending(pendingId: String) {
+        val handle = sessionHandle.get()
+        if (handle == 0L || !NativeBridge.isLoaded) return
+        lifecycleScope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                NativeBridge.reconcilePending(handle, pendingId)
+            }
+            val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return@launch
+            if (root["ok"]?.jsonPrimitive?.content == "true") {
+                val data = root["data"]?.jsonObject ?: return@launch
+                when (data["outcome"]?.jsonPrimitive?.content) {
+                    "confirmed_sent" -> {
+                        draftText = ""
+                        partialText = ""
+                        activeContextId?.let { draftsByContext.remove(it) }
+                        draftPhase = DraftPhaseUi.Sent(data["block_id"]?.jsonPrimitive?.content ?: "")
+                        activeContextId?.let { refreshTranscript(it, resetBaseline = false) }
+                    }
+                    "not_found" -> {
+                        draftPhase = DraftPhaseUi.Draft
+                    }
+                    "destination_rotated" -> {
+                        draftPhase = DraftPhaseUi.DestinationRotated(
+                            oldContextId = data["old_context_id"]?.jsonPrimitive?.content ?: (activeContextId ?: ""),
+                            successorId = data["successor_id"]?.jsonPrimitive?.content,
+                            successorLabel = data["successor_label"]?.jsonPrimitive?.content,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun refreshContexts() {
+        val handle = sessionHandle.get()
+        if (handle == 0L || !NativeBridge.isLoaded) return
+        lifecycleScope.launch {
+            val raw = withContext(Dispatchers.IO) { NativeBridge.listContexts(handle) }
+            val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return@launch
+            if (root["ok"]?.jsonPrimitive?.content == "true") {
+                runCatching { json.decodeFromString<List<MobileContextSummary>>(root["data"].toString()) }
+                    .onSuccess { contexts = it }
+            }
+        }
+    }
+
+    private suspend fun refreshAsksSuspend(handle: Long, includeHistory: Boolean) {
+        val raw = withContext(Dispatchers.IO) {
+            NativeBridge.listAsks(handle, includeHistory)
+        }
+        val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
+        if (root["ok"]?.jsonPrimitive?.content == "true") {
+            runCatching { json.decodeFromString<List<MobileAskRow>>(root["data"].toString()) }
+                .onSuccess { asks = it }
+        }
+    }
+
+    private fun refreshAsks(includeHistory: Boolean) {
+        val handle = sessionHandle.get()
+        if (handle == 0L || !NativeBridge.isLoaded) return
+        lifecycleScope.launch {
+            refreshAsksSuspend(handle, includeHistory)
+        }
+    }
+
+    private fun sendCurrentDraft() {
+        // Guard against double-send, active mic, un-reconciled OutcomeUnknown, or unconfirmed rotation.
+        if (draftPhase !is DraftPhaseUi.Draft) return
+        val ctx = activeContextId ?: return
+        val text = draftText.trim()
+        val handle = sessionHandle.get()
+        if (text.isEmpty() || handle == 0L || !NativeBridge.isLoaded) return
+        draftPhase = DraftPhaseUi.Sending(pendingId = "inflight")
+        lifecycleScope.launch {
+            try {
+                val raw = withContext(Dispatchers.IO) {
+                    NativeBridge.sendMessage(handle, ctx, text)
+                }
+                val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+                if (root?.get("ok")?.jsonPrimitive?.content == "true") {
+                    val data = root["data"]?.jsonObject
+                    when (data?.get("outcome")?.jsonPrimitive?.content) {
+                        "sent" -> {
+                            // Only clear draft if the user has not typed new text while send was in flight.
+                            if (activeContextId == ctx && draftText.trim() == text) {
+                                draftText = ""
+                                partialText = ""
+                                draftsByContext.remove(ctx)
+                                draftPhase = DraftPhaseUi.Sent(data["block_id"]?.jsonPrimitive?.content ?: "")
+                            } else {
+                                draftsByContext.remove(ctx)
+                                draftPhase = if (draftText.isBlank()) DraftPhaseUi.Idle else DraftPhaseUi.Draft
+                            }
+                            refreshTranscriptSuspend(handle, ctx, resetBaseline = false)
+                        }
+                        "outcome_unknown" -> {
+                            draftPhase = DraftPhaseUi.OutcomeUnknown(
+                                pendingId = data["pending_id"]?.jsonPrimitive?.content ?: "",
+                                reason = data["reason"]?.jsonPrimitive?.content ?: "disconnected",
+                            )
+                        }
+                        "destination_rotated" -> {
+                            draftPhase = DraftPhaseUi.DestinationRotated(
+                                oldContextId = data["old_context_id"]?.jsonPrimitive?.content ?: ctx,
+                                successorId = data["successor_id"]?.jsonPrimitive?.content,
+                                successorLabel = data["successor_label"]?.jsonPrimitive?.content,
+                            )
+                        }
+                        "rejected" -> {
+                            val msg = data["message"]?.jsonPrimitive?.content ?: "rejected"
+                            connectionSummary = "Send rejected: $msg"
+                            draftPhase = if (draftText.isBlank()) DraftPhaseUi.Idle else DraftPhaseUi.Draft
+                        }
+                        else -> {
+                            draftPhase = if (draftText.isBlank()) DraftPhaseUi.Idle else DraftPhaseUi.Draft
+                        }
+                    }
+                } else {
+                    val err = root?.get("error")?.jsonPrimitive?.content
+                    if (!err.isNullOrBlank()) connectionSummary = "Send error: $err"
+                    draftPhase = if (draftText.isBlank()) DraftPhaseUi.Idle else DraftPhaseUi.Draft
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                connectionSummary = "Send error: ${t.message}"
+                draftPhase = if (draftText.isBlank()) DraftPhaseUi.Idle else DraftPhaseUi.Draft
+            }
+        }
+    }
+
+    private fun decideAsk(requestId: String, actionJson: String, reason: String) {
+        val handle = sessionHandle.get()
+        if (handle == 0L || !NativeBridge.isLoaded) return
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                NativeBridge.decideAsk(handle, requestId, actionJson, reason)
+            }
+            refreshAsksSuspend(handle, false)
+        }
+    }
+}

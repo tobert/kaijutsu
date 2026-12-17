@@ -1,0 +1,861 @@
+//! Live mobile session wrapping `kaijutsu_client::ActorHandle`.
+//!
+//! Owns the Tokio runtime, SSH connection lifecycle (`suspend`/`resume`/
+//! `reconnect_now`), context transcript projection, reconciliation-by-identity
+//! after a mid-send disconnect, rotation detection (never silently retargeting),
+//! and ledger actions.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use kaijutsu_client::{
+    ActorHandle, CallError, ConnectionStatus, HostKeyPolicy, KeySource, SshConfig,
+    spawn_actor_thread,
+};
+use kaijutsu_types::{
+    AskFilter, AskVerdict, BlockId, BlockKind, BlockQuery, BlockSnapshot, ContextId, PrincipalId,
+    Remember, RememberScope, Role,
+};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::projection::{
+    FreshReplyTracker, MobileAskDetail, MobileAskRow, MobileBlock, MobileContextSummary,
+    MobileTranscriptProjector, project_ask_detail, project_ask_summary, project_contexts,
+};
+
+fn default_ssh_port() -> u16 {
+    2222
+}
+
+/// Connection configuration passed from Android to Rust.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MobileConnectConfig {
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    pub username: String,
+    /// OpenSSH private key PEM decrypted from Android Keystore in memory.
+    pub private_key_openssh: String,
+    /// Optional app-private `known_hosts` path for TOFU verification.
+    pub known_hosts_path: Option<String>,
+    /// Optional pinned server `SHA256:...` fingerprint (takes precedence over
+    /// `known_hosts_path` when set).
+    pub pinned_fingerprint: Option<String>,
+    /// Testing only: accept any host key.
+    #[serde(default)]
+    pub insecure: bool,
+}
+
+impl MobileConnectConfig {
+    pub fn to_ssh_config(&self) -> Result<SshConfig, String> {
+        let key_source = KeySource::from_openssh_str(&self.private_key_openssh, None)
+            .map_err(|e| e.to_string())?;
+        let pinned = self
+            .pinned_fingerprint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if self.insecure && pinned.is_some() {
+            return Err("cannot combine insecure=true with pinned_fingerprint".into());
+        }
+        let host_key_policy = if self.insecure {
+            HostKeyPolicy::AcceptAny
+        } else if let Some(fp) = pinned {
+            HostKeyPolicy::PinnedFingerprint(fp.to_string())
+        } else if let Some(path) = self
+            .known_hosts_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            HostKeyPolicy::KnownHostsFile(PathBuf::from(path))
+        } else {
+            HostKeyPolicy::DefaultKnownHosts
+        };
+        Ok(SshConfig {
+            host: self.host.clone(),
+            port: self.port,
+            username: self.username.clone(),
+            key_source,
+            host_key_policy,
+        })
+    }
+}
+
+/// Serializable connection status for Android UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MobileConnectionState {
+    Idle,
+    Connecting { attempt: u32 },
+    Connected {
+        kernel_id: String,
+        context_id: Option<String>,
+        principal_name: Option<String>,
+    },
+    Closing { cause: String },
+    Cooldown {
+        next_attempt: u32,
+        until_ms: u64,
+        last_error: String,
+    },
+    Suspended,
+    Terminal { reason: String },
+}
+
+/// Projected transcript snapshot for one context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileTranscriptSnapshot {
+    pub context_id: String,
+    pub blocks: Vec<MobileBlock>,
+    /// Fresh settled public assistant replies (`(block_id, text)`) that arrived
+    /// since the previous snapshot and have never been spoken.
+    pub fresh_public_replies: Vec<FreshReply>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreshReply {
+    pub block_id: String,
+    pub text: String,
+}
+
+/// Outcome of an explicit message send.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum SendOutcome {
+    /// Kernel acknowledged the authored block.
+    Sent { block_id: String },
+    /// Transport dropped or timed out before acknowledgment. Do NOT resend
+    /// blindly; call `reconcile_pending(pending_id)` after reconnecting.
+    OutcomeUnknown { pending_id: String, reason: String },
+    /// Target context was archived/rotated; show successor before retrying.
+    DestinationRotated {
+        old_context_id: String,
+        successor_id: Option<String>,
+        successor_label: Option<String>,
+    },
+    /// Kernel explicitly rejected the send (never persisted).
+    Rejected { message: String },
+}
+
+/// Outcome of reconciling an ambiguous pending submission after reconnect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ReconcileOutcome {
+    /// Found the authored block in the kernel log — already landed!
+    ConfirmedSent { block_id: String },
+    /// Confirmed absent in the kernel log — safe for the person to retry.
+    NotFound { can_retry: bool },
+    /// Context rotated while offline — show successor before retrying.
+    DestinationRotated {
+        old_context_id: String,
+        successor_id: Option<String>,
+        successor_label: Option<String>,
+    },
+    /// Still unable to reach the kernel to verify.
+    StillOffline { reason: String },
+}
+
+/// Result of a Quick `kj` command execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileKjResult {
+    pub ok: bool,
+    pub message: String,
+}
+
+/// Ledger decision parameters from the authenticated in-app Ledger UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MobileAskAction {
+    AllowOnce,
+    AllowAlways,
+    AllowForCharacter,
+    AllowForCharacterFamily,
+    Deny,
+}
+
+#[derive(Debug, Clone)]
+struct PendingSubmission {
+    context_id: ContextId,
+    text: String,
+    baseline_block_ids: HashSet<BlockId>,
+    baseline_known: bool,
+    author: Option<PrincipalId>,
+}
+
+struct SessionInner {
+    me: Option<(PrincipalId, String)>,
+    projectors: HashMap<ContextId, MobileTranscriptProjector>,
+    reply_trackers: HashMap<ContextId, FreshReplyTracker>,
+    cached_blocks: HashMap<ContextId, Vec<BlockSnapshot>>,
+    cached_versions: HashMap<ContextId, u64>,
+    pending: HashMap<String, PendingSubmission>,
+}
+
+impl Default for SessionInner {
+    fn default() -> Self {
+        Self {
+            me: None,
+            projectors: HashMap::new(),
+            reply_trackers: HashMap::new(),
+            cached_blocks: HashMap::new(),
+            cached_versions: HashMap::new(),
+            pending: HashMap::new(),
+        }
+    }
+}
+
+/// Thread-safe mobile session owned by the Android process.
+pub struct MobileSession {
+    rt: tokio::runtime::Runtime,
+    actor: ActorHandle,
+    inner: Arc<Mutex<SessionInner>>,
+}
+
+impl MobileSession {
+    /// Spawn the background SSH/RPC actor and return a handle immediately.
+    pub fn connect(config: MobileConnectConfig) -> Result<Self, String> {
+        let ssh_config = config.to_ssh_config()?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("kaijutsu-mobile")
+            .build()
+            .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+        let instance = format!("android-{}", Uuid::now_v7());
+        let actor = spawn_actor_thread(ssh_config, None, instance, false)
+            .map_err(|e| format!("failed to spawn rpc actor thread: {e}"))?;
+        Ok(Self {
+            rt,
+            actor,
+            inner: Arc::new(Mutex::new(SessionInner::default())),
+        })
+    }
+
+    /// Current connection status snapshot (non-blocking).
+    pub fn connection_state(&self) -> MobileConnectionState {
+        let principal_name = self.inner.lock().me.as_ref().map(|(_, n)| n.clone());
+        match self.actor.current_status() {
+            ConnectionStatus::Idle => MobileConnectionState::Idle,
+            ConnectionStatus::Connecting { attempt } => {
+                MobileConnectionState::Connecting { attempt }
+            }
+            ConnectionStatus::Connected {
+                kernel_id,
+                context_id,
+                ..
+            } => MobileConnectionState::Connected {
+                kernel_id: kernel_id.to_string(),
+                context_id: context_id.map(|id| id.to_string()),
+                principal_name,
+            },
+            ConnectionStatus::Closing { cause } => MobileConnectionState::Closing { cause },
+            ConnectionStatus::Cooldown {
+                next_attempt,
+                until_ms,
+                last_error,
+            } => MobileConnectionState::Cooldown {
+                next_attempt,
+                until_ms,
+                last_error,
+            },
+            ConnectionStatus::Suspended => MobileConnectionState::Suspended,
+            ConnectionStatus::Terminal { reason } => MobileConnectionState::Terminal { reason },
+        }
+    }
+
+    /// Wait up to `timeout_ms` for the actor to reach `Connected` or `Terminal`.
+    pub fn wait_connected(&self, timeout_ms: u64) -> Result<MobileConnectionState, String> {
+        let mut watch = self.actor.watch_status();
+        let actor = self.actor.clone();
+        let inner = self.inner.clone();
+        self.rt.block_on(async move {
+            let res = tokio::time::timeout(
+                std::time::Duration::from_millis(timeout_ms),
+                watch.wait_for(|s| {
+                    matches!(
+                        s,
+                        ConnectionStatus::Connected { .. } | ConnectionStatus::Terminal { .. }
+                    )
+                }),
+            )
+            .await;
+            match res {
+                Ok(Ok(_)) => {
+                    if matches!(actor.current_status(), ConnectionStatus::Connected { .. })
+                        && let Ok(id) = actor.whoami().await
+                    {
+                        inner.lock().me = Some((id.principal_id, id.display_name));
+                    }
+                    Ok(())
+                }
+                Ok(Err(_)) => Err("actor status channel closed".to_string()),
+                Err(_) => Err(format!("timed out after {timeout_ms}ms waiting for connection")),
+            }
+        })?;
+        Ok(self.connection_state())
+    }
+
+    /// Park the SSH connection cleanly when Android backgrounds the app.
+    pub fn suspend(&self) -> Result<(), String> {
+        self.rt
+            .block_on(self.actor.suspend())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Resume a suspended actor (or cancel cooldown) when Android foregrounds.
+    pub fn resume(&self) -> Result<(), String> {
+        self.rt
+            .block_on(self.actor.resume())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Drop any live/wedged socket and redial immediately (network handoff).
+    pub fn reconnect_now(&self) -> Result<(), String> {
+        self.rt
+            .block_on(self.actor.reconnect_now())
+            .map_err(|e| e.to_string())
+    }
+
+    /// List all contexts projected for the Contexts tab and quick switcher.
+    pub fn list_contexts(&self) -> Result<Vec<MobileContextSummary>, String> {
+        let contexts = self
+            .rt
+            .block_on(self.actor.list_contexts())
+            .map_err(|e| e.to_string())?;
+        let open_ask_contexts: HashSet<ContextId> = self
+            .actor
+            .ledger()
+            .borrow()
+            .open
+            .values()
+            .filter_map(|a| a.context_id)
+            .collect();
+        Ok(project_contexts(&contexts, &open_ask_contexts))
+    }
+
+    /// Fetch and project a context's transcript. On the first call for a
+    /// context (baseline), `fresh_public_replies` is always empty so history is
+    /// never spoken aloud; subsequent refreshes emit only newly settled public
+    /// assistant replies.
+    pub fn refresh_transcript(
+        &self,
+        context_id_str: &str,
+        reset_speech_baseline: bool,
+    ) -> Result<MobileTranscriptSnapshot, String> {
+        let context_id = parse_context_id(context_id_str)?;
+        let (blocks, version) = self
+            .rt
+            .block_on(self.actor.get_blocks_versioned(context_id, BlockQuery::All))
+            .map_err(|e| e.to_string())?;
+
+        let mut inner = self.inner.lock();
+        if let Some(&prev_ver) = inner.cached_versions.get(&context_id)
+            && version < prev_ver
+            && let Some(newer_blocks) = inner.cached_blocks.get(&context_id).cloned()
+        {
+            let projected = inner
+                .projectors
+                .entry(context_id)
+                .or_default()
+                .project(context_id, &newer_blocks);
+            return Ok(MobileTranscriptSnapshot {
+                context_id: context_id.to_string(),
+                blocks: projected,
+                fresh_public_replies: Vec::new(),
+            });
+        }
+        inner.cached_versions.insert(context_id, version);
+
+        let tracker = inner.reply_trackers.entry(context_id).or_default();
+        let fresh_public_replies = if reset_speech_baseline || !tracker.is_hydrated() {
+            tracker.seed_baseline(&blocks);
+            Vec::new()
+        } else {
+            tracker
+                .drain_fresh_replies(&blocks)
+                .into_iter()
+                .map(|(block_id, text)| FreshReply { block_id, text })
+                .collect()
+        };
+
+        let projected = inner
+            .projectors
+            .entry(context_id)
+            .or_default()
+            .project(context_id, &blocks);
+        inner.cached_blocks.insert(context_id, blocks);
+
+        Ok(MobileTranscriptSnapshot {
+            context_id: context_id.to_string(),
+            blocks: projected,
+            fresh_public_replies,
+        })
+    }
+
+    /// Toggle local fold state on one block and return the re-projected transcript.
+    pub fn toggle_block_fold(
+        &self,
+        context_id_str: &str,
+        block_key: &str,
+    ) -> Result<Vec<MobileBlock>, String> {
+        let context_id = parse_context_id(context_id_str)?;
+        let block_id = BlockId::from_key(block_key)
+            .ok_or_else(|| format!("invalid block id: {block_key}"))?;
+        let mut inner = self.inner.lock();
+        let blocks = inner
+            .cached_blocks
+            .get(&context_id)
+            .cloned()
+            .ok_or_else(|| "transcript not loaded for context".to_string())?;
+        let projector = inner.projectors.entry(context_id).or_default();
+        projector.toggle_fold(block_id, &blocks);
+        Ok(projector.project(context_id, &blocks))
+    }
+
+    /// Explicitly submit a user message to `context_id` without touching the
+    /// shared kernel compose draft (so an in-progress desktop draft is never
+    /// clobbered). Checks rotation before sending and records a reconciliation
+    /// handle if the transport fails mid-send.
+    pub fn send_message(&self, context_id_str: &str, text: &str) -> SendOutcome {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return SendOutcome::Rejected {
+                message: "message is empty".into(),
+            };
+        }
+        let context_id = match parse_context_id(context_id_str) {
+            Ok(id) => id,
+            Err(message) => return SendOutcome::Rejected { message },
+        };
+
+        // Check destination liveness / rotation before sending.
+        if let Ok(contexts) = self.rt.block_on(self.actor.list_contexts())
+            && let Some((succ_id, succ_label)) = detect_rotation(&contexts, context_id)
+        {
+            return SendOutcome::DestinationRotated {
+                old_context_id: context_id.to_string(),
+                successor_id: succ_id.map(|id| id.to_string()),
+                successor_label: succ_label,
+            };
+        }
+
+        // Capture a fresh baseline right before sending so reconciliation does
+        // not falsely match an earlier identical message (e.g. "ok").
+        let my_principal = self.ensure_principal();
+        let (baseline_block_ids, baseline_known) = match self
+            .rt
+            .block_on(self.actor.get_blocks_versioned(context_id, BlockQuery::All))
+        {
+            Ok((bs, version)) => {
+                let ids = bs.iter().map(|b| b.id).collect();
+                let mut inner = self.inner.lock();
+                if inner
+                    .cached_versions
+                    .get(&context_id)
+                    .is_none_or(|&prev| version >= prev)
+                {
+                    inner.cached_versions.insert(context_id, version);
+                    inner.cached_blocks.insert(context_id, bs);
+                }
+                (ids, true)
+            }
+            Err(_) => {
+                let inner = self.inner.lock();
+                match inner.cached_blocks.get(&context_id) {
+                    Some(bs) => (bs.iter().map(|b| b.id).collect(), true),
+                    None => (HashSet::new(), false),
+                }
+            }
+        };
+
+        let pending_id = Uuid::now_v7().to_string();
+        self.inner.lock().pending.insert(
+            pending_id.clone(),
+            PendingSubmission {
+                context_id,
+                text: trimmed.to_string(),
+                baseline_block_ids,
+                baseline_known,
+                author: my_principal,
+            },
+        );
+
+        match self.rt.block_on(self.actor.prompt(trimmed, context_id)) {
+            Ok(block_id) => {
+                self.inner.lock().pending.remove(&pending_id);
+                SendOutcome::Sent { block_id }
+            }
+            Err(CallError::Refused(r)) => {
+                self.inner.lock().pending.remove(&pending_id);
+                SendOutcome::Rejected {
+                    message: r.to_string(),
+                }
+            }
+            Err(CallError::PermanentlyFailed(reason)) => {
+                self.inner.lock().pending.remove(&pending_id);
+                SendOutcome::Rejected { message: reason }
+            }
+            Err(CallError::NotReady(reason)) => {
+                // Command was rejected locally before dispatch — never sent.
+                self.inner.lock().pending.remove(&pending_id);
+                SendOutcome::Rejected {
+                    message: format!("not connected ({reason:?})"),
+                }
+            }
+            Err(e) => SendOutcome::OutcomeUnknown {
+                pending_id,
+                reason: e.to_string(),
+            },
+        }
+    }
+
+    /// Reconcile an `OutcomeUnknown` submission against the kernel's durable
+    /// block log by principal identity and message content before allowing a
+    /// manual retry.
+    pub fn reconcile_pending(&self, pending_id: &str) -> ReconcileOutcome {
+        let Some(pending) = self.inner.lock().pending.get(pending_id).cloned() else {
+            return ReconcileOutcome::StillOffline {
+                reason: "pending submission state unavailable; refresh transcript before retrying"
+                    .into(),
+            };
+        };
+
+        let blocks = match self
+            .rt
+            .block_on(self.actor.get_all_blocks(pending.context_id))
+        {
+            Ok(b) => b,
+            Err(e) => {
+                return ReconcileOutcome::StillOffline {
+                    reason: e.to_string(),
+                };
+            }
+        };
+
+        if let Some(matched) = find_reconciled_block(&blocks, &pending) {
+            self.inner.lock().pending.remove(pending_id);
+            return ReconcileOutcome::ConfirmedSent {
+                block_id: matched.id.to_key(),
+            };
+        }
+
+        if let Ok(contexts) = self.rt.block_on(self.actor.list_contexts())
+            && let Some((succ_id, succ_label)) = detect_rotation(&contexts, pending.context_id)
+        {
+            self.inner.lock().pending.remove(pending_id);
+            return ReconcileOutcome::DestinationRotated {
+                old_context_id: pending.context_id.to_string(),
+                successor_id: succ_id.map(|id| id.to_string()),
+                successor_label: succ_label,
+            };
+        }
+
+        self.inner.lock().pending.remove(pending_id);
+        ReconcileOutcome::NotFound { can_retry: true }
+    }
+
+    /// Interrupt an active model turn (explicitly separate from stopping local
+    /// TTS playback).
+    pub fn interrupt_turn(&self, context_id_str: &str, immediate: bool) -> Result<bool, String> {
+        let context_id = parse_context_id(context_id_str)?;
+        self.rt
+            .block_on(self.actor.interrupt_if_active(context_id, immediate))
+            .map_err(|e| e.to_string())
+    }
+
+    /// List open asks from the live ledger watch, or full history via RPC.
+    pub fn list_asks(&self, include_history: bool) -> Result<Vec<MobileAskRow>, String> {
+        let me = self.ensure_principal();
+        let contexts = self
+            .rt
+            .block_on(self.actor.list_contexts())
+            .unwrap_or_default();
+        let labels: HashMap<ContextId, String> = contexts
+            .into_iter()
+            .map(|c| {
+                let label = if c.label.is_empty() {
+                    c.id.short()
+                } else {
+                    c.label
+                };
+                (c.id, label)
+            })
+            .collect();
+
+        let summaries = if include_history {
+            let listing = self
+                .rt
+                .block_on(self.actor.list_asks(AskFilter::default()))
+                .map_err(|e| e.to_string())?;
+            listing.asks
+        } else {
+            self.actor
+                .ledger()
+                .borrow()
+                .open
+                .values()
+                .cloned()
+                .collect()
+        };
+
+        let mut rows: Vec<MobileAskRow> = summaries
+            .iter()
+            .map(|s| project_ask_summary(s, me, &labels))
+            .collect();
+        rows.sort_by(|a, b| {
+            b.is_open
+                .cmp(&a.is_open)
+                .then_with(|| b.created_at_ms.cmp(&a.created_at_ms))
+        });
+        Ok(rows)
+    }
+
+    /// Fetch full detail for one ask.
+    pub fn get_ask_detail(&self, request_id: &str) -> Result<Option<MobileAskDetail>, String> {
+        let me = self.ensure_principal();
+        let detail = self
+            .rt
+            .block_on(self.actor.get_ask(request_id.to_string()))
+            .map_err(|e| e.to_string())?;
+        let Some(detail) = detail else {
+            return Ok(None);
+        };
+        let contexts = self
+            .rt
+            .block_on(self.actor.list_contexts())
+            .unwrap_or_default();
+        let labels: HashMap<ContextId, String> = contexts
+            .into_iter()
+            .map(|c| (c.id, if c.label.is_empty() { c.id.short() } else { c.label }))
+            .collect();
+        Ok(Some(project_ask_detail(&detail, me, &labels)))
+    }
+
+    /// Decide an ask from the authenticated in-app Ledger UI.
+    ///
+    /// When denying with an explicit `reason`, invokes `kj ledger deny --reason`
+    /// on the root/current context if needed; otherwise calls the typed
+    /// `decide_ask` RPC directly.
+    pub fn decide_ask(
+        &self,
+        request_id: &str,
+        action: MobileAskAction,
+        reason: Option<String>,
+    ) -> Result<(), String> {
+        if action == MobileAskAction::Deny
+            && let Some(reason_text) = reason.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let contexts = self
+                .rt
+                .block_on(self.actor.list_contexts())
+                .map_err(|e| e.to_string())?;
+            let root = contexts
+                .iter()
+                .find(|c| c.is_root_console)
+                .or_else(|| contexts.first())
+                .ok_or_else(|| "no context available to run kj ledger deny".to_string())?;
+            let res = self
+                .rt
+                .block_on(self.actor.execute_kj(
+                    root.id,
+                    vec![
+                        "ledger".into(),
+                        "deny".into(),
+                        request_id.to_string(),
+                        "--reason".into(),
+                        reason_text.to_string(),
+                    ],
+                ))
+                .map_err(|e| e.to_string())?;
+            return if res.exit_code == 0 {
+                Ok(())
+            } else {
+                Err(if res.stderr.trim().is_empty() {
+                    res.stdout
+                } else {
+                    res.stderr
+                })
+            };
+        }
+
+        let (verdict, remember) = match action {
+            MobileAskAction::AllowOnce => (AskVerdict::Allow, None),
+            MobileAskAction::AllowAlways => (
+                AskVerdict::Allow,
+                Some(Remember {
+                    scope: RememberScope::Always,
+                    family: false,
+                }),
+            ),
+            MobileAskAction::AllowForCharacter => (
+                AskVerdict::Allow,
+                Some(Remember {
+                    scope: RememberScope::Character,
+                    family: false,
+                }),
+            ),
+            MobileAskAction::AllowForCharacterFamily => (
+                AskVerdict::Allow,
+                Some(Remember {
+                    scope: RememberScope::Character,
+                    family: true,
+                }),
+            ),
+            MobileAskAction::Deny => (AskVerdict::Deny, None),
+        };
+        let answer = self
+            .rt
+            .block_on(
+                self.actor
+                    .decide_ask(request_id.to_string(), verdict, remember),
+            )
+            .map_err(|e| e.to_string())?;
+        match answer {
+            Ok(_) => Ok(()),
+            Err(failure) => Err(failure.message),
+        }
+    }
+
+    /// Escalate (or take over, when `take_over == true`) a pending ask.
+    pub fn escalate_ask(&self, request_id: &str, take_over: bool) -> Result<(), String> {
+        let to = if take_over {
+            Some(
+                self.ensure_principal()
+                    .ok_or_else(|| "authenticated principal unknown".to_string())?,
+            )
+        } else {
+            None
+        };
+        let answer = self
+            .rt
+            .block_on(self.actor.escalate_ask(request_id.to_string(), to))
+            .map_err(|e| e.to_string())?;
+        match answer {
+            Ok(_) => Ok(()),
+            Err(failure) => Err(failure.message),
+        }
+    }
+
+    /// Execute a Quick `kj` command (e.g. `["system", "status"]`).
+    pub fn execute_kj(
+        &self,
+        context_id_str: &str,
+        argv: Vec<String>,
+    ) -> Result<MobileKjResult, String> {
+        let context_id = parse_context_id(context_id_str)?;
+        let res = self
+            .rt
+            .block_on(self.actor.execute_kj(context_id, argv))
+            .map_err(|e| e.to_string())?;
+        let message = if !res.stdout.trim().is_empty() {
+            res.stdout
+        } else {
+            res.stderr
+        };
+        Ok(MobileKjResult {
+            ok: res.exit_code == 0,
+            message,
+        })
+    }
+
+    fn ensure_principal(&self) -> Option<PrincipalId> {
+        if let Some((id, _)) = self.inner.lock().me {
+            return Some(id);
+        }
+        if let Ok(identity) = self.rt.block_on(self.actor.whoami()) {
+            self.inner.lock().me = Some((identity.principal_id, identity.display_name));
+            return Some(identity.principal_id);
+        }
+        None
+    }
+}
+
+fn parse_context_id(s: &str) -> Result<ContextId, String> {
+    ContextId::parse(s).map_err(|e| format!("invalid context id '{s}': {e}"))
+}
+
+/// Find whether `target` has been archived (for instance via `kj context rotate`)
+/// and locate a live successor sharing its performer or label so the UI can ask
+/// the person to confirm before retrying.
+fn detect_rotation(
+    contexts: &[kaijutsu_client::ContextInfo],
+    target: ContextId,
+) -> Option<(Option<ContextId>, Option<String>)> {
+    let old = contexts.iter().find(|c| c.id == target)?;
+    if !old.archived {
+        return None;
+    }
+    let successor = contexts
+        .iter()
+        .filter(|c| !c.archived && c.id != target)
+        .find(|c| {
+            (!old.label.is_empty() && c.label == old.label)
+                || (old.performer.is_some() && c.performer == old.performer)
+        });
+    Some((
+        successor.map(|c| c.id),
+        successor.map(|c| {
+            if c.label.is_empty() {
+                c.id.short()
+            } else {
+                c.label.clone()
+            }
+        }),
+    ))
+}
+
+/// Match an unacknowledged submission against new blocks added after the
+/// baseline snapshot, comparing author identity and trimmed text. Fails closed
+/// if the baseline or authenticated principal was not known at send time.
+fn find_reconciled_block<'a>(
+    blocks: &'a [BlockSnapshot],
+    pending: &PendingSubmission,
+) -> Option<&'a BlockSnapshot> {
+    if !pending.baseline_known {
+        return None;
+    }
+    let expected_author = pending.author?;
+    blocks.iter().rev().find(|b| {
+        !pending.baseline_block_ids.contains(&b.id)
+            && b.role == Role::User
+            && b.kind == BlockKind::Text
+            && b.content.trim() == pending.text
+            && b.id.principal_id == expected_author
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconcile_matches_new_user_block_by_author_and_text_ignoring_baseline() {
+        let ctx = ContextId::new();
+        let me = PrincipalId::new();
+        let other = PrincipalId::new();
+
+        let old_same_text = BlockSnapshot::text(BlockId::new(ctx, me, 1), None, Role::User, "hi");
+        let other_author = BlockSnapshot::text(BlockId::new(ctx, other, 2), None, Role::User, "hi");
+        let mine_new = BlockSnapshot::text(BlockId::new(ctx, me, 3), None, Role::User, "hi");
+
+        let pending = PendingSubmission {
+            context_id: ctx,
+            text: "hi".into(),
+            baseline_block_ids: HashSet::from([old_same_text.id]),
+            baseline_known: true,
+            author: Some(me),
+        };
+
+        // Baseline block + different author must NOT falsely confirm send.
+        assert!(find_reconciled_block(&[old_same_text.clone(), other_author.clone()], &pending).is_none());
+
+        // New block by our principal with matching text confirms send!
+        let blocks = [old_same_text, other_author, mine_new.clone()];
+        let found = find_reconciled_block(&blocks, &pending).expect("must match our new block");
+        assert_eq!(found.id, mine_new.id);
+    }
+}

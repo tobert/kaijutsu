@@ -1,0 +1,42 @@
+package dev.kaijutsu.android.core
+
+/**
+ * Thin JNI seam into `libkaijutsu_android_core.so` (`crates/kaijutsu-android-core`).
+ *
+ * Every method exchanges compact JSON matching `Models.kt`. Rust owns the SSH/RPC
+ * transport, reconnection, reconciliation-by-identity, presentation projection,
+ * and UnifiedPush payload validation.
+ */
+object NativeBridge {
+    @Volatile
+    var isLoaded: Boolean = false
+        private set
+
+    init {
+        try {
+            System.loadLibrary("kaijutsu_android_core")
+            isLoaded = true
+        } catch (_: UnsatisfiedLinkError) {
+            // Allows Compose previews and host unit tests to run before `.so` is built.
+            isLoaded = false
+        }
+    }
+
+    external fun generateKeypair(comment: String): String
+    external fun parseNotifyPayload(rawJson: String): String
+    external fun connect(configJson: String): String
+    external fun disconnect(handle: Long)
+    external fun connectionState(handle: Long): String
+    external fun waitConnected(handle: Long, timeoutMs: Long): String
+    external fun suspend(handle: Long): String
+    external fun resume(handle: Long): String
+    external fun reconnectNow(handle: Long): String
+    external fun listContexts(handle: Long): String
+    external fun refreshTranscript(handle: Long, contextId: String, resetBaseline: Boolean): String
+    external fun toggleBlockFold(handle: Long, contextId: String, blockKey: String): String
+    external fun sendMessage(handle: Long, contextId: String, text: String): String
+    external fun reconcilePending(handle: Long, pendingId: String): String
+    external fun interruptTurn(handle: Long, contextId: String, immediate: Boolean): String
+    external fun listAsks(handle: Long, includeHistory: Boolean): String
+    external fun decideAsk(handle: Long, requestId: String, actionJson: String, reason: String): String
+}

@@ -28,6 +28,16 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   context that can't drive the beat can still see what's on it"), but
   `house::allows` (`kj/house.rs`) refuses the whole verb first, so banto,
   senpai and kohai cannot list tracks. Decide which intent stands.
+## Android client & kaijutsu-notify follow-up (2026-12-16)
+
+`docs/android.md` owns the design. First live Pixel Tablet slice and `kaijutsu-notify` daemon are in; open work to forward-engineer next:
+
+- **Wire Rust `LocalDraft` over JNI.** Kotlin currently mirrors draft phase/revision tracking in `MainActivity.kt` instead of calling `kaijutsu-android-core::draft::LocalDraft` directly (`crates/kaijutsu-android-core/src/jni_bridge.rs`).
+- **Persist pending reconciliation state across process death.** `SessionInner::pending` is in-memory only (`crates/kaijutsu-android-core/src/session.rs`); persist pending submissions to app storage so `OutcomeUnknown` reconciles cleanly after an Android process kill.
+- **Re-seed speech baseline without silencing an active turn.** `FreshReplyTracker::seed_baseline` marks `Status::Running` replies as seen (`crates/kaijutsu-android-core/src/projection.rs`), so reconnecting mid-turn can suppress TTS when that reply finishes.
+- **Speech fallback & on-device verification.** Verify ML Kit GenAI Speech model download/availability on Pixel 11 Pro and Pixel Tablet in airplane mode, add a verified `SpeechRecognizer.createOnDeviceSpeechRecognizer` fallback (no cloud fallback), and add fake-recognizer Kotlin piano-test coverage.
+- **Transcript & tablet UX polish.** Render markdown (headings, bold, inline/fenced code, lists) in `ChatScreen.kt`, add auto-scroll / jump-to-bottom, hide redundant `Switch` button in tablet split view, add context lineage grouping, Quick `kj` sheet (`execute_kj`), and Ledger detail/remember/escalate overflow.
+- **`kaijutsu-notify` durability & timezone.** Track per-context block version watermarks across reconnects and `RecvError::Lagged` (`crates/kaijutsu-notify/src/main.rs`) so pages written while offline are not missed, and add an explicit `--quiet-tz` flag instead of evaluating quiet hours in the daemon host's local timezone.
 
 ## Character authority: what the first build leaves open (2026-12-14)
 

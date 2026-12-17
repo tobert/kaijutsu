@@ -6703,6 +6703,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaijutsu-android-core"
+version = "0.1.0"
+dependencies = [
+ "jni 0.21.1",
+ "kaijutsu-client",
+ "kaijutsu-kernel",
+ "kaijutsu-present",
+ "kaijutsu-server",
+ "kaijutsu-types",
+ "parking_lot",
+ "rand 0.10.4",
+ "russh",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "kaijutsu-ansi"
 version = "0.1.0"
 dependencies = [
@@ -7074,6 +7096,31 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "whoami",
+]
+
+[[package]]
+name = "kaijutsu-notify"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "kaijutsu-android-core",
+ "kaijutsu-client",
+ "kaijutsu-kernel",
+ "kaijutsu-server",
+ "kaijutsu-types",
+ "rand 0.10.4",
+ "reqwest",
+ "russh",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
  "tracing",
  "tracing-subscriber",
  "uuid",

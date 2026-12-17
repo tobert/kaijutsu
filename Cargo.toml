@@ -27,6 +27,8 @@ members = [
     "crates/approval-ledger",
     "crates/claude-code-peer",
     "crates/kaijutsu-council",
+    "crates/kaijutsu-android-core",
+    "crates/kaijutsu-notify",
 ]
 
 [workspace.package]
