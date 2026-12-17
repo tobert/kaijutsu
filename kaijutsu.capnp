@@ -252,6 +252,11 @@ struct BlockSnapshot {
   hasEdgeBlockId @47 :Bool;
   edgeShown @48 :UInt64;
   hasEdgeShown @49 :Bool;
+
+  # Optional input origin/modality on a user block (e.g. "android-speech" when
+  # dictated on Android). "" falls back to none (normal typed input) — same
+  # "empty = unset" convention as contentType/taskStatus/summary.
+  inputSource @50 :Text;
 }
 
 # Scalar block metadata carried by onBlockMetadataChanged.
@@ -1753,6 +1758,7 @@ struct LlmRequest {
   content @0 :Text;       # The prompt text
   retiredModel @1 :Text;  # UNUSED — always empty; do not repurpose. A turn runs on the model its context's binding gives it
   contextId @2 :Data;     # 16-byte ContextId — target context for response blocks
+  inputSource @3 :Text;   # Optional input origin/modality (e.g. "android-speech"); empty = normal typed input
 }
 
 struct Completion {

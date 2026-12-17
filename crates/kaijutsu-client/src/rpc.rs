@@ -1121,11 +1121,23 @@ impl KernelHandle {
         content: &str,
         context_id: ContextId,
     ) -> Result<String, RpcError> {
+        self.prompt_with_source(content, context_id, None).await
+    }
+
+    pub async fn prompt_with_source(
+        &self,
+        content: &str,
+        context_id: ContextId,
+        input_source: Option<&str>,
+    ) -> Result<String, RpcError> {
         let mut request = self.kernel.prompt_request();
         {
             let mut req = request.get().init_request();
             req.set_content(content);
             req.set_context_id(context_id.as_bytes());
+            if let Some(src) = input_source.map(str::trim).filter(|s| !s.is_empty()) {
+                req.set_input_source(src);
+            }
         }
         {
             let (traceparent, tracestate) = kaijutsu_telemetry::inject_trace_context();
@@ -3782,6 +3794,13 @@ pub(crate) fn parse_block_snapshot(
     if reader.get_has_edge_shown() {
         builder = builder.edge_shown(reader.get_edge_shown());
     }
+    if reader.has_input_source()
+        && let Ok(src) = reader.get_input_source()
+        && let Ok(s) = src.to_str()
+        && !s.is_empty()
+    {
+        builder = builder.input_source(s);
+    }
 
     if reader.has_style_spans()
         && let Ok(spans) = reader.get_style_spans()
@@ -4890,6 +4909,9 @@ mod tests {
             builder.set_has_edge_shown(true);
             builder.set_edge_shown(shown);
         }
+        if let Some(ref input_source) = snap.input_source {
+            builder.set_input_source(input_source);
+        }
 
         // Styled spans + provenance, encoded exactly the way the server's
         // `set_block_snapshot` does (0 = none, 1 = indexed, 2 = packed rgb);
@@ -5251,6 +5273,28 @@ mod tests {
         // A block that never got a summary must decode as None, not Some("").
         let plain = BlockSnapshotBuilder::new(id, BlockKind::Thinking).build();
         assert_eq!(roundtrip_snapshot(&plain).summary, None);
+    }
+
+    #[test]
+    fn test_input_source_capnp_roundtrip() {
+        let id = BlockId {
+            context_id: ContextId::new(),
+            principal_id: PrincipalId::new(),
+            seq: 1,
+        };
+        let snap = BlockSnapshotBuilder::new(id, BlockKind::Text)
+            .role(Role::User)
+            .input_source("android-speech")
+            .build();
+        assert_eq!(
+            roundtrip_snapshot(&snap).input_source.as_deref(),
+            Some("android-speech")
+        );
+
+        let typed = BlockSnapshotBuilder::new(id, BlockKind::Text)
+            .role(Role::User)
+            .build();
+        assert_eq!(roundtrip_snapshot(&typed).input_source, None);
     }
 
     /// Submit-time edge survives round-trip; absence decodes as `None`.

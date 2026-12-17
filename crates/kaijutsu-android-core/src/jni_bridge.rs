@@ -246,12 +246,15 @@ pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_sendMessage(
     handle: jlong,
     context_id: JString,
     text: JString,
+    input_source: JString,
 ) -> jstring {
     catch_reply(&mut env, |env| {
         let ctx = read_str(env, context_id)?;
         let body = read_str(env, text)?;
+        let src = read_str(env, input_source)?;
+        let src_opt = (!src.trim().is_empty()).then_some(src);
         let session = session_arc(handle)?;
-        Ok(session.send_message(&ctx, &body))
+        Ok(session.send_message_with_source(&ctx, &body, src_opt.as_deref()))
     })
 }
 

@@ -19,6 +19,7 @@ pub use selection::{
 pub(crate) enum InsertMark {
     TurnScoped,
     Drive(kaijutsu_types::ContextId),
+    InputSource(String),
 }
 
 /// Result type for block-document operations.

@@ -3024,6 +3024,15 @@ impl kernel::Server for KernelImpl {
         let trace_span = extract_rpc_trace(params.get_trace(), "prompt");
         let request = pry!(params.get_request());
         let content = pry!(pry!(request.get_content()).to_str()).to_owned();
+        let input_source = if request.has_input_source() {
+            pry!(pry!(request.get_input_source()).to_str())
+                .trim()
+                .to_string()
+                .into()
+        } else {
+            None
+        }
+        .filter(|s: &String| !s.is_empty());
         let context_id_bytes = pry!(request.get_context_id());
         let context_id = pry!(
             ContextId::try_from_slice(context_id_bytes)
@@ -3045,7 +3054,7 @@ impl kernel::Server for KernelImpl {
             async move {
                 kaijutsu_kernel::runtime::prompt::submit(&kernel.kernel, context_id,
                     user_principal_id, session_id,
-                    kaijutsu_kernel::runtime::prompt::PromptSource::Text { content })
+                    kaijutsu_kernel::runtime::prompt::PromptSource::TextWithSource { content, input_source })
                     .await.map_err(|error| capnp::Error::failed(error.to_string()))?;
                 results.get().set_prompt_id(uuid::Uuid::new_v4().to_string());
                 Ok(())
@@ -6869,6 +6878,9 @@ pub(crate) fn set_block_snapshot(
     if let Some(shown) = block.edge_shown {
         builder.set_has_edge_shown(true);
         builder.set_edge_shown(shown);
+    }
+    if let Some(ref input_source) = block.input_source {
+        builder.set_input_source(input_source);
     }
 
     if !block.style_spans.is_empty() {

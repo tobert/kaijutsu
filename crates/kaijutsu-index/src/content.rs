@@ -121,6 +121,7 @@ mod tests {
             model_content: None,
             shell_envelope: None,
             provider_payload: None,
+            input_source: None,
         }
     }
 

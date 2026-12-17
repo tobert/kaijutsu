@@ -8,6 +8,7 @@ use super::turn_request::{StartupRequest, TurnRequest, queue_startup, report_fai
 
 pub enum PromptSource {
     Text { content: String },
+    TextWithSource { content: String, input_source: Option<String> },
     Draft { edge: Option<InputEdge> },
 }
 
@@ -90,6 +91,36 @@ pub async fn submit(
             deliver_watches(kernel, context)?;
             let block = documents.insert_block_as(context, None, documents.last_block_id(context).as_ref(),
                 Role::User, BlockKind::Text, &content, Status::Done, ContentType::Plain, Some(principal))
+                .map_err(|error| format!("failed to insert user block: {error}"))?;
+            (block, Some(tool_ctx), None)
+        }
+        PromptSource::TextWithSource { content, input_source } => {
+            let tool_ctx = match super::shell_state::context_cwd(kernel, context)? {
+                Some(cwd) => crate::mcp::CallContext::new(principal, context, session, kernel.id()).with_cwd(cwd),
+                None => crate::mcp::CallContext::new(principal, context, session, kernel.id()),
+            };
+            if documents.get(context).is_none() {
+                return Err(format!("context {context} not found — call join_context first").into());
+            }
+            deliver_watches(kernel, context)?;
+            let mark = input_source
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| crate::blocks::InsertMark::InputSource(s.to_string()));
+            let block = documents
+                .insert_block_marked(
+                    context,
+                    None,
+                    documents.last_block_id(context).as_ref(),
+                    Role::User,
+                    BlockKind::Text,
+                    &content,
+                    Status::Done,
+                    ContentType::Plain,
+                    Some(principal),
+                    mark,
+                )
                 .map_err(|error| format!("failed to insert user block: {error}"))?;
             (block, Some(tool_ctx), None)
         }

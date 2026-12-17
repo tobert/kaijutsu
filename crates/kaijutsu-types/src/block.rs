@@ -1758,6 +1758,12 @@ pub struct BlockSnapshot {
     /// other block. Kernel-side only; not on the wire.
     #[serde(default)]
     pub provider_payload: Option<String>,
+    /// Optional input origin/modality on a user block (e.g. `"android-speech"`
+    /// when dictated on Android). `None` for normal typed input. Stored on the
+    /// durable block record and carried over the wire; hydration currently
+    /// leaves model input unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_source: Option<String>,
 }
 
 /// Scalar block metadata carried by the `MetadataChanged` flow / wire event.
@@ -1899,6 +1905,7 @@ impl BlockSnapshot {
             model_content: None,
             shell_envelope: None,
             provider_payload: None,
+            input_source: None,
         }
     }
 
@@ -1952,6 +1959,7 @@ impl BlockSnapshot {
             model_content: None,
             shell_envelope: None,
             provider_payload: None,
+            input_source: None,
         }
     }
 
@@ -2017,6 +2025,7 @@ impl BlockSnapshot {
             model_content: None,
             shell_envelope: None,
             provider_payload: None,
+            input_source: None,
         }
     }
 
@@ -2082,6 +2091,7 @@ impl BlockSnapshot {
             model_content: None,
             shell_envelope: None,
             provider_payload: None,
+            input_source: None,
         }
     }
 
@@ -2154,6 +2164,7 @@ impl BlockSnapshot {
             model_content: None,
             shell_envelope: None,
             provider_payload: None,
+            input_source: None,
         }
     }
 
@@ -2214,6 +2225,7 @@ impl BlockSnapshot {
             model_content: None,
             shell_envelope: None,
             provider_payload: None,
+            input_source: None,
         }
     }
 
@@ -2272,6 +2284,7 @@ impl BlockSnapshot {
             model_content: None,
             shell_envelope: None,
             provider_payload: None,
+            input_source: None,
         }
     }
 
@@ -2330,6 +2343,7 @@ impl BlockSnapshot {
             model_content: None,
             shell_envelope: None,
             provider_payload: None,
+            input_source: None,
         }
     }
 
@@ -2384,6 +2398,7 @@ impl BlockSnapshot {
             model_content: None,
             shell_envelope: None,
             provider_payload: None,
+            input_source: None,
         }
     }
 
@@ -2449,6 +2464,7 @@ impl BlockSnapshot {
             model_content: None,
             shell_envelope: None,
             provider_payload: None,
+            input_source: None,
         }
     }
 
@@ -2513,6 +2529,7 @@ impl BlockSnapshot {
             model_content: None,
             shell_envelope: None,
             provider_payload: None,
+            input_source: None,
         }
     }
 
@@ -2576,6 +2593,7 @@ impl BlockSnapshot {
             model_content: None,
             shell_envelope: None,
             provider_payload: None,
+            input_source: None,
         }
     }
 
@@ -2710,6 +2728,7 @@ impl BlockSnapshotBuilder {
                 model_content: None,
                 shell_envelope: None,
                 provider_payload: None,
+                input_source: None,
             },
         }
     }
@@ -2928,6 +2947,12 @@ impl BlockSnapshotBuilder {
     /// Set the shell envelope record for this tool result.
     pub fn shell_envelope(mut self, envelope: impl Into<String>) -> Self {
         self.snap.shell_envelope = Some(envelope.into());
+        self
+    }
+
+    /// Set the input origin/modality (e.g. `"android-speech"`).
+    pub fn input_source(mut self, source: impl Into<String>) -> Self {
+        self.snap.input_source = Some(source.into());
         self
     }
 

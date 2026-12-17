@@ -22,6 +22,18 @@ data class MobileConnectConfig(
 )
 
 @Serializable
+data class MobileSpan(
+    val text: String,
+    val bold: Boolean = false,
+    val italic: Boolean = false,
+    val strikethrough: Boolean = false,
+    val code: Boolean = false,
+    @SerialName("heading_level") val headingLevel: Int? = null,
+    @SerialName("code_block") val codeBlock: Boolean = false,
+    val table: Boolean = false,
+)
+
+@Serializable
 data class MobileBlock(
     val id: String,
     val role: String,
@@ -32,6 +44,8 @@ data class MobileBlock(
     @SerialName("can_fold") val canFold: Boolean,
     @SerialName("fold_summary") val foldSummary: String? = null,
     val text: String,
+    val spans: List<MobileSpan> = emptyList(),
+    @SerialName("input_source") val inputSource: String? = null,
     @SerialName("is_public_assistant_reply") val isPublicAssistantReply: Boolean = false,
     @SerialName("created_at_ms") val createdAtMs: Long = 0,
 )

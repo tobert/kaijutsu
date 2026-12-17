@@ -93,6 +93,8 @@ class MainActivity : ComponentActivity() {
 
     /** Per-context unsent drafts so context switches and deep links never silently retarget a draft. */
     private val draftsByContext = mutableMapOf<String, String>()
+    private val dictatedByContext = mutableMapOf<String, Boolean>()
+    private var draftWasDictated = false
     private var pendingDeepLinkContextId: String? = null
 
     private var selectedTab by mutableStateOf(RootTab.Chat)
@@ -299,7 +301,11 @@ class MainActivity : ComponentActivity() {
                         editRevision += 1
                         draftText = ""
                         partialText = ""
-                        activeContextId?.let { draftsByContext.remove(it) }
+                        draftWasDictated = false
+                        activeContextId?.let {
+                            draftsByContext.remove(it)
+                            dictatedByContext.remove(it)
+                        }
                         draftPhase = DraftPhaseUi.Idle
                     },
                     onSendDraft = ::sendCurrentDraft,
@@ -397,8 +403,11 @@ class MainActivity : ComponentActivity() {
     private fun saveContextDraft(contextId: String, text: String) {
         if (text.isBlank()) {
             draftsByContext.remove(contextId)
+            dictatedByContext.remove(contextId)
+            draftWasDictated = false
         } else {
             draftsByContext[contextId] = text
+            dictatedByContext[contextId] = draftWasDictated
         }
     }
 
@@ -422,6 +431,7 @@ class MainActivity : ComponentActivity() {
             .apply()
 
         val restored = draftsByContext[newContextId].orEmpty()
+        draftWasDictated = dictatedByContext[newContextId] == true && restored.isNotBlank()
         editRevision += 1
         draftText = restored
         partialText = ""
@@ -532,6 +542,7 @@ class MainActivity : ComponentActivity() {
                             if (activeCaptureEditRevision == editRevision) {
                                 val trimmed = event.text.trim()
                                 if (trimmed.isNotEmpty()) {
+                                    draftWasDictated = true
                                     draftText = if (draftText.isBlank()) trimmed else "$draftText $trimmed"
                                     activeContextId?.let { saveContextDraft(it, draftText) }
                                 }
@@ -559,6 +570,7 @@ class MainActivity : ComponentActivity() {
         listenJob?.cancel()
         listenJob = null
         if (partialText.isNotBlank() && activeCaptureEditRevision == editRevision) {
+            draftWasDictated = true
             draftText = if (draftText.isBlank()) partialText else "$draftText $partialText"
             activeContextId?.let { saveContextDraft(it, draftText) }
         }
@@ -881,13 +893,14 @@ class MainActivity : ComponentActivity() {
         if (draftPhase !is DraftPhaseUi.Draft) return
         val ctx = activeContextId ?: return
         val text = draftText.trim()
+        val inputSource = if (draftWasDictated) "android-speech" else ""
         val handle = sessionHandle.get()
         if (text.isEmpty() || handle == 0L || !NativeBridge.isLoaded) return
         draftPhase = DraftPhaseUi.Sending(pendingId = "inflight")
         lifecycleScope.launch {
             try {
                 val raw = withContext(Dispatchers.IO) {
-                    NativeBridge.sendMessage(handle, ctx, text)
+                    NativeBridge.sendMessage(handle, ctx, text, inputSource)
                 }
                 val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
                 if (root?.get("ok")?.jsonPrimitive?.content == "true") {
@@ -898,10 +911,13 @@ class MainActivity : ComponentActivity() {
                             if (activeContextId == ctx && draftText.trim() == text) {
                                 draftText = ""
                                 partialText = ""
+                                draftWasDictated = false
                                 draftsByContext.remove(ctx)
+                                dictatedByContext.remove(ctx)
                                 draftPhase = DraftPhaseUi.Sent(data["block_id"]?.jsonPrimitive?.content ?: "")
                             } else {
                                 draftsByContext.remove(ctx)
+                                dictatedByContext.remove(ctx)
                                 draftPhase = if (draftText.isBlank()) DraftPhaseUi.Idle else DraftPhaseUi.Draft
                             }
                             refreshTranscriptSuspend(handle, ctx, resetBaseline = false)

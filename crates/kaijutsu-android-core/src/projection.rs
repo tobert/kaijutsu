@@ -17,6 +17,7 @@ use kaijutsu_present::asks::Offer;
 use kaijutsu_present::context::{active, model_route};
 use kaijutsu_present::fold::{AutoFold, collapses_by_default, has_fold};
 use kaijutsu_present::format::{BlockTone, block_tone, fold_line, format_single_block};
+use kaijutsu_present::markdown::{parse_to_rich_spans, should_render_markdown};
 use kaijutsu_types::{
     AskDetail, AskSummary, BlockId, BlockKind, BlockSnapshot, ContextId, PrincipalId, Role, Status,
 };
@@ -67,6 +68,30 @@ impl From<BlockTone> for MobileBlockTone {
     }
 }
 
+/// One styled markdown span projected from `kaijutsu-present::markdown`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileSpan {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bold: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub italic: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strikethrough: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub code: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading_level: Option<u8>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub code_block: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub table: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// One projected block for the Android transcript list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MobileBlock {
@@ -81,6 +106,13 @@ pub struct MobileBlock {
     pub fold_summary: Option<String>,
     /// Full formatted text rendered when expanded (or in the detail sheet).
     pub text: String,
+    /// Styled markdown spans from `kaijutsu-present::markdown` when the block
+    /// is markdown (`should_render_markdown`); empty for plain/tool blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spans: Vec<MobileSpan>,
+    /// Optional input origin/modality (e.g. `"android-speech"` for dictated prompts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_source: Option<String>,
     /// True only for `Role::Model` + `BlockKind::Text` (public assistant prose).
     pub is_public_assistant_reply: bool,
     pub created_at_ms: u64,
@@ -132,6 +164,23 @@ impl MobileTranscriptProjector {
                 } else {
                     None
                 };
+                let spans = if !folded && should_render_markdown(block) {
+                    parse_to_rich_spans(&text)
+                        .into_iter()
+                        .map(|s| MobileSpan {
+                            text: s.text,
+                            bold: s.bold,
+                            italic: s.italic,
+                            strikethrough: s.strikethrough,
+                            code: s.code,
+                            heading_level: s.heading_level,
+                            code_block: s.code_block,
+                            table: s.table,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 MobileBlock {
                     id: block.id.to_key(),
                     role: role_label(block.role).to_string(),
@@ -142,6 +191,8 @@ impl MobileTranscriptProjector {
                     can_fold: has_fold(block, folded),
                     fold_summary,
                     text,
+                    spans,
+                    input_source: block.input_source.clone(),
                     is_public_assistant_reply: is_public_assistant_block(block),
                     created_at_ms: block.created_at,
                 }

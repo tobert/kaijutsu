@@ -672,6 +672,7 @@ impl KjDispatcher {
             "summary": snap.summary,
             "edge_block": snap.edge_block.map(|id| id.to_key()),
             "edge_shown": snap.edge_shown,
+            "input_source": snap.input_source,
         });
 
         let parent = snap

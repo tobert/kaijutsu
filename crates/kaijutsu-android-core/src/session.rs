@@ -421,6 +421,17 @@ impl MobileSession {
     /// clobbered). Checks rotation before sending and records a reconciliation
     /// handle if the transport fails mid-send.
     pub fn send_message(&self, context_id_str: &str, text: &str) -> SendOutcome {
+        self.send_message_with_source(context_id_str, text, None)
+    }
+
+    /// Submit a user message with an optional `input_source` tag stored on the
+    /// durable block record (e.g. `Some("android-speech")` for dictated input).
+    pub fn send_message_with_source(
+        &self,
+        context_id_str: &str,
+        text: &str,
+        input_source: Option<&str>,
+    ) -> SendOutcome {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return SendOutcome::Rejected {
@@ -484,7 +495,14 @@ impl MobileSession {
             },
         );
 
-        match self.rt.block_on(self.actor.prompt(trimmed, context_id)) {
+        let source_opt = input_source
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match self
+            .rt
+            .block_on(self.actor.prompt_with_source(trimmed, context_id, source_opt))
+        {
             Ok(block_id) => {
                 self.inner.lock().pending.remove(&pending_id);
                 SendOutcome::Sent { block_id }

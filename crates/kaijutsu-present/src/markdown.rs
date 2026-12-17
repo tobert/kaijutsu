@@ -13,11 +13,13 @@
 //!
 //! Spans carry formatting flags, and [`RichSpan::tone`] collapses those flags
 //! into the one [`SpanTone`] a client resolves to a color. The precedence
-//! among overlapping flags lives there, so both clients paint a bold heading
+//! among overlapping flags lives there, so every client paints a bold heading
 //! the same way.
 
-use pulldown_cmark::{Event, HeadingLevel, Parser, Tag, TagEnd};
+use kaijutsu_types::{BlockKind, BlockSnapshot, ContentType, Role};
+use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use strum::EnumIter;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// The color role a markdown span asks its client's theme for.
 ///
@@ -45,9 +47,14 @@ pub struct RichSpan {
     pub text: String,
     pub bold: bool,
     pub italic: bool,
+    pub strikethrough: bool,
     pub code: bool,
     pub heading_level: Option<u8>,
     pub code_block: bool,
+    /// True for spans belonging to a formatted GFM table so proportional-font
+    /// clients (such as Android Compose) paint them in monospace to preserve
+    /// column alignment.
+    pub table: bool,
 }
 
 impl RichSpan {
@@ -56,10 +63,18 @@ impl RichSpan {
             text: text.into(),
             bold: false,
             italic: false,
+            strikethrough: false,
             code: false,
             heading_level: None,
             code_block: false,
+            table: false,
         }
+    }
+
+    fn table_plain(text: impl Into<String>) -> Self {
+        let mut s = Self::new(text);
+        s.table = true;
+        s
     }
 
     /// The span's color role, most specific flag first: heading, then code
@@ -80,23 +95,55 @@ impl RichSpan {
     }
 }
 
-/// Parse markdown text into a sequence of styled spans.
+/// Shared markdown detection policy across clients (TUI, Bevy app, Android).
 ///
-/// Walks pulldown-cmark events, tracking a style stack for nesting:
+/// - Explicitly declared `ContentType::Markdown` is always rendered as markdown.
+/// - Plain-typed blocks with no ANSI `style_spans` render as markdown when they
+///   carry model prose (`Role::Model` + `BlockKind::Text`) or `BlockKind::Drift`
+///   notes.
+/// - Plain tool output (`BlockKind::ToolResult`) is never parsed as markdown so
+///   raw stdout preserves backticks and asterisks verbatim.
+pub fn should_render_markdown(block: &BlockSnapshot) -> bool {
+    match block.content_type {
+        ContentType::Markdown => true,
+        ContentType::Plain if block.style_spans.is_empty() => {
+            (block.kind == BlockKind::Text && block.role == Role::Model)
+                || block.kind == BlockKind::Drift
+        }
+        _ => false,
+    }
+}
+
+/// Parse markdown text into a sequence of styled spans without constraining
+/// table width.
+pub fn parse_to_rich_spans(text: &str) -> Vec<RichSpan> {
+    parse_to_rich_spans_with_width(text, None)
+}
+
+/// Parse markdown text into a sequence of styled spans, fitting any GFM tables
+/// cleanly within `max_width` display columns when provided.
+///
+/// Walks pulldown-cmark events (with GFM tables, strikethrough, and task lists
+/// enabled), tracking a style stack for nesting:
 /// - `**bold**` -> RichSpan { bold: true }
 /// - `*italic*` -> RichSpan { italic: true }
+/// - `~~strike~~` -> RichSpan { strikethrough: true }
 /// - `` `code` `` -> RichSpan { code: true }
 /// - `# Heading` -> RichSpan { heading_level: Some(1), bold: true }
 /// - Fenced code blocks -> RichSpan { code_block: true }
+/// - GFM tables -> aligned columns separated by `│` with a `───┼───` header rule
+/// - `- [x] item` -> `☑ item` / `☐ item`
 /// - `> quoted` -> plain text, `"> "` prefixed onto every line — a marker, not
 ///   a rendered border, so a paste carries it verbatim
-pub fn parse_to_rich_spans(text: &str) -> Vec<RichSpan> {
-    let parser = Parser::new(text);
+pub fn parse_to_rich_spans_with_width(text: &str, max_width: Option<usize>) -> Vec<RichSpan> {
+    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let parser = Parser::new_ext(text, options);
     let mut spans = Vec::new();
 
     // Style stack: depth counters for nested formatting
     let mut bold_depth: u32 = 0;
     let mut italic_depth: u32 = 0;
+    let mut strike_depth: u32 = 0;
     let mut heading_level: Option<u8> = None;
     let mut code_block = false;
     let mut list_depth: u32 = 0;
@@ -104,9 +151,65 @@ pub fn parse_to_rich_spans(text: &str) -> Vec<RichSpan> {
     let mut need_item_prefix = false;
     let mut blockquote_depth: u32 = 0;
     let mut need_quote_prefix = false;
+    let mut table: Option<TableBuilder> = None;
 
     for event in parser {
         match event {
+            // -- Tables --
+            Event::Start(Tag::Table(alignments)) => {
+                if !spans.is_empty() && !ends_with_newlines(&spans, 2) {
+                    push_span(&mut spans, "\n");
+                }
+                table = Some(TableBuilder::new(alignments));
+            }
+            Event::End(TagEnd::Table) => {
+                if let Some(tb) = table.take() {
+                    tb.render_into(&mut spans, max_width);
+                }
+            }
+            Event::Start(Tag::TableHead) => {
+                if let Some(tb) = table.as_mut() {
+                    tb.in_head = true;
+                    tb.current_row.clear();
+                }
+                bold_depth += 1;
+            }
+            Event::End(TagEnd::TableHead) => {
+                bold_depth = bold_depth.saturating_sub(1);
+                if let Some(tb) = table.as_mut() {
+                    if !tb.current_row.is_empty() {
+                        tb.head_row = std::mem::take(&mut tb.current_row);
+                    }
+                    tb.in_head = false;
+                }
+            }
+            Event::Start(Tag::TableRow) => {
+                if let Some(tb) = table.as_mut() {
+                    tb.current_row.clear();
+                }
+            }
+            Event::End(TagEnd::TableRow) => {
+                if let Some(tb) = table.as_mut() {
+                    let row = std::mem::take(&mut tb.current_row);
+                    if tb.in_head {
+                        tb.head_row = row;
+                    } else {
+                        tb.body_rows.push(row);
+                    }
+                }
+            }
+            Event::Start(Tag::TableCell) => {
+                if let Some(tb) = table.as_mut() {
+                    tb.current_cell.clear();
+                }
+            }
+            Event::End(TagEnd::TableCell) => {
+                if let Some(tb) = table.as_mut() {
+                    let cell = std::mem::take(&mut tb.current_cell);
+                    tb.current_row.push(cell);
+                }
+            }
+
             // -- Block-level tags --
             Event::Start(Tag::Heading { level, .. }) => {
                 heading_level = Some(heading_level_to_u8(level));
@@ -133,7 +236,7 @@ pub fn parse_to_rich_spans(text: &str) -> Vec<RichSpan> {
 
             Event::Start(Tag::CodeBlock(_)) => {
                 code_block = true;
-                if !spans.is_empty() {
+                if !spans.is_empty() && !ends_with_newline(&spans) {
                     push_span(&mut spans, "\n");
                 }
             }
@@ -164,6 +267,17 @@ pub fn parse_to_rich_spans(text: &str) -> Vec<RichSpan> {
                 }
             }
 
+            Event::TaskListMarker(checked) => {
+                if need_quote_prefix {
+                    push_span(&mut spans, "> ");
+                    need_quote_prefix = false;
+                }
+                let indent = "  ".repeat(list_depth.saturating_sub(1) as usize);
+                let mark = if checked { "\u{2611} " } else { "\u{2610} " };
+                push_span(&mut spans, &format!("{indent}{mark}"));
+                need_item_prefix = false;
+            }
+
             // A quoted paragraph gets a `"> "` prefix, the same plain-text
             // marking a list item gets — never a rendered border, so a paste
             // carries the marker verbatim.
@@ -181,8 +295,8 @@ pub fn parse_to_rich_spans(text: &str) -> Vec<RichSpan> {
             Event::Start(Tag::Emphasis) => italic_depth += 1,
             Event::End(TagEnd::Emphasis) => italic_depth = italic_depth.saturating_sub(1),
 
-            Event::Start(Tag::Strikethrough) => {} // No strikethrough support yet
-            Event::End(TagEnd::Strikethrough) => {}
+            Event::Start(Tag::Strikethrough) => strike_depth += 1,
+            Event::End(TagEnd::Strikethrough) => strike_depth = strike_depth.saturating_sub(1),
 
             Event::Start(Tag::Link { .. }) | Event::Start(Tag::Image { .. }) => {
                 // Just render the link text, skip URL
@@ -192,6 +306,14 @@ pub fn parse_to_rich_spans(text: &str) -> Vec<RichSpan> {
             // -- Text content --
             Event::Text(cow) => {
                 let content = cow.as_ref();
+                if let Some(tb) = table.as_mut() {
+                    let mut span = RichSpan::table_plain(content);
+                    span.bold = bold_depth > 0;
+                    span.italic = italic_depth > 0;
+                    span.strikethrough = strike_depth > 0;
+                    tb.current_cell.push(span);
+                    continue;
+                }
 
                 if need_quote_prefix {
                     push_span(&mut spans, "> ");
@@ -211,12 +333,22 @@ pub fn parse_to_rich_spans(text: &str) -> Vec<RichSpan> {
                 let mut span = RichSpan::new(content);
                 span.bold = bold_depth > 0;
                 span.italic = italic_depth > 0;
+                span.strikethrough = strike_depth > 0;
                 span.heading_level = heading_level;
                 span.code_block = code_block;
                 spans.push(span);
             }
 
             Event::Code(cow) => {
+                if let Some(tb) = table.as_mut() {
+                    let mut span = RichSpan::table_plain(cow.as_ref());
+                    span.code = true;
+                    span.bold = bold_depth > 0;
+                    span.italic = italic_depth > 0;
+                    span.strikethrough = strike_depth > 0;
+                    tb.current_cell.push(span);
+                    continue;
+                }
                 // Inline code
                 if need_quote_prefix {
                     push_span(&mut spans, "> ");
@@ -236,17 +368,20 @@ pub fn parse_to_rich_spans(text: &str) -> Vec<RichSpan> {
                 span.code = true;
                 span.bold = bold_depth > 0;
                 span.italic = italic_depth > 0;
+                span.strikethrough = strike_depth > 0;
                 spans.push(span);
             }
 
-            Event::SoftBreak => push_span(
-                &mut spans,
-                if blockquote_depth > 0 { "\n> " } else { "\n" },
-            ),
-            Event::HardBreak => push_span(
-                &mut spans,
-                if blockquote_depth > 0 { "\n> " } else { "\n" },
-            ),
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some(tb) = table.as_mut() {
+                    tb.current_cell.push(RichSpan::table_plain(" "));
+                } else {
+                    push_span(
+                        &mut spans,
+                        if blockquote_depth > 0 { "\n> " } else { "\n" },
+                    );
+                }
+            }
             Event::Rule => push_span(
                 &mut spans,
                 "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n",
@@ -254,7 +389,11 @@ pub fn parse_to_rich_spans(text: &str) -> Vec<RichSpan> {
 
             // HTML passthrough, footnotes, etc. -- render as plain text
             Event::Html(cow) | Event::InlineHtml(cow) => {
-                push_span(&mut spans, cow.as_ref());
+                if let Some(tb) = table.as_mut() {
+                    tb.current_cell.push(RichSpan::table_plain(cow.as_ref()));
+                } else {
+                    push_span(&mut spans, cow.as_ref());
+                }
             }
 
             _ => {}
@@ -262,6 +401,254 @@ pub fn parse_to_rich_spans(text: &str) -> Vec<RichSpan> {
     }
 
     spans
+}
+
+// -- Table layout --
+
+struct TableBuilder {
+    alignments: Vec<Alignment>,
+    in_head: bool,
+    head_row: Vec<Vec<RichSpan>>,
+    body_rows: Vec<Vec<Vec<RichSpan>>>,
+    current_row: Vec<Vec<RichSpan>>,
+    current_cell: Vec<RichSpan>,
+}
+
+impl TableBuilder {
+    fn new(alignments: Vec<Alignment>) -> Self {
+        Self {
+            alignments,
+            in_head: false,
+            head_row: Vec::new(),
+            body_rows: Vec::new(),
+            current_row: Vec::new(),
+            current_cell: Vec::new(),
+        }
+    }
+
+    fn render_into(self, out: &mut Vec<RichSpan>, max_width: Option<usize>) {
+        let ncols = self
+            .alignments
+            .len()
+            .max(self.head_row.len())
+            .max(self.body_rows.iter().map(Vec::len).max().unwrap_or(0));
+        if ncols == 0 {
+            return;
+        }
+
+        let mut col_widths = vec![1usize; ncols];
+        let measure_row = |row: &[Vec<RichSpan>], widths: &mut [usize]| {
+            for (c, cell) in row.iter().enumerate() {
+                let w: usize = cell
+                    .iter()
+                    .map(|s| UnicodeWidthStr::width(s.text.as_str()))
+                    .sum();
+                if w > widths[c] {
+                    widths[c] = w;
+                }
+            }
+        };
+        measure_row(&self.head_row, &mut col_widths);
+        for row in &self.body_rows {
+            measure_row(row, &mut col_widths);
+        }
+
+        // Fit within `max_width` if specified (3 columns per `" │ "` separator).
+        if let Some(limit) = max_width {
+            let sep_total = 3 * ncols.saturating_sub(1);
+            let budget = limit.saturating_sub(sep_total).max(ncols);
+            while col_widths.iter().sum::<usize>() > budget {
+                let Some((widest_idx, _)) = col_widths
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|&(_, w)| *w)
+                else {
+                    break;
+                };
+                if col_widths[widest_idx] <= 1 {
+                    break;
+                }
+                col_widths[widest_idx] -= 1;
+            }
+        }
+
+        if !self.head_row.is_empty() {
+            emit_table_row(out, &self.head_row, &col_widths, &self.alignments);
+            // Header separator rule (`───┼───`).
+            let rule = col_widths
+                .iter()
+                .map(|&w| "\u{2500}".repeat(w))
+                .collect::<Vec<_>>()
+                .join("\u{2500}\u{253C}\u{2500}");
+            out.push(RichSpan::table_plain(format!("{rule}\n")));
+        }
+
+        for row in &self.body_rows {
+            emit_table_row(out, row, &col_widths, &self.alignments);
+        }
+    }
+}
+
+fn emit_table_row(
+    out: &mut Vec<RichSpan>,
+    row: &[Vec<RichSpan>],
+    col_widths: &[usize],
+    alignments: &[Alignment],
+) {
+    let ncols = col_widths.len();
+    let wrapped_cells: Vec<Vec<Vec<RichSpan>>> = (0..ncols)
+        .map(|c| {
+            let cell = row.get(c).map(Vec::as_slice).unwrap_or(&[]);
+            wrap_cell_spans(cell, col_widths[c])
+        })
+        .collect();
+    let row_height = wrapped_cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
+
+    for sub_line in 0..row_height {
+        for c in 0..ncols {
+            if c > 0 {
+                out.push(RichSpan::table_plain(" \u{2502} "));
+            }
+            let target_w = col_widths[c];
+            let align = alignments.get(c).copied().unwrap_or(Alignment::None);
+            let spans = wrapped_cells[c]
+                .get(sub_line)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let used_w: usize = spans
+                .iter()
+                .map(|s| UnicodeWidthStr::width(s.text.as_str()))
+                .sum();
+            let pad = target_w.saturating_sub(used_w);
+            let (pad_left, pad_right) = match align {
+                Alignment::Right => (pad, 0),
+                Alignment::Center => (pad / 2, pad - pad / 2),
+                Alignment::None | Alignment::Left => (0, pad),
+            };
+            if pad_left > 0 {
+                out.push(RichSpan::table_plain(" ".repeat(pad_left)));
+            }
+            for s in spans {
+                out.push(s.clone());
+            }
+            if pad_right > 0 {
+                out.push(RichSpan::table_plain(" ".repeat(pad_right)));
+            }
+        }
+        out.push(RichSpan::table_plain("\n"));
+    }
+}
+
+/// Wrap a single table cell's styled spans into lines of display width `<= max_w`.
+fn wrap_cell_spans(cell: &[RichSpan], max_w: usize) -> Vec<Vec<RichSpan>> {
+    if max_w == 0 || cell.is_empty() {
+        return vec![Vec::new()];
+    }
+    let total_w: usize = cell
+        .iter()
+        .map(|s| UnicodeWidthStr::width(s.text.as_str()))
+        .sum();
+    if total_w <= max_w {
+        return vec![cell.to_vec()];
+    }
+
+    // Tokenize into words and spaces while keeping each token's style intact.
+    let mut lines: Vec<Vec<RichSpan>> = Vec::new();
+    let mut cur_line: Vec<RichSpan> = Vec::new();
+    let mut cur_w: usize = 0;
+
+    let push_piece = |line: &mut Vec<RichSpan>, template: &RichSpan, text: &str| {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(last) = line.last_mut()
+            && last.bold == template.bold
+            && last.italic == template.italic
+            && last.strikethrough == template.strikethrough
+            && last.code == template.code
+            && last.table == template.table
+        {
+            last.text.push_str(text);
+        } else {
+            let mut s = template.clone();
+            s.text = text.to_string();
+            line.push(s);
+        }
+    };
+
+    for span in cell {
+        let mut rest = span.text.as_str();
+        while !rest.is_empty() {
+            // Split off either a run of whitespace or a run of non-whitespace.
+            let is_ws = rest.chars().next().is_some_and(char::is_whitespace);
+            let split_at = rest
+                .char_indices()
+                .find(|&(_, ch)| ch.is_whitespace() != is_ws)
+                .map(|(i, _)| i)
+                .unwrap_or(rest.len());
+            let token = &rest[..split_at];
+            rest = &rest[split_at..];
+
+            if is_ws {
+                // Skip leading spaces on wrapped lines; otherwise emit single space if it fits.
+                if cur_w > 0 && cur_w + 1 <= max_w {
+                    push_piece(&mut cur_line, span, " ");
+                    cur_w += 1;
+                }
+                continue;
+            }
+
+            let tok_w = UnicodeWidthStr::width(token);
+            if cur_w > 0 && cur_w + tok_w > max_w {
+                // Trim trailing space before breaking line.
+                if let Some(last) = cur_line.last_mut()
+                    && last.text.ends_with(' ')
+                {
+                    last.text.pop();
+                    if last.text.is_empty() {
+                        cur_line.pop();
+                    }
+                }
+                lines.push(std::mem::take(&mut cur_line));
+                cur_w = 0;
+            }
+
+            if tok_w <= max_w {
+                push_piece(&mut cur_line, span, token);
+                cur_w += tok_w;
+            } else {
+                // Hard-split an overlong word by display column width.
+                let mut chunk = String::new();
+                for ch in token.chars() {
+                    let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if cur_w + cw > max_w && (!chunk.is_empty() || cur_w > 0) {
+                        push_piece(&mut cur_line, span, &chunk);
+                        chunk.clear();
+                        lines.push(std::mem::take(&mut cur_line));
+                        cur_w = 0;
+                    }
+                    chunk.push(ch);
+                    cur_w += cw;
+                }
+                if !chunk.is_empty() {
+                    push_piece(&mut cur_line, span, &chunk);
+                }
+            }
+        }
+    }
+
+    if !cur_line.is_empty() || lines.is_empty() {
+        if let Some(last) = cur_line.last_mut()
+            && last.text.ends_with(' ')
+        {
+            last.text.pop();
+            if last.text.is_empty() {
+                cur_line.pop();
+            }
+        }
+        lines.push(cur_line);
+    }
+    lines
 }
 
 // -- Helpers --
@@ -435,5 +822,60 @@ mod tests {
         let spans = parse_to_rich_spans("```\nfn main() {}\n```");
         let code = spans.iter().find(|s| s.text.contains("fn main")).unwrap();
         assert_eq!(code.tone(), SpanTone::CodeBlock);
+    }
+
+    #[test]
+    fn gfm_table_renders_aligned_columns_with_header_rule_and_inline_styles() {
+        let md = "\
+| Crate | Status | Count |
+| --- | :---: | ---: |
+| `client` | **ok** | 271 |
+| notify | green | 5 |
+";
+        let spans = parse_to_rich_spans(md);
+        let full: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert!(!full.contains("| --- |"), "raw pipe divider must not leak: {full:?}");
+        assert!(full.contains("│"), "aligned column divider expected: {full:?}");
+        assert!(full.contains("┼"), "header separator rule expected: {full:?}");
+        // Inline styles inside cells survive table formatting.
+        assert!(spans.iter().any(|s| s.text == "client" && s.code && s.table));
+        assert!(spans.iter().any(|s| s.text == "ok" && s.bold && s.table));
+        // Every non-empty table line has identical display width.
+        let lines: Vec<&str> = full.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(lines.len(), 4, "header + divider + 2 body rows: {lines:?}");
+        let w0 = UnicodeWidthStr::width(lines[0]);
+        for line in &lines {
+            assert_eq!(
+                UnicodeWidthStr::width(*line),
+                w0,
+                "every table line must align to equal width: {lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_gfm_table_wraps_cells_within_max_width() {
+        let md = "\
+| Component | Description |
+| --- | --- |
+| kaijutsu-android-core | Thick Rust mobile core wrapping SSH, CapnProto RPC, and presentation |
+";
+        let spans = parse_to_rich_spans_with_width(md, Some(42));
+        let full: String = spans.iter().map(|s| s.text.as_str()).collect();
+        let lines: Vec<&str> = full.lines().filter(|l| !l.is_empty()).collect();
+        assert!(lines.len() >= 4, "long description should wrap inside its column: {lines:?}");
+        for line in &lines {
+            let w = UnicodeWidthStr::width(*line);
+            assert!(w <= 42, "table line exceeded max_width 42 (got {w}): {line:?}");
+        }
+    }
+
+    #[test]
+    fn task_list_and_strikethrough_render_cleanly() {
+        let spans = parse_to_rich_spans("- [x] shipped\n- [ ] ~~old~~ next");
+        let full: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert!(full.contains("☑ shipped"), "got {full:?}");
+        assert!(full.contains("☐ "), "got {full:?}");
+        assert!(spans.iter().any(|s| s.text == "old" && s.strikethrough));
     }
 }

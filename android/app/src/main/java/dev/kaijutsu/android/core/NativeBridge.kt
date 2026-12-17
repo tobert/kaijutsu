@@ -34,7 +34,7 @@ object NativeBridge {
     external fun listContexts(handle: Long): String
     external fun refreshTranscript(handle: Long, contextId: String, resetBaseline: Boolean): String
     external fun toggleBlockFold(handle: Long, contextId: String, blockKey: String): String
-    external fun sendMessage(handle: Long, contextId: String, text: String): String
+    external fun sendMessage(handle: Long, contextId: String, text: String, inputSource: String): String
     external fun reconcilePending(handle: Long, pendingId: String): String
     external fun interruptTurn(handle: Long, contextId: String, immediate: Boolean): String
     external fun listAsks(handle: Long, includeHistory: Boolean): String

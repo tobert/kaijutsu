@@ -212,6 +212,8 @@ pub struct BlockContent {
     /// The provider's own record of the block; see
     /// [`kaijutsu_types::BlockSnapshot::provider_payload`].
     provider_payload: Option<String>,
+    /// Optional input origin/modality on a user block (e.g. `"android-speech"`).
+    input_source: Option<String>,
     source_context: Option<kaijutsu_types::ContextId>,
     source_model: Option<String>,
     drift_kind: Option<kaijutsu_types::DriftKind>,
@@ -272,6 +274,7 @@ impl BlockContent {
             model_content: None,
             shell_envelope: None,
             provider_payload: None,
+            input_source: None,
             source_context: None,
             source_model: None,
             drift_kind: None,
@@ -331,6 +334,7 @@ impl BlockContent {
         block.model_content = snap.model_content.clone();
         block.shell_envelope = snap.shell_envelope.clone();
         block.provider_payload = snap.provider_payload.clone();
+        block.input_source = snap.input_source.clone();
         block.source_context = snap.source_context;
         block.source_model = snap.source_model.clone();
         block.drift_kind = snap.drift_kind;
@@ -669,6 +673,7 @@ impl BlockContent {
         match mark {
             super::InsertMark::TurnScoped => self.turn_scoped = true,
             super::InsertMark::Drive(source) => self.source_context = Some(source),
+            super::InsertMark::InputSource(source) => self.input_source = Some(source),
         }
     }
 
@@ -726,6 +731,7 @@ impl BlockContent {
             model_content: self.model_content.clone(),
             shell_envelope: self.shell_envelope.clone(),
             provider_payload: self.provider_payload.clone(),
+            input_source: self.input_source.clone(),
         }
     }
 

@@ -596,6 +596,7 @@ enum RpcCommand {
     Prompt {
         content: String,
         context_id: ContextId,
+        input_source: Option<String>,
         reply: oneshot::Sender<Result<String, CallError>>,
     },
     GetConfig {
@@ -1790,9 +1791,19 @@ impl ActorHandle {
         content: &str,
         context_id: ContextId,
     ) -> Result<String, CallError> {
+        self.prompt_with_source(content, context_id, None).await
+    }
+
+    pub async fn prompt_with_source(
+        &self,
+        content: &str,
+        context_id: ContextId,
+        input_source: Option<String>,
+    ) -> Result<String, CallError> {
         self.send(|reply| RpcCommand::Prompt {
             content: content.into(),
             context_id,
+            input_source,
             reply,
         })
         .await
@@ -3823,11 +3834,11 @@ async fn dispatch_kernel_command(
 
         // ── LLM ──
         RpcCommand::Prompt {
-            content, context_id, reply,
+            content, context_id, input_source, reply,
         } => {
             dispatch!(
                 kernel, reply, close_tx, k,
-                k.prompt(&content, context_id)
+                k.prompt_with_source(&content, context_id, input_source.as_deref())
             );
         }
         RpcCommand::GetConfig { path, reply } => {

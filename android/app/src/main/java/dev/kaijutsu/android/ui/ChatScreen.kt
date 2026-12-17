@@ -48,11 +48,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
 import dev.kaijutsu.android.core.DraftPhaseUi
 import dev.kaijutsu.android.core.MobileBlock
+import dev.kaijutsu.android.core.MobileSpan
 
 /**
  * Primary "Within earshot" Chat & Speech screen.
@@ -458,7 +465,15 @@ private fun TranscriptBlockCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "${block.role} · ${block.kind}",
+                    text = buildString {
+                        append(block.role)
+                        append(" · ")
+                        append(block.kind)
+                        if (!block.inputSource.isNullOrBlank()) {
+                            append(" · ")
+                            append(block.inputSource)
+                        }
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -469,15 +484,62 @@ private fun TranscriptBlockCard(
                 }
             }
             Spacer(Modifier.height(4.dp))
-            Text(
-                text = block.text,
-                style = MaterialTheme.typography.bodyLarge,
-                fontFamily = if (block.kind == "tool_call" || block.kind == "tool_result") {
-                    FontFamily.Monospace
-                } else {
-                    FontFamily.Default
-                },
-            )
+            if (block.spans.isNotEmpty()) {
+                val codeBg = MaterialTheme.colorScheme.surfaceContainerHighest
+                val headingColor = MaterialTheme.colorScheme.primary
+                val codeColor = MaterialTheme.colorScheme.tertiary
+                val annotated = remember(block.spans, codeBg, headingColor, codeColor) {
+                    buildMarkdownAnnotatedString(block.spans, codeBg, headingColor, codeColor)
+                }
+                Text(
+                    text = annotated,
+                    style = MaterialTheme.typography.bodyLarge,
+                )
+            } else {
+                Text(
+                    text = block.text,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontFamily = if (block.kind == "tool_call" || block.kind == "tool_result") {
+                        FontFamily.Monospace
+                    } else {
+                        FontFamily.Default
+                    },
+                )
+            }
+        }
+    }
+}
+
+private fun buildMarkdownAnnotatedString(
+    spans: List<MobileSpan>,
+    codeBg: androidx.compose.ui.graphics.Color,
+    headingColor: androidx.compose.ui.graphics.Color,
+    codeColor: androidx.compose.ui.graphics.Color,
+) = buildAnnotatedString {
+    spans.forEach { span ->
+        val style = SpanStyle(
+            fontWeight = if (span.bold || span.headingLevel != null) FontWeight.SemiBold else null,
+            fontStyle = if (span.italic) FontStyle.Italic else null,
+            textDecoration = if (span.strikethrough) TextDecoration.LineThrough else null,
+            fontFamily = if (span.code || span.codeBlock || span.table) FontFamily.Monospace else null,
+            fontSize = when {
+                span.headingLevel == 1 -> 1.25.em
+                span.headingLevel == 2 -> 1.15.em
+                span.headingLevel != null -> 1.08.em
+                span.table -> 0.85.em
+                span.codeBlock -> 0.90.em
+                span.code -> 0.92.em
+                else -> androidx.compose.ui.unit.TextUnit.Unspecified
+            },
+            color = when {
+                span.headingLevel != null -> headingColor
+                span.code -> codeColor
+                else -> androidx.compose.ui.graphics.Color.Unspecified
+            },
+            background = if (span.code && !span.codeBlock) codeBg else androidx.compose.ui.graphics.Color.Unspecified,
+        )
+        withStyle(style) {
+            append(span.text)
         }
     }
 }

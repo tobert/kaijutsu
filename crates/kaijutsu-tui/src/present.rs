@@ -7,7 +7,9 @@ use std::collections::HashMap;
 
 use kaijutsu_present::fold::{thinking_stub, tool_result_stub};
 use kaijutsu_present::format::{BlockTone, block_tone, format_single_block};
-use kaijutsu_present::markdown::{SpanTone, parse_to_rich_spans};
+use kaijutsu_present::markdown::{
+    SpanTone, parse_to_rich_spans_with_width, should_render_markdown,
+};
 use kaijutsu_types::{
     BlockId, BlockKind, BlockSnapshot, ContextId, Role, StyleAttrs, StyleColor, StyleSpan,
 };
@@ -692,18 +694,19 @@ pub fn render_block(
         return lines;
     }
 
-    // Markdown is a model's own prose. A tool's stdout is not markdown, and
-    // parsing it would eat the very backticks and asterisks a paste needs.
-    // Its own color, if any, comes from `style_spans` instead — the ANSI the
-    // kernel already stripped at ingestion (`ansi_segments`).
-    let styled: Vec<(Style, String)> = if block.kind == BlockKind::Text && block.role == Role::Model
-    {
-        parse_to_rich_spans(&text)
+    // Markdown renders for declared `ContentType::Markdown`, model prose, and
+    // non-ANSI drift prose (`should_render_markdown`). Plain tool stdout stays
+    // untouched so raw backticks and asterisks survive copy/paste verbatim.
+    let styled: Vec<(Style, String)> = if should_render_markdown(block) {
+        parse_to_rich_spans_with_width(&text, Some(usize::from(width)))
             .into_iter()
             .map(|span| {
                 let mut style = base.patch(palette.span(span.tone()));
                 if span.italic {
                     style = style.add_modifier(Modifier::ITALIC);
+                }
+                if span.strikethrough {
+                    style = style.add_modifier(Modifier::CROSSED_OUT);
                 }
                 (style, span.text)
             })
@@ -1776,6 +1779,18 @@ mod tests {
             .iter()
             .any(|s| s.style.add_modifier.contains(Modifier::BOLD));
         assert!(bold, "markdown emphasis reached the span style");
+    }
+
+    #[test]
+    fn markdown_tables_and_declared_markdown_blocks_render_aligned_in_tui() {
+        let md = "| A | B |\n|---|---|\n| **one** | two |";
+        let mut b = block(BlockKind::Text, Role::User, md);
+        b.content_type = kaijutsu_types::ContentType::Markdown;
+        let lines = render_block(&b, &view(), 40, &Palette::builtin());
+        let rendered = plain(&lines).join("\n");
+        assert!(rendered.contains("│"), "expected aligned table columns: {rendered:?}");
+        assert!(rendered.contains("┼"), "expected header divider: {rendered:?}");
+        assert!(!rendered.contains("|---|"), "raw separator should not appear: {rendered:?}");
     }
 
     /// A tool's stdout is not markdown; parsing it would eat the backticks
