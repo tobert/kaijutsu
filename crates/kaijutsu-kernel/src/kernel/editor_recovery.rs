@@ -558,7 +558,7 @@ mod tests {
     // ── Writing the record ────────────────────────────────────────────────
 
     #[tokio::test]
-    async fn a_session_with_an_opener_records_its_list_on_open_a_move_e_and_w() {
+    async fn a_session_with_an_opener_records_its_list_on_open_a_move_a_join_and_w() {
         let kernel = kernel_with_files().await;
         let (id, _) = kernel.editor_open_list(&abc(), Some(opener_for(me()))).await.unwrap();
 
@@ -578,9 +578,10 @@ mod tests {
         assert_eq!(moved.current_index, 1);
         assert!(moved.files[1].visited);
 
-        kernel.editor_keys(id, &format!(":e {D}<CR>"), me()).await.unwrap();
+        kernel.editor_open_list(&[A.to_string(), D.to_string()], Some(opener_for(me()))).await.unwrap();
+        assert_eq!(only_record(&kernel).files.len(), 4, "joining with a new path grows the list");
+        kernel.editor_keys(id, ":last<CR>", me()).await.unwrap();
         let grown = only_record(&kernel);
-        assert_eq!(grown.files.len(), 4, "`:e` of a new path grows the list");
         assert_eq!((grown.current_index, grown.files[3].path.as_str()), (3, D));
 
         // Keys between writes record nothing; `:w` records the cursor.

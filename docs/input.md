@@ -121,8 +121,8 @@ and the screen stays as it was.
 
 - **Editor sessions and rollback:** Kernel sessions hold argument lists and manage `EditorCore` instances. Rollback and checkpoints use `Buffer.saved_content`. The entanglement guard (`peer_wrote`) ensures cleanup drops sessions without overwriting concurrent sibling writes.
 - **Shared register store (`editor_registers`):** Text registers (unnamed, numbered, named `"a`–`"z`, macros, last `:` line, search pattern) are shared across sessions and client compose buffers via a kernel-owned register store.
-- **Command dialect (`:`):** Core verbs (`:w`, `:q`, `:wq`, `:q!`, `:x`, `:w!`), argument lists (`:n`, `:N`, `:first`, `:last`, `:args`, `:wn`), substitute (`:s/old/new/`, `:%s/…/…/`), read (`:r <file>`, `:r !cmd`), and search/dot-repeat (`/pat`, `.`) are fully supported.
-- **Argument list recovery:** `:n`, `:N`, `:args`, and `:e path` navigate multi-file sessions. Swap recovery (`vi -r` / `kj vi recover`) loads recovered edits into dirty buffers pending explicit acknowledgment (`kj swap ack` / `kj swap discard`).
+- **Command dialect (`:`):** Core verbs (`:w`, `:q`, `:wq`, `:q!`, `:x`, `:w!`), argument lists (`:n`, `:N`, `:first`, `:last`, `:args`, `:wn`), substitute (`:s/old/new/`, `:%s/…/…/`), and search/dot-repeat (`/pat`, `.`) are fully supported. There is no `:r` or `:e`: the editor reads no files and runs no commands. Pull text in from the Ctrl-Z shell (the active context's kaish) and paste it.
+- **Argument list recovery:** `:n`, `:N`, `:args`, `:first` and `:last` navigate multi-file sessions; `vi <file>` with a file already in the session's list joins it. Swap recovery (`vi -r` / `kj vi recover`) loads recovered edits into dirty buffers pending explicit acknowledgment (`kj swap ack` / `kj swap discard`).
 
 ## File buffers and swap recovery
 

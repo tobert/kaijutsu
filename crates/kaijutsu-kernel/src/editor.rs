@@ -154,7 +154,7 @@ pub async fn resolve_editor_target(
 use std::collections::HashMap;
 
 use kaijutsu_editor::{
-    ArgMove, CloseRequest, CommandRequest, EditorCore, EditorIo, PendingKeys, RegisterShape, RegisterText, RegisterWrite,
+    ArgMove, CloseRequest, CommandRequest, EditorCore, PendingKeys, RegisterShape, RegisterText, RegisterWrite,
     RegisterWriteKind, Registers, Yank,
 };
 pub use kaijutsu_types::editor::{EditorSelection, SelectionShape};
@@ -401,12 +401,12 @@ impl EditorState {
 ///
 /// - **`fg`** re-foregrounds the caller's most-recent session by `principal`.
 /// - **`vi`** joins the `principal`'s session that already holds a named file.
-/// - **`:r !cmd`** preserves requester, performer, reviewer, session, and the
-///   context at open. Later shell navigation does not retarget the read.
+/// - **Key ingress** (`editorKeys`, `editorInsert`, `kj vi keys`/`insert`)
+///   accepts input only from `principal`.
 ///
 /// `None` for a headless open (a test driver, the wire `editorOpen` handler):
-/// nobody to foreground or join, and `:r !cmd` then fails loud rather than
-/// guessing.
+/// nobody to foreground or join. The wire handler records its connection's
+/// principal as the session's owner instead ([`EditorSessions::set_owner`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EditorOpener {
     pub principal: PrincipalId,
@@ -527,11 +527,15 @@ struct EditorSession {
     files: Vec<ArgFile>,
     current: usize,
     /// Who opened the session + the context they opened from ([`EditorOpener`]).
-    /// `fg` finds the caller's suspended editor by `principal`; `:r !cmd` runs in
-    /// the opener's `(principal, context_id, session_id)`. Later edits use the
-    /// player who submitted each input, not this opener. `None` for a headless
-    /// open (test / wire `editorOpen` — no caller to capture).
+    /// `fg` finds the caller's suspended editor by `principal`. Later edits use
+    /// the player who submitted each input, not this opener. `None` for a
+    /// headless open (the wire `editorOpen` — no context to capture).
     opener: Option<EditorOpener>,
+    /// Who may type into a headless session (one with no opener): the wire
+    /// `editorOpen` records the connection's principal, a kept board draft
+    /// the requester and performer of the edit that failed. Empty means
+    /// nobody may. A session with an opener takes its typists from the opener.
+    owner: Vec<PrincipalId>,
     /// The id of this session's recovery record. `Some` exactly when the
     /// session has an opener: a headless session has nobody to recover it.
     recovery: Option<RecoveryId>,
@@ -708,7 +712,7 @@ impl EditorSessions {
             }
         }
         let recovery = opener.map(|_| RecoveryId::new());
-        let mut session = EditorSession { files, current: 0, opener, recovery };
+        let mut session = EditorSession { files, current: 0, opener, owner: Vec::new(), recovery };
         let mut state = session.state()?;
         state.message = message;
         let id = EditorSessionId(self.next_id);
@@ -789,7 +793,7 @@ impl EditorSessions {
             })
             .collect();
         let mut session =
-            EditorSession { files, current, opener: Some(opener), recovery: Some(recovery) };
+            EditorSession { files, current, opener: Some(opener), owner: Vec::new(), recovery: Some(recovery) };
         let mut state = session.state()?;
         state.message = message;
         let id = EditorSessionId(self.next_id);
@@ -896,23 +900,23 @@ impl EditorSessions {
             .map(|(id, s)| (*id, s.path().to_string()))
     }
 
-    /// The opener (`principal` + originating context) recorded for `id`, if any.
-    /// `:r !cmd` reads this to materialize a shell in the opener's context; a
-    /// `None` (headless open) makes `:r !cmd` fail loud rather than guess.
-    pub fn session_opener(&self, id: EditorSessionId) -> Option<EditorOpener> {
-        self.sessions.get(&id).and_then(|s| s.opener)
+    /// The principals that may type into `id`: the opener's requester and
+    /// performer (a model in a person's context opens as both), or the owners
+    /// a headless open recorded ([`set_owner`](Self::set_owner)). Empty for a
+    /// headless session nobody owns, or an unknown id.
+    pub fn session_typists(&self, id: EditorSessionId) -> Vec<PrincipalId> {
+        match self.sessions.get(&id) {
+            Some(EditorSession { opener: Some(o), .. }) => vec![o.principal, o.performer],
+            Some(s) => s.owner.clone(),
+            None => Vec::new(),
+        }
     }
 
-    /// The most-recently-opened session of *any* opener — `fg`'s shared-trust
-    /// fallback when the caller's principal owns none. In a single-user
-    /// instrument "the editor" is unambiguous; precise per-principal targeting
-    /// (and threading the opener through the external-MCP path, which `:r !cmd`
-    /// also needs) is a multi-user refinement. `None` if no editor is open.
-    pub fn latest_session_any(&self) -> Option<(EditorSessionId, String)> {
-        self.sessions
-            .iter()
-            .max_by_key(|(id, _)| id.0)
-            .map(|(id, s)| (*id, s.path().to_string()))
+    /// Record who may type into a headless session (one opened with no
+    /// [`EditorOpener`]); nobody else can.
+    pub fn set_owner(&mut self, id: EditorSessionId, typists: &[PrincipalId]) -> Result<(), String> {
+        self.sessions.get_mut(&id).ok_or_else(|| no_session(id))?.owner = typists.to_vec();
+        Ok(())
     }
 
     /// The terminator the current buffer set aside at load: the block's raw
@@ -1307,7 +1311,7 @@ impl EditorSessions {
     /// refuses to leave a buffer that differs from its checkpoint (vim's
     /// E37); with it, that buffer stays dirty and hidden — nothing is
     /// discarded. A move past either end refuses with vim's message. A move
-    /// to a file not loaded yet returns [`MoveStep::Load`]; `:e` of a path
+    /// to a file not loaded yet returns [`MoveStep::Load`]; a join of a path
     /// not in the list appends it only once it loads.
     pub fn begin_move(
         &mut self,
@@ -1464,57 +1468,6 @@ impl EditorSessions {
         changed
     }
 
-    /// Take any `:r` read intent the last [`keys`](Self::keys) batch surfaced on
-    /// a session's current buffer (the kernel fulfills it asynchronously —
-    /// fetch, then [`insert_text`](Self::insert_text)). `None` if no such
-    /// session or no intent.
-    pub fn take_io(&mut self, id: EditorSessionId) -> Option<EditorIo> {
-        self.sessions.get_mut(&id)?.buffer().ok()?.core.take_io()
-    }
-
-    /// The session's current buffer index and its leader-cursor char offset,
-    /// or `None` if no such session. The kernel captures this at `:r`-submit
-    /// time so the async insert lands in that buffer, where the command was
-    /// issued, not wherever a concurrent batch moved the session or cursor
-    /// during the fetch.
-    pub fn session_cursor(&mut self, id: EditorSessionId) -> Option<(usize, usize)> {
-        let session = self.sessions.get_mut(&id)?;
-        let index = session.current;
-        Some((index, session.buffer().ok()?.core.cursor()))
-    }
-
-    /// Insert kernel-fetched `text` at `offset` in buffer `index` (the buffer
-    /// and cursor captured when the `:r` was submitted — see
-    /// [`session_cursor`](Self::session_cursor)), mirror the produced ops onto
-    /// the owning kernel block, and return the session's new state. Fails loud
-    /// if the mirror write fails.
-    pub fn insert_text(
-        &mut self,
-        id: EditorSessionId,
-        index: usize,
-        text: &str,
-        offset: usize,
-        blocks: &SharedBlockStore,
-        actor: PrincipalId,
-    ) -> Result<EditorState, String> {
-        let session = self.sessions.get_mut(&id).ok_or_else(|| no_session(id))?;
-        let buffer = session.buffer_at(index)?;
-        let len_before = buffer.core.text().chars().count();
-        let ops = buffer.core.insert_at(text, offset);
-        let buffer_after = buffer.core.text();
-        mirror_ops(
-            &ops,
-            &buffer.target,
-            &buffer.terminator,
-            len_before,
-            &buffer_after,
-            blocks,
-            actor,
-            "editor :r",
-        )?;
-        session.state()
-    }
-
     /// Whether buffer `index` of a session differs from its checkpoint.
     pub fn buffer_dirty(&mut self, id: EditorSessionId, index: usize) -> Result<bool, String> {
         let session = self.sessions.get_mut(&id).ok_or_else(|| no_session(id))?;
@@ -1523,11 +1476,9 @@ impl EditorSessions {
 
     /// Insert `text` at the session's *live* cursor — a paste, not
     /// keystrokes (`docs/vi.md`: `editor_keys` reads `<` as the start of a
-    /// key token). Unlike [`insert_text`](Self::insert_text) (which the
-    /// `:r` async fetch path uses with an offset captured at submit time,
-    /// because the cursor can move during the await), a paste is
-    /// synchronous — nothing runs between the caller reading the cursor and
-    /// this call — so [`EditorCore::insert_at_cursor`] reads it itself.
+    /// key token). A paste is synchronous — nothing runs between the caller
+    /// reading the cursor and this call — so
+    /// [`EditorCore::insert_at_cursor`] reads it itself.
     ///
     /// `EditorCore::insert_at_cursor` splices the buffer directly; it never
     /// touches the vim state machine, so the session's mode is exactly what
@@ -1785,9 +1736,9 @@ fn state_of(
 /// block ending in a blank line comes back one newline short. Reconciling on
 /// that alone would delete a newline the edit never touched.
 ///
-/// One rule, one place: `keys_checked` (typed keys, including Enter),
-/// `insert_at_cursor` (paste), and `insert_text` (`:r`'s fetch-then-insert)
-/// all call this instead of splicing ops onto the raw block themselves.
+/// One rule, one place: `keys_checked` (typed keys, including Enter) and
+/// `insert_at_cursor` (paste) both call this instead of splicing ops onto the
+/// raw block themselves.
 #[allow(clippy::too_many_arguments)]
 fn mirror_ops(
     ops: &[kaijutsu_editor::EditOp],

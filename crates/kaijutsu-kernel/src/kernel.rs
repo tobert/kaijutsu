@@ -6,7 +6,6 @@
 //! - Tools (execution engines)
 //! - LLM providers (for model access)
 
-use crate::runtime::context_shell::ShellIdentity;
 use async_trait::async_trait;
 use kaijutsu_types::{ContextId, PrincipalId};
 use std::path::Path;
@@ -1297,6 +1296,10 @@ impl Kernel {
                 return Err(e);
             }
         };
+        if opener.is_none() {
+            // A context-less open has no opener to type for it: its caller does.
+            self.editor_sessions.lock().0.set_owner(id, &[caller.inv.principal_id, caller.inv.actor_id])?;
+        }
         self.board_editors.lock().insert(
             id,
             crate::editor::BoardEditorBinding {
@@ -1361,8 +1364,14 @@ impl Kernel {
         );
         match opened {
             Ok((id, state)) => {
+                // The reopened draft belongs to whoever opened the one that
+                // just closed: its requester and its performer.
+                let (requester, performer) = (binding.caller.inv.principal_id, binding.caller.inv.actor_id);
+                if let Err(e) = self.editor_sessions.lock().0.set_owner(id, &[requester, performer]) {
+                    return format!("{error}; the reopened draft could not be assigned an owner: {e}");
+                }
                 self.board_editors.lock().insert(id, binding);
-                self.signal_open_editor(id, &state, None).await;
+                self.signal_open_editor(id, &state, Some(requester)).await;
                 format!("{error}; the draft is kept open as vi session {}", id.as_u64())
             }
             Err(open_err) => format!(
@@ -1485,7 +1494,29 @@ impl Kernel {
         self.editor_open_as(path, None).await
     }
 
-    /// Open an editor session on `path` with an optional opener for `fg` and `:r !cmd`,
+    /// Record who may type into a session opened with no [`EditorOpener`].
+    pub fn editor_set_owner(
+        &self,
+        id: crate::editor::EditorSessionId,
+        typists: &[PrincipalId],
+    ) -> Result<(), String> {
+        self.editor_sessions.lock().0.set_owner(id, typists)
+    }
+
+    /// Open a headless editor session on `path` that only `owner` may type
+    /// into: the wire `editorOpen`, which has no joined context to record as
+    /// an [`EditorOpener`](crate::editor::EditorOpener).
+    pub async fn editor_open_owned(
+        &self,
+        path: &str,
+        owner: PrincipalId,
+    ) -> Result<(crate::editor::EditorSessionId, crate::editor::EditorState), String> {
+        let (id, state) = self.editor_open(path).await?;
+        self.editor_sessions.lock().0.set_owner(id, &[owner])?;
+        Ok((id, state))
+    }
+
+    /// Open an editor session on `path` with an optional opener for `fg`,
     /// pinning the file-cache entry for the session's lifetime.
     pub async fn editor_open_as(
         &self,
@@ -1619,18 +1650,23 @@ impl Kernel {
         }
     }
 
-    /// Feed keys to an open session, mirroring edits onto the block and flushing
-    /// or marking swap dirty as needed. Unrestricted (`can_write: true`).
+    /// Feed keys to an open session with no owner check: a test entry. The
+    /// client-facing ingresses ([`editor_keys_reply`](Self::editor_keys_reply),
+    /// `kj vi keys`) refuse anyone but the session's typists. Unrestricted
+    /// (`can_write: true`).
+    #[cfg(test)]
     pub async fn editor_keys(
         &self,
         id: crate::editor::EditorSessionId,
         keys: &str,
         actor: PrincipalId,
     ) -> Result<crate::editor::EditorState, String> {
-        Ok(self.editor_keys_checked(id, keys, actor, true).await?.state)
+        Ok(self.editor_keys_run(id, keys, actor, true).await?.state)
     }
 
-    /// [`editor_keys`](Self::editor_keys) also returning the latest yank in the batch.
+    /// Key ingress for the `editorKeys` RPC: only the session's opener may type
+    /// into it ([`require_editor_opener`](Self::require_editor_opener)). Also
+    /// returns the latest yank in the batch.
     pub async fn editor_keys_reply(
         &self,
         id: crate::editor::EditorSessionId,
@@ -1640,8 +1676,49 @@ impl Kernel {
         self.editor_keys_checked(id, keys, actor, true).await
     }
 
-    /// [`editor_keys`](Self::editor_keys) gated by `can_write` (`Capability::Editor`).
+    /// Key ingress for `kj vi keys`: the opener check, then the batch gated by
+    /// `can_write` (`Capability::Editor`).
     pub(crate) async fn editor_keys_checked(
+        &self,
+        id: crate::editor::EditorSessionId,
+        keys: &str,
+        actor: PrincipalId,
+        can_write: bool,
+    ) -> Result<EditorKeysReply, String> {
+        self.require_editor_opener(id, actor)?;
+        self.editor_keys_run(id, keys, actor, can_write).await
+    }
+
+    /// Refuse `actor` unless it opened session `id`: the opener's requester or
+    /// performer, or an owner a headless open recorded. Both client ingresses
+    /// (keys and paste, over RPC and `kj vi`) call this, so a player in another
+    /// context, an agent included, cannot drive someone else's editor. A
+    /// headless session nobody owns takes input from no one. The save and quit
+    /// ingresses (`kj vi save`/`quit`, `editorSave`/`editorQuit`) call it too:
+    /// a stranger could otherwise flush or roll back someone else's buffer.
+    pub fn require_editor_opener(
+        &self,
+        id: crate::editor::EditorSessionId,
+        actor: PrincipalId,
+    ) -> Result<(), String> {
+        let typists = self.editor_sessions.lock().0.session_typists(id);
+        if typists.contains(&actor) {
+            return Ok(());
+        }
+        // `no_session` for an unknown id.
+        self.editor_sessions.lock().0.state(id)?;
+        if typists.is_empty() {
+            Err(format!(
+                "editor session {} has no opener — only its opener can type into it",
+                id.as_u64()
+            ))
+        } else {
+            Err(format!("editor session {}: only its opener can type into it", id.as_u64()))
+        }
+    }
+
+    /// The batch loop behind every key entry, after any owner check.
+    async fn editor_keys_run(
         &self,
         id: crate::editor::EditorSessionId,
         keys: &str,
@@ -1693,7 +1770,7 @@ impl Kernel {
     }
 
     /// One key batch of [`editor_keys_checked`](Self::editor_keys_checked):
-    /// feed it, fulfill a `:r`, mark the swap row, flush a write, and close.
+    /// feed it, mark the swap row, flush a write, and close.
     async fn editor_batch(
         &self,
         id: crate::editor::EditorSessionId,
@@ -1702,8 +1779,7 @@ impl Kernel {
         can_write: bool,
     ) -> Result<EditorBatchEnd, String> {
         let blocks = self.blocks();
-        // Run keys under the sync mutex; `:r` fetches outside the lock so `!Send` `EditorCore` never crosses an await.
-        let (outcome, io, io_cursor, io_opener, register_error) = {
+        let (outcome, register_error) = {
             let mut sessions = self.editor_sessions.lock();
             let mut outcome = sessions.0.batch(id, input, blocks, actor, can_write)?;
             let register_batch = match &mut outcome {
@@ -1712,15 +1788,7 @@ impl Kernel {
                 }
             };
             let register_error = self.commit_batch_registers(&mut sessions.0, actor, register_batch);
-            let io = if matches!(outcome, crate::editor::KeysOutcome::Updated(_)) {
-                sessions.0.take_io(id)
-            } else {
-                None
-            };
-            // Capture cursor and opener at `:r` submit before awaiting.
-            let io_cursor = io.as_ref().and_then(|_| sessions.0.session_cursor(id));
-            let io_opener = io.as_ref().and_then(|_| sessions.0.session_opener(id));
-            (outcome, io, io_cursor, io_opener, register_error)
+            (outcome, register_error)
         };
 
         // Do not invalidate `file_cache`: editor edits go through it, so invalidation would discard unflushed work.
@@ -1729,21 +1797,6 @@ impl Kernel {
                 let fp = update.path.as_str();
                 let mut message = join_notes(update.state.message.clone(), register_error);
                 let mut go = update.go;
-                // Fetch errors report on the status line; hard errors stay reserved for session/infra failures.
-                if let Some(io) = io {
-                    let (index, at) = io_cursor.ok_or_else(|| {
-                        format!("{}: lost during ':r'", kaijutsu_types::editor::NO_SUCH_SESSION)
-                    })?;
-                    match self.fetch_editor_io(io, io_opener).await {
-                        Ok(content) => {
-                            self.editor_sessions
-                                .lock()
-                                .0
-                                .insert_text(id, index, &content, at, blocks, actor)?;
-                        }
-                        Err(msg) => message = Some(msg),
-                    }
-                }
                 let is_board = self.is_board_editor(id);
                 if !is_board && self.editor_sessions.lock().0.buffer_dirty(id, update.buffer)? {
                     self.file_cache
@@ -1850,8 +1903,33 @@ impl Kernel {
         }
     }
 
-    /// Insert `text` at the session's cursor (for alternate-screen paste) and mirror to the block.
+    /// Paste ingress (`editorInsert`, `kj vi insert`): the opener check
+    /// ([`require_editor_opener`](Self::require_editor_opener)), then
+    /// [`editor_insert_unchecked`](Self::editor_insert_unchecked).
     pub fn editor_insert(
+        &self,
+        id: crate::editor::EditorSessionId,
+        text: &str,
+        actor: PrincipalId,
+    ) -> Result<crate::editor::EditorState, String> {
+        self.require_editor_opener(id, actor)?;
+        self.editor_insert_run(id, text, actor)
+    }
+
+    /// [`editor_insert`](Self::editor_insert) with no owner check, for tests.
+    #[cfg(test)]
+    pub fn editor_insert_unchecked(
+        &self,
+        id: crate::editor::EditorSessionId,
+        text: &str,
+        actor: PrincipalId,
+    ) -> Result<crate::editor::EditorState, String> {
+        self.editor_insert_run(id, text, actor)
+    }
+
+    /// Insert `text` at the session's cursor (for alternate-screen paste) and
+    /// mirror to the block, after any owner check.
+    fn editor_insert_run(
         &self,
         id: crate::editor::EditorSessionId,
         text: &str,
@@ -1872,38 +1950,6 @@ impl Kernel {
         }
         let state = self.publish_current_editor_state(id, state.message)?;
         Ok(state)
-    }
-
-    /// Fetch complete text before an editor splice. Shell reads run in the
-    /// opener's context on the kernel runtime; failures leave the buffer intact.
-    async fn fetch_editor_io(
-        &self,
-        io: kaijutsu_editor::EditorIo,
-        opener: Option<crate::editor::EditorOpener>,
-    ) -> Result<String, String> {
-        match io {
-            kaijutsu_editor::EditorIo::ReadFile(path) => self
-                .file_cache()
-                .try_read_content(&path)
-                .await
-                .map_err(|e| e.to_string()),
-            kaijutsu_editor::EditorIo::ReadShell(cmd) => {
-                // Headless opens cannot infer a working context or identity.
-                let opener = opener.ok_or_else(|| {
-                    format!(
-                        "editor: ':r !{cmd}' needs an opener context — open via \
-                         vi, or use Ctrl+Z to the shell"
-                    )
-                })?;
-                let dispatcher = self.broker.kj_dispatcher().await.ok_or_else(|| {
-                    "editor: ':r !cmd' unavailable — kj dispatcher not wired".to_string()
-                })?;
-                crate::runtime::editor_read::read_shell(dispatcher, ShellIdentity {
-                    requester: opener.principal, performer: opener.performer, reviewer: opener.reviewer,
-                    context: opener.context_id, session: opener.session_id,
-                }, cmd.clone()).await.map_err(|e| format!("editor: ':r !{cmd}' failed: {e}"))
-            }
-        }
     }
 
     /// Current state of an open session.
@@ -2241,16 +2287,15 @@ impl Kernel {
         sessions.0.latest_session_for(submitter)
     }
 
-    /// Re-foreground the submitter's most recent editor session (or any session if headless).
+    /// Re-foreground the submitter's most recent editor session. A principal
+    /// that owns none gets an error, never another principal's session.
     pub async fn resume_editor(
         &self,
         submitter: Option<kaijutsu_types::PrincipalId>,
     ) -> Result<(crate::editor::EditorSessionId, crate::editor::EditorState), String> {
         let (id, state) = {
             let mut sessions = self.editor_sessions.lock();
-            let found = submitter
-                .and_then(|p| sessions.0.latest_session_for(p))
-                .or_else(|| sessions.0.latest_session_any());
+            let found = submitter.and_then(|p| sessions.0.latest_session_for(p));
             let (id, _) = found.ok_or_else(|| "fg: no editor session".to_string())?;
             let state = sessions.0.state(id)?;
             (id, state)
@@ -2425,7 +2470,7 @@ mod tests {
         let st = kernel.editor_keys(id, "i", kaijutsu_types::PrincipalId::system()).await.unwrap();
         assert_eq!(st.mode.as_deref(), Some("-- INSERT --"));
 
-        let st = kernel.editor_insert(id, "PASTE", kaijutsu_types::PrincipalId::system()).unwrap();
+        let st = kernel.editor_insert_unchecked(id, "PASTE", kaijutsu_types::PrincipalId::system()).unwrap();
         assert_eq!(st.text, "PASTEab", "the text lands at the cursor");
         assert_eq!(
             st.mode.as_deref(),
@@ -2444,7 +2489,7 @@ mod tests {
         let (id, st) = kernel.editor_open(path).await.unwrap();
         assert_eq!(st.mode, None, "starts in normal mode");
 
-        let st = kernel.editor_insert(id, "PASTE", kaijutsu_types::PrincipalId::system()).unwrap();
+        let st = kernel.editor_insert_unchecked(id, "PASTE", kaijutsu_types::PrincipalId::system()).unwrap();
         assert_eq!(st.text, "PASTEab", "the text lands at the cursor");
         assert_eq!(
             st.mode, None,
@@ -2459,7 +2504,7 @@ mod tests {
         let path = "/config/rc/coder/create/S00.kai";
 
         let (id, _) = kernel.editor_open(path).await.unwrap();
-        let st = kernel.editor_insert(id, "one\ntwo\nthree\n", kaijutsu_types::PrincipalId::system()).unwrap();
+        let st = kernel.editor_insert_unchecked(id, "one\ntwo\nthree\n", kaijutsu_types::PrincipalId::system()).unwrap();
         assert_eq!(st.text, "one\ntwo\nthree\nend");
     }
 
@@ -2470,7 +2515,7 @@ mod tests {
         let path = "/config/rc/coder/create/S00.kai";
 
         let (id, _) = kernel.editor_open(path).await.unwrap();
-        let st = kernel.editor_insert(id, "X", kaijutsu_types::PrincipalId::system()).unwrap();
+        let st = kernel.editor_insert_unchecked(id, "X", kaijutsu_types::PrincipalId::system()).unwrap();
 
         let info = kernel
             .editor_list()
@@ -2500,7 +2545,7 @@ mod tests {
         let st = kernel.editor_keys(id, ":", kaijutsu_types::PrincipalId::system()).await.unwrap();
         assert_eq!(st.command_line.as_deref(), Some(":"));
 
-        let st = kernel.editor_insert(id, "PASTE", kaijutsu_types::PrincipalId::system()).unwrap();
+        let st = kernel.editor_insert_unchecked(id, "PASTE", kaijutsu_types::PrincipalId::system()).unwrap();
         assert_eq!(st.text, "ab", "the buffer is untouched while ':' is open");
         assert!(
             st.message.is_some(),
@@ -2511,31 +2556,6 @@ mod tests {
             Some(":"),
             "the bar stays open"
         );
-    }
-
-    #[tokio::test]
-    async fn editor_colon_r_reads_a_file_into_the_buffer() {
-        // `:r <file>` slurps a file's contents at the cursor — the async fetch
-        // (try_read_content via the FileDocumentCache) happens inside Kernel::editor_keys
-        // *outside* the session lock; the result mirrors onto the editor's block.
-        let (kernel, dir) = kernel_with_rc_dir().await;
-        // The block we'll edit, and a separate file we'll read into it.
-        write_rc_file(&dir, "coder/create/S00.kai", b"AB");
-        write_rc_file(&dir, "coder/create/snippet.kai", b"INSERTED");
-        let edit_path = "/config/rc/coder/create/S00.kai";
-        let read_path = "/config/rc/coder/create/snippet.kai";
-
-        let (id, st) = kernel.editor_open(edit_path).await.unwrap();
-        assert_eq!(st.text, "AB");
-
-        // Move the cursor one char right (between A and B), then `:r` the file.
-        kernel.editor_keys(id, "l", kaijutsu_types::PrincipalId::system()).await.unwrap();
-        let after = kernel
-            .editor_keys(id, &format!(":r {read_path}<CR>"), kaijutsu_types::PrincipalId::system())
-            .await
-            .unwrap();
-        assert_eq!(after.text, "AINSERTEDB", "file content spliced at the cursor");
-        assert!(after.dirty, ":r dirties the buffer");
     }
 
     #[tokio::test]
@@ -2570,146 +2590,87 @@ mod tests {
         assert_eq!(resumed_id, id, "fg foregrounds the principal's session");
         assert_eq!(st.text, "hello");
 
-        // Shared-trust fallback: even a caller with no recorded session (or no
-        // principal at all — e.g. an opener-less open via the external MCP path)
-        // resumes the most-recent editor.
-        let (fallback_id, _) = kernel.resume_editor(None).await.unwrap();
-        assert_eq!(fallback_id, id, "fg falls back to the most-recent editor");
+        // `fg` never hands a principal another principal's session, nor a
+        // headless one to a caller with no principal.
+        assert!(
+            kernel.resume_editor(Some(PrincipalId::new())).await.is_err(),
+            "fg for a principal that owns no editor fails loud"
+        );
+        assert!(kernel.resume_editor(None).await.is_err(), "fg without a principal fails loud");
+    }
+
+    fn owned_by(principal: PrincipalId) -> crate::editor::EditorOpener {
+        crate::editor::EditorOpener {
+            principal,
+            performer: principal,
+            reviewer: None,
+            context_id: kaijutsu_types::ContextId::new(),
+            session_id: kaijutsu_types::SessionId::new(),
+        }
     }
 
     #[tokio::test]
-    async fn editor_colon_r_shell_runs_in_the_opener_context() {
-        // `:r !cmd` materializes a kaish in the *opener's* context and splices the
-        // command's stdout at the cursor. Wire the dispatcher into the broker (the
-        // production shape — `set_self_arc` + `broker().set_kj_dispatcher`) so
-        // `fetch_editor_io` can reach it.
-        use crate::kj::test_helpers::{
-            install_rc_script_file, register_context, test_dispatcher_rc,
-        };
+    async fn only_the_opener_can_type_into_a_session() {
         use kaijutsu_types::PrincipalId;
-        use kaijutsu_types::SessionId;
-
-        let d = Arc::new(test_dispatcher_rc().await);
-        d.set_self_arc();
-        d.kernel().broker().set_kj_dispatcher(&d).await;
-        let kernel = d.kernel();
-
-        let path = "/config/rc/vitest/create/S00-foo.kai";
-        install_rc_script_file(&d, path, "hello").await;
-
-        // A real registered context for `:r !cmd` to run in.
-        let principal = PrincipalId::system();
-        let context_id = register_context(&d, Some("vi-r"), None, principal);
-        let opener = crate::editor::EditorOpener {
-            principal, performer: principal, reviewer: None,
-            context_id,
-            session_id: SessionId::new(),
-        };
-
-        let (id, _) = kernel
-            .editor_open_as(path, Some(opener))
-            .await
-            .unwrap();
-        // `:r !echo hi` splices the command's stdout at the cursor (buffer top).
-        let state = kernel
-            .editor_keys(id, ":r !echo hi<CR>", kaijutsu_types::PrincipalId::system())
-            .await
-            .unwrap();
-        assert!(
-            state.text.contains("hi"),
-            "':r !echo' must splice command stdout: {:?}",
-            state.text
-        );
-    }
-
-    #[tokio::test]
-    async fn editor_colon_r_shell_rejects_invalid_utf8_before_splicing() {
-        use crate::kj::test_helpers::{install_rc_script_file, register_context, test_dispatcher_rc};
-        let d = Arc::new(test_dispatcher_rc().await);
-        d.set_self_arc();
-        d.kernel().broker().set_kj_dispatcher(&d).await;
-        let principal = PrincipalId::system();
-        let context_id = register_context(&d, Some("vi-binary"), None, principal);
-        let path = "/config/rc/vitest/create/S00-foo.kai";
-        install_rc_script_file(&d, path, "unchanged").await;
-        let opener = crate::editor::EditorOpener { principal, performer: principal, reviewer: None, context_id, session_id: kaijutsu_types::SessionId::new() };
-        let (id, _) = d.kernel().editor_open_as(path, Some(opener)).await.unwrap();
-        let state = d.kernel().editor_keys(id, ":r !echo '/w==' | base64 -d<CR>", kaijutsu_types::PrincipalId::system()).await.unwrap();
-        assert_eq!(state.text, "unchanged", "invalid UTF-8 must not become replacement characters");
-        assert!(state.message.as_deref().unwrap_or("").contains("UTF-8"), "{:?}", state.message);
-        assert!(!state.dirty);
-    }
-
-    #[tokio::test]
-    async fn editor_colon_r_shell_refuses_after_runtime_shutdown() {
-        use crate::kj::test_helpers::{install_rc_script_file, register_context, test_dispatcher_rc};
-        let d = Arc::new(test_dispatcher_rc().await);
-        d.set_self_arc();
-        d.kernel().broker().set_kj_dispatcher(&d).await;
-        let principal = PrincipalId::system();
-        let context_id = register_context(&d, Some("vi-shutdown"), None, principal);
-        let path = "/config/rc/vitest/create/S00-foo.kai";
-        install_rc_script_file(&d, path, "unchanged").await;
-        let opener = crate::editor::EditorOpener { principal, performer: principal, reviewer: None, context_id, session_id: kaijutsu_types::SessionId::new() };
-        let (id, _) = d.kernel().editor_open_as(path, Some(opener)).await.unwrap();
-        d.kernel().shutdown_runtime_worker().await.unwrap();
-        let state = d.kernel().editor_keys(id, ":r !echo must-not-run<CR>", kaijutsu_types::PrincipalId::system()).await.unwrap();
-        assert_eq!(state.text, "unchanged", "shutdown forbids new editor shell execution");
-        assert!(state.message.as_deref().unwrap_or("").contains("shut down"), "{:?}", state.message);
-        assert!(!state.dirty);
-    }
-
-    #[tokio::test]
-    async fn editor_colon_r_shell_without_opener_reports_on_the_status_line() {
-        // A headless open (no opener) has no context to shell out in — `:r !cmd`
-        // must fail loud pointing at the interactive shell, never silently no-op.
-        // "Loud" means the `:` status line (the dialect-level channel), NOT an
-        // RPC error: the session stays open and the message rides the state.
         let (kernel, dir) = kernel_with_rc_dir().await;
-        write_rc_file(&dir, "coder/create/S00.kai", b"hi");
+        write_rc_file(&dir, "coder/create/S00.kai", b"hello");
+        let path = "/config/rc/coder/create/S00.kai";
+        let amy = PrincipalId::new();
+        let model = PrincipalId::new();
+        let (id, _) = kernel.editor_open_as(path, Some(owned_by(amy))).await.unwrap();
 
-        // `editor_open` records no opener.
-        let (id, _) = kernel
-            .editor_open("/config/rc/coder/create/S00.kai")
-            .await
-            .unwrap();
-        let state = kernel
-            .editor_keys(id, ":r !date<CR>", kaijutsu_types::PrincipalId::system())
-            .await
-            .expect("a failed :r does not error the RPC");
-        let msg = state.message.as_deref().expect("the failure reports on the status line");
-        assert!(msg.contains("needs an opener context"), "got: {msg}");
-        assert_eq!(state.text, "hi", "the buffer is untouched");
-        assert!(
-            kernel.editor_state(id).is_ok(),
-            "the session survives a failed :r"
-        );
+        for (what, err) in [
+            ("editor_keys_reply", kernel.editor_keys_reply(id, "iX<Esc>", model).await.err()),
+            ("editor_keys_checked", kernel.editor_keys_checked(id, "iX<Esc>", model, true).await.err()),
+            ("editor_insert", kernel.editor_insert(id, "PASTE", model).err()),
+        ] {
+            let err = err.unwrap_or_else(|| panic!("{what} from a non-opener must be refused"));
+            assert!(err.contains("only its opener"), "{what}: {err}");
+        }
+        assert_eq!(kernel.editor_state(id).unwrap().text, "hello", "refused input leaves the buffer alone");
+
+        let st = kernel.editor_keys_reply(id, "iX<Esc>", amy).await.unwrap().state;
+        assert_eq!(st.text, "Xhello", "the opener types freely");
+        let st = kernel.editor_insert(id, "P", amy).unwrap();
+        assert!(st.text.contains('P'));
+    }
+
+    /// A model working in a person's context opens `vi` as requester = the
+    /// person, performer = the model. Both may type; a player from another
+    /// context may not.
+    #[tokio::test]
+    async fn a_model_that_opened_in_a_persons_context_types_and_strangers_do_not() {
+        use kaijutsu_types::PrincipalId;
+        let (kernel, dir) = kernel_with_rc_dir().await;
+        write_rc_file(&dir, "coder/create/S00.kai", b"hello");
+        let path = "/config/rc/coder/create/S00.kai";
+        let (amy, model, stranger) = (PrincipalId::new(), PrincipalId::new(), PrincipalId::new());
+        let opener = crate::editor::EditorOpener { performer: model, ..owned_by(amy) };
+        let (id, _) = kernel.editor_open_as(path, Some(opener)).await.unwrap();
+
+        let st = kernel.editor_keys_checked(id, "iM<Esc>", model, true).await.unwrap().state;
+        assert_eq!(st.text, "Mhello", "the performer that opened the session types into it");
+        let st = kernel.editor_keys_reply(id, "0iA<Esc>", amy).await.unwrap().state;
+        assert_eq!(st.text, "AMhello", "so does the person it opened for");
+        let err = kernel.editor_keys_checked(id, "iS<Esc>", stranger, true).await.unwrap_err();
+        assert!(err.contains("only its opener"), "{err}");
+        let err = kernel.editor_insert(id, "S", stranger).unwrap_err();
+        assert!(err.contains("only its opener"), "{err}");
+        assert_eq!(kernel.editor_state(id).unwrap().text, "AMhello");
     }
 
     #[tokio::test]
-    async fn editor_colon_r_missing_file_reports_on_the_status_line() {
-        // `:r <missing>` is a dialect-level failure: the fetch error rides the
-        // `:` status line and the session stays open — never a silent no-op,
-        // never an RPC error the GUI can't display.
+    async fn an_ownerless_session_takes_no_key_ingress_input() {
+        use kaijutsu_types::PrincipalId;
         let (kernel, dir) = kernel_with_rc_dir().await;
-        write_rc_file(&dir, "coder/create/S00.kai", b"hi");
-
-        let (id, _) = kernel
-            .editor_open("/config/rc/coder/create/S00.kai")
-            .await
-            .unwrap();
-        let state = kernel
-            .editor_keys(id, ":r /nope/missing.txt<CR>", kaijutsu_types::PrincipalId::system())
-            .await
-            .expect("a missing :r file does not error the RPC");
-        assert!(
-            state.message.is_some(),
-            "the fetch failure reports on the status line"
-        );
-        assert_eq!(state.text, "hi", "the buffer is untouched");
-        // The session is alive and the message is transient.
-        let state = kernel.editor_keys(id, "l", kaijutsu_types::PrincipalId::system()).await.unwrap();
-        assert!(state.message.is_none(), "message clears on the next batch");
+        write_rc_file(&dir, "coder/create/S00.kai", b"hello");
+        let (id, _) = kernel.editor_open("/config/rc/coder/create/S00.kai").await.unwrap();
+        let who = PrincipalId::new();
+        let err = kernel.editor_keys_reply(id, "iX<Esc>", who).await.unwrap_err();
+        assert!(err.contains("no opener"), "{err}");
+        let err = kernel.editor_insert(id, "P", who).unwrap_err();
+        assert!(err.contains("no opener"), "{err}");
+        assert_eq!(kernel.editor_state(id).unwrap().text, "hello");
     }
 
     // ── The gap: the editor never touched the file-document cache ───────────
@@ -2787,7 +2748,7 @@ mod tests {
     async fn editor_insert_never_publishes_a_state_older_than_a_peer_merge() {
         let published = editor_states_published_while_an_edit_waits_to_mark_dirty(|kernel, a| {
             kernel
-                .editor_insert(a, "MINE", kaijutsu_types::PrincipalId::system())
+                .editor_insert_unchecked(a, "MINE", kaijutsu_types::PrincipalId::system())
                 .unwrap();
         })
         .await;
@@ -3405,7 +3366,7 @@ mod tests {
     }
 
 
-    // ── The argument list (`vi a b c`, `:n`, `:N`, `:e`) ──────────────────
+    // ── The argument list (`vi a b c`, `:n`, `:N`) ──────────────────
 
     /// A kernel with `/mem/a.txt`, `/mem/b.txt` and `/mem/c.txt` holding
     /// `alpha`, `beta` and `gamma` on their own lines.
@@ -3502,7 +3463,7 @@ mod tests {
         let me = PrincipalId::system();
         let (id, _) = kernel.editor_open_list(&abc(), None).await.unwrap();
         kernel.editor_keys(id, "x", me).await.unwrap();
-        for line in [":n<CR>", ":last<CR>", ":e /mem/c.txt<CR>"] {
+        for line in [":n<CR>", ":last<CR>"] {
             let st = kernel.editor_keys(id, line, me).await.unwrap();
             assert_eq!(
                 st.message.as_deref(),
@@ -3558,15 +3519,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_reads_in_one_batch_both_land() {
-        let kernel = kernel_with_three_files().await;
-        let me = PrincipalId::system();
-        let (id, _) = kernel.editor_open_list(&abc()[..1], None).await.unwrap();
-        let st = kernel.editor_keys(id, "G$:r /mem/b.txt<CR>:r /mem/c.txt<CR>", me).await.unwrap();
-        assert!(st.text.contains("beta") && st.text.contains("gamma"), "{:?}", st.text);
-    }
-
-    #[tokio::test]
     async fn args_then_a_move_in_one_batch_keeps_the_list_message() {
         let kernel = kernel_with_three_files().await;
         let me = PrincipalId::system();
@@ -3603,13 +3555,13 @@ mod tests {
         let me = PrincipalId::system();
         let (id, _) = kernel.editor_open_list(&abc(), None).await.unwrap();
 
-        let reply = kernel.editor_keys_reply(id, "yy:w<CR>", me).await.unwrap();
+        let reply = kernel.editor_keys_run(id, "yy:w<CR>", me, true).await.unwrap();
         assert_eq!(reply.yank, Some(Yank::lines("alpha")), "the yank before the split");
-        let reply = kernel.editor_keys_reply(id, "j:args<CR>", me).await.unwrap();
+        let reply = kernel.editor_keys_run(id, "j:args<CR>", me, true).await.unwrap();
         assert_eq!(reply.yank, None, "nothing yanked");
-        let reply = kernel.editor_keys_reply(id, "dd", me).await.unwrap();
+        let reply = kernel.editor_keys_run(id, "dd", me, true).await.unwrap();
         assert_eq!(reply.yank, None, "a delete is not a yank");
-        let reply = kernel.editor_keys_reply(id, "yw:args<CR>yy", me).await.unwrap();
+        let reply = kernel.editor_keys_run(id, "yw:args<CR>yy", me, true).await.unwrap();
         assert_eq!(reply.yank, Some(Yank::lines("alpha")), "the latest yank of the parts");
     }
 
@@ -3622,16 +3574,16 @@ mod tests {
         let me = PrincipalId::system();
         let (id, _) = kernel.editor_open_list(&abc(), None).await.unwrap();
 
-        let reply = kernel.editor_keys_reply(id, "yy:n<CR>", me).await.unwrap();
+        let reply = kernel.editor_keys_run(id, "yy:n<CR>", me, true).await.unwrap();
         assert_eq!(reply.state.path, "/mem/b.txt");
         assert_eq!(reply.yank, Some(Yank::lines("alpha")), "yanked in a.txt, reported after the move");
-        let reply = kernel.editor_keys_reply(id, "yy:n<CR>j", me).await.unwrap();
+        let reply = kernel.editor_keys_run(id, "yy:n<CR>j", me, true).await.unwrap();
         assert_eq!(reply.state.path, "/mem/c.txt");
         assert_eq!(reply.yank, Some(Yank::lines("beta")), "a later part that yanks nothing keeps the yank");
-        let reply = kernel.editor_keys_reply(id, ":N<CR>j:n<CR>yw", me).await.unwrap();
+        let reply = kernel.editor_keys_run(id, ":N<CR>j:n<CR>yw", me, true).await.unwrap();
         assert_eq!(reply.state.path, "/mem/c.txt");
         assert_eq!(reply.yank, Some(Yank { text: "three".into(), linewise: false }), "yanked after the move, in c.txt");
-        let reply = kernel.editor_keys_reply(id, ":N<CR>", me).await.unwrap();
+        let reply = kernel.editor_keys_run(id, ":N<CR>", me, true).await.unwrap();
         assert_eq!(reply.yank, None, "moving alone yanks nothing");
     }
 
@@ -3641,7 +3593,7 @@ mod tests {
         let kernel = kernel_with_three_files().await;
         let me = PrincipalId::system();
         let (id, _) = kernel.editor_open_list(&abc(), None).await.unwrap();
-        let reply = kernel.editor_keys_reply(id, "yy:q<CR>", me).await.unwrap();
+        let reply = kernel.editor_keys_run(id, "yy:q<CR>", me, true).await.unwrap();
         assert!(reply.yank.is_some());
     }
 
@@ -3677,22 +3629,6 @@ mod tests {
         let st = kernel.editor_keys(id, ":wN<CR>", me).await.unwrap();
         assert_eq!(st.path, "/mem/b.txt");
         assert_eq!(disk(&kernel, "/mem/c.txt").await, "mma\nthree");
-    }
-
-    #[tokio::test]
-    async fn colon_e_appends_a_new_path_and_moves_to_a_listed_one() {
-        let kernel = kernel_with_three_files().await;
-        let me = PrincipalId::system();
-        let (id, _) = kernel.editor_open_list(&abc()[..2], None).await.unwrap();
-        let st = kernel.editor_keys(id, ":e /mem/c.txt<CR>", me).await.unwrap();
-        assert_eq!((st.path.as_str(), st.arg_index, st.arg_count), ("/mem/c.txt", 2, 3));
-        assert_eq!(st.text, "gamma\nthree");
-        let st = kernel.editor_keys(id, ":e /mem/a.txt<CR>", me).await.unwrap();
-        assert_eq!((st.path.as_str(), st.arg_index, st.arg_count), ("/mem/a.txt", 0, 3));
-
-        let st = kernel.editor_keys(id, ":e /mem/missing.txt<CR>", me).await.unwrap();
-        assert!(st.message.as_deref().is_some_and(|m| m.contains("missing.txt")), "{st:?}");
-        assert_eq!((st.path.as_str(), st.arg_count), ("/mem/a.txt", 3), "a failed :e adds nothing");
     }
 
     /// The keys after a move run in the buffer it landed on.

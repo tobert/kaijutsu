@@ -2668,3 +2668,45 @@ async fn board_read_verbs_emit_the_structured_data_clients_decode() {
     assert_eq!(posts[1]["number"], 2);
     assert_eq!(posts[1]["parent_number"], 1);
 }
+
+/// The reopened draft belongs to the failed session's requester and
+/// performer, not to anyone else.
+#[tokio::test]
+async fn a_kept_board_draft_is_typable_by_requester_and_performer_only() {
+    let d = std::sync::Arc::new(test_dispatcher().await);
+    d.kernel().broker().set_kj_dispatcher(&d).await;
+    let (_root_id, root_ctx) = seed_root(&d);
+    let alice_id = create_character(&d, "alice", false).await;
+    let mut binding = worker_binding();
+    binding.grant(Capability::Editor);
+    let alice_ctx = register_bound_context(&d, "alice-ctx", alice_id, Some(root_ctx), &binding);
+    let requester = caller_as(alice_id, Some(alice_ctx));
+    let performer_id = PrincipalId::new();
+    let performer = requester.clone().with_actor(performer_id, None);
+    let outsider = PrincipalId::new();
+    let stranger = KjCaller::new(crate::invocation::Invocation::new(outsider, Some(alice_ctx), SessionId::new()));
+
+    assert!(d.dispatch(&[s("board"), s("create"), s("notes")], &requester).await.is_ok());
+    assert!(d.dispatch(&[s("board"), s("post"), s("alice/notes"), s("--title"), s("Guide"), s("first")], &requester).await.is_ok());
+    let opened = d
+        .dispatch(&[s("board"), s("reply"), s("alice/notes/guide"), s("--vi")], &performer)
+        .await;
+    let KjResult::Ok { data: Some(open_data), .. } = &opened else { panic!("expected a session, got {opened:?}") };
+    let sid = open_data["session"].as_u64().expect("session id");
+    assert!(d.dispatch(&[s("board"), s("lock"), s("alice/notes/guide")], &requester).await.is_ok());
+    let refused = d
+        .dispatch(&[s("vi"), s("keys"), sid.to_string(), s("iprecious draft<Esc>:wq<CR>")], &performer)
+        .await;
+    let message = refused.message().to_string();
+    let (_, tail) = message
+        .split_once("kept open as vi session ")
+        .unwrap_or_else(|| panic!("the error must name the kept draft: {message}"));
+    let new_sid: u64 = tail.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap();
+
+    let no = d.dispatch(&[s("vi"), s("keys"), new_sid.to_string(), s("iS<Esc>")], &stranger).await;
+    assert!(matches!(no, KjResult::Err(_)), "a third party is refused: {no:?}");
+    for who in [&performer, &requester] {
+        let ok = d.dispatch(&[s("vi"), s("keys"), new_sid.to_string(), s("iA<Esc>")], who).await;
+        assert!(matches!(ok, KjResult::Ok { .. }), "requester and performer type: {ok:?}");
+    }
+}

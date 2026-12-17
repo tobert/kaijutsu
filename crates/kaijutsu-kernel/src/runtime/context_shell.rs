@@ -757,61 +757,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn editor_reads_preserve_performer_and_context_at_open() {
-        for front_door in ["vi", "kj vi open"] {
-            let d = dispatcher_with_full_broker().await;
-            let requester = PrincipalId::new();
-            let performer = PrincipalId::new();
-            let initial = register_context(&d, Some("editor-initial"), None, requester);
-            let switched = register_context(&d, Some("editor-switched"), None, requester);
-            for context in [initial, switched] {
-                grant_broad_binding(&d, context, false).await;
-                d.block_store().create_document(context, kaijutsu_types::DocKind::Conversation, None).unwrap();
-            }
-            use crate::vfs::VfsOps;
-            d.kernel().vfs().write_all(std::path::Path::new("/config/kernel/identity-editor.txt"), b"original").await.unwrap();
-            let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
-            d.kernel().broker().register_silently(Arc::new(IdentityProbe {
-                id: crate::mcp::InstanceId("editor-identity-probe".into()), calls: calls.clone(),
-            }), crate::mcp::InstancePolicy::default()).await.unwrap();
-            let identity = ShellIdentity {
-                requester, performer, reviewer: Some(PrincipalId::new()), context: initial, session: SessionId::new(),
-            };
-            let kaish = EmbeddedKaish::for_context(&d, "editor-identity", identity,
-                ShellPolicy::Agent, ShellCwd::Context, None, Arc::new(NoopBlockSource)).await.unwrap();
-            kaish.set_context_id(switched);
-            let opened = kaish.execute_with_options(&format!("{front_door} /config/kernel/identity-editor.txt"), ExecuteOptions::default()).await.unwrap();
-            assert!(opened.ok(), "{front_door}: {opened:?}");
-            let data = kaish_kernel::interpreter::value_to_json(opened.data.as_ref().unwrap());
-            let session = crate::editor::EditorSessionId::from_u64(data["session"].as_u64().unwrap());
-            // Later shell switches do not retarget an existing editor's read.
-            kaish.set_context_id(initial);
-            let state = d.kernel().editor_keys(session, ":r !kj block create --role user --kind text --content editor-performer; identity-probe<CR>", requester).await.unwrap();
-            let target = crate::editor::resolve_editor_target("/config/kernel/identity-editor.txt", d.kernel().file_cache()).await.unwrap();
-            assert_eq!(d.block_store().get(target.context_id).unwrap().doc.principal_id(), requester,
-                "the shell read keeps the opener identity, but its insertion belongs to the current input actor");
-            let blocks = d.block_store().block_snapshots(switched).unwrap();
-            let block = blocks.iter().find(|block| block.content == "editor-performer")
-                .unwrap_or_else(|| panic!("{front_door}: read must author in context at open; {:?}", state.message));
-            assert_eq!(block.author(), performer, "{front_door}: read must preserve performer");
-            {
-                let calls = calls.lock();
-                assert_eq!(calls.len(), 1, "{front_door}: editor read must reach MCP");
-                let observed = &calls[0];
-                assert_eq!(observed.inv.principal_id, identity.requester);
-                assert_eq!(observed.inv.actor_id, identity.performer);
-                assert_eq!(observed.inv.reviewer_id, identity.reviewer);
-                assert_eq!(observed.inv.session_id, identity.session);
-                assert_eq!(observed.inv.context_id, Some(switched));
-            }
-            let initial_blocks = d.block_store().block_snapshots(initial).unwrap();
-            assert!(initial_blocks.is_empty(), "{front_door}: unexpected initial-context blocks: {initial_blocks:?}");
-            d.kernel().shutdown_runtime_worker().await.unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn read_only_model_shell_refuses_mutating_tools_and_nested_editor_reads() {
+    async fn read_only_model_shell_refuses_mutating_tools_and_editor_keys() {
         use crate::mcp::{CallContext, KernelCallParams, InstanceId};
         use crate::vfs::VfsOps;
         let d = dispatcher_with_full_broker().await;
@@ -835,7 +781,7 @@ mod tests {
             "block_create --role user --kind text --content readonly-must-not-write".to_string(),
             format!("vi {path}"),
             format!("edit {path}"),
-            format!("kj vi keys {} ':r !echo readonly-must-not-write<CR>'", editor.as_u64()),
+            format!("kj vi keys {} 'iX<Esc>'", editor.as_u64()),
             "curl -X POST http://127.0.0.1:9".to_string(),
         ] {
             let result = d.kernel().broker().call_tool(KernelCallParams {

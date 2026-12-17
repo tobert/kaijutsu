@@ -448,7 +448,8 @@ A player's text registers are shared through the kernel's register store: compos
 - **A `ZZ` whose flush fails drops the batch's yank** from the reply.
 - **The app feeds `Esc` and `i` outside its register lending.**
 - **A recovered buffer's dirty test compares normalized text.** The checkpoint and the buffer drop one trailing newline.
-- **A `:e` whose load fails after the path resolved leaves the path in the list.**
+- **Code comments still cite `docs/vi.md`** (~35 places), removed in c1e59d00a with the docs consolidation. Repoint them to `docs/input.md`, or restore a short vi doc.
+- **A join whose load fails after the path resolved leaves the path in the list.**
 - **A recovered cursor never rests past the last character.**
 - **`vi -r` resolves every file of the list at reopen** to drop the ones that no longer open.
 - **A config write to a path an editor session holds leaves the cache stale.**
@@ -549,7 +550,6 @@ An Aperture gateway (e.g. `http://gateway.example.ts.net`) authenticates by Tail
 `Invocation` (`invocation.rs`) is copied whole at the broker, `kj`, and shell hand-offs. Open, from kaibo's review:
 
 - **Projections that drop fields.** `ShellIdentity` (built at `kj/context.rs` `check_cwd`, `kj/fork.rs`, `rc/mod.rs`, `mcp/broker.rs` hook bodies, `mcp/servers/shell.rs`) keeps no `tool_call` or `trace`; turn and rc depth cross by `shell_vars`. `PendingRotation` (`runtime/turn_state.rs`) drops turn and trace. Approval resume (`runtime/approval_resume.rs`) rebuilds a `CallContext` from the ask row, which has no trace column, so an approved command's MCP calls carry no `traceparent`. `EditorOpener` is built from invocation fields twice (`kj/vi.rs`, `kj/board/write.rs`).
-- **The editor's `:r !kj`** (`runtime/editor_read.rs`) seeds no `shell_vars`, so a read inside a turn carries no turn.
 - **A missing context erased to empty bytes.** `kj/gate.rs` `caller_context_bytes` and `kj/gate_policy.rs` `rule_match` turn `None` into `[]` rather than branching. Guarded today by `run_gate` refusing a call made for no context before any row is written (`kj cc send` from an unjoined shell reaches it).
 - **The resource flush bypasses `Broker::read_resource`.** `mcp/broker.rs` re-reads with `server.read_resource(uri, &CallContext::system())`; a resource server that calls `require_context()` would turn every flush into a logged failure.
 - **System calls mint identity.** `CallContext::system()` and `system_for_context()` take a fresh `SessionId` and `KernelId` per call; nothing keys on them yet.

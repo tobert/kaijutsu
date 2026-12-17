@@ -159,6 +159,11 @@ impl KjDispatcher {
                 .editor_open_signaled(&paths, opener)
                 .await
             {
+                Ok((id, _)) if opener.is_none()
+                    && kernel.editor_set_owner(id, &[caller.inv.principal_id, caller.inv.actor_id]).is_err() =>
+                {
+                    KjResult::Err(format!("kj vi open: session {} vanished while opening", id.as_u64()))
+                }
                 Ok((id, st)) => KjResult::ok_with_data(
                     format!(
                         "opened editor session {} on {}{}",
@@ -232,7 +237,7 @@ impl KjDispatcher {
                     Ok(reply) => {
                         let st = reply.state;
                         // A dialect-level failure (bad `:cmd`, dirty-`:q` refusal,
-                        // failed `:r`) rides the status line, not the error path —
+                        // failed `:s`) rides the status line, not the error path —
                         // surface it in the human line so a driver can't miss it.
                         let mut line = format!(
                             "session {session}: {} mode, {} chars",
@@ -294,6 +299,9 @@ impl KjDispatcher {
                     return denied;
                 }
                 let id = EditorSessionId::from_u64(session);
+                if let Err(e) = kernel.require_editor_opener(id, caller.inv.actor_id) {
+                    return KjResult::Err(format!("kj vi save: {e}"));
+                }
                 match kernel.editor_save(id).await {
                     Ok(st) => {
                         // A flush failure (E212) rides `st.message`, not the
@@ -310,6 +318,9 @@ impl KjDispatcher {
             }
             EditorCommand::Quit { session } => {
                 let id = EditorSessionId::from_u64(session);
+                if let Err(e) = kernel.require_editor_opener(id, caller.inv.actor_id) {
+                    return KjResult::Err(format!("kj vi quit: {e}"));
+                }
                 let quit = kernel.editor_close(id, caller.inv.actor_id).await;
                 match quit {
                     Ok(report) => {
@@ -745,16 +756,16 @@ mod tests {
         }
     }
 
-    /// A shared editor keeps its opener for `:r !` reads, but each edit is
-    /// attributed to the player who submitted that input.
+    /// Only the session's opener can type into it: another principal's
+    /// `kj vi keys` and `kj vi insert` are refused with the buffer untouched,
+    /// while the opener's own input is attributed to the opener.
     #[tokio::test]
-    async fn kj_editor_attributes_shared_input_to_the_current_actor() {
+    async fn kj_editor_input_is_the_openers_alone() {
         use kaijutsu_types::PrincipalId;
 
         let d = test_dispatcher_rc().await;
         let opener = test_caller();
-        let actor = PrincipalId::new();
-        let editor = opener.clone().with_actor(actor, opener.inv.reviewer_id);
+        let intruder = opener.clone().with_actor(PrincipalId::new(), opener.inv.reviewer_id);
         let s = |v: &str| v.to_string();
 
         d.dispatch(&[s("rc"), s("add"), s(P), s("--content"), s("hello")], &opener)
@@ -773,49 +784,110 @@ mod tests {
                 .expect("editor block")
         };
 
+        let refused_keys = d
+            .dispatch(&[s("vi"), s("keys"), id.to_string(), s("iX<Esc>")], &intruder)
+            .await;
+        match &refused_keys {
+            KjResult::Err(e) => assert!(
+                e.contains(&format!("session {id}")) && e.contains("only its opener"),
+                "{e}"
+            ),
+            other => panic!("keys from a second principal must be refused: {other:?}"),
+        }
+        let refused_insert = d
+            .dispatch(&[s("vi"), s("insert"), id.to_string(), s("paste")], &intruder)
+            .await;
+        match &refused_insert {
+            KjResult::Err(e) => assert!(e.contains("only its opener"), "{e}"),
+            other => panic!("insert from a second principal must be refused: {other:?}"),
+        }
+        assert_eq!(text(), "hello", "refused input leaves the buffer unchanged");
+
         let keyed = d
-            .dispatch(&[s("vi"), s("keys"), id.to_string(), s("iX<Esc>")], &editor)
+            .dispatch(&[s("vi"), s("keys"), id.to_string(), s("iX<Esc>")], &opener)
             .await;
         assert!(matches!(keyed, KjResult::Ok { .. }), "keys failed: {keyed:?}");
         assert_eq!(text(), "Xhello", "keys must change the block");
-
         assert_eq!(
             d.block_store().get(target.context_id).expect("editor document").doc.principal_id(),
-            actor,
-            "the input actor, not the editor opener, owns the mirrored edit"
+            opener.inv.actor_id,
+            "the opener's input is attributed to the opener"
         );
 
         let pasted = d
-            .dispatch(&[s("vi"), s("insert"), id.to_string(), s("paste")], &editor)
+            .dispatch(&[s("vi"), s("insert"), id.to_string(), s("paste")], &opener)
             .await;
         assert!(matches!(pasted, KjResult::Ok { .. }), "paste failed: {pasted:?}");
         assert!(text().contains("paste"), "paste must change the block: {}", text());
-        assert_eq!(
-            d.block_store().get(target.context_id).expect("editor document").doc.principal_id(),
-            actor,
-            "the input actor owns a pasted edit"
-        );
 
-        let before_read = text().len();
-        let read = d
-            .dispatch(&[s("vi"), s("keys"), id.to_string(), format!(":r {P}<CR>")], &editor)
-            .await;
-        assert!(matches!(read, KjResult::Ok { .. }), ":r failed: {read:?}");
-        assert!(text().len() > before_read, ":r must splice file content: {}", text());
-        assert_eq!(
-            d.block_store().get(target.context_id).expect("editor document").doc.principal_id(),
-            actor,
-            "the input actor owns the asynchronous :r splice"
-        );
-
-        let quit = d.dispatch(&[s("vi"), s("quit"), id.to_string()], &editor).await;
+        let quit = d.dispatch(&[s("vi"), s("quit"), id.to_string()], &opener).await;
         assert!(matches!(quit, KjResult::Ok { .. }), "quit failed: {quit:?}");
         assert_eq!(text(), "hello", "quit must restore the original block");
-        assert_eq!(
-            d.block_store().get(target.context_id).expect("editor document").doc.principal_id(),
-            actor,
-            "the input actor owns a rollback that rewrites the block"
-        );
+    }
+
+    /// A stranger can neither flush nor roll back someone else's buffer.
+    #[tokio::test]
+    async fn kj_vi_save_and_quit_refuse_a_stranger() {
+        use kaijutsu_types::PrincipalId;
+        let d = test_dispatcher_rc().await;
+        let opener = test_caller();
+        let stranger = opener.clone().with_actor(PrincipalId::new(), None);
+        let s = |v: &str| v.to_string();
+        d.dispatch(&[s("rc"), s("add"), s(P), s("--content"), s("hello")], &opener).await;
+        let id = session_of(&d.dispatch(&[s("vi"), s("open"), s(P)], &opener).await);
+        d.dispatch(&[s("vi"), s("keys"), id.to_string(), s("iX<Esc>")], &opener).await;
+
+        for verb in ["save", "quit"] {
+            match d.dispatch(&[s("vi"), s(verb), id.to_string()], &stranger).await {
+                KjResult::Err(e) => assert!(e.contains("only its opener"), "{verb}: {e}"),
+                other => panic!("{verb} from a stranger must be refused: {other:?}"),
+            }
+        }
+        let st = d.kernel().editor_state(crate::editor::EditorSessionId::from_u64(id)).expect("the session survives");
+        assert_eq!(st.text, "Xhello", "the stranger's quit rolled nothing back");
+        assert!(st.dirty, "the stranger's save checkpointed nothing");
+        let quit = d.dispatch(&[s("vi"), s("quit"), id.to_string()], &opener).await;
+        assert!(matches!(quit, KjResult::Ok { .. }), "the opener can quit: {quit:?}");
+    }
+
+    /// A caller with no joined context opens a session with no opener; the
+    /// caller still types into it and a stranger does not.
+    #[tokio::test]
+    async fn kj_vi_open_without_a_context_belongs_to_its_caller() {
+        use kaijutsu_types::PrincipalId;
+        let d = test_dispatcher_rc().await;
+        let mut caller = test_caller();
+        let s = |v: &str| v.to_string();
+        d.dispatch(&[s("rc"), s("add"), s(P), s("--content"), s("hello")], &caller).await;
+        caller.inv.context_id = None;
+        let stranger = caller.clone().with_actor(PrincipalId::new(), None);
+        let id = session_of(&d.dispatch(&[s("vi"), s("open"), s(P)], &caller).await);
+
+        let refused = d.dispatch(&[s("vi"), s("keys"), id.to_string(), s("iS<Esc>")], &stranger).await;
+        assert!(matches!(refused, KjResult::Err(_)), "a stranger is refused: {refused:?}");
+        let keyed = d.dispatch(&[s("vi"), s("keys"), id.to_string(), s("iX<Esc>")], &caller).await;
+        assert!(matches!(keyed, KjResult::Ok { .. }), "the opener types into its own session: {keyed:?}");
+    }
+
+    /// The incident shape: a `:r !cmd` line from the opener changes nothing and
+    /// says it is not an editor command.
+    #[tokio::test]
+    async fn kj_vi_keys_colon_r_bang_is_not_an_editor_command() {
+        let d = test_dispatcher_rc().await;
+        let opener = test_caller();
+        let s = |v: &str| v.to_string();
+        d.dispatch(&[s("rc"), s("add"), s(P), s("--content"), s("hello")], &opener).await;
+        let id = session_of(&d.dispatch(&[s("vi"), s("open"), s(P)], &opener).await);
+        let r = d
+            .dispatch(&[s("vi"), s("keys"), id.to_string(), s(":r !echo pwned<CR>")], &opener)
+            .await;
+        match r {
+            KjResult::Ok { message, data: Some(dd), .. } => {
+                assert!(message.contains("Not an editor command"), "{message}");
+                assert_eq!(dd["text"], "hello", "the block is unchanged");
+            }
+            other => panic!("expected ok-with-data, got {other:?}"),
+        }
     }
 
     /// `kj vi insert` refuses while the `:` command line is open — the

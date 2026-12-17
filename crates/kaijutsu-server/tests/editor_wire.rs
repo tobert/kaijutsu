@@ -18,17 +18,15 @@ use kaijutsu_client::{EditorState, EditorYank, PeerConfig, ServerEvent, editor_e
 const RC_PATH: &str = "/config/rc/kohai/create/S00-stance.kai";
 
 #[test]
-fn shared_editor_input_and_rollback_use_the_authenticated_player() {
+fn editor_input_and_rollback_use_the_authenticated_player() {
     run_local(|| async {
         let (addr, owner) = common::start_server_with_kernel_handle().await;
         let client = connect_client(addr).await;
         let (handle, _) = client.bind_kernel().await.unwrap();
         let context = create_context(&handle, "editor-input-actor").await.unwrap();
         let actor = owner.kernel_db.lock().get_context(context).unwrap().unwrap().created_by;
-        let opener = kaijutsu_types::PrincipalId::new();
-        assert_ne!(actor, opener);
-        let (session, initial) = owner.kernel.editor_open_as(RC_PATH, Some(kaijutsu_kernel::editor::EditorOpener {
-            principal: opener, performer: opener, reviewer: None, context_id: context,
+        let (session, _) = owner.kernel.editor_open_as(RC_PATH, Some(kaijutsu_kernel::editor::EditorOpener {
+            principal: actor, performer: actor, reviewer: None, context_id: context,
             session_id: kaijutsu_types::SessionId::new(),
         })).await.unwrap();
         let target = kaijutsu_kernel::editor::resolve_editor_target(RC_PATH, owner.kernel.file_cache())
@@ -36,7 +34,7 @@ fn shared_editor_input_and_rollback_use_the_authenticated_player() {
         let original = owner.documents.get_non_draft_snapshot(target.context_id, &target.block_id)
             .unwrap().unwrap().content;
         let assert_actor = || assert_eq!(owner.documents.get(target.context_id).unwrap().doc.principal_id(), actor,
-            "a shared editor mutation must use its current input actor, not the opener or store default");
+            "an editor mutation must use the authenticated player, not the store default");
 
         let state = handle.editor_keys(session.as_u64(), "iKEY<Esc>").await.unwrap();
         assert!(state.text.starts_with("KEY"));
@@ -44,15 +42,73 @@ fn shared_editor_input_and_rollback_use_the_authenticated_player() {
         let state = handle.editor_insert(session.as_u64(), "PASTE").await.unwrap();
         assert!(state.text.contains("PASTE"));
         assert_actor();
-        let state = handle.editor_keys(session.as_u64(), &format!(":r {RC_PATH}<CR>")).await.unwrap();
-        assert!(state.text.len() > initial.text.len());
-        assert_actor();
         handle.editor_quit(session.as_u64()).await.unwrap();
         assert_actor();
         let restored = owner.documents.get_non_draft_snapshot(target.context_id, &target.block_id)
             .unwrap().unwrap();
         assert_eq!(restored.content, original);
         owner.kernel.shutdown_runtime_worker().await.unwrap();
+    });
+}
+
+/// A connection whose principal did not open the session cannot type into it:
+/// `editorKeys` and `editorInsert` refuse and the buffer stays as it was.
+#[test]
+fn another_principals_connection_cannot_type_into_an_editor_over_the_wire() {
+    run_local(|| async {
+        let (addr, owner) = common::start_server_with_kernel_handle().await;
+        let client = connect_client(addr).await;
+        let (handle, _) = client.bind_kernel().await.unwrap();
+        let context = create_context(&handle, "editor-not-yours").await.unwrap();
+        let opener = kaijutsu_types::PrincipalId::new();
+        let (session, initial) = owner.kernel.editor_open_as(RC_PATH, Some(kaijutsu_kernel::editor::EditorOpener {
+            principal: opener, performer: opener, reviewer: None, context_id: context,
+            session_id: kaijutsu_types::SessionId::new(),
+        })).await.unwrap();
+
+        let keys = handle.editor_keys(session.as_u64(), "iINTRUDER<Esc>").await.unwrap_err().to_string();
+        assert!(keys.contains("only its opener"), "{keys}");
+        let paste = handle.editor_insert(session.as_u64(), "INTRUDER").await.unwrap_err().to_string();
+        assert!(paste.contains("only its opener"), "{paste}");
+        let save = handle.editor_save(session.as_u64()).await.unwrap_err().to_string();
+        assert!(save.contains("only its opener"), "{save}");
+        let quit = handle.editor_quit(session.as_u64()).await.unwrap_err().to_string();
+        assert!(quit.contains("only its opener"), "{quit}");
+        assert_eq!(owner.kernel.editor_state(session).unwrap().text, initial.text, "the session survives");
+        owner.kernel.shutdown_runtime_worker().await.unwrap();
+    });
+}
+
+/// The incident shape over the wire: the opener's `:r !cmd` changes nothing
+/// and reports "Not an editor command".
+#[test]
+fn colon_r_bang_is_not_an_editor_command_over_the_wire() {
+    run_local(|| async {
+        let addr = start_server().await;
+        let client = connect_client(addr).await;
+        let (kernel, _) = client.bind_kernel().await.unwrap();
+        let opened = kernel.editor_open(RC_PATH).await.unwrap();
+        let after = kernel.editor_keys(opened.session, ":r !echo pwned<CR>").await.unwrap();
+        assert_eq!(after.text, opened.text);
+        assert!(!after.dirty);
+        assert!(after.message.as_deref().unwrap_or("").contains("Not an editor command"), "{after:?}");
+    });
+}
+
+/// A session the wire `editorOpen` opened for principal A takes no keys from
+/// principal B, while A's other connection still types.
+#[test]
+fn a_headless_wire_session_refuses_another_principals_keys() {
+    run_local(|| async {
+        let p = register_players().await;
+        let session = p.a1.editor_open(RC_PATH).await.unwrap().session;
+        let err = p.other.editor_keys(session, "iB<Esc>").await.unwrap_err().to_string();
+        assert!(err.contains("only its opener"), "{err}");
+        let err = p.other.editor_insert(session, "B").await.unwrap_err().to_string();
+        assert!(err.contains("only its opener"), "{err}");
+        let st = p.a2.editor_keys(session, "iA<Esc>").await.unwrap();
+        assert!(st.text.starts_with('A'), "the owner's other connection types");
+        p.a1.editor_quit(session).await.unwrap();
     });
 }
 
@@ -70,7 +126,7 @@ fn an_argument_list_moves_over_the_wire_and_a_second_open_joins_it() {
         let (callback, mut rx) = editor_events_channel(64);
         handle.subscribe_editor(callback).await.unwrap();
 
-        let amy = kaijutsu_types::PrincipalId::new();
+        let amy = owner.kernel_db.lock().get_context(context).unwrap().unwrap().created_by;
         let opener = || kaijutsu_kernel::editor::EditorOpener {
             principal: amy, performer: amy, reviewer: None, context_id: context,
             session_id: kaijutsu_types::SessionId::new(),
@@ -735,66 +791,6 @@ fn dirty_quit_refusal_reports_on_the_status_line_over_the_wire() {
 }
 
 #[test]
-fn colon_r_reads_a_file_into_the_buffer_over_the_wire() {
-    // Slice 3: `:r <file>` fetches content (VFS) inside the now-async editor_keys
-    // and splices it at the cursor. Read the editor's own seeded file into itself
-    // at the top — the buffer grows and still contains the original content.
-    run_local(|| async {
-        let addr = start_server().await;
-        let client = connect_client(addr).await;
-        let (kernel, _) = client.bind_kernel().await.unwrap();
-
-        let opened = kernel.editor_open(RC_PATH).await.unwrap();
-        let session = opened.session;
-        let original = opened.text.clone();
-        assert!(!original.is_empty());
-
-        // Cursor opens at the top; `:r` splices the file's content before it.
-        let after = kernel
-            .editor_keys(session, &format!(":r {RC_PATH}<CR>"))
-            .await
-            .unwrap();
-        assert!(
-            after.text.len() > original.len(),
-            "`:r` grew the buffer with the file's content"
-        );
-        assert!(after.text.contains(original.trim()), "the original content survives");
-        assert!(after.dirty, "`:r` dirties the buffer");
-        assert_eq!(after.command_line, None, "the bar closed after submit");
-
-        // Discard so the seeded rc isn't left mutated (ephemeral server anyway).
-        kernel.editor_keys(session, ":q!<CR>").await.unwrap();
-    });
-}
-
-#[test]
-fn editor_shell_reads_complete_text_and_refuses_binary_over_the_wire() {
-    run_local(|| async {
-        let addr = start_server().await;
-        let client = connect_client(addr).await;
-        let (kernel, _) = client.bind_kernel().await.unwrap();
-        let context = create_context(&kernel, "editor-read").await.unwrap();
-        let opened = kernel.execute_kj(context, &["vi".into(), "open".into(), RC_PATH.into()]).await.unwrap();
-        assert_eq!(opened.exit_code, 0, "{opened:?}");
-        let session = opened.data.unwrap()["session"].as_u64().unwrap();
-        let original = kernel.editor_state(session).await.unwrap();
-        let rejected = kernel.editor_keys(session, ":r !echo '/w==' | base64 -d<CR>").await.unwrap();
-        assert_eq!(rejected.text, original.text);
-        assert_eq!(rejected.dirty, original.dirty);
-        assert!(rejected.message.as_deref().unwrap_or("").contains("UTF-8"), "{rejected:?}");
-        let limited = kernel.editor_keys(session,
-            ":r !kaish-output-limit set 1; echo preview-must-not-land<CR>").await.unwrap();
-        assert_eq!(limited.text, original.text);
-        assert!(!limited.dirty);
-        assert!(limited.message.as_deref().unwrap_or("").contains("truncated"), "{limited:?}");
-        let accepted = kernel.editor_keys(session, ":r !echo complete-read<CR>").await.unwrap();
-        assert_eq!(accepted.text, format!("complete-read\n{}", original.text));
-        assert!(accepted.dirty);
-        kernel.editor_keys(session, ":q!<CR>").await.unwrap();
-    });
-}
-
-#[test]
 fn read_only_model_shell_cannot_drive_editor_mutations_over_the_wire() {
     run_local(|| async {
         let addr = start_server().await;
@@ -811,7 +807,7 @@ fn read_only_model_shell_cannot_drive_editor_mutations_over_the_wire() {
         let session = opened.data.unwrap()["session"].as_u64().unwrap();
         let original = kernel.editor_state(session).await.unwrap();
         for command in [
-            format!("kj vi keys {session} ':r !echo must-not-land<CR>'"),
+            format!("kj vi keys {session} 'iX<Esc>'"),
             "kj block $(echo create) --role user --kind text --content must-not-land".to_string(),
             "block_create --role user --kind text --content must-not-land".to_string(),
         ] {
@@ -827,8 +823,8 @@ fn read_only_model_shell_cannot_drive_editor_mutations_over_the_wire() {
         let (_, content, status) = common::shell_exec_wait(&kernel,
             "shell_readonly --command 'kj vi list'", context).await;
         assert_eq!(status, kaijutsu_types::Status::Done, "{content}");
-        let direct = kernel.editor_keys(session, ":r !echo direct-read<CR>").await.unwrap();
-        assert_eq!(direct.text, format!("direct-read\n{}", original.text));
+        let direct = kernel.editor_keys(session, "iX<Esc>").await.unwrap();
+        assert_eq!(direct.text, format!("X{}", original.text), "the opener's own connection can type");
         kernel.editor_keys(session, ":q!<CR>").await.unwrap();
     });
 }
@@ -903,7 +899,7 @@ fn wire_quit_settles_the_rolled_back_file_and_deletes_the_record() {
         let client = connect_client(addr).await;
         let (handle, _) = client.bind_kernel().await.unwrap();
         let context = create_context(&handle, "editor-quit-settle").await.unwrap();
-        let opener = kaijutsu_types::PrincipalId::new();
+        let opener = owner.kernel_db.lock().get_context(context).unwrap().unwrap().created_by;
         let (session, _) = owner.kernel.editor_open_as(RC_PATH, Some(kaijutsu_kernel::editor::EditorOpener {
             principal: opener, performer: opener, reviewer: None, context_id: context,
             session_id: kaijutsu_types::SessionId::new(),

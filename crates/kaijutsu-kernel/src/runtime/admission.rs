@@ -73,7 +73,7 @@ mod tests {
 
     #[tokio::test]
     async fn accepted_shell_preparation_survives_archive_before_worker_entry() {
-        for path in ["interactive", "structured", "quiet", "streaming", "editor"] {
+        for path in ["interactive", "structured", "quiet", "streaming"] {
             let dispatcher = Arc::new(test_dispatcher_persistent().await);
             dispatcher.set_self_arc();
             let kernel = dispatcher.kernel();
@@ -104,8 +104,6 @@ mod tests {
                     "streaming" => crate::runtime::streaming::execute(kernel, identity, crate::runtime::context_shell::ShellPolicy::Agent,
                         "echo admitted-before-archive".into(), tokio_util::sync::CancellationToken::new())
                         .await.unwrap().unwrap().completed.await.unwrap().unwrap().envelope().stdout,
-                    "editor" => crate::runtime::editor_read::read_shell(dispatcher.clone(), identity,
-                        "echo admitted-before-archive".into()).await.unwrap(),
                     _ => unreachable!(),
                 }
             };

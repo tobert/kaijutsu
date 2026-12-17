@@ -81,8 +81,8 @@ pub enum CloseRequest {
 /// pattern, now for the command line. The kernel consumes a batch via
 /// [`take_commands`](EditorCore::take_commands).
 ///
-/// Dialect: `:w :q :wq :q! :x :w!` and argument-list verbs (`:n`, `:N`, `:e`).
-/// Substitute and read are handled separately and do not surface here.
+/// Dialect: `:w :q :wq :q! :x :w!` and argument-list verbs (`:n`, `:N`, `:first`, `:last`).
+/// Substitute is handled separately and do not surface here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandRequest {
     /// `:w` / `:w!` — checkpoint (save) the buffer; stay open. `force` (`!`)
@@ -93,7 +93,7 @@ pub enum CommandRequest {
     /// checkpoint; without it a *dirty* buffer must refuse (vim's "No write
     /// since last change"), which is the kernel's call to make.
     Quit { force: bool },
-    /// `:n`, `:N`, `:first`, `:last`, `:e path` — move to another file of the
+    /// `:n`, `:N`, `:first`, `:last`, or the kernel's own join — move to another file of the
     /// session's argument list. Without `force` (`!`) the kernel refuses to
     /// leave a buffer that differs from its checkpoint; with it, the buffer
     /// stays dirty and hidden. Always the last request of its line.
@@ -113,7 +113,7 @@ pub enum ArgMove {
     First,
     /// `:last`.
     Last,
-    /// `:e path` — the file at `path`, appended to the list when it is not
+    /// The file at `path` (the kernel's join; there is no `:e`), appended to the list when it is not
     /// already in it.
     Edit(String),
 }
@@ -124,19 +124,6 @@ pub enum ArgMove {
 /// move, that is the buffer the move landed on.
 #[derive(Debug)]
 pub struct PendingKeys(Vec<TerminalKey>);
-
-/// An **async** I/O intent the editor surfaced (`:r`) — content the kernel must
-/// fetch (it owns the VFS / `EmbeddedKaish`; `kaijutsu-editor` is pure), then
-/// feed back via [`insert_at_cursor`](EditorCore::insert_at_cursor). Surfaced
-/// via [`take_io`](EditorCore::take_io). The kernel awaits the fetch *outside*
-/// the session lock, so `EditorCore` never crosses the await.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EditorIo {
-    /// `:r <path>` — read the file's contents and insert at the cursor.
-    ReadFile(String),
-    /// `:r !cmd` — run the command and insert its stdout at the cursor.
-    ReadShell(String),
-}
 
 /// vi's registers, moved from one [`EditorCore`] to the next so a yank or
 /// delete outlives the editor it was made in: the unnamed register, `"0`,
@@ -414,11 +401,6 @@ pub struct EditorCore {
     /// per-keystroke diff turns it into [`EditOp`]s the kernel mirrors (unlike
     /// `:w`/`:q`, substitute is an *edit*, not a session-lifecycle command).
     pending_substitution: Option<Substitution>,
-    /// A `:r` read intent submitted during the current `apply_keys`. Unlike
-    /// substitute, it can't be fulfilled here (async VFS/kaish I/O) — the kernel
-    /// takes it via [`take_io`](EditorCore::take_io), fetches, and calls
-    /// [`insert_at_cursor`](EditorCore::insert_at_cursor).
-    pending_io: Option<EditorIo>,
     /// The keys an intent for the kernel left unfed, awaiting the kernel via
     /// [`take_rest`](EditorCore::take_rest).
     pending_rest: Option<PendingKeys>,
@@ -457,7 +439,6 @@ impl EditorCore {
             pending_close: None,
             pending_commands: None,
             pending_substitution: None,
-            pending_io: None,
             pending_rest: None,
             register_writes: Vec::new(),
         }
@@ -565,13 +546,6 @@ impl EditorCore {
         self.pending_commands.take()
     }
 
-    /// Take any `:r` read intent the last `apply_keys` submitted. The kernel
-    /// fetches the content (VFS / kaish) and feeds it back via
-    /// [`insert_at_cursor`](Self::insert_at_cursor).
-    pub fn take_io(&mut self) -> Option<EditorIo> {
-        self.pending_io.take()
-    }
-
     /// Take the keys the last batch left unfed because an intent for the
     /// kernel stopped it. `None` when the batch ran to its end. The kernel
     /// acts on the intent, then feeds them to the current buffer (the one a
@@ -582,21 +556,16 @@ impl EditorCore {
 
     /// Insert `text` at the leader cursor, returning the char-indexed
     /// [`EditOp`]s for the kernel to mirror onto the kernel block. The cursor ends
-    /// just past the inserted text. Used by the kernel to complete a `:r` after
-    /// the async fetch. `set_text` resets undo (a bulk paste is disruptive
-    /// anyway — same trade-off as `:s`).
+    /// just past the inserted text. `set_text` resets undo (a bulk paste is
+    /// disruptive anyway — same trade-off as `:s`).
     pub fn insert_at_cursor(&mut self, text: &str) -> Vec<EditOp> {
         let at = self.cursor();
         self.insert_at(text, at)
     }
 
-    /// Insert `text` at an **explicit** char offset (clamped), returning the
-    /// EditOps to mirror. The kernel uses this for `:r`: it captures the cursor
-    /// at `:r`-submit time and inserts *there*, so a concurrent keystroke that
-    /// moved the cursor during the async fetch can't make the read land at the
-    /// wrong spot (the "wandering cursor" race). The leader moves to the end of
-    /// the insertion (vim's `:r` cursor behavior).
-    pub fn insert_at(&mut self, text: &str, offset: usize) -> Vec<EditOp> {
+    /// Insert `text` at a char offset (clamped), returning the EditOps to
+    /// mirror. The leader moves to the end of the insertion.
+    fn insert_at(&mut self, text: &str, offset: usize) -> Vec<EditOp> {
         if text.is_empty() {
             return Vec::new();
         }
@@ -764,11 +733,11 @@ impl EditorCore {
     }
 
     /// Whether the batch so far left an intent for the kernel: a `ZZ`/`ZQ`,
-    /// a `:` line's commands or error, a failed search, or a `:r`. Each has
+    /// a `:` line's commands or error, or a failed search. Each has
     /// one slot, so the batch stops here rather than let a later key
     /// overwrite it.
     fn has_intent(&self) -> bool {
-        self.pending_close.is_some() || self.pending_commands.is_some() || self.pending_io.is_some()
+        self.pending_close.is_some() || self.pending_commands.is_some()
     }
 
     /// Feed one already-decoded terminal key — the seam a crossterm client
@@ -778,8 +747,8 @@ impl EditorCore {
     /// its own event through unchanged.
     ///
     /// One key is one batch: the `ZZ`/`:`-line intents
-    /// ([`take_close`](Self::take_close), [`take_commands`](Self::take_commands),
-    /// [`take_io`](Self::take_io)) reflect this key alone.
+    /// ([`take_close`](Self::take_close), [`take_commands`](Self::take_commands))
+    /// reflect this key alone.
     pub fn apply_key_event(&mut self, key: KeyEvent) -> Vec<EditOp> {
         self.start_batch();
         self.feed_key(TerminalKey::from(key))
@@ -791,7 +760,6 @@ impl EditorCore {
         self.pending_close = None;
         self.pending_commands = None;
         self.pending_substitution = None;
-        self.pending_io = None;
         self.pending_rest = None;
     }
 
@@ -857,9 +825,6 @@ impl EditorCore {
                         }
                         Ok(ParsedLine::Substitute(sub)) => {
                             self.pending_substitution = Some(sub);
-                        }
-                        Ok(ParsedLine::Io(io)) => {
-                            self.pending_io = Some(io);
                         }
                         Err(e) => self.pending_commands = Some(Err(e)),
                     }
@@ -1103,12 +1068,10 @@ fn strip_one_trailing_newline(s: &str) -> String {
 }
 
 /// What a submitted `:`-line parsed into. Lifecycle verbs ([`CommandRequest`])
-/// are handed to the kernel; a [`Substitution`] is applied to the buffer here;
-/// an [`EditorIo`] is handed to the kernel to fetch.
+/// are handed to the kernel; a [`Substitution`] is applied to the buffer here.
 enum ParsedLine {
     Commands(Vec<CommandRequest>),
     Substitute(Substitution),
-    Io(EditorIo),
 }
 
 /// Parse the ex-command dialect. Substitute (`[range]s/pat/rep/flags`) is
@@ -1121,9 +1084,6 @@ fn parse_ex_command(body: &str) -> Result<ParsedLine, String> {
 
     if let Some(sub) = parse_substitute(body)? {
         return Ok(ParsedLine::Substitute(sub));
-    }
-    if let Some(io) = parse_read(body)? {
-        return Ok(ParsedLine::Io(io));
     }
 
     // The line is `[count]verb[!] [argument]`. A `!` forces only when it is
@@ -1149,15 +1109,6 @@ fn parse_ex_command(body: &str) -> Result<ParsedLine, String> {
         },
     };
     let unknown = || Err(format!("Not an editor command: :{body}"));
-    if matches!(verb, "e" | "edit") {
-        if count.is_some() {
-            return Err("No range allowed".to_string());
-        }
-        if arg.is_empty() {
-            return Err(format!("'{verb}' requires a file path"));
-        }
-        return Ok(ParsedLine::Commands(vec![Go { to: ArgMove::Edit(arg.to_string()), force }]));
-    }
     if !arg.is_empty() {
         return unknown();
     }
@@ -1278,53 +1229,6 @@ fn parse_substitute(body: &str) -> Result<Option<Substitution>, String> {
         range,
         global,
     }))
-}
-
-/// Recognize and parse a read line (`:r <file>`, `:r !cmd`, `:r!cmd`, and the
-/// `read` spellings). Returns `Ok(None)` when `body` isn't a read command (the
-/// caller falls through to the lifecycle verbs), `Ok(Some)` when it parses, and
-/// `Err` for a malformed read (`:r` with no argument) — fail loud.
-fn parse_read(body: &str) -> Result<Option<EditorIo>, String> {
-    // Strip the `read`/`r` verb. `read` is tried first so `readme` doesn't read
-    // as `r`+`eadme`; the remainder must then begin with whitespace or `!`
-    // (else it's a longer word like `readme`, not the read command).
-    let after = if let Some(a) = body.strip_prefix("read") {
-        a
-    } else if let Some(a) = body.strip_prefix('r') {
-        a
-    } else {
-        return Ok(None);
-    };
-
-    if let Some(cmd) = after.strip_prefix('!') {
-        return read_shell(cmd); // `:r!cmd`
-    }
-    let Some(arg) = after.strip_prefix(char::is_whitespace) else {
-        // `after` is empty (`:r`/`:read`) or a non-space continuation (`readme`).
-        return if after.is_empty() {
-            Err("'r' requires a file or !command".to_string())
-        } else {
-            Ok(None)
-        };
-    };
-    let arg = arg.trim();
-    if let Some(cmd) = arg.strip_prefix('!') {
-        read_shell(cmd)
-    } else if arg.is_empty() {
-        Err("'r' requires a file path".to_string())
-    } else {
-        Ok(Some(EditorIo::ReadFile(arg.to_string())))
-    }
-}
-
-/// Build a `:r !cmd` shell-read intent, erroring on an empty command.
-fn read_shell(cmd: &str) -> Result<Option<EditorIo>, String> {
-    let cmd = cmd.trim();
-    if cmd.is_empty() {
-        Err("'r !' requires a command".to_string())
-    } else {
-        Ok(Some(EditorIo::ReadShell(cmd.to_string())))
-    }
 }
 
 /// Split a leading line-range off a command body, returning the range and the
@@ -1747,7 +1651,7 @@ mod tests {
         ]);
     }
 
-    // ── The argument list (`:n`, `:N`, `:e`, …) ─────────────────────────────
+    // ── The argument list (`:n`, `:N`, `:first`, …) ─────────────────────────────
 
     fn go(to: ArgMove, force: bool) -> CommandRequest {
         CommandRequest::Go { to, force }
@@ -1783,9 +1687,6 @@ mod tests {
                 ":wN<CR>",
                 vec![CommandRequest::Write { force: false }, go(ArgMove::Prev(1), false)],
             ),
-            (":e notes.md<CR>", vec![go(ArgMove::Edit("notes.md".into()), false)]),
-            (":edit /a/b.rs<CR>", vec![go(ArgMove::Edit("/a/b.rs".into()), false)]),
-            (":e! b.rs<CR>", vec![go(ArgMove::Edit("b.rs".into()), true)]),
         ];
         for (keys, want) in cases {
             let mut ed = EditorCore::new("hi");
@@ -1797,8 +1698,6 @@ mod tests {
     #[test]
     fn argument_list_verbs_refuse_malformed_lines() {
         for (keys, want) in [
-            (":e<CR>", "requires a file path"),
-            (":e!<CR>", "requires a file path"),
             (":0n<CR>", "Positive count required"),
             (":2w<CR>", "No range allowed"),
             (":2first<CR>", "No range allowed"),
@@ -1839,13 +1738,6 @@ mod tests {
         let rest = ed.take_rest().expect("the :n comes back");
         ed.apply_pending(rest);
         assert_eq!(commands(&mut ed), vec![go(ArgMove::Next(1), false)]);
-
-        let mut ed = EditorCore::new("one");
-        ed.apply_keys(":r a<CR>:r b<CR>");
-        assert_eq!(ed.take_io(), Some(EditorIo::ReadFile("a".into())));
-        let rest = ed_rest(&mut ed);
-        ed.apply_pending(rest);
-        assert_eq!(ed.take_io(), Some(EditorIo::ReadFile("b".into())));
 
         let mut ed = EditorCore::new("one");
         ed.apply_keys(":args<CR>x");
@@ -2047,61 +1939,65 @@ mod tests {
         }
     }
 
-    // ── Read (`:r`) — the intent + the kernel-fed insertion ──────────────────
+    // ── Removed verbs — `:r`, `:r !cmd`, `:e` ────────────────────────────────
     //
-    // `:r` is async (the kernel fetches), so EditorCore only emits the intent;
-    // `insert_at_cursor` is the pure half the kernel calls after the fetch.
+    // The ex dialect reads no files and runs no commands. Pulling text in is
+    // the Ctrl-Z shell's job, so these lines fail loud like any unknown verb.
 
-    mod read {
+    mod removed_verbs {
         use super::*;
 
-        fn io(keys: &str) -> EditorIo {
-            let mut ed = EditorCore::new("hello");
-            ed.apply_keys(keys);
-            ed.take_io().expect("a read intent was submitted")
+        #[test]
+        fn read_and_edit_lines_are_not_editor_commands() {
+            for line in [
+                ":r notes.txt",
+                ":read notes.txt",
+                ":r !date",
+                ":r!date",
+                ":read !ls -la",
+                ":e other.md",
+                ":edit /a/b.rs",
+                ":e! b.rs",
+                ":r",
+                ":e",
+            ] {
+                let mut ed = EditorCore::new("hello");
+                let ops = ed.apply_keys(&format!("{line}<CR>"));
+                assert!(ops.is_empty(), "{line} must not edit");
+                assert_eq!(ed.text(), "hello", "{line}");
+                let err = ed
+                    .take_commands()
+                    .expect("a submitted line reports")
+                    .expect_err(line);
+                assert_eq!(err, format!("Not an editor command: {line}"), "{line}");
+            }
+        }
+    }
+
+    // ── Substitute ranges ────────────────────────────────────────────────────
+
+    mod substitute_ranges {
+        use super::*;
+
+        #[test]
+        fn whole_buffer_global_hits_every_match_on_every_line() {
+            let mut ed = EditorCore::new("aa a\nxa\nb\naaa");
+            ed.apply_keys(":%s/a/b/g<CR>");
+            assert_eq!(ed.text(), "bb b\nxb\nb\nbbb");
         }
 
         #[test]
-        fn r_file_emits_read_file() {
-            assert_eq!(io(":r notes.txt<CR>"), EditorIo::ReadFile("notes.txt".into()));
-            assert_eq!(io(":read notes.txt<CR>"), EditorIo::ReadFile("notes.txt".into()));
+        fn line_range_touches_only_those_lines() {
+            let mut ed = EditorCore::new("x1\nx2\nx3\nx4");
+            ed.apply_keys(":2,3s/x/y/<CR>");
+            assert_eq!(ed.text(), "x1\ny2\ny3\nx4");
         }
+    }
 
-        #[test]
-        fn r_bang_emits_read_shell() {
-            assert_eq!(io(":r !date<CR>"), EditorIo::ReadShell("date".into()));
-            assert_eq!(io(":r!date<CR>"), EditorIo::ReadShell("date".into()));
-            assert_eq!(io(":read !ls -la<CR>"), EditorIo::ReadShell("ls -la".into()));
-        }
+    // ── Insertion — the pure half a paste (or an app input path) calls ────────
 
-        #[test]
-        fn read_command_does_not_edit_the_buffer_itself() {
-            // The intent is emitted; the buffer only changes when the kernel
-            // calls insert_at_cursor with the fetched content.
-            let mut ed = EditorCore::new("hello");
-            let ops = ed.apply_keys(":r foo.txt<CR>");
-            assert_eq!(ed.text(), "hello", "no edit until the kernel feeds content");
-            assert!(ops.is_empty());
-            assert!(ed.take_io().is_some());
-        }
-
-        #[test]
-        fn bare_r_requires_an_argument() {
-            let mut ed = EditorCore::new("hello");
-            ed.apply_keys(":r<CR>");
-            assert!(ed.take_io().is_none(), "no intent for a bare :r");
-            assert!(
-                ed.take_commands().expect("submit").is_err(),
-                "bare :r fails loud (requires an arg)"
-            );
-        }
-
-        #[test]
-        fn readme_is_not_a_read_command() {
-            // `readme` starts with `read` but isn't the verb — must not parse as
-            // a read; falls through to the unknown-command error.
-            assert!(parse_read("readme").unwrap().is_none());
-        }
+    mod insert {
+        use super::*;
 
         #[test]
         fn insert_at_cursor_splices_and_emits_one_op() {
@@ -2131,9 +2027,7 @@ mod tests {
 
         #[test]
         fn insert_at_explicit_offset_ignores_the_live_cursor() {
-            // The `:r` wandering-cursor fix: the kernel captures the cursor at
-            // submit time and inserts THERE, even if the live cursor has since
-            // moved. Cursor at 0; insert at the captured offset 2.
+            // The offset wins over the live cursor. Cursor at 0; insert at 2.
             let mut ed = EditorCore::new("hello");
             assert_eq!(ed.cursor(), 0, "live cursor still at start");
             let ops = ed.insert_at("XY", 2);
@@ -2144,8 +2038,7 @@ mod tests {
 
         #[test]
         fn insert_at_clamps_an_out_of_bounds_offset() {
-            // A concurrent delete during a `:r` fetch could leave the captured
-            // offset past the (now shorter) buffer — clamp, never panic.
+            // An offset past the buffer clamps to the end, never panics.
             let mut ed = EditorCore::new("hi");
             let ops = ed.insert_at("!", 99);
             assert_eq!(ed.text(), "hi!", "clamped to the end");

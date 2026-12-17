@@ -24,7 +24,7 @@ use super::context_engine::{SessionContextExt, SessionContextMap};
 ///
 /// Requester, performer, reviewer, and session remain fixed for the invocation.
 /// Resolve its current context when opening, then retain that complete opener
-/// on the editor session for later shell reads.
+/// on the editor session; its requester and performer may type into it.
 pub struct ViBuiltin {
     dispatcher: Arc<KjDispatcher>,
     name: &'static str,
@@ -168,7 +168,8 @@ pub struct FgBuiltin {
     dispatcher: Arc<KjDispatcher>,
     /// The principal running `fg` (captured at construction, like [`ViBuiltin`]'s
     /// opener — the kaish `ToolCtx` carries no kaijutsu principal). `resume_editor`
-    /// prefers this principal's most-recent session. `None` for a headless build.
+    /// foregrounds this principal's most-recent session and no one else's.
+    /// `None` for a headless build, which then finds no session.
     caller: Option<PrincipalId>,
 }
 

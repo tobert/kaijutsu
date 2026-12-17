@@ -2523,9 +2523,10 @@ impl kernel::Server for KernelImpl {
         let span = extract_rpc_trace(p.get_trace(), "editor_open");
         let path = pry!(pry!(p.get_path()).to_str()).to_owned();
         let kernel = self.kernel.clone();
+        let owner = self.connection.borrow().principal;
         Promise::from_future(
             async move {
-                match kernel.kernel.editor_open(&path).await {
+                match kernel.kernel.editor_open_owned(&path, owner).await {
                     Ok((id, state)) => {
                         set_editor_state(results.get().init_state(), id.as_u64(), &state);
                         Ok(())
@@ -2549,7 +2550,6 @@ impl kernel::Server for KernelImpl {
         let id = kaijutsu_kernel::editor::EditorSessionId::from_u64(session_id);
         let kernel = self.kernel.clone();
         let actor = self.connection.borrow().principal;
-        // A :r read awaits a VFS or kaish fetch; its eventual edit keeps this actor.
         Promise::from_future(
             async move {
                 match kernel.kernel.editor_keys_reply(id, &keys, actor).await {
@@ -2664,9 +2664,13 @@ impl kernel::Server for KernelImpl {
         let session_id = p.get_session_id();
         let id = kaijutsu_kernel::editor::EditorSessionId::from_u64(session_id);
         let kernel = self.kernel.clone();
+        let actor = self.connection.borrow().principal;
         // `editor_save` is async now (a file-backed session flushes to disk).
         Promise::from_future(
             async move {
+                if let Err(e) = kernel.kernel.require_editor_opener(id, actor) {
+                    return Err(capnp::Error::failed(format!("editor_save failed: {e}")));
+                }
                 match kernel.kernel.editor_save(id).await {
                     Ok(state) => {
                         set_editor_state(results.get().init_state(), session_id, &state);
@@ -2692,6 +2696,9 @@ impl kernel::Server for KernelImpl {
         let kernel = self.kernel.clone();
         Promise::from_future(
             async move {
+                if let Err(e) = kernel.kernel.require_editor_opener(id, actor) {
+                    return Err(capnp::Error::failed(format!("editor_quit failed: {e}")));
+                }
                 match kernel.kernel.editor_close(id, actor).await {
                     // The wire method has no result field: a record that
                     // failed to delete reaches the caller as the error text.
