@@ -1442,7 +1442,7 @@ fn update_connection_state(
             drift.forget_turns();
         }
         match status {
-            kaijutsu_client::ConnectionStatus::Idle => {
+            kaijutsu_client::ConnectionStatus::Idle | kaijutsu_client::ConnectionStatus::Suspended => {
                 state.connected = false;
                 state.reconnect_attempt = 0;
                 state.last_error = None;

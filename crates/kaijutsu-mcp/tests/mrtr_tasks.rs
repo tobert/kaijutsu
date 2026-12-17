@@ -90,7 +90,7 @@ async fn connect_mcp(addr: SocketAddr) -> KaijutsuMcp {
         port: addr.port(),
         username: "test_user".to_string(),
         key_source,
-        insecure: true,
+        host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
     };
     KaijutsuMcp::connect_with_config(config, Some("tasks-test-session"))
         .with_character(Some(MCP_CHARACTER.to_string()))

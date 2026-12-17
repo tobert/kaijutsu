@@ -248,6 +248,14 @@ impl RpcClient {
         self.ssh_session = Some(std::rc::Rc::new(std::cell::RefCell::new(ssh)));
     }
 
+    /// Immediately abort the Cap'n Proto RPC system task and close the
+    /// underlying SSH channel, even if detached command tasks still hold
+    /// `RpcClient` clones. Used on suspend/reconnect/close so mobile
+    /// backgrounding does not keep sockets open for long-running commands.
+    pub fn abort(&self) {
+        self._rpc_guard.0.0.abort();
+    }
+
     /// Get current identity from the server
     #[tracing::instrument(skip(self), name = "rpc_client.whoami")]
     pub async fn whoami(&self) -> Result<Identity, RpcError> {

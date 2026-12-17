@@ -176,7 +176,7 @@ fn spawn_test_actor(addr: SocketAddr, key: Arc<russh::keys::PrivateKey>, instanc
         port: addr.port(),
         username: "test_user".to_string(),
         key_source: KeySource::InMemory(key),
-        insecure: true,
+        host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
     };
     spawn_actor(config, None, instance.to_string(), false)
 }

@@ -14,7 +14,7 @@ const PERFORMER: &str = kaijutsu_server::SshServerConfig::EPHEMERAL_PERFORMER;
 async fn connected_actor(addr: std::net::SocketAddr) -> ActorHandle {
     let actor = spawn_actor(SshConfig {
         host: addr.ip().to_string(), port: addr.port(), username: "amy".into(),
-        key_source: root_key_source(addr), insecure: true,
+        key_source: root_key_source(addr), host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
     }, None, "context-create-cwd-wire".into(), false);
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -101,7 +101,7 @@ fn a_held_create_drops_a_directory_the_kernel_cannot_see_when_it_runs() {
         let connect = |name: &str, key: KeySource| {
             let actor = spawn_actor(SshConfig {
                 host: addr.ip().to_string(), port: addr.port(), username: name.into(),
-                key_source: key, insecure: true,
+                key_source: key, host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
             }, None, "context-create-cwd-wire".into(), false);
             async move {
                 tokio::time::timeout(Duration::from_secs(20), async {

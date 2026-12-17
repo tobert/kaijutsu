@@ -9,7 +9,7 @@ use crate::app::App;
 use crate::keys::{Intent, Keys};
 
 use super::fold::{request_ledger, short_ask};
-use super::state::{AskWork, LedgerViewState, Offer, filtered_rows};
+use super::state::{AskWork, LedgerViewState, Offer, OfferRefusal, filtered_rows};
 
 /// Where a key goes while an ask card is up.
 #[derive(Debug, Clone, PartialEq, Eq)]

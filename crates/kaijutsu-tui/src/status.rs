@@ -375,6 +375,7 @@ pub fn connection_figure(status: Option<&ConnectionStatus>) -> Figure {
         Some(ConnectionStatus::Connecting { .. }) => Figure::at(Severity::Warning, "◐ connecting"),
         Some(ConnectionStatus::Cooldown { .. }) => Figure::at(Severity::Warning, "◐ retrying"),
         Some(ConnectionStatus::Closing { .. }) => Figure::at(Severity::Warning, "◌ closing"),
+        Some(ConnectionStatus::Suspended) => Figure::at(Severity::Warning, "○ suspended"),
         Some(ConnectionStatus::Terminal { .. }) => Figure::at(Severity::Alarm, "✗ terminal"),
         Some(ConnectionStatus::Idle) | None => Figure::at(Severity::Warning, "○ offline"),
     }

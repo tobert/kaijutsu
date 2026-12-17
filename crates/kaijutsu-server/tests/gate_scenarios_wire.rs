@@ -143,7 +143,7 @@ impl Seat {
         }
         let connect = |key: PrivateKey| async move {
             let config = SshConfig { host: addr.ip().to_string(), port: addr.port(), username: "seat".into(),
-                key_source: KeySource::InMemory(Arc::new(key)), insecure: true };
+                key_source: KeySource::InMemory(Arc::new(key)), host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny };
             let mut ssh = SshClient::new(config);
             let channel = ssh.connect().await.unwrap();
             let mut client = RpcClient::new(channel.into_stream()).await.unwrap();

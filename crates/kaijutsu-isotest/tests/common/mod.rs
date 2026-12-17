@@ -163,7 +163,7 @@ impl TestKernel {
                 port: self.port,
                 username: EPHEMERAL_LABEL.into(),
                 key_source: key_source.clone(),
-                insecure: true, // no known_hosts TOFU writes in the container
+                host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny, // no known_hosts TOFU writes in the container
             };
             match connect_ssh(config).await {
                 Ok(client) => return client,

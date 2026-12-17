@@ -10,6 +10,11 @@ description = "Toolkit-free presentation logic shared by kaijutsu's clients: blo
 workspace = true
 
 [features]
+default = ["kaish"]
+# In-process kaish syntax validation (`kaijutsu_present::kaish`). Mobile clients
+# that never run kaish syntax highlighting opt out via `default-features = false`
+# to avoid pulling `kaish-kernel` into the native shared library.
+kaish = ["dep:kaish-kernel"]
 # Adds `bevy_reflect::Reflect` to `Action` so the Bevy client can
 # `register_type::<Action>()` and carry it inside its own reflected types
 # (`Binding`, `ActionFired`). Off by default: the default feature set must
@@ -26,7 +31,7 @@ strum.workspace = true
 
 # kaish syntax validation runs in-process against the real lexer and parser —
 # same grammar the kernel executes, no subprocess.
-kaish-kernel.workspace = true
+kaish-kernel = { workspace = true, optional = true }
 
 # Version-locked to the `bevy` the app depends on: `register_type` only
 # accepts a registration built by the same bevy_reflect.

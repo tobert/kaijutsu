@@ -197,7 +197,7 @@ fn with_kernel<T>(
             port: server.addr.port(),
             username: "probe".into(),
             key_source: kaijutsu_client::KeySource::InMemory(server.root_key.clone()),
-            insecure: true,
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
         })
         .await
         .expect("connect the probe client");

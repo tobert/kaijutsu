@@ -198,7 +198,7 @@ async fn run(cli: Cli) -> Result<()> {
         port: cli.port,
         username: cli.user.clone().unwrap_or_else(whoami::username),
         key_source,
-        insecure: cli.insecure,
+        host_key_policy: kaijutsu_client::HostKeyPolicy::from_insecure(cli.insecure),
     };
 
     tracing::info!(

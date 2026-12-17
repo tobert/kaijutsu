@@ -45,7 +45,7 @@ fn typed_client_distinguishes_approval_from_publication_abandonment() {
             let kernel = rx.await.unwrap();
             let actor = spawn_actor(SshConfig {
                 host: addr.ip().to_string(), port: addr.port(), username: "amy".into(),
-                key_source: KeySource::InMemory(key), insecure: true,
+                key_source: KeySource::InMemory(key), host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
             }, None, "publication-wire".into(), false);
             tokio::time::timeout(Duration::from_secs(20), async {
                 loop {

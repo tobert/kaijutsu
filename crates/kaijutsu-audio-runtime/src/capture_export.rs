@@ -325,7 +325,7 @@ mod tests {
             host: "localhost".into(), port: 2222, username: "audio/zorak".into(),
             key_source: kaijutsu_client::KeySource::from_file(
                 dirs::home_dir().unwrap().join(".ssh/kaijutsu-audio-zorak")),
-            insecure: false,
+            host_key_policy: kaijutsu_client::HostKeyPolicy::DefaultKnownHosts,
         };
         let payload: Arc<[u8]> = Arc::from(&b"{\"kind\":\"capture-upload-smoke\"}"[..]);
         let expected = ContentHash::from_data(&payload);

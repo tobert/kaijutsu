@@ -36,7 +36,7 @@ fn an_unknown_key_is_rejected_not_auto_registered() {
             port: addr.port(),
             username: "test_user".to_string(),
             key_source: kaijutsu_client::KeySource::ephemeral(),
-            insecure: true,
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
         };
         let mut ssh = kaijutsu_client::SshClient::new(config);
         let result = ssh.connect().await;
@@ -81,7 +81,7 @@ fn test_unknown_subsystem_is_not_bound_to_rpc() {
             port: addr.port(),
             username: "test_user".to_string(),
             key_source: root_key_source(addr),
-            insecure: true,
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
         };
         let mut ssh = kaijutsu_client::SshClient::new(config);
 
@@ -146,7 +146,7 @@ async fn bind_kernel_raw_expect_refused(addr: SocketAddr, client_wire_version: u
         port: addr.port(),
         username: "test_user".to_string(),
         key_source: root_key_source(addr),
-        insecure: true,
+        host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
     };
     let mut ssh = kaijutsu_client::SshClient::new(config);
     let channel = ssh.connect().await.expect("SSH connect failed");

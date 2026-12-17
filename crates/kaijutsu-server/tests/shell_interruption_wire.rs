@@ -51,7 +51,7 @@ fn interrupted_shell_keeps_observations_through_the_typed_client() {
         let kernel = rx.await.unwrap();
         let actor = spawn_actor(SshConfig {
             host: addr.ip().to_string(), port: addr.port(), username: "amy".into(),
-            key_source: KeySource::InMemory(key), insecure: true,
+            key_source: KeySource::InMemory(key), host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
         }, None, "interruption-wire".into(), false);
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
@@ -135,7 +135,7 @@ fn job_completion_reports_execution_while_operation_publication_is_pending() {
         let shared = rx.await.unwrap();
         let client = kaijutsu_client::connect_ssh(SshConfig {
             host: addr.ip().to_string(), port: addr.port(), username: "amy".into(),
-            key_source: KeySource::InMemory(key), insecure: true,
+            key_source: KeySource::InMemory(key), host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
         }).await.unwrap();
         let (kj, _) = client.bind_kernel().await.unwrap();
         let context = common::create_context(&kj, "job-publication").await.unwrap();

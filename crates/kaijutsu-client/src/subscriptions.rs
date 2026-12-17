@@ -266,6 +266,10 @@ pub enum ConnectionStatus {
         /// Human-readable description of the last failure.
         last_error: String,
     },
+    /// Deliberately parked by the caller (e.g. mobile app backgrounded).
+    /// No connection or reconnect timer is active until [`ActorHandle::resume`]
+    /// or [`ActorHandle::reconnect_now`] is called.
+    Suspended,
     /// Permanent failure. Absorbing state — no more attempts.
     Terminal { reason: String },
 }

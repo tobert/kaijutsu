@@ -85,7 +85,7 @@ async fn run(cli: Cli) -> Result<()> {
         port: cli.port,
         username: cli.user.unwrap_or_else(whoami::username),
         key_source: cli.key.map(KeySource::from_file).unwrap_or(KeySource::Agent),
-        insecure: cli.insecure,
+        host_key_policy: kaijutsu_client::HostKeyPolicy::from_insecure(cli.insecure),
     };
     let instance = format!("kaijutsu-audiod-{}", uuid::Uuid::new_v4());
     let actor = spawn_actor(ssh.clone(), None, instance.clone(), false);

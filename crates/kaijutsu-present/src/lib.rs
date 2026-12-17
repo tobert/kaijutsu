@@ -4,11 +4,13 @@
 //! spans, and semantic tones (`format::BlockTone`, `markdown::SpanTone`).
 
 pub mod action;
+pub mod asks;
 pub mod beats;
 pub mod board;
 pub mod context;
 pub mod fold;
 pub mod format;
+#[cfg(feature = "kaish")]
 pub mod kaish;
 pub mod markdown;
 pub mod reader;

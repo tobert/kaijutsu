@@ -99,7 +99,7 @@ fn main() {
     let ssh_config = SshConfig {
         host: cli.host,
         port: cli.port,
-        insecure: cli.insecure,
+        host_key_policy: kaijutsu_client::HostKeyPolicy::from_insecure(cli.insecure),
         key_source,
         ..SshConfig::default()
     };

@@ -15,7 +15,7 @@ use russh::keys::{Algorithm, PrivateKey};
 async fn connect(addr: std::net::SocketAddr, name: &str, key: Arc<PrivateKey>) -> ActorHandle {
     let actor = spawn_actor(SshConfig {
         host: addr.ip().to_string(), port: addr.port(), username: name.into(),
-        key_source: KeySource::InMemory(key), insecure: true,
+        key_source: KeySource::InMemory(key), host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
     }, None, "mcp-session-hub-wire".into(), false);
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {

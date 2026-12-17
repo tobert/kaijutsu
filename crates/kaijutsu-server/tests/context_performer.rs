@@ -116,7 +116,7 @@ fn create_context_refuses_a_characterless_principal() {
             port: addr.port(),
             username: "characterless".to_string(),
             key_source: KeySource::InMemory(Arc::new(key)),
-            insecure: true,
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
         };
         let mut ssh_client = kaijutsu_client::SshClient::new(ssh_config);
         let rpc_channel = ssh_client.connect().await.expect("SSH connect failed");

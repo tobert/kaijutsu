@@ -6,40 +6,18 @@ use kaijutsu_types::{AskDetail, AskVerdict, ContextId, PrincipalId, Remember};
 use super::fold::{awaits_reviewer, short_ask};
 use super::keys::AskDecision;
 
-/// Which keys a viewer may use on one ask, each from the shared
-/// [`kaijutsu_types::AskSummary`] predicate of the same name; the client
-/// derives no authorization of its own. The kernel stays authoritative if
-/// the ask changes while a control is on screen.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Offer {
-    /// `a` `d`: the viewer is the assigned reviewer.
-    pub review: bool,
-    /// `A`: a standing rule can be learned. A drift ask has none.
-    pub always: bool,
-    /// `c` `C`: a standing rule for the performer can be learned.
-    pub remember: bool,
-    /// `e`: the viewer may hand the ask on.
-    pub escalate: bool,
-    /// `t`: the viewer may take the ask.
-    pub take_over: bool,
-}
+pub use kaijutsu_present::asks::Offer;
 
-impl Offer {
-    /// The keys `me` has on `summary`; none when the viewer is unknown.
-    pub fn of(summary: &kaijutsu_types::AskSummary, me: Option<PrincipalId>) -> Self {
-        let Some(me) = me else { return Self::default() };
-        Self {
-            review: summary.answerable_by(me),
-            always: summary.can_remember(me),
-            remember: summary.can_remember_for_character(me),
-            escalate: summary.can_escalate(me),
-            take_over: summary.can_take_over(me),
-        }
-    }
-
+/// TUI-specific refusal notices for an ask action the viewer's [`Offer`] does
+/// not include.
+pub trait OfferRefusal {
     /// The status-line notice for a key the viewer does not have on this
     /// ask, or `None` when `decision` is theirs to use.
-    pub fn refusal(&self, decision: AskDecision, request_id: &str) -> Option<String> {
+    fn refusal(&self, decision: AskDecision, request_id: &str) -> Option<String>;
+}
+
+impl OfferRefusal for Offer {
+    fn refusal(&self, decision: AskDecision, request_id: &str) -> Option<String> {
         let id = short_ask(request_id);
         match decision {
             AskDecision::ViewLedger => None,

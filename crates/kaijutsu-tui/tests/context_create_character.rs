@@ -28,7 +28,7 @@ fn with_bridge<T>(
             port: server.addr.port(),
             username: "probe".into(),
             key_source: KeySource::InMemory(server.root_key.clone()),
-            insecure: true,
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
         };
         let bridge = KernelBridge::connect(config, None, character.map(String::from), Duration::from_secs(10))
             .await

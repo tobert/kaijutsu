@@ -683,7 +683,7 @@ impl KaijutsuMcp {
             port,
             username: whoami::username(),
             key_source,
-            insecure,
+            host_key_policy: kaijutsu_client::HostKeyPolicy::from_insecure(insecure),
             ..SshConfig::default()
         };
         let mut server = Self::connect_with_config(config, session_id);

@@ -132,6 +132,9 @@ pub enum NotReadyReason {
     /// Connection is being torn down; reconnect will follow.
     #[error("closing")]
     Closing,
+    /// Deliberately suspended by the caller (e.g. mobile app backgrounded).
+    #[error("suspended")]
+    Suspended,
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -164,6 +167,9 @@ enum ActorState {
         until: Instant,
         last_error: String,
     },
+    /// Parked cleanly by `ActorHandle::suspend()`. No transport or timer runs
+    /// until `resume()` or `reconnect_now()`.
+    Suspended,
     Terminal {
         reason: String,
     },
@@ -177,6 +183,7 @@ impl ActorState {
             Self::Connected { .. } => "Connected",
             Self::Closing { .. } => "Closing",
             Self::Cooldown { .. } => "Cooldown",
+            Self::Suspended => "Suspended",
             Self::Terminal { .. } => "Terminal",
         }
     }
@@ -665,6 +672,20 @@ enum RpcCommand {
     ListPeers {
         reply: oneshot::Sender<Result<Vec<PeerInfo>, CallError>>,
     },
+
+    // ── Mobile / explicit connection lifecycle (handled inline) ──────────
+    /// Disconnect and park cleanly without reconnecting until resumed.
+    Suspend {
+        reply: oneshot::Sender<Result<(), CallError>>,
+    },
+    /// Leave `Suspended` or `Cooldown` and dial immediately.
+    Resume {
+        reply: oneshot::Sender<Result<(), CallError>>,
+    },
+    /// Drop any live or stalled transport and dial immediately from attempt 1.
+    ReconnectNow {
+        reply: oneshot::Sender<Result<(), CallError>>,
+    },
 }
 
 // ── Client-side peer types ──────────────────────────────────────────────────
@@ -770,6 +791,9 @@ impl RpcCommand {
             Self::AttachPeer { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::InvokePeer { reply, .. } => { let _ = reply.send(Err(err)); }
             Self::ListPeers { reply } => { let _ = reply.send(Err(err)); }
+            Self::Suspend { reply } => { let _ = reply.send(Err(err)); }
+            Self::Resume { reply } => { let _ = reply.send(Err(err)); }
+            Self::ReconnectNow { reply } => { let _ = reply.send(Err(err)); }
         }
     }
 }
@@ -934,6 +958,33 @@ impl ActorHandle {
     /// edge — use [`Self::subscribe_status`] for the full stream.
     pub fn watch_status(&self) -> watch::Receiver<ConnectionStatus> {
         self.status_watch_rx.clone()
+    }
+
+    /// Tear down any active connection and park the actor without reconnecting.
+    ///
+    /// Intended for mobile backgrounding / Doze so the actor does not burn
+    /// battery retrying in the background. Idempotent when already suspended;
+    /// returns `PermanentlyFailed` if the actor is in `Terminal`.
+    #[tracing::instrument(skip(self))]
+    pub async fn suspend(&self) -> Result<(), CallError> {
+        self.send(|reply| RpcCommand::Suspend { reply }).await
+    }
+
+    /// Resume a suspended actor (or wake one waiting in cooldown) and dial
+    /// immediately. Idempotent when already connecting or connected; returns
+    /// `PermanentlyFailed` if the actor is in `Terminal`.
+    #[tracing::instrument(skip(self))]
+    pub async fn resume(&self) -> Result<(), CallError> {
+        self.send(|reply| RpcCommand::Resume { reply }).await
+    }
+
+    /// Drop any active or in-flight transport and dial immediately from
+    /// attempt 1. Useful after a mobile network handoff (Wi-Fi ↔ cellular or
+    /// tailnet reconnect) where an existing socket may be silently wedged.
+    /// Returns `PermanentlyFailed` if the actor is in `Terminal`.
+    #[tracing::instrument(skip(self))]
+    pub async fn reconnect_now(&self) -> Result<(), CallError> {
+        self.send(|reply| RpcCommand::ReconnectNow { reply }).await
     }
 
     // ── Drift ────────────────────────────────────────────────────────────
@@ -2231,6 +2282,7 @@ impl RpcActor {
                     last_error: last_error.clone(),
                 }
             }
+            ActorState::Suspended => ConnectionStatus::Suspended,
             ActorState::Terminal { reason } => ConnectionStatus::Terminal {
                 reason: reason.clone(),
             },
@@ -2243,6 +2295,13 @@ impl RpcActor {
 
     /// Transition to `Connecting` and spawn the handshake task.
     fn start_connecting(&mut self, attempt: u32) {
+        // Fresh close channel per connection generation so late RpcError
+        // signals from detached tasks on a torn-down connection can never
+        // abort this handshake.
+        let (close_tx, close_rx) = mpsc::channel(1);
+        self.close_tx = close_tx;
+        self.close_rx = close_rx;
+
         log::info!(
             "Actor connecting to {}:{} (attempt {}, instance={})",
             self.config.host, self.config.port, attempt, self.instance
@@ -2368,9 +2427,11 @@ impl RpcActor {
             cause: cause.clone(),
             attempt,
         };
-        // Drop the live connection (this aborts the RpcSystem via
-        // RpcSystemGuard and closes the SSH channels).
-        self.connection = None;
+        // Abort and drop the live connection immediately so in-flight command
+        // tasks holding `RpcClient` clones cannot pin the SSH socket open.
+        if let Some(conn) = self.connection.take() {
+            conn.client.abort();
+        }
         // Abort the ping task; if it was about to fire a duplicate close,
         // that signal is now redundant.
         if let Some(task) = self.ping_task.take() {
@@ -2504,6 +2565,7 @@ impl RpcActor {
                 last_error: last_error.clone(),
             },
             ActorState::Closing { .. } => NotReadyReason::Closing,
+            ActorState::Suspended => NotReadyReason::Suspended,
             _ => {
                 // Caller should not have reached reject_not_ready in
                 // Connected/Terminal; if they did, surface as Rpc error.
@@ -2791,6 +2853,56 @@ impl RpcActor {
         });
     }
 
+    /// Tear down any live transport/handshake and park cleanly in `Suspended`.
+    fn enter_suspended(&mut self) {
+        if let Some(conn) = self.connection.take() {
+            conn.client.abort();
+        }
+        self.abort_background_tasks();
+        let (close_tx, close_rx) = mpsc::channel(1);
+        self.close_tx = close_tx;
+        self.close_rx = close_rx;
+        if !matches!(self.state, ActorState::Suspended) {
+            log::info!("Actor suspended");
+            self.state = ActorState::Suspended;
+            self.broadcast_state();
+        }
+    }
+
+    /// Handle explicit mobile lifecycle commands (`Suspend`, `Resume`,
+    /// `ReconnectNow`) inline from any non-terminal state. Returns `Some(cmd)`
+    /// for all other commands so the caller can dispatch or reject them.
+    fn handle_lifecycle_command(&mut self, cmd: RpcCommand) -> Option<RpcCommand> {
+        match cmd {
+            RpcCommand::Suspend { reply } => {
+                self.enter_suspended();
+                let _ = reply.send(Ok(()));
+                None
+            }
+            RpcCommand::Resume { reply } => {
+                match &self.state {
+                    ActorState::Suspended | ActorState::Cooldown { .. } | ActorState::Idle => {
+                        self.start_connecting(1);
+                    }
+                    ActorState::Connecting { .. } | ActorState::Connected { .. } => {}
+                    ActorState::Closing { .. } | ActorState::Terminal { .. } => {}
+                }
+                let _ = reply.send(Ok(()));
+                None
+            }
+            RpcCommand::ReconnectNow { reply } => {
+                if let Some(conn) = self.connection.take() {
+                    conn.client.abort();
+                }
+                self.abort_background_tasks();
+                self.start_connecting(1);
+                let _ = reply.send(Ok(()));
+                None
+            }
+            other => Some(other),
+        }
+    }
+
     /// Cancel any running ping/handshake tasks. Used during shutdown.
     fn abort_background_tasks(&mut self) {
         if let Some(t) = self.ping_task.take() {
@@ -2829,7 +2941,9 @@ impl RpcActor {
                                 self.start_closing(CloseCause::Shutdown);
                                 continue;
                             };
-                            self.reject_not_ready(envelope.command);
+                            if let Some(cmd) = self.handle_lifecycle_command(envelope.command) {
+                                self.reject_not_ready(cmd);
+                            }
                         }
                         _ = &mut sleep => {
                             self.start_connecting(next_attempt);
@@ -2880,7 +2994,11 @@ impl RpcActor {
                         _ = &mut total_sleep => ConnStep::TotalBudget,
                     };
                     match step {
-                        ConnStep::Reject(cmd) => self.reject_not_ready(cmd),
+                        ConnStep::Reject(cmd) => {
+                            if let Some(cmd) = self.handle_lifecycle_command(cmd) {
+                                self.reject_not_ready(cmd);
+                            }
+                        }
                         ConnStep::Shutdown => self.start_closing(CloseCause::Shutdown),
                         ConnStep::Close(cause) => self.start_closing(cause),
                         ConnStep::Outcome(o) => self.on_connect_outcome(o),
@@ -2928,7 +3046,9 @@ impl RpcActor {
                         cmd = self.rx.recv() => {
                             match cmd {
                                 Some(ChannelCmd { command, span }) => {
-                                    self.dispatch(command, close_tx, span);
+                                    if let Some(command) = self.handle_lifecycle_command(command) {
+                                        self.dispatch(command, close_tx, span);
+                                    }
                                 }
                                 None => self.start_closing(CloseCause::Shutdown),
                             }
@@ -2940,6 +3060,17 @@ impl RpcActor {
                     // Connection already dropped in start_closing; nothing
                     // else to await here. Transition immediately.
                     self.finish_closing();
+                }
+
+                ActorState::Suspended => {
+                    match self.rx.recv().await {
+                        Some(envelope) => {
+                            if let Some(cmd) = self.handle_lifecycle_command(envelope.command) {
+                                self.reject_not_ready(cmd);
+                            }
+                        }
+                        None => self.start_closing(CloseCause::Shutdown),
+                    }
                 }
 
                 ActorState::Terminal { .. } => {
@@ -3814,6 +3945,11 @@ async fn dispatch_kernel_command(
         }
         RpcCommand::ListPeers { reply } => {
             dispatch!(kernel, reply, close_tx, k, k.list_peers());
+        }
+        RpcCommand::Suspend { .. }
+        | RpcCommand::Resume { .. }
+        | RpcCommand::ReconnectNow { .. } => {
+            unreachable!("lifecycle commands are handled inline in RpcActor::run")
         }
     }
 }
@@ -4965,5 +5101,66 @@ mod tests {
             }
             other => panic!("expected PermanentlyFailed naming both versions, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn suspend_parks_actor_and_rejects_rpc_with_suspended_reason() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let mut actor = test_actor();
+                actor.state = ActorState::Cooldown {
+                    next_attempt: 3,
+                    until: Instant::now() + Duration::from_secs(30),
+                    last_error: "network down".into(),
+                };
+
+                let (reply_tx, reply_rx) = oneshot::channel();
+                assert!(actor
+                    .handle_lifecycle_command(RpcCommand::Suspend { reply: reply_tx })
+                    .is_none());
+                reply_rx.await.unwrap().expect("suspend succeeds");
+                assert!(matches!(actor.state, ActorState::Suspended));
+
+                let (info_tx, info_rx) = oneshot::channel();
+                actor.reject_not_ready(RpcCommand::GetInfo { reply: info_tx });
+                assert!(matches!(
+                    info_rx.await.unwrap(),
+                    Err(CallError::NotReady(NotReadyReason::Suspended))
+                ));
+
+                // Resume leaves Suspended and dials from attempt 1.
+                let (resume_tx, resume_rx) = oneshot::channel();
+                assert!(actor
+                    .handle_lifecycle_command(RpcCommand::Resume { reply: resume_tx })
+                    .is_none());
+                resume_rx.await.unwrap().expect("resume succeeds");
+                assert!(matches!(actor.state, ActorState::Connecting { attempt: 1, .. }));
+                actor.abort_background_tasks();
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn reconnect_now_resets_cooldown_and_dials_attempt_one() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let mut actor = test_actor();
+                actor.state = ActorState::Cooldown {
+                    next_attempt: 5,
+                    until: Instant::now() + Duration::from_secs(30),
+                    last_error: "wifi switched".into(),
+                };
+
+                let (tx, rx) = oneshot::channel();
+                assert!(actor
+                    .handle_lifecycle_command(RpcCommand::ReconnectNow { reply: tx })
+                    .is_none());
+                rx.await.unwrap().expect("reconnect_now succeeds");
+                assert!(matches!(actor.state, ActorState::Connecting { attempt: 1, .. }));
+                actor.abort_background_tasks();
+            })
+            .await;
     }
 }

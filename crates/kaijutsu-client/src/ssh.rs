@@ -76,6 +76,40 @@ impl KeySource {
             passphrase: Some(passphrase.into()),
         }
     }
+    /// Load a key from an OpenSSH private key string in memory (for example,
+    /// decrypted from Android Keystore without writing plaintext to disk).
+    pub fn from_openssh_str(pem: &str, passphrase: Option<&str>) -> Result<Self, SshError> {
+        let key = russh::keys::decode_secret_key(pem, passphrase)
+            .map_err(|e| SshError::KeyLoadFailed(e.to_string()))?;
+        Ok(Self::InMemory(Arc::new(key)))
+    }
+}
+
+/// How the SSH client verifies the server's host key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum HostKeyPolicy {
+    /// Trust On First Use via `~/.ssh/known_hosts`.
+    #[default]
+    DefaultKnownHosts,
+    /// Trust On First Use via an explicit `known_hosts` file path
+    /// (for platforms without a standard `~/.ssh`, such as Android).
+    KnownHostsFile(PathBuf),
+    /// Accept only a server key matching this exact OpenSSH `SHA256:<base64>`
+    /// fingerprint; refuse any other key.
+    PinnedFingerprint(String),
+    /// Accept any server key without verification (`--insecure` / throwaway tests).
+    AcceptAny,
+}
+
+impl HostKeyPolicy {
+    /// Map a CLI `--insecure` flag onto the host-key policy.
+    pub fn from_insecure(insecure: bool) -> Self {
+        if insecure {
+            Self::AcceptAny
+        } else {
+            Self::DefaultKnownHosts
+        }
+    }
 }
 
 /// SSH connection configuration
@@ -85,9 +119,9 @@ pub struct SshConfig {
     pub port: u16,
     pub username: String,
     pub key_source: KeySource,
-    /// Skip known_hosts verification (accept any server key with a warning).
-    /// Intended for `--insecure` CLI flag; default is false (TOFU enabled).
-    pub insecure: bool,
+    /// Host-key verification policy. Defaults to
+    /// [`HostKeyPolicy::DefaultKnownHosts`] (TOFU via `~/.ssh/known_hosts`).
+    pub host_key_policy: HostKeyPolicy,
 }
 
 impl Default for SshConfig {
@@ -97,16 +131,144 @@ impl Default for SshConfig {
             port: DEFAULT_SSH_PORT,
             username: whoami::username(),
             key_source: KeySource::Agent,
-            insecure: false,
+            host_key_policy: HostKeyPolicy::DefaultKnownHosts,
         }
     }
 }
 
-/// Client handler for russh - handles server key verification via TOFU
+/// Verify a server's public key against `policy`.
+fn verify_host_key(
+    host: &str,
+    port: u16,
+    policy: &HostKeyPolicy,
+    server_public_key: &PublicKey,
+) -> Result<(), SshError> {
+    use russh::keys::known_hosts;
+
+    let fingerprint = server_public_key.fingerprint(HashAlg::Sha256).to_string();
+
+    match policy {
+        HostKeyPolicy::AcceptAny => {
+            log::warn!(
+                "INSECURE: accepting server key without verification: {}",
+                fingerprint
+            );
+            Ok(())
+        }
+        HostKeyPolicy::PinnedFingerprint(expected) => {
+            if fingerprint == *expected {
+                log::info!(
+                    "Server key matched pinned fingerprint for {}:{} ({})",
+                    host,
+                    port,
+                    fingerprint
+                );
+                Ok(())
+            } else {
+                Err(SshError::HostKeyMismatch {
+                    host: host.to_string(),
+                    port,
+                    fingerprint,
+                    known_hosts_path: format!("pinned ({expected})"),
+                    line: 0,
+                })
+            }
+        }
+        HostKeyPolicy::KnownHostsFile(path) => {
+            match known_hosts::check_known_hosts_path(host, port, server_public_key, path) {
+                Ok(true) => {
+                    log::info!(
+                        "Server key verified for {}:{} ({})",
+                        host,
+                        port,
+                        fingerprint
+                    );
+                    Ok(())
+                }
+                Ok(false) => {
+                    log::info!(
+                        "First connection to {}:{}, trusting server key: {}",
+                        host,
+                        port,
+                        fingerprint
+                    );
+                    known_hosts::learn_known_hosts_path(host, port, server_public_key, path)
+                        .map_err(|e| {
+                            SshError::HostKeyVerificationFailed(format!(
+                                "Failed to save server key to {}: {}",
+                                path.display(),
+                                e
+                            ))
+                        })?;
+                    Ok(())
+                }
+                Err(russh::keys::Error::KeyChanged { line }) => Err(SshError::HostKeyMismatch {
+                    host: host.to_string(),
+                    port,
+                    fingerprint,
+                    known_hosts_path: path.display().to_string(),
+                    line,
+                }),
+                Err(e) => Err(SshError::HostKeyVerificationFailed(format!(
+                    "Failed to verify server key for {}:{}: {}",
+                    host, port, e
+                ))),
+            }
+        }
+        HostKeyPolicy::DefaultKnownHosts => {
+            match known_hosts::check_known_hosts(host, port, server_public_key) {
+                Ok(true) => {
+                    log::info!(
+                        "Server key verified for {}:{} ({})",
+                        host,
+                        port,
+                        fingerprint
+                    );
+                    Ok(())
+                }
+                Ok(false) => {
+                    log::info!(
+                        "First connection to {}:{}, trusting server key: {}",
+                        host,
+                        port,
+                        fingerprint
+                    );
+                    if let Err(e) = known_hosts::learn_known_hosts(host, port, server_public_key) {
+                        log::warn!(
+                            "Failed to save server key to known_hosts: {}. \
+                             Connection will proceed but key won't be remembered.",
+                            e
+                        );
+                    }
+                    Ok(())
+                }
+                Err(russh::keys::Error::KeyChanged { line }) => {
+                    let path = home::home_dir()
+                        .map(|h| h.join(".ssh/known_hosts"))
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "~/.ssh/known_hosts".into());
+                    Err(SshError::HostKeyMismatch {
+                        host: host.to_string(),
+                        port,
+                        fingerprint,
+                        known_hosts_path: path,
+                        line,
+                    })
+                }
+                Err(e) => Err(SshError::HostKeyVerificationFailed(format!(
+                    "Failed to verify server key for {}:{}: {}",
+                    host, port, e
+                ))),
+            }
+        }
+    }
+}
+
+/// Client handler for russh - handles server key verification
 struct ClientHandler {
     host: String,
     port: u16,
-    insecure: bool,
+    policy: HostKeyPolicy,
     server_key: Option<PublicKey>,
 }
 
@@ -118,67 +280,9 @@ impl client::Handler for ClientHandler {
         server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         let server_public_key = server_public_key.public_key();
-        let fingerprint = server_public_key.fingerprint(HashAlg::Sha256);
         self.server_key = Some(server_public_key.clone());
-
-        if self.insecure {
-            log::warn!(
-                "INSECURE: accepting server key without verification: {}",
-                fingerprint
-            );
-            return Ok(true);
-        }
-
-        // TOFU: Trust On First Use via ~/.ssh/known_hosts
-        use russh::keys::known_hosts;
-
-        match known_hosts::check_known_hosts(&self.host, self.port, &server_public_key) {
-            Ok(true) => {
-                log::info!(
-                    "Server key verified for {}:{} ({})",
-                    self.host,
-                    self.port,
-                    fingerprint
-                );
-                Ok(true)
-            }
-            Ok(false) => {
-                // Host not in known_hosts — first use, learn and accept
-                log::info!(
-                    "First connection to {}:{}, trusting server key: {}",
-                    self.host,
-                    self.port,
-                    fingerprint
-                );
-                if let Err(e) =
-                    known_hosts::learn_known_hosts(&self.host, self.port, &server_public_key)
-                {
-                    log::warn!(
-                        "Failed to save server key to known_hosts: {}. \
-                         Connection will proceed but key won't be remembered.",
-                        e
-                    );
-                }
-                Ok(true)
-            }
-            Err(russh::keys::Error::KeyChanged { line }) => {
-                let path = home::home_dir()
-                    .map(|h| h.join(".ssh/known_hosts"))
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "~/.ssh/known_hosts".into());
-                Err(SshError::HostKeyMismatch {
-                    host: self.host.clone(),
-                    port: self.port,
-                    fingerprint: fingerprint.to_string(),
-                    known_hosts_path: path,
-                    line,
-                })
-            }
-            Err(e) => Err(SshError::HostKeyVerificationFailed(format!(
-                "Failed to verify server key for {}:{}: {}",
-                self.host, self.port, e
-            ))),
-        }
+        verify_host_key(&self.host, self.port, &self.policy, &server_public_key)?;
+        Ok(true)
     }
 }
 
@@ -227,7 +331,7 @@ impl SshClient {
         let handler = ClientHandler {
             host: self.config.host.clone(),
             port: self.config.port,
-            insecure: self.config.insecure,
+            policy: self.config.host_key_policy.clone(),
             server_key: None,
         };
         let addr = (self.config.host.as_str(), self.config.port);
@@ -694,5 +798,72 @@ mod tests {
             message.contains("encrypt"),
             "error should name encryption as the cause, got: {err}"
         );
+    }
+
+    #[test]
+    fn known_hosts_file_policy_learns_verifies_and_rejects_mismatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sub/known_hosts");
+        let policy = HostKeyPolicy::KnownHostsFile(path.clone());
+
+        let key1 = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+            .expect("key1")
+            .public_key()
+            .clone();
+        let key2 = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+            .expect("key2")
+            .public_key()
+            .clone();
+
+        // First use learns and writes the file.
+        verify_host_key("zorak.example", 2222, &policy, &key1).expect("first use learns");
+        assert!(path.exists(), "known_hosts file should be created");
+
+        // Second use with same key verifies.
+        verify_host_key("zorak.example", 2222, &policy, &key1).expect("second use verifies");
+
+        // Different key fails loudly as HostKeyMismatch naming the file.
+        let err = verify_host_key("zorak.example", 2222, &policy, &key2)
+            .expect_err("changed host key must fail");
+        assert!(err.is_permanent());
+        match err {
+            SshError::HostKeyMismatch { known_hosts_path, .. } => {
+                assert_eq!(known_hosts_path, path.display().to_string());
+            }
+            other => panic!("expected HostKeyMismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pinned_fingerprint_policy_accepts_exact_match_and_rejects_other() {
+        let key1 = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+            .expect("key1")
+            .public_key()
+            .clone();
+        let key2 = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+            .expect("key2")
+            .public_key()
+            .clone();
+        let fp1 = key1.fingerprint(HashAlg::Sha256).to_string();
+        let policy = HostKeyPolicy::PinnedFingerprint(fp1);
+
+        verify_host_key("zorak.example", 2222, &policy, &key1).expect("exact match succeeds");
+        let err = verify_host_key("zorak.example", 2222, &policy, &key2)
+            .expect_err("non-matching fingerprint must fail");
+        assert!(err.is_permanent());
+        assert!(matches!(err, SshError::HostKeyMismatch { .. }));
+    }
+
+    #[test]
+    fn from_openssh_str_loads_key_in_memory() {
+        use russh::keys::ssh_key::LineEnding;
+
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("gen key");
+        let pem = key.to_openssh(LineEnding::LF).expect("to_openssh");
+        let source = KeySource::from_openssh_str(pem.as_str(), None).expect("decode pem");
+        assert!(matches!(source, KeySource::InMemory(_)));
+
+        let err = KeySource::from_openssh_str("not-a-key", None).expect_err("invalid pem fails");
+        assert!(err.is_permanent());
     }
 }

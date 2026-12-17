@@ -25,7 +25,7 @@ fn ephemeral_config(addr: std::net::SocketAddr) -> SshConfig {
         port: addr.port(),
         username: "test_user".to_string(),
         key_source: root_key_source(addr),
-        insecure: true,
+        host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
     }
 }
 

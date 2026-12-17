@@ -87,7 +87,7 @@ pub fn connect_with(addr: SocketAddr, key_source: KeySource, session_id: Option<
         port: addr.port(),
         username: "test_user".to_string(),
         key_source,
-        insecure: true,
+        host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
     };
     KaijutsuMcp::connect_with_config(config, session_id).with_character(character.map(String::from))
 }

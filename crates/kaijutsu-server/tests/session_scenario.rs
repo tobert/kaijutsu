@@ -85,7 +85,7 @@ async fn connect_with_key(addr: std::net::SocketAddr, key: PrivateKey, username:
         port: addr.port(),
         username: username.to_string(),
         key_source: KeySource::InMemory(Arc::new(key)),
-        insecure: true,
+        host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
     };
     let mut ssh = SshClient::new(config);
     let channel = ssh.connect().await.expect("SSH connect");

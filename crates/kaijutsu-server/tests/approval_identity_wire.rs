@@ -16,7 +16,7 @@ use russh::keys::{Algorithm, PrivateKey};
 async fn connect(addr: std::net::SocketAddr, key: PrivateKey, name: &str) -> RpcClient {
     let mut ssh = SshClient::new(SshConfig {
         host: addr.ip().to_string(), port: addr.port(), username: name.to_string(),
-        key_source: KeySource::InMemory(Arc::new(key)), insecure: true,
+        key_source: KeySource::InMemory(Arc::new(key)), host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
     });
     let channel = ssh.connect().await.expect("SSH connect");
     let mut client = RpcClient::new(channel.into_stream()).await.expect("RPC client");

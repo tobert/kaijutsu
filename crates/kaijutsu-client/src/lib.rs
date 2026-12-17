@@ -73,7 +73,7 @@ pub use sftp::{CasFetch, CasResolver, ResolveSource, SftpClient, SftpError, defa
 pub use share_server::{
     ShareArg, ShareHandler, ShareServerConfig, parse_share_arg, validate_unique_names,
 };
-pub use ssh::{KeySource, SshClient, SshConfig, SshError};
+pub use ssh::{HostKeyPolicy, KeySource, SshClient, SshConfig, SshError};
 pub use subscriptions::{
     ConnectionStatus, OutputEvent, ServerEvent, TurnCompletedStopReason, TurnOrigin,
     block_events_channel, editor_events_channel, ledger_events_channel, turn_events_channel,

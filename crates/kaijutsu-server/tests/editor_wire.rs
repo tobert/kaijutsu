@@ -139,7 +139,7 @@ async fn register_players() -> RegisterPlayers {
             port: addr.port(),
             username: "other".to_string(),
             key_source: kaijutsu_client::KeySource::InMemory(std::sync::Arc::new(other_key)),
-            insecure: true,
+            host_key_policy: kaijutsu_client::HostKeyPolicy::AcceptAny,
         };
         let mut ssh = kaijutsu_client::SshClient::new(ssh_config);
         let channel = ssh.connect().await.unwrap();

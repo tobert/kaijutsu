@@ -113,7 +113,7 @@ async fn run(cli: Cli) -> Result<u8> {
         port: cli.port,
         username: whoami::username(),
         key_source: cli.key.key_source()?,
-        insecure: cli.insecure,
+        host_key_policy: kaijutsu_client::HostKeyPolicy::from_insecure(cli.insecure),
     };
     let actor = spawn_actor(config, None, "kjc".to_string(), true);
     connected(&actor, &cli.host, cli.port).await?;
