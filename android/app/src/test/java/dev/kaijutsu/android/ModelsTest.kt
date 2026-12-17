@@ -2,8 +2,10 @@ package dev.kaijutsu.android
 
 import dev.kaijutsu.android.core.DeviceIdentity
 import dev.kaijutsu.android.core.NotifyPayload
+import dev.kaijutsu.android.core.PairUriParser
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
 
@@ -51,5 +53,20 @@ class ModelsTest {
             "android-device-kaijutsu",
             DeviceIdentity.formatKeyComment("", "unknown", null),
         )
+    }
+
+    @Test
+    fun parsesKaijutsuPairQrUri() {
+        val uri = "kaijutsu://pair?host=100.64.0.10&port=2222&user=console&fp=SHA256%3Aabc%2B%2F%3D123&name=Home%20Box"
+        val parsed = PairUriParser.parse(uri)
+        assertNotNull(parsed)
+        assertEquals("Home Box", parsed!!.name)
+        assertEquals("100.64.0.10", parsed.host)
+        assertEquals(2222, parsed.port)
+        assertEquals("console", parsed.username)
+        assertEquals("SHA256:abc+/=123", parsed.pinnedFingerprint)
+
+        assertNull(PairUriParser.parse("https://example.com/pair?host=100.64.0.10"))
+        assertNull(PairUriParser.parse("kaijutsu://pair?port=2222"))
     }
 }

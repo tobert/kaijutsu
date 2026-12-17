@@ -8,6 +8,7 @@ composeBom = "2026.03.01"
 serializationJson = "1.8.1"
 coroutines = "1.10.2"
 mlkitSpeech = "1.0.0-beta1"
+playServicesCodeScanner = "16.1.0"
 unifiedPush = "3.3.6"
 junit = "4.13.2"
 
@@ -27,6 +28,7 @@ androidx-compose-material-icons = { group = "androidx.compose.material", name = 
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "serializationJson" }
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "coroutines" }
 mlkit-genai-speech = { group = "com.google.mlkit", name = "genai-speech-recognition", version.ref = "mlkitSpeech" }
+play-services-code-scanner = { group = "com.google.android.gms", name = "play-services-code-scanner", version.ref = "playServicesCodeScanner" }
 unifiedpush-connector = { group = "org.unifiedpush.android", name = "connector", version.ref = "unifiedPush" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 

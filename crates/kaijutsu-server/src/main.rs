@@ -32,6 +32,7 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
         kaijutsu-server add-key ~/.ssh/id_ed25519.pub --as amy --rebind\n    \
         kaijutsu-server list-keys\n    \
         kaijutsu-server list-characters\n    \
+        kaijutsu-server pair-qr --host 100.64.0.10 --as console\n    \
         kaijutsu-server rc reseed                                    install anything missing\n    \
         kaijutsu-server rc reseed --diff                             show installed vs shipped, write nothing\n    \
         kaijutsu-server kj -- character create bob --root\n    \
@@ -135,6 +136,29 @@ enum Command {
     /// List characters from kernel.db, read-only. Works with the service
     /// stopped — the lockout-recovery path.
     ListCharacters,
+    /// Print a pairing QR code and `kaijutsu://pair` URI for mobile clients.
+    /// Reads the server's SSH host key to embed its SHA256 fingerprint for
+    /// pinned verification on first connect.
+    PairQr {
+        /// Hostname or tailnet IP mobile clients should connect to.
+        #[arg(long)]
+        host: String,
+        /// Character / SSH user to prefill on the mobile client.
+        #[arg(long = "as", default_value = "console", value_name = "NAME")]
+        as_name: String,
+        /// Optional display label for the mobile saved-servers list.
+        #[arg(long)]
+        name: Option<String>,
+        /// Path to the server's SSH host key (defaults to ~/.local/share/kaijutsu/host_key).
+        #[arg(long, value_name = "FILE")]
+        host_key: Option<PathBuf>,
+        /// Invert blocks for light-background terminals.
+        #[arg(long)]
+        invert: bool,
+        /// Print only the `kaijutsu://pair?...` URI without QR blocks.
+        #[arg(long)]
+        uri_only: bool,
+    },
     /// One-time upgrade of a pre-melt auth.db: harvest its usernames into
     /// kernel.db as characters, then drop the columns that held them. Run
     /// once, with the service stopped. No-op if already melted.
@@ -316,6 +340,14 @@ async fn async_main() -> ExitCode {
         }
         Some(Command::ListKeys) => cmd_list_keys(),
         Some(Command::ListCharacters) => cmd_list_characters(),
+        Some(Command::PairQr {
+            host,
+            as_name,
+            name,
+            host_key,
+            invert,
+            uri_only,
+        }) => cmd_pair_qr(host, port, as_name, name, host_key, invert, uri_only),
         Some(Command::MigrateKeyring) => cmd_migrate_keyring(),
         Some(Command::Blocks { command: BlocksCommand::RepairOrder { context, apply } }) => {
             match kaijutsu_server::offline::repair_order(&kernel_data_dir(), context.as_deref(), apply) {
@@ -1079,5 +1111,71 @@ fn extract_comment(line: &str) -> Option<String> {
         Some(parts[2].to_string())
     } else {
         None
+    }
+}
+
+fn cmd_pair_qr(
+    host: String,
+    port: u16,
+    as_name: String,
+    name: Option<String>,
+    host_key: Option<PathBuf>,
+    invert: bool,
+    uri_only: bool,
+) -> ExitCode {
+    let key_path = host_key.unwrap_or_else(kaijutsu_server::KeySource::default_path);
+    let key_data = match std::fs::read_to_string(&key_path) {
+        Ok(data) => data,
+        Err(e) => {
+            eprintln!(
+                "pair-qr: cannot read server host key at {}: {e}\n  start kaijutsu-server once or pass --host-key <file>",
+                key_path.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let private_key = match russh::keys::PrivateKey::from_openssh(&key_data) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!(
+                "pair-qr: invalid OpenSSH host key at {}: {e}",
+                key_path.display()
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let fingerprint = private_key.public_key().fingerprint(HashAlg::Sha256).to_string();
+
+    let uri = match kaijutsu_server::pair_qr::build_pair_uri(&kaijutsu_server::pair_qr::PairUriParams {
+        host: &host,
+        port,
+        user: &as_name,
+        fingerprint: Some(&fingerprint),
+        name: name.as_deref(),
+    }) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("pair-qr: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if uri_only {
+        println!("{uri}");
+        return ExitCode::SUCCESS;
+    }
+
+    match kaijutsu_server::pair_qr::render_terminal_qr(&uri, invert) {
+        Ok(qr) => {
+            print!("{qr}");
+            println!("\nURI:         {uri}");
+            println!("Host key:    {fingerprint}");
+            println!("Enroll step: on the mobile app, copy its public key and run `kaijutsu-server add-key --as '{as_name}' <file>`");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("pair-qr: {e}");
+            ExitCode::FAILURE
+        }
     }
 }

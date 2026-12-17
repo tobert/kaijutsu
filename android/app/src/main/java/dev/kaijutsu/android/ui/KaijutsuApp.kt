@@ -1,5 +1,8 @@
 package dev.kaijutsu.android.ui
 
+import android.os.SystemClock
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -27,16 +30,21 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import dev.kaijutsu.android.core.DraftPhaseUi
 import dev.kaijutsu.android.core.MobileAskRow
 import dev.kaijutsu.android.core.MobileBlock
 import dev.kaijutsu.android.core.MobileContextSummary
+import dev.kaijutsu.android.core.SavedServer
+import dev.kaijutsu.android.core.TailscaleStatus
 
 enum class RootTab { Chat, Contexts, Ledger }
 
@@ -45,14 +53,22 @@ enum class RootTab { Chat, Contexts, Ledger }
  * - Compact (phones): 3-tab bottom [NavigationBar].
  * - Expanded (tablets landscape / ambient display, >= 840dp): left [NavigationRail]
  *   plus side-by-side Contexts + Chat panes when on the Chat view.
+ * - Single Back in Chat view enters full-screen reading mode (hiding bars,
+ *   header, and composer; tap top or bottom edge strip to restore).
+ * - Double Back within 2s exits the app.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun KaijutsuApp(
     selectedTab: RootTab,
     onSelectTab: (RootTab) -> Unit,
-    initialShowPairingSheet: Boolean,
+    showPairingSheet: Boolean,
+    onShowPairingSheetChange: (Boolean) -> Unit,
     deviceDisplayName: String,
+    tailscaleStatus: TailscaleStatus,
+    savedServers: List<SavedServer>,
+    prefillServer: SavedServer?,
+    prefillVersion: Long,
     contextLabel: String,
     activeContextId: String?,
     connectionSummary: String,
@@ -72,6 +88,7 @@ fun KaijutsuApp(
     initialHost: String,
     initialPort: String,
     initialUsername: String,
+    initialPinnedFingerprint: String?,
     onToggleBlockFold: (String) -> Unit,
     onDraftTextChange: (String) -> Unit,
     onStartListening: () -> Unit,
@@ -90,28 +107,61 @@ fun KaijutsuApp(
     onJumpToContext: (String) -> Unit,
     onRefreshAsks: (Boolean) -> Unit,
     onGenerateKey: () -> Unit,
-    onConnect: (String, Int, String) -> Unit,
+    onScanQr: () -> Unit,
+    onRemoveSavedServer: (SavedServer) -> Unit,
+    onConnect: (SavedServer) -> Unit,
+    onExitApp: () -> Unit,
 ) {
-    var showPairingSheet by remember { mutableStateOf(initialShowPairingSheet) }
+    val context = LocalContext.current
+    var immersiveReading by remember { mutableStateOf(false) }
+    var lastBackPressMs by remember { mutableLongStateOf(0L) }
     val answerableCount = remember(asks) { asks.count { it.isOpen && it.offer.review } }
+
+    LaunchedEffect(selectedTab, showPairingSheet) {
+        if (selectedTab != RootTab.Chat || showPairingSheet) {
+            immersiveReading = false
+        }
+    }
+
+    BackHandler(enabled = !showPairingSheet) {
+        if (selectedTab == RootTab.Chat && !immersiveReading) {
+            // Close mic cleanly before hiding composer so mic is never open invisibly.
+            if (draftPhase is DraftPhaseUi.Listening || draftPhase is DraftPhaseUi.Transcribing) {
+                onFinishListening()
+            }
+            immersiveReading = true
+            lastBackPressMs = 0L
+        } else {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastBackPressMs <= 2000L) {
+                onExitApp()
+            } else {
+                lastBackPressMs = now
+                Toast.makeText(context, "Press back again to exit", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isExpandedTablet = maxWidth >= 840.dp
         val useRail = maxWidth >= 600.dp
+        val hideChrome = immersiveReading && selectedTab == RootTab.Chat
 
         Scaffold(
             topBar = {
-                TopAppBar(
-                    title = { Text("Kaijutsu") },
-                    actions = {
-                        IconButton(onClick = { showPairingSheet = true }) {
-                            Icon(Icons.Default.Settings, contentDescription = "Pairing and connection")
-                        }
-                    },
-                )
+                if (!hideChrome) {
+                    TopAppBar(
+                        title = { Text("Kaijutsu") },
+                        actions = {
+                            IconButton(onClick = { onShowPairingSheetChange(true) }) {
+                                Icon(Icons.Default.Settings, contentDescription = "Pairing and connection")
+                            }
+                        },
+                    )
+                }
             },
             bottomBar = {
-                if (!useRail) {
+                if (!useRail && !hideChrome) {
                     NavigationBar {
                         NavigationBarItem(
                             selected = selectedTab == RootTab.Chat,
@@ -140,7 +190,7 @@ fun KaijutsuApp(
                     .fillMaxSize()
                     .padding(innerPadding),
             ) {
-                if (useRail) {
+                if (useRail && !hideChrome) {
                     NavigationRail {
                         NavigationRailItem(
                             selected = selectedTab == RootTab.Chat,
@@ -165,7 +215,7 @@ fun KaijutsuApp(
                 }
 
                 when {
-                    isExpandedTablet && selectedTab == RootTab.Chat -> {
+                    isExpandedTablet && selectedTab == RootTab.Chat && !hideChrome -> {
                         ContextsScreen(
                             contexts = contexts,
                             activeContextId = activeContextId,
@@ -188,6 +238,8 @@ fun KaijutsuApp(
                             speakerEnabled = speakerEnabled,
                             isSpeaking = isSpeaking,
                             showContextSwitcher = false,
+                            immersiveReading = false,
+                            onExitImmersive = { immersiveReading = false },
                             onOpenContextSwitcher = { onSelectTab(RootTab.Contexts) },
                             onToggleBlockFold = onToggleBlockFold,
                             onDraftTextChange = onDraftTextChange,
@@ -216,6 +268,9 @@ fun KaijutsuApp(
                         draftPhase = draftPhase,
                         speakerEnabled = speakerEnabled,
                         isSpeaking = isSpeaking,
+                        showContextSwitcher = !isExpandedTablet,
+                        immersiveReading = hideChrome,
+                        onExitImmersive = { immersiveReading = false },
                         onOpenContextSwitcher = { onSelectTab(RootTab.Contexts) },
                         onToggleBlockFold = onToggleBlockFold,
                         onDraftTextChange = onDraftTextChange,
@@ -253,21 +308,28 @@ fun KaijutsuApp(
     if (showPairingSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
-            onDismissRequest = { showPairingSheet = false },
+            onDismissRequest = { onShowPairingSheetChange(false) },
             sheetState = sheetState,
         ) {
             PairingSheet(
                 deviceDisplayName = deviceDisplayName,
+                tailscaleStatus = tailscaleStatus,
+                savedServers = savedServers,
+                prefillServer = prefillServer,
+                prefillVersion = prefillVersion,
                 initialHost = initialHost,
                 initialPort = initialPort,
                 initialUsername = initialUsername,
+                initialPinnedFingerprint = initialPinnedFingerprint,
                 publicKeyOpenssh = publicKeyOpenssh,
                 fingerprint = fingerprint,
                 unifiedPushEndpoint = unifiedPushEndpoint,
                 onGenerateKey = onGenerateKey,
-                onConnect = { host, port, user ->
-                    onConnect(host, port, user)
-                    showPairingSheet = false
+                onScanQr = onScanQr,
+                onRemoveSavedServer = onRemoveSavedServer,
+                onConnect = { server ->
+                    onConnect(server)
+                    onShowPairingSheetChange(false)
                 },
             )
         }

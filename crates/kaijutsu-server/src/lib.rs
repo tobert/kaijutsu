@@ -13,6 +13,7 @@ pub mod init;
 mod ledger_wire;
 pub mod migrate_keyring;
 pub mod offline;
+pub mod pair_qr;
 pub mod rpc;
 pub mod sftp;
 pub mod share;

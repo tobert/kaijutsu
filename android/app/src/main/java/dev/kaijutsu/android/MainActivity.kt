@@ -7,6 +7,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -21,6 +22,9 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.lifecycleScope
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import dev.kaijutsu.android.core.DeviceIdentity
 import dev.kaijutsu.android.core.DraftPhaseUi
 import dev.kaijutsu.android.core.KeypairMaterial
@@ -31,6 +35,11 @@ import dev.kaijutsu.android.core.MobileConnectConfig
 import dev.kaijutsu.android.core.MobileContextSummary
 import dev.kaijutsu.android.core.MobileTranscriptSnapshot
 import dev.kaijutsu.android.core.NativeBridge
+import dev.kaijutsu.android.core.PairUriParser
+import dev.kaijutsu.android.core.SavedServer
+import dev.kaijutsu.android.core.ServerProfileStore
+import dev.kaijutsu.android.core.TailscaleDetector
+import dev.kaijutsu.android.core.TailscaleStatus
 import dev.kaijutsu.android.notify.KaijutsuPushReceiver
 import dev.kaijutsu.android.speech.MlKitGenAiSpeechEngine
 import dev.kaijutsu.android.speech.OnDeviceSpeechEngine
@@ -68,6 +77,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private lateinit var vault: KeystoreVault
+    private lateinit var profileStore: ServerProfileStore
     private lateinit var speechPlayer: SpeechPlayer
     private var speechEngine: OnDeviceSpeechEngine? = null
     private var listenJob: Job? = null
@@ -86,6 +96,11 @@ class MainActivity : ComponentActivity() {
     private var pendingDeepLinkContextId: String? = null
 
     private var selectedTab by mutableStateOf(RootTab.Chat)
+    private var showPairingSheet by mutableStateOf(false)
+    private var tailscaleStatus by mutableStateOf(TailscaleStatus(false, null))
+    private var savedServers by mutableStateOf<List<SavedServer>>(emptyList())
+    private var prefillServer by mutableStateOf<SavedServer?>(null)
+    private var prefillVersion by mutableLongStateOf(0L)
     private var activeContextId by mutableStateOf<String?>(null)
     private var activeContextLabel by mutableStateOf("")
     private var connectionSummary by mutableStateOf("Offline")
@@ -110,6 +125,7 @@ class MainActivity : ComponentActivity() {
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
+            runOnUiThread { tailscaleStatus = TailscaleDetector.detect(this@MainActivity) }
             if (!isForegrounded.get() || !NativeBridge.isLoaded) return
             lifecycleScope.launch(Dispatchers.IO) {
                 sessionMutex.withLock {
@@ -120,6 +136,10 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+
+        override fun onLost(network: Network) {
+            runOnUiThread { tailscaleStatus = TailscaleDetector.detect(this@MainActivity) }
         }
     }
 
@@ -190,10 +210,13 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        handleIncomingIntent(intent)
-
         val prefs = getSharedPreferences("kaijutsu_conn", MODE_PRIVATE)
         val pushPrefs = getSharedPreferences(KaijutsuPushReceiver.PREFS_NAME, MODE_PRIVATE)
+        profileStore = ServerProfileStore(prefs)
+        savedServers = profileStore.loadAll()
+        tailscaleStatus = TailscaleDetector.detect(this)
+
+        handleIncomingIntent(intent)
 
         // Auto-connect if device key and server host are already saved;
         // otherwise open the setup sheet directly so an empty startup never
@@ -201,10 +224,13 @@ class MainActivity : ComponentActivity() {
         val savedHost = prefs.getString("host", "") ?: ""
         val savedPort = prefs.getInt("port", 2222)
         val savedUser = prefs.getString("username", "console") ?: "console"
+        val savedPinnedFp = prefs.getString("pinned_fingerprint", null)
         val needsInitialSetup = savedHost.isBlank() || !vault.hasKeypair()
         val deviceName = DeviceIdentity.displayName(this)
-        if (!needsInitialSetup) {
-            connectToServer(savedHost, savedPort, savedUser)
+        if (needsInitialSetup) {
+            showPairingSheet = true
+        } else if (!showPairingSheet) {
+            connectToServer(savedHost, savedPort, savedUser, savedPinnedFp)
         }
 
         setContent {
@@ -214,8 +240,18 @@ class MainActivity : ComponentActivity() {
                 KaijutsuApp(
                     selectedTab = selectedTab,
                     onSelectTab = { selectedTab = it },
-                    initialShowPairingSheet = needsInitialSetup,
+                    showPairingSheet = showPairingSheet,
+                    onShowPairingSheetChange = { open ->
+                        if (open) {
+                            tailscaleStatus = TailscaleDetector.detect(this@MainActivity)
+                        }
+                        showPairingSheet = open
+                    },
                     deviceDisplayName = deviceName,
+                    tailscaleStatus = tailscaleStatus,
+                    savedServers = savedServers,
+                    prefillServer = prefillServer,
+                    prefillVersion = prefillVersion,
                     contextLabel = activeContextLabel,
                     activeContextId = activeContextId,
                     connectionSummary = connectionSummary,
@@ -235,6 +271,7 @@ class MainActivity : ComponentActivity() {
                     initialHost = prefs.getString("host", "") ?: "",
                     initialPort = (prefs.getInt("port", 2222)).toString(),
                     initialUsername = prefs.getString("username", "console") ?: "console",
+                    initialPinnedFingerprint = savedPinnedFp,
                     onToggleBlockFold = ::toggleBlockFold,
                     onDraftTextChange = { updated ->
                         // Close active mic cleanly on manual edit so mic indicator never lies
@@ -308,14 +345,21 @@ class MainActivity : ComponentActivity() {
                     },
                     onRefreshAsks = { includeHistory -> refreshAsks(includeHistory) },
                     onGenerateKey = ::generateDeviceKey,
-                    onConnect = { host, port, user ->
-                        prefs.edit()
-                            .putString("host", host)
-                            .putInt("port", port)
-                            .putString("username", user)
-                            .apply()
-                        connectToServer(host, port, user)
+                    onScanQr = ::scanPairingQr,
+                    onRemoveSavedServer = { server ->
+                        savedServers = profileStore.remove(server)
                     },
+                    onConnect = { server ->
+                        prefs.edit()
+                            .putString("host", server.host)
+                            .putInt("port", server.port)
+                            .putString("username", server.username)
+                            .putString("pinned_fingerprint", server.pinnedFingerprint)
+                            .apply()
+                        savedServers = profileStore.upsert(server)
+                        connectToServer(server.host, server.port, server.username, server.pinnedFingerprint)
+                    },
+                    onExitApp = { finish() },
                 )
             }
         }
@@ -394,6 +438,11 @@ class MainActivity : ComponentActivity() {
                 if (uri.scheme == "kaijutsu") {
                     when (uri.host) {
                         "ask" -> selectedTab = RootTab.Ledger
+                        "pair" -> {
+                            PairUriParser.parse(uri.toString())?.let { parsed ->
+                                applyScannedServer(parsed)
+                            }
+                        }
                         "context" -> {
                             val requested = uri.pathSegments.firstOrNull()?.trim()
                             if (!requested.isNullOrEmpty()) {
@@ -539,7 +588,42 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun connectToServer(host: String, port: Int, username: String) {
+    private fun applyScannedServer(server: SavedServer) {
+        savedServers = profileStore.upsert(server)
+        prefillServer = server
+        prefillVersion += 1
+        tailscaleStatus = TailscaleDetector.detect(this)
+        showPairingSheet = true
+        Toast.makeText(this, "Loaded ${server.displayTitle}", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun scanPairingQr() {
+        val options = GmsBarcodeScannerOptions.Builder()
+            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+            .enableAutoZoom()
+            .build()
+        val scanner = GmsBarcodeScanning.getClient(this, options)
+        scanner.startScan()
+            .addOnSuccessListener { barcode ->
+                val raw = barcode.rawValue?.trim().orEmpty()
+                val parsed = PairUriParser.parse(raw)
+                if (parsed != null) {
+                    applyScannedServer(parsed)
+                } else {
+                    Toast.makeText(this, "Not a kaijutsu://pair QR code", Toast.LENGTH_LONG).show()
+                }
+            }
+            .addOnFailureListener { e ->
+                Toast.makeText(this, "QR scan unavailable: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+    }
+
+    private fun connectToServer(
+        host: String,
+        port: Int,
+        username: String,
+        pinnedFingerprint: String? = null,
+    ) {
         if (!NativeBridge.isLoaded) {
             connectionSummary = "Native library not built yet (run android/scripts/build-rust-arm64.sh)"
             return
@@ -561,6 +645,7 @@ class MainActivity : ComponentActivity() {
                     username = username,
                     privateKeyOpenssh = pem,
                     knownHostsPath = vault.knownHostsPath,
+                    pinnedFingerprint = pinnedFingerprint,
                 )
                 val prevHandle = sessionHandle.getAndSet(0L)
                 val raw = withContext(Dispatchers.IO) {

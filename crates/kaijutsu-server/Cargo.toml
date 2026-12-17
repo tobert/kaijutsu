@@ -52,6 +52,7 @@ parking_lot = { workspace = true }
 dashmap = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+qrcodegen = "1.8"
 
 # Hostname detection
 

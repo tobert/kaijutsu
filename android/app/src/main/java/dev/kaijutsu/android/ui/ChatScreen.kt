@@ -1,6 +1,10 @@
 package dev.kaijutsu.android.ui
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -14,7 +18,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
@@ -70,6 +76,8 @@ fun ChatScreen(
     speakerEnabled: Boolean,
     isSpeaking: Boolean,
     showContextSwitcher: Boolean = true,
+    immersiveReading: Boolean = false,
+    onExitImmersive: () -> Unit = {},
     onOpenContextSwitcher: () -> Unit,
     onToggleBlockFold: (String) -> Unit,
     onDraftTextChange: (String) -> Unit,
@@ -85,65 +93,67 @@ fun ChatScreen(
     modifier: Modifier = Modifier,
 ) {
     Column(modifier = modifier.fillMaxSize()) {
-        // Destination & identity header ("Who can hear me?")
-        Surface(tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = contextLabel.ifBlank { "No context selected" },
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        if (showContextSwitcher) {
-                            Spacer(Modifier.width(8.dp))
-                            AssistChip(
-                                onClick = onOpenContextSwitcher,
-                                label = { Text("Switch") },
+        // Destination & identity header ("Who can hear me?") — hidden during full-screen reading.
+        if (!immersiveReading) {
+            Surface(tonalElevation = 2.dp, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = contextLabel.ifBlank { "No context selected" },
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.SemiBold,
                             )
-                        }
-                    }
-                    Text(
-                        text = buildString {
-                            append(connectionSummary)
-                            if (!deviceIdentity.isNullOrBlank()) {
-                                append(" · ")
-                                append(deviceIdentity)
+                            if (showContextSwitcher) {
+                                Spacer(Modifier.width(8.dp))
+                                AssistChip(
+                                    onClick = onOpenContextSwitcher,
+                                    label = { Text("Switch") },
+                                )
                             }
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                // Separate controls: Stop local playback vs Interrupt remote model turn
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (isSpeaking) {
-                        FilledTonalButton(
-                            onClick = onStopSpeaking,
-                            modifier = Modifier.semantics {
-                                contentDescription = "Stop speaking aloud"
-                            },
-                        ) {
-                            Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Quiet")
                         }
+                        Text(
+                            text = buildString {
+                                append(connectionSummary)
+                                if (!deviceIdentity.isNullOrBlank()) {
+                                    append(" · ")
+                                    append(deviceIdentity)
+                                }
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
-                    if (turnInFlight) {
-                        OutlinedButton(
-                            onClick = onInterruptModelTurn,
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                contentColor = MaterialTheme.colorScheme.error,
-                            ),
-                        ) {
-                            Text("Interrupt turn")
+
+                    // Separate controls: Stop local playback vs Interrupt remote model turn
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (isSpeaking) {
+                            FilledTonalButton(
+                                onClick = onStopSpeaking,
+                                modifier = Modifier.semantics {
+                                    contentDescription = "Stop speaking aloud"
+                                },
+                            ) {
+                                Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Quiet")
+                            }
+                        }
+                        if (turnInFlight) {
+                            OutlinedButton(
+                                onClick = onInterruptModelTurn,
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.error,
+                                ),
+                            ) {
+                                Text("Interrupt turn")
+                            }
                         }
                     }
                 }
@@ -158,42 +168,104 @@ fun ChatScreen(
                 listState.animateScrollToItem(blocks.lastIndex)
             }
         }
-        LazyColumn(
-            state = listState,
+        Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (blocks.isEmpty()) {
-                item {
-                    Text(
-                        text = "No messages loaded yet. Connect to your server or switch contexts.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(vertical = 24.dp),
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = if (immersiveReading) 40.dp else 16.dp,
+                    bottom = if (immersiveReading) 40.dp else 16.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (blocks.isEmpty()) {
+                    item {
+                        Text(
+                            text = "No messages loaded yet. Connect to your server or switch contexts.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 24.dp),
+                        )
+                    }
+                } else {
+                    items(blocks, key = { it.id }) { block ->
+                        TranscriptBlockCard(
+                            block = block,
+                            onToggleFold = { onToggleBlockFold(block.id) },
+                        )
+                    }
+                }
+            }
+
+            // In full-screen reading mode, tapping the top or bottom edge strip restores header + composer.
+            if (immersiveReading) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .height(44.dp)
+                        .semantics { contentDescription = "Show conversation header and controls" }
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onExitImmersive,
+                        ),
+                    contentAlignment = Alignment.TopCenter,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .padding(top = 10.dp)
+                            .width(40.dp)
+                            .height(4.dp)
+                            .background(
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                                shape = RoundedCornerShape(2.dp),
+                            ),
                     )
                 }
-            } else {
-                items(blocks, key = { it.id }) { block ->
-                    TranscriptBlockCard(
-                        block = block,
-                        onToggleFold = { onToggleBlockFold(block.id) },
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(44.dp)
+                        .semantics { contentDescription = "Show conversation controls" }
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onExitImmersive,
+                        ),
+                    contentAlignment = Alignment.BottomCenter,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .padding(bottom = 10.dp)
+                            .width(40.dp)
+                            .height(4.dp)
+                            .background(
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                                shape = RoundedCornerShape(2.dp),
+                            ),
                     )
                 }
             }
         }
 
-        HorizontalDivider()
+        if (!immersiveReading) {
+            HorizontalDivider()
 
-        // Local-only draft + speech control deck (anchored at bottom for piano/one-hand reach)
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
+            // Local-only draft + speech control deck (anchored at bottom for piano/one-hand reach)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
             // Explicit delivery / rotation / reconciliation banner ("Did it land?")
             when (draftPhase) {
                 is DraftPhaseUi.OutcomeUnknown -> {
@@ -344,6 +416,7 @@ fun ChatScreen(
                     Text("Send")
                 }
             }
+        }
         }
     }
 }
