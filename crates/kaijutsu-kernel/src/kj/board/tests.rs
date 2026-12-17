@@ -2694,9 +2694,18 @@ async fn a_kept_board_draft_is_typable_by_requester_and_performer_only() {
     let KjResult::Ok { data: Some(open_data), .. } = &opened else { panic!("expected a session, got {opened:?}") };
     let sid = open_data["session"].as_u64().expect("session id");
     assert!(d.dispatch(&[s("board"), s("lock"), s("alice/notes/guide")], &requester).await.is_ok());
+    let mut open_flow = d.kernel().editor_flows().subscribe("editor.open_requested");
     let refused = d
         .dispatch(&[s("vi"), s("keys"), sid.to_string(), s("iprecious draft<Esc>:wq<CR>")], &performer)
         .await;
+    // Keeping the draft pops it for its requester, and no one else.
+    let mut popped = Vec::new();
+    while let Ok(Some(msg)) = tokio::time::timeout(std::time::Duration::from_millis(100), open_flow.recv()).await {
+        if let crate::flows::EditorFlow::OpenRequested { principal, .. } = msg.payload {
+            popped.push(principal);
+        }
+    }
+    assert_eq!(popped, vec![alice_id], "the kept draft is signalled to its requester only");
     let message = refused.message().to_string();
     let (_, tail) = message
         .split_once("kept open as vi session ")

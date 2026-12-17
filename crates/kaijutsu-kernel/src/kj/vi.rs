@@ -177,7 +177,7 @@ impl KjDispatcher {
                 ),
                 Err(e) => KjResult::Err(format!("kj vi open: {e}")),
             },
-            EditorCommand::Recover { pick: None, .. } => match kernel.editor_recoveries() {
+            EditorCommand::Recover { pick: None, .. } => match kernel.editor_recoveries(&[caller.inv.principal_id, caller.inv.actor_id]) {
                 Ok(lists) => {
                     let line = crate::kernel::render_recoverable_lists(&lists);
                     let data = serde_json::to_value(&lists).expect("RecoverableList serializes");
@@ -186,7 +186,7 @@ impl KjDispatcher {
                 Err(e) => KjResult::Err(format!("kj vi recover: {e}")),
             },
             EditorCommand::Recover { pick: Some(pick), discard: true } => {
-                match kernel.editor_recovery_discard(&pick) {
+                match kernel.editor_recovery_discard(&pick, &[caller.inv.principal_id, caller.inv.actor_id]) {
                     Ok(list) => KjResult::ok_with_data(
                         format!(
                             "discarded recovery record {} ({}); no swap was touched",
@@ -635,7 +635,7 @@ mod tests {
 
     /// A record a restart left, written the way a session writes it: the
     /// list `P P2` at index 1 with a cursor on `P2`'s second line.
-    fn leave_a_record(d: &KjDispatcher, p2: &str) -> crate::kernel_db::RecoveryId {
+    fn leave_a_record(d: &KjDispatcher, p2: &str, owner: kaijutsu_types::PrincipalId) -> crate::kernel_db::RecoveryId {
         use crate::kernel_db::{RecoveryFile, RecoveryId};
         let id = RecoveryId::new();
         let file = |path: &str, visited, line, col| RecoveryFile {
@@ -648,7 +648,7 @@ mod tests {
             .lock()
             .write_editor_recovery(
                 id,
-                kaijutsu_types::PrincipalId::system(),
+                owner,
                 kaijutsu_types::ContextId::new(),
                 1,
                 &[file(P, true, 0, 0), file(p2, true, 1, 2)],
@@ -672,15 +672,16 @@ mod tests {
         let KjResult::Ok { message, data: Some(dd), .. } = &none else { panic!("{none:?}") };
         assert_eq!((message.as_str(), dd), ("no recoverable vi lists", &serde_json::json!([])));
 
-        let record = leave_a_record(&d, P2);
+        let record = leave_a_record(&d, P2, c.inv.principal_id);
         let listed = d.dispatch(&[s("vi"), s("recover")], &c).await;
         let KjResult::Ok { message, data: Some(dd), .. } = &listed else { panic!("{listed:?}") };
         assert!(message.starts_with(&format!("1  {}  ", record.short())), "{message}");
-        assert!(message.ends_with(&format!("system  {P} [{P2}]")), "{message}");
+        let owner = d.kernel_db().lock().name_for(c.inv.principal_id);
+        assert!(message.ends_with(&format!("{owner}  {P} [{P2}]")), "{message}");
         assert_eq!(dd[0]["recovery_id"], record.to_hex());
         assert_eq!((dd[0]["pick"].as_u64(), dd[0]["arg_index"].as_u64(), dd[0]["arg_count"].as_u64()), (Some(1), Some(1), Some(2)));
         assert_eq!(dd[0]["path"], P2);
-        assert_eq!(dd[0]["opener_name"], "system");
+        assert_eq!(dd[0]["opener_name"], owner.as_str());
         assert_eq!(dd[0]["dirty"], false);
 
         // Reopen by a prefix of the recovery id: same list, same index, the
@@ -704,7 +705,15 @@ mod tests {
         let d = test_dispatcher_rc().await;
         let c = test_caller();
         let s = |v: &str| v.to_string();
-        let record = leave_a_record(&d, "/config/rc/editortest/create/S01-bar.kai");
+        let record = leave_a_record(&d, "/config/rc/editortest/create/S01-bar.kai", c.inv.principal_id);
+
+        // Another caller sees none of it and cannot discard it.
+        let stranger = test_caller();
+        let none = d.dispatch(&[s("vi"), s("recover")], &stranger).await;
+        assert_eq!(none.message(), "no recoverable vi lists");
+        let refused = d.dispatch(&[s("vi"), s("recover"), s("--discard"), s("1")], &stranger).await;
+        assert!(!refused.is_ok(), "{refused:?}");
+        assert_eq!(d.kernel_db().lock().list_editor_recoveries().unwrap().len(), 1, "the record stays");
 
         let no_pick = d.dispatch(&[s("vi"), s("recover"), s("--discard")], &c).await;
         assert!(!no_pick.is_ok(), "--discard names a record: {no_pick:?}");

@@ -42,13 +42,13 @@ pub(crate) struct AudioArgs {
 enum AudioCommand {
     /// Read a connected audio node's device inventory and retained coverage.
     Devices {
-        /// Exact connected peer name, such as audio/moltar.
+        /// Connected audio node, audio/<host>, such as audio/moltar.
         #[arg(long)]
         node: String,
     },
     /// Protect recent MIDI in daemon RAM, then upload it to kernel CAS.
     Keep {
-        /// Exact connected peer name, such as audio/moltar.
+        /// Connected audio node, audio/<host>, such as audio/moltar.
         #[arg(long)]
         node: String,
         /// Source address from the node inventory.

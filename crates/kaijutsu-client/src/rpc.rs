@@ -4586,14 +4586,14 @@ impl crate::kaijutsu_capnp::audio_node_commands::Server for AudioNodeCommandsImp
 
         // Bounded wait: a stalled handler must not hang the kernel's request.
         let response = tokio::time::timeout(
-            crate::constants::PEER_INVOCATION_TIMEOUT,
+            crate::constants::AUDIO_NODE_REQUEST_TIMEOUT,
             reply_rx,
         )
         .await
         .map_err(|_| {
             capnp::Error::failed(format!(
                 "audio node request timed out after {}s waiting for the daemon",
-                crate::constants::PEER_INVOCATION_TIMEOUT.as_secs()
+                crate::constants::AUDIO_NODE_REQUEST_TIMEOUT.as_secs()
             ))
         })?
         .map_err(|_| capnp::Error::failed("audio node handler dropped reply".into()))?;

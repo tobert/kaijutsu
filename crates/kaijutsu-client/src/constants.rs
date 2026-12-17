@@ -85,11 +85,12 @@ pub const BACKOFF_BASE: Duration = TRANSPORT.backoff_base;
 /// Cap on reconnect backoff. After ~6 attempts we're at 32s capped to this.
 pub const BACKOFF_MAX: Duration = TRANSPORT.backoff_max;
 
-// ── Peer invocation ─────────────────────────────────────────────────────────
+// ── Audio-node requests ─────────────────────────────────────────────────────
 
-/// Timeout for agent invocation dispatch on the client side; must fire before
-/// server/kernel hops (see `kaijutsu_types::timeout::peer`).
-pub const PEER_INVOCATION_TIMEOUT: Duration = TRANSPORT.peer_dispatch;
+/// Timeout for an audio daemon's handling of a kernel request, on the client
+/// side; must fire before the
+/// server and kernel hops (see `kaijutsu_types::timeout::audio_node`).
+pub const AUDIO_NODE_REQUEST_TIMEOUT: Duration = TRANSPORT.audio_node_dispatch;
 
 // ── Legacy alias (deprecated) ───────────────────────────────────────────────
 
@@ -159,6 +160,6 @@ mod tests {
         assert_eq!(RPC_CALL_TIMEOUT, t.rpc_call_timeout);
         assert_eq!(BACKOFF_BASE, t.backoff_base);
         assert_eq!(BACKOFF_MAX, t.backoff_max);
-        assert_eq!(PEER_INVOCATION_TIMEOUT, t.peer_dispatch);
+        assert_eq!(AUDIO_NODE_REQUEST_TIMEOUT, t.audio_node_dispatch);
     }
 }

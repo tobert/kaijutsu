@@ -2755,6 +2755,7 @@ impl kernel::Server for KernelImpl {
                 let mut health = SubscriberHealth::new(SUBSCRIBER_FAILURE_STREAK_TIMEOUT);
                 // An older client answers `onEditorOpen` as unimplemented: it cannot pop editors.
                 let mut cannot_pop_editors = false;
+                let mut cannot_take_register_writes = false;
                 const CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
                 log::debug!("Started editor subscription for kernel {}", kernel_id);
 
@@ -2780,12 +2781,19 @@ impl kernel::Server for KernelImpl {
                                 }
                             };
                             match msg.payload {
-                                EditorFlow::StateChanged { session_id, ref state } => {
+                                // A session's pushes go only to its typists' subscriptions.
+                                EditorFlow::StateChanged { ref typists, .. }
+                                | EditorFlow::Closed { ref typists, .. }
+                                    if !typists.contains(&conn_principal) =>
+                                {
+                                    true
+                                }
+                                EditorFlow::StateChanged { session_id, ref state, .. } => {
                                     let mut req = callback.on_editor_state_request();
                                     set_editor_state(req.get().init_state(), session_id, state);
                                     await_editor_callback(req.send().promise, CALLBACK_TIMEOUT, kernel_id).await
                                 }
-                                EditorFlow::Closed { session_id } => {
+                                EditorFlow::Closed { session_id, .. } => {
                                     let mut req = callback.on_editor_closed_request();
                                     req.get().set_session_id(session_id);
                                     await_editor_callback(req.send().promise, CALLBACK_TIMEOUT, kernel_id).await
@@ -2799,14 +2807,16 @@ impl kernel::Server for KernelImpl {
                                 EditorFlow::OpenRequested { session_id, ref state, .. } => {
                                     let mut req = callback.on_editor_open_request();
                                     set_editor_state(req.get().init_state(), session_id, state);
-                                    await_editor_open(
+                                    await_newer_editor_callback(
                                         req.send().promise, CALLBACK_TIMEOUT, kernel_id,
-                                        &mut cannot_pop_editors,
+                                        "onEditorOpen", &mut cannot_pop_editors,
                                     ).await
                                 }
                                 // Register writes go only to other connections of the same principal.
                                 EditorFlow::RegisterWrite { principal, origin, .. }
-                                    if principal != conn_principal || origin == Some(conn_session) =>
+                                    if principal != conn_principal
+                                        || origin == Some(conn_session)
+                                        || cannot_take_register_writes =>
                                 {
                                     true
                                 }
@@ -2814,7 +2824,10 @@ impl kernel::Server for KernelImpl {
                                     let mut req = callback.on_register_write_request();
                                     req.get().set_seq(seq);
                                     set_register_write(req.get().init_write(), write);
-                                    await_editor_callback(req.send().promise, CALLBACK_TIMEOUT, kernel_id).await
+                                    await_newer_editor_callback(
+                                        req.send().promise, CALLBACK_TIMEOUT, kernel_id,
+                                        "onRegisterWrite", &mut cannot_take_register_writes,
+                                    ).await
                                 }
                             }
                         }
@@ -4270,40 +4283,21 @@ impl kernel::Server for KernelImpl {
         params: kernel::AttachAudioNodeParams,
         mut results: kernel::AttachAudioNodeResults,
     ) -> Promise<(), capnp::Error> {
-        use kaijutsu_kernel::audio_nodes::{AudioRequest, is_audio_node_name};
+        use kaijutsu_kernel::audio_nodes::AudioRequest;
 
         let params_reader = pry!(params.get());
         let node = pry!(pry!(params_reader.get_node()).to_str()).to_owned();
         let instance = pry!(pry!(params_reader.get_instance()).to_str()).to_owned();
         let callback = pry!(params_reader.get_commands());
 
-        if !is_audio_node_name(&node) {
-            return Promise::err(capnp::Error::failed(format!(
-                "attachAudioNode: '{node}' is not an audio node name; expected audio/<host>"
-            )));
-        }
         if instance.is_empty() {
             return Promise::err(capnp::Error::failed(
                 "attachAudioNode: an instance token is required".into(),
             ));
         }
         let principal = self.connection.borrow().principal;
-        let character = self.kernel.kernel_db.lock().get_character(principal);
-        match character {
-            Ok(Some(row)) if row.retired_at.is_none() && row.name == node => {}
-            Ok(_) => {
-                let who = self.kernel.kernel_db.lock().name_for(principal);
-                return Promise::err(capnp::Error::failed(format!(
-                    "attachAudioNode: this connection is '{who}', not the character '{node}'; \
-                     the audio daemon must authenticate as its node identity \
-                     (kaijutsu-audiod --user '{node}' with a key bound to that character)"
-                )));
-            }
-            Err(e) => {
-                return Promise::err(capnp::Error::failed(format!(
-                    "attachAudioNode: cannot read the character table: {e}"
-                )));
-            }
+        if let Err(e) = require_audio_node_identity(&self.kernel.kernel_db, principal, &node, "attachAudioNode") {
+            return Promise::err(capnp::Error::failed(e));
         }
 
         let kernel_arc = self.kernel.kernel.clone();
@@ -4313,31 +4307,13 @@ impl kernel::Server for KernelImpl {
         let span = tracing::info_span!("rpc", method = "attach_audio_node");
         Promise::from_future(
             async move {
-                // Roster presence first: a held nick is refused before a channel exists.
-                let peer_info = kernel_arc
-                    .attach_peer(PeerConfig {
-                        nick: node.clone(),
-                        instance: instance.clone(),
-                        principal: Some(principal),
-                    })
-                    .await
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<AudioRequest>(32);
+                let (peer_info, audio_info) = kernel_arc
+                    .attach_audio_node(&node, &instance, principal, tx.clone())
                     .map_err(|e| capnp::Error::failed(format!("attachAudioNode: {e}")))?;
 
-                let (tx, mut rx) = tokio::sync::mpsc::channel::<AudioRequest>(32);
-                let attached = kernel_arc
-                    .audio_nodes()
-                    .write()
-                    .attach(&node, &instance, principal, tx.clone());
-                let audio_info = match attached {
-                    Ok(info) => info,
-                    Err(e) => {
-                        kernel_arc.detach_peer_attachment(&peer_key(&node, &instance), peer_info.attach_id);
-                        return Err(capnp::Error::failed(format!("attachAudioNode: {e}")));
-                    }
-                };
-
                 const FORWARD_TIMEOUT: std::time::Duration =
-                    kaijutsu_types::timeout::peer::SERVER_FORWARD;
+                    kaijutsu_types::timeout::audio_node::SERVER_FORWARD;
                 let node_for_task = node.clone();
                 // Keep a sender alive so the task ends on `conn_cancel`, not a transient drop.
                 let keep_rx_open = tx;
@@ -6055,6 +6031,13 @@ impl kernel::Server for KernelImpl {
         let revision = p.get_revision();
         let observed_epoch_ns = p.get_observed_epoch_ns();
         let report = pry!(p.get_report()).to_vec();
+
+        // Only the node's own identity reports for it: the report becomes the
+        // kernel's picture of that node's rig.
+        let principal = self.connection.borrow().principal;
+        if let Err(e) = require_audio_node_identity(&self.kernel.kernel_db, principal, &node, "reportAudioInventory") {
+            return Promise::err(capnp::Error::failed(e));
+        }
 
         // Ungated sensor data; connection attribution lets Drop mark nodes stale.
         let store = self.kernel.kernel.audio_inventory().clone();
@@ -8014,33 +7997,62 @@ async fn await_editor_callback<T>(
     }
 }
 
-/// `onEditorOpen` delivery. A client that predates the method answers
+/// The identity rule for an audio node: `node` is `audio/<host>` and the
+/// connection's principal is the live character of exactly that name. The
+/// daemon's key, not its SSH username, carries the identity.
+fn require_audio_node_identity(
+    kernel_db: &Arc<parking_lot::Mutex<KernelDb>>,
+    principal: PrincipalId,
+    node: &str,
+    rpc: &str,
+) -> Result<(), String> {
+    if !kaijutsu_kernel::audio_nodes::is_audio_node_name(node) {
+        return Err(format!("{rpc}: '{node}' is not an audio node name; expected audio/<host>"));
+    }
+    let db = kernel_db.lock();
+    match db.get_character(principal) {
+        Ok(Some(row)) if row.name == node && row.retired_at.is_some() => {
+            Err(format!("{rpc}: the character '{node}' is retired; an audio node needs a live character"))
+        }
+        Ok(Some(row)) if row.name == node => Ok(()),
+        Ok(_) => Err(format!(
+            "{rpc}: this connection is '{}', not the character '{node}'; the audio daemon \
+             must authenticate with a key bound to the character '{node}'",
+            db.name_for(principal)
+        )),
+        Err(e) => Err(format!("{rpc}: cannot read the character table: {e}")),
+    }
+}
+
+/// Delivery of an `EditorEvents` method added after the first release
+/// (`onRegisterWrite`, `onEditorOpen`). A client that predates it answers
 /// `unimplemented`; that is not a failure of the subscription, only a note
-/// that this client cannot pop editors, so the subscription stays alive and
-/// later opens skip it without logging again.
-async fn await_editor_open<T>(
+/// that this client lacks the method, so the subscription stays alive, the
+/// latch makes later sends skip it, and the log says so once.
+async fn await_newer_editor_callback<T>(
     promise: impl std::future::Future<Output = Result<T, capnp::Error>>,
     timeout: std::time::Duration,
     kernel_id: impl std::fmt::Display,
-    cannot_pop_editors: &mut bool,
+    method: &str,
+    unsupported: &mut bool,
 ) -> bool {
     match tokio::time::timeout(timeout, promise).await {
         Ok(Err(e)) if e.kind == capnp::ErrorKind::Unimplemented => {
             log::info!(
-                "editor subscriber for kernel {kernel_id} does not implement onEditorOpen; \
-                 it will not be asked to pop editors"
+                "editor subscriber for kernel {kernel_id} does not implement {method}; \
+                 it will not be sent any"
             );
-            *cannot_pop_editors = true;
+            *unsupported = true;
             true
         }
         Ok(Ok(_)) => true,
         Ok(Err(e)) => {
-            log::debug!("editor open callback failed for {kernel_id}: {e}");
+            log::debug!("editor {method} callback failed for {kernel_id}: {e}");
             false
         }
         Err(_) => {
             log::warn!(
-                "editor open callback timed out after {timeout:?} for kernel {kernel_id} \
+                "editor {method} callback timed out after {timeout:?} for kernel {kernel_id} \
                  — peer is not reading; dropping subscriber"
             );
             false

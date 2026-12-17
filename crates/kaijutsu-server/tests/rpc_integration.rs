@@ -235,6 +235,33 @@ fn test_bind_kernel_rejects_stale_kernel() {
     });
 }
 
+/// Retiring `invokePeer` made version 4 clients stale: a v4 client is refused
+/// with the rebuild-the-client advice, a client one version ahead is refused
+/// with the stale-kernel advice, and a pre-versioned client (0) is refused as
+/// stale. The current version binds (every `connect_client` test).
+#[test]
+fn test_bind_kernel_refuses_the_version_before_and_after_the_current_one() {
+    run_local(|| async {
+        let addr = start_server().await;
+        assert_eq!(kaijutsu_types::WIRE_VERSION, 5, "invokePeer's retirement is wire version 5");
+
+        const PREVIOUS: u32 = 4;
+        let msg = bind_kernel_raw_expect_refused(addr, PREVIOUS).await;
+        assert!(msg.contains("client wire version 4") && msg.contains("kernel wire version 5"), "{msg}");
+        assert!(msg.contains("client is stale"), "{msg}");
+
+        let msg = bind_kernel_raw_expect_refused(addr, kaijutsu_types::WIRE_VERSION + 1).await;
+        assert!(msg.contains("client wire version 6") && msg.contains("kernel wire version 5"), "{msg}");
+        assert!(msg.contains("kernel is stale"), "{msg}");
+
+        let msg = bind_kernel_raw_expect_refused(addr, 0).await;
+        assert!(msg.contains("client wire version 0") && msg.contains("client is stale"), "{msg}");
+
+        let client = connect_client(addr).await;
+        client.bind_kernel().await.expect("the current version binds");
+    });
+}
+
 #[test]
 fn test_kernel_appears_in_list() {
     run_local(|| async {

@@ -100,7 +100,7 @@ impl Tool for ViBuiltin {
             .collect();
         let recover = args.has_flag("recover") || args.has_flag("r");
         if recover && paths.is_empty() {
-            return match self.dispatcher.kernel().editor_recoveries() {
+            return match self.dispatcher.kernel().editor_recoveries(&[self.identity.requester, self.identity.performer]) {
                 Ok(lists) => {
                     let mut result =
                         ExecResult::success(crate::kernel::render_recoverable_lists(&lists));

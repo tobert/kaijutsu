@@ -1956,8 +1956,8 @@ struct PeerInfo {
   attachedAt @1 :UInt64;      # Unix timestamp ms
 }
 
-# Retained so `attachPeer` keeps its parameter list. The kernel holds the
-# capability only for the connection's lifetime and never invokes it.
+# Retained so `attachPeer` keeps its parameter list. The kernel drops the
+# capability on receipt and never invokes it.
 interface PeerCommands {
   # Next free ordinal: 1. Ordinals are dense and permanent — never
   # reuse one, and never renumber outside a flag day; retiring a method
@@ -1968,7 +1968,7 @@ interface PeerCommands {
 
 # The one kernel→daemon request channel: an audio node's daemon serves the
 # kernel's `kj audio` verbs. Only kernel code holds the capability and the
-# kernel sends it a closed action set (status, inventory, keep, keep_status,
+# kernel sends it a closed action set (inventory, keep, keep_status,
 # keep_retry, keep_cancel, keep_release); no client can forward a request.
 interface AudioNodeCommands {
   # Next free ordinal: 1. Ordinals are dense and permanent — never
@@ -2675,8 +2675,9 @@ interface Kernel {
   # Peers are named roster entries (the Bevy app, TUI, MCP servers). A nick
   # belongs to the principal holding it: an attach under a held nick by a
   # different principal is refused, and only the owner detaches it. The same
-  # principal re-attaching replaces its own entry. `commands` is accepted for
-  # wire compatibility and never called.
+  # principal re-attaching replaces its own entry. Nicks starting `audio/` are
+  # reserved for `attachAudioNode`. `commands` is accepted for wire
+  # compatibility and never called.
 
   # Attach a peer to this kernel's roster.
   attachPeer @70 (config :PeerConfig, commands :PeerCommands) -> (info :PeerInfo);
@@ -2685,7 +2686,8 @@ interface Kernel {
   listPeers @71 () -> (peers :List(PeerInfo));
 
   # Detach every peer the caller holds under `nick`. Refused when another
-  # principal holds it.
+  # principal holds it, and for `audio/` nicks (an audio node leaves when its
+  # daemon disconnects).
   detachPeer @72 (nick :Text);
 
   # Retired: the kernel no longer invokes peers. Editor pop-ups ride
@@ -2835,7 +2837,9 @@ interface Kernel {
   # from an OLDER connection than the one currently holding `node` cannot
   # replace or reap the newer one, mirroring reportMidiPresence's
   # connection-bound rule. `observedEpochNs` is the daemon's own wallclock
-  # at observation, in the kernel's clock domain.
+  # at observation, in the kernel's clock domain. The report is refused
+  # unless `node` is `audio/<host>` and the connection's principal is the
+  # live character of exactly that name, as for `attachAudioNode`.
   reportAudioInventory @104 (node :Text, revision :UInt64, observedEpochNs :UInt64, report :Data) -> ();
 
   # ── Client-declared MCP servers (docs/acp.md, "Client-declared MCP servers") ──
@@ -2898,8 +2902,10 @@ interface Kernel {
   # `audio/<host>` and must equal the name of the character the connection
   # authenticated as: the daemon's SSH identity IS its node. The kernel calls
   # `commands` only from its own audio verbs. `instance` is a unique-per-process
-  # token; the same principal re-attaching an instance replaces its entry, and
-  # a stale connection's teardown never removes the newer attach.
+  # token; the same principal re-attaching an instance replaces its entry, a
+  # new instance of the same node replaces the older ones (a restarted daemon
+  # whose old connection is half open), and a stale connection's teardown
+  # never removes the newer attach.
   attachAudioNode @117 (node :Text, instance :Text, commands :AudioNodeCommands)
       -> (info :PeerInfo);
 }

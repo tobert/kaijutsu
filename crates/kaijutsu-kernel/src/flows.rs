@@ -1090,12 +1090,17 @@ impl HasSubject for TurnFlow {
 /// Editor-session push events for the in-app vi editor.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum EditorFlow {
+    /// Delivered only to subscriptions of `typists`, the session's opener
+    /// principals (`EditorSessions::session_typists`) when it was published.
     StateChanged {
         session_id: u64,
         state: crate::editor::EditorState,
+        typists: Vec<kaijutsu_types::PrincipalId>,
     },
+    /// As [`Self::StateChanged`]: `typists` are captured before the session is removed.
     Closed {
         session_id: u64,
+        typists: Vec<kaijutsu_types::PrincipalId>,
     },
     /// Register write replicated to all connections of `principal` except `origin`.
     RegisterWrite {
@@ -1126,7 +1131,7 @@ impl EditorFlow {
     pub fn session_id(&self) -> Option<u64> {
         match self {
             Self::StateChanged { session_id, .. }
-            | Self::Closed { session_id }
+            | Self::Closed { session_id, .. }
             | Self::OpenRequested { session_id, .. } => Some(*session_id),
             Self::RegisterWrite { .. } => None,
         }

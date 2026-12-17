@@ -16,7 +16,7 @@ use tokio::sync::RwLock;
 use kaijutsu_cas::FileStore;
 
 use crate::audio_nodes::AudioNodeRegistry;
-use crate::peers::{PeerConfig, PeerError, PeerInfo, PeerRegistry};
+use crate::peers::{PeerConfig, PeerError, PeerInfo, PeerRegistry, peer_key};
 use crate::drift::{SharedDriftRouter, shared_drift_router};
 use crate::execution::ExecResult;
 use crate::mcp::CallContext;
@@ -1561,7 +1561,10 @@ impl Kernel {
         if opener.is_some() {
             // A plain open of a path a recoverable list holds says so; the
             // new session then writes its own record.
-            state.message = join_notes(state.message.take(), self.recovery_notice(paths));
+            state.message = join_notes(
+                state.message.take(),
+                self.recovery_notice(paths, &opener.map(|o| vec![o.principal, o.performer]).unwrap_or_default()),
+            );
             state.message = join_notes(state.message.take(), self.write_editor_recovery(id));
         }
         Ok((id, state))
@@ -1581,7 +1584,8 @@ impl Kernel {
             .await?
             .map_err(|e| format!("open editor: cannot join session {}: {e}", id.as_u64()))?;
         self.editor_sessions.lock().0.append(id, paths)?;
-        let message = join_notes(message, self.recovery_notice(paths));
+        let who = self.editor_sessions.lock().0.session_typists(id);
+        let message = join_notes(message, self.recovery_notice(paths, &who));
         let message = join_notes(message, self.write_editor_recovery(id));
         let state = self.publish_current_editor_state(id, message)?;
         Ok((id, state))
@@ -1782,8 +1786,10 @@ impl Kernel {
         can_write: bool,
     ) -> Result<EditorBatchEnd, String> {
         let blocks = self.blocks();
-        let (outcome, register_error) = {
+        let (outcome, register_error, typists) = {
             let mut sessions = self.editor_sessions.lock();
+            // Before the batch: a closing batch removes the session.
+            let typists = sessions.0.session_typists(id);
             let mut outcome = sessions.0.batch(id, input, blocks, actor, can_write)?;
             let register_batch = match &mut outcome {
                 crate::editor::KeysOutcome::Updated(u) | crate::editor::KeysOutcome::Closed(u) => {
@@ -1791,7 +1797,7 @@ impl Kernel {
                 }
             };
             let register_error = self.commit_batch_registers(&mut sessions.0, actor, register_batch);
-            (outcome, register_error)
+            (outcome, register_error, typists)
         };
 
         // Do not invalidate `file_cache`: editor edits go through it, so invalidation would discard unflushed work.
@@ -1841,6 +1847,7 @@ impl Kernel {
                     };
                     self.editor_flows.publish(crate::flows::EditorFlow::Closed {
                         session_id: id.as_u64(),
+                        typists: typists.clone(),
                     });
                     return match flush_err {
                         Some(e) => Err(self.keep_board_draft(binding, &update.path, e).await),
@@ -1890,6 +1897,7 @@ impl Kernel {
                 }
                 self.editor_flows.publish(crate::flows::EditorFlow::Closed {
                     session_id: id.as_u64(),
+                    typists,
                 });
                 // Any close deletes the session's recovery record.
                 let recovery_error = update.quit.recovery.and_then(|rid| self.delete_editor_recovery(rid));
@@ -2001,12 +2009,17 @@ impl Kernel {
         id: crate::editor::EditorSessionId,
         actor: PrincipalId,
     ) -> Result<crate::editor::QuitReport, String> {
-        let mut report = self.editor_sessions.lock().0.quit(id, self.blocks(), actor)?;
+        let (mut report, typists) = {
+            let mut sessions = self.editor_sessions.lock();
+            let typists = sessions.0.session_typists(id);
+            (sessions.0.quit(id, self.blocks(), actor)?, typists)
+        };
         if let Some(binding) = self.board_editors.lock().remove(&id) {
             let _ = self.blocks().delete_document(binding.scratch_doc);
             report.rolled_back.clear();
             self.editor_flows.publish(crate::flows::EditorFlow::Closed {
                 session_id: id.as_u64(),
+                typists,
             });
             return Ok(report);
         }
@@ -2027,6 +2040,7 @@ impl Kernel {
         }
         self.editor_flows.publish(crate::flows::EditorFlow::Closed {
             session_id: id.as_u64(),
+            typists,
         });
         match mark_err {
             Some(e) => Err(e),
@@ -2085,6 +2099,7 @@ impl Kernel {
             .publish(crate::flows::EditorFlow::StateChanged {
                 session_id: id.as_u64(),
                 state: state.clone(),
+                typists: sessions.0.session_typists(id),
             });
         Ok(state)
     }
@@ -2103,6 +2118,7 @@ impl Kernel {
                 .publish(crate::flows::EditorFlow::StateChanged {
                     session_id: id.as_u64(),
                     state: state.clone(),
+                    typists: sessions.0.session_typists(*id),
                 });
         }
     }
@@ -2244,10 +2260,6 @@ impl Kernel {
         self.peers.write().detach_attachment(key, attach_id)
     }
 
-    pub async fn get_peer(&self, nick: &str) -> Option<PeerInfo> {
-        self.peers.read().get(nick).cloned()
-    }
-
     pub async fn list_peers(&self) -> Vec<PeerInfo> {
         self.peers
             .read()
@@ -2262,8 +2274,39 @@ impl Kernel {
         &self.peers
     }
 
-    pub async fn peer_count(&self) -> usize {
-        self.peers.read().count()
+    /// Attach an audio node: its roster entry (the one place an `audio/` nick
+    /// may be held) and its request channel. The newest attach of a node by
+    /// the same principal displaces older instances. The caller has checked
+    /// that `principal` is the character named `node`.
+    pub fn attach_audio_node(
+        &self,
+        node: &str,
+        instance: &str,
+        principal: PrincipalId,
+        sender: tokio::sync::mpsc::Sender<crate::audio_nodes::AudioRequest>,
+    ) -> Result<(PeerInfo, crate::audio_nodes::AudioNodeInfo), String> {
+        let presence = self
+            .peers
+            .write()
+            .attach_audio_presence(PeerConfig {
+                nick: node.to_string(),
+                instance: instance.to_string(),
+                principal: Some(principal),
+            })
+            .map_err(|e| e.to_string())?;
+        let mut audio = self.audio_nodes.write();
+        let info = match audio.attach(node, instance, principal, sender) {
+            Ok(info) => info,
+            Err(e) => {
+                self.peers.write().detach_attachment(&peer_key(node, instance), presence.attach_id);
+                return Err(e.to_string());
+            }
+        };
+        let mut peers = self.peers.write();
+        for old in audio.displace_siblings(&info) {
+            peers.detach_instance(node, &old.instance);
+        }
+        Ok((presence, info))
     }
 
     /// The audio-node registry. Sync lock: never await while held.
@@ -2528,17 +2571,32 @@ mod tests {
             .editor_open_as(path, Some(me_opener))
             .await
             .unwrap();
+        let mut open_flow = kernel.editor_flows().subscribe("editor.open_requested");
         let (resumed_id, st) = kernel.resume_editor(Some(me)).await.unwrap();
         assert_eq!(resumed_id, id, "fg foregrounds the principal's session");
         assert_eq!(st.text, "hello");
+        let msg = tokio::time::timeout(std::time::Duration::from_millis(500), open_flow.recv())
+            .await
+            .expect("fg publishes an open")
+            .expect("flow open");
+        match msg.payload {
+            crate::flows::EditorFlow::OpenRequested { principal, session_id, .. } => {
+                assert_eq!((principal, session_id), (me, id.as_u64()));
+            }
+            other => panic!("expected OpenRequested, got {other:?}"),
+        }
 
         // `fg` never hands a principal another principal's session, nor a
-        // headless one to a caller with no principal.
+        // headless one to a caller with no principal, and signals nobody.
         assert!(
             kernel.resume_editor(Some(PrincipalId::new())).await.is_err(),
             "fg for a principal that owns no editor fails loud"
         );
         assert!(kernel.resume_editor(None).await.is_err(), "fg without a principal fails loud");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), open_flow.recv()).await.is_err(),
+            "a refused fg publishes no OpenRequested"
+        );
     }
 
     fn owned_by(principal: PrincipalId) -> crate::editor::EditorOpener {
@@ -2677,7 +2735,7 @@ mod tests {
         while let Ok(Some(msg)) =
             tokio::time::timeout(std::time::Duration::from_millis(50), sub.recv()).await
         {
-            if let crate::flows::EditorFlow::StateChanged { session_id, state } = msg.payload
+            if let crate::flows::EditorFlow::StateChanged { session_id, state, .. } = msg.payload
                 && session_id == a.as_u64()
             {
                 published.push(state);

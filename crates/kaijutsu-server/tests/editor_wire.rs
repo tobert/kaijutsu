@@ -218,12 +218,16 @@ async fn register_players() -> RegisterPlayers {
     RegisterPlayers { _clients: vec![a1_client, a2_client, other_client], a1, a2, other, rx_a1, rx_a2, rx_other }
 }
 
-/// Drain until a register write arrives.
-async fn recv_register_write(rx: &mut Receiver<ServerEvent>) -> (u64, kaijutsu_types::editor::RegisterWrite) {
+/// Drain until a register write arrives. Pushes for `own` sessions are
+/// stepped over; a push for any other session, or an open, was meant for
+/// someone else and fails the test.
+async fn recv_register_write(rx: &mut Receiver<ServerEvent>, own: &[u64]) -> (u64, kaijutsu_types::editor::RegisterWrite) {
     loop {
         match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
             Ok(Ok(ServerEvent::RegisterWrite { seq, write })) => return (seq, write),
-            Ok(Ok(_)) => continue,
+            Ok(Ok(ServerEvent::EditorStateChanged { state })) if own.contains(&state.session) => continue,
+            Ok(Ok(ServerEvent::EditorClosed { session_id })) if own.contains(&session_id) => continue,
+            Ok(Ok(other)) => panic!("a push this connection's principal should never get: {other:?}"),
             Ok(Err(e)) => panic!("editor push channel error: {e}"),
             Err(_) => panic!("timed out waiting for a RegisterWrite push"),
         }
@@ -246,7 +250,7 @@ fn a_register_put_reaches_the_players_other_connections_only() {
         let mut p = register_players().await;
         let deleted = reg_write(RegisterWriteKind::Delete, "from a1\n");
         p.a1.registers_put(&[deleted.clone()]).await.unwrap();
-        assert_eq!(recv_register_write(&mut p.rx_a2).await, (1, deleted.clone()));
+        assert_eq!(recv_register_write(&mut p.rx_a2, &[]).await, (1, deleted.clone()));
 
         let cells = p.a2.registers_get().await.unwrap();
         assert_eq!(cells.iter().map(|c| (c.name, c.text.as_str())).collect::<Vec<_>>(), [('"', "from a1\n"), ('1', "from a1\n")]);
@@ -254,11 +258,11 @@ fn a_register_put_reaches_the_players_other_connections_only() {
 
         let yanked = reg_write(RegisterWriteKind::Yank, "from a2\n");
         p.a2.registers_put(&[yanked.clone()]).await.unwrap();
-        assert_eq!(recv_register_write(&mut p.rx_a1).await, (2, yanked), "a1's own put never came back to it");
+        assert_eq!(recv_register_write(&mut p.rx_a1, &[]).await, (2, yanked), "a1's own put never came back to it");
 
         let session = p.other.editor_open(RC_PATH).await.unwrap().session;
         p.other.editor_keys(session, "\"qyy").await.unwrap();
-        let (seq, got) = recv_register_write(&mut p.rx_other).await;
+        let (seq, got) = recv_register_write(&mut p.rx_other, &[session]).await;
         assert_eq!(got.kind, RegisterWriteKind::Named('q'), "the first write the other player sees is their own");
         assert_eq!(seq, 1, "the other player's writes are numbered on their own");
         p.other.editor_quit(session).await.unwrap();
@@ -276,14 +280,14 @@ fn a_kernel_vi_delete_reaches_every_connection_of_the_typist() {
         let first_line = p.a1.editor_state(session).await.unwrap().text.split('\n').next().unwrap().to_string();
         p.a1.editor_keys(session, "dd").await.unwrap();
         let expected = (1, reg_write(RegisterWriteKind::Delete, &format!("{first_line}\n")));
-        assert_eq!(recv_register_write(&mut p.rx_a1).await, expected, "the typing connection gets it too");
-        assert_eq!(recv_register_write(&mut p.rx_a2).await, expected);
+        assert_eq!(recv_register_write(&mut p.rx_a1, &[session]).await, expected, "the typing connection gets it too");
+        assert_eq!(recv_register_write(&mut p.rx_a2, &[session]).await, expected);
         assert_eq!(p.a2.registers_get().await.unwrap()[0].text, format!("{first_line}\n"));
 
         let mine = p.other.editor_open(RC_PATH).await.unwrap().session;
         p.other.editor_keys(mine, "yy").await.unwrap();
         assert_eq!(
-            recv_register_write(&mut p.rx_other).await.1.kind,
+            recv_register_write(&mut p.rx_other, &[mine]).await.1.kind,
             RegisterWriteKind::Yank,
             "the first write the other player sees is their own yank, not a1's delete"
         );

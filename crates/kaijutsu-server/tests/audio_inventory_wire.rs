@@ -12,6 +12,7 @@
 
 use crate::common;
 use common::*;
+use crate::peer_authority_wire::{Extra, world};
 
 use std::time::Duration;
 
@@ -49,9 +50,8 @@ async fn read_inventory(kernel: &kaijutsu_client::KernelHandle, path: &str) -> s
 #[test]
 fn a_report_lands_at_the_projected_path_with_kernel_stamped_fields() {
     run_local(|| async {
-        let addr = start_server().await;
-        let client = connect_client(addr).await;
-        let (kernel, _) = client.bind_kernel().await.unwrap();
+        let w = world(&[Extra { name: "test", character: Some("audio/test"), retired: false }]).await;
+        let (_client, kernel) = w.handle("test").await;
 
         kernel
             .report_audio_inventory("audio/test", 1, 1_788_869_439_000_000_000, &fixture_report("audio/test", 1))
@@ -76,10 +76,9 @@ fn a_report_lands_at_the_projected_path_with_kernel_stamped_fields() {
 #[test]
 fn a_dropped_connections_node_goes_stale_but_is_not_removed() {
     run_local(|| async {
-        let addr = start_server().await;
+        let w = world(&[Extra { name: "test", character: Some("audio/test"), retired: false }]).await;
 
-        let reporter = connect_client(addr).await;
-        let (reporter_kernel, _) = reporter.bind_kernel().await.unwrap();
+        let (reporter, reporter_kernel) = w.handle("test").await;
         reporter_kernel
             .report_audio_inventory("audio/test", 1, 1, &fixture_report("audio/test", 1))
             .await
@@ -89,8 +88,7 @@ fn a_dropped_connections_node_goes_stale_but_is_not_removed() {
         // matters is whether OTHER players still see the projection once the
         // reporting daemon is gone, not whether the reporter's own handle
         // survives its drop.
-        let reader = connect_client(addr).await;
-        let (reader_kernel, _) = reader.bind_kernel().await.unwrap();
+        let (_reader, reader_kernel) = w.handle("root").await;
         let before = read_inventory(&reader_kernel, "/run/audio/audio-test/inventory.json").await;
         assert_eq!(before["stale"], false);
 
@@ -114,18 +112,17 @@ fn a_dropped_connections_node_goes_stale_but_is_not_removed() {
 #[test]
 fn two_nodes_from_different_reports_are_separate_directories() {
     run_local(|| async {
-        let addr = start_server().await;
-        let client = connect_client(addr).await;
-        let (kernel, _) = client.bind_kernel().await.unwrap();
+        let w = world(&[
+            Extra { name: "moltar", character: Some("audio/moltar"), retired: false },
+            Extra { name: "zorak", character: Some("audio/zorak"), retired: false },
+        ])
+        .await;
+        let (_c1, moltar) = w.handle("moltar").await;
+        let (_c2, zorak) = w.handle("zorak").await;
+        let (_c3, kernel) = w.handle("root").await;
 
-        kernel
-            .report_audio_inventory("audio/moltar", 1, 1, &fixture_report("audio/moltar", 1))
-            .await
-            .unwrap();
-        kernel
-            .report_audio_inventory("audio/zorak", 1, 1, &fixture_report("audio/zorak", 1))
-            .await
-            .unwrap();
+        moltar.report_audio_inventory("audio/moltar", 1, 1, &fixture_report("audio/moltar", 1)).await.unwrap();
+        zorak.report_audio_inventory("audio/zorak", 1, 1, &fixture_report("audio/zorak", 1)).await.unwrap();
 
         let listing = kernel.vfs_snapshot("/run/audio", 1, 100).await.unwrap();
         let mut names: Vec<String> = listing.root.children.iter().map(|c| c.name.clone()).collect();

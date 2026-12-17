@@ -4,7 +4,7 @@
 //! dropped the moment the RPC session returns. Any cleanup written *after*
 //! that task's loop never runs, so the registry entry outlives the process
 //! that made it. The kernel then reports two instances for a node that has
-//! one, and `kj audio devices` refuses the ambiguity forever. The fix that
+//! one, and `kj` sees a phantom instance forever. The fix that
 //! this test guards is RAII: `ConnectionState::drop` detaches every peer the
 //! connection attached, keyed by an attach token so a reconnect that already
 //! replaced the entry is never clobbered.
@@ -50,17 +50,17 @@ fn a_dropped_connection_takes_its_peer_registration_with_it() {
         let (handle, _) = client.bind_kernel().await.unwrap();
         handle
             .attach_peer(
-                &PeerConfig { nick: "audio/test".to_string(), instance: "one".to_string() }
+                &PeerConfig { nick: "peer/test".to_string(), instance: "one".to_string() }
             )
             .await
             .expect("attach_peer should succeed");
-        assert_eq!(peers_named(&kernel, "audio/test").await, vec!["one".to_string()]);
+        assert_eq!(peers_named(&kernel, "peer/test").await, vec!["one".to_string()]);
 
         // The daemon exits: its RPC system aborts and the stream closes.
         drop(handle);
         drop(client);
 
-        let left = wait_until_gone(&kernel, "audio/test").await;
+        let left = wait_until_gone(&kernel, "peer/test").await;
         assert!(
             left.is_empty(),
             "peer registration outlived its connection: audio/test still has {left:?}"
@@ -77,7 +77,7 @@ fn a_restarted_node_leaves_exactly_one_registration() {
         let old = connect_client(addr).await;
         let (old_handle, _) = old.bind_kernel().await.unwrap();
         old_handle
-            .attach_peer(&PeerConfig { nick: "audio/node".to_string(), instance: "proc-a".to_string() })
+            .attach_peer(&PeerConfig { nick: "peer/node".to_string(), instance: "proc-a".to_string() })
             .await
             .unwrap();
 
@@ -86,7 +86,7 @@ fn a_restarted_node_leaves_exactly_one_registration() {
         let new = connect_client(addr).await;
         let (new_handle, _) = new.bind_kernel().await.unwrap();
         new_handle
-            .attach_peer(&PeerConfig { nick: "audio/node".to_string(), instance: "proc-b".to_string() })
+            .attach_peer(&PeerConfig { nick: "peer/node".to_string(), instance: "proc-b".to_string() })
             .await
             .unwrap();
         drop(old_handle);
@@ -95,7 +95,7 @@ fn a_restarted_node_leaves_exactly_one_registration() {
         // Poll until only the new process remains, or the window closes.
         let deadline = tokio::time::Instant::now() + REAP_WINDOW;
         let left = loop {
-            let left = peers_named(&kernel, "audio/node").await;
+            let left = peers_named(&kernel, "peer/node").await;
             if left == vec!["proc-b".to_string()] || tokio::time::Instant::now() >= deadline {
                 break left;
             }
@@ -116,14 +116,14 @@ fn a_reconnect_under_the_same_instance_survives_the_old_connections_drop() {
         let old = connect_client(addr).await;
         let (old_handle, _) = old.bind_kernel().await.unwrap();
         old_handle
-            .attach_peer(&PeerConfig { nick: "audio/node".to_string(), instance: "same".to_string() })
+            .attach_peer(&PeerConfig { nick: "peer/node".to_string(), instance: "same".to_string() })
             .await
             .unwrap();
 
         let new = connect_client(addr).await;
         let (new_handle, _) = new.bind_kernel().await.unwrap();
         new_handle
-            .attach_peer(&PeerConfig { nick: "audio/node".to_string(), instance: "same".to_string() })
+            .attach_peer(&PeerConfig { nick: "peer/node".to_string(), instance: "same".to_string() })
             .await
             .unwrap();
 
@@ -133,7 +133,7 @@ fn a_reconnect_under_the_same_instance_survives_the_old_connections_drop() {
         tokio::time::sleep(Duration::from_millis(500)).await;
 
         assert_eq!(
-            peers_named(&kernel, "audio/node").await,
+            peers_named(&kernel, "peer/node").await,
             vec!["same".to_string()],
             "the old connection's drop must not remove the re-attached entry"
         );

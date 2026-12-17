@@ -174,22 +174,30 @@ impl Kernel {
         }
     }
 
-    /// The records a restart left: every record except those of sessions open
-    /// now, newest write first.
-    fn recoverable_records(&self) -> Result<Vec<RecoveryEntry>, String> {
+    /// The records a restart left that `who` opened: every record of theirs
+    /// except those of sessions open now, newest write first. A record opened
+    /// by anyone else is neither listed, recovered nor discarded by `who`,
+    /// since reopening it would hand them the other person's unsaved text.
+    fn recoverable_records(&self, who: &[PrincipalId]) -> Result<Vec<RecoveryEntry>, String> {
         let live = self.editor_sessions.lock().0.live_recovery_ids();
         let mut records = self
             .db
             .lock()
             .list_editor_recovery_entries()
             .map_err(|e| format!("cannot read the editor recovery records: {e}"))?;
-        records.retain(|r| !live.contains(&r.recovery_id()));
+        records.retain(|r| {
+            let opener = match r {
+                RecoveryEntry::Valid(r) => r.opener_principal,
+                RecoveryEntry::Corrupt(c) => c.opener_principal,
+            };
+            !live.contains(&r.recovery_id()) && who.contains(&opener)
+        });
         Ok(records)
     }
 
     /// Every recoverable list, newest first, for `vi -r` and `kj vi recover`.
-    pub fn editor_recoveries(&self) -> Result<Vec<RecoverableList>, String> {
-        let records = self.recoverable_records()?;
+    pub fn editor_recoveries(&self, who: &[PrincipalId]) -> Result<Vec<RecoverableList>, String> {
+        let records = self.recoverable_records(who)?;
         self.recoverable_lists(&records)
     }
 
@@ -309,7 +317,7 @@ impl Kernel {
         pick: &str,
         opener: EditorOpener,
     ) -> Result<(EditorSessionId, EditorState), String> {
-        let records = self.recoverable_records()?;
+        let records = self.recoverable_records(&[opener.principal, opener.performer])?;
         let record = match &records[Self::pick_recovery(&records, pick)?] {
             RecoveryEntry::Valid(record) => record,
             RecoveryEntry::Corrupt(c) => {
@@ -404,8 +412,8 @@ impl Kernel {
 
     /// Delete the record `pick` names and nothing else: no swap is touched.
     /// Returns the list as it was listed.
-    pub fn editor_recovery_discard(&self, pick: &str) -> Result<RecoverableList, String> {
-        let records = self.recoverable_records()?;
+    pub fn editor_recovery_discard(&self, pick: &str, who: &[PrincipalId]) -> Result<RecoverableList, String> {
+        let records = self.recoverable_records(who)?;
         let at = Self::pick_recovery(&records, pick)?;
         let id = records[at].recovery_id();
         let mut listed = self
@@ -427,8 +435,8 @@ impl Kernel {
     /// The status line a plain `vi` shows when a recoverable list holds one
     /// of `paths`, one clause per path held. A failure to read the records is
     /// reported in its place rather than hidden.
-    pub(super) fn recovery_notice(&self, paths: &[String]) -> Option<String> {
-        match self.recoverable_records() {
+    pub(super) fn recovery_notice(&self, paths: &[String], who: &[PrincipalId]) -> Option<String> {
+        match self.recoverable_records(who) {
             Ok(records) => {
                 let held: Vec<String> = paths
                     .iter()
@@ -647,7 +655,7 @@ mod tests {
         kernel.editor_keys(id, ":w<CR>", me()).await.unwrap();
         kernel.editor_save(id).await.unwrap();
         assert!(records(&kernel).is_empty(), "nobody opened it, so nobody can recover it");
-        assert!(kernel.editor_recoveries().unwrap().is_empty());
+        assert!(kernel.editor_recoveries(&[me()]).unwrap().is_empty());
     }
 
     // ── A failed write is visible and the session keeps working ───────────
@@ -710,9 +718,9 @@ mod tests {
     #[tokio::test]
     async fn a_live_session_is_not_offered_but_a_cut_off_one_is() {
         let (old, new, _dir) = a_list_cut_off_with_a_dirty_hidden_b().await;
-        assert!(old.editor_recoveries().unwrap().is_empty(), "a session open now is not recoverable");
+        assert!(old.editor_recoveries(&[me()]).unwrap().is_empty(), "a session open now is not recoverable");
 
-        let lists = new.editor_recoveries().unwrap();
+        let lists = new.editor_recoveries(&[me()]).unwrap();
         assert_eq!(lists.len(), 1);
         let list = &lists[0];
         assert_eq!((list.pick, list.arg_index, list.arg_count, list.path.as_str()), (1, 0, 3, A));
@@ -943,36 +951,39 @@ mod tests {
     #[tokio::test]
     async fn a_plain_open_of_a_held_path_says_so_once() {
         let (_old, new, _dir) = a_list_cut_off_with_a_dirty_hidden_b().await;
-        let (_, st) = new.editor_open_list(&[B.to_string()], Some(opener_for(me()))).await.unwrap();
+        let (first, st) = new.editor_open_list(&[B.to_string()], Some(opener_for(me()))).await.unwrap();
         assert_eq!(st.message.as_deref(), Some(&*format!("{B} is in a recoverable list (vi -r)")));
         assert_eq!(st.text, "beta\nto", "the open is otherwise as before: the swap's text");
         assert!(new.file_cache().swap_recovered(B), "a plain open does not acknowledge the swap");
 
-        let (_, st) = new.editor_open_list(&[D.to_string()], Some(opener_for(me()))).await.unwrap();
+        let (second, st) = new.editor_open_list(&[D.to_string()], Some(opener_for(me()))).await.unwrap();
         assert!(st.message.is_none(), "a path no list holds gets no notice: {st:?}");
+        // One session per file per person: close these before reopening the list.
+        new.editor_quit(first, me()).unwrap();
+        new.editor_quit(second, me()).unwrap();
 
         // The notice is for records of sessions that are not open: the
         // session the reopen starts holds the same paths and says nothing.
-        new.editor_recover("1", opener_for(PrincipalId::new())).await.unwrap();
-        let (_, st) = new.editor_open_list(&[B.to_string()], Some(opener_for(PrincipalId::new()))).await.unwrap();
+        new.editor_recover("1", opener_for(me())).await.unwrap();
+        let notice = new.recovery_notice(&[B.to_string()], &[me()]);
         assert!(
-            st.message.as_deref().is_none_or(|m| !m.contains("recoverable")),
-            "a live session's record is not a recoverable list: {st:?}"
+            notice.as_deref().is_none_or(|m| !m.contains("recoverable")),
+            "a live session's record is not a recoverable list: {notice:?}"
         );
     }
 
     #[tokio::test]
     async fn discard_deletes_the_record_and_touches_no_swap() {
         let (_old, new, _dir) = a_list_cut_off_with_a_dirty_hidden_b().await;
-        let discarded = new.editor_recovery_discard("1").unwrap();
+        let discarded = new.editor_recovery_discard("1", &[me()]).unwrap();
         assert_eq!(discarded.dirty_files, [B]);
         assert!(records(&new).is_empty());
-        assert!(new.editor_recoveries().unwrap().is_empty());
+        assert!(new.editor_recoveries(&[me()]).unwrap().is_empty());
         assert!(
             new.kernel_db().lock().get_dirty_file_buffer(B).unwrap().is_some(),
             "the swap row of b survives a discard"
         );
-        assert!(new.editor_recovery_discard("1").unwrap_err().contains("no recoverable"));
+        assert!(new.editor_recovery_discard("1", &[me()]).unwrap_err().contains("no recoverable"));
     }
 
     /// A record with no file rows, beside one good list that a restart cut off.
@@ -1004,7 +1015,7 @@ mod tests {
     #[tokio::test]
     async fn a_corrupt_record_is_listed_by_its_reason_beside_the_good_ones() {
         let (new, bad, _dir) = a_good_list_beside_a_corrupt_record().await;
-        let lists = new.editor_recoveries().unwrap();
+        let lists = new.editor_recoveries(&[me()]).unwrap();
         assert_eq!(lists.len(), 2, "{lists:?}");
         assert_eq!((lists[0].pick, lists[0].error.as_deref()), (1, None));
         assert_eq!(lists[0].files.len(), 3);
@@ -1046,14 +1057,14 @@ mod tests {
 
         // The reopened list is live, so the corrupt record is the only one
         // listed, and number 1.
-        let discarded = new.editor_recovery_discard("1").unwrap();
+        let discarded = new.editor_recovery_discard("1", &[me()]).unwrap();
         assert_eq!(discarded.error.as_deref(), Some("no files"));
         assert_eq!(new.kernel_db().lock().list_editor_recoveries().unwrap().len(), 1, "the good record stays");
 
         // By id, too.
         let (new, bad, _dir) = a_good_list_beside_a_corrupt_record_with(bad).await;
-        new.editor_recovery_discard(&bad.to_hex()).unwrap();
-        assert_eq!(new.editor_recoveries().unwrap().len(), 1);
+        new.editor_recovery_discard(&bad.to_hex(), &[me()]).unwrap();
+        assert_eq!(new.editor_recoveries(&[me()]).unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -1091,26 +1102,42 @@ mod tests {
         allow_all(&new);
         assert!(st.message.as_deref().is_some_and(|m| m.contains("record write failed")), "{st:?}");
         assert_eq!(only_record(&new), before, "the failed write left the record as it was");
-        assert!(new.editor_recoveries().unwrap().is_empty(), "a live list is not offered");
+        assert!(new.editor_recoveries(&[me()]).unwrap().is_empty(), "a live list is not offered");
 
         let (after_restart, _dir2) = restart(&new, &ALL).await;
-        assert_eq!(after_restart.editor_recoveries().unwrap().len(), 1, "and is offered again after a restart");
+        assert_eq!(after_restart.editor_recoveries(&[me()]).unwrap().len(), 1, "and is offered again after a restart");
     }
 
     #[tokio::test]
     async fn a_person_with_a_live_session_on_a_file_of_the_list_cannot_reopen_it() {
         let (_old, new, _dir) = a_list_cut_off_with_a_dirty_hidden_b().await;
-        let who = PrincipalId::new();
+        let who = me();
         let (held, _) = new.editor_open_list(&[B.to_string()], Some(opener_for(who))).await.unwrap();
 
         let err = new.editor_recover("1", opener_for(who)).await.unwrap_err();
         assert!(err.contains(B) && err.contains(&format!("session {}", held.as_u64())), "{err}");
         assert!(new.file_cache().swap_recovered(B), "nothing was acknowledged");
         assert_eq!(new.editor_list().len(), 1, "nothing was opened");
-        assert_eq!(new.editor_recoveries().unwrap().len(), 1, "the record is kept and listed");
+        assert_eq!(new.editor_recoveries(&[me()]).unwrap().len(), 1, "the record is kept and listed");
 
-        // Another person is not held back by it.
-        assert!(new.editor_recover("1", opener_for(PrincipalId::new())).await.is_ok());
+        // Another person cannot take it over: it is not theirs to see.
+        let stranger = PrincipalId::new();
+        assert!(new.editor_recover("1", opener_for(stranger)).await.is_err());
+    }
+
+    /// A record belongs to the principals that opened it: nobody else lists,
+    /// reopens, discards or is told about it.
+    #[tokio::test]
+    async fn another_principals_records_are_neither_listed_recovered_nor_discarded() {
+        let (_old, new, _dir) = a_list_cut_off_with_a_dirty_hidden_b().await;
+        let stranger = PrincipalId::new();
+        assert!(new.editor_recoveries(&[stranger]).unwrap().is_empty());
+        assert!(new.editor_recovery_discard("1", &[stranger]).unwrap_err().contains("no recoverable"));
+        assert!(new.editor_recover("1", opener_for(stranger)).await.unwrap_err().contains("no recoverable"));
+        assert_eq!(records(&new).len(), 1, "the record was not touched");
+        let (_, st) = new.editor_open_list(&[B.to_string()], Some(opener_for(stranger))).await.unwrap();
+        assert!(st.message.as_deref().is_none_or(|m| !m.contains("recoverable")), "{st:?}");
+        assert_eq!(new.editor_recoveries(&[stranger, me()]).unwrap().len(), 1, "the opener among the caller's principals owns it");
     }
 
     #[test]

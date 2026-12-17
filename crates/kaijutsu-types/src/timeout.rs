@@ -36,14 +36,15 @@ pub mod tiers {
     pub const HOOK_CLIENT: Duration = Duration::from_millis(2800);
 }
 
-/// Three-hop peer-invocation ladder: closest-to-caller hop fires first so the
-/// client reports `Disconnected` cleanly rather than racing the kernel timeout.
-pub mod peer {
+/// Three-hop audio-node request ladder (kernel → server bridge → daemon):
+/// closest-to-caller hop fires first so a stalled daemon is reported cleanly
+/// rather than racing the kernel timeout.
+pub mod audio_node {
     use std::time::Duration;
 
-    /// Client waits for its local consumer to pick up and reply.
+    /// The daemon waits for its local handler to pick up and reply.
     pub const CLIENT_DISPATCH: Duration = Duration::from_secs(15);
-    /// Server forwards the invocation to the peer callback.
+    /// Server forwards the request to the daemon's `AudioNodeCommands`.
     pub const SERVER_FORWARD: Duration = Duration::from_secs(20);
     /// Kernel waits for the full round trip.
     pub const KERNEL_WAIT: Duration = Duration::from_secs(30);
@@ -119,7 +120,7 @@ impl Default for TimeoutPolicy {
     }
 }
 
-/// Client-side SSH, reconnect FSM, liveness, RPC, and peer-dispatch timeouts.
+/// Client-side SSH, reconnect FSM, liveness, RPC, and audio-node dispatch timeouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransportTimeouts {
     /// SSH inactivity timeout; russh closes the session if idle this long.
@@ -148,8 +149,8 @@ pub struct TransportTimeouts {
     pub backoff_base: Duration,
     pub backoff_max: Duration,
 
-    /// Client hop of [`peer`] (waits for local consumer reply).
-    pub peer_dispatch: Duration,
+    /// Daemon hop of [`audio_node`] (waits for the local handler's reply).
+    pub audio_node_dispatch: Duration,
 }
 
 impl TransportTimeouts {
@@ -167,7 +168,7 @@ impl TransportTimeouts {
         rpc_call_timeout: Duration::from_secs(30),
         backoff_base: Duration::from_secs(1),
         backoff_max: Duration::from_secs(30),
-        peer_dispatch: peer::CLIENT_DISPATCH,
+        audio_node_dispatch: audio_node::CLIENT_DISPATCH,
     };
 }
 
@@ -201,20 +202,20 @@ mod tests {
         assert!(WORK < INTERACTIVE);
     }
 
-    /// The peer ladder's whole point: the hop closest to the caller fires
-    /// first, so the caller reports a clean failure instead of racing a
-    /// peer's timeout. This previously held by luck across three hardcoded
+    /// The audio-node ladder's whole point: the hop closest to the caller fires
+    /// first, so the caller reports a clean failure instead of racing the
+    /// kernel's timeout. This previously held by luck across three hardcoded
     /// constants in three crates, with two doc comments already drifted off
     /// the real values.
     #[test]
-    fn peer_ladder_fires_caller_first() {
+    fn audio_node_ladder_fires_caller_first() {
         assert!(
-            peer::CLIENT_DISPATCH < peer::SERVER_FORWARD,
+            audio_node::CLIENT_DISPATCH < audio_node::SERVER_FORWARD,
             "client must give up before the server does, or the client races \
              the server's timeout and reports the wrong cause"
         );
         assert!(
-            peer::SERVER_FORWARD < peer::KERNEL_WAIT,
+            audio_node::SERVER_FORWARD < audio_node::KERNEL_WAIT,
             "server must give up before the kernel does, for the same reason"
         );
     }
@@ -385,7 +386,7 @@ mod tests {
         assert_eq!(t.rpc_call_timeout, Duration::from_secs(30));
         assert_eq!(t.backoff_base, Duration::from_secs(1));
         assert_eq!(t.backoff_max, Duration::from_secs(30));
-        assert_eq!(t.peer_dispatch, Duration::from_secs(15));
+        assert_eq!(t.audio_node_dispatch, Duration::from_secs(15));
     }
 
     #[test]

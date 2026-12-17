@@ -70,19 +70,21 @@ impl KeepJobs {
 async fn select_instance(kernel: &Kernel, node: &str) -> Result<String, String> {
     let nodes = kernel.audio_nodes().read().instances_of(node);
     if nodes.len() == 1 { return Ok(nodes[0].instance.clone()); }
-    if nodes.is_empty() && kernel.list_peers().await.iter().any(|p| p.nick == node) {
-        return Err(format!("the audiod on '{node}' is too old to accept keeps (it attached only as a roster peer); upgrade and restart it"));
-    }
     Err(format!("'{node}' has {} connected instances; exactly one is required", nodes.len()))
 }
 
-async fn invoke(kernel: &Kernel, instance: &str, action: &str, params: Value) -> Result<Value, String> {
+async fn invoke(kernel: &Kernel, node: &str, instance: &str, action: &str, params: Value) -> Result<Value, String> {
     if !AUDIO_ACTIONS.contains(&action) { return Err(format!("'{action}' is not an audio node action")); }
-    let sender = kernel.audio_nodes().read().sender(instance)
-        .ok_or_else(|| format!("audio instance '{instance}' is disconnected; protected material has not been released"))?;
+    let (sender, principal) = kernel.audio_nodes().read().sender_for(node, instance)
+        .ok_or_else(|| format!("audio instance '{instance}' of '{node}' is disconnected; protected material has not been released"))?;
+    // The attach checked this; a retired or renamed character stops answering.
+    match kernel.kernel_db().lock().get_character(principal) {
+        Ok(Some(row)) if row.retired_at.is_none() && row.name == node => {}
+        _ => return Err(format!("audio instance '{instance}' is not held by the live character '{node}'")),
+    }
     let (reply, receiver) = tokio::sync::oneshot::channel();
     let request = AudioRequest { action: action.into(), params: serde_json::to_vec(&params).map_err(|e| e.to_string())?, reply };
-    let response = tokio::time::timeout(kaijutsu_types::timeout::peer::KERNEL_WAIT, async {
+    let response = tokio::time::timeout(kaijutsu_types::timeout::audio_node::KERNEL_WAIT, async {
         sender.send(request).await.map_err(|_| "audio peer disconnected".to_string())?;
         receiver.await.map_err(|_| "audio peer dropped reply".to_string())?.map_err(|e| e.to_string())
     }).await.map_err(|_| "audio peer timed out; keep acknowledgement may be pending".to_string())??;
@@ -129,7 +131,7 @@ impl KjDispatcher {
     pub(super) async fn audio_devices(&self, node: String) -> KjResult {
         let queried = async {
             let instance = select_instance(self.kernel(), &node).await?;
-            invoke(self.kernel(), &instance, "inventory", json!({})).await
+            invoke(self.kernel(), &node, &instance, "inventory", json!({})).await
         }.await;
         match queried { Ok(value) => result(value), Err(e) => KjResult::Err(e) }
     }
@@ -151,7 +153,7 @@ impl KjDispatcher {
         }.await;
         let job = match prepared { Ok(job) => job, Err(e) => return KjResult::Err(e) };
         let params = json!({"id":job.id,"source":source,"generation":generation,"seconds":seconds,"upload_path":*job.path.lock()});
-        let acknowledgement = invoke(self.kernel(), &job.instance, "keep", params).await;
+        let acknowledgement = invoke(self.kernel(), &job.node, &job.instance, "keep", params).await;
         match acknowledgement.and_then(|value| {
             let bytes = validate_reply(&value, job.id)?;
             if value["state"] != "uploading" { return Err(format!("keep was not acknowledged: {value}")); }
@@ -182,7 +184,7 @@ impl KjDispatcher {
         let previous = std::mem::replace(&mut *job.path.lock(), path.clone());
         job.retired_paths.lock().push(previous);
         job.state.lock().phase = "reserving";
-        match invoke(self.kernel(), &job.instance, "keep_retry", json!({"id":id,"upload_path":path})).await {
+        match invoke(self.kernel(), &job.node, &job.instance, "keep_retry", json!({"id":id,"upload_path":path})).await {
             Ok(value) => match validate_reply(&value, id) {
                 Ok(bytes) if value["state"] == "uploading" => { let mut state = job.state.lock(); state.phase = "uploading"; state.bytes = bytes; state.error = None; }
                 Ok(_) => job.error("daemon did not acknowledge retry".into()),
@@ -197,7 +199,7 @@ impl KjDispatcher {
         let job = match self.audio_keeps.get(id) { Ok(job) => job, Err(e) => return KjResult::Err(e) };
         let _operation = job.operation.lock().await;
         if terminal(job.state.lock().phase) { return result(job.view()); }
-        match invoke(self.kernel(), &job.instance, "keep_cancel", json!({"id":id})).await {
+        match invoke(self.kernel(), &job.node, &job.instance, "keep_cancel", json!({"id":id})).await {
             Ok(value) if value["id"].as_str() == Some(id.to_string().as_str()) => {
                 if value["state"] == "cancelling" { job.state.lock().phase = "cancelling"; return result(job.view()); }
                 if value["state"] != "cancelled" { job.error("daemon did not acknowledge cancellation".into()); return result(job.view()); }
@@ -236,7 +238,7 @@ async fn run_job(kernel: Arc<Kernel>, job: Arc<Job>) {
 async fn advance(kernel: &Arc<Kernel>, job: &Arc<Job>) -> Result<(), String> {
     if terminal(job.state.lock().phase) { return Ok(()); }
     if job.state.lock().hash.is_none() {
-        let status = invoke(kernel, &job.instance, "keep_status", json!({"id":job.id})).await?;
+        let status = invoke(kernel, &job.node, &job.instance, "keep_status", json!({"id":job.id})).await?;
         let bytes = validate_reply(&status, job.id)?;
         let upload_path = reported_path(job, &status)?;
         match status["state"].as_str() {
@@ -257,7 +259,7 @@ async fn advance(kernel: &Arc<Kernel>, job: &Arc<Job>) -> Result<(), String> {
         let mut state = job.state.lock(); state.hash = Some(hash); state.bytes = bytes; state.phase = "releasing"; state.error = None;
     }
     let hash = job.state.lock().hash.clone().expect("accepted hash");
-    let reply = invoke(kernel, &job.instance, "keep_release", json!({"id":job.id,"hash":hash})).await?;
+    let reply = invoke(kernel, &job.node, &job.instance, "keep_release", json!({"id":job.id,"hash":hash})).await?;
     if reply["id"].as_str() != Some(job.id.to_string().as_str()) { return Err("audio release replied with a different keep id".into()); }
     if reply["state"] != "released" { return Err("daemon did not acknowledge release".into()); }
     cleanup_job(job)?;
@@ -293,7 +295,16 @@ mod tests {
     /// Attach a fake audio daemon: `sender` receives the kernel's requests.
     fn attach_node(d: &crate::kj::KjDispatcher, node: &str, instance: &str, sender: Option<tokio::sync::mpsc::Sender<AudioRequest>>) {
         let sender = sender.unwrap_or_else(|| tokio::sync::mpsc::channel(1).0);
-        d.kernel().audio_nodes().write().attach(node, instance, kaijutsu_types::PrincipalId::new(), sender).unwrap();
+        let existing = d.kernel().kernel_db().lock().get_character_by_name(node).unwrap().map(|c| c.principal_id);
+        let principal = existing.unwrap_or_else(|| {
+            let principal = kaijutsu_types::PrincipalId::new();
+            d.kernel().kernel_db().lock().insert_character(&crate::kernel_db::CharacterRow {
+                rc_dir: None, console_ctx: None, mcp_hub_ctx: None, principal_id: principal, name: node.to_string(),
+                created_at: 0, retired_at: None, handoff_ctx: None, root_ctx: None, root: false,
+            }).unwrap();
+            principal
+        });
+        d.kernel().audio_nodes().write().attach(node, instance, principal, sender).unwrap();
     }
 
     #[tokio::test]
@@ -308,7 +319,7 @@ mod tests {
         let d = crate::kj::test_helpers::test_dispatcher().await;
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         attach_node(&d, "audio/test", "replacement", Some(sender));
-        assert!(invoke(d.kernel(), "original", "keep_release", json!({})).await.is_err());
+        assert!(invoke(d.kernel(), "audio/test", "original", "keep_release", json!({})).await.is_err());
         assert!(receiver.try_recv().is_err());
     }
 
@@ -319,20 +330,27 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(2);
         attach_node(&d, "audio/test", "one", Some(sender));
         for action in ["switch_context", "open_editor", "keep ", "KEEP", "", "shell"] {
-            let err = invoke(d.kernel(), "one", action, json!({})).await.unwrap_err();
+            let err = invoke(d.kernel(), "audio/test", "one", action, json!({})).await.unwrap_err();
             assert!(err.contains("not an audio node action"), "{action:?}: {err}");
         }
         assert!(receiver.try_recv().is_err(), "a refused action must not reach the daemon");
     }
 
-    /// A node present only as an old-style roster peer is told apart from an absent one.
+    /// A token answers only for the node and the live character it was attached as.
     #[tokio::test]
-    async fn an_old_roster_only_daemon_is_reported_as_too_old() {
+    async fn a_reused_instance_token_never_reaches_another_node_or_a_stranger() {
         let d = crate::kj::test_helpers::test_dispatcher().await;
-        assert!(select_instance(d.kernel(), "audio/test").await.unwrap_err().contains("0 connected instances"));
-        d.kernel().attach_peer(crate::peers::PeerConfig { nick: "audio/test".into(), instance: "old".into(), principal: None }).await.unwrap();
-        let err = select_instance(d.kernel(), "audio/test").await.unwrap_err();
-        assert!(err.contains("too old"), "{err}");
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(2);
+        attach_node(&d, "audio/other", "tok", Some(sender));
+        let err = invoke(d.kernel(), "audio/test", "tok", "inventory", json!({})).await.unwrap_err();
+        assert!(err.contains("disconnected"), "a token of another node: {err}");
+
+        // Attached by a principal that is not a character: refused at send.
+        let (sender, mut stranger_rx) = tokio::sync::mpsc::channel::<AudioRequest>(2);
+        d.kernel().audio_nodes().write().attach("audio/test", "stranger", kaijutsu_types::PrincipalId::new(), sender).unwrap();
+        let err = invoke(d.kernel(), "audio/test", "stranger", "inventory", json!({})).await.unwrap_err();
+        assert!(err.contains("live character"), "{err}");
+        assert!(receiver.try_recv().is_err() && stranger_rx.try_recv().is_err(), "nothing was sent");
     }
 
     #[tokio::test]

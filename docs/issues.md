@@ -13,6 +13,15 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   refused (the client logs and goes on without roster presence). Derive the
   nick from the principal, or key presence by principal plus instance, before
   two players share a kernel.
+- **Retiring a character leaves its live peers and audio nodes attached.**
+  `kj character retire` does not detach the roster entries or the audio node a
+  retired character's connection still holds; the node stops answering `kj
+  audio` only because the send re-checks the live character. Detach them on
+  retire.
+- **`contrib/install-audiod.py` cannot create its character on a seeded tree.**
+  It prints `kj character create audio/<host>`, but `rc_dir` defaults to the
+  name and no `audio/<host>` rc directory exists, so the create fails. Give
+  audio characters an rc directory (or let the installer name one).
 - **`kj audio keep-retry`, `keep-cancel` and `keep-status` act on any job id.**
   House gates the verb on every call, but a job is not tied to the caller that
   started it. Tie it if players other than the House ever hold the verb.

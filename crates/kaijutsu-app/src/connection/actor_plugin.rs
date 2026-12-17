@@ -945,8 +945,8 @@ fn restore_context_on_message(
 
 /// Persist the active context to the kernel's per-client view row whenever it
 /// changes, so the next (re)connect can restore it. A single observer over
-/// `DocumentCache::active_id` captures every switch source — app UI, MCP-peer
-/// `switch_context`, and the restore itself (a harmless re-write of the same
+/// `DocumentCache::active_id` captures every switch source — app UI, the BRP
+/// `kaijutsu/switch_context`, and the restore itself (a harmless re-write of the same
 /// value). Fire-and-forget: a failed write is logged, never fatal (per-client
 /// view state is a convenience).
 fn persist_current_context(
@@ -1122,8 +1122,7 @@ fn poll_bootstrap_results(
                                     let config = kaijutsu_client::PeerConfig {
                                         nick: "kaijutsu-app".to_string(),
                                         // Stable for this process, fresh per window — so
-                                        // two app windows coexist in the peer registry and
-                                        // the kernel can address a specific one. Reused
+                                        // two app windows coexist on the roster. Reused
                                         // across reconnects (same instance → replaces).
                                         instance: app_peer_instance().to_string(),
                                     };

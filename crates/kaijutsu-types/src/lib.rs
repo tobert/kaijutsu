@@ -94,7 +94,7 @@ pub const SSH_SHARE_SUBSYSTEM: &str = "kaijutsu-share";
 /// Bump on any breaking change (retiring a method, changing method/field
 /// semantics). Additive fields/methods do not require a bump. `0` is reserved
 /// for pre-versioned clients.
-pub const WIRE_VERSION: u32 = 4;
+pub const WIRE_VERSION: u32 = 5;
 
 /// Human-facing diagnosis for a `bindKernel` [`WIRE_VERSION`] mismatch
 /// (caller must ensure `client_version != kernel_version`).

@@ -32,10 +32,14 @@ pub struct PeerConfig {
     /// callers that don't (yet) supply one.
     pub instance: String,
     /// The peer's authenticated principal, **stamped server-side** from the
-    /// connection (never trusted from the client). Enables principal-scoped
-    /// kernel→peer addressing (e.g. pop the editor on all of a user's windows).
+    /// connection (never trusted from the client). It owns the nick: only the
+    /// same principal may attach or detach under it.
     pub principal: Option<PrincipalId>,
 }
+
+/// Nick prefix reserved for audio nodes: only `attachAudioNode` holds one,
+/// since `kj audio` selects a node by its nick.
+pub const AUDIO_NICK_PREFIX: &str = "audio/";
 
 /// The registry key for a peer: its unique `instance`, or `nick` when no
 /// instance was supplied (single-peer back-compat). Public so the server can
@@ -92,7 +96,7 @@ impl PeerInfo {
 /// Registry for tracking attached peers.
 #[derive(Default)]
 pub struct PeerRegistry {
-    /// Attached peers by nick.
+    /// Attached peers by registry key ([`peer_key`]).
     peers: HashMap<String, PeerInfo>,
     /// The next attach token. Starts at 1 so `0` always means "unattached".
     next_attach: u64,
@@ -112,6 +116,20 @@ impl PeerRegistry {
     /// A *different* instance of the same nick from the same principal — e.g.
     /// a second app window — gets its own entry and coexists.
     pub fn attach(&mut self, config: PeerConfig) -> Result<PeerInfo, PeerError> {
+        if config.nick.starts_with(AUDIO_NICK_PREFIX) {
+            return Err(PeerError::ReservedNick { nick: config.nick });
+        }
+        self.attach_unreserved(config)
+    }
+
+    /// [`Self::attach`] without the reserved-prefix refusal, for the roster
+    /// entry an audio node's attach makes. Not reachable from a client's
+    /// `attachPeer`.
+    pub fn attach_audio_presence(&mut self, config: PeerConfig) -> Result<PeerInfo, PeerError> {
+        self.attach_unreserved(config)
+    }
+
+    fn attach_unreserved(&mut self, config: PeerConfig) -> Result<PeerInfo, PeerError> {
         if let Some(holder) = self
             .peers
             .values()
@@ -123,6 +141,14 @@ impl PeerRegistry {
             });
         }
         let key = peer_key(&config.nick, &config.instance);
+        // An instance-less key is the nick, so an instance equal to another
+        // peer's nick (or instance) would overwrite that peer. Only the same
+        // principal and nick may replace an entry.
+        if let Some(held) = self.peers.get(&key)
+            && (held.principal != config.principal || held.nick != config.nick)
+        {
+            return Err(PeerError::KeyHeld { key });
+        }
         if self.peers.contains_key(&key) {
             tracing::info!(
                 nick = %config.nick, key = %key,
@@ -138,10 +164,21 @@ impl PeerRegistry {
     }
 
     /// Detach a peer by its registry key (`instance`, or `nick` for an
-    /// instance-less peer). Returns the removed peer if present. Internal
+    /// instance-less peer). Returns the removed peer if present. Test
     /// teardown; callers acting for a principal use [`Self::detach_owned`].
+    #[cfg(test)]
     pub fn detach(&mut self, key: &str) -> Option<PeerInfo> {
         self.peers.remove(key)
+    }
+
+    /// Remove the roster entry of `nick`'s `key` regardless of its attach
+    /// token, when a newer attach of the same node displaced that instance.
+    pub fn detach_instance(&mut self, nick: &str, key: &str) -> bool {
+        if self.peers.get(key).is_some_and(|p| p.nick == nick) {
+            self.peers.remove(key);
+            return true;
+        }
+        false
     }
 
     /// Detach every peer under `nick` on behalf of `principal`. Refused when
@@ -151,6 +188,9 @@ impl PeerRegistry {
         nick: &str,
         principal: PrincipalId,
     ) -> Result<Vec<PeerInfo>, PeerError> {
+        if nick.starts_with(AUDIO_NICK_PREFIX) {
+            return Err(PeerError::ReservedNick { nick: nick.to_string() });
+        }
         if self
             .peers
             .values()
@@ -185,6 +225,7 @@ impl PeerRegistry {
     }
 
     /// Get a peer by its registry key.
+    #[cfg(test)]
     pub fn get(&self, key: &str) -> Option<&PeerInfo> {
         self.peers.get(key)
     }
@@ -195,11 +236,13 @@ impl PeerRegistry {
     }
 
     /// Number of attached peers.
+    #[cfg(test)]
     pub fn count(&self) -> usize {
         self.peers.len()
     }
 
     /// Check if a peer with this registry key is attached.
+    #[cfg(test)]
     pub fn contains(&self, key: &str) -> bool {
         self.peers.contains_key(key)
     }
@@ -214,6 +257,13 @@ pub enum PeerError {
         nick: String,
         holder: Option<PrincipalId>,
     },
+    /// `audio/` nicks belong to audio nodes alone: attach through
+    /// `attachAudioNode`, and end one by disconnecting its daemon.
+    #[error("nick '{nick}' is reserved for audio nodes (attachAudioNode); disconnect the daemon to remove one")]
+    ReservedNick { nick: String },
+    /// Another principal or nick already holds this registry key.
+    #[error("peer key '{key}' is held by another principal or nick; pick a different instance token")]
+    KeyHeld { key: String },
     /// The caller does not own the nick it tried to detach.
     #[error("nick '{nick}' belongs to another principal; only its owner may detach it")]
     NotOwner { nick: String },

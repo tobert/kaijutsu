@@ -21,7 +21,6 @@ use tokio::sync::{mpsc, oneshot};
 /// The actions the kernel may send an audio daemon. Anything else is refused
 /// before it leaves the kernel.
 pub const AUDIO_ACTIONS: &[&str] = &[
-    "status",
     "inventory",
     "keep",
     "keep_status",
@@ -40,10 +39,17 @@ pub struct AudioRequest {
     pub reply: oneshot::Sender<Result<Vec<u8>, String>>,
 }
 
-/// The `audio/<host>` shape: a non-empty host, exactly one `/`.
+/// The `audio/<host>` shape: a non-empty host of one path segment, so not
+/// `.`, `..`, or anything with whitespace or control characters. The name
+/// becomes a directory under `/run/audio`.
 pub fn is_audio_node_name(node: &str) -> bool {
-    node.strip_prefix("audio/")
-        .is_some_and(|host| !host.is_empty() && !host.contains('/'))
+    node.strip_prefix("audio/").is_some_and(|host| {
+        !host.is_empty()
+            && !host.contains('/')
+            && host != "."
+            && host != ".."
+            && !host.chars().any(|c| c.is_whitespace() || c.is_control())
+    })
 }
 
 /// An attached audio daemon.
@@ -114,6 +120,22 @@ impl AudioNodeRegistry {
         Ok(info)
     }
 
+    /// After `info` attached: drop every other instance of the same node held
+    /// by the same principal. A restarted daemon mints a new instance token
+    /// while the old connection may still be half open; the newest attach is
+    /// the node, so `kj audio` sees exactly one. Returns what was dropped.
+    pub fn displace_siblings(&mut self, info: &AudioNodeInfo) -> Vec<AudioNodeInfo> {
+        let stale: Vec<String> = self
+            .nodes
+            .iter()
+            .filter(|(instance, (held, _))| {
+                **instance != info.instance && held.node == info.node && held.principal == info.principal
+            })
+            .map(|(instance, _)| instance.clone())
+            .collect();
+        stale.iter().filter_map(|i| self.nodes.remove(i)).map(|(held, _)| held).collect()
+    }
+
     /// Detach `instance` only if it still carries `attach_id`.
     pub fn detach_attachment(&mut self, instance: &str, attach_id: u64) -> bool {
         let is_mine = self
@@ -126,9 +148,17 @@ impl AudioNodeRegistry {
         is_mine
     }
 
-    /// The request channel for one daemon process.
-    pub fn sender(&self, instance: &str) -> Option<mpsc::Sender<AudioRequest>> {
-        self.nodes.get(instance).map(|(_, s)| s.clone())
+    /// The request channel and owner of `instance`, only when it is an
+    /// instance of `node`: a token reused under another node never answers.
+    pub fn sender_for(
+        &self,
+        node: &str,
+        instance: &str,
+    ) -> Option<(mpsc::Sender<AudioRequest>, PrincipalId)> {
+        self.nodes
+            .get(instance)
+            .filter(|(info, _)| info.node == node)
+            .map(|(info, s)| (s.clone(), info.principal))
     }
 
     /// Every attached instance of `node`.
@@ -156,7 +186,10 @@ mod tests {
     #[test]
     fn node_names_have_one_host_segment() {
         assert!(is_audio_node_name("audio/zorak"));
-        for bad in ["audio/", "audio", "audio/a/b", "zorak", "audio//", "Audio/zorak", "xaudio/zorak"] {
+        for bad in [
+            "audio/", "audio", "audio/a/b", "zorak", "audio//", "Audio/zorak", "xaudio/zorak",
+            "audio/..", "audio/.", "audio/a b", "audio/ ", "audio/a\tb", "audio/a\nb", "audio/\u{a0}",
+        ] {
             assert!(!is_audio_node_name(bad), "{bad}");
         }
     }
@@ -170,9 +203,9 @@ mod tests {
         assert_ne!(old.attach_id, new.attach_id);
         assert_eq!(reg.count(), 1);
         assert!(!reg.detach_attachment("i1", old.attach_id), "stale teardown must not detach the newer attach");
-        assert!(reg.sender("i1").is_some());
+        assert!(reg.sender_for("audio/zorak", "i1").is_some());
         assert!(reg.detach_attachment("i1", new.attach_id));
-        assert!(reg.sender("i1").is_none());
+        assert!(reg.sender_for("audio/zorak", "i1").is_none());
     }
 
     #[test]
@@ -190,6 +223,28 @@ mod tests {
         ));
         assert!(matches!(reg.attach("audio/zorak", "", p, channel()), Err(AudioNodeError::NoInstance)));
         assert!(matches!(reg.attach("zorak", "i2", p, channel()), Err(AudioNodeError::BadNode(_))));
+    }
+
+    #[test]
+    fn a_new_instance_of_a_node_displaces_the_old_one() {
+        let mut reg = AudioNodeRegistry::new();
+        let p = PrincipalId::new();
+        reg.attach("audio/zorak", "old", p, channel()).unwrap();
+        reg.attach("audio/moltar", "other-node", PrincipalId::new(), channel()).unwrap();
+        let new = reg.attach("audio/zorak", "new", p, channel()).unwrap();
+        let displaced = reg.displace_siblings(&new);
+        assert_eq!(displaced.iter().map(|i| i.instance.as_str()).collect::<Vec<_>>(), ["old"]);
+        assert_eq!(reg.instances_of("audio/zorak").len(), 1);
+        assert_eq!(reg.instances_of("audio/moltar").len(), 1, "another node is untouched");
+    }
+
+    #[test]
+    fn a_token_answers_only_for_its_own_node() {
+        let mut reg = AudioNodeRegistry::new();
+        let p = PrincipalId::new();
+        reg.attach("audio/zorak", "tok", p, channel()).unwrap();
+        assert_eq!(reg.sender_for("audio/zorak", "tok").unwrap().1, p);
+        assert!(reg.sender_for("audio/moltar", "tok").is_none());
     }
 
     #[test]
