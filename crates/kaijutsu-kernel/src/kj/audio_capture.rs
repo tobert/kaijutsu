@@ -7,8 +7,9 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use uuid::Uuid;
+use kaijutsu_types::PrincipalId;
 use crate::{Kernel, audio_nodes::{AUDIO_ACTIONS, AudioRequest}, vfs::VfsOps};
-use super::{KjDispatcher, KjResult};
+use super::{KjCaller, KjDispatcher, KjResult};
 
 const MAX_ACTIVE: usize = 8;
 const MAX_JOBS: usize = 32;
@@ -21,6 +22,10 @@ struct Job {
     id: Uuid,
     node: String,
     instance: String,
+    /// The actor and requester of the `kj audio keep` that started the job,
+    /// frozen then. Only a caller whose actor is one of them reads or
+    /// controls it; an empty set answers nobody.
+    owners: Vec<PrincipalId>,
     path: Mutex<PathBuf>,
     retired_paths: Mutex<Vec<PathBuf>>,
     state: Mutex<State>,
@@ -62,8 +67,11 @@ impl KeepJobs {
         Ok(())
     }
 
-    fn get(&self, id: Uuid) -> Result<Arc<Job>, String> {
-        self.0.lock().get(&id).cloned().ok_or_else(|| format!("unknown audio keep {id}; jobs are ephemeral"))
+    /// The job `id` if `actor` owns it. Another caller's job reads as unknown,
+    /// so a refusal says nothing about whether it exists.
+    fn get(&self, id: Uuid, actor: PrincipalId) -> Result<Arc<Job>, String> {
+        self.0.lock().get(&id).filter(|job| job.owners.contains(&actor)).cloned()
+            .ok_or_else(|| format!("unknown audio keep {id}; jobs are ephemeral"))
     }
 }
 
@@ -136,16 +144,18 @@ impl KjDispatcher {
         match queried { Ok(value) => result(value), Err(e) => KjResult::Err(e) }
     }
 
-    pub(super) fn audio_keep_status(&self, id: Uuid) -> KjResult {
-        match self.audio_keeps.get(id) { Ok(job) => result(job.view()), Err(e) => KjResult::Err(e) }
+    pub(super) fn audio_keep_status(&self, id: Uuid, caller: &KjCaller) -> KjResult {
+        match self.audio_keeps.get(id, caller.inv.actor_id) { Ok(job) => result(job.view()), Err(e) => KjResult::Err(e) }
     }
 
-    pub(super) async fn audio_keep(&self, node: String, source: String, generation: Uuid, seconds: u32) -> KjResult {
+    pub(super) async fn audio_keep(&self, node: String, source: String, generation: Uuid, seconds: u32, caller: &KjCaller) -> KjResult {
+        let mut owners = vec![caller.inv.actor_id];
+        if caller.inv.principal_id != caller.inv.actor_id { owners.push(caller.inv.principal_id); }
         let prepared = async {
             let instance = select_instance(self.kernel(), &node).await?;
             let id = Uuid::new_v4();
             let path = new_staging(self.kernel()).await?;
-            let job = Arc::new(Job { id, node, instance, path: Mutex::new(path), retired_paths: Mutex::new(Vec::new()), state: Mutex::new(State {
+            let job = Arc::new(Job { id, node, instance, owners, path: Mutex::new(path), retired_paths: Mutex::new(Vec::new()), state: Mutex::new(State {
                 phase: "reserving", bytes: 0, hash: None, error: None,
             }), operation: tokio::sync::Mutex::new(()) });
             if let Err(e) = self.audio_keeps.insert(job.clone()) { cleanup(&job.path.lock())?; return Err(e); }
@@ -171,8 +181,8 @@ impl KjDispatcher {
         result(job.view())
     }
 
-    pub(super) async fn audio_keep_retry(&self, id: Uuid) -> KjResult {
-        let job = match self.audio_keeps.get(id) { Ok(job) => job, Err(e) => return KjResult::Err(e) };
+    pub(super) async fn audio_keep_retry(&self, id: Uuid, caller: &KjCaller) -> KjResult {
+        let job = match self.audio_keeps.get(id, caller.inv.actor_id) { Ok(job) => job, Err(e) => return KjResult::Err(e) };
         let _operation = job.operation.lock().await;
         if job.state.lock().phase != "failed" { return KjResult::Err("only a failed upload can be retried; inspect keep-status first".into()); }
         if let Err(e) = cleanup_job(&job) { return KjResult::Err(e); }
@@ -195,8 +205,8 @@ impl KjDispatcher {
         result(job.view())
     }
 
-    pub(super) async fn audio_keep_cancel(&self, id: Uuid) -> KjResult {
-        let job = match self.audio_keeps.get(id) { Ok(job) => job, Err(e) => return KjResult::Err(e) };
+    pub(super) async fn audio_keep_cancel(&self, id: Uuid, caller: &KjCaller) -> KjResult {
+        let job = match self.audio_keeps.get(id, caller.inv.actor_id) { Ok(job) => job, Err(e) => return KjResult::Err(e) };
         let _operation = job.operation.lock().await;
         if terminal(job.state.lock().phase) { return result(job.view()); }
         match invoke(self.kernel(), &job.node, &job.instance, "keep_cancel", json!({"id":id})).await {
@@ -380,7 +390,7 @@ mod tests {
         let path = dir.join("capture.json");
         std::fs::write(&path, b"take").unwrap();
         let hash = kaijutsu_cas::ContentHash::from_data(b"take");
-        let job = Arc::new(Job { id:Uuid::new_v4(), node:"audio/test".into(), instance:"one".into(), path:Mutex::new(path.clone()), retired_paths:Mutex::new(Vec::new()),
+        let job = Arc::new(Job { id:Uuid::new_v4(), node:"audio/test".into(), instance:"one".into(), owners:Vec::new(), path:Mutex::new(path.clone()), retired_paths:Mutex::new(Vec::new()),
             state:Mutex::new(State { phase:"uploading",bytes:4,hash:None,error:None }),operation:tokio::sync::Mutex::new(()) });
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(2);
         attach_node(&d, "audio/test", "one", Some(sender));
@@ -407,12 +417,13 @@ mod tests {
     #[tokio::test]
     async fn cancellation_keeps_staging_until_writer_acknowledges_stop() {
         let d = crate::kj::test_helpers::test_dispatcher().await;
+        let owner = PrincipalId::new();
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("owned");
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("capture.json");
         std::fs::write(&path, b"part").unwrap();
-        let job = Arc::new(Job { id:Uuid::new_v4(),node:"audio/test".into(),instance:"one".into(),path:Mutex::new(path.clone()),retired_paths:Mutex::new(Vec::new()),
+        let job = Arc::new(Job { id:Uuid::new_v4(),node:"audio/test".into(),instance:"one".into(),owners:vec![owner],path:Mutex::new(path.clone()),retired_paths:Mutex::new(Vec::new()),
             state:Mutex::new(State { phase:"uploading",bytes:4,hash:None,error:None }),operation:tokio::sync::Mutex::new(()) });
         d.audio_keeps.insert(job.clone()).unwrap();
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(2);
@@ -426,7 +437,7 @@ mod tests {
                 request.reply.send(Ok(serde_json::to_vec(&json!({"id":id,"state":state,"bytes":4,"upload_path":remote_path})).unwrap())).unwrap();
             }
         });
-        assert!(d.audio_keep_cancel(id).await.is_ok());
+        assert!(d.audio_keep_cancel(id, &caller_as(owner, owner)).await.is_ok());
         assert!(path.exists(), "writer has not acknowledged cancellation yet");
         advance(d.kernel(), &job).await.unwrap();
         daemon.await.unwrap();
@@ -475,10 +486,128 @@ mod tests {
     fn active_jobs_are_bounded() {
         let jobs = KeepJobs::default();
         for index in 0..=MAX_ACTIVE {
-            let job = Arc::new(Job { id: Uuid::new_v4(), node: "audio/test".into(), instance: "test".into(), path: Mutex::new(PathBuf::new()), retired_paths: Mutex::new(Vec::new()),
+            let job = Arc::new(Job { id: Uuid::new_v4(), node: "audio/test".into(), instance: "test".into(), owners: Vec::new(), path: Mutex::new(PathBuf::new()), retired_paths: Mutex::new(Vec::new()),
                 state: Mutex::new(State { phase: "uploading", bytes:0,hash:None,error:None }), operation: tokio::sync::Mutex::new(()) });
             assert!(reported_path(&job, &json!({"upload_path":"/etc/passwd"})).is_err());
             assert_eq!(jobs.insert(job).is_ok(), index < MAX_ACTIVE);
         }
+    }
+
+    // ── A keep belongs to the actor and requester that started it ─────────
+
+    /// A caller whose actor is `actor`, working for `requester`, on a fresh
+    /// session with no context: a reconnect is a new session, never a new owner.
+    fn caller_as(actor: PrincipalId, requester: PrincipalId) -> crate::kj::KjCaller {
+        crate::kj::KjCaller::new(
+            crate::invocation::Invocation::new(requester, None, kaijutsu_types::SessionId::new()).with_actor(actor, None),
+        )
+    }
+
+    fn argv(words: &[&str]) -> Vec<String> { words.iter().map(|w| w.to_string()).collect() }
+
+    fn err_text(result: KjResult) -> String {
+        match result { KjResult::Err(e) => e, other => panic!("expected a refusal, got {other:?}") }
+    }
+
+    /// A failed job held by `owners`, staged under a private temp directory.
+    fn failed_job(owners: Vec<PrincipalId>, root: &Path) -> Arc<Job> {
+        let dir = root.join("owned");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("capture.json");
+        std::fs::write(&path, b"part").unwrap();
+        Arc::new(Job { id: Uuid::new_v4(), node: "audio/test".into(), instance: "one".into(), owners,
+            path: Mutex::new(path), retired_paths: Mutex::new(Vec::new()),
+            state: Mutex::new(State { phase: "failed", bytes: 4, hash: None, error: Some("upload failed".into()) }),
+            operation: tokio::sync::Mutex::new(()) })
+    }
+
+    /// Only the job's own actor or requester reads or controls it. Anyone
+    /// else, a sibling actor working for the same requester included, gets
+    /// the answer an unknown id gets: no state, node, hash or error leaks,
+    /// nothing reaches the daemon and nothing changes.
+    #[tokio::test]
+    async fn keep_controls_answer_only_the_jobs_owners() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let root = tempfile::tempdir().unwrap();
+        let (person, model, sibling) = (PrincipalId::new(), PrincipalId::new(), PrincipalId::new());
+        let job = failed_job(vec![model, person], root.path());
+        let id = job.id;
+        d.audio_keeps.insert(job.clone()).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(4);
+        attach_node(&d, "audio/test", "one", Some(sender));
+
+        let unknown = Uuid::new_v4();
+        let as_unknown = err_text(d.dispatch_audio(&argv(&["keep-status", &unknown.to_string()]), &caller_as(model, person)).await)
+            .replace(&unknown.to_string(), &id.to_string());
+        for stranger in [caller_as(sibling, person), caller_as(sibling, sibling), caller_as(PrincipalId::new(), model)] {
+            for verb in ["keep-status", "keep-retry", "keep-cancel"] {
+                let err = err_text(d.dispatch_audio(&argv(&[verb, &id.to_string()]), &stranger).await);
+                assert_eq!(err, as_unknown, "{verb} by a stranger must read as an unknown id");
+            }
+        }
+        assert!(receiver.try_recv().is_err(), "a stranger's control must not reach the daemon");
+        assert_eq!(job.state.lock().phase, "failed", "nothing changed");
+        assert!(job.retired_paths.lock().is_empty() && job.path.lock().exists(), "staging untouched");
+
+        // The actor reads it from a new session (a reconnect)...
+        let view = d.dispatch_audio(&argv(&["keep-status", &id.to_string()]), &caller_as(model, person)).await;
+        assert!(view.is_ok(), "{view:?}");
+
+        // ...and the requester, acting directly, cancels it.
+        let daemon = tokio::spawn(async move {
+            let request = receiver.recv().await.unwrap();
+            assert_eq!(request.action, "keep_cancel");
+            request.reply.send(Ok(serde_json::to_vec(&json!({"id":id,"state":"cancelled"})).unwrap())).unwrap();
+        });
+        let cancelled = d.dispatch_audio(&argv(&["keep-cancel", &id.to_string()]), &caller_as(person, person)).await;
+        assert!(cancelled.is_ok(), "{cancelled:?}");
+        daemon.await.unwrap();
+        assert_eq!(job.state.lock().phase, "cancelled");
+    }
+
+    /// A job with no recorded owner answers nobody.
+    #[tokio::test]
+    async fn a_job_without_owners_answers_nobody() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        let root = tempfile::tempdir().unwrap();
+        let job = failed_job(Vec::new(), root.path());
+        d.audio_keeps.insert(job.clone()).unwrap();
+        let who = PrincipalId::new();
+        for verb in ["keep-status", "keep-retry", "keep-cancel"] {
+            let err = err_text(d.dispatch_audio(&argv(&[verb, &job.id.to_string()]), &caller_as(who, who)).await);
+            assert!(err.contains("unknown audio keep"), "{verb}: {err}");
+        }
+        assert_eq!(job.state.lock().phase, "failed");
+    }
+
+    /// `kj audio keep` freezes the invocation's actor and requester as the
+    /// owners; a sibling actor of the same requester cannot read the job.
+    #[tokio::test]
+    async fn keep_records_its_actor_and_requester_as_owners() {
+        let d = crate::kj::test_helpers::test_dispatcher().await;
+        d.kernel().mount("/tmp", crate::vfs::LocalBackend::new("/tmp")).await;
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<AudioRequest>(4);
+        attach_node(&d, "audio/test", "one", Some(sender));
+        let daemon = tokio::spawn(async move {
+            let request = receiver.recv().await.unwrap();
+            assert_eq!(request.action, "keep");
+            let params: Value = serde_json::from_slice(&request.params).unwrap();
+            request.reply.send(Ok(serde_json::to_vec(&json!({"id":params["id"],"state":"uploading","bytes":0})).unwrap())).unwrap();
+            receiver
+        });
+        let (person, model, sibling) = (PrincipalId::new(), PrincipalId::new(), PrincipalId::new());
+        let generation = Uuid::new_v4().to_string();
+        let kept = d.dispatch_audio(
+            &argv(&["keep", "--node", "audio/test", "--source", "s", "--generation", &generation, "--seconds", "1"]),
+            &caller_as(model, person),
+        ).await;
+        let _receiver = daemon.await.unwrap();
+        let view = match &kept { KjResult::Ok { data: Some(view), .. } => view.clone(), _ => panic!("keep failed: {kept:?}") };
+        let id: Uuid = view["id"].as_str().unwrap().parse().unwrap();
+        let job = d.audio_keeps.0.lock().get(&id).cloned().unwrap();
+        assert_eq!(job.owners, [model, person]);
+        assert!(!d.dispatch_audio(&argv(&["keep-status", &id.to_string()]), &caller_as(sibling, person)).await.is_ok());
+        assert!(d.dispatch_audio(&argv(&["keep-status", &id.to_string()]), &caller_as(person, person)).await.is_ok());
+        cleanup_job(&job).unwrap();
     }
 }

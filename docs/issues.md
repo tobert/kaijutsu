@@ -22,9 +22,11 @@ Organized by area. Keep entries terse — link to file:line when a pointer makes
   It prints `kj character create audio/<host>`, but `rc_dir` defaults to the
   name and no `audio/<host>` rc directory exists, so the create fails. Give
   audio characters an rc directory (or let the installer name one).
-- **`kj audio keep-retry`, `keep-cancel` and `keep-status` act on any job id.**
-  House gates the verb on every call, but a job is not tied to the caller that
-  started it. Tie it if players other than the House ever hold the verb.
+- **Keep-job limits are shared by every caller.** Eight active and 32 total
+  `kj audio keep` jobs are counted across all callers: one caller's keeps can
+  refuse another's, and its refusal says how many are active. A new keep
+  evicts the oldest finished job, whoever owns it. Count per owner if players
+  other than the House ever hold the verb.
 
 ## Deploy of a8b9e9e63 on zorak: what it surfaced (2026-12-17)
 

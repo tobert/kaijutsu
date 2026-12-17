@@ -61,17 +61,20 @@ enum AudioCommand {
         #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=60))]
         seconds: u32,
     },
-    /// Read a keep job's state, publication hash, or last error.
+    /// Read a keep job's state, publication hash, or last error. A job answers
+    /// only the actor or requester of the keep that started it.
     KeepStatus {
         /// Job UUID returned by keep.
         id: uuid::Uuid,
     },
     /// Retry a failed upload without selecting a different retained window.
+    /// Only the keep's actor or requester may retry it.
     KeepRetry {
         /// Job UUID returned by keep.
         id: uuid::Uuid,
     },
     /// Cancel a keep and release its protected material after acknowledgement.
+    /// Only the keep's actor or requester may cancel it.
     KeepCancel {
         /// Job UUID returned by keep.
         id: uuid::Uuid,
@@ -720,7 +723,7 @@ impl KjDispatcher {
 }
 
 impl KjDispatcher {
-    pub(crate) async fn dispatch_audio(&self, argv: &[String], _caller: &KjCaller) -> KjResult {
+    pub(crate) async fn dispatch_audio(&self, argv: &[String], caller: &KjCaller) -> KjResult {
         if argv.is_empty() {
             return clap_help_for::<AudioArgs>();
         }
@@ -740,10 +743,10 @@ impl KjDispatcher {
 
         match parsed.command {
             AudioCommand::Devices { node } => self.audio_devices(node).await,
-            AudioCommand::Keep { node, source, generation, seconds } => self.audio_keep(node, source, generation, seconds).await,
-            AudioCommand::KeepStatus { id } => self.audio_keep_status(id),
-            AudioCommand::KeepRetry { id } => self.audio_keep_retry(id).await,
-            AudioCommand::KeepCancel { id } => self.audio_keep_cancel(id).await,
+            AudioCommand::Keep { node, source, generation, seconds } => self.audio_keep(node, source, generation, seconds, caller).await,
+            AudioCommand::KeepStatus { id } => self.audio_keep_status(id, caller),
+            AudioCommand::KeepRetry { id } => self.audio_keep_retry(id, caller).await,
+            AudioCommand::KeepCancel { id } => self.audio_keep_cancel(id, caller).await,
             AudioCommand::Beats { path } => self.audio_beats(path).await,
             AudioCommand::Render { sources, track, phrases, soundfont, rate, tail_ms, max_seconds } => {
                 let request = RenderRequest { sources, track, phrases, soundfont, rate, tail_ms, max_seconds };
