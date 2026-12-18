@@ -110,7 +110,7 @@ pub use lineage::ContextEdgeRow;
 pub use llm_backends::{BackendRow, BackendModelRow, ModelTunablesRow, ModelAliasRow, EmbeddingConfigRow, embedding_refusal};
 pub use llm_characters::{CharacterRow, CharacterSlotRow, CharacterModelRow, REASONING_SUMMARIES, REPLAY_PHASES, VERBOSITIES};
 pub use approvals::{ApprovalBoardPost, ContinuationOrigin};
-pub use console_assist::{ConsoleAssistRow, ConsoleDecided, ConsoleDecideError, ConsoleProposal, ConsoleRefusal, ProposalOutcome, ProposalRunState};
+pub use console_assist::{ConsoleAssistRow, ConsoleDecided, ConsoleDecideError, ConsoleProposal, ConsoleRefusal, ProposalOutcome, payload_digest, ProposalRunState, StoppedAssist};
 pub(crate) use approvals::{HeldAskEnd, record_approval_tool_call, record_approval_drift_block, record_approval_board_post, record_approval_refusal_turn};
 pub use review::{ReviewFrom, GovernedAct, Authority, ReviewQuery, EffectiveReviewer};
 pub use contexts::ContextRow;
@@ -393,7 +393,7 @@ fn now_millis() -> i64 {
 }
 
 /// Validate a label: no colons allowed (reserved for tag:prefix syntax).
-fn validate_label(label: &str) -> KernelDbResult<()> {
+pub(crate) fn validate_label(label: &str) -> KernelDbResult<()> {
     if label.contains(':') {
         return Err(KernelDbError::InvalidLabel(format!(
             "label '{}' must not contain ':'",

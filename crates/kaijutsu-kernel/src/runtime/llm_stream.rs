@@ -3195,6 +3195,18 @@ async fn run_llm_stream(
                 None => (visible.to_owned(), None),
             }
         };
+        // `propose` calls of a console assist: a successful one ends the turn
+        // below, like `done`. The call is matched by the instance and tool it
+        // resolves to, so a qualified visible name still counts.
+        let propose_calls: Vec<String> = tool_calls.iter()
+            .filter(|pending| pending.unparsed.is_none())
+            .filter(|pending| {
+                let (tool, instance) = resolve_tool(&pending.name);
+                tool == super::console_assist::PROPOSE_TOOL
+                    && instance.is_some_and(|instance| instance.as_str() == super::console_assist::ASSIST_INSTANCE)
+            })
+            .map(|pending| pending.id.clone())
+            .collect();
         let mut file_turns: std::collections::HashMap<(Option<crate::mcp::InstanceId>, std::path::PathBuf), tokio::sync::oneshot::Receiver<()>> =
             std::collections::HashMap::new();
         let file_order: Vec<_> = tool_calls.iter().map(|pending| {
@@ -3277,6 +3289,12 @@ async fn run_llm_stream(
         let done = done_report.is_some()
             && !tool_results.iter().any(|result| matches!(result, ContentBlock::ToolResult { is_error: true, .. }));
 
+        // A `propose` that succeeded left a proposal for the owner. Whatever
+        // else the batch did, the turn ends after it: the next step is the
+        // owner's decision, not another inference.
+        let proposed = tool_results.iter().any(|result| matches!(result,
+            ContentBlock::ToolResult { tool_use_id, is_error: false, .. } if propose_calls.contains(tool_use_id)));
+
         // Add user message with tool results
         messages.push(LlmMessage::tool_results(tool_results));
 
@@ -3318,6 +3336,10 @@ async fn run_llm_stream(
             if let Some(report) = done_report {
                 turn_lease.record_done(report);
             }
+            break;
+        }
+        if proposed {
+            tracing::info!(%context_id, "The console assist proposed; the turn ends");
             break;
         }
         // Input that arrived during this round joins here, after its

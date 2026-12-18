@@ -778,7 +778,7 @@ impl Kernel {
     ) -> crate::mcp::McpResult<()> {
         use crate::mcp::servers::{
             BlockToolsServer, BuiltinBindingsServer, BuiltinHooksServer, BuiltinResourcesServer,
-            BuiltinTasksServer, BuiltinTurnServer, FileToolsServer, KernelInfoServer,
+            BuiltinConsoleServer, BuiltinTasksServer, BuiltinTurnServer, FileToolsServer, KernelInfoServer,
             notes::BuiltinNotesServer,
         };
         use crate::mcp::servers::bindings_builtin::KERNEL_TOOLS_URI;
@@ -833,6 +833,11 @@ impl Kernel {
         // Opt-in: `*` does not cover `builtin.turn`.
         self.broker
             .register_silently(Arc::new(BuiltinTurnServer::new().with_kernel_db(kernel_db.clone())), InstancePolicy::for_kernel(self))
+            .await?;
+
+        // Opt-in: `*` does not cover `builtin.console`.
+        self.broker
+            .register_silently(Arc::new(BuiltinConsoleServer::new(kernel_db.clone())), InstancePolicy::for_kernel(self))
             .await?;
 
         // Weak<Broker> avoids Arc cycles (broker owns instances).
@@ -952,12 +957,34 @@ impl Kernel {
     /// Interrupt a context: record the durable interrupt before stopping the
     /// turn so a racing shell completion cannot auto-resume. Does not overwrite
     /// `signed_off_at`.
+    ///
+    /// A console assist context is stopped first, in one transaction that
+    /// abandons its undecided proposals, so no interrupt of one (this method
+    /// is the RPC path too) leaves a proposal an owner could still allow.
     pub fn interrupt_context(
         &self,
         context_id: kaijutsu_types::ContextId,
         immediate: bool,
         by: kaijutsu_types::PrincipalId,
     ) -> Result<InterruptOutcome, String> {
+        self.interrupt_context_reporting_stop(context_id, immediate, by).map(|(outcome, _)| outcome)
+    }
+
+    /// [`Self::interrupt_context`], also returning what stopping the console
+    /// assist did when `context_id` is one.
+    pub(crate) fn interrupt_context_reporting_stop(
+        &self,
+        context_id: kaijutsu_types::ContextId,
+        immediate: bool,
+        by: kaijutsu_types::PrincipalId,
+    ) -> Result<(InterruptOutcome, Option<crate::kernel_db::StoppedAssist>), String> {
+        let stopped = {
+            let db = self.kernel_db().lock();
+            match db.console_assist_for_context(context_id).map_err(|e| e.to_string())? {
+                Some(_) => Some(db.stop_console_assist(context_id).map_err(|e| e.to_string())?),
+                None => None,
+            }
+        };
         let now = kaijutsu_types::now_millis() as i64;
         let continuation_closed = self
             .kernel_db()
@@ -965,7 +992,7 @@ impl Kernel {
             .record_continuation_interrupt(context_id, by, now)
             .map_err(|e| e.to_string())?;
         let turn_interrupted = self.turn_state.interrupt(context_id, immediate);
-        Ok(InterruptOutcome { turn_interrupted, continuation_closed })
+        Ok((InterruptOutcome { turn_interrupted, continuation_closed }, stopped))
     }
 
     /// Softly interrupt a context as [`Self::interrupt_context`] does, but

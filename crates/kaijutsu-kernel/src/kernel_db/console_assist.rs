@@ -30,6 +30,16 @@ pub struct ConsoleAssistRow {
     pub stopped_at: Option<i64>,
 }
 
+/// What a stop changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoppedAssist {
+    /// The epoch the stop ended.
+    pub epoch: i64,
+    /// Ask ids of the proposals the stop abandoned; a proposal already
+    /// decided is not among them.
+    pub abandoned: Vec<String>,
+}
+
 /// Where a proposal's operation stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProposalRunState {
@@ -315,9 +325,9 @@ impl KernelDb {
         ).optional()?)
     }
 
-    /// Abandon every unsettled console proposal of `assist_ctx`. Joins the
-    /// caller's transaction.
-    fn abandon_console_proposals(&self, assist_ctx: ContextId, reason: &str) -> KernelDbResult<usize> {
+    /// Abandon every unsettled console proposal of `assist_ctx` and return
+    /// their ask ids. Joins the caller's transaction.
+    fn abandon_console_proposals(&self, assist_ctx: ContextId, reason: &str) -> KernelDbResult<Vec<String>> {
         let ids: Vec<String> = {
             let mut stmt = self.conn.prepare(
                 "SELECT p.request_id FROM approval_console_proposals p
@@ -327,10 +337,10 @@ impl KernelDb {
             stmt.query_map(params![blob_param(assist_ctx.as_bytes())], |row| row.get(0))?
                 .collect::<SqliteResult<_>>()?
         };
-        let mut abandoned = 0;
-        for id in &ids {
-            match approval_ledger::decide::abandon(&self.conn, id, Some(reason)) {
-                Ok(_) => abandoned += 1,
+        let mut abandoned = Vec::new();
+        for id in ids {
+            match approval_ledger::decide::abandon(&self.conn, &id, Some(reason)) {
+                Ok(_) => abandoned.push(id),
                 Err(approval_ledger::error::LedgerError::AlreadyDecided { .. }) => {}
                 Err(e) => return Err(e.into()),
             }
@@ -357,7 +367,7 @@ impl KernelDb {
     /// Stop the assist: no decision lands afterward, and every unsettled
     /// proposal is abandoned, in one write transaction. Stopping twice keeps
     /// the first stop time.
-    pub fn stop_console_assist(&self, assist_ctx: ContextId) -> KernelDbResult<()> {
+    pub fn stop_console_assist(&self, assist_ctx: ContextId) -> KernelDbResult<StoppedAssist> {
         self.in_immediate_transaction(|db| {
             let n = db.conn.execute(
                 "UPDATE console_assists SET stopped_at = COALESCE(stopped_at, ?2) WHERE assist_ctx = ?1",
@@ -366,8 +376,13 @@ impl KernelDb {
             if n == 0 {
                 return Err(KernelDbError::NotFound(format!("assist context {}", assist_ctx.short())));
             }
-            db.abandon_console_proposals(assist_ctx, "the assist was stopped; nothing ran")?;
-            Ok(())
+            let abandoned = db.abandon_console_proposals(assist_ctx, "the assist was stopped; nothing ran")?;
+            let epoch = db.conn.query_row(
+                "SELECT epoch FROM console_assists WHERE assist_ctx = ?1",
+                params![blob_param(assist_ctx.as_bytes())],
+                |row| row.get(0),
+            )?;
+            Ok(StoppedAssist { epoch, abandoned })
         })
     }
 
@@ -433,6 +448,17 @@ impl KernelDb {
         })
     }
 
+    /// The proposals `assist_ctx` made under `epoch`, whatever became of them.
+    /// One submit opens one epoch and runs one turn, so this is also the
+    /// turn's proposals.
+    pub fn console_proposals_for_epoch(&self, assist_ctx: ContextId, epoch: i64) -> KernelDbResult<Vec<ConsoleProposal>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {PROPOSAL_COLUMNS} FROM approval_console_proposals WHERE assist_ctx = ?1 AND epoch = ?2"
+        ))?;
+        let rows = stmt.query_map(params![blob_param(assist_ctx.as_bytes()), epoch], read_proposal)?;
+        Ok(rows.collect::<SqliteResult<_>>()?)
+    }
+
     pub fn console_proposal(&self, request_id: &str) -> KernelDbResult<Option<ConsoleProposal>> {
         Ok(self.conn.query_row(
             &format!("SELECT {PROPOSAL_COLUMNS} FROM approval_console_proposals WHERE request_id = ?1"),
@@ -482,12 +508,20 @@ impl KernelDb {
             return refuse("console_not_owner", ConsoleRefusal::NotOwner);
         }
         if !matches!(ask.status, ApprovalStatus::Pending | ApprovalStatus::Claimed) {
-            // The ledger records the late answer in its event log.
-            let _ = approval_ledger::decide::decide(conn, request_id, approval_ledger::decide::DecideInput {
+            // The ledger records the late answer in its event log and then
+            // reports `AlreadyDecided`, which is the expected result here.
+            // Any other error is a database fault and propagates.
+            match approval_ledger::decide::decide(conn, request_id, approval_ledger::decide::DecideInput {
                 allow,
                 decided_by: Some(approval_ledger::decide::Answerer { principal: decider.as_bytes(), context: None }),
                 ..Default::default()
-            });
+            }) {
+                Err(approval_ledger::error::LedgerError::AlreadyDecided { .. }) => {}
+                Err(error) => return Err(error.into()),
+                Ok(_) => return Err(KernelDbError::Corrupt(format!(
+                    "ask {request_id} was {} yet accepted a late decision", ask.status
+                ))),
+            }
             return Ok(Err(ConsoleRefusal::AlreadyDecided(ask.status.to_string())));
         }
         if assist.stopped_at.is_some() {

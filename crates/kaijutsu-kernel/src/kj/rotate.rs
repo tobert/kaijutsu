@@ -427,6 +427,16 @@ impl KjDispatcher {
         if predecessor.is_archived() {
             return KjResult::Err(format!("kj context rotate: {name} is archived; rotate a live context"));
         }
+        // A successor would perform as the same internal actor. Its create
+        // lifecycle cannot run (the actor has no rc directory), so the
+        // rotation would build a successor and archive it. Refuse first.
+        match self.kernel_db().lock().context_performed_by_internal_actor(predecessor.context_id) {
+            Ok(false) => {}
+            Ok(true) => return KjResult::Err(format!(
+                "kj context rotate: {name} is a console assist context; it is not rotated. Stop it and submit again"
+            )),
+            Err(e) => return KjResult::Err(format!("kj context rotate: {e}")),
+        }
         // A successor would re-copy the character's current model; refuse
         // before anything is written.
         match self.kernel_db().lock().context_placement(predecessor.context_id) {

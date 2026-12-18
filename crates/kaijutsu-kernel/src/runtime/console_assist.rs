@@ -18,12 +18,35 @@ use kaijutsu_types::{BlockId, BlockKind, ContentType, ContextId, ContextState, P
 
 use crate::Kernel;
 use crate::flows::TurnOrigin;
-use crate::kernel_db::{CharacterModelRow, ContextRow, KernelDb};
+use crate::kernel_db::{CharacterModelRow, ConsoleDecideError, ConsoleRefusal, ContextRow, KernelDb, ProposalOutcome, ProposalRunState};
 use crate::mcp::{ContextToolBinding, InstanceId};
 use super::turn_request::{StartupRequest, TurnRequest, queue_startup, report_failure, watch_startup};
 
 /// The one tool instance an assist context is bound to.
 pub const ASSIST_INSTANCE: &str = "builtin.console";
+
+/// The one tool on that instance.
+pub const PROPOSE_TOOL: &str = "propose";
+
+/// The proposal operation that makes a collaborator context.
+pub const OP_CREATE_COLLABORATOR: &str = "create_collaborator";
+
+/// rc directories whose `create/` scripts arm or attach to the beat, so a
+/// context made from them starts taking tick turns without anyone starting
+/// them. A collaborator must not be one: it would turn a proposal the owner
+/// approves as "make a context" into a standing source of model spend.
+///
+/// Found by reading `assets/defaults/rc/*/create/` for `kj transport
+/// attach|arm`: `musician/create/S20-arm.kai` attaches every new context to
+/// a track unconditionally. `companion/create/S60-attach.kai` also attaches,
+/// but only when `ROTATED_FROM` is set, which a fresh create never sets, so
+/// companion is not listed. `shipped_create_scripts_that_arm_the_beat_are_denied`
+/// rereads the shipped scripts so a new arming script fails that test.
+pub const BEAT_ARMING_RC_DIRS: &[&str] = &["musician"];
+
+/// Create scripts that attach to the beat only on a rotation, so a fresh
+/// create from them is inert. Named so the shipped-script test knows them.
+pub const BEAT_ROTATION_ONLY_RC_DIRS: &[&str] = &["companion"];
 
 /// Proof that `owner` took a deliberate action in their own console. The RPC
 /// layer will mint it after checking that the caller holds a User-role key;
@@ -221,6 +244,16 @@ pub fn ensure_child(
         }
         return Err(format!("console assist document: {error}"));
     }
+    // The binding is only the permission. A request carries the definitions
+    // of loaded tools, and nothing else loads them here: no rc create
+    // lifecycle runs for the assist context.
+    let load = crate::mcp::loaded::load_payload(&InstanceId::new(ASSIST_INSTANCE), vec![PROPOSE_TOOL.to_string()]);
+    if let Err(error) = kernel.blocks().insert_notification_block_as(row.context_id, None, &load, "load", None) {
+        if let Err(archive) = kernel.kernel_db().lock().archive_context(row.context_id) {
+            tracing::error!(context = %row.context_id, %archive, "console assist: could not archive after a load failure");
+        }
+        return Err(format!("console assist tool load: {error}"));
+    }
     if let Err(error) = kernel.drift().write().register(row.context_id, row.label.as_deref(), Some(console_ctx), owner) {
         tracing::error!(context = %row.context_id, %error, "console assist: label not registered");
     }
@@ -249,6 +282,11 @@ pub async fn submit(
         }
         row.assist_ctx
     };
+    // A broker with no database hands back a stored binding with no ceiling,
+    // which would leave the assist's clamp off.
+    if !kernel.broker().has_db().await {
+        return Err("console assist needs the broker's database; its tool binding cannot be clamped without it".to_string());
+    }
     // The slot, the admission and the lease come before the input, so a
     // refusal leaves no block (`docs/resource-admission.md`, rule 1).
     let slot = kernel.reserve_runtime_slot()?;
@@ -283,6 +321,237 @@ pub async fn submit(
         }
     }
     Ok(SubmitReceipt { assist_ctx: child, input, epoch, turn_id })
+}
+
+/// The longest label a collaborator proposal may name.
+const MAX_LABEL: usize = 48;
+
+/// What `propose` may ask for. The proposal text shown to the owner is built
+/// from these checked values only, so the model cannot put prose of its own
+/// into it.
+///
+/// `label` must pass the context label rule, name no live context, and use
+/// only ASCII letters, digits, `-`, `_` and `.`, so it cannot carry
+/// instructions to the owner. `template` must name a live, non-root,
+/// non-internal character whose rc directory does not arm the beat
+/// ([`BEAT_ARMING_RC_DIRS`]).
+pub(crate) fn check_collaborator(db: &KernelDb, label: &str, template: &str) -> Result<(), String> {
+    crate::kernel_db::validate_label(label).map_err(|e| e.to_string())?;
+    if label.len() > MAX_LABEL || !label.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        return Err(format!(
+            "label '{label}' must be at most {MAX_LABEL} characters of ASCII letters, digits, '-', '_' and '.'"
+        ));
+    }
+    if db.find_context_by_label(label).map_err(|e| e.to_string())?.is_some() {
+        return Err(format!("a live context is already labeled '{label}'"));
+    }
+    let sheet = db.get_character_by_name(template).map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no character named '{template}'"))?;
+    if sheet.retired_at.is_some() {
+        return Err(format!("character '{template}' is retired"));
+    }
+    if sheet.root {
+        return Err(format!("character '{template}' is a person's root; a collaborator cannot be performed by one"));
+    }
+    if db.is_internal_actor(sheet.principal_id).map_err(|e| e.to_string())? {
+        return Err(format!("character '{template}' is not selectable"));
+    }
+    let rc_dir = crate::rc::performer_rc_dir(&sheet).map_err(|e| e.to_string())?;
+    if BEAT_ARMING_RC_DIRS.contains(&rc_dir.as_str()) {
+        return Err(format!(
+            "character '{template}' runs the '{rc_dir}' rc directory, whose create scripts arm the beat; \
+             a collaborator is made inert and cannot be one"
+        ));
+    }
+    Ok(())
+}
+
+/// A person's decision on a proposal, finished.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecideReceipt {
+    pub request_id: String,
+    pub allowed: bool,
+    /// The context an allowed `create_collaborator` made.
+    pub created: Option<ContextId>,
+    /// The create lifecycle report `kj context create` read back when the
+    /// run did not finish ok (`outcome`, `failed_scripts`, `run_id`); `None`
+    /// for a healthy run.
+    pub lifecycle: Option<serde_json::Value>,
+    /// The rc scripts the new context's create lifecycle ran, in order.
+    pub create_scripts: Vec<String>,
+    /// Where the proposal's run ended: `done` or `failed` after an allow;
+    /// `waiting` after a deny.
+    pub run_state: ProposalRunState,
+    /// What the visible result block says.
+    pub message: String,
+    /// The result block in the assist context.
+    pub notice: Option<BlockId>,
+}
+
+/// Why a decision did nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum DecideError {
+    #[error("{0}")]
+    Refused(ConsoleRefusal),
+    /// A turn is running in the assist context. A decision's result block
+    /// would land inside it.
+    #[error("a turn is still running in the console assist; decide when it ends")]
+    TurnRunning,
+    #[error("{0}")]
+    Fault(String),
+}
+
+impl From<ConsoleDecideError> for DecideError {
+    fn from(error: ConsoleDecideError) -> Self {
+        match error {
+            ConsoleDecideError::Refused(refusal) => Self::Refused(refusal),
+            ConsoleDecideError::Db(error) => Self::Fault(error.to_string()),
+        }
+    }
+}
+
+/// The owner decides a console proposal. An allow runs the stored operation
+/// once, after the decision committed, then records how it ended; both
+/// outcomes leave a visible result block in the assist context, authored by
+/// the system and never by the model. It starts no turn.
+///
+/// Refuses while a turn runs in the assist context. A [`HumanOrigin`] is
+/// minted at the RPC edge from a person's own call, and no tool in a turn can
+/// reach one, so a turn cannot decide its own proposal; this check only
+/// keeps the person's decision from landing inside the turn that is still
+/// finishing after `propose`.
+pub async fn decide(
+    kernel: &std::sync::Arc<Kernel>, origin: HumanOrigin, request_id: &str, allow: bool,
+) -> Result<DecideReceipt, DecideError> {
+    let owner = origin.owner;
+    let assist = {
+        let db = kernel.kernel_db().lock();
+        let proposal = db.console_proposal(request_id).map_err(|e| DecideError::Fault(e.to_string()))?
+            .ok_or(DecideError::Refused(ConsoleRefusal::NotAProposal))?;
+        db.console_assist_for_context(proposal.assist_ctx).map_err(|e| DecideError::Fault(e.to_string()))?
+            .ok_or_else(|| DecideError::Fault(format!("proposal {request_id} names no assist context")))?
+    };
+    if kernel.turn_in_flight(assist.assist_ctx) {
+        return Err(DecideError::TurnRunning);
+    }
+    let decided = kernel.kernel_db().lock().decide_console_proposal(request_id, owner, allow)?;
+    let write_notice = |text: &str| {
+        let documents = kernel.blocks();
+        documents.insert_block_as(
+            assist.assist_ctx, None, documents.last_block_id(assist.assist_ctx).as_ref(),
+            Role::System, BlockKind::Text, text, Status::Done, ContentType::Plain, Some(PrincipalId::system()),
+        ).map_err(|error| tracing::error!(%request_id, %error, "console assist: could not write the result block")).ok()
+    };
+    let Some(payload) = decided.payload else {
+        let message = format!("Proposal {request_id} was denied; nothing changed.");
+        let notice = write_notice(&message);
+        return Ok(DecideReceipt {
+            request_id: request_id.to_string(), allowed: false, created: None, lifecycle: None, create_scripts: Vec::new(),
+            run_state: ProposalRunState::Waiting, message, notice,
+        });
+    };
+    // The decision is committed and the proposal is `running`; from here
+    // every path records how the run ended.
+    let ran = match decided.op.as_str() {
+        OP_CREATE_COLLABORATOR => create_collaborator(kernel, owner, assist.console_ctx, &payload).await,
+        other => Err(format!("unknown proposal operation '{other}'")),
+    };
+    let (outcome, run_state, created, lifecycle, message) = match ran {
+        Ok((context, lifecycle, report)) => (
+            ProposalOutcome::Done, ProposalRunState::Done, Some(context), lifecycle,
+            format!("Proposal {request_id} was allowed. {report}"),
+        ),
+        Err(error) => (
+            ProposalOutcome::Failed, ProposalRunState::Failed, None, None,
+            format!("Proposal {request_id} was allowed, but it failed: {error}"),
+        ),
+    };
+    kernel.kernel_db().lock().finish_console_proposal(request_id, outcome, Some(&message))
+        .map_err(|e| DecideError::Fault(format!("{message} (the outcome was not recorded: {e})")))?;
+    let notice = write_notice(&message);
+    let create_scripts = match created {
+        Some(context) => create_scripts_run(&kernel.kernel_db().lock(), context)
+            .map_err(|e| DecideError::Fault(format!("{message} (could not read its create lifecycle: {e})")))?,
+        None => Vec::new(),
+    };
+    Ok(DecideReceipt { request_id: request_id.to_string(), allowed: true, created, lifecycle, create_scripts, run_state, message, notice })
+}
+
+/// The scripts `context`'s newest create lifecycle ran.
+fn create_scripts_run(db: &KernelDb, context: ContextId) -> Result<Vec<String>, String> {
+    let filter = approval_ledger::rc_runs::RunListFilter {
+        context_id: Some(context.as_bytes().to_vec()),
+        verb: Some(crate::rc::VERB_CREATE.to_string()),
+        since_ms: None,
+        limit: 1,
+    };
+    let (runs, _) = approval_ledger::rc_runs::list_runs_filtered(db.conn_for_ledger(), &filter).map_err(|e| e.to_string())?;
+    let Some(run) = runs.into_iter().next() else { return Ok(Vec::new()) };
+    let scripts = approval_ledger::rc_runs::list_run_scripts(db.conn_for_ledger(), &run.run_id).map_err(|e| e.to_string())?;
+    Ok(scripts.into_iter().map(|script| script.path).collect())
+}
+
+/// Make the proposed collaborator through `kj context create`, as the owner
+/// at their console: the new context is performed by the template, answers to
+/// the console, gets no prompt and no turn. The checks that made the proposal
+/// run again here, because the world may have changed since.
+async fn create_collaborator(
+    kernel: &Kernel, owner: PrincipalId, console: ContextId, payload: &str,
+) -> Result<(ContextId, Option<serde_json::Value>, String), String> {
+    #[derive(serde::Deserialize)]
+    struct Stored {
+        label: String,
+        template: String,
+    }
+    let Stored { label, template } = serde_json::from_str(payload).map_err(|e| format!("stored payload: {e}"))?;
+    check_collaborator(&kernel.kernel_db().lock(), &label, &template)?;
+    let dispatcher = kernel.broker().kj_dispatcher().await.ok_or("the kj dispatcher is not registered")?;
+    let caller = crate::kj::KjCaller::new(crate::invocation::Invocation::new(owner, Some(console), SessionId::new()));
+    match dispatcher.context_create(
+        Some(&label), None, None, &template, false, crate::kj::context::ContextConfigArgs::default(), None, &caller,
+    ).await {
+        crate::kj::KjResult::Ok { message, data, .. } => {
+            let data = data.unwrap_or_default();
+            let id = data["context_id"].as_str()
+                .and_then(|hex| ContextId::parse(hex).ok())
+                .ok_or_else(|| format!("kj context create returned no context id: {message}"))?;
+            Ok((id, data.get("create_lifecycle").filter(|v| !v.is_null()).cloned(), message))
+        }
+        crate::kj::KjResult::Err(error) => Err(error),
+        other => Err(format!("unexpected result: {other:?}")),
+    }
+}
+
+/// What a stop did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopReceipt {
+    /// The epoch the stop ended.
+    pub epoch: i64,
+    /// Ask ids of the proposals the stop abandoned.
+    pub abandoned_ask_ids: Vec<String>,
+    /// A running assist turn was interrupted.
+    pub turn_cancelled: bool,
+}
+
+/// The owner stops their console assist: the assist is marked stopped and
+/// every undecided proposal is abandoned in one transaction, then any
+/// running turn is interrupted. A decision that committed first stands and
+/// is not listed; a stop that committed first makes any decision refuse. The
+/// next [`submit`] opens a new epoch.
+pub fn stop(kernel: &Kernel, origin: HumanOrigin, console_ctx: ContextId) -> Result<StopReceipt, String> {
+    let owner = origin.owner;
+    let assist_ctx = {
+        let db = kernel.kernel_db().lock();
+        let row = db.console_assist_for_owner(owner).map_err(|e| e.to_string())?
+            .ok_or_else(|| "console assist is not configured".to_string())?;
+        if row.console_ctx != console_ctx {
+            return Err(format!("{console_ctx} is not the console of this assist"));
+        }
+        row.assist_ctx
+    };
+    let (outcome, stopped) = kernel.interrupt_context_reporting_stop(assist_ctx, true, owner)?;
+    let stopped = stopped.ok_or_else(|| format!("{assist_ctx} is not a registered assist context"))?;
+    Ok(StopReceipt { epoch: stopped.epoch, abandoned_ask_ids: stopped.abandoned, turn_cancelled: outcome.turn_interrupted })
 }
 
 #[cfg(test)]
