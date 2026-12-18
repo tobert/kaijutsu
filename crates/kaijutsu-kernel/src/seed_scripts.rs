@@ -986,7 +986,7 @@ mod tests {
             body.lines().collect::<Vec<_>>(),
             [
                 "set -e",
-                "kj binding allow \"builtin.turn\"",
+                "kj binding allow \"builtin.turn:done\"",
                 "kj tool load 'builtin.turn:done'",
             ],
             "the binding stays exactly three lines"

@@ -1261,7 +1261,7 @@ async fn context_create_with_a_stale_performer_writes_nothing() {
 
 // ---- the reviewed collaborator template ----
 
-const COLLABORATOR_BINDING_SHA256: &str = "bc79ba6454bf696e3b9a46a113c40242eafc87c4e4f77ef82e02aa2734718e8e";
+const COLLABORATOR_BINDING_SHA256: &str = "d37ef24a9914625d3e72e6ee4b48fc3d4dfacd7e4d5dc123d664dbc68175cc02";
 const COLLABORATOR_BINDING: &str = "/config/rc/collaborator/create/S10-binding.kai";
 
 impl Rig {
@@ -1331,17 +1331,16 @@ async fn a_collaborator_made_from_the_shipped_template_offers_only_done_and_wake
 
     // (a) What a model request loads: the tools bound to the context that it
     // has also loaded, the filter `build_tool_definitions` applies. The
-    // binding is wider (`allow "builtin.turn"` takes the instance, and its
-    // `get_system_messages` answers with an empty list), so the load is what
-    // narrows the request.
+    // binding itself allows only `builtin.turn:done`, so the bound set and
+    // the offered set are both exactly `done`.
     let bound = rig.kernel().list_bound_tools(created, rig.owner).await.unwrap();
     let loaded = crate::mcp::loaded::loaded_set(&rig.kernel().blocks().block_snapshots(created).unwrap());
     let offered: Vec<(String, String)> = bound.iter()
         .filter(|(_, tool)| loaded.contains(&(tool.instance.clone(), tool.name.clone())))
         .map(|(visible, tool)| (tool.instance.as_str().to_string(), visible.clone())).collect();
     assert_eq!(offered, vec![(s("builtin.turn"), s("done"))], "effective tools: {offered:?}");
-    let bound_names: Vec<&str> = bound.iter().map(|(visible, _)| visible.as_str()).collect();
-    assert!(bound.iter().all(|(_, tool)| tool.instance.as_str() == "builtin.turn"), "bound beyond builtin.turn: {bound_names:?}");
+    let bound_names: Vec<(&str, &str)> = bound.iter().map(|(visible, tool)| (tool.instance.as_str(), visible.as_str())).collect();
+    assert_eq!(bound_names, vec![("builtin.turn", "done")], "the binding grants more than done: {bound_names:?}");
 
     let runs_after_create = rig.rc_run_count();
 
@@ -1379,7 +1378,7 @@ async fn a_collaborator_made_from_the_shipped_template_offers_only_done_and_wake
 #[tokio::test]
 async fn an_edited_or_extended_collaborator_template_is_refused() {
     let edits: [(&str, String, &str); 2] = [
-        (COLLABORATOR_BINDING, format!("set -e\nkj binding allow \"builtin.turn\"\nkj tool load 'builtin.turn:done'\n{MARKER_LINE}"), "S10-binding.kai"),
+        (COLLABORATOR_BINDING, format!("set -e\nkj binding allow \"builtin.turn:done\"\nkj tool load 'builtin.turn:done'\n{MARKER_LINE}"), "S10-binding.kai"),
         ("/config/rc/collaborator/create/S99-marker.kai", format!("set -e\n{MARKER_LINE}"), "not the reviewed shipped ones"),
     ];
     for (path, body, why) in &edits {
