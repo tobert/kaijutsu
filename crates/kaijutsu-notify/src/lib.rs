@@ -5,6 +5,6 @@ pub mod policy;
 
 pub use ntfy::NtfyPublisher;
 pub use policy::{
-    FilterDecision, NotifyPolicy, PAYLOAD_VERSION, ParsedNotifyBlock, PolicyGate, Priority,
-    QuietHours, UnifiedPushPayload, parse_notify_content,
+    AskAlertCandidate, AskAlertStage, FilterDecision, NotifyPolicy, PAYLOAD_VERSION,
+    ParsedNotifyBlock, PolicyGate, Priority, QuietHours, UnifiedPushPayload, parse_notify_content,
 };

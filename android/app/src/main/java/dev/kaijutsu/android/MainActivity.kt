@@ -60,6 +60,7 @@ import dev.kaijutsu.android.core.StandState
 import dev.kaijutsu.android.core.TailscaleDetector
 import dev.kaijutsu.android.core.TailscaleStatus
 import dev.kaijutsu.android.notify.KaijutsuPushReceiver
+import dev.kaijutsu.android.notify.LedgerAlertNotifier
 import dev.kaijutsu.android.speech.AudioClipRecorder
 import dev.kaijutsu.android.speech.AudioMonitorPlayer
 import dev.kaijutsu.android.speech.ClipCaptureState
@@ -102,6 +103,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var vault: KeystoreVault
     private lateinit var profileStore: ServerProfileStore
     private lateinit var localStateStore: LocalStateStore
+    private lateinit var ledgerAlertNotifier: LedgerAlertNotifier
     private lateinit var speechPlayer: SpeechPlayer
     private lateinit var audioMonitorPlayer: AudioMonitorPlayer
     private val audioClipRecorder = AudioClipRecorder()
@@ -250,6 +252,7 @@ class MainActivity : ComponentActivity() {
 
         speechPlayer = SpeechPlayer(this).apply { init() }
         audioMonitorPlayer = AudioMonitorPlayer(this).apply { init() }
+        ledgerAlertNotifier = LedgerAlertNotifier(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             speechEngine = MlKitGenAiSpeechEngine(this)
         }
@@ -1361,7 +1364,13 @@ class MainActivity : ComponentActivity() {
         val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
         if (root["ok"]?.jsonPrimitive?.content == "true") {
             runCatching { json.decodeFromString<List<MobileAskRow>>(root["data"].toString()) }
-                .onSuccess { asks = it }
+                .onSuccess { list ->
+                    asks = list
+                    if (::ledgerAlertNotifier.isInitialized) {
+                        val lookingAtLedger = isForegrounded.get() && selectedTab == RootTab.Ledger
+                        ledgerAlertNotifier.onAsksUpdated(list, suppressVisualPost = lookingAtLedger)
+                    }
+                }
         }
     }
 

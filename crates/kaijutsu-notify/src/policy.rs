@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use chrono::{NaiveTime, Timelike};
-use kaijutsu_types::{BlockId, BlockKind, BlockSnapshot, ContextId, DriftKind};
+use kaijutsu_types::{
+    AskStatus, AskSummary, BlockId, BlockKind, BlockSnapshot, ContextId, DriftKind, PrincipalId,
+};
 use serde::{Deserialize, Serialize};
 
 /// Schema version matching `kaijutsu_android_core::NOTIFY_PAYLOAD_VERSION`.
@@ -165,9 +167,15 @@ pub struct NotifyPolicy {
     pub coalesce_window: Duration,
     pub quiet_hours: Option<QuietHours>,
     pub quiet_suppress_urgent: bool,
-    /// Optional target context filter (only forward notification drifts landing
-    /// in this context). `None` forwards notification drifts in any context.
+    /// Optional target context filter (only forward notifications landing in
+    /// this context). `None` forwards notifications from any context.
     pub target_context: Option<ContextId>,
+    /// Notify immediately when an open ledger ask is assigned to the connected
+    /// principal (`ask.answerable_by(me)`).
+    pub notify_asks_for_me: bool,
+    /// Notify when ANY open ledger ask sits unanswered for at least this long
+    /// (default: 120 seconds). `None` disables stale-ask alerts.
+    pub stale_ask_after: Option<Duration>,
 }
 
 impl Default for NotifyPolicy {
@@ -180,8 +188,27 @@ impl Default for NotifyPolicy {
             quiet_hours: None,
             quiet_suppress_urgent: false,
             target_context: None,
+            notify_asks_for_me: true,
+            stale_ask_after: Some(Duration::from_secs(120)),
         }
     }
+}
+
+/// Which ledger notification stage triggered for an open ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AskAlertStage {
+    /// Open ask arrived assigned to the connected principal.
+    ForMe,
+    /// Open ask has been waiting unanswered past `stale_ask_after` (e.g. 2m+).
+    Stale,
+}
+
+/// One pending ledger-ask notification ready for HTTP publish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskAlertCandidate {
+    pub request_id: String,
+    pub stage: AskAlertStage,
+    pub payload: UnifiedPushPayload,
 }
 
 /// Why a candidate event was dropped or forwarded.
@@ -199,6 +226,7 @@ pub struct PolicyGate {
     seen_blocks: HashSet<BlockId>,
     seen_order: VecDeque<BlockId>,
     last_sent_ms: HashMap<(ContextId, String), u64>,
+    notified_asks: HashSet<(String, AskAlertStage)>,
 }
 
 impl PolicyGate {
@@ -208,6 +236,7 @@ impl PolicyGate {
             seen_blocks: HashSet::new(),
             seen_order: VecDeque::new(),
             last_sent_ms: HashMap::new(),
+            notified_asks: HashSet::new(),
         }
     }
 
@@ -334,6 +363,157 @@ impl PolicyGate {
         }
         decision
     }
+
+    /// Remove dedupe entries for asks that are no longer open in the ledger.
+    pub fn prune_closed_asks(&mut self, open_asks: &[AskSummary]) {
+        let open_ids: HashSet<&str> = open_asks
+            .iter()
+            .filter(|a| a.status == AskStatus::Pending)
+            .map(|a| a.request_id.as_str())
+            .collect();
+        self.notified_asks
+            .retain(|(req_id, _)| open_ids.contains(req_id.as_str()));
+    }
+
+    /// Evaluate currently open ledger asks for immediate `ForMe` alerts and
+    /// `Stale` (e.g. >= 2 minute) escalation alerts without mutating state until
+    /// [`Self::commit_ask_published`] is called after HTTP delivery succeeds.
+    pub fn prepare_ask_alerts(
+        &self,
+        asks: &[AskSummary],
+        me: Option<PrincipalId>,
+        context_labels: &HashMap<ContextId, String>,
+        now_ms: u64,
+        local_minute_of_day: u16,
+    ) -> Vec<AskAlertCandidate> {
+        if !self.policy.enabled {
+            return Vec::new();
+        }
+        if self
+            .policy
+            .disable_file
+            .as_ref()
+            .is_some_and(|p| p.exists())
+        {
+            return Vec::new();
+        }
+        if let Some(qh) = self.policy.quiet_hours
+            && qh.contains_minute(local_minute_of_day)
+        {
+            // Ledger ask alerts use `Priority::High` (not `Urgent`), so quiet hours suppress them.
+            return Vec::new();
+        }
+
+        let stale_ms = self.policy.stale_ask_after.map(|d| d.as_millis() as u64);
+        let mut out = Vec::new();
+
+        for ask in asks {
+            if ask.status != AskStatus::Pending {
+                continue;
+            }
+            if let Some(target) = self.policy.target_context
+                && ask.context_id != Some(target)
+            {
+                continue;
+            }
+
+            let age_ms = if ask.created_at_ms > 0 {
+                now_ms.saturating_sub(ask.created_at_ms as u64)
+            } else {
+                0
+            };
+            let is_stale = stale_ms.is_some_and(|limit| limit > 0 && age_ms >= limit);
+            let is_for_me = self.policy.notify_asks_for_me
+                && me.is_some_and(|principal| ask.answerable_by(principal));
+
+            let stage = if is_stale
+                && !self
+                    .notified_asks
+                    .contains(&(ask.request_id.clone(), AskAlertStage::Stale))
+            {
+                Some(AskAlertStage::Stale)
+            } else if is_for_me
+                && !self
+                    .notified_asks
+                    .contains(&(ask.request_id.clone(), AskAlertStage::ForMe))
+            {
+                Some(AskAlertStage::ForMe)
+            } else {
+                None
+            };
+
+            let Some(stage) = stage else {
+                continue;
+            };
+
+            let sender = ask
+                .performer
+                .as_ref()
+                .or(ask.requester.as_ref())
+                .map(|p| {
+                    if p.name.trim().is_empty() {
+                        p.id.short()
+                    } else {
+                        p.name.clone()
+                    }
+                })
+                .unwrap_or_else(|| "kaijutsu".to_string());
+
+            let context_id_str = ask
+                .context_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "ledger".to_string());
+            let context_label = ask
+                .context_id
+                .and_then(|id| context_labels.get(&id).cloned());
+
+            let (category, title) = match stage {
+                AskAlertStage::ForMe => ("approval".to_string(), "Approval needed".to_string()),
+                AskAlertStage::Stale => {
+                    let mins = (age_ms / 60_000).max(1);
+                    (
+                        "approval_stale".to_string(),
+                        format!("Ledger item waiting {mins}m+"),
+                    )
+                }
+            };
+
+            let summary = if self.policy.include_summary && !ask.description.trim().is_empty() {
+                Some(ask.description.trim().chars().take(160).collect())
+            } else {
+                None
+            };
+
+            out.push(AskAlertCandidate {
+                request_id: ask.request_id.clone(),
+                stage,
+                payload: UnifiedPushPayload {
+                    v: PAYLOAD_VERSION,
+                    kind: "ledger_ask".to_string(),
+                    category,
+                    context_id: context_id_str,
+                    context_label,
+                    sender,
+                    ref_id: Some(ask.request_id.clone()),
+                    title,
+                    summary,
+                    priority: Priority::High,
+                    ask_id: Some(ask.request_id.clone()),
+                },
+            });
+        }
+
+        out
+    }
+
+    /// Record a published ledger-ask alert so it does not re-fire.
+    pub fn commit_ask_published(&mut self, request_id: String, stage: AskAlertStage) {
+        if stage == AskAlertStage::Stale {
+            self.notified_asks
+                .insert((request_id.clone(), AskAlertStage::ForMe));
+        }
+        self.notified_asks.insert((request_id, stage));
+    }
 }
 
 #[cfg(test)]
@@ -450,5 +630,98 @@ mod tests {
             gate.evaluate(ctx, None, "astra".into(), &b, 1_000, 600),
             FilterDecision::Skip("disable_file_present")
         );
+    }
+
+    fn test_ask(
+        req_id: &str,
+        ctx: ContextId,
+        performer: PrincipalId,
+        reviewer: PrincipalId,
+        created_at_ms: i64,
+    ) -> AskSummary {
+        AskSummary {
+            request_id: req_id.to_string(),
+            status: AskStatus::Pending,
+            origin: kaijutsu_types::AskOrigin::ShellGate,
+            context_id: Some(ctx),
+            description: "Run sensitive command".to_string(),
+            statements: vec!["rm -rf /tmp/demo".to_string()],
+            requester: Some(kaijutsu_types::PrincipalRef {
+                id: performer,
+                name: "kohai".to_string(),
+            }),
+            performer: Some(kaijutsu_types::PrincipalRef {
+                id: performer,
+                name: "kohai".to_string(),
+            }),
+            reviewer: Some(kaijutsu_types::PrincipalRef {
+                id: reviewer,
+                name: "amy".to_string(),
+            }),
+            created_at_ms,
+            decided_at_ms: None,
+            tool_call_block_id: None,
+            lineage_root: None,
+            has_exec_source: false,
+        }
+    }
+
+    #[test]
+    fn ledger_asks_notify_immediately_for_me_and_after_two_minutes_when_stale() {
+        let me = PrincipalId::new();
+        let other_reviewer = PrincipalId::new();
+        let performer = PrincipalId::new();
+        let ctx = ContextId::new();
+        let labels = HashMap::from([(ctx, "astra".to_string())]);
+
+        let ask_for_me = test_ask("ask-me", ctx, performer, me, 100_000);
+        let ask_for_other = test_ask("ask-other", ctx, performer, other_reviewer, 100_000);
+
+        let mut gate = PolicyGate::new(NotifyPolicy::default());
+
+        // At t = 105s (5s old): only ask_for_me fires (content-free, deep-links to ask-me).
+        let alerts = gate.prepare_ask_alerts(
+            &[ask_for_me.clone(), ask_for_other.clone()],
+            Some(me),
+            &labels,
+            105_000,
+            600,
+        );
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].request_id, "ask-me");
+        assert_eq!(alerts[0].stage, AskAlertStage::ForMe);
+        assert_eq!(alerts[0].payload.summary, None);
+        let wire = serde_json::to_string(&alerts[0].payload).unwrap();
+        let parsed = kaijutsu_android_core::parse_notify_payload(&wire).expect("android parses");
+        assert_eq!(parsed.deep_link_uri(), "kaijutsu://ask/ask-me");
+        gate.commit_ask_published(alerts[0].request_id.clone(), alerts[0].stage);
+
+        // At t = 160s (60s old): neither fires again.
+        assert!(gate
+            .prepare_ask_alerts(&[ask_for_me.clone(), ask_for_other.clone()], Some(me), &labels, 160_000, 600)
+            .is_empty());
+
+        // At t = 225s (125s old > 2 min): BOTH fire once as Stale!
+        let stale = gate.prepare_ask_alerts(
+            &[ask_for_me.clone(), ask_for_other.clone()],
+            Some(me),
+            &labels,
+            225_000,
+            600,
+        );
+        assert_eq!(stale.len(), 2);
+        assert!(stale.iter().all(|a| a.stage == AskAlertStage::Stale));
+        for a in stale {
+            gate.commit_ask_published(a.request_id, a.stage);
+        }
+
+        // Still no duplicate spam at t = 300s.
+        assert!(gate
+            .prepare_ask_alerts(&[ask_for_me, ask_for_other], Some(me), &labels, 300_000, 600)
+            .is_empty());
+
+        // Closing asks prunes dedupe state cleanly.
+        gate.prune_closed_asks(&[]);
+        assert!(gate.notified_asks.is_empty());
     }
 }
