@@ -16,6 +16,7 @@
 pub mod admission;
 pub mod rc_lifecycle;
 pub mod prompt;
+pub mod console_assist;
 pub mod turn_request;
 pub mod approval_resume;
 mod refusal_ask;

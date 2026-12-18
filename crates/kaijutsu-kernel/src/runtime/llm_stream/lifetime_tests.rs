@@ -22,7 +22,7 @@ async fn start_fixture_turn(
             principal_id: user_principal_id,
             continuation_epoch, score: None,
         },
-        origin, session: tool_ctx.inv.session_id, tool_ctx: Some(tool_ctx), submit: None, joins_live_turn: false,
+        origin, session: tool_ctx.inv.session_id, tool_ctx: Some(tool_ctx), submit: None, joins_live_turn: false, human: None,
     }, None, slot)?.await.map_err(|_| "turn preparation stopped before replying".to_string())?
 }
 
@@ -147,7 +147,7 @@ async fn run_recorded_turn(
     let lease = kernel.turns().begin(context);
     let turn_id = lease.id();
     spawn_admitted_turn(&kernel, context, &after, call.clone(), call.inv.principal_id,
-        TurnOrigin::Interactive, None, lease, kernel.admit_context(context).unwrap()).await.unwrap();
+        TurnOrigin::Interactive, None, lease, kernel.admit_context(context).unwrap(), None).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             match ended.recv().await.unwrap().payload {
@@ -252,7 +252,7 @@ async fn a_turn_whose_record_cannot_start_is_refused() {
         provider: "mock".into(), model: "mock-model".into(), started_at: 1,
     }).unwrap();
     let error = spawn_admitted_turn(&kernel, context, &after, call.clone(), call.inv.principal_id,
-        TurnOrigin::Interactive, None, lease, kernel.admit_context(context).unwrap()).await.unwrap_err();
+        TurnOrigin::Interactive, None, lease, kernel.admit_context(context).unwrap(), None).await.unwrap_err();
     assert!(error.contains("turn record"), "{error}");
     assert!(!kernel.turn_in_flight(context));
 }
@@ -269,7 +269,7 @@ async fn a_turn_whose_spend_cannot_be_recorded_fails_loudly() {
     let lease = kernel.turns().begin(context);
     let turn_id = lease.id();
     spawn_admitted_turn(&kernel, context, &after, call.clone(), call.inv.principal_id,
-        TurnOrigin::Interactive, None, lease, kernel.admit_context(context).unwrap()).await.unwrap();
+        TurnOrigin::Interactive, None, lease, kernel.admit_context(context).unwrap(), None).await.unwrap();
     // The row is closed under the running turn, so its first count has nowhere to land.
     kernel.kernel_db().lock().finish_turn(turn_id, 1, "end_turn").unwrap();
     drop(held);
@@ -749,7 +749,7 @@ async fn a_context_without_a_performer_names_the_missing_performer() {
         BlockKind::Text, "answer", Status::Done, ContentType::Plain, Some(call.inv.principal_id)).unwrap();
     let error = spawn_admitted_turn(&kernel, context, &after, call.clone(),
         call.inv.principal_id, TurnOrigin::Interactive, None, kernel.turns().begin(context),
-        kernel.admit_context(context).unwrap()).await.unwrap_err();
+        kernel.admit_context(context).unwrap(), None).await.unwrap_err();
     assert!(error.contains("No performer assigned"), "{error}");
     assert!(!error.contains("no reviewer"), "{error}");
 
@@ -1309,7 +1309,7 @@ async fn provider_panic_publishes_failure_and_fails_worker() {
             let lease = kernel.turns().begin(context);
             let id = lease.id();
             spawn_admitted_turn(&kernel, context, &after, call.clone(),
-                call.inv.principal_id, TurnOrigin::Interactive, None, lease, kernel.admit_context(context).unwrap()).await.unwrap();
+                call.inv.principal_id, TurnOrigin::Interactive, None, lease, kernel.admit_context(context).unwrap(), None).await.unwrap();
             id
         };
         let event = tokio::time::timeout(Duration::from_secs(3), failed.recv()).await

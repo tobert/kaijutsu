@@ -344,6 +344,16 @@ pub async fn run(
 
     dispatcher.kernel().rc_settlements().retry_pending()?;
 
+    // An internal actor's contexts run no rc verb, whatever its character
+    // row names for an rc directory: the assist context is made and driven
+    // by `console_assist` alone.
+    if dispatcher.kernel_db().lock().context_performed_by_internal_actor(new_id)
+        .map_err(|e| format!("rc lifecycle: {e}"))?
+    {
+        tracing::debug!(context = %new_id, verb, "rc lifecycle skipped for a console assist context");
+        return Ok(());
+    }
+
     // Lifecycle diagnostics belong to the context creator. Commands inside
     // scripts author their blocks as the invoking performer.
     let (resolved, owner) = {

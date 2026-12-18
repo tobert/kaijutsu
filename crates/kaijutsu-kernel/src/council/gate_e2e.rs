@@ -2037,7 +2037,7 @@ impl Seat {
                 context_id: context, after_block_id: after, content: String::new(),
                 principal_id: amy, continuation_epoch: None, score: None,
             },
-            origin, session: tool_ctx.inv.session_id, tool_ctx: Some(tool_ctx), submit: None, joins_live_turn: false,
+            origin, session: tool_ctx.inv.session_id, tool_ctx: Some(tool_ctx), submit: None, joins_live_turn: false, human: None,
         }, None, slot).unwrap().await.unwrap().unwrap();
     }
 

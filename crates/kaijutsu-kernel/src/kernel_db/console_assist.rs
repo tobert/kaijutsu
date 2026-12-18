@@ -265,6 +265,17 @@ impl KernelDb {
         ).optional()?)
     }
 
+    /// Whether an internal actor performs `ctx`. A context it performs is an
+    /// assist context or a copy of one (a fork, a rotation).
+    pub fn context_performed_by_internal_actor(&self, ctx: ContextId) -> KernelDbResult<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM contexts c JOIN internal_actors i ON i.principal_id = c.performer
+                           WHERE c.context_id = ?1)",
+            params![blob_param(ctx.as_bytes())],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Record `owner`'s assist context at epoch 1. `actor` must be the owner's
     /// internal actor.
     pub fn register_console_assist(
