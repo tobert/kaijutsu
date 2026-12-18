@@ -4427,6 +4427,119 @@ esac
         );
     }
 
+    /// One-digit and zero-padded versions of the same sort key and name remain
+    /// distinct legacy entries and both run, in lexical filename order.
+    #[tokio::test]
+    async fn rc_compat_discovery_s1_and_s01_coexist_as_distinct_steps() {
+        let d = std::sync::Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        for (file, marker) in [("S1-x.kai", "pad-1"), ("S01-x.kai", "pad-01")] {
+            install_rc_script_file(
+                &d,
+                &format!("/config/rc/compat-pad/create/{file}"),
+                &format!(
+                    "kj block create --role system --kind text --content-type text/markdown --content '{marker}'"
+                ),
+            )
+            .await;
+        }
+        let caller = console_caller(&d);
+        let result = d
+            .dispatch(
+                &argv(&["context", "create", rc_performer(&d, "compat-pad").as_str(), "--name", "compat-pad-ctx"]),
+                &caller,
+            )
+            .await;
+        assert!(result.is_ok(), "create failed: {}", result.message());
+        let new_id = lookup_context_id(&d, "compat-pad-ctx");
+        let authored: Vec<String> = block_contents_in(&d, new_id)
+            .into_iter()
+            .filter(|c| c == "pad-1" || c == "pad-01")
+            .collect();
+        assert_eq!(authored, ["pad-01", "pad-1"], "S1-x and S01-x coexist in lexical order");
+        let run = find_run_for_context(&d, new_id, "create").expect("run row");
+        assert_eq!(run.script_count, Some(2));
+    }
+
+    /// A stray non-grammar `.kai` entry fails discovery before any earlier
+    /// valid script executes. The directory also holds the S-padded name, so
+    /// a later exact-collision policy can keep this assertion without pinning
+    /// the current grammar reason.
+    #[tokio::test]
+    async fn rc_compat_discovery_rejects_bare_kai_before_earlier_scripts_run() {
+        let d = std::sync::Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        install_rc_script_file(
+            &d,
+            "/config/rc/compat-invalid/create/S00-valid.kai",
+            "kj block create --role system --kind text --content-type text/markdown --content 'must-not-run'",
+        ).await;
+        install_rc_script_file(
+            &d,
+            "/config/rc/compat-invalid/create/S01-x.kai",
+            "kj block create --role system --kind text --content-type text/markdown --content 'also-must-not-run'",
+        ).await;
+        install_rc_script_file(
+            &d,
+            "/config/rc/compat-invalid/create/01-x.kai",
+            "kj block create --role system --kind text --content-type text/markdown --content 'bare-must-not-run'",
+        ).await;
+        let caller = console_caller(&d);
+        let result = d
+            .dispatch(
+                &argv(&["context", "create", rc_performer(&d, "compat-invalid").as_str(), "--name", "compat-invalid-ctx"]),
+                &caller,
+            )
+            .await;
+        assert!(!result.is_ok(), "discovery must fail loudly: {}", result.message());
+        let new_id = lookup_context_id(&d, "compat-invalid-ctx");
+        let contents = block_contents_in(&d, new_id);
+        assert!(
+            !contents.iter().any(|c| c.contains("must-not-run")),
+            "no script may run when discovery rejects an entry: {contents:?}"
+        );
+        let run = find_run_for_context(&d, new_id, "create").expect("run row");
+        assert_eq!(run.outcome, Some(RcOutcome::Failed));
+    }
+
+    /// The opt-in console stance example runs as a drop-in `S00-stance` pair in
+    /// a synthetic rc directory, loading its companion Markdown into a system
+    /// instruction, while remaining outside the installed seed tree.
+    #[tokio::test]
+    async fn rc_compat_console_example_loads_its_stance_fixture() {
+        let example_kai = include_str!("../../../../contrib/rc-examples/console/create/S00-stance.kai");
+        let example_md = include_str!("../../../../contrib/rc-examples/console/create/S00-stance.md");
+        assert!(!example_md.trim().is_empty());
+        assert!(example_md.is_ascii(), "the stance example is plain ASCII");
+        assert!(
+            crate::seed_scripts::seed_body("/config/rc/console/create/S00-stance.md").is_none(),
+            "the example must stay outside the installed seed tree"
+        );
+
+        let d = std::sync::Arc::new(test_dispatcher().await);
+        d.set_self_arc();
+        install_rc_script_file(&d, "/config/rc/compat-console/create/S00-stance.kai", example_kai).await;
+        install_rc_script_file(&d, "/config/rc/compat-console/create/S00-stance.md", example_md).await;
+        let caller = console_caller(&d);
+        let result = d
+            .dispatch(
+                &argv(&["context", "create", rc_performer(&d, "compat-console").as_str(), "--name", "compat-console-ctx"]),
+                &caller,
+            )
+            .await;
+        assert!(result.is_ok(), "create failed: {}", result.message());
+        let new_id = lookup_context_id(&d, "compat-console-ctx");
+        let blocks = d.block_store().block_snapshots(new_id).unwrap();
+        let stances: Vec<_> = blocks
+            .iter()
+            .filter(|b| b.role == Role::System && b.kind == BlockKind::Text && b.content_type == ContentType::Markdown)
+            .collect();
+        assert_eq!(stances.len(), 1, "{:?}", block_contents_in(&d, new_id));
+        assert_eq!(stances[0].content.trim(), example_md.trim());
+        let run = find_run_for_context(&d, new_id, "create").expect("run row");
+        assert_eq!(run.outcome, Some(RcOutcome::Ok));
+    }
+
     /// Source identity is the link path: an init.d-style symlink is recorded,
     /// and named in failure blocks, by the path the rc directory lists, not by
     /// the file it resolves to.
