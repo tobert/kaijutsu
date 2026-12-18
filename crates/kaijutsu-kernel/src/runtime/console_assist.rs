@@ -54,26 +54,24 @@ pub struct ReviewedTemplate {
 /// script nobody reviewed.
 ///
 /// `collaborator` is the one entry. Its `create/` bucket is a single script,
-/// `S10-binding.kai`, which runs `kj binding allow "builtin.turn:done"` and
-/// `kj tool load 'builtin.turn:done'`. That is inert: the bucket starts no
-/// turn, sends no prompt, attaches no beat or transport, drives and pings
-/// nothing, and runs no network or exec. The binding allows only
-/// `builtin.turn:done` and the load line offers it. The turn loop acts on
-/// `done` only inside a turn, and
-/// the directory has no `done/` bucket, so a `done` runs no lifecycle. The shipped content is pinned by sha256 in the tests,
-/// and no character uses the directory until a collaborator-enabled setup
-/// installs a sheet for it.
+/// `S10-binding.kai`, which runs `kj binding allow "builtin.turn:done"`,
+/// `kj tool load 'builtin.turn:done'`, then `kj binding allow` for
+/// `facade:edit_input` and `facade:submit_input`. That is inert: the bucket
+/// starts no turn, sends no prompt, attaches no beat or transport, drives and
+/// pings nothing, and runs no network or exec.
 ///
-/// `kohai` is not here. Its `create/S50-council-seats.kai` runs
-/// `kj council build`, which for a performer whose layers enable a council
-/// plans seats and spawns a background build that prepares council servers
-/// (`council::sync::build_context_seats`). That is network and model-server
-/// work started by a create, so it is not inert. Listing kohai needs either
-/// that script reviewed against the configured councils, or a create bundle
-/// for collaborators that leaves it out.
+/// The binding grants two kinds of capability. The model tool surface is
+/// `builtin.turn:done` alone: it is the only tool allowed and the only one
+/// loaded, and the turn loop acts on `done` only inside a turn. The two
+/// facades are RPC gates, not model tools. `Broker::check_facade` consults
+/// them for `edit_input` and `submit_input` (and `commit_capture`, which is
+/// not granted), so a person's connection can type into and submit the
+/// collaborator's compose draft without any operator grant. They are never
+/// offered to the model. There is no `shell` or `shell_readonly` facade, and
+/// the directory has no `done/` bucket, so a `done` runs no lifecycle. The
+/// shipped content is pinned by sha256 in the tests, and no character uses
+/// the directory until a collaborator-enabled setup installs a sheet for it.
 ///
-/// `shipped_create_scripts_match_the_reviewed_names` rereads the shipped
-/// scripts so a new or renamed script fails until someone reviews it.
 pub const REVIEWED_COLLABORATOR_RC_DIRS: &[ReviewedTemplate] = &[ReviewedTemplate {
     rc_dir: "collaborator",
     create_scripts: &["S10-binding.kai"],

@@ -1261,7 +1261,7 @@ async fn context_create_with_a_stale_performer_writes_nothing() {
 
 // ---- the reviewed collaborator template ----
 
-const COLLABORATOR_BINDING_SHA256: &str = "d37ef24a9914625d3e72e6ee4b48fc3d4dfacd7e4d5dc123d664dbc68175cc02";
+const COLLABORATOR_BINDING_SHA256: &str = "2791e1d5e14d9d5a960a73c5be352748fdace229b0bcc91007e478fec8edac44";
 const COLLABORATOR_BINDING: &str = "/config/rc/collaborator/create/S10-binding.kai";
 
 impl Rig {
@@ -1294,7 +1294,7 @@ fn the_collaborator_seed_is_the_reviewed_content() {
     assert_eq!(
         hex(embedded.as_bytes()), COLLABORATOR_BINDING_SHA256,
         "assets/defaults/rc/collaborator/create/S10-binding.kai changed: the template needs re-review \
-         (inert: no turn, no beat, no exec, no grant beyond builtin.turn:done) before this pin is updated",
+         (inert: no turn, no beat, no exec; the only model tool is builtin.turn:done; the only other grants are the owner's edit_input and submit_input facades) before this pin is updated",
     );
     let pinned = shipped_create_pin("collaborator");
     assert_eq!(pinned, vec![(s("S10-binding.kai"), s(COLLABORATOR_BINDING_SHA256))]);
@@ -1371,6 +1371,51 @@ async fn a_collaborator_made_from_the_shipped_template_offers_only_done_and_wake
     assert_eq!(rig.texts(created).len(), blocks, "done wrote blocks on its own");
     assert_eq!(rig.rc_run_count(), runs_after_create, "an rc lifecycle ran after the create: {:?}", rig.rc_verbs());
     assert!(!rig.rc_verbs().iter().any(|verb| verb == crate::rc::VERB_DONE), "a done lifecycle ran: {:?}", rig.rc_verbs());
+}
+
+/// The collaborator's two person facades are RPC gates, not model tools: the
+/// binding passes `edit_input` and `submit_input` and nothing else (no shell
+/// of either kind, no capture commit), and a model call to the shell tool
+/// that the facade would project is refused. The model's roster stays `done`.
+#[tokio::test]
+async fn a_collaborators_facades_are_the_persons_and_give_its_model_no_shell() {
+    let rig = Rig::new(vec![propose_reply("scribe", "collaborator")]).await;
+    rig.install_collaborator_sheet();
+    let proposal = rig.propose_scribe().await;
+    let receipt = decide(rig.kernel(), rig.origin(), &proposal.request_id, true).await.unwrap();
+    let created = receipt.created.expect("a context was made");
+    let broker = rig.kernel().broker();
+
+    for facade in ["edit_input", "submit_input"] {
+        broker.check_facade(&created, facade).await.unwrap_or_else(|e| panic!("{facade} is refused: {e:?}"));
+    }
+    for facade in ["shell", "shell_readonly", "commit_capture"] {
+        assert!(
+            matches!(broker.check_facade(&created, facade).await, Err(crate::mcp::McpError::FacadeDenied { .. })),
+            "{facade} is passed",
+        );
+    }
+    assert!(broker.check_shell_facade(&created).await.is_err(), "the collaborator has a shell");
+
+    // The model's roster: the granted facades add no tool and no projected instance.
+    let bound = rig.kernel().list_bound_tools(created, rig.owner).await.unwrap();
+    let names: Vec<(&str, &str)> = bound.iter().map(|(visible, tool)| (tool.instance.as_str(), visible.as_str())).collect();
+    assert_eq!(names, vec![("builtin.turn", "done")], "bound tools: {names:?}");
+    let binding = broker.binding(&created).await.unwrap();
+    for instance in ["builtin.shell", "builtin.shell_readonly", "builtin.shell_operations", "builtin.shell_check"] {
+        assert!(!binding.allows(&crate::mcp::binding::Capability::Instance(crate::mcp::InstanceId::new(instance))), "{instance} is allowed");
+    }
+
+    // A call to the shell tool as the collaborator's model is refused.
+    let call = tool_call_ctx(created, rig.owner, Some(kaijutsu_types::TurnId::new()));
+    let result = broker.call_tool(
+        crate::mcp::KernelCallParams {
+            instance: crate::mcp::InstanceId::new("builtin.shell"), tool: s("shell"),
+            arguments: serde_json::json!({"code": "echo hi"}),
+        },
+        &call, tokio_util::sync::CancellationToken::new(),
+    ).await;
+    assert!(result.is_err() || result.as_ref().is_ok_and(|r| r.is_error), "the collaborator ran a shell: {result:?}");
 }
 
 /// A host copy that is not the shipped content, or an extra script beside
