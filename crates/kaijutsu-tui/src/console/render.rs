@@ -1,8 +1,9 @@
 //! Pure ratatui renderers for local welcome, connected console states,
-//! one-shot review, explicit `Ctrl+Z` human shell, and regular-context handoff.
+//! kernel-trusted one-shot review, explicit `Ctrl+Z` human shell, and
+//! regular-context handoff.
 //!
 //! Every mode and decision cue is explicit text so the views remain unambiguous
-//! with `NO_COLOR` and inside compact terminals (`60x16`).
+//! with `NO_COLOR` and inside tiny/compact terminals (`40x12`, `60x16`).
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -16,7 +17,7 @@ use crate::width::{display_width, ellipsize};
 
 use super::contract::{
     ActionOutcome, AssistCapability, ConsoleAdapter, ConsolePhase, HomeBootstrapState,
-    KernelPinStatus, WelcomeAction,
+    KernelPinStatus, OneShotProposal, WelcomeAction,
 };
 use super::state::{ActiveSurface, ConsoleSession, TranscriptEntry, WelcomeFocus};
 
@@ -52,11 +53,36 @@ pub fn render_session<A: ConsoleAdapter>(
     Paragraph::new(lines).render(area, buf);
 }
 
+/// Measure how many wrapped detail lines (kernel-built `effect` + `undo_hint`)
+/// `proposal` needs at `width` and how many fit in a terminal of `height`.
+pub(crate) fn proposal_detail_layout(
+    proposal: &OneShotProposal,
+    width: u16,
+    height: u16,
+) -> (usize, usize) {
+    let w = usize::from(width.max(1));
+    let h = usize::from(height.max(1));
+    let detail_lines = build_proposal_detail_lines(proposal, w, Palette::tokyo_midnight());
+    let total = detail_lines.len();
+    let max_visible = max_proposal_detail_rows(h);
+    (total, max_visible)
+}
+
+fn max_proposal_detail_rows(height: usize) -> usize {
+    // Reserve room for header (1), proposal title (1), truncation line (1),
+    // key line (1), compose/notice/status band (3), and at least 1 transcript row.
+    if height <= 12 {
+        2
+    } else if height <= 16 {
+        3
+    } else if height <= 20 {
+        5
+    } else {
+        8
+    }
+}
+
 /// Render the pre-connection local welcome surface.
-///
-/// Adapts smoothly to compact terminals (`height <= 18` or `width <= 68`) while
-/// keeping Start here / Connect / Resume, identity choice, kernel pin, separate
-/// MCP key encouragement, model choice, and the no-secrets-in-chat cue legible.
 pub fn render_welcome<A: ConsoleAdapter>(
     session: &ConsoleSession<A>,
     width: u16,
@@ -82,14 +108,13 @@ pub fn render_welcome<A: ConsoleAdapter>(
     if !compact {
         lines.push(Line::from(Span::styled(
             ellipsize(
-                "One console, owned by you. Ordinary compose never runs shell implicitly; Ctrl-Z opens the human shell.",
+                "One console, owned by you. Shell (Ctrl-Z) requires a kernel connection; no local shell is spawned here.",
                 w,
             ),
             palette.divider(),
         )));
     }
 
-    // Actions section: Start here / Connect / Resume.
     let action_head = if session.welcome_focus == WelcomeFocus::Action {
         "▸ 1. Action"
     } else {
@@ -145,7 +170,6 @@ pub fn render_welcome<A: ConsoleAdapter>(
         }
     }
 
-    // Identity & kernel pin section.
     let id_head = if session.welcome_focus == WelcomeFocus::Identity {
         "▸ 2. Identity & kernel pin"
     } else {
@@ -210,7 +234,6 @@ pub fn render_welcome<A: ConsoleAdapter>(
         palette.divider(),
     )));
 
-    // Model / provider reference section.
     let model_head = if session.welcome_focus == WelcomeFocus::Model {
         "▸ 3. Model (Credentials stay out of chat)"
     } else {
@@ -237,7 +260,6 @@ pub fn render_welcome<A: ConsoleAdapter>(
         )));
     }
 
-    // Warnings (ambiguous identity, old kernel notice, etc.).
     for warn in &session.welcome.warnings {
         if lines.len() + 2 >= h {
             break;
@@ -248,7 +270,6 @@ pub fn render_welcome<A: ConsoleAdapter>(
         )));
     }
 
-    // Pad or trim so the footer always anchors at the bottom row.
     let footer_rows = if session.notice.is_some() { 2 } else { 1 };
     let body_cap = h.saturating_sub(footer_rows);
     lines.truncate(body_cap);
@@ -296,12 +317,18 @@ pub fn render_console<A: ConsoleAdapter>(
 
     let header = console_header_line(session, w, palette);
 
-    // Build pinned cards (one-shot review card or handoff invite) that must
-    // stay visible above the compose band even in compact 60x16 terminals.
     let mut cards: Vec<Line<'static>> = Vec::new();
     if session.phase == ConsolePhase::WaitingForOneDecision {
         if let Some(proposal) = &session.pending_proposal {
-            cards.extend(render_one_shot_card(proposal, w, h <= 18, palette));
+            cards.extend(render_one_shot_card(
+                proposal,
+                w,
+                h,
+                session.proposal_scroll,
+                session.proposal_armed,
+                session.proposal_truncated_unseen,
+                palette,
+            ));
         }
     } else if session.phase == ConsolePhase::AssistedIdle {
         if let Some(invite) = &session.handoff {
@@ -309,7 +336,6 @@ pub fn render_console<A: ConsoleAdapter>(
         }
     }
 
-    // Bottom band: optional notice, compose input line, and status bar.
     let mut band: Vec<Line<'static>> = Vec::new();
     if let Some(notice) = &session.notice {
         let style = if notice.is_warning {
@@ -385,7 +411,7 @@ fn render_human_shell<A: ConsoleAdapter>(
         palette.status_active(),
     )));
 
-    let footer_rows = 2; // prompt + status bar
+    let footer_rows = 2;
     let body_rows = h.saturating_sub(1 + footer_rows);
     let start = shell.lines.len().saturating_sub(body_rows);
     for row in &shell.lines[start..] {
@@ -470,9 +496,7 @@ fn console_header_line<A: ConsoleAdapter>(
                 AssistCapability::Ready { .. } => "UNASSISTED",
             };
             (
-                format!(
-                    "CONSOLE · UNASSISTED [{badge}] · Ctrl-Z human shell"
-                ),
+                format!("CONSOLE · UNASSISTED [{badge}] · Ctrl-Z human shell"),
                 palette.status_warning(),
             )
         }
@@ -522,7 +546,8 @@ fn console_header_line<A: ConsoleAdapter>(
                 .unwrap_or_else(|| "unassisted".to_string());
             (
                 format!(
-                    "CONSOLE · STOPPED · {} · pending cleared · Ctrl-Z shell",
+                    "CONSOLE · STOPPED (e{}) · {} · Ctrl-Z shell",
+                    session.active_epoch,
                     terminal_safe(&model)
                 ),
                 palette.status_warning(),
@@ -532,39 +557,107 @@ fn console_header_line<A: ConsoleAdapter>(
     Line::from(Span::styled(ellipsize(&text, w), style))
 }
 
-fn render_one_shot_card(
-    proposal: &super::contract::OneShotProposal,
+/// Build the kernel-trusted detail lines for a proposal (`effect` and `undo_hint`).
+/// Contains ZERO model-authored text.
+fn build_proposal_detail_lines(
+    proposal: &OneShotProposal,
     w: usize,
-    compact: bool,
+    palette: Palette,
+) -> Vec<Line<'static>> {
+    let mut lines = wrap_prefixed("  Effect: ", &proposal.effect, w, palette.status());
+    lines.extend(wrap_prefixed("  Undo: ", &proposal.undo_hint, w, palette.divider()));
+    lines
+}
+
+/// Render the dedicated kernel-trusted one-shot review pane.
+///
+/// Renders ONLY kernel-trusted fields (`ask_id`, `epoch`, `op`, `label`,
+/// `template`, `effect`, `undo_hint`). Never renders model-authored text, and
+/// never displays remember/always options.
+fn render_one_shot_card(
+    proposal: &OneShotProposal,
+    w: usize,
+    h: usize,
+    scroll: usize,
+    armed: bool,
+    truncated_unseen: bool,
     palette: &Palette,
 ) -> Vec<Line<'static>> {
+    let compact = h <= 16 || w <= 64;
     let mut lines = Vec::new();
     lines.push(Line::from(Span::styled(
         ellipsize(
             &format!(
-                "⚠ ONE-SHOT PROPOSAL {} · {} -> {}",
-                terminal_safe(&proposal.request_id),
-                terminal_safe(&proposal.action_kind),
-                terminal_safe(&proposal.target)
+                "⚠ ONE-SHOT PROPOSAL {} (e{}) · {} '{}' ({})",
+                terminal_safe(&proposal.ask_id),
+                proposal.epoch,
+                proposal.op.kind_name(),
+                terminal_safe(proposal.op.target_label()),
+                terminal_safe(proposal.op.template_name()),
             ),
             w,
         ),
         palette.warning().add_modifier(Modifier::BOLD),
     )));
-    if !compact {
+
+    let detail_lines = build_proposal_detail_lines(proposal, w, *palette);
+    let max_visible = max_proposal_detail_rows(h);
+    let total = detail_lines.len();
+    let max_scroll = total.saturating_sub(max_visible);
+    let clamped_scroll = scroll.min(max_scroll);
+    let end = (clamped_scroll + max_visible).min(total);
+    lines.extend(detail_lines[clamped_scroll..end].iter().cloned());
+
+    if total > max_visible {
+        let remaining = total.saturating_sub(end);
+        let trunc_msg = if w <= 50 {
+            if remaining > 0 {
+                format!(
+                    "  [truncated {}-{}/{total} · j/k scroll]",
+                    clamped_scroll + 1,
+                    end
+                )
+            } else {
+                format!(
+                    "  [end of action {}-{}/{total}]",
+                    clamped_scroll + 1,
+                    end
+                )
+            }
+        } else if remaining > 0 {
+            format!(
+                "  [truncated: lines {}-{}/{total}, +{remaining} below — j/k scroll full action]",
+                clamped_scroll + 1,
+                end
+            )
+        } else {
+            format!(
+                "  [end of action: lines {}-{}/{total} — j/k scroll]",
+                clamped_scroll + 1,
+                end
+            )
+        };
         lines.push(Line::from(Span::styled(
-            ellipsize(&format!("  {}", terminal_safe(&proposal.summary)), w),
-            palette.status(),
+            ellipsize(&trunc_msg, w),
+            palette.warning(),
         )));
     }
-    let max_action_lines = if compact { 2 } else { 6 };
-    let mut action_lines = wrap_prefixed("  Action: ", &proposal.exact_action, w, palette.status());
-    if action_lines.len() > max_action_lines {
-        action_lines.truncate(max_action_lines);
-    }
-    lines.extend(action_lines);
-    // Strictly one-shot keys: never render always / remember / command family.
-    let keys = if compact {
+
+    let keys = if !armed {
+        if w <= 50 {
+            "  arming… wait ([a] once [d] deny)"
+        } else {
+            "  arming… queued keys/paste ignored; wait then press [a] allow once or [d] deny"
+        }
+    } else if truncated_unseen {
+        if w <= 50 {
+            "  [j/k] scroll  [d] deny  [^Z] shell"
+        } else {
+            "  [j/k] view full action before [a] allow once  [d] deny  [Ctrl-Z] shell  [Ctrl-C] stop"
+        }
+    } else if w <= 50 {
+        "  [a] allow once  [d] deny  [^Z] shell"
+    } else if compact {
         "  [a] allow once  [d] deny  [Ctrl-Z] shell  [Ctrl-C] stop"
     } else {
         "  [a] allow once  [d] deny  [Ctrl-Z] human shell  [Ctrl-C] stop (one-shot only)"
@@ -672,12 +765,14 @@ fn render_transcript_entry(
             palette.warning(),
         ),
         TranscriptEntry::Outcome(outcome) => match outcome {
-            ActionOutcome::AllowedOnce { summary, detail, .. } => {
-                let mut rows = wrap_prefixed("[ALLOWED once] ", summary, w, palette.status_active());
-                if !detail.is_empty() {
-                    rows.extend(wrap_prefixed("  ", detail, w, palette.divider()));
-                }
-                rows
+            ActionOutcome::Result { outcome, detail, .. } => {
+                let style = match outcome {
+                    super::contract::RunOutcome::Done => palette.status_active(),
+                    super::contract::RunOutcome::Failed | super::contract::RunOutcome::Unknown => {
+                        palette.warning()
+                    }
+                };
+                wrap_prefixed(&format!("[{}] ", outcome.badge()), detail, w, style)
             }
             ActionOutcome::Denied { summary, .. } => {
                 wrap_prefixed("[DENIED] ", summary, w, palette.warning())

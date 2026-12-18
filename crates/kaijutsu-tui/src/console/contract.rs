@@ -1,8 +1,9 @@
 //! Minimal data contracts between the TUI console views, local bootstrap, and
 //! authenticated kernel console-assist state.
 //!
-//! Kept independent as pure data types and a single adapter trait until the
-//! kernel/RPC and bootstrap crates settle their concrete types.
+//! Aligned with Lane A Revision 3 (`consoleAssistStatus`, `consoleAssistSubmit`,
+//! `consoleAssistDecide`, `consoleAssistStop`) while staying independent as pure
+//! local types and an adapter trait until live wire/bootstrap adapters are agreed.
 
 use kaijutsu_types::ContextId;
 
@@ -17,7 +18,7 @@ pub enum ConsolePhase {
     AssistedIdle,
     /// An explicit person-submitted console turn is in flight.
     Responding,
-    /// One proposed configuration action awaits an explicit one-shot decision.
+    /// One kernel-typed configuration proposal awaits a one-shot decision.
     WaitingForOneDecision,
     /// The person stopped an active turn; pending continuation is cleared.
     Stopped,
@@ -186,12 +187,16 @@ pub struct WelcomeRequest {
 /// falling back to shell execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GuidanceReason {
-    /// Connected kernel cannot enforce assisted console mode (fail closed).
+    /// `consoleAssistStatus` returned unimplemented on an older kernel (fail closed).
     OldKernel { detected: Option<String> },
+    /// No model configured or selected (`unavailable(no_model)`).
+    MissingModel,
+    /// Authenticated key is `SpecializedMcp` or `Unknown` rather than a `User`-role key (`not_user_key`).
+    NotUserKey { key_role: String },
+    /// Console assistance is not configured on this kernel (`not_configured`).
+    NotConfigured,
     /// Selected backend or provider is not supported for assisted mode.
     UnsupportedBackend { backend: String },
-    /// No model configured or selected.
-    MissingModel,
     /// Identity could not be uniquely resolved.
     AmbiguousIdentity { detail: String },
     /// Person chose unassisted mode explicitly.
@@ -204,8 +209,10 @@ impl GuidanceReason {
     pub fn badge(&self) -> &'static str {
         match self {
             Self::OldKernel { .. } => "OLD KERNEL",
-            Self::UnsupportedBackend { .. } => "UNSUPPORTED BACKEND",
             Self::MissingModel => "NO MODEL",
+            Self::NotUserKey { .. } => "NOT USER KEY",
+            Self::NotConfigured => "NOT CONFIGURED",
+            Self::UnsupportedBackend { .. } => "UNSUPPORTED BACKEND",
             Self::AmbiguousIdentity { .. } => "AMBIGUOUS IDENTITY",
             Self::UnassistedSelected => "UNASSISTED",
             Self::NotConnected => "LOCAL SETUP",
@@ -215,17 +222,23 @@ impl GuidanceReason {
     pub fn guidance_line(&self) -> String {
         match self {
             Self::OldKernel { detected } => {
-                let ver = detected.as_deref().unwrap_or("older protocol");
+                let ver = detected.as_deref().unwrap_or("consoleAssistStatus unimplemented");
                 format!(
                     "Connected kernel ({ver}) cannot enforce assisted mode. Assisted compose stays off; press Ctrl-Z for the explicit human shell."
                 )
             }
-            Self::UnsupportedBackend { backend } => format!(
-                "Backend '{backend}' is not supported for console assistance. Text entered here will not run as shell; press Ctrl-Z for human shell or adjust model setup."
-            ),
             Self::MissingModel => {
                 "No model selected. Ordinary compose will not run shell commands; press Ctrl-Z for the explicit human shell or return to setup to pick a model.".to_string()
             }
+            Self::NotUserKey { key_role } => format!(
+                "This connection uses a '{key_role}' key, not a User-role console key. Assisted submit and decisions stay disabled; reconnect with your User key or press Ctrl-Z for human shell."
+            ),
+            Self::NotConfigured => {
+                "Console assistance is not configured on this kernel. Text entered here will not run as shell; press Ctrl-Z for the explicit human shell.".to_string()
+            }
+            Self::UnsupportedBackend { backend } => format!(
+                "Backend '{backend}' is not supported for console assistance. Text entered here will not run as shell; press Ctrl-Z for human shell or adjust model setup."
+            ),
             Self::AmbiguousIdentity { detail } => format!(
                 "Identity is ambiguous ({detail}). Choose a dedicated local key or explicit public identity before enabling assistance; press Ctrl-Z for local shell if connected."
             ),
@@ -233,7 +246,7 @@ impl GuidanceReason {
                 "Running unassisted by choice. Compose does not execute shell; press Ctrl-Z for the explicit human shell.".to_string()
             }
             Self::NotConnected => {
-                "Not connected to a kernel. Complete local setup first.".to_string()
+                "Not connected to a kernel. Human shell requires a kernel connection; complete local setup first.".to_string()
             }
         }
     }
@@ -241,8 +254,9 @@ impl GuidanceReason {
 
 /// Authenticated kernel-side console assistance capability.
 ///
-/// Only the kernel can supply [`AssistCapability::Ready`]; model text and
-/// client guesses can never promote an unassisted or old-kernel console.
+/// Only the authenticated kernel answer from `consoleAssistStatus` can supply
+/// [`AssistCapability::Ready`]; never infer support from wire version, labels,
+/// context names, or model text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AssistCapability {
     Ready {
@@ -268,43 +282,132 @@ impl AssistCapability {
     }
 }
 
-/// A single proposed configuration action awaiting one-shot person review.
-///
-/// Structurally carries no standing-rule or remember options.
+/// Kernel-typed operation carried inside [`OneShotProposal`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OneShotProposal {
-    pub request_id: String,
-    pub action_kind: String,
-    pub target: String,
-    pub summary: String,
-    pub exact_action: String,
+pub enum ProposalOp {
+    CreateCollaborator {
+        /// Slug label of the ordinary collaborator context to create.
+        label: String,
+        /// Existing non-root character template name.
+        template: String,
+    },
 }
 
-/// The only two verdicts a console one-shot proposal accepts.
+impl ProposalOp {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::CreateCollaborator { .. } => "create_collaborator",
+        }
+    }
+
+    pub fn target_label(&self) -> &str {
+        match self {
+            Self::CreateCollaborator { label, .. } => label,
+        }
+    }
+
+    pub fn template_name(&self) -> &str {
+        match self {
+            Self::CreateCollaborator { template, .. } => template,
+        }
+    }
+}
+
+/// Dedicated typed proposal from the kernel (`awaitingDecision(Proposal)`).
+///
+/// Contains ONLY kernel-trusted fields: never model-authored confirmation text,
+/// and structurally carries no standing-rule or remember options.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OneShotProposal {
+    pub ask_id: String,
+    pub epoch: u64,
+    pub op: ProposalOp,
+    /// Kernel-built summary of the exact effect (for example,
+    /// `"creates context rust-collab performed by coder, senpai: your console, no turn"`).
+    pub effect: String,
+    /// Kernel-built undo hint.
+    pub undo_hint: String,
+}
+
+/// The only two verdicts `consoleAssistDecide(askId, allow | deny)` accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OneShotVerdict {
     AllowOnce,
     Deny,
 }
 
+/// Outcome of an allowed one-shot operation (`result { askId, outcome, detail }`).
+///
+/// An operation already started before Stop is not rolled back and reports
+/// `Done`, `Failed`, or `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    Done,
+    Failed,
+    Unknown,
+}
+
+impl RunOutcome {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Done => "ALLOWED · DONE",
+            Self::Failed => "ALLOWED · FAILED",
+            Self::Unknown => "ALLOWED · UNKNOWN",
+        }
+    }
+}
+
+/// Receipt returned by `consoleAssistStop(consoleCtx)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoppedReceipt {
+    pub epoch: u64,
+    pub abandoned_ask_ids: Vec<String>,
+    pub turn_cancelled: bool,
+}
+
+/// Typed refusal returned by `consoleAssistDecide`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecideError {
+    /// Ask was already decided, abandoned by Stop, or belongs to a stale epoch.
+    Stale { ask_id: String, reason: String },
+    /// Connection key is not a `User`-role console key.
+    NotUserKey { key_role: String },
+    /// Other kernel/transport refusal.
+    Other(String),
+}
+
+impl std::fmt::Display for DecideError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stale { ask_id, reason } => {
+                write!(f, "refused(stale) for {ask_id}: {reason}")
+            }
+            Self::NotUserKey { key_role } => {
+                write!(f, "refused(not_user_key): key role '{key_role}' cannot decide assist proposals")
+            }
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
 /// Visible result of a decided or stopped console action.
 ///
-/// After landing, the console shows this result and rests in idle without
-/// triggering automatic follow-up inference.
+/// Remains visible in idle until the next explicit human submit; nothing
+/// auto-continues.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionOutcome {
-    AllowedOnce {
-        request_id: String,
-        summary: String,
+    Result {
+        ask_id: String,
+        outcome: RunOutcome,
         detail: String,
     },
     Denied {
-        request_id: String,
+        ask_id: String,
         summary: String,
     },
     Stopped {
+        receipt: StoppedReceipt,
         summary: String,
-        invalidated_pending: bool,
     },
 }
 
@@ -318,7 +421,7 @@ pub struct HandoffInvite {
     pub summary: String,
 }
 
-/// Authenticated kernel snapshot of the connected console.
+/// Authenticated kernel snapshot of the connected console (`consoleAssistStatus`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedConsoleState {
     pub console_label: String,
@@ -326,6 +429,7 @@ pub struct AuthenticatedConsoleState {
     pub kernel_pin: KernelPinStatus,
     pub capability: AssistCapability,
     pub phase: ConsolePhase,
+    pub epoch: u64,
     pub pending_proposal: Option<OneShotProposal>,
     pub last_outcome: Option<ActionOutcome>,
     pub handoff: Option<HandoffInvite>,
@@ -369,18 +473,19 @@ pub struct RegularContextView {
 /// Kernel-originated events folded into [`crate::console::ConsoleSession`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConsoleEvent {
-    /// Authoritative console state refresh from the authenticated kernel.
+    /// Authoritative console state refresh from `consoleAssistStatus`.
     KernelState(AuthenticatedConsoleState),
-    /// Display-only assistant text. Never changes phase, approves an action,
-    /// executes shell, or switches contexts.
+    /// Display-only assistant conversation text. Shown separately from the
+    /// review pane; never changes phase, approves an action, executes shell,
+    /// or switches contexts.
     AssistantText(String),
-    /// Kernel opened a one-shot proposal for review.
+    /// Kernel opened a typed one-shot proposal for review.
     ProposalRaised(OneShotProposal),
-    /// Kernel settled a proposal and returned the console to idle.
+    /// Kernel settled a proposal and returned the console to idle (`result`).
     ActionSettled(ActionOutcome),
     /// Kernel finished a text-only assisted turn and returned to idle.
     TurnCompleted,
-    /// Kernel confirmed stop and cleared any pending continuation.
+    /// Kernel confirmed stop (`StoppedReceipt`) and cleared pending continuation.
     TurnStopped(ActionOutcome),
     /// Kernel surfaced a newly created collaborator context for explicit handoff.
     HandoffOffered(HandoffInvite),
@@ -393,21 +498,25 @@ pub trait ConsoleAdapter {
 
     fn apply_welcome(&mut self, request: WelcomeRequest) -> WelcomeResult;
 
-    /// Submit ordinary compose text as an explicit person-initiated assisted
-    /// turn. Never executes shell commands.
+    /// Distinct assisted submit (`consoleAssistSubmit(consoleCtx, text)`).
+    /// Never falls back to `submitInput` / shell execution.
     fn submit_assisted(&mut self, text: &str) -> Result<Vec<ConsoleEvent>, GuidanceReason>;
 
-    /// Answer a pending one-shot proposal. Only AllowOnce or Deny exists.
+    /// Dedicated one-shot decision (`consoleAssistDecide(askId, allow | deny)`).
+    /// Validates `epoch` and pending status; stale or abandoned asks return
+    /// [`DecideError::Stale`].
     fn decide_one_shot(
         &mut self,
-        request_id: &str,
+        ask_id: &str,
+        epoch: u64,
         verdict: OneShotVerdict,
-    ) -> Result<Vec<ConsoleEvent>, String>;
+    ) -> Result<Vec<ConsoleEvent>, DecideError>;
 
-    /// Stop an active assisted turn or invalidate a held continuation.
+    /// Explicit stop (`consoleAssistStop(consoleCtx)`).
     fn stop_assisted(&mut self) -> Result<Vec<ConsoleEvent>, String>;
 
-    /// Open the explicit `Ctrl+Z` human shell (works with no model and during a hold).
+    /// Open the explicit `Ctrl+Z` human shell (requires an active kernel
+    /// connection; works with no model and during a hold).
     fn open_human_shell(&mut self) -> Result<ShellSessionState, String>;
 
     /// Execute one explicit human shell command inside the `Ctrl+Z` surface.

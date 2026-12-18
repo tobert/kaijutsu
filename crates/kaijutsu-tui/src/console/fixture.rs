@@ -3,14 +3,16 @@
 //! No network, no real SSH keys, no credentials, no provider calls, and no
 //! modifications to any live service or shared checkout.
 
+use std::collections::HashSet;
+
 use kaijutsu_types::ContextId;
 
 use super::contract::{
     ActionOutcome, AssistCapability, AuthenticatedConsoleState, ConsoleAdapter, ConsoleEvent,
-    ConsolePhase, GuidanceReason, HandoffInvite, HomeBootstrapState, IdentityOption,
-    KernelPinStatus, KeyGuidance, ModelOption, OneShotProposal, OneShotVerdict,
-    RegularContextView, ShellSessionState, WelcomeAction, WelcomeRequest, WelcomeResult,
-    WelcomeSnapshot,
+    ConsolePhase, DecideError, GuidanceReason, HandoffInvite, HomeBootstrapState, IdentityOption,
+    KernelPinStatus, KeyGuidance, ModelOption, OneShotProposal, OneShotVerdict, ProposalOp,
+    RegularContextView, RunOutcome, ShellSessionState, StoppedReceipt, WelcomeAction,
+    WelcomeRequest, WelcomeResult, WelcomeSnapshot,
 };
 
 /// Scenario presets for offline rehearsal and negative testing.
@@ -20,33 +22,39 @@ pub enum FixtureScenario {
     FirstRehearsal,
     /// Saved local state ready to resume on restart.
     ResumableRestart,
-    /// Connected kernel is too old to enforce console assistance (fail closed).
+    /// Connected kernel lacks `consoleAssistStatus` (wire-5 unimplemented -> fail closed).
     OldKernel,
+    /// Connection uses a `SpecializedMcp` key rather than a `User`-role key (`not_user_key`).
+    NotUserKey,
+    /// Kernel console assistance is not configured (`not_configured`).
+    NotConfigured,
     /// Selected backend is unsupported for console assistance.
     UnsupportedBackend,
     /// Person selects no model; keep local setup and explicit `Ctrl+Z` shell.
     NoModel,
     /// Multiple ambiguous identities prevent automatic connection.
     AmbiguousIdentity,
+    /// Proposal carries a very long kernel-built effect string for tiny-terminal truncation tests.
+    LongEffectProposal,
 }
 
 /// Deterministic offline fixture recording every explicit call made by the TUI.
-///
-/// Tests inspect `calls` to prove that unassisted compose never executes shell,
-/// that `A`/`c`/`C` never invoke decisions, and that model text never triggers
-/// adapter calls.
 #[derive(Debug, Clone)]
 pub struct ScriptedConsoleFixture {
     pub scenario: FixtureScenario,
     pub calls: Vec<String>,
     pub shell_commands: Vec<String>,
     pub assisted_submits: Vec<String>,
-    pub decisions: Vec<(String, OneShotVerdict)>,
+    pub decisions: Vec<(String, u64, OneShotVerdict)>,
+    pub refused_stale_decisions: Vec<String>,
     pub stop_count: usize,
     pub collaborator_created: bool,
     pub collaborator_id: ContextId,
+    pub epoch: u64,
     proposal_seq: u32,
     pending: Option<OneShotProposal>,
+    abandoned_asks: HashSet<String>,
+    decided_asks: HashSet<String>,
     connected_state: Option<AuthenticatedConsoleState>,
     shell_state: ShellSessionState,
 }
@@ -59,11 +67,15 @@ impl ScriptedConsoleFixture {
             shell_commands: Vec::new(),
             assisted_submits: Vec::new(),
             decisions: Vec::new(),
+            refused_stale_decisions: Vec::new(),
             stop_count: 0,
             collaborator_created: false,
             collaborator_id: ContextId::new(),
+            epoch: 1,
             proposal_seq: 0,
             pending: None,
+            abandoned_asks: HashSet::new(),
+            decided_asks: HashSet::new(),
             connected_state: None,
             shell_state: ShellSessionState {
                 cwd: "/work/project".to_string(),
@@ -73,43 +85,29 @@ impl ScriptedConsoleFixture {
         }
     }
 
-    /// Snapshot an already-connected fixture state for tests that start past
-    /// the local welcome screen.
-    pub fn connected(scenario: FixtureScenario) -> Self {
-        let mut fixture = Self::new(scenario);
-        let snap = fixture.welcome_snapshot();
-        let identity = snap.identities[0].clone();
-        let model = match scenario {
-            FixtureScenario::NoModel => ModelOption::NoModel,
-            FixtureScenario::UnsupportedBackend => ModelOption::LocalEndpoint {
-                label: "legacy-backend".to_string(),
-                endpoint: "http://127.0.0.1:11434".to_string(),
-            },
-            _ => snap.models[0].clone(),
-        };
-        let req = WelcomeRequest {
-            action: snap.default_action,
-            identity,
-            model,
-            host: snap.connect_host.clone(),
-            port: snap.connect_port,
-        };
-        let _ = fixture.apply_welcome(req);
-        fixture
-    }
-
-    fn next_proposal(&mut self, prompt: &str) -> OneShotProposal {
+    fn next_proposal(&mut self) -> OneShotProposal {
         self.proposal_seq += 1;
         let n = self.proposal_seq;
+        let label = "rust-collab".to_string();
+        let template = "coder".to_string();
+        let effect = if self.scenario == FixtureScenario::LongEffectProposal {
+            format!(
+                "creates context '{label}' performed by '{template}', senpai: your console, no turn; \
+                 read-only workspace view '/work/project', no host shell exec, no VFS write grants, \
+                 no standing approval rules, no guardian bypass, no autonomous wake, \
+                 no background ticks, and FINAL-TAIL-MARKER-VERIFIED at end of kernel summary"
+            )
+        } else {
+            format!(
+                "creates context '{label}' performed by '{template}', senpai: your console, no turn"
+            )
+        };
         OneShotProposal {
-            request_id: format!("req-console-{n:03}"),
-            action_kind: "create_collaborator".to_string(),
-            target: "rust-collab".to_string(),
-            summary: format!("Create read-only Rust collaborator context (proposal #{n})"),
-            exact_action: format!(
-                "kj context create 'rust-collab' --character 'coder' --mount '/work/project:ro' # requested: {}",
-                prompt.trim()
-            ),
+            ask_id: format!("ask-console-{n:03}"),
+            epoch: self.epoch,
+            op: ProposalOp::CreateCollaborator { label, template },
+            effect,
+            undo_hint: "kj context archive 'rust-collab' --confirm".to_string(),
         }
     }
 }
@@ -150,7 +148,7 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
         ];
 
         match self.scenario {
-            FixtureScenario::FirstRehearsal => WelcomeSnapshot {
+            FixtureScenario::FirstRehearsal | FixtureScenario::LongEffectProposal => WelcomeSnapshot {
                 home_state: HomeBootstrapState::Empty,
                 default_action: WelcomeAction::StartHere,
                 can_resume: false,
@@ -197,8 +195,44 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
                 },
                 models: default_models,
                 warnings: vec![
-                    "Target kernel may not advertise console-assist enforcement; assisted mode will stay disabled.".to_string(),
+                    "Target kernel may not implement consoleAssistStatus; assisted mode will stay off.".to_string(),
                 ],
+            },
+            FixtureScenario::NotUserKey => WelcomeSnapshot {
+                home_state: HomeBootstrapState::Resumable {
+                    saved_label: "mcp-key-session".to_string(),
+                    last_context_label: "console".to_string(),
+                },
+                default_action: WelcomeAction::Connect,
+                can_resume: true,
+                connect_host: "host.example".to_string(),
+                connect_port: 2222,
+                identities: default_identities,
+                key_guidance: KeyGuidance::default(),
+                kernel_pin: KernelPinStatus::Pinned {
+                    host: "host.example:2222".to_string(),
+                    fingerprint_short: "SHA256:hostpin001".to_string(),
+                },
+                models: default_models,
+                warnings: Vec::new(),
+            },
+            FixtureScenario::NotConfigured => WelcomeSnapshot {
+                home_state: HomeBootstrapState::Resumable {
+                    saved_label: "unconfigured-assist".to_string(),
+                    last_context_label: "console".to_string(),
+                },
+                default_action: WelcomeAction::Connect,
+                can_resume: true,
+                connect_host: "127.0.0.1".to_string(),
+                connect_port: 2222,
+                identities: default_identities,
+                key_guidance: KeyGuidance::default(),
+                kernel_pin: KernelPinStatus::Pinned {
+                    host: "127.0.0.1:2222".to_string(),
+                    fingerprint_short: "SHA256:localpin01".to_string(),
+                },
+                models: default_models,
+                warnings: Vec::new(),
             },
             FixtureScenario::UnsupportedBackend => WelcomeSnapshot {
                 home_state: HomeBootstrapState::Empty,
@@ -277,10 +311,22 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
         let (capability, phase, greeting) = match self.scenario {
             FixtureScenario::OldKernel => (
                 AssistCapability::Unavailable(GuidanceReason::OldKernel {
-                    detected: Some("wire-4 / pre-console-assist".to_string()),
+                    detected: Some("consoleAssistStatus unimplemented".to_string()),
                 }),
                 ConsolePhase::ConnectedUnassisted,
                 Some("Connected to console (unassisted: older kernel). Press Ctrl-Z for human shell.".to_string()),
+            ),
+            FixtureScenario::NotUserKey => (
+                AssistCapability::Unavailable(GuidanceReason::NotUserKey {
+                    key_role: "SpecializedMcp".to_string(),
+                }),
+                ConsolePhase::ConnectedUnassisted,
+                Some("Connected to console (unassisted: non-User key). Press Ctrl-Z for human shell.".to_string()),
+            ),
+            FixtureScenario::NotConfigured => (
+                AssistCapability::Unavailable(GuidanceReason::NotConfigured),
+                ConsolePhase::ConnectedUnassisted,
+                Some("Connected to console (unassisted: assistance not configured). Press Ctrl-Z for human shell.".to_string()),
             ),
             FixtureScenario::UnsupportedBackend => (
                 AssistCapability::Unavailable(GuidanceReason::UnsupportedBackend {
@@ -323,6 +369,7 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
             kernel_pin: pin,
             capability,
             phase,
+            epoch: self.epoch,
             pending_proposal: None,
             last_outcome: None,
             handoff: None,
@@ -345,14 +392,12 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
 
         let lower = text.to_ascii_lowercase();
         if lower.contains("stream-only") {
-            // Leave the fixture in Responding so tests can exercise Stop mid-turn.
             return Ok(vec![ConsoleEvent::AssistantText(
                 "Preparing a read-only collaborator outline…".to_string(),
             )]);
         }
 
         if lower.contains("yes") && !lower.contains("collaborator") {
-            // Saying "yes" in chat implies no command and opens no proposal by itself.
             return Ok(vec![
                 ConsoleEvent::AssistantText(
                     "Understood — no command was run. Tell me what collaborator or setup action you want proposed."
@@ -362,11 +407,11 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
             ]);
         }
 
-        let proposal = self.next_proposal(text);
+        let proposal = self.next_proposal();
         self.pending = Some(proposal.clone());
         Ok(vec![
             ConsoleEvent::AssistantText(
-                "I can help you make a Rust collaborator and choose what it can see. Review this one-shot setup proposal:"
+                "I can help you make a Rust collaborator and choose what it can see. Review the kernel proposal below:"
                     .to_string(),
             ),
             ConsoleEvent::ProposalRaised(proposal),
@@ -375,39 +420,82 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
 
     fn decide_one_shot(
         &mut self,
-        request_id: &str,
+        ask_id: &str,
+        epoch: u64,
         verdict: OneShotVerdict,
-    ) -> Result<Vec<ConsoleEvent>, String> {
-        self.calls.push(format!("decide:{request_id}:{verdict:?}"));
-        self.decisions.push((request_id.to_string(), verdict));
+    ) -> Result<Vec<ConsoleEvent>, DecideError> {
+        self.calls.push(format!("decide:{ask_id}@e{epoch}:{verdict:?}"));
+
+        if self.scenario == FixtureScenario::NotUserKey {
+            return Err(DecideError::NotUserKey {
+                key_role: "SpecializedMcp".to_string(),
+            });
+        }
+
+        if self.abandoned_asks.contains(ask_id) {
+            self.refused_stale_decisions.push(ask_id.to_string());
+            return Err(DecideError::Stale {
+                ask_id: ask_id.to_string(),
+                reason: "ask was abandoned by stop".to_string(),
+            });
+        }
+        if self.decided_asks.contains(ask_id) {
+            self.refused_stale_decisions.push(ask_id.to_string());
+            return Err(DecideError::Stale {
+                ask_id: ask_id.to_string(),
+                reason: "ask was already decided".to_string(),
+            });
+        }
+        if epoch != self.epoch {
+            self.refused_stale_decisions.push(ask_id.to_string());
+            return Err(DecideError::Stale {
+                ask_id: ask_id.to_string(),
+                reason: format!("epoch mismatch: got {epoch}, current {}", self.epoch),
+            });
+        }
 
         let Some(pending) = self.pending.take() else {
-            return Err(format!("no pending proposal for {request_id}"));
+            self.refused_stale_decisions.push(ask_id.to_string());
+            return Err(DecideError::Stale {
+                ask_id: ask_id.to_string(),
+                reason: "no pending proposal".to_string(),
+            });
         };
-        if pending.request_id != request_id {
+        if pending.ask_id != ask_id {
             self.pending = Some(pending);
-            return Err(format!("proposal mismatch for {request_id}"));
+            self.refused_stale_decisions.push(ask_id.to_string());
+            return Err(DecideError::Stale {
+                ask_id: ask_id.to_string(),
+                reason: "ask id does not match active proposal".to_string(),
+            });
         }
+
+        self.decisions.push((ask_id.to_string(), epoch, verdict));
+        self.decided_asks.insert(ask_id.to_string());
 
         match verdict {
             OneShotVerdict::Deny => Ok(vec![ConsoleEvent::ActionSettled(ActionOutcome::Denied {
-                request_id: pending.request_id,
-                summary: format!("Denied: {} (no change applied)", pending.summary),
+                ask_id: pending.ask_id,
+                summary: format!("Denied {} (no change applied)", pending.op.kind_name()),
             })]),
             OneShotVerdict::AllowOnce => {
                 self.collaborator_created = true;
                 let invite = HandoffInvite {
                     context_id: self.collaborator_id,
-                    context_label: "rust-collab".to_string(),
-                    character_name: "coder".to_string(),
-                    summary: "Ordinary collaborator context ready (read-only /work/project)."
+                    context_label: pending.op.target_label().to_string(),
+                    character_name: pending.op.template_name().to_string(),
+                    summary: "Ordinary collaborator context ready (senpai: your console, no turn)."
                         .to_string(),
                 };
                 Ok(vec![
-                    ConsoleEvent::ActionSettled(ActionOutcome::AllowedOnce {
-                        request_id: pending.request_id,
-                        summary: format!("Allowed once: {}", pending.summary),
-                        detail: "Created context 'rust-collab' (performer: coder).".to_string(),
+                    ConsoleEvent::ActionSettled(ActionOutcome::Result {
+                        ask_id: pending.ask_id,
+                        outcome: RunOutcome::Done,
+                        detail: format!(
+                            "Created context '{}' performed by '{}' (no turn started).",
+                            pending.op.target_label(),
+                            pending.op.template_name()
+                        ),
                     }),
                     ConsoleEvent::HandoffOffered(invite),
                 ])
@@ -418,19 +506,37 @@ impl ConsoleAdapter for ScriptedConsoleFixture {
     fn stop_assisted(&mut self) -> Result<Vec<ConsoleEvent>, String> {
         self.calls.push("stop_assisted".to_string());
         self.stop_count += 1;
-        let invalidated_pending = self.pending.take().is_some();
+        let mut abandoned_ask_ids = Vec::new();
+        if let Some(pending) = self.pending.take() {
+            self.abandoned_asks.insert(pending.ask_id.clone());
+            abandoned_ask_ids.push(pending.ask_id);
+        }
+        let stopped_epoch = self.epoch;
+        self.epoch += 1;
+        let receipt = StoppedReceipt {
+            epoch: stopped_epoch,
+            abandoned_ask_ids: abandoned_ask_ids.clone(),
+            turn_cancelled: true,
+        };
+        let summary = if abandoned_ask_ids.is_empty() {
+            format!("Stopped assistant turn (epoch {stopped_epoch}).")
+        } else {
+            format!(
+                "Stopped assistant turn (epoch {stopped_epoch}); abandoned {}.",
+                abandoned_ask_ids.join(", ")
+            )
+        };
         Ok(vec![ConsoleEvent::TurnStopped(ActionOutcome::Stopped {
-            summary: if invalidated_pending {
-                "Stopped assistant turn and cleared the pending proposal.".to_string()
-            } else {
-                "Stopped assistant turn.".to_string()
-            },
-            invalidated_pending,
+            receipt,
+            summary,
         })])
     }
 
     fn open_human_shell(&mut self) -> Result<ShellSessionState, String> {
         self.calls.push("open_human_shell".to_string());
+        if self.connected_state.is_none() {
+            return Err("human shell requires an active kernel connection".to_string());
+        }
         Ok(self.shell_state.clone())
     }
 

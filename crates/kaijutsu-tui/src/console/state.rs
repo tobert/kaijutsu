@@ -1,16 +1,25 @@
 //! Pure state machine and key router for the person-owned console surface.
 //!
-//! No I/O, no terminal control sequences, no clock. Every external effect
-//! routes through [`ConsoleAdapter`].
+//! No I/O, no terminal control sequences, no wallclock. Every external effect
+//! routes through [`ConsoleAdapter`], and arming/viewport checks take caller-
+//! supplied monotonic milliseconds and dimensions so every transition is
+//! deterministic in offline tests.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::terminal_safe::terminal_safe;
+
 use super::contract::{
     ActionOutcome, AssistCapability, AuthenticatedConsoleState, ConsoleAdapter, ConsoleEvent,
-    ConsolePhase, GuidanceReason, HandoffInvite, IdentityOption, KernelPinStatus, ModelOption,
-    OneShotProposal, OneShotVerdict, RegularContextView, ShellSessionState, WelcomeAction,
-    WelcomeRequest, WelcomeResult, WelcomeSnapshot,
+    ConsolePhase, DecideError, GuidanceReason, HandoffInvite, IdentityOption, KernelPinStatus,
+    ModelOption, OneShotProposal, OneShotVerdict, RegularContextView, ShellSessionState,
+    WelcomeAction, WelcomeRequest, WelcomeResult, WelcomeSnapshot,
 };
+
+/// Minimum quiet hold (ms) after a one-shot proposal is first drawn before
+/// `[a]` or `[d]` can act, preventing queued keystrokes typed right before a
+/// phase transition from approving blindly.
+pub const PROPOSAL_ARM_HOLD_MS: u64 = 150;
 
 /// Which section has keyboard focus on the local welcome screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +87,7 @@ pub struct ConsoleSession<A: ConsoleAdapter> {
     pub person_name: String,
     pub kernel_pin: KernelPinStatus,
     pub capability: AssistCapability,
+    pub active_epoch: u64,
     pub pending_proposal: Option<OneShotProposal>,
     pub last_outcome: Option<ActionOutcome>,
     pub handoff: Option<HandoffInvite>,
@@ -89,6 +99,17 @@ pub struct ConsoleSession<A: ConsoleAdapter> {
     pub shell_input: String,
     pub notice: Option<ConsoleNotice>,
     pub quit: bool,
+    /// Phase-transition arming state for the active one-shot proposal.
+    pub(crate) proposal_drawn_at_ms: Option<u64>,
+    pub(crate) proposal_last_key_ms: Option<u64>,
+    pub(crate) proposal_armed: bool,
+    /// Scroll offset and truncation tracking for long kernel-built proposals in
+    /// compact/tiny terminals.
+    pub proposal_scroll: usize,
+    pub(crate) proposal_saw_end: bool,
+    pub(crate) proposal_truncated_unseen: bool,
+    pub(crate) proposal_total_detail_lines: usize,
+    pub(crate) proposal_visible_detail_lines: usize,
 }
 
 impl<A: ConsoleAdapter> ConsoleSession<A> {
@@ -111,6 +132,7 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
             console_label: "console".to_string(),
             person_name: "person".to_string(),
             capability: AssistCapability::Unavailable(GuidanceReason::NotConnected),
+            active_epoch: 0,
             pending_proposal: None,
             last_outcome: None,
             handoff: None,
@@ -119,6 +141,14 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
             shell_input: String::new(),
             notice: None,
             quit: false,
+            proposal_drawn_at_ms: None,
+            proposal_last_key_ms: None,
+            proposal_armed: false,
+            proposal_scroll: 0,
+            proposal_saw_end: false,
+            proposal_truncated_unseen: false,
+            proposal_total_detail_lines: 0,
+            proposal_visible_detail_lines: 0,
         }
     }
 
@@ -140,11 +170,122 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
         self.welcome.models.get(self.selected_model)
     }
 
+    pub fn proposal_is_armed(&self) -> bool {
+        self.proposal_armed
+    }
+
+    pub fn proposal_has_unseen_truncation(&self) -> bool {
+        self.proposal_truncated_unseen
+    }
+
+    /// Record that a frame containing the current state was drawn at `now_ms`
+    /// with viewport `(width, height)`.
+    ///
+    /// Updates both phase-transition arming (quiet hold after first draw and
+    /// after any queued keystroke) and tiny-terminal truncation visibility.
+    pub fn on_frame_drawn(&mut self, now_ms: u64, width: u16, height: u16) {
+        if self.surface != ActiveSurface::Console
+            || self.phase != ConsolePhase::WaitingForOneDecision
+        {
+            return;
+        }
+        let Some(proposal) = self.pending_proposal.as_ref() else {
+            return;
+        };
+
+        let (total, visible) = super::render::proposal_detail_layout(proposal, width, height);
+        self.proposal_total_detail_lines = total;
+        self.proposal_visible_detail_lines = visible;
+        let max_scroll = total.saturating_sub(visible);
+        self.proposal_scroll = self.proposal_scroll.min(max_scroll);
+
+        if self.proposal_scroll + visible >= total {
+            self.proposal_saw_end = true;
+            self.proposal_truncated_unseen = false;
+        } else {
+            self.proposal_truncated_unseen = !self.proposal_saw_end;
+        }
+
+        let first_drawn = *self.proposal_drawn_at_ms.get_or_insert(now_ms);
+        let quiet_anchor = first_drawn.max(self.proposal_last_key_ms.unwrap_or(0));
+        if !self.proposal_armed && now_ms.saturating_sub(quiet_anchor) >= PROPOSAL_ARM_HOLD_MS {
+            self.proposal_armed = true;
+        }
+    }
+
+    /// Handle bracketed paste input.
+    ///
+    /// Paste NEVER approves or denies a one-shot proposal (even after arming),
+    /// NEVER confirms local welcome actions, and NEVER implicitly submits
+    /// compose or shell commands on embedded newlines.
+    pub fn handle_paste(&mut self, text: &str) {
+        match self.surface {
+            ActiveSurface::Welcome => {
+                self.note("Paste is ignored on local welcome.", false);
+            }
+            ActiveSurface::Console => {
+                if self.phase == ConsolePhase::WaitingForOneDecision {
+                    self.note(
+                        "Pasted text cannot approve or deny a console proposal; press [a] or [d] directly.",
+                        true,
+                    );
+                    return;
+                }
+                let cleaned = terminal_safe(&text.replace(['\r', '\n'], " "));
+                if !cleaned.is_empty() {
+                    self.draft.push_str(&cleaned);
+                    self.notice = None;
+                }
+            }
+            ActiveSurface::HumanShell(_) => {
+                let cleaned = terminal_safe(&text.replace(['\r', '\n'], " "));
+                if !cleaned.is_empty() {
+                    self.shell_input.push_str(&cleaned);
+                }
+            }
+            ActiveSurface::RegularContext(_) => {}
+        }
+    }
+
+    /// Directly submit a decision for `(ask_id, epoch)` (for exercising stale
+    /// ask IDs and superseded epochs through the session).
+    pub fn decide_by_id(
+        &mut self,
+        ask_id: &str,
+        epoch: u64,
+        verdict: OneShotVerdict,
+    ) -> Result<(), DecideError> {
+        match self.adapter.decide_one_shot(ask_id, epoch, verdict) {
+            Ok(events) => {
+                self.notice = None;
+                for ev in events {
+                    self.apply_event(ev);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                self.note(err.to_string(), true);
+                Err(err)
+            }
+        }
+    }
+
     fn note(&mut self, text: impl Into<String>, is_warning: bool) {
         self.notice = Some(ConsoleNotice {
             text: text.into(),
             is_warning,
         });
+    }
+
+    fn reset_proposal_view_state(&mut self) {
+        self.proposal_drawn_at_ms = None;
+        self.proposal_last_key_ms = None;
+        self.proposal_armed = false;
+        self.proposal_scroll = 0;
+        self.proposal_saw_end = false;
+        self.proposal_truncated_unseen = false;
+        self.proposal_total_detail_lines = 0;
+        self.proposal_visible_detail_lines = 0;
     }
 
     /// Apply an authoritative kernel-originated snapshot.
@@ -157,15 +298,16 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
         self.person_name = state.person_name;
         self.kernel_pin = state.kernel_pin;
         self.capability = state.capability;
+        self.active_epoch = state.epoch;
         self.last_outcome = state.last_outcome;
         self.handoff = state.handoff;
         self.surface = ActiveSurface::Console;
 
-        match &self.capability {
+        match self.capability.clone() {
             AssistCapability::Unavailable(reason) => {
                 self.phase = ConsolePhase::ConnectedUnassisted;
                 self.pending_proposal = None;
-                let reason = reason.clone();
+                self.reset_proposal_view_state();
                 if let Some(greeting) = state.greeting {
                     self.transcript.push(TranscriptEntry::System(greeting));
                 }
@@ -173,6 +315,7 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
             }
             AssistCapability::Ready { .. } => {
                 self.pending_proposal = state.pending_proposal;
+                self.reset_proposal_view_state();
                 self.phase = if self.pending_proposal.is_some() {
                     ConsolePhase::WaitingForOneDecision
                 } else {
@@ -191,7 +334,8 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
     /// Fold one kernel-originated event into the console state.
     ///
     /// [`ConsoleEvent::AssistantText`] is strictly display-only: it never
-    /// changes phase, approves an action, executes shell, or switches context.
+    /// appears in the review pane, never changes phase, never approves an
+    /// action, never executes shell, and never switches context.
     pub fn apply_event(&mut self, event: ConsoleEvent) {
         match event {
             ConsoleEvent::KernelState(auth) => self.apply_authenticated_state(auth),
@@ -199,18 +343,20 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
                 self.transcript.push(TranscriptEntry::Assistant(text));
             }
             ConsoleEvent::ProposalRaised(proposal) => {
-                // Only an authenticated assisted console can enter one-shot review.
                 if matches!(self.capability, AssistCapability::Ready { .. }) {
+                    self.active_epoch = proposal.epoch;
                     self.pending_proposal = Some(proposal);
+                    self.reset_proposal_view_state();
                     self.phase = ConsolePhase::WaitingForOneDecision;
                     self.note(
-                        "One-shot proposal ready: [a] allow once, [d] deny, [Ctrl-Z] shell, [Ctrl-C] stop",
+                        "One-shot proposal ready: review kernel effect, then [a] allow once or [d] deny",
                         false,
                     );
                 }
             }
             ConsoleEvent::ActionSettled(outcome) => {
                 self.pending_proposal = None;
+                self.reset_proposal_view_state();
                 self.last_outcome = Some(outcome.clone());
                 self.transcript.push(TranscriptEntry::Outcome(outcome));
                 self.phase = match self.capability {
@@ -227,7 +373,11 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
                 }
             }
             ConsoleEvent::TurnStopped(outcome) => {
+                if let ActionOutcome::Stopped { ref receipt, .. } = outcome {
+                    self.active_epoch = receipt.epoch.saturating_add(1);
+                }
                 self.pending_proposal = None;
+                self.reset_proposal_view_state();
                 self.last_outcome = Some(outcome.clone());
                 self.transcript.push(TranscriptEntry::Outcome(outcome));
                 self.phase = ConsolePhase::Stopped;
@@ -245,14 +395,17 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
         }
     }
 
-    /// Route one key event according to the active surface and console phase.
     pub fn handle_key(&mut self, key: KeyEvent) {
+        self.handle_key_at(key, 0);
+    }
+
+    pub fn handle_key_at(&mut self, key: KeyEvent, now_ms: u64) {
         if key.kind == KeyEventKind::Release {
             return;
         }
         match self.surface {
             ActiveSurface::Welcome => self.handle_welcome_key(key),
-            ActiveSurface::Console => self.handle_console_key(key),
+            ActiveSurface::Console => self.handle_console_key(key, now_ms),
             ActiveSurface::HumanShell(_) => self.handle_shell_key(key),
             ActiveSurface::RegularContext(_) => self.handle_regular_context_key(key),
         }
@@ -262,6 +415,15 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
             self.quit = true;
+            return;
+        }
+        // Before connection: keep setup usable, explain shell requires
+        // connection, and NEVER spawn or open a local shell.
+        if ctrl && key.code == KeyCode::Char('z') {
+            self.note(
+                "Human shell requires a kernel connection — complete setup or connect first (no local shell is spawned).",
+                true,
+            );
             return;
         }
         match key.code {
@@ -361,32 +523,25 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
         }
     }
 
-    fn handle_console_key(&mut self, key: KeyEvent) {
+    fn handle_console_key(&mut self, key: KeyEvent, now_ms: u64) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
 
-        // `Ctrl+Z` opens the explicit human shell from any connected console
-        // state, including unassisted/no-model and during a one-shot hold,
-        // without touching the compose draft.
         if ctrl && key.code == KeyCode::Char('z') {
             self.open_human_shell();
             return;
         }
 
-        // `Ctrl+C` stops an active turn or invalidates a pending proposal.
         if ctrl && key.code == KeyCode::Char('c') {
             self.handle_stop();
             return;
         }
 
-        // One-shot decision review holds compose keys so decision keys and
-        // draft typing cannot collide, and structurally rejects remember keys.
         if self.phase == ConsolePhase::WaitingForOneDecision {
-            self.handle_one_shot_key(key, ctrl, alt);
+            self.handle_one_shot_key(key, ctrl, alt, now_ms);
             return;
         }
 
-        // Explicit handoff shortcut only acts when idle with an empty draft.
         if !ctrl && !alt && self.draft.is_empty() && self.phase == ConsolePhase::AssistedIdle {
             if let Some(invite) = self.handoff.clone() {
                 match key.code {
@@ -438,7 +593,7 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
         }
     }
 
-    fn handle_one_shot_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool) {
+    fn handle_one_shot_key(&mut self, key: KeyEvent, ctrl: bool, alt: bool, now_ms: u64) {
         if ctrl || alt {
             return;
         }
@@ -450,34 +605,52 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
             return;
         };
 
+        // Allow scrolling a long kernel-built action in tiny terminals even while arming.
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                let max_scroll = self
+                    .proposal_total_detail_lines
+                    .saturating_sub(self.proposal_visible_detail_lines);
+                self.proposal_scroll = (self.proposal_scroll + 1).min(max_scroll);
+                if self.proposal_scroll + self.proposal_visible_detail_lines
+                    >= self.proposal_total_detail_lines
+                {
+                    self.proposal_saw_end = true;
+                    self.proposal_truncated_unseen = false;
+                }
+                return;
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.proposal_scroll = self.proposal_scroll.saturating_sub(1);
+                return;
+            }
+            _ => {}
+        }
+
+        // Phase-transition arming guard: keystrokes queued before the proposal
+        // was drawn and held quiet never approve or deny, and defer arming.
+        if !self.proposal_armed {
+            self.proposal_last_key_ms = Some(now_ms);
+            self.note(
+                "Review arming… queued keystroke ignored; wait a moment then press [a] allow once or [d] deny.",
+                true,
+            );
+            return;
+        }
+
         match key.code {
             KeyCode::Char('a') => {
-                match self
-                    .adapter
-                    .decide_one_shot(&proposal.request_id, OneShotVerdict::AllowOnce)
-                {
-                    Ok(events) => {
-                        self.notice = None;
-                        for ev in events {
-                            self.apply_event(ev);
-                        }
-                    }
-                    Err(err) => self.note(format!("Allow once failed: {err}"), true),
+                if self.proposal_truncated_unseen {
+                    self.note(
+                        "Action is truncated on this screen — scroll with j/k to inspect the full action before allowing once ([d] deny is always available).",
+                        true,
+                    );
+                    return;
                 }
+                let _ = self.decide_by_id(&proposal.ask_id, proposal.epoch, OneShotVerdict::AllowOnce);
             }
             KeyCode::Char('d') => {
-                match self
-                    .adapter
-                    .decide_one_shot(&proposal.request_id, OneShotVerdict::Deny)
-                {
-                    Ok(events) => {
-                        self.notice = None;
-                        for ev in events {
-                            self.apply_event(ev);
-                        }
-                    }
-                    Err(err) => self.note(format!("Deny failed: {err}"), true),
-                }
+                let _ = self.decide_by_id(&proposal.ask_id, proposal.epoch, OneShotVerdict::Deny);
             }
             KeyCode::Char('A') | KeyCode::Char('c') | KeyCode::Char('C') => {
                 self.note(
@@ -487,7 +660,7 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
             }
             _ => {
                 self.note(
-                    "Proposal waiting for decision: [a] allow once, [d] deny, [Ctrl-Z] human shell, [Ctrl-C] stop.",
+                    "Proposal waiting for decision: [a] allow once, [d] deny, [j/k] scroll, [Ctrl-Z] shell, [Ctrl-C] stop.",
                     false,
                 );
             }
@@ -500,6 +673,7 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
                 match self.adapter.stop_assisted() {
                     Ok(events) => {
                         self.pending_proposal = None;
+                        self.reset_proposal_view_state();
                         self.phase = ConsolePhase::Stopped;
                         for ev in events {
                             self.apply_event(ev);
@@ -533,7 +707,6 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
             return;
         }
 
-        // Fail closed: ordinary compose NEVER falls back to shell execution.
         if let AssistCapability::Unavailable(reason) = self.capability.clone() {
             self.phase = ConsolePhase::ConnectedUnassisted;
             self.push_guidance_once(reason.clone());
@@ -560,7 +733,6 @@ impl<A: ConsoleAdapter> ConsoleSession<A> {
                 }
             }
             Err(reason) => {
-                // Keep the user's text recoverable and guide safely without shell execution.
                 self.draft = prompt;
                 self.capability = AssistCapability::Unavailable(reason.clone());
                 self.phase = ConsolePhase::ConnectedUnassisted;
