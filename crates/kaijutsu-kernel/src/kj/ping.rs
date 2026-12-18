@@ -104,14 +104,14 @@ impl KjDispatcher {
                 Ok(crate::kernel_db::ContextPlacement::Kernel) => {}
                 Err(e) => return KjResult::Err(format!("kj ping: {e}")),
             }
-            match db.is_root_console(target).and_then(|root| if root { Ok(true) } else { db.is_console(target) }) {
-                Ok(true) => {
-                    return KjResult::Err(format!(
-                        "kj ping: '{name}' is a console and does not accept pings"
-                    ));
-                }
-                Ok(false) => {}
+            let facts = match db.context_facts(target) {
+                Ok(facts) => facts,
                 Err(e) => return KjResult::Err(format!("kj ping: {e}")),
+            };
+            if facts.is_root_console || facts.is_console {
+                return KjResult::Err(format!(
+                    "kj ping: '{name}' is a console and does not accept pings"
+                ));
             }
             if let Some(performer) = row.performer {
                 match db.character_accepts_pings(performer) {

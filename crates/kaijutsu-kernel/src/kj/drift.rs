@@ -68,8 +68,22 @@ pub(crate) fn settle_drift_answer(
 /// approval worker acts on. A held drift whose ask is open, or answered and
 /// not yet settled, is left for that answer. Returns how many it dismissed.
 pub fn reconcile_root_held_drifts(kernel: &crate::Kernel) -> Result<usize, String> {
-    let consoles: Vec<ContextId> = kernel.kernel_db().lock().list_live_consoles()
-        .map_err(|e| format!("could not list the consoles: {e}"))?;
+    let consoles: Vec<ContextId> = {
+        let db = kernel.kernel_db().lock();
+        let mut consoles = db.list_live_consoles()
+            .map_err(|e| format!("could not list the consoles: {e}"))?;
+        for sheet in db.list_characters(false)
+            .map_err(|e| format!("could not list the characters: {e}"))? {
+            let Some(root) = sheet.root_ctx else { continue };
+            let live = db.get_context(root)
+                .map_err(|e| format!("could not read console {}: {e}", root.short()))?
+                .is_some_and(|row| !row.is_archived());
+            if live && !consoles.contains(&root) {
+                consoles.push(root);
+            }
+        }
+        consoles
+    };
     let mut dismissed = 0;
     for console in consoles {
         let live = {
@@ -302,11 +316,12 @@ impl KjDispatcher {
     /// (`push`, `pull`, `merge`, `flush`) goes through here, so the turn
     /// wakes with the rc output already in the log.
     ///
-    /// A drift into the console, of any kind but `Notification`, is
-    /// held instead: the block lands `Pending` and excluded, nothing is
-    /// offered, and an ask with origin `Drift` waits for the console's
-    /// reviewer. The approval worker releases or dismisses the block once
-    /// it is answered ([`settle_drift_answer`]).
+    /// A drift into a console — either a person's root console (`root_ctx`)
+    /// or a legacy model console (`console_ctx`) — of any kind but
+    /// `Notification`, is held instead: the block lands `Pending` and
+    /// excluded, nothing is offered, and an ask with origin `Drift` waits for
+    /// the console's reviewer. The approval worker releases or dismisses the
+    /// block once it is answered ([`settle_drift_answer`]).
     ///
     /// A failed admission or *insert* is returned to the caller so it can
     /// decide what to do with the content (immediate `push` stages it,
@@ -327,8 +342,12 @@ impl KjDispatcher {
         caller: &KjCaller,
     ) -> Result<DriftDeliveryOutcome, String> {
         let admission = self.kernel().admit_context(target_ctx)?;
-        let held = drift_kind != DriftKind::Notification && self.kernel_db().lock().is_console(target_ctx)
-            .map_err(|e| format!("could not read whether the target is a console: {e}"))?;
+        let held = drift_kind != DriftKind::Notification && {
+            let db = self.kernel_db().lock();
+            let facts = db.context_facts(target_ctx)
+                .map_err(|e| format!("could not read whether the target is a console: {e}"))?;
+            facts.is_root_console || facts.is_console
+        };
         // Resolved before anything is written, so a refusal leaves no trace.
         let reviewer = if held { Some(self.drift_reviewer(target_ctx)?) } else { None };
         let after = self.block_store().last_block_id(target_ctx);
@@ -1550,6 +1569,7 @@ mod tests {
         amy: PrincipalId,
         rootbot: PrincipalId,
         coder: PrincipalId,
+        root: kaijutsu_types::ContextId,
         console: kaijutsu_types::ContextId,
         lane: kaijutsu_types::ContextId,
     }
@@ -1577,10 +1597,10 @@ mod tests {
             db.set_character_root_ctx(amy, Some(root)).unwrap();
             db.set_character_console_ctx(amy, Some(console)).unwrap();
         }
-        for context in [console, lane] {
+        for context in [root, console, lane] {
             d.block_store().create_document(context, crate::DocumentKind::Conversation, None).unwrap();
         }
-        RootHouse { d, amy, rootbot, coder, console, lane }
+        RootHouse { d, amy, rootbot, coder, root, console, lane }
     }
 
     fn seat(context: kaijutsu_types::ContextId, actor: PrincipalId) -> crate::kj::KjCaller {
@@ -4016,6 +4036,62 @@ mod tests {
         assert!(!notif.is_held_drift(), "notification drift must not be held");
         assert!(notif.content.contains("priority=high"), "got: {}", notif.content);
         assert!(notif.content.contains("PR is green"), "got: {}", notif.content);
+    }
+
+    /// An ordinary drift into the root console (`characters.root_ctx`) is held
+    /// like the legacy `console_ctx` console: pending, excluded, not offered
+    /// to a running turn, and an ask waits for the person.
+    #[tokio::test]
+    async fn non_notification_drift_into_root_ctx_console_is_held_and_starts_no_turn() {
+        let h = root_house().await;
+        let turns = h.d.kernel().turns();
+        let lease = turns.begin(h.root);
+        turns.open_ingress(h.root, lease.id(), lease.interrupt());
+        let mut requested = h.d.kernel().turn_flows().subscribe("turn.requested");
+        let result = h.d.dispatch(&[s("drift"), s("push"), s("amy"), s("for the human console")], &seat(h.lane, h.coder)).await;
+        assert!(result.is_ok(), "push failed: {}", result.message());
+        assert!(result.message().contains("held"), "the sender learns it is held: {}", result.message());
+        let drift = drift_in(&h.d, h.root);
+        assert!(drift.is_held_drift() && drift.excluded, "{drift:?}");
+        assert!(turns.close_ingress(h.root, lease.id()).is_empty(), "a held drift is not offered");
+        assert!(requested.try_recv().is_none(), "no turn is requested");
+        let ask = drift_ask(&h.d);
+        assert_eq!(ask.origin, approval_ledger::types::Origin::Drift);
+        assert_eq!(ask.context_id, h.root.as_bytes().to_vec());
+        assert_eq!(ask.reviewer_id.as_deref(), Some(h.amy.as_bytes().as_slice()));
+        drop(lease);
+    }
+
+    /// Notification drifts into the root console remain unheld by design and
+    /// still start no turn.
+    #[tokio::test]
+    async fn notification_drift_into_root_ctx_console_is_not_held_and_starts_no_turn() {
+        let h = root_house().await;
+        let mut requested = h.d.kernel().turn_flows().subscribe("turn.requested");
+        let result = h.d.dispatch(
+            &[s("drift"), s("notify"), s("amy"), s("--priority"), s("high"), s("--title"), s("Astra"), s("PR is green")],
+            &seat(h.lane, h.coder),
+        ).await;
+        assert!(result.is_ok(), "notify failed: {}", result.message());
+        let drift = drift_in(&h.d, h.root);
+        assert_eq!(drift.drift_kind, Some(DriftKind::Notification));
+        assert!(!drift.is_held_drift() && !drift.excluded, "{drift:?}");
+        assert!(requested.try_recv().is_none(), "no turn is requested");
+        assert!(approval_ledger::ask::list_pending(h.d.kernel_db().lock().conn_for_ledger()).unwrap().is_empty());
+    }
+
+    /// Startup reconciliation includes root consoles (`root_ctx`), not only
+    /// legacy `console_ctx` consoles, when dismissing an orphan held drift.
+    #[tokio::test]
+    async fn an_orphan_held_drift_in_the_root_console_is_dismissed_at_start() {
+        let h = root_house().await;
+        let orphan = h.d.block_store().insert_held_drift_block_as(h.root, None, "orphan", h.lane, None,
+            DriftKind::Push, h.coder).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = restarted(&h.d, dir.path()).await;
+        assert_eq!(reconcile_root_held_drifts(&kernel).unwrap(), 1);
+        let orphan = kernel.blocks().get_block_snapshot(h.root, &orphan).unwrap().unwrap();
+        assert!(!orphan.is_held_drift() && orphan.excluded, "dismissed and kept: {orphan:?}");
     }
 }
 
