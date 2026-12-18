@@ -23,16 +23,17 @@ impl<E> ErrorTally<E> {
     }
 
     pub(crate) fn record(&self, event: E) {
-        self.count.fetch_add(1, Ordering::Relaxed);
+        // Slot before count: an owner that sees the count also sees the slot.
         if let Ok(mut first) = self.first.try_lock()
             && first.is_none()
         {
             *first = Some(event);
         }
+        self.count.fetch_add(1, Ordering::Release);
     }
 
     pub(crate) fn count(&self) -> u64 {
-        self.count.load(Ordering::Relaxed)
+        self.count.load(Ordering::Acquire)
     }
 
     /// The first event recorded since the last take; owner side only.

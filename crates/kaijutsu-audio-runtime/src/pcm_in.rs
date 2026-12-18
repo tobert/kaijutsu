@@ -336,6 +336,7 @@ pub(crate) struct QueueDrainer {
     stamp: Option<PcmStampState>,
     /// A run of bad blocks logs once per interval, not once per block.
     reject_log: RateGate,
+    overrun_log: RateGate,
 }
 
 impl QueueDrainer {
@@ -347,6 +348,7 @@ impl QueueDrainer {
             last_dropped_frames: 0,
             stamp: None,
             reject_log: RateGate::new(REPEAT_INTERVAL),
+            overrun_log: RateGate::new(REPEAT_INTERVAL),
         }
     }
 
@@ -382,12 +384,15 @@ impl QueueDrainer {
                     {
                         let lost = meta.dropped_frames_before.wrapping_sub(last_frames);
                         store.mark_loss_with_frames(&self.address, now, lost);
-                        tracing::warn!(
-                            source = %self.address,
-                            dropped_blocks = meta.dropped_blocks_before.wrapping_sub(last_blocks),
-                            dropped_frames = lost,
-                            "PCM capture queue overran; retained coverage invalidated"
-                        );
+                        if let Some(held_back) = self.overrun_log.hit(now) {
+                            tracing::warn!(
+                                source = %self.address,
+                                dropped_blocks = meta.dropped_blocks_before.wrapping_sub(last_blocks),
+                                dropped_frames = lost,
+                                held_back,
+                                "PCM capture queue overran; retained coverage invalidated"
+                            );
+                        }
                         last_blocks = meta.dropped_blocks_before;
                         last_frames = meta.dropped_frames_before;
                     }
@@ -426,12 +431,15 @@ impl QueueDrainer {
         {
             let lost = dropped_frames.wrapping_sub(last_frames);
             store.mark_loss_with_frames(&self.address, now, lost);
-            tracing::warn!(
-                source = %self.address,
-                dropped_blocks = dropped_blocks.wrapping_sub(last_blocks),
-                dropped_frames = lost,
-                "PCM capture queue overran; retained coverage invalidated"
-            );
+            if let Some(held_back) = self.overrun_log.hit(now) {
+                tracing::warn!(
+                    source = %self.address,
+                    dropped_blocks = dropped_blocks.wrapping_sub(last_blocks),
+                    dropped_frames = lost,
+                    held_back,
+                    "PCM capture queue overran; retained coverage invalidated"
+                );
+            }
             last_blocks = dropped_blocks;
             last_frames = dropped_frames;
         }
@@ -969,6 +977,9 @@ pub(crate) fn spawn_music_input(
                 let _ = ready_tx.send(Err(message));
                 return;
             }
+            pcm.lock()
+                .expect("PCM observation lock poisoned")
+                .note_stream_playing(&address, Instant::now());
             if ready_tx.send(Ok(())).is_err() {
                 return;
             }

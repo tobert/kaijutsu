@@ -490,6 +490,14 @@ impl PcmHistoryStore {
         }
     }
 
+    /// The stream is playing: the first-frame clock starts here, not at the
+    /// watch's registration, so a slow device open is not a missing frame.
+    pub(crate) fn note_stream_playing(&mut self, address: &str, now: Instant) {
+        if let Some(source) = self.sources.get_mut(address) {
+            source.started_at = now;
+        }
+    }
+
     pub(crate) fn source_health(&self, address: &str, now: Instant) -> Option<PcmSourceHealth> {
         self.sources.get(address).map(|source| source.health(now))
     }

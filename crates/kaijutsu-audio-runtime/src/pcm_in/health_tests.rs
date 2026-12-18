@@ -159,3 +159,27 @@ fn a_run_of_rejected_blocks_logs_one_warning_per_interval() {
     let rejected = lines.iter().filter(|line| line.contains("PCM block rejected")).count();
     assert_eq!(rejected, 1, "{lines:#?}");
 }
+
+#[test]
+fn drops_with_an_empty_queue_log_one_overrun_per_interval() {
+    let mut rig = Rig::new();
+    let lines = captured_lines(|| {
+        for i in 0..200u64 {
+            // Every callback block dropped (e.g. a bogus stamp), queue empty.
+            rig.producer.record_drop(160);
+            rig.drainer.drain(&mut rig.consumer, &mut rig.store, rig.base + MS(i * 5));
+        }
+    });
+    let overruns = lines.iter().filter(|line| line.contains("queue overran")).count();
+    assert_eq!(overruns, 1, "{lines:#?}");
+    assert_eq!(rig.status(MS(1_000)).lost_frames, 200 * 160, "the count stays exact");
+}
+
+#[test]
+fn the_first_frame_clock_starts_when_the_stream_plays() {
+    let mut rig = Rig::new();
+    // Opening the device took 5 s after the watch was registered.
+    rig.store.note_stream_playing(ADDRESS, rig.base + MS(5_000));
+    assert_eq!(rig.status(MS(6_000)).state, PcmSourceState::Starting);
+    assert_eq!(rig.status(MS(7_100)).state, PcmSourceState::NoFirstFrame);
+}

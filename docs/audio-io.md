@@ -75,14 +75,16 @@ worker judges delivery from the time it drained the last block (never in the
 device callback), so a stream that is RUNNING with a frozen hardware pointer
 no longer looks healthy:
 
-- `starting`: watch registered, no block yet, under 2 s since start.
+- `starting`: no block yet, under 2 s since the stream started playing.
 - `flowing`: a block arrived within the last 1 s (the `STALE_HEAD` bound).
 - `no_first_frame`: no block 2 s after start; `error` says so.
 - `stalled`: blocks arrived before, none for over 1 s; `error` is
   `no frames for N ms`.
 - `stopped`: the watch ended (device error or shutdown); `error` carries why.
 
-`idle_ms` is the time since the last block (since start when none arrived).
+A block counts as delivered when the worker drains it, even if the history then
+rejects it; rejected or dropped blocks show in `lost`, `gaps` and the logs, not
+in `state`. `idle_ms` is the time since the last block (since start when none arrived).
 The first `error` of any source rolls up into `pcm.error`. These states are
 visibility only: capture is not reopened, ended or restarted, and `lost` and
 `gaps` still count only what the queue and clock model observed. Each
@@ -101,7 +103,7 @@ callback counts, keeps the first error and sets the failed flag; the owning
 thread logs one ERROR with the first error's text, then at most one WARN count
 per 5 s, and a final count when the output scheduler exits on the failure. The
 input error callback does the same and its text is now in the stop reason.
-Repeating per-block rejections and failed inventory snapshots log the first
+Repeating per-block rejections, queue overruns and failed inventory snapshots log the first
 occurrence, then once per 5 s with `held_back`, the count withheld.
 
 Each block's capture time comes from cpal's stamp, not its receipt. cpal

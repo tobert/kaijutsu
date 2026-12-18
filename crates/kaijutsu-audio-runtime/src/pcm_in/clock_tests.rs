@@ -564,7 +564,7 @@ fn simulate(scenario: Scenario) -> Report {
         report.end_error_ns = error_ns;
         let gaps_before = if is_step { store.inventory(wall_now)[0].gaps } else { 0 };
         let epoch_ns = EPOCH_BASE_NS + observed.saturating_duration_since(base).as_nanos() as u64;
-        // The drainer notes receipt before each ingest; this harness skips it.
+        // The drainer notes receipt before each ingest; this harness has no drainer.
         store.note_block_received(ADDRESS, wall_now);
         let result = store.ingest_block_at(
             ADDRESS,

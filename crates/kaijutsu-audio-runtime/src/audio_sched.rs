@@ -156,7 +156,7 @@ fn open_output(name: Option<&str>, failed: Arc<AtomicBool>, tally: Arc<ErrorTall
         .with_error_callback(move |error| {
             // cpal calls this on every failed poll: count only, the owner logs.
             tally.record(error);
-            failed.store(true, AtomicOrdering::Relaxed);
+            failed.store(true, AtomicOrdering::Release);
         })
         .open_stream().map_err(|e| format!("cannot open audio output: {e}"))
 }
@@ -408,7 +408,7 @@ fn run(
 
     loop {
         errors.poll(Instant::now());
-        if failed.load(AtomicOrdering::Relaxed) {
+        if failed.load(AtomicOrdering::Acquire) {
             errors.finish(Instant::now());
             return Err("audio output stream failed; restart the audio node after restoring the device".into()); }
         // Opportunistic pruning: cheap, and keeps `live` from growing
