@@ -117,6 +117,7 @@ fun ChatScreen(
     onLoadVisualBitmap: suspend (MobileVisual, Int) -> Result<Bitmap> = { _, _ ->
         Result.failure(IllegalStateException("media loader unavailable"))
     },
+    onOpenChartInStand: (String) -> Unit = {},
     onInterruptModelTurn: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -240,6 +241,7 @@ fun ChatScreen(
                             onPlayAudioClip = onPlayAudioClip,
                             onLoadVisualBitmap = onLoadVisualBitmap,
                             onOpenFullscreenVisual = { fullscreenVisual = it },
+                            onOpenChartInStand = onOpenChartInStand,
                         )
                     }
                 }
@@ -538,6 +540,7 @@ private fun TranscriptBlockCard(
     onPlayAudioClip: (MobileAudioRef) -> Unit,
     onLoadVisualBitmap: suspend (MobileVisual, Int) -> Result<Bitmap>,
     onOpenFullscreenVisual: (MobileVisual) -> Unit,
+    onOpenChartInStand: (String) -> Unit,
 ) {
     if (block.collapsed && block.canFold) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -635,11 +638,16 @@ private fun TranscriptBlockCard(
                     Spacer(Modifier.height(8.dp))
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    block.visuals.forEach { visual ->
+                    block.visuals.forEachIndexed { idx, visual ->
                         InlineVisualCard(
                             visual = visual,
                             onLoadBitmap = onLoadVisualBitmap,
                             onOpenFullscreen = onOpenFullscreenVisual,
+                            onOpenInStand = if (visual.kind == "abc_score") {
+                                { onOpenChartInStand("${block.id}:$idx") }
+                            } else {
+                                null
+                            },
                         )
                     }
                 }

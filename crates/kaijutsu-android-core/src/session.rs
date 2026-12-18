@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::audio::{
-    AudioOutputEvent, MobileAudioController, MobileAudioStatus, spawn_monitor_loop,
+    AudioOutputEvent, MobileAudioController, MobileAudioStatus, MobileBeatSnapshot,
+    MobileStandTelemetry, spawn_monitor_loop,
 };
 use crate::projection::{
     FreshReplyTracker, MobileAskDetail, MobileAskRow, MobileBlock, MobileContextSummary,
@@ -341,6 +342,39 @@ impl MobileSession {
     /// Snapshot live audio monitor state & counters.
     pub fn audio_monitor_status(&self) -> MobileAudioStatus {
         self.audio.status()
+    }
+
+    /// Current live `BeatSync` phasor state (evaluated at call time).
+    pub fn beat_state(&self) -> MobileBeatSnapshot {
+        self.audio.beat_snapshot()
+    }
+
+    /// Report live Android audio hardware metrics (`AudioTrack.getTimestamp`,
+    /// route, manual A/V nudge, display refresh, underruns) for cue back-dating
+    /// and coordinator telemetry.
+    pub fn update_audio_telemetry(
+        &self,
+        route: String,
+        measured_latency_ms: u64,
+        latency_source: String,
+        manual_nudge_ms: i64,
+        display_hz: u32,
+        underrun_count: u64,
+    ) {
+        self.audio.update_device_audio_metrics(
+            route,
+            measured_latency_ms,
+            latency_source,
+            manual_nudge_ms,
+            display_hz,
+            underrun_count,
+        );
+    }
+
+    /// Snapshot content-free Stand Mode telemetry (clock + audio + CAS + beat).
+    pub fn stand_telemetry(&self, device: &str, mode: &str) -> MobileStandTelemetry {
+        let clock = self.actor.clock_handle();
+        self.audio.stand_telemetry(&clock, device, mode)
     }
 
     /// Wait up to `timeout_ms` for the next decoded audio event (`PlayPcm` or `Flush`).

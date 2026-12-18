@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -69,6 +70,7 @@ fun InlineVisualCard(
     visual: MobileVisual,
     onLoadBitmap: suspend (MobileVisual, Int) -> Result<Bitmap>,
     onOpenFullscreen: (MobileVisual) -> Unit,
+    onOpenInStand: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
@@ -119,6 +121,19 @@ fun InlineVisualCard(
                         modifier = Modifier.weight(1f),
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (visual.kind == "abc_score" && onOpenInStand != null) {
+                            IconButton(
+                                onClick = onOpenInStand,
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.MusicNote,
+                                    contentDescription = "Open on Music Stand",
+                                    tint = Color(0xFF222222),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
                         if (visual.kind == "abc_score" && !visual.source.isNullOrBlank()) {
                             IconButton(
                                 onClick = { showRawSource = !showRawSource },

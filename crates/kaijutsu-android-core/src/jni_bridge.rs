@@ -19,7 +19,8 @@ use serde::Serialize;
 use crate::audio::{encode_audio_frame, encode_error_frame};
 use crate::identity::generate_ed25519_keypair;
 use crate::media::{
-    encode_media_bytes_frame, encode_media_error_frame, render_abc_to_png, render_svg_to_png,
+    encode_media_bytes_frame, encode_media_error_frame, measure_abc_systems,
+    render_abc_system_png, render_abc_to_png, render_svg_to_png,
 };
 use crate::notify::parse_notify_payload;
 use crate::session::{MobileAskAction, MobileConnectConfig, MobileSession};
@@ -471,4 +472,98 @@ pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_renderAbcPng(
         Err(_) => Err("native panic in renderAbcPng".into()),
     };
     reply_media_bytes(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_measureAbcSystems(
+    mut env: JNIEnv,
+    _class: JClass,
+    abc_source: JString,
+    target_width_px: jint,
+    staff_scale_pct: jint,
+) -> jstring {
+    catch_reply(&mut env, |env| {
+        let src = read_str(env, abc_source)?;
+        let width = target_width_px.max(320) as u32;
+        let scale = staff_scale_pct.clamp(70, 160) as u32;
+        measure_abc_systems(&src, width, scale)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_renderAbcSystemPng(
+    mut env: JNIEnv,
+    _class: JClass,
+    abc_source: JString,
+    system_index: jint,
+    target_width_px: jint,
+    staff_scale_pct: jint,
+) -> jbyteArray {
+    let res = match catch_unwind(AssertUnwindSafe(|| -> Result<Vec<u8>, String> {
+        let src = read_str(&mut env, abc_source)?;
+        let idx = system_index.max(0) as usize;
+        let width = target_width_px.max(320) as u32;
+        let scale = staff_scale_pct.clamp(70, 160) as u32;
+        render_abc_system_png(&src, idx, width, scale)
+    })) {
+        Ok(r) => r,
+        Err(_) => Err("native panic in renderAbcSystemPng".into()),
+    };
+    reply_media_bytes(&mut env, res)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_beatState(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jstring {
+    catch_reply(&mut env, |_| {
+        let session = session_arc(handle)?;
+        Ok(session.beat_state())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_updateAudioTelemetry(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    route: JString,
+    measured_latency_ms: jlong,
+    latency_source: JString,
+    manual_nudge_ms: jlong,
+    display_hz: jint,
+    underrun_count: jlong,
+) -> jstring {
+    catch_reply(&mut env, |env| {
+        let r = read_str(env, route)?;
+        let src = read_str(env, latency_source)?;
+        let session = session_arc(handle)?;
+        session.update_audio_telemetry(
+            r,
+            measured_latency_ms.max(0) as u64,
+            src,
+            manual_nudge_ms,
+            display_hz.max(30) as u32,
+            underrun_count.max(0) as u64,
+        );
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_kaijutsu_android_core_NativeBridge_standTelemetry(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    device: JString,
+    mode: JString,
+) -> jstring {
+    catch_reply(&mut env, |env| {
+        let dev = read_str(env, device)?;
+        let m = read_str(env, mode)?;
+        let session = session_arc(handle)?;
+        Ok(session.stand_telemetry(&dev, &m))
+    })
 }

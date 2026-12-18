@@ -10,16 +10,17 @@ use std::collections::VecDeque;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kaijutsu_audio::{
-    CLIP_MIME, Clip, CuePayload, PREPARE_MIME, REF_STALE_MAX, RENDER_FLUSH_MIME, RenderCue,
-    StampAge, stamp_age,
+    BeatRef, CLIP_MIME, Clip, CuePayload, LocalBeat, PREPARE_MIME, REF_STALE_MAX,
+    RENDER_FLUSH_MIME, RefDisposition, RenderCue, StampAge, stamp_age,
 };
 use kaijutsu_cas::{CasConfig, ContentHash, FileStore};
 use kaijutsu_client::{
-    ActorHandle, CasResolver, ServerEvent, SftpClient, SftpError, SshConfig,
+    ActorHandle, CasResolver, KernelClockHandle, ResolveSource, ServerEvent, SftpClient, SftpError,
+    SshConfig,
 };
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
@@ -87,6 +88,60 @@ pub struct MobileAudioStatus {
     pub cues_dropped_late: u64,
     pub last_label: Option<String>,
     pub last_error: Option<String>,
+}
+
+/// Live `BeatSync` transport snapshot interpolated smoothly at 60 fps in Android UI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct MobileBeatSnapshot {
+    pub active: bool,
+    /// Fractional beat coordinate at the moment this snapshot was taken.
+    pub beat: f64,
+    /// Tempo in beats per second (120 BPM == 2.0).
+    pub tempo_bps: f64,
+    /// Tempo in BPM (`tempo_bps * 60.0`).
+    pub bpm: f64,
+}
+
+/// Content-free Stand Mode telemetry snapshot (clock + audio pipeline + CAS +
+/// beat state) for on-device A/V sync tuning and coordinator agents.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MobileStandTelemetry {
+    pub v: u32,
+    pub device: String,
+    pub mode: String,
+    pub clock_offset_ms: Option<f64>,
+    pub clock_uncertainty_ms: Option<f64>,
+    pub clock_samples: usize,
+    pub clock_dialed_in: bool,
+    pub monitor_enabled: bool,
+    pub audio_route: String,
+    pub measured_latency_ms: u64,
+    pub latency_source: String,
+    pub manual_nudge_ms: i64,
+    pub display_hz: u32,
+    pub effective_visual_offset_ms: i64,
+    pub underrun_count: u64,
+    pub cues_played: u64,
+    pub cues_dropped_late: u64,
+    pub last_cue_error: Option<String>,
+    pub cas_hits: u64,
+    pub cas_misses: u64,
+    pub last_abc_engrave_ms: u64,
+    pub beat_active: bool,
+    pub bpm: f64,
+}
+
+/// Compute `delay_ms` for a scheduled cue, back-dating by Android's measured
+/// hardware `AudioTrack` output latency so acoustic playback lands on the
+/// kernel beat grid alongside `moltar`.
+pub fn compute_compensated_delay_ms(
+    deadline: Instant,
+    now: Instant,
+    output_latency_ms: u64,
+) -> u64 {
+    let raw = deadline.saturating_duration_since(now);
+    let comp = raw.saturating_sub(Duration::from_millis(output_latency_ms.min(600)));
+    comp.as_millis() as u64
 }
 
 // ── Binary framing across JNI (`jbyteArray`) ─────────────────────────────
@@ -386,11 +441,84 @@ struct AudioQueueState {
     last_error: Option<String>,
 }
 
+#[derive(Default)]
+struct BeatTracker {
+    phasor: Option<LocalBeat>,
+    last_ref_at: Option<Instant>,
+}
+
+impl BeatTracker {
+    fn observe(&mut self, beat_ref: BeatRef, now: Instant, now_epoch_ns: u64) {
+        match beat_ref.disposition(now, now_epoch_ns) {
+            RefDisposition::Fold(at) => {
+                self.last_ref_at = Some(now);
+                match &mut self.phasor {
+                    Some(p) => {
+                        let _ = p.observe(beat_ref, at);
+                    }
+                    None => {
+                        self.phasor = Some(LocalBeat::new(beat_ref, at));
+                    }
+                }
+            }
+            RefDisposition::Touch => {
+                self.last_ref_at = Some(now);
+            }
+            RefDisposition::Drop => {}
+        }
+    }
+
+    fn reset(&mut self) {
+        self.phasor = None;
+        self.last_ref_at = None;
+    }
+
+    fn snapshot(&mut self, now: Instant) -> MobileBeatSnapshot {
+        // Server emits `BeatSync` every 8 beats (`BEAT_SYNC_EVERY = 8`), which
+        // exceeds `REF_STALE_MAX` (5 s) below 96 BPM. Allow 12 beats of
+        // headroom (clamped to 5..20 s) before treating the transport as idle.
+        let stale_limit = self
+            .phasor
+            .as_ref()
+            .filter(|p| p.tempo_bps() > 0.0)
+            .map(|p| Duration::from_secs_f64((12.0 / p.tempo_bps()).clamp(5.0, 20.0)))
+            .unwrap_or(REF_STALE_MAX)
+            .max(REF_STALE_MAX);
+        if let Some(last) = self.last_ref_at
+            && now.saturating_duration_since(last) > stale_limit
+        {
+            self.reset();
+        }
+        let Some(p) = &self.phasor else {
+            return MobileBeatSnapshot::default();
+        };
+        let tempo_bps = p.tempo_bps();
+        if tempo_bps <= 0.0 {
+            return MobileBeatSnapshot::default();
+        }
+        MobileBeatSnapshot {
+            active: true,
+            beat: p.position(now),
+            tempo_bps,
+            bpm: tempo_bps * 60.0,
+        }
+    }
+}
+
 /// Shared audio monitor controller owned by [`crate::session::MobileSession`].
 pub struct MobileAudioController {
     enabled: AtomicBool,
     cues_played: AtomicU64,
     cues_dropped_late: AtomicU64,
+    cas_hits: AtomicU64,
+    cas_misses: AtomicU64,
+    output_latency_ms: AtomicU64,
+    manual_nudge_ms: AtomicI64,
+    display_hz: AtomicU32,
+    underrun_count: AtomicU64,
+    audio_route: Mutex<String>,
+    latency_source: Mutex<String>,
+    beat: Mutex<BeatTracker>,
     state: Mutex<AudioQueueState>,
     condvar: Condvar,
     ssh_config: SshConfig,
@@ -404,6 +532,15 @@ impl MobileAudioController {
             enabled: AtomicBool::new(false),
             cues_played: AtomicU64::new(0),
             cues_dropped_late: AtomicU64::new(0),
+            cas_hits: AtomicU64::new(0),
+            cas_misses: AtomicU64::new(0),
+            output_latency_ms: AtomicU64::new(40),
+            manual_nudge_ms: AtomicI64::new(0),
+            display_hz: AtomicU32::new(60),
+            underrun_count: AtomicU64::new(0),
+            audio_route: Mutex::new("speaker".to_string()),
+            latency_source: Mutex::new("route_estimate".to_string()),
+            beat: Mutex::new(BeatTracker::default()),
             state: Mutex::new(AudioQueueState {
                 queue: VecDeque::new(),
                 closed: false,
@@ -415,6 +552,87 @@ impl MobileAudioController {
             cas_cache_dir,
             resolver: Arc::new(AsyncMutex::new(None)),
         })
+    }
+
+    pub fn observe_beat_sync(&self, beat_ref: BeatRef, now_epoch_ns: u64) {
+        self.beat.lock().observe(beat_ref, Instant::now(), now_epoch_ns);
+    }
+
+    pub fn reset_beat(&self) {
+        self.beat.lock().reset();
+    }
+
+    pub fn beat_snapshot(&self) -> MobileBeatSnapshot {
+        self.beat.lock().snapshot(Instant::now())
+    }
+
+    pub fn output_latency_ms(&self) -> u64 {
+        self.output_latency_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn update_device_audio_metrics(
+        &self,
+        route: String,
+        measured_latency_ms: u64,
+        latency_source: String,
+        manual_nudge_ms: i64,
+        display_hz: u32,
+        underrun_count: u64,
+    ) {
+        *self.audio_route.lock() = route;
+        self.output_latency_ms
+            .store(measured_latency_ms.min(600), Ordering::Relaxed);
+        *self.latency_source.lock() = latency_source;
+        self.manual_nudge_ms
+            .store(manual_nudge_ms.clamp(-250, 250), Ordering::Relaxed);
+        self.display_hz.store(display_hz.clamp(30, 240), Ordering::Relaxed);
+        self.underrun_count.store(underrun_count, Ordering::Relaxed);
+    }
+
+    pub fn stand_telemetry(
+        &self,
+        clock: &KernelClockHandle,
+        device: &str,
+        mode: &str,
+    ) -> MobileStandTelemetry {
+        let clock_snap = clock.snapshot();
+        let beat = self.beat_snapshot();
+        let monitor_enabled = self.is_enabled();
+        let measured_latency_ms = self.output_latency_ms.load(Ordering::Relaxed);
+        let manual_nudge_ms = self.manual_nudge_ms.load(Ordering::Relaxed);
+        let display_hz = self.display_hz.load(Ordering::Relaxed).max(30);
+        let display_lat_ms = (1000.0 / display_hz as f64).round() as i64;
+        let effective_visual_offset_ms = if monitor_enabled {
+            measured_latency_ms as i64 - display_lat_ms + manual_nudge_ms
+        } else {
+            manual_nudge_ms - display_lat_ms
+        };
+        let st = self.state.lock();
+        MobileStandTelemetry {
+            v: 1,
+            device: device.to_string(),
+            mode: mode.to_string(),
+            clock_offset_ms: clock_snap.offset_ns.map(|ns| ns as f64 / 1_000_000.0),
+            clock_uncertainty_ms: clock_snap.uncertainty_ns.map(|ns| ns as f64 / 1_000_000.0),
+            clock_samples: clock_snap.samples,
+            clock_dialed_in: clock_snap.dialed_in,
+            monitor_enabled,
+            audio_route: self.audio_route.lock().clone(),
+            measured_latency_ms,
+            latency_source: self.latency_source.lock().clone(),
+            manual_nudge_ms,
+            display_hz,
+            effective_visual_offset_ms,
+            underrun_count: self.underrun_count.load(Ordering::Relaxed),
+            cues_played: self.cues_played.load(Ordering::Relaxed),
+            cues_dropped_late: self.cues_dropped_late.load(Ordering::Relaxed),
+            last_cue_error: st.last_error.clone(),
+            cas_hits: self.cas_hits.load(Ordering::Relaxed),
+            cas_misses: self.cas_misses.load(Ordering::Relaxed),
+            last_abc_engrave_ms: crate::media::last_abc_engrave_ms(),
+            beat_active: beat.active,
+            bpm: beat.bpm,
+        }
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -540,6 +758,14 @@ impl MobileAudioController {
             };
             match outcome {
                 Ok((bytes, source)) => {
+                    match source {
+                        ResolveSource::Hit => {
+                            self.cas_hits.fetch_add(1, Ordering::Relaxed);
+                        }
+                        ResolveSource::Fetched => {
+                            self.cas_misses.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                     info!(
                         "android CAS resolved ({}) {} bytes in {}ms",
                         source.label(),
@@ -632,13 +858,20 @@ pub fn spawn_monitor_loop(
         let clock = actor.clock_handle();
         loop {
             match events.recv().await {
+                Ok(ServerEvent::BeatSync { beat_ref, .. }) => {
+                    controller.observe_beat_sync(beat_ref, clock.now_ns());
+                }
                 Ok(ServerEvent::RenderCue { cue, .. }) => {
+                    if cue.mime == RENDER_FLUSH_MIME {
+                        controller.reset_beat();
+                    }
                     if !controller.is_enabled() {
                         continue;
                     }
                     handle_render_cue(cue, clock.now_ns(), controller.clone());
                 }
                 Ok(ServerEvent::Reconnected) => {
+                    controller.reset_beat();
                     let ctrl = controller.clone();
                     tokio::spawn(async move {
                         ctrl.reset_sftp_transport().await;
@@ -743,7 +976,11 @@ fn handle_render_cue(
                     controller.record_dropped_late();
                     return;
                 }
-                let delay_ms = deadline.saturating_duration_since(now_after).as_millis() as u64;
+                let delay_ms = compute_compensated_delay_ms(
+                    deadline,
+                    now_after,
+                    controller.output_latency_ms(),
+                );
                 controller.push_play(delay_ms, label, pcm);
             }
             Ok(Err(e)) => {
@@ -818,7 +1055,11 @@ async fn resolve_and_play_clip(
                 controller.record_dropped_late();
                 return;
             }
-            let delay_ms = deadline.saturating_duration_since(now_after).as_millis() as u64;
+            let delay_ms = compute_compensated_delay_ms(
+                deadline,
+                now_after,
+                controller.output_latency_ms(),
+            );
             controller.push_play(delay_ms, label, pcm);
         }
         Ok(Err(e)) => {
@@ -930,5 +1171,50 @@ mod tests {
         assert!(!should_fire_at(now - Duration::from_millis(250), true, now));
         // Unstamped always fires.
         assert!(should_fire_at(now - Duration::from_secs(5), false, now));
+    }
+
+    #[test]
+    fn audio_latency_backdates_future_cues_without_underflowing() {
+        let now = Instant::now();
+        // 250 ms lead with 40 ms speaker latency -> schedule 210 ms from now.
+        assert_eq!(
+            compute_compensated_delay_ms(now + Duration::from_millis(250), now, 40),
+            210
+        );
+        // 120 ms lead with 190 ms Bluetooth latency -> fire immediately (0 ms).
+        assert_eq!(
+            compute_compensated_delay_ms(now + Duration::from_millis(120), now, 190),
+            0
+        );
+    }
+
+    #[test]
+    fn beat_tracker_folds_tracks_bpm_and_resets_on_stale_or_flush() {
+        let mut tracker = BeatTracker::default();
+        let t0 = Instant::now();
+        tracker.observe(BeatRef::new(4.0, 2.0), t0, 0);
+        let snap0 = tracker.snapshot(t0);
+        assert!(snap0.active);
+        assert!((snap0.bpm - 120.0).abs() < 0.01);
+        assert!((snap0.beat - 4.0).abs() < 0.01);
+
+        // 500 ms later at 2 bps -> beat 5.0.
+        let snap1 = tracker.snapshot(t0 + Duration::from_millis(500));
+        assert!(snap1.active);
+        assert!((snap1.beat - 5.0).abs() < 0.05);
+
+        // At 120 BPM (2 bps), 12 beats = 6 s stale window; after 7 s silence it deactivates.
+        let stale = tracker.snapshot(t0 + Duration::from_secs(7));
+        assert!(!stale.active);
+
+        // At 80 BPM (8-beat BeatSync cadence = 6.0 s), tracker must stay active past 5.5 s.
+        let mut slow = BeatTracker::default();
+        slow.observe(BeatRef::new(0.0, 80.0 / 60.0), t0, 0);
+        assert!(
+            slow.snapshot(t0 + Duration::from_millis(5500)).active,
+            "80 BPM track must not drop beat dots between 8-beat BeatSync updates"
+        );
+        // Still deactivates after > 12 beats (~9 s).
+        assert!(!slow.snapshot(t0 + Duration::from_secs(10)).active);
     }
 }

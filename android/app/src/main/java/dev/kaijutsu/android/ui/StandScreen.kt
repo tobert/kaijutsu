@@ -1,0 +1,1470 @@
+package dev.kaijutsu.android.ui
+
+import android.app.Activity
+import android.graphics.Bitmap
+import android.os.SystemClock
+import android.view.WindowManager
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Headphones
+import androidx.compose.material.icons.filled.HeadsetOff
+import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameMillis
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.dp
+import dev.kaijutsu.android.core.AbcLayoutManifest
+import dev.kaijutsu.android.core.DraftPhaseUi
+import dev.kaijutsu.android.core.MobileAskRow
+import dev.kaijutsu.android.core.MobileAudioRef
+import dev.kaijutsu.android.core.MobileBeatSnapshot
+import dev.kaijutsu.android.core.MobileBlock
+import dev.kaijutsu.android.core.MobileStandTelemetry
+import dev.kaijutsu.android.core.MobileVisual
+import dev.kaijutsu.android.core.StandChartItem
+import dev.kaijutsu.android.core.StandState
+import dev.kaijutsu.android.speech.AudioHardwareMetrics
+import kotlin.math.floor
+import kotlin.math.roundToInt
+
+enum class StandSubMode { Music, Watch }
+
+private val StandPaperBg = Color(0xFFFAF8F4)
+private val StandPaperBar = Color(0xFFEFECE5)
+private val StandInk = Color(0xFF1A1A1A)
+
+/**
+ * Tablet-first Music Stand Mode (and secondary Agent Watch companion).
+ *
+ * Layout is bottom-decked so the physical music stand ledge and Android nav bar
+ * sit under the control deck while sheet music fills the top eye-level canvas.
+ * Supports 1-tap page turns, Bluetooth HID page-turner pedals (`pedalTurnVersion`),
+ * Follow vs Pin non-yanking chart updates, live A/V-compensated BeatSync, and
+ * a default-open tablet landscape live jam feed.
+ */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun StandScreen(
+    contextLabel: String,
+    connectionSummary: String,
+    turnInFlight: Boolean,
+    blocks: List<MobileBlock>,
+    asks: List<MobileAskRow>,
+    draftText: String,
+    partialText: String,
+    draftPhase: DraftPhaseUi,
+    speakerEnabled: Boolean,
+    audioMonitorEnabled: Boolean,
+    isSpeaking: Boolean,
+    isAudioPlaying: Boolean,
+    loadingAudioHash: String?,
+    beatSnapshot: MobileBeatSnapshot,
+    beatAnchoredMonoMs: Long,
+    hardwareMetrics: AudioHardwareMetrics,
+    displayHz: Int,
+    manualNudgeMs: Long,
+    standTelemetry: MobileStandTelemetry?,
+    initialSubMode: StandSubMode = StandSubMode.Music,
+    initialPinnedKey: String? = null,
+    staffScalePct: Int = 105,
+    pedalNextSignal: Long = 0L,
+    pedalPrevSignal: Long = 0L,
+    onStaffScaleChange: (Int) -> Unit = {},
+    onManualNudgeChange: (Long) -> Unit = {},
+    onCopyTelemetry: () -> Unit = {},
+    onRefreshTelemetry: () -> Unit = {},
+    onExitStand: () -> Unit,
+    onOpenContexts: () -> Unit,
+    onDraftTextChange: (String) -> Unit,
+    onStartListening: () -> Unit,
+    onFinishListening: () -> Unit,
+    onDiscardDraft: () -> Unit,
+    onSendDraft: () -> Unit,
+    onToggleSpeaker: () -> Unit,
+    onToggleAudioMonitor: () -> Unit,
+    onStopAllAudio: () -> Unit,
+    onInterruptModelTurn: () -> Unit,
+    onPlayAudioClip: (MobileAudioRef) -> Unit,
+    onAllowAskOnce: (String) -> Unit,
+    onDenyAsk: (String, String?) -> Unit,
+    onMeasureAbcSystems: suspend (String, Int, Int) -> Result<AbcLayoutManifest>,
+    onLoadAbcSystemBitmap: suspend (String, Int, Int, Int) -> Result<Bitmap>,
+    onLoadVisualBitmap: suspend (MobileVisual, Int) -> Result<Bitmap>,
+    onDraftInputActiveChange: (Boolean) -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    val ctx = LocalContext.current
+    // Keep the screen awake ONLY while Stand Mode is active on screen.
+    DisposableEffect(ctx) {
+        val window = (ctx as? Activity)?.window
+        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    var subMode by remember { mutableStateOf(initialSubMode) }
+    var pinnedKey by remember(initialPinnedKey) { mutableStateOf(initialPinnedKey) }
+    var dismissedPendingKey by remember { mutableStateOf<String?>(null) }
+    // Default to 1-tap / Bluetooth-pedal Page Turn mode per Amy's stand ergonomics.
+    var pageTurnMode by remember { mutableStateOf(true) }
+    var currentPage by remember { mutableIntStateOf(0) }
+    var totalPages by remember { mutableIntStateOf(1) }
+    var feedOpen by remember { mutableStateOf(true) } // Default open on wide tablets.
+    var showTypeBar by remember { mutableStateOf(false) }
+    var showSyncSheet by remember { mutableStateOf(false) }
+    var fullscreenVisual by remember { mutableStateOf<MobileVisual?>(null) }
+
+    val charts = remember(blocks) { StandState.extractCharts(blocks) }
+    val selection = remember(charts, pinnedKey, dismissedPendingKey) {
+        StandState.resolveChartSelection(charts, pinnedKey, dismissedPendingKey)
+    }
+
+    // Reset page to 0 whenever the active chart changes.
+    LaunchedEffect(selection.active?.key) {
+        currentPage = 0
+    }
+
+    // Bluetooth pedal hardware key signals.
+    LaunchedEffect(pedalNextSignal) {
+        if (pedalNextSignal > 0L && subMode == StandSubMode.Music && pageTurnMode) {
+            currentPage = (currentPage + 1).coerceAtMost((totalPages - 1).coerceAtLeast(0))
+        }
+    }
+    LaunchedEffect(pedalPrevSignal) {
+        if (pedalPrevSignal > 0L && subMode == StandSubMode.Music && pageTurnMode) {
+            currentPage = (currentPage - 1).coerceAtLeast(0)
+        }
+    }
+
+    // Smooth 60 fps A/V-compensated beat interpolation (single steady loop,
+    // no cancellation/flicker when 1.5 s snapshots refresh).
+    var visualBeat by remember { mutableDoubleStateOf(0.0) }
+    val latestBeatSnap by rememberUpdatedState(beatSnapshot)
+    val latestBeatAnchor by rememberUpdatedState(beatAnchoredMonoMs)
+    val latestAudioLat by rememberUpdatedState(hardwareMetrics.measuredLatencyMs)
+    val latestDisplayHz by rememberUpdatedState(displayHz)
+    val latestManualNudge by rememberUpdatedState(manualNudgeMs)
+    val latestMonitorOn by rememberUpdatedState(audioMonitorEnabled)
+
+    LaunchedEffect(beatSnapshot.active) {
+        if (!beatSnapshot.active) {
+            visualBeat = 0.0
+            return@LaunchedEffect
+        }
+        while (true) {
+            withFrameMillis {
+                val snap = latestBeatSnap
+                if (snap.active && snap.tempoBps > 0.0) {
+                    visualBeat = StandState.computeVisualBeat(
+                        snap = snap,
+                        anchoredAtMonoMs = latestBeatAnchor,
+                        nowMonoMs = SystemClock.elapsedRealtime(),
+                        audioLatencyMs = latestAudioLat,
+                        displayHz = latestDisplayHz,
+                        manualNudgeMs = latestManualNudge,
+                        monitorEnabled = latestMonitorOn,
+                    )
+                }
+            }
+        }
+    }
+
+    val isListening = draftPhase is DraftPhaseUi.Listening || draftPhase is DraftPhaseUi.Transcribing
+    val draftVisible = showTypeBar || isListening || draftText.isNotBlank() || partialText.isNotBlank()
+    LaunchedEffect(draftVisible) {
+        onDraftInputActiveChange(draftVisible)
+    }
+
+    fullscreenVisual?.let { visual ->
+        FullscreenMediaDialog(
+            visual = visual,
+            onLoadBitmap = onLoadVisualBitmap,
+            onDismiss = { fullscreenVisual = null },
+        )
+    }
+
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxSize()
+            .statusBarsPadding(),
+    ) {
+        val isWideTablet = maxWidth >= 840.dp
+
+        Column(modifier = Modifier.fillMaxSize()) {
+            // 1. TOP EYE-LEVEL CANVAS (~82–86% of vertical pixels; zero top logo/app bar!)
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            ) {
+                when (subMode) {
+                    StandSubMode.Music -> {
+                        MusicStandCanvas(
+                            selection = selection,
+                            pinnedKey = pinnedKey,
+                            staffScalePct = staffScalePct,
+                            pageTurnMode = pageTurnMode,
+                            currentPage = currentPage,
+                            onPageCountChanged = { count ->
+                                totalPages = count.coerceAtLeast(1)
+                                if (currentPage >= totalPages) {
+                                    currentPage = (totalPages - 1).coerceAtLeast(0)
+                                }
+                            },
+                            onPageChange = { next ->
+                                currentPage = next.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
+                            },
+                            onSelectChart = { item ->
+                                pinnedKey = item.key
+                                dismissedPendingKey = null
+                            },
+                            onTogglePin = {
+                                pinnedKey = if (pinnedKey != null) null else selection.active?.key
+                                dismissedPendingKey = null
+                            },
+                            onFollowPending = { pending ->
+                                pinnedKey = null
+                                dismissedPendingKey = null
+                                currentPage = 0
+                            },
+                            onDismissPending = { pending ->
+                                dismissedPendingKey = pending.key
+                            },
+                            onScaleChange = onStaffScaleChange,
+                            onTogglePageMode = { pageTurnMode = !pageTurnMode },
+                            onMeasureAbcSystems = onMeasureAbcSystems,
+                            onLoadAbcSystemBitmap = onLoadAbcSystemBitmap,
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        )
+                    }
+                    StandSubMode.Watch -> {
+                        AgentWatchCanvas(
+                            contextLabel = contextLabel,
+                            connectionSummary = connectionSummary,
+                            turnInFlight = turnInFlight,
+                            blocks = blocks,
+                            asks = asks,
+                            loadingAudioHash = loadingAudioHash,
+                            isWide = isWideTablet,
+                            onPlayAudioClip = onPlayAudioClip,
+                            onAllowAskOnce = onAllowAskOnce,
+                            onDenyAsk = onDenyAsk,
+                            onLoadVisualBitmap = onLoadVisualBitmap,
+                            onOpenFullscreenVisual = { fullscreenVisual = it },
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                        )
+                    }
+                }
+
+                // Default-open live jam feed side drawer on wide tablets (1-tap collapsible).
+                if (isWideTablet && feedOpen && subMode == StandSubMode.Music) {
+                    VerticalDivider()
+                    StandSideFeed(
+                        blocks = blocks,
+                        turnInFlight = turnInFlight,
+                        loadingAudioHash = loadingAudioHash,
+                        onPlayAudioClip = onPlayAudioClip,
+                        onLoadVisualBitmap = onLoadVisualBitmap,
+                        onOpenFullscreenVisual = { fullscreenVisual = it },
+                        modifier = Modifier
+                            .width(300.dp)
+                            .fillMaxHeight(),
+                    )
+                }
+            }
+
+            // 2. CONDITIONAL FLOATING DRAFT BAR (only shown while listening/typing/drafting!)
+            if (draftVisible) {
+                Surface(
+                    tonalElevation = 4.dp,
+                    shadowElevation = 2.dp,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isListening) MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.primary,
+                                ),
+                        )
+                        OutlinedTextField(
+                            value = if (partialText.isNotBlank() && draftText.isBlank()) partialText else draftText,
+                            onValueChange = onDraftTextChange,
+                            placeholder = { Text("Dictate or type jam direction (silence never sends)…") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = {
+                                onDiscardDraft()
+                                showTypeBar = false
+                            },
+                        ) {
+                            Text("Discard")
+                        }
+                    }
+                }
+                HorizontalDivider()
+            }
+
+            // 3. HIGH-POWERED BOTTOM CONTROL DECK (sits right above Android nav bar & stand ledge!)
+            Surface(
+                tonalElevation = 6.dp,
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding(),
+            ) {
+                FlowRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    // Exit Stand back to Chat
+                    FilledTonalButton(
+                        onClick = onExitStand,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to Chat", modifier = Modifier.size(18.dp))
+                    }
+
+                    // Active context jump
+                    AssistChip(
+                        onClick = onOpenContexts,
+                        label = {
+                            Text(
+                                text = contextLabel.ifBlank { "Context" },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                    )
+
+                    // Live 60 fps BeatSync + Hardware Latency Pill (taps open A/V Sync & Telemetry sheet)
+                    BeatSyncPill(
+                        active = beatSnapshot.active,
+                        bpm = beatSnapshot.bpm,
+                        visualBeat = visualBeat,
+                        latencyMs = hardwareMetrics.measuredLatencyMs + manualNudgeMs,
+                        onClick = {
+                            onRefreshTelemetry()
+                            showSyncSheet = true
+                        },
+                    )
+
+                    // Primary voice Listen / Finish control
+                    if (isListening) {
+                        Button(
+                            onClick = onFinishListening,
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        ) {
+                            Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Finish")
+                        }
+                    } else {
+                        Button(
+                            onClick = onStartListening,
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                        ) {
+                            Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Listen")
+                        }
+                    }
+
+                    // Toggle keyboard draft drawer
+                    IconButton(onClick = { showTypeBar = !showTypeBar }) {
+                        Icon(Icons.Default.Keyboard, contentDescription = "Type direction")
+                    }
+
+                    // Send draft
+                    val canSend = draftText.isNotBlank() && draftPhase !is DraftPhaseUi.Sending
+                    FilledTonalButton(
+                        onClick = {
+                            onSendDraft()
+                            showTypeBar = false
+                        },
+                        enabled = canSend,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Send")
+                    }
+
+                    // Quiet local audio/TTS (distinct from Interrupt turn)
+                    if (isSpeaking || isAudioPlaying) {
+                        FilledTonalButton(
+                            onClick = onStopAllAudio,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                        ) {
+                            Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Quiet")
+                        }
+                    }
+
+                    // Interrupt remote model turn
+                    if (turnInFlight) {
+                        OutlinedButton(
+                            onClick = onInterruptModelTurn,
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Text("Stop turn")
+                        }
+                    }
+
+                    // Audio Monitor toggle
+                    FilterChip(
+                        selected = audioMonitorEnabled,
+                        onClick = onToggleAudioMonitor,
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (audioMonitorEnabled) Icons.Default.Headphones else Icons.Default.HeadsetOff,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        label = { Text(if (audioMonitorEnabled) "Audio" else "Audio off") },
+                    )
+
+                    // TTS toggle
+                    FilterChip(
+                        selected = speakerEnabled,
+                        onClick = onToggleSpeaker,
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (speakerEnabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        label = { Text("TTS") },
+                    )
+
+                    // Feed side drawer toggle (wide tablet)
+                    if (isWideTablet && subMode == StandSubMode.Music) {
+                        FilterChip(
+                            selected = feedOpen,
+                            onClick = { feedOpen = !feedOpen },
+                            leadingIcon = {
+                                Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null, modifier = Modifier.size(16.dp))
+                            },
+                            label = { Text("Feed") },
+                        )
+                    }
+
+                    // Sub-mode toggle: Music Stand vs Agent Watch
+                    FilterChip(
+                        selected = subMode == StandSubMode.Watch,
+                        onClick = {
+                            subMode = if (subMode == StandSubMode.Music) StandSubMode.Watch else StandSubMode.Music
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = if (subMode == StandSubMode.Music) Icons.Default.Visibility else Icons.Default.MusicNote,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        },
+                        label = { Text(if (subMode == StandSubMode.Music) "Watch" else "Score") },
+                    )
+                }
+            }
+        }
+    }
+
+    if (showSyncSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showSyncSheet = false },
+            sheetState = sheetState,
+        ) {
+            AvSyncTelemetrySheet(
+                hardwareMetrics = hardwareMetrics,
+                displayHz = displayHz,
+                manualNudgeMs = manualNudgeMs,
+                telemetry = standTelemetry,
+                onManualNudgeChange = onManualNudgeChange,
+                onCopyTelemetry = onCopyTelemetry,
+                onRefreshTelemetry = onRefreshTelemetry,
+                onClose = { showSyncSheet = false },
+            )
+        }
+    }
+}
+
+@Composable
+private fun BeatSyncPill(
+    active: Boolean,
+    bpm: Double,
+    visualBeat: Double,
+    latencyMs: Long,
+    onClick: () -> Unit,
+) {
+    val wholeBeat = floor(visualBeat).toInt().coerceAtLeast(0)
+    val beatInBar = (wholeBeat % 4) + 1
+    val barNumber = (wholeBeat / 4) + 1
+    val rolling = active && bpm > 0.0
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = 2.dp,
+    ) {
+        Row(
+            modifier = Modifier
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+                .widthIn(min = 178.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = if (rolling) "${bpm.roundToInt()} · B$barNumber" else "Sync · idle",
+                style = MaterialTheme.typography.labelMedium,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = if (rolling) FontWeight.SemiBold else FontWeight.Normal,
+                color = if (rolling) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.widthIn(min = 78.dp),
+            )
+            // Fixed 10dp slots so pulsing never shifts layout width by even 1px.
+            Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                for (i in 1..4) {
+                    val lit = rolling && i == beatInBar
+                    Box(
+                        modifier = Modifier.size(10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(if (lit) 9.dp else 6.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        lit -> MaterialTheme.colorScheme.primary
+                                        rolling -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.18f)
+                                    },
+                                ),
+                        )
+                    }
+                }
+            }
+            Text(
+                text = "${latencyMs}ms",
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+@Composable
+private fun MusicStandCanvas(
+    selection: dev.kaijutsu.android.core.StandChartSelection,
+    pinnedKey: String?,
+    staffScalePct: Int,
+    pageTurnMode: Boolean,
+    currentPage: Int,
+    onPageCountChanged: (Int) -> Unit,
+    onPageChange: (Int) -> Unit,
+    onSelectChart: (StandChartItem) -> Unit,
+    onTogglePin: () -> Unit,
+    onFollowPending: (StandChartItem) -> Unit,
+    onDismissPending: (StandChartItem) -> Unit,
+    onScaleChange: (Int) -> Unit,
+    onTogglePageMode: () -> Unit,
+    onMeasureAbcSystems: suspend (String, Int, Int) -> Result<AbcLayoutManifest>,
+    onLoadAbcSystemBitmap: suspend (String, Int, Int, Int) -> Result<Bitmap>,
+    modifier: Modifier = Modifier,
+) {
+    val density = LocalDensity.current
+    Surface(color = StandPaperBg, modifier = modifier) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Slim paper-integrated chart strip right at the top
+            Surface(color = StandPaperBar, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    LazyRow(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        items(selection.charts, key = { it.key }) { item ->
+                            val selected = item.key == selection.active?.key
+                            Surface(
+                                onClick = { onSelectChart(item) },
+                                shape = RoundedCornerShape(16.dp),
+                                color = if (selected) StandInk else Color.White.copy(alpha = 0.8f),
+                            ) {
+                                Text(
+                                    text = item.shortTabLabel,
+                                    color = if (selected) Color.White else StandInk,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(start = 8.dp),
+                    ) {
+                        Surface(
+                            onClick = onTogglePin,
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (pinnedKey != null) StandInk else Color.White,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (pinnedKey != null) {
+                                    Icon(
+                                        Icons.Default.PushPin,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Spacer(Modifier.width(3.dp))
+                                }
+                                Text(
+                                    text = if (pinnedKey != null) "Pinned" else "Follow",
+                                    color = if (pinnedKey != null) Color.White else StandInk,
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                        }
+                        Surface(
+                            onClick = { onScaleChange((staffScalePct - 10).coerceAtLeast(75)) },
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color.White,
+                        ) {
+                            Text("A−", color = StandInk, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
+                        }
+                        Text(
+                            text = "$staffScalePct%",
+                            color = StandInk.copy(alpha = 0.7f),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                        Surface(
+                            onClick = { onScaleChange((staffScalePct + 10).coerceAtMost(150)) },
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color.White,
+                        ) {
+                            Text("A+", color = StandInk, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
+                        }
+                        Surface(
+                            onClick = onTogglePageMode,
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color.White,
+                        ) {
+                            Text(
+                                text = if (pageTurnMode) "Page" else "Scroll",
+                                color = StandInk,
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Non-yanking banner when Pinned and agent posts a newer chart
+            selection.pendingNewer?.let { newer ->
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "New chart ready: ${newer.visual.displayTitle}",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Button(
+                                onClick = { onFollowPending(newer) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text("Show now")
+                            }
+                            TextButton(onClick = { onDismissPending(newer) }) {
+                                Text("Keep pinned")
+                            }
+                        }
+                    }
+                }
+            }
+
+            val active = selection.active
+            if (active == null || active.visual.source.isNullOrBlank()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(
+                            Icons.Default.MusicNote,
+                            contentDescription = null,
+                            tint = StandInk.copy(alpha = 0.35f),
+                            modifier = Modifier.size(48.dp),
+                        )
+                        Text(
+                            text = "Music Stand Ready",
+                            style = MaterialTheme.typography.titleLarge,
+                            color = StandInk,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "Tap Listen below to start a jam — any ABC chart the agent posts appears right here at eye level. Bluetooth page-turner pedals and 1-tap turns are armed.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = StandInk.copy(alpha = 0.7f),
+                        )
+                    }
+                }
+                return@Column
+            }
+
+            // Per-system measured canvas
+            BoxWithConstraints(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                val widthPx = with(density) { maxWidth.toPx().toInt().coerceIn(480, 2240) }
+                val heightPx = with(density) { (maxHeight - 36.dp).toPx().toInt().coerceAtLeast(240) }
+                val source = active.visual.source
+                var manifest by remember(source, widthPx, staffScalePct) { mutableStateOf<AbcLayoutManifest?>(null) }
+                var error by remember(source, widthPx, staffScalePct) { mutableStateOf<String?>(null) }
+
+                LaunchedEffect(source, widthPx, staffScalePct) {
+                    error = null
+                    onMeasureAbcSystems(source, widthPx, staffScalePct)
+                        .onSuccess { m -> manifest = m }
+                        .onFailure { e -> error = e.message ?: "ABC layout failed" }
+                }
+
+                when {
+                    error != null -> {
+                        Text(
+                            text = error ?: "Unable to engrave score",
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.align(Alignment.Center),
+                        )
+                    }
+                    manifest == null -> {
+                        Column(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            LinearProgressIndicator(modifier = Modifier.width(220.dp))
+                            Spacer(Modifier.height(8.dp))
+                            Text("Engraving ${active.visual.displayTitle}…", color = StandInk.copy(alpha = 0.7f))
+                        }
+                    }
+                    else -> {
+                        val m = manifest!!
+                        val pages = remember(m, heightPx) {
+                            StandState.paginateSystems(m.systems, availableHeightPx = heightPx, systemGapPx = 20)
+                        }
+                        LaunchedEffect(pages.size) {
+                            onPageCountChanged(pages.size)
+                        }
+
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            // Subtle score title + page counter row
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = active.visual.displayTitle,
+                                    color = StandInk,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (pageTurnMode && pages.isNotEmpty()) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(
+                                            onClick = { onPageChange(currentPage - 1) },
+                                            enabled = currentPage > 0,
+                                            modifier = Modifier.size(32.dp),
+                                        ) {
+                                            Icon(Icons.Default.ChevronLeft, contentDescription = "Previous page", tint = StandInk)
+                                        }
+                                        Text(
+                                            text = "Page ${currentPage + 1} / ${pages.size}",
+                                            color = StandInk.copy(alpha = 0.75f),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontFamily = FontFamily.Monospace,
+                                        )
+                                        IconButton(
+                                            onClick = { onPageChange(currentPage + 1) },
+                                            enabled = currentPage + 1 < pages.size,
+                                            modifier = Modifier.size(32.dp),
+                                        ) {
+                                            Icon(Icons.Default.ChevronRight, contentDescription = "Next page", tint = StandInk)
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (pageTurnMode && pages.isNotEmpty()) {
+                                val safePage = currentPage.coerceIn(0, pages.lastIndex)
+                                val visibleRange = pages[safePage]
+                                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                    Column(
+                                        modifier = Modifier.fillMaxSize(),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        for (sysIdx in visibleRange) {
+                                            EngravedSystemImage(
+                                                abcSource = source,
+                                                systemIndex = sysIdx,
+                                                widthPx = widthPx,
+                                                staffScalePct = staffScalePct,
+                                                onLoadAbcSystemBitmap = onLoadAbcSystemBitmap,
+                                            )
+                                        }
+                                    }
+                                    // 1-tap invisible page-turn overlay: left 25% = prev, right 75% = next.
+                                    if (pages.size > 1) {
+                                        Row(modifier = Modifier.fillMaxSize()) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .fillMaxHeight()
+                                                    .clickable(
+                                                        interactionSource = remember { MutableInteractionSource() },
+                                                        indication = null,
+                                                    ) {
+                                                        if (safePage > 0) onPageChange(safePage - 1)
+                                                    },
+                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(3f)
+                                                    .fillMaxHeight()
+                                                    .clickable(
+                                                        interactionSource = remember { MutableInteractionSource() },
+                                                        indication = null,
+                                                    ) {
+                                                        if (safePage + 1 < pages.size) onPageChange(safePage + 1)
+                                                    },
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                LazyColumn(
+                                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    items(m.systems, key = { it.index }) { sys ->
+                                        EngravedSystemImage(
+                                            abcSource = source,
+                                            systemIndex = sys.index,
+                                            widthPx = widthPx,
+                                            staffScalePct = staffScalePct,
+                                            onLoadAbcSystemBitmap = onLoadAbcSystemBitmap,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EngravedSystemImage(
+    abcSource: String,
+    systemIndex: Int,
+    widthPx: Int,
+    staffScalePct: Int,
+    onLoadAbcSystemBitmap: suspend (String, Int, Int, Int) -> Result<Bitmap>,
+) {
+    var bmp by remember(abcSource, systemIndex, widthPx, staffScalePct) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(abcSource, systemIndex, widthPx, staffScalePct) {
+        onLoadAbcSystemBitmap(abcSource, systemIndex, widthPx, staffScalePct)
+            .onSuccess { bmp = it }
+    }
+    if (bmp != null) {
+        Image(
+            bitmap = bmp!!.asImageBitmap(),
+            contentDescription = "Staff system ${systemIndex + 1}",
+            contentScale = ContentScale.FillWidth,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(6.dp)),
+        )
+    } else {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(84.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(StandPaperBar.copy(alpha = 0.5f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("…", color = StandInk.copy(alpha = 0.4f))
+        }
+    }
+}
+
+@Composable
+private fun StandSideFeed(
+    blocks: List<MobileBlock>,
+    turnInFlight: Boolean,
+    loadingAudioHash: String?,
+    onPlayAudioClip: (MobileAudioRef) -> Unit,
+    onLoadVisualBitmap: suspend (MobileVisual, Int) -> Result<Bitmap>,
+    onOpenFullscreenVisual: (MobileVisual) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(tonalElevation = 1.dp, modifier = modifier) {
+        Column(modifier = Modifier.fillMaxSize().padding(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Live Feed", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = if (turnInFlight) "Working…" else "Idle",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (turnInFlight) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            val recent = remember(blocks) { blocks.takeLast(24).reversed() }
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(recent, key = { it.id }) { block ->
+                    Card(
+                        colors = CardDefaults.cardColors(
+                            containerColor = if (block.role == "user") {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerLow
+                            },
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "${block.role} · ${block.kind}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = block.text.take(260),
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 6,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            block.visuals.filter { it.kind != "abc_score" }.forEach { visual ->
+                                InlineVisualCard(
+                                    visual = visual,
+                                    onLoadBitmap = onLoadVisualBitmap,
+                                    onOpenFullscreen = onOpenFullscreenVisual,
+                                )
+                            }
+                            if (block.audioClips.isNotEmpty()) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    block.audioClips.forEach { clip ->
+                                        AssistChip(
+                                            onClick = { onPlayAudioClip(clip) },
+                                            enabled = loadingAudioHash != clip.hash,
+                                            leadingIcon = {
+                                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            },
+                                            label = { Text(clip.label, maxLines = 1) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AgentWatchCanvas(
+    contextLabel: String,
+    connectionSummary: String,
+    turnInFlight: Boolean,
+    blocks: List<MobileBlock>,
+    asks: List<MobileAskRow>,
+    loadingAudioHash: String?,
+    isWide: Boolean,
+    onPlayAudioClip: (MobileAudioRef) -> Unit,
+    onAllowAskOnce: (String) -> Unit,
+    onDenyAsk: (String, String?) -> Unit,
+    onLoadVisualBitmap: suspend (MobileVisual, Int) -> Result<Bitmap>,
+    onOpenFullscreenVisual: (MobileVisual) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val openAsks = remember(asks) { asks.filter { it.isOpen && it.offer.review } }
+    val recentBlocks = remember(blocks) { blocks.takeLast(12).reversed() }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column {
+                Text(
+                    text = "Agent Watch · ${contextLabel.ifBlank { "No context" }}",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "$connectionSummary · ${if (turnInFlight) "Turn running" else "Idle"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (openAsks.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                ) {
+                    Text(
+                        text = "${openAsks.size} ask(s) waiting",
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
+            }
+        }
+
+        if (isWide) {
+            Row(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                WatchBlocksColumn(
+                    blocks = recentBlocks,
+                    loadingAudioHash = loadingAudioHash,
+                    onPlayAudioClip = onPlayAudioClip,
+                    onLoadVisualBitmap = onLoadVisualBitmap,
+                    onOpenFullscreenVisual = onOpenFullscreenVisual,
+                    modifier = Modifier.weight(1.4f).fillMaxHeight(),
+                )
+                WatchAsksColumn(
+                    openAsks = openAsks,
+                    onAllowAskOnce = onAllowAskOnce,
+                    onDenyAsk = onDenyAsk,
+                    modifier = Modifier.weight(1f).fillMaxHeight(),
+                )
+            }
+        } else {
+            if (openAsks.isNotEmpty()) {
+                WatchAsksColumn(
+                    openAsks = openAsks.take(2),
+                    onAllowAskOnce = onAllowAskOnce,
+                    onDenyAsk = onDenyAsk,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            WatchBlocksColumn(
+                blocks = recentBlocks,
+                loadingAudioHash = loadingAudioHash,
+                onPlayAudioClip = onPlayAudioClip,
+                onLoadVisualBitmap = onLoadVisualBitmap,
+                onOpenFullscreenVisual = onOpenFullscreenVisual,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+            )
+        }
+    }
+}
+
+@Composable
+private fun WatchBlocksColumn(
+    blocks: List<MobileBlock>,
+    loadingAudioHash: String?,
+    onPlayAudioClip: (MobileAudioRef) -> Unit,
+    onLoadVisualBitmap: suspend (MobileVisual, Int) -> Result<Bitmap>,
+    onOpenFullscreenVisual: (MobileVisual) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    LazyColumn(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items(blocks, key = { it.id }) { block ->
+            ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "${block.role} · ${block.kind} · ${block.status}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = block.text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontFamily = if (block.kind == "tool_call" || block.kind == "tool_result") FontFamily.Monospace else FontFamily.Default,
+                        maxLines = 10,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    block.visuals.forEach { v ->
+                        InlineVisualCard(v, onLoadVisualBitmap, onOpenFullscreenVisual)
+                    }
+                    if (block.audioClips.isNotEmpty()) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            block.audioClips.forEach { clip ->
+                                AssistChip(
+                                    onClick = { onPlayAudioClip(clip) },
+                                    enabled = loadingAudioHash != clip.hash,
+                                    label = { Text(clip.label) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WatchAsksColumn(
+    openAsks: List<MobileAskRow>,
+    onAllowAskOnce: (String) -> Unit,
+    onDenyAsk: (String, String?) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    LazyColumn(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (openAsks.isEmpty()) {
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "No pending approvals.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(14.dp),
+                    )
+                }
+            }
+        } else {
+            items(openAsks, key = { it.requestId }) { ask ->
+                ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "${ask.performer ?: "agent"} · ${ask.contextLabel ?: ask.origin}",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (ask.statements.isNotEmpty()) {
+                            Text(
+                                text = ask.statements.joinToString("\n"),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        } else if (ask.description.isNotBlank()) {
+                            Text(ask.description, style = MaterialTheme.typography.bodySmall)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { onAllowAskOnce(ask.requestId) }) {
+                                Text("Allow Once")
+                            }
+                            OutlinedButton(onClick = { onDenyAsk(ask.requestId, null) }) {
+                                Text("Deny")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AvSyncTelemetrySheet(
+    hardwareMetrics: AudioHardwareMetrics,
+    displayHz: Int,
+    manualNudgeMs: Long,
+    telemetry: MobileStandTelemetry?,
+    onManualNudgeChange: (Long) -> Unit,
+    onCopyTelemetry: () -> Unit,
+    onRefreshTelemetry: () -> Unit,
+    onClose: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("A/V Latency Sync & Telemetry", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            IconButton(onClick = onClose) {
+                Icon(Icons.Default.Close, contentDescription = "Close")
+            }
+        }
+
+        val clockSummary = telemetry?.let { t ->
+            val off = t.clockOffsetMs?.let { String.format("%+.1f ms", it) } ?: "unsampled"
+            val unc = t.clockUncertaintyMs?.let { String.format("±%.1f ms", it) } ?: "—"
+            "$off ($unc · ${if (t.clockDialedIn) "dialed in" else "${t.clockSamples} samples"})"
+        } ?: "connecting…"
+
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Audio route: ${hardwareMetrics.route}", style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
+                Text("AudioTrack latency: ${hardwareMetrics.measuredLatencyMs} ms (${hardwareMetrics.latencySource})", style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
+                Text("Display refresh: $displayHz Hz · Underruns: ${hardwareMetrics.underrunCount}", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                Text("Kernel clock: $clockSummary", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                if (telemetry != null) {
+                    Text(
+                        "Cues: ${telemetry.cuesPlayed} played, ${telemetry.cuesDroppedLate} late · CAS: ${telemetry.casHits} hit / ${telemetry.casMisses} miss · Engrave: ${telemetry.lastAbcEngraveMs} ms",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+        }
+
+        Column {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Per-route manual A/V nudge (${hardwareMetrics.route})", style = MaterialTheme.typography.labelLarge)
+                Text(
+                    text = "${if (manualNudgeMs >= 0) "+" else ""}${manualNudgeMs} ms",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+            Slider(
+                value = manualNudgeMs.toFloat(),
+                onValueChange = { raw ->
+                    val stepped = (raw / 5f).roundToInt() * 5L
+                    onManualNudgeChange(stepped.coerceIn(-120L, 120L))
+                },
+                valueRange = -120f..120f,
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("← Visual earlier", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(onClick = { onManualNudgeChange(0L) }) { Text("Reset 0 ms") }
+                Text("Visual later →", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            FilledTonalButton(onClick = onCopyTelemetry, modifier = Modifier.weight(1f)) {
+                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Copy telemetry JSON")
+            }
+            OutlinedButton(onClick = onRefreshTelemetry) {
+                Text("Refresh")
+            }
+        }
+    }
+}
+
+@Preview(name = "Music Stand Tablet Landscape", widthDp = 1200, heightDp = 760)
+@Composable
+private fun StandScreenTabletPreview() {
+    KaijutsuTheme {
+        StandScreen(
+            contextLabel = "jam-anime-ost",
+            connectionSummary = "Connected (amy)",
+            turnInFlight = false,
+            blocks = emptyList(),
+            asks = emptyList(),
+            draftText = "",
+            partialText = "",
+            draftPhase = DraftPhaseUi.Idle,
+            speakerEnabled = false,
+            audioMonitorEnabled = true,
+            isSpeaking = false,
+            isAudioPlaying = false,
+            loadingAudioHash = null,
+            beatSnapshot = MobileBeatSnapshot(active = true, beat = 16.0, tempoBps = 128.0 / 60.0, bpm = 128.0),
+            beatAnchoredMonoMs = 0L,
+            hardwareMetrics = AudioHardwareMetrics(route = "speaker", measuredLatencyMs = 38L, latencySource = "audio_timestamp"),
+            displayHz = 60,
+            manualNudgeMs = 0L,
+            standTelemetry = null,
+            onExitStand = {},
+            onOpenContexts = {},
+            onDraftTextChange = {},
+            onStartListening = {},
+            onFinishListening = {},
+            onDiscardDraft = {},
+            onSendDraft = {},
+            onToggleSpeaker = {},
+            onToggleAudioMonitor = {},
+            onStopAllAudio = {},
+            onInterruptModelTurn = {},
+            onPlayAudioClip = {},
+            onAllowAskOnce = {},
+            onDenyAsk = { _, _ -> },
+            onMeasureAbcSystems = { _, _, _ -> Result.failure(IllegalStateException("preview")) },
+            onLoadAbcSystemBitmap = { _, _, _, _ -> Result.failure(IllegalStateException("preview")) },
+            onLoadVisualBitmap = { _, _ -> Result.failure(IllegalStateException("preview")) },
+        )
+    }
+}

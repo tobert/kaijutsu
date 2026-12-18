@@ -5,6 +5,9 @@ import android.graphics.BitmapFactory
 import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.security.MessageDigest
 
 /**
@@ -49,6 +52,7 @@ object MediaFrameParser {
  * without redundant SFTP or rasterization work.
  */
 class MediaBitmapCache(maxSizeKb: Int = 24 * 1024) {
+    private val json = Json { ignoreUnknownKeys = true }
     private val cache = object : LruCache<String, Bitmap>(maxSizeKb) {
         override fun sizeOf(key: String, value: Bitmap): Int {
             return (value.allocationByteCount / 1024).coerceAtLeast(1)
@@ -108,6 +112,64 @@ class MediaBitmapCache(maxSizeKb: Int = 24 * 1024) {
                     val bmp = BitmapFactory.decodeByteArray(parsed.data, 0, parsed.data.size)
                         ?: return@withContext Result.failure(
                             IllegalStateException("Android BitmapFactory could not decode image"),
+                        )
+                    cache.put(key, bmp)
+                    Result.success(bmp)
+                }
+            }
+        }
+    }
+
+    suspend fun measureAbcSystems(
+        abcSource: String,
+        targetWidthPx: Int,
+        staffScalePct: Int,
+    ): Result<AbcLayoutManifest> {
+        if (!NativeBridge.isLoaded) {
+            return Result.failure(IllegalStateException("native core not loaded"))
+        }
+        val bucketWidth = bucketWidth(targetWidthPx)
+        val clampedScale = staffScalePct.coerceIn(70, 160)
+        return withContext(Dispatchers.IO) {
+            val raw = NativeBridge.measureAbcSystems(abcSource, bucketWidth, clampedScale)
+            val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+                ?: return@withContext Result.failure(IllegalStateException("invalid manifest reply"))
+            if (root["ok"]?.jsonPrimitive?.content == "true") {
+                runCatching {
+                    json.decodeFromString<AbcLayoutManifest>(root["data"].toString())
+                }
+            } else {
+                Result.failure(
+                    IllegalStateException(
+                        root["error"]?.jsonPrimitive?.content ?: "ABC measure failed",
+                    ),
+                )
+            }
+        }
+    }
+
+    suspend fun loadAbcSystemBitmap(
+        abcSource: String,
+        systemIndex: Int,
+        targetWidthPx: Int,
+        staffScalePct: Int,
+    ): Result<Bitmap> {
+        val bucketWidth = bucketWidth(targetWidthPx)
+        val clampedScale = staffScalePct.coerceIn(70, 160)
+        val key = "abc-sys:${sha1Hex(abcSource)}:$systemIndex@${bucketWidth}x$clampedScale"
+        cache.get(key)?.let { return Result.success(it) }
+        if (!NativeBridge.isLoaded) {
+            return Result.failure(IllegalStateException("native core not loaded"))
+        }
+        return withContext(Dispatchers.IO) {
+            cache.get(key)?.let { return@withContext Result.success(it) }
+            val rawFrame = NativeBridge.renderAbcSystemPng(abcSource, systemIndex, bucketWidth, clampedScale)
+            when (val parsed = MediaFrameParser.parse(rawFrame)) {
+                is MediaFrame.Error -> Result.failure(IllegalStateException(parsed.message))
+                is MediaFrame.Bytes -> {
+                    val bmp = BitmapFactory.decodeByteArray(parsed.data, 0, parsed.data.size)
+                        ?: return@withContext Result.failure(
+                            IllegalStateException("Android BitmapFactory could not decode system PNG"),
                         )
                     cache.put(key, bmp)
                     Result.success(bmp)

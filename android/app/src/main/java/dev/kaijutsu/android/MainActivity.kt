@@ -1,12 +1,16 @@
 package dev.kaijutsu.android
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -14,6 +18,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -35,16 +40,20 @@ import dev.kaijutsu.android.core.KeystoreVault
 import dev.kaijutsu.android.core.MediaBitmapCache
 import dev.kaijutsu.android.core.MobileAskRow
 import dev.kaijutsu.android.core.MobileAudioRef
+import dev.kaijutsu.android.core.MobileBeatSnapshot
 import dev.kaijutsu.android.core.MobileBlock
 import dev.kaijutsu.android.core.MobileConnectConfig
 import dev.kaijutsu.android.core.MobileContextSummary
+import dev.kaijutsu.android.core.MobileStandTelemetry
 import dev.kaijutsu.android.core.MobileTranscriptSnapshot
 import dev.kaijutsu.android.core.MobileVisual
 import dev.kaijutsu.android.core.NativeBridge
 import dev.kaijutsu.android.core.PairUriParser
+import dev.kaijutsu.android.core.PedalAction
 import dev.kaijutsu.android.core.RotatedSuccessor
 import dev.kaijutsu.android.core.SavedServer
 import dev.kaijutsu.android.core.ServerProfileStore
+import dev.kaijutsu.android.core.StandState
 import dev.kaijutsu.android.core.TailscaleDetector
 import dev.kaijutsu.android.core.TailscaleStatus
 import dev.kaijutsu.android.notify.KaijutsuPushReceiver
@@ -130,6 +139,17 @@ class MainActivity : ComponentActivity() {
     private var speakerEnabled by mutableStateOf(false)
     private var audioMonitorEnabled by mutableStateOf(false)
     private var loadingAudioHash by mutableStateOf<String?>(null)
+    private var beatSnapshot by mutableStateOf(MobileBeatSnapshot())
+    private var beatAnchoredMonoMs by mutableLongStateOf(0L)
+    private var standTelemetry by mutableStateOf<MobileStandTelemetry?>(null)
+    private var standPinnedChartKey by mutableStateOf<String?>(null)
+    private var staffScalePct by mutableIntStateOf(105)
+    private var manualNudgeMs by mutableLongStateOf(0L)
+    private var pedalNextSignal by mutableLongStateOf(0L)
+    private var pedalPrevSignal by mutableLongStateOf(0L)
+    private var standDraftInputActive = false
+    private var deviceDisplayNameCached = "Android"
+    private var displayHzCached = 60
     private var publicKeyOpenssh by mutableStateOf<String?>(null)
     private var fingerprint by mutableStateOf<String?>(null)
     private var nextCaptureId by mutableLongStateOf(1L)
@@ -248,6 +268,19 @@ class MainActivity : ComponentActivity() {
         val savedPinnedFp = prefs.getString("pinned_fingerprint", null)
         val needsInitialSetup = savedHost.isBlank() || !vault.hasKeypair()
         val deviceName = DeviceIdentity.displayName(this)
+        deviceDisplayNameCached = deviceName
+        displayHzCached = runCatching { display?.refreshRate?.toInt()?.coerceIn(30, 240) ?: 60 }.getOrDefault(60)
+        staffScalePct = prefs.getInt("stand_staff_scale_pct", 105).coerceIn(75, 150)
+        manualNudgeMs = loadRouteNudge(prefs, audioMonitorPlayer.hardwareMetrics.value.route)
+
+        // Push live hardware route & AudioTrack.getTimestamp() latency into Rust core.
+        lifecycleScope.launch {
+            audioMonitorPlayer.hardwareMetrics.collect { metrics ->
+                manualNudgeMs = loadRouteNudge(prefs, metrics.route)
+                pushAudioTelemetryToRust(metrics, manualNudgeMs)
+            }
+        }
+
         if (needsInitialSetup) {
             showPairingSheet = true
         } else if (!showPairingSheet) {
@@ -257,6 +290,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val isSpeaking by speechPlayer.isSpeaking.collectAsState()
             val isAudioPlaying by audioMonitorPlayer.isPlaying.collectAsState()
+            val hardwareMetrics by audioMonitorPlayer.hardwareMetrics.collectAsState()
 
             KaijutsuTheme {
                 KaijutsuApp(
@@ -296,6 +330,16 @@ class MainActivity : ComponentActivity() {
                     audioMonitorEnabled = audioMonitorEnabled,
                     isAudioPlaying = isAudioPlaying,
                     loadingAudioHash = loadingAudioHash,
+                    beatSnapshot = beatSnapshot,
+                    beatAnchoredMonoMs = beatAnchoredMonoMs,
+                    hardwareMetrics = hardwareMetrics,
+                    displayHz = displayHzCached,
+                    manualNudgeMs = manualNudgeMs,
+                    standTelemetry = standTelemetry,
+                    standPinnedChartKey = standPinnedChartKey,
+                    staffScalePct = staffScalePct,
+                    pedalNextSignal = pedalNextSignal,
+                    pedalPrevSignal = pedalPrevSignal,
                     publicKeyOpenssh = publicKeyOpenssh,
                     fingerprint = fingerprint,
                     unifiedPushEndpoint = pushPrefs.getString(KaijutsuPushReceiver.KEY_ENDPOINT, null),
@@ -372,6 +416,31 @@ class MainActivity : ComponentActivity() {
                     onLoadVisualBitmap = { visual, widthPx ->
                         mediaBitmapCache.loadVisual(visual, widthPx) { sessionHandle.get() }
                     },
+                    onMeasureAbcSystems = { src, widthPx, scale ->
+                        mediaBitmapCache.measureAbcSystems(src, widthPx, scale)
+                    },
+                    onLoadAbcSystemBitmap = { src, idx, widthPx, scale ->
+                        mediaBitmapCache.loadAbcSystemBitmap(src, idx, widthPx, scale)
+                    },
+                    onOpenChartInStand = { chartKey ->
+                        standPinnedChartKey = chartKey
+                        selectedTab = RootTab.Stand
+                    },
+                    onStaffScaleChange = { nextScale ->
+                        val clamped = nextScale.coerceIn(75, 150)
+                        staffScalePct = clamped
+                        prefs.edit().putInt("stand_staff_scale_pct", clamped).apply()
+                    },
+                    onManualNudgeChange = { nextNudge ->
+                        val clamped = nextNudge.coerceIn(-120L, 120L)
+                        manualNudgeMs = clamped
+                        val route = audioMonitorPlayer.hardwareMetrics.value.route
+                        prefs.edit().putLong("av_nudge_$route", clamped).apply()
+                        pushAudioTelemetryToRust(audioMonitorPlayer.hardwareMetrics.value, clamped)
+                    },
+                    onCopyTelemetry = ::copyStandTelemetryToClipboard,
+                    onRefreshTelemetry = ::refreshStandTelemetry,
+                    onStandDraftInputActiveChange = { active -> standDraftInputActive = active },
                     onInterruptModelTurn = {
                         val ctx = activeContextId ?: return@KaijutsuApp
                         val handle = sessionHandle.get()
@@ -428,6 +497,26 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Bluetooth page-turner pedals (AirTurn, PageFlip, Donner, etc.) emit
+        // PageUp/PageDown or D-pad keys; route them to Stand page turns unless
+        // the user is actively editing a draft.
+        if (selectedTab == RootTab.Stand && !standDraftInputActive && event.action == KeyEvent.ACTION_DOWN) {
+            when (StandState.mapHardwareKeyToPedal(event.keyCode)) {
+                PedalAction.NextPage -> {
+                    pedalNextSignal += 1L
+                    return true
+                }
+                PedalAction.PrevPage -> {
+                    pedalPrevSignal += 1L
+                    return true
+                }
+                null -> {}
+            }
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onDestroy() {
@@ -784,6 +873,7 @@ class MainActivity : ComponentActivity() {
                             NativeBridge.setAudioMonitorEnabled(newHandle, true)
                         }
                     }
+                    pushAudioTelemetryToRust(audioMonitorPlayer.hardwareMetrics.value, manualNudgeMs)
                     connectionSummary = "Connecting to $host:$port…"
                     startLivePollLoop(host, port)
                     startAudioPollLoop(newHandle)
@@ -829,6 +919,7 @@ class MainActivity : ComponentActivity() {
                             } else {
                                 activeContextId?.let { refreshTranscriptSuspend(handle, it, resetBaseline = false) }
                                 refreshAsksSuspend(handle, false)
+                                refreshBeatStateSuspend(handle)
                                 ticksSinceContextRefresh += 1
                                 if (ticksSinceContextRefresh >= 3) {
                                     refreshContextsSuspend(handle)
@@ -1195,6 +1286,84 @@ class MainActivity : ComponentActivity() {
                     loadingAudioHash = null
                 }
             }
+        }
+    }
+
+    private fun loadRouteNudge(prefs: android.content.SharedPreferences, route: String): Long {
+        return prefs.getLong("av_nudge_$route", 0L).coerceIn(-120L, 120L)
+    }
+
+    private fun pushAudioTelemetryToRust(
+        metrics: dev.kaijutsu.android.speech.AudioHardwareMetrics,
+        nudgeMs: Long,
+    ) {
+        val handle = sessionHandle.get()
+        if (handle == 0L || !NativeBridge.isLoaded) return
+        lifecycleScope.launch(Dispatchers.IO) {
+            NativeBridge.updateAudioTelemetry(
+                handle = handle,
+                route = metrics.route,
+                measuredLatencyMs = metrics.measuredLatencyMs,
+                latencySource = metrics.latencySource,
+                manualNudgeMs = nudgeMs,
+                displayHz = displayHzCached,
+                underrunCount = metrics.underrunCount,
+            )
+        }
+    }
+
+    private suspend fun refreshBeatStateSuspend(handle: Long) {
+        val raw = withContext(Dispatchers.IO) { NativeBridge.beatState(handle) }
+        val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return
+        if (root["ok"]?.jsonPrimitive?.content == "true") {
+            runCatching { json.decodeFromString<MobileBeatSnapshot>(root["data"].toString()) }
+                .onSuccess { snap ->
+                    beatSnapshot = snap
+                    beatAnchoredMonoMs = SystemClock.elapsedRealtime()
+                }
+        }
+    }
+
+    private fun refreshStandTelemetry() {
+        val handle = sessionHandle.get()
+        if (handle == 0L || !NativeBridge.isLoaded) return
+        val modeName = if (selectedTab == RootTab.Stand) "music_stand" else "chat"
+        lifecycleScope.launch {
+            val raw = withContext(Dispatchers.IO) {
+                NativeBridge.standTelemetry(handle, deviceDisplayNameCached, modeName)
+            }
+            val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return@launch
+            if (root["ok"]?.jsonPrimitive?.content == "true") {
+                runCatching { json.decodeFromString<MobileStandTelemetry>(root["data"].toString()) }
+                    .onSuccess { standTelemetry = it }
+            }
+        }
+    }
+
+    private fun copyStandTelemetryToClipboard() {
+        val handle = sessionHandle.get()
+        val modeName = if (selectedTab == RootTab.Stand) "music_stand" else "chat"
+        lifecycleScope.launch {
+            val payload = if (handle != 0L && NativeBridge.isLoaded) {
+                val raw = withContext(Dispatchers.IO) {
+                    NativeBridge.standTelemetry(handle, deviceDisplayNameCached, modeName)
+                }
+                val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+                if (root?.get("ok")?.jsonPrimitive?.content == "true") {
+                    runCatching {
+                        val parsed = json.decodeFromString<MobileStandTelemetry>(root["data"].toString())
+                        standTelemetry = parsed
+                        json.encodeToString(parsed)
+                    }.getOrNull()
+                } else {
+                    null
+                }
+            } else {
+                null
+            } ?: json.encodeToString(standTelemetry ?: MobileStandTelemetry(device = deviceDisplayNameCached))
+            val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("Kaijutsu Stand Telemetry", payload))
+            Toast.makeText(this@MainActivity, "Telemetry JSON copied", Toast.LENGTH_SHORT).show()
         }
     }
 }

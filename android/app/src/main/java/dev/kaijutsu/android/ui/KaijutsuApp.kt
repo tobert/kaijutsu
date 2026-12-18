@@ -16,6 +16,7 @@ import androidx.compose.material.icons.automirrored.filled.FactCheck
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.HeadsetOff
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -44,17 +45,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import dev.kaijutsu.android.core.AbcLayoutManifest
 import dev.kaijutsu.android.core.DraftPhaseUi
 import dev.kaijutsu.android.core.MobileAskRow
 import dev.kaijutsu.android.core.MobileAudioRef
+import dev.kaijutsu.android.core.MobileBeatSnapshot
 import dev.kaijutsu.android.core.MobileBlock
 import dev.kaijutsu.android.core.MobileContextSummary
+import dev.kaijutsu.android.core.MobileStandTelemetry
 import dev.kaijutsu.android.core.MobileVisual
 import dev.kaijutsu.android.core.RotatedSuccessor
 import dev.kaijutsu.android.core.SavedServer
 import dev.kaijutsu.android.core.TailscaleStatus
+import dev.kaijutsu.android.speech.AudioHardwareMetrics
 
-enum class RootTab { Chat, Contexts, Ledger }
+enum class RootTab { Chat, Stand, Contexts, Ledger }
 
 /**
  * Adaptive Material 3 root shell:
@@ -94,6 +99,16 @@ fun KaijutsuApp(
     audioMonitorEnabled: Boolean = false,
     isAudioPlaying: Boolean = false,
     loadingAudioHash: String? = null,
+    beatSnapshot: MobileBeatSnapshot = MobileBeatSnapshot(),
+    beatAnchoredMonoMs: Long = 0L,
+    hardwareMetrics: AudioHardwareMetrics = AudioHardwareMetrics(),
+    displayHz: Int = 60,
+    manualNudgeMs: Long = 0L,
+    standTelemetry: MobileStandTelemetry? = null,
+    standPinnedChartKey: String? = null,
+    staffScalePct: Int = 105,
+    pedalNextSignal: Long = 0L,
+    pedalPrevSignal: Long = 0L,
     publicKeyOpenssh: String?,
     fingerprint: String?,
     unifiedPushEndpoint: String?,
@@ -118,6 +133,18 @@ fun KaijutsuApp(
     onLoadVisualBitmap: suspend (MobileVisual, Int) -> Result<Bitmap> = { _, _ ->
         Result.failure(IllegalStateException("media loader unavailable"))
     },
+    onMeasureAbcSystems: suspend (String, Int, Int) -> Result<AbcLayoutManifest> = { _, _, _ ->
+        Result.failure(IllegalStateException("measure unavailable"))
+    },
+    onLoadAbcSystemBitmap: suspend (String, Int, Int, Int) -> Result<Bitmap> = { _, _, _, _ ->
+        Result.failure(IllegalStateException("system render unavailable"))
+    },
+    onOpenChartInStand: (String) -> Unit = {},
+    onStaffScaleChange: (Int) -> Unit = {},
+    onManualNudgeChange: (Long) -> Unit = {},
+    onCopyTelemetry: () -> Unit = {},
+    onRefreshTelemetry: () -> Unit = {},
+    onStandDraftInputActiveChange: (Boolean) -> Unit = {},
     onInterruptModelTurn: () -> Unit,
     onSelectContext: (MobileContextSummary) -> Unit,
     onRefreshContexts: () -> Unit,
@@ -143,7 +170,10 @@ fun KaijutsuApp(
     }
 
     BackHandler(enabled = !showPairingSheet) {
-        if (selectedTab == RootTab.Chat && !immersiveReading) {
+        if (selectedTab == RootTab.Stand) {
+            onSelectTab(RootTab.Chat)
+            lastBackPressMs = 0L
+        } else if (selectedTab == RootTab.Chat && !immersiveReading) {
             // Close mic cleanly before hiding composer so mic is never open invisibly.
             if (draftPhase is DraftPhaseUi.Listening || draftPhase is DraftPhaseUi.Transcribing) {
                 onFinishListening()
@@ -164,7 +194,8 @@ fun KaijutsuApp(
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isExpandedTablet = maxWidth >= 840.dp
         val useRail = maxWidth >= 600.dp
-        val hideChrome = immersiveReading && selectedTab == RootTab.Chat
+        val inStandMode = selectedTab == RootTab.Stand
+        val hideChrome = inStandMode || (immersiveReading && selectedTab == RootTab.Chat)
 
         Scaffold(
             topBar = {
@@ -216,6 +247,12 @@ fun KaijutsuApp(
                             label = { Text("Chat") },
                         )
                         NavigationBarItem(
+                            selected = selectedTab == RootTab.Stand,
+                            onClick = { onSelectTab(RootTab.Stand) },
+                            icon = { Icon(Icons.Default.MusicNote, contentDescription = null) },
+                            label = { Text("Stand") },
+                        )
+                        NavigationBarItem(
                             selected = selectedTab == RootTab.Contexts,
                             onClick = { onSelectTab(RootTab.Contexts) },
                             icon = { Icon(Icons.Default.AccountTree, contentDescription = null) },
@@ -245,6 +282,12 @@ fun KaijutsuApp(
                             label = { Text("Chat") },
                         )
                         NavigationRailItem(
+                            selected = selectedTab == RootTab.Stand,
+                            onClick = { onSelectTab(RootTab.Stand) },
+                            icon = { Icon(Icons.Default.MusicNote, contentDescription = null) },
+                            label = { Text("Stand") },
+                        )
+                        NavigationRailItem(
                             selected = selectedTab == RootTab.Contexts,
                             onClick = { onSelectTab(RootTab.Contexts) },
                             icon = { Icon(Icons.Default.AccountTree, contentDescription = null) },
@@ -261,6 +304,54 @@ fun KaijutsuApp(
                 }
 
                 when {
+                    selectedTab == RootTab.Stand -> StandScreen(
+                        contextLabel = contextLabel,
+                        connectionSummary = connectionSummary,
+                        turnInFlight = turnInFlight,
+                        blocks = blocks,
+                        asks = asks,
+                        draftText = draftText,
+                        partialText = partialText,
+                        draftPhase = draftPhase,
+                        speakerEnabled = speakerEnabled,
+                        audioMonitorEnabled = audioMonitorEnabled,
+                        isSpeaking = isSpeaking,
+                        isAudioPlaying = isAudioPlaying,
+                        loadingAudioHash = loadingAudioHash,
+                        beatSnapshot = beatSnapshot,
+                        beatAnchoredMonoMs = beatAnchoredMonoMs,
+                        hardwareMetrics = hardwareMetrics,
+                        displayHz = displayHz,
+                        manualNudgeMs = manualNudgeMs,
+                        standTelemetry = standTelemetry,
+                        initialPinnedKey = standPinnedChartKey,
+                        staffScalePct = staffScalePct,
+                        pedalNextSignal = pedalNextSignal,
+                        pedalPrevSignal = pedalPrevSignal,
+                        onStaffScaleChange = onStaffScaleChange,
+                        onManualNudgeChange = onManualNudgeChange,
+                        onCopyTelemetry = onCopyTelemetry,
+                        onRefreshTelemetry = onRefreshTelemetry,
+                        onExitStand = { onSelectTab(RootTab.Chat) },
+                        onOpenContexts = { onSelectTab(RootTab.Contexts) },
+                        onDraftTextChange = onDraftTextChange,
+                        onStartListening = onStartListening,
+                        onFinishListening = onFinishListening,
+                        onDiscardDraft = onDiscardDraft,
+                        onSendDraft = onSendDraft,
+                        onToggleSpeaker = onToggleSpeaker,
+                        onToggleAudioMonitor = onToggleAudioMonitor,
+                        onStopAllAudio = onStopSpeaking,
+                        onInterruptModelTurn = onInterruptModelTurn,
+                        onPlayAudioClip = onPlayAudioClip,
+                        onAllowAskOnce = onAllowAskOnce,
+                        onDenyAsk = onDenyAsk,
+                        onMeasureAbcSystems = onMeasureAbcSystems,
+                        onLoadAbcSystemBitmap = onLoadAbcSystemBitmap,
+                        onLoadVisualBitmap = onLoadVisualBitmap,
+                        onDraftInputActiveChange = onStandDraftInputActiveChange,
+                        modifier = Modifier.weight(1f),
+                    )
                     isExpandedTablet && selectedTab == RootTab.Chat && !hideChrome -> {
                         ContextsScreen(
                             contexts = contexts,
@@ -303,6 +394,7 @@ fun KaijutsuApp(
                             onStopSpeaking = onStopSpeaking,
                             onPlayAudioClip = onPlayAudioClip,
                             onLoadVisualBitmap = onLoadVisualBitmap,
+                            onOpenChartInStand = onOpenChartInStand,
                             onInterruptModelTurn = onInterruptModelTurn,
                             modifier = Modifier
                                 .weight(1f)
@@ -340,6 +432,7 @@ fun KaijutsuApp(
                         onStopSpeaking = onStopSpeaking,
                         onPlayAudioClip = onPlayAudioClip,
                         onLoadVisualBitmap = onLoadVisualBitmap,
+                        onOpenChartInStand = onOpenChartInStand,
                         onInterruptModelTurn = onInterruptModelTurn,
                         modifier = Modifier.weight(1f),
                     )

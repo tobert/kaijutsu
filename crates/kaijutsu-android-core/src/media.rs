@@ -6,14 +6,20 @@
 //! Android renders inline SVGs and sheet music cleanly via `BitmapFactory` with
 //! zero extra Android dependencies.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, OnceLock};
+use std::time::Instant;
 
 use kaijutsu_abc::engrave::{
     EngravingOptions,
     ir::engraving_bounds,
     layout::engrave_systems,
-    svg::write_elements,
+    svg::{to_svg, write_elements},
 };
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 
 /// Binary frame tag for an error reply over `jbyteArray`.
 pub const MEDIA_FRAME_ERROR: u8 = 0;
@@ -28,6 +34,182 @@ const MAX_RASTER_HEIGHT: u32 = 4096;
 /// and dark Android themes, especially on a tablet sitting on a piano stand).
 const SCORE_PAPER_BG: [u8; 4] = [0xFA, 0xF8, 0xF4, 0xFF];
 const SCORE_INK_HEX: &str = "#1A1A1A";
+
+/// Duration (ms) of the most recent ABC engraving/rasterization pass, exposed
+/// in `MobileStandTelemetry`.
+static LAST_ABC_ENGRAVE_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn last_abc_engrave_ms() -> u64 {
+    LAST_ABC_ENGRAVE_MS.load(Ordering::Relaxed)
+}
+
+/// Measured dimensions of one engraved staff system at the requested width & scale.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbcSystemMeta {
+    pub index: usize,
+    pub width: u32,
+    pub height: u32,
+    pub tune_index: usize,
+}
+
+/// Layout manifest for per-system ABC rendering & whole-system page turns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbcLayoutManifest {
+    pub title: String,
+    pub tune_count: usize,
+    pub system_count: usize,
+    pub systems: Vec<AbcSystemMeta>,
+}
+
+struct CachedSystemSvg {
+    meta: AbcSystemMeta,
+    svg: String,
+}
+
+struct CachedAbcLayout {
+    manifest: AbcLayoutManifest,
+    systems: Vec<CachedSystemSvg>,
+}
+
+const LAYOUT_CACHE_CAP: usize = 8;
+
+static ABC_LAYOUT_CACHE: LazyLock<Mutex<VecDeque<(u64, Arc<CachedAbcLayout>)>>> =
+    LazyLock::new(|| Mutex::new(VecDeque::with_capacity(LAYOUT_CACHE_CAP)));
+
+fn layout_cache_key(abc_source: &str, target_width_px: u32, staff_scale_pct: u32) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    abc_source.hash(&mut h);
+    target_width_px.hash(&mut h);
+    staff_scale_pct.hash(&mut h);
+    h.finish()
+}
+
+fn get_or_build_abc_layout(
+    abc_source: &str,
+    target_width_px: u32,
+    staff_scale_pct: u32,
+) -> Result<Arc<CachedAbcLayout>, String> {
+    let width_clamped = target_width_px.clamp(320, MAX_RASTER_WIDTH);
+    let scale_clamped = staff_scale_pct.clamp(70, 160);
+    let key = layout_cache_key(abc_source, width_clamped, scale_clamped);
+    {
+        let cache = ABC_LAYOUT_CACHE.lock();
+        if let Some((_, existing)) = cache.iter().find(|(k, _)| *k == key) {
+            return Ok(existing.clone());
+        }
+    }
+
+    let started = Instant::now();
+    let parsed = kaijutsu_abc::parse(abc_source);
+    if parsed.value.is_empty() {
+        let reason = parsed
+            .feedback
+            .first()
+            .map(|f| f.message.clone())
+            .unwrap_or_else(|| "no ABC tune found".into());
+        return Err(reason);
+    }
+
+    let title = parsed
+        .value
+        .first()
+        .and_then(|t| t.header.titles.first())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            abc_source
+                .lines()
+                .map(str::trim)
+                .find_map(|l| l.strip_prefix("T:").map(|v| v.trim().to_string()))
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_else(|| "Score".to_string());
+
+    // Higher staff_scale_pct narrows SVG user-space width so `engrave_systems`
+    // reflows fewer, larger bars per line (true vector reflow, not blurry zoom).
+    let scale_factor = scale_clamped as f64 / 100.0;
+    let svg_width = ((width_clamped as f64 / 2.0) / scale_factor).clamp(240.0, 1100.0);
+    let opts = EngravingOptions {
+        staff_spacing: 10.0,
+        margin: 14.0,
+        color: SCORE_INK_HEX.to_string(),
+    };
+
+    let mut systems = Vec::new();
+    for (tune_index, tune) in parsed.value.iter().enumerate() {
+        for elems in engrave_systems(tune, &opts, svg_width) {
+            if elems.is_empty() {
+                continue;
+            }
+            let bounds = engraving_bounds(&elems, opts.margin);
+            if bounds.width <= 0.0 || bounds.height <= 0.0 {
+                continue;
+            }
+            let svg = to_svg(&elems, opts.margin, &opts.color);
+            let px_scale = (width_clamped as f64 / bounds.width).min(MAX_RASTER_HEIGHT as f64 / bounds.height);
+            let px_w = ((bounds.width * px_scale).round() as u32).clamp(1, MAX_RASTER_WIDTH);
+            let px_h = ((bounds.height * px_scale).round() as u32).clamp(1, MAX_RASTER_HEIGHT);
+            let index = systems.len();
+            systems.push(CachedSystemSvg {
+                meta: AbcSystemMeta {
+                    index,
+                    width: px_w,
+                    height: px_h,
+                    tune_index,
+                },
+                svg,
+            });
+        }
+    }
+
+    if systems.is_empty() {
+        return Err("ABC tune engraved 0 visible systems".into());
+    }
+
+    let manifest = AbcLayoutManifest {
+        title,
+        tune_count: parsed.value.len(),
+        system_count: systems.len(),
+        systems: systems.iter().map(|s| s.meta.clone()).collect(),
+    };
+    let built = Arc::new(CachedAbcLayout { manifest, systems });
+    LAST_ABC_ENGRAVE_MS.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+
+    let mut cache = ABC_LAYOUT_CACHE.lock();
+    if cache.len() >= LAYOUT_CACHE_CAP {
+        cache.pop_front();
+    }
+    cache.push_back((key, built.clone()));
+    Ok(built)
+}
+
+/// Measure and cache per-system ABC layout at the given pixel width and scale %.
+pub fn measure_abc_systems(
+    abc_source: &str,
+    target_width_px: u32,
+    staff_scale_pct: u32,
+) -> Result<AbcLayoutManifest, String> {
+    let layout = get_or_build_abc_layout(abc_source, target_width_px, staff_scale_pct)?;
+    Ok(layout.manifest.clone())
+}
+
+/// Render one engraved ABC staff system (`0..system_count`) to a crisp warm-paper PNG.
+pub fn render_abc_system_png(
+    abc_source: &str,
+    system_index: usize,
+    target_width_px: u32,
+    staff_scale_pct: u32,
+) -> Result<Vec<u8>, String> {
+    let started = Instant::now();
+    let layout = get_or_build_abc_layout(abc_source, target_width_px, staff_scale_pct)?;
+    let sys = layout
+        .systems
+        .get(system_index)
+        .ok_or_else(|| format!("system index {system_index} out of range ({})", layout.systems.len()))?;
+    let png = render_svg_to_png(&sys.svg, target_width_px, Some(SCORE_PAPER_BG))?;
+    LAST_ABC_ENGRAVE_MS.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+    Ok(png)
+}
 
 /// Encode image bytes with tag `1` for JNI `jbyteArray` transfer.
 pub fn encode_media_bytes_frame(bytes: &[u8]) -> Vec<u8> {
@@ -222,6 +404,32 @@ GABc dedB|cBAG D2D2|
         // PNG magic header
         assert!(png.len() > 256, "expected non-trivial PNG, got {} bytes", png.len());
         assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn per_system_abc_layout_measures_reflows_and_renders_each_system() {
+        let longer_abc = "\
+X:1
+T:Anime OST Jam
+M:4/4
+L:1/8
+Q:1/4=128
+K:F#m
+\"F#m9\"FGA2 B2c2|\"Dmaj7\"d2cB A4|\"E6\"B2AG F2E2|\"C#m7\"G2FE C4|
+\"Bm9\"DEF2 G2A2|\"C#m7\"B2AG F4|\"Dmaj9\"A2GF E2D2|\"E7\"E8|
+";
+        let compact = measure_abc_systems(longer_abc, 960, 80).expect("measure 80%");
+        let large = measure_abc_systems(longer_abc, 960, 140).expect("measure 140%");
+        assert_eq!(compact.title, "Anime OST Jam");
+        assert!(compact.system_count >= 1);
+        assert!(
+            large.system_count >= compact.system_count,
+            "larger staff scale ({}) should reflow into at least as many systems as smaller ({})",
+            large.system_count,
+            compact.system_count
+        );
+        let sys0_png = render_abc_system_png(longer_abc, 0, 960, 110).expect("render system 0");
+        assert_eq!(&sys0_png[0..8], b"\x89PNG\r\n\x1a\n");
     }
 
     #[test]

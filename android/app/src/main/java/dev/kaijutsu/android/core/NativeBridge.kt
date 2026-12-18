@@ -46,4 +46,17 @@ object NativeBridge {
     external fun fetchCasMedia(handle: Long, hash: String): ByteArray
     external fun renderSvgPng(svg: String, maxWidthPx: Int, lightPaperBg: Boolean): ByteArray
     external fun renderAbcPng(abcSource: String, targetWidthPx: Int): ByteArray
+    external fun measureAbcSystems(abcSource: String, targetWidthPx: Int, staffScalePct: Int): String
+    external fun renderAbcSystemPng(abcSource: String, systemIndex: Int, targetWidthPx: Int, staffScalePct: Int): ByteArray
+    external fun beatState(handle: Long): String
+    external fun updateAudioTelemetry(
+        handle: Long,
+        route: String,
+        measuredLatencyMs: Long,
+        latencySource: String,
+        manualNudgeMs: Long,
+        displayHz: Int,
+        underrunCount: Long,
+    ): String
+    external fun standTelemetry(handle: Long, device: String, mode: String): String
 }

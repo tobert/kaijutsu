@@ -23,14 +23,16 @@ pub mod session;
 
 pub use audio::{
     AudioOutputEvent, DecodedAudio, FRAME_ERROR, FRAME_FLUSH, FRAME_PLAY_PCM, MobileAudioStatus,
-    OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE, decode_audio_frame, decode_audio_to_pcm16,
-    encode_audio_frame, encode_error_frame,
+    MobileBeatSnapshot, MobileStandTelemetry, OUTPUT_CHANNELS, OUTPUT_SAMPLE_RATE,
+    compute_compensated_delay_ms, decode_audio_frame, decode_audio_to_pcm16, encode_audio_frame,
+    encode_error_frame,
 };
 pub use draft::{DraftPhase, LocalDraft};
 pub use identity::{KeypairMaterial, fingerprint_from_openssh_private, generate_ed25519_keypair};
 pub use media::{
-    MEDIA_FRAME_BYTES, MEDIA_FRAME_ERROR, encode_media_bytes_frame, encode_media_error_frame,
-    engrave_abc_to_svg, render_abc_to_png, render_svg_to_png,
+    AbcLayoutManifest, AbcSystemMeta, MEDIA_FRAME_BYTES, MEDIA_FRAME_ERROR,
+    encode_media_bytes_frame, encode_media_error_frame, engrave_abc_to_svg, last_abc_engrave_ms,
+    measure_abc_systems, render_abc_system_png, render_abc_to_png, render_svg_to_png,
 };
 pub use notify::{NOTIFY_PAYLOAD_VERSION, NotifyPayload, NotifyPriority, parse_notify_payload};
 pub use projection::{

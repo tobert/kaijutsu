@@ -5,10 +5,15 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTimestamp
 import android.media.AudioTrack
+import android.os.Handler
+import android.os.Looper
 import dev.kaijutsu.android.core.AudioFrame
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -17,6 +22,14 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import kotlin.math.roundToLong
+
+data class AudioHardwareMetrics(
+    val route: String = "speaker",
+    val measuredLatencyMs: Long = 40L,
+    val latencySource: String = "route_estimate",
+    val underrunCount: Long = 0L,
+)
 
 /**
  * Native Android PCM mixer and cue player for kernel render cues and tap-to-play
@@ -41,6 +54,9 @@ class AudioMonitorPlayer(private val context: Context) {
     private val _nowPlayingLabel = MutableStateFlow<String?>(null)
     val nowPlayingLabel: StateFlow<String?> = _nowPlayingLabel.asStateFlow()
 
+    private val _hardwareMetrics = MutableStateFlow(AudioHardwareMetrics())
+    val hardwareMetrics: StateFlow<AudioHardwareMetrics> = _hardwareMetrics.asStateFlow()
+
     private val lock = ReentrantLock()
     private val hasWork = lock.newCondition()
 
@@ -58,7 +74,18 @@ class AudioMonitorPlayer(private val context: Context) {
     private var stopped: Boolean = false
     private var hasFocus: Boolean = false
     private var noisyReceiverRegistered: Boolean = false
+    private var deviceCallbackRegistered: Boolean = false
     private var mixerThread: Thread? = null
+
+    private val deviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            refreshRouteEstimate()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            refreshRouteEstimate()
+        }
+    }
 
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -93,6 +120,13 @@ class AudioMonitorPlayer(private val context: Context) {
             )
             noisyReceiverRegistered = true
         }
+        if (!deviceCallbackRegistered) {
+            runCatching {
+                audioManager.registerAudioDeviceCallback(deviceCallback, Handler(Looper.getMainLooper()))
+                deviceCallbackRegistered = true
+            }
+        }
+        refreshRouteEstimate()
         lock.withLock {
             if (mixerThread != null) return
             stopped = false
@@ -150,6 +184,10 @@ class AudioMonitorPlayer(private val context: Context) {
             runCatching { context.unregisterReceiver(noisyReceiver) }
             noisyReceiverRegistered = false
         }
+        if (deviceCallbackRegistered) {
+            runCatching { audioManager.unregisterAudioDeviceCallback(deviceCallback) }
+            deviceCallbackRegistered = false
+        }
         val thread = lock.withLock {
             stopped = true
             activeClips.clear()
@@ -168,6 +206,10 @@ class AudioMonitorPlayer(private val context: Context) {
         var track: AudioTrack? = null
         val mixBuf = ShortArray(CHUNK_FRAMES * CHANNELS)
         var silentChunks = 0
+        var trackFramesWritten = 0L
+        var chunksSinceTimestamp = 0
+        var emaLatencyMs: Double? = null
+        val audioTimestamp = AudioTimestamp()
 
         try {
             while (true) {
@@ -186,6 +228,7 @@ class AudioMonitorPlayer(private val context: Context) {
                 if (shouldFlush) {
                     releaseTrackAndFocus(track)
                     track = null
+                    trackFramesWritten = 0L
                     silentChunks = 0
                     continue
                 }
@@ -195,6 +238,7 @@ class AudioMonitorPlayer(private val context: Context) {
                     if (silentChunks >= IDLE_CHUNKS_BEFORE_RELEASE) {
                         releaseTrackAndFocus(track)
                         track = null
+                        trackFramesWritten = 0L
                         silentChunks = 0
                         continue
                     }
@@ -216,6 +260,8 @@ class AudioMonitorPlayer(private val context: Context) {
                             continue
                         }
                         track.play()
+                        trackFramesWritten = 0L
+                        chunksSinceTimestamp = 0
                         _isPlaying.value = true
                     }
                 }
@@ -255,11 +301,58 @@ class AudioMonitorPlayer(private val context: Context) {
                 if (written < 0) {
                     releaseTrackAndFocus(activeTrack)
                     track = null
+                    trackFramesWritten = 0L
                     silentChunks = 0
+                } else {
+                    trackFramesWritten += (written / CHANNELS).toLong()
+                    chunksSinceTimestamp += 1
+                    if (chunksSinceTimestamp >= 25) {
+                        chunksSinceTimestamp = 0
+                        if (activeTrack.getTimestamp(audioTimestamp) && audioTimestamp.framePosition > 0) {
+                            val queuedFrames = (trackFramesWritten - audioTimestamp.framePosition).coerceAtLeast(0L)
+                            val ageMs = (System.nanoTime() - audioTimestamp.nanoTime) / 1_000_000.0
+                            val sampleMs = ageMs + (queuedFrames * 1000.0 / SAMPLE_RATE)
+                            if (sampleMs in 5.0..600.0) {
+                                val nextEma = emaLatencyMs?.let { it * 0.8 + sampleMs * 0.2 } ?: sampleMs
+                                emaLatencyMs = nextEma
+                                val cur = _hardwareMetrics.value
+                                _hardwareMetrics.value = cur.copy(
+                                    measuredLatencyMs = nextEma.roundToLong().coerceIn(5L, 600L),
+                                    latencySource = "audio_timestamp",
+                                    underrunCount = activeTrack.underrunCount.toLong(),
+                                )
+                            }
+                        }
+                    }
                 }
             }
         } finally {
             releaseTrackAndFocus(track)
+        }
+    }
+
+    private fun refreshRouteEstimate() {
+        val outputs = runCatching {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        }.getOrNull().orEmpty()
+        val (route, estMs) = when {
+            outputs.any { it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET } ->
+                "usb_audio" to 24L
+            outputs.any { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES } ->
+                "wired_headset" to 28L
+            outputs.any { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET || it.type == AudioDeviceInfo.TYPE_BLE_SPEAKER } ->
+                "ble_audio" to 65L
+            outputs.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP } ->
+                "bluetooth_a2dp" to 185L
+            else -> "speaker" to 40L
+        }
+        val cur = _hardwareMetrics.value
+        if (cur.route != route) {
+            _hardwareMetrics.value = cur.copy(
+                route = route,
+                measuredLatencyMs = estMs,
+                latencySource = "route_estimate",
+            )
         }
     }
 

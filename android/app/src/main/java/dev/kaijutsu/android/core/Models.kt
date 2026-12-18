@@ -29,6 +29,57 @@ data class MobileAudioRef(
 )
 
 @Serializable
+data class AbcSystemMeta(
+    val index: Int,
+    val width: Int,
+    val height: Int,
+    @SerialName("tune_index") val tuneIndex: Int = 0,
+)
+
+@Serializable
+data class AbcLayoutManifest(
+    val title: String,
+    @SerialName("tune_count") val tuneCount: Int = 1,
+    @SerialName("system_count") val systemCount: Int = 0,
+    val systems: List<AbcSystemMeta> = emptyList(),
+)
+
+@Serializable
+data class MobileBeatSnapshot(
+    val active: Boolean = false,
+    val beat: Double = 0.0,
+    @SerialName("tempo_bps") val tempoBps: Double = 0.0,
+    val bpm: Double = 0.0,
+)
+
+@Serializable
+data class MobileStandTelemetry(
+    val v: Int = 1,
+    val device: String = "",
+    val mode: String = "music_stand",
+    @SerialName("clock_offset_ms") val clockOffsetMs: Double? = null,
+    @SerialName("clock_uncertainty_ms") val clockUncertaintyMs: Double? = null,
+    @SerialName("clock_samples") val clockSamples: Int = 0,
+    @SerialName("clock_dialed_in") val clockDialedIn: Boolean = false,
+    @SerialName("monitor_enabled") val monitorEnabled: Boolean = false,
+    @SerialName("audio_route") val audioRoute: String = "speaker",
+    @SerialName("measured_latency_ms") val measuredLatencyMs: Long = 40L,
+    @SerialName("latency_source") val latencySource: String = "route_estimate",
+    @SerialName("manual_nudge_ms") val manualNudgeMs: Long = 0L,
+    @SerialName("display_hz") val displayHz: Int = 60,
+    @SerialName("effective_visual_offset_ms") val effectiveVisualOffsetMs: Long = 0L,
+    @SerialName("underrun_count") val underrunCount: Long = 0L,
+    @SerialName("cues_played") val cuesPlayed: Long = 0L,
+    @SerialName("cues_dropped_late") val cuesDroppedLate: Long = 0L,
+    @SerialName("last_cue_error") val lastCueError: String? = null,
+    @SerialName("cas_hits") val casHits: Long = 0L,
+    @SerialName("cas_misses") val casMisses: Long = 0L,
+    @SerialName("last_abc_engrave_ms") val lastAbcEngraveMs: Long = 0L,
+    @SerialName("beat_active") val beatActive: Boolean = false,
+    val bpm: Double = 0.0,
+)
+
+@Serializable
 data class MobileVisual(
     val kind: String,
     val hash: String? = null,

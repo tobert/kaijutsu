@@ -321,4 +321,32 @@ fn pocket_audio_monitor_receives_live_cues_and_resolves_cas_clips() {
         .fetch_cas_bytes(&img_hash.to_string())
         .expect("fetch_cas_bytes png");
     assert_eq!(fetched_png, png);
+
+    // 6. BeatSync updates MobileSession::beat_state and telemetry reports hardware latency + CAS counters.
+    kernel.kernel.block_flows().publish(BlockFlow::BeatSync {
+        context_id: root_id,
+        beat_ref: kaijutsu_audio::BeatRef::new(12.0, 128.0 / 60.0),
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut beat_seen = session.beat_state();
+    while !beat_seen.active && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        beat_seen = session.beat_state();
+    }
+    assert!(beat_seen.active, "BeatSync must activate beat_state");
+    assert!((beat_seen.bpm - 128.0).abs() < 0.5, "expected ~128 BPM, got {}", beat_seen.bpm);
+
+    session.update_audio_telemetry(
+        "bluetooth_a2dp".into(),
+        188,
+        "audio_timestamp".into(),
+        10,
+        60,
+        0,
+    );
+    let tel = session.stand_telemetry("Pixel Tablet", "music_stand");
+    assert_eq!(tel.audio_route, "bluetooth_a2dp");
+    assert_eq!(tel.measured_latency_ms, 188);
+    assert!(tel.beat_active);
+    assert!(tel.cas_misses >= 1);
 }
