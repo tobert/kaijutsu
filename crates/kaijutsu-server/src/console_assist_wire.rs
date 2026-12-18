@@ -82,6 +82,9 @@ pub(crate) fn refusal_of(refusal: &ConsoleRefusal) -> Refusal {
     match refusal {
         ConsoleRefusal::NotAProposal => Refusal::NotAProposal,
         ConsoleRefusal::NotOwner => Refusal::NotOwner,
+        // A stop or a newer epoch settled these without the owner; the owner's
+        // decision is late, not a repeat of one already made.
+        ConsoleRefusal::AlreadyDecided(status) if matches!(status.as_str(), "abandoned" | "expired") => Refusal::Stale,
         ConsoleRefusal::AlreadyDecided(_) => Refusal::AlreadyDecided,
         ConsoleRefusal::Stopped => Refusal::Stopped,
         ConsoleRefusal::StaleEpoch { .. } => Refusal::Stale,
@@ -202,6 +205,18 @@ mod tests {
     use kaijutsu_kernel::runtime::context_engine::session_context_map;
     use russh::keys::ssh_key::HashAlg;
     use std::sync::Arc;
+
+    /// A proposal a stop or a newer epoch settled is stale for the owner; one
+    /// the owner decided is already decided.
+    #[test]
+    fn a_decision_on_a_proposal_settled_without_the_owner_is_stale() {
+        for status in ["abandoned", "expired"] {
+            assert_eq!(refusal_of(&ConsoleRefusal::AlreadyDecided(status.into())), Refusal::Stale, "{status}");
+        }
+        for status in ["allowed", "denied"] {
+            assert_eq!(refusal_of(&ConsoleRefusal::AlreadyDecided(status.into())), Refusal::AlreadyDecided, "{status}");
+        }
+    }
 
     /// The connection a key's holder would have, with `keyring` attached.
     fn connection(

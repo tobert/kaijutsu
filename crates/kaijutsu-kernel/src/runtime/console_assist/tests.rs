@@ -313,14 +313,14 @@ async fn a_second_assisted_submit_opens_a_new_epoch() {
 async fn an_assisted_submit_refuses_before_writing_when_unconfigured_modelless_or_busy() {
     let rig = Rig::new(replies()).await;
     let error = submit(rig.kernel(), rig.origin(), rig.console, "hi").await.unwrap_err();
-    assert!(error.contains("not configured"), "{error}");
+    assert_eq!(error, super::SubmitError::NotConfigured);
 
     let child = rig.child();
     let before = rig.mark(child);
     {
         let _running = rig.kernel().turns().begin(child);
         let error = submit(rig.kernel(), rig.origin(), rig.console, "hi").await.unwrap_err();
-        assert!(error.contains("running"), "{error}");
+        assert_eq!(error, super::SubmitError::Busy);
         assert_eq!(rig.epoch(), 1, "a refused submit opens no epoch");
     }
     rig.assert_untouched(child, &before, "a busy submit").await;
@@ -328,7 +328,7 @@ async fn an_assisted_submit_refuses_before_writing_when_unconfigured_modelless_o
     let actor = rig.actor();
     rig.d.kernel_db().lock().delete_character_model(actor).unwrap();
     let error = submit(rig.kernel(), rig.origin(), rig.console, "hi").await.unwrap_err();
-    assert!(error.contains("no model"), "{error}");
+    assert_eq!(error, super::SubmitError::NoModel);
     rig.assert_untouched(child, &before, "a model-less submit").await;
 }
 
@@ -1044,7 +1044,7 @@ async fn a_broker_without_a_database_refuses_assist_submit_and_propose() {
     rig.kernel().broker().detach_db_for_test().await;
 
     let error = submit(rig.kernel(), rig.origin(), rig.console, "hello").await.unwrap_err();
-    assert!(error.contains("database"), "{error}");
+    assert!(matches!(&error, super::SubmitError::Other(message) if message.contains("database")), "{error}");
     rig.assert_untouched(child, &before, "a submit without a database").await;
     assert_eq!(rig.texts(child).len(), blocks, "no input was written");
     assert_eq!(rig.epoch(), 1, "no epoch opened");

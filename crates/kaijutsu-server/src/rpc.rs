@@ -4452,9 +4452,22 @@ impl kernel::Server for KernelImpl {
         let span = tracing::info_span!("rpc", method = "console_assist_submit");
         Promise::from_future(
             async move {
-                let receipt = assist::submit(&kernel, origin, console, &text)
-                    .await
-                    .map_err(|e| capnp::Error::failed(format!("consoleAssistSubmit: {e}")))?;
+                let receipt = match assist::submit(&kernel, origin, console, &text).await {
+                    Ok(receipt) => receipt,
+                    Err(error) => {
+                        // The status read above can be stale by the time the turn lease is taken.
+                        let refusal = match error {
+                            assist::SubmitError::NotConfigured => crate::kaijutsu_capnp::ConsoleAssistRefusal::NotConfigured,
+                            assist::SubmitError::NoModel => crate::kaijutsu_capnp::ConsoleAssistRefusal::NoModel,
+                            assist::SubmitError::Busy => crate::kaijutsu_capnp::ConsoleAssistRefusal::Busy,
+                            assist::SubmitError::Other(message) => {
+                                return Err(capnp::Error::failed(format!("consoleAssistSubmit: {message}")));
+                            }
+                        };
+                        wire::set_submit_refused(results.get().init_result(), refusal);
+                        return Ok(());
+                    }
+                };
                 wire::set_submitted(results.get().init_result(), receipt.assist_ctx, receipt.epoch);
                 Ok(())
             }

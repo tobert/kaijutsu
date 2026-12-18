@@ -67,8 +67,10 @@ pub const REVIEWED_COLLABORATOR_RC_DIRS: &[ReviewedTemplate] = &[];
 
 /// Mechanism fixtures: kohai with every shipped create script, S50 included,
 /// so the tests exercise the allowlist, pin and re-verify paths against a
-/// real shipped bucket. Never compiled into a release build.
-#[cfg(test)]
+/// real shipped bucket. Compiled only for this crate's tests and under the
+/// `test-util` feature, so the server's integration tests see it; a release
+/// build has neither, and nothing at runtime can add to a list.
+#[cfg(any(test, feature = "test-util"))]
 pub(crate) const TEST_REVIEWED_RC_DIRS: &[ReviewedTemplate] = &[ReviewedTemplate {
     rc_dir: "kohai",
     create_scripts: &[
@@ -85,7 +87,7 @@ fn reviewed_in(list: &[ReviewedTemplate], rc_dir: &str) -> Option<&'static [&'st
 
 fn reviewed_names(rc_dir: &str) -> Option<&'static [&'static str]> {
     let found = reviewed_in(REVIEWED_COLLABORATOR_RC_DIRS, rc_dir);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     let found = found.or_else(|| reviewed_in(TEST_REVIEWED_RC_DIRS, rc_dir));
     found
 }
@@ -336,6 +338,36 @@ pub fn ensure_child(
     Ok(row.context_id)
 }
 
+/// Why [`submit`] refused or failed. The first three are refusals made before
+/// anything is written; `Busy` is also what a turn that starts between a
+/// caller's status read and this call produces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmitError {
+    NotConfigured,
+    NoModel,
+    Busy,
+    Other(String),
+}
+
+impl std::fmt::Display for SubmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConfigured => f.write_str("console assist is not configured"),
+            Self::NoModel => f.write_str("console assist has no model"),
+            Self::Busy => f.write_str("a console assist turn is running; its input does not join it"),
+            Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for SubmitError {}
+
+impl From<String> for SubmitError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
 /// A person's assisted submit: write `text` as the owner's input in the
 /// assist context and start exactly one turn there, under a fresh epoch that
 /// abandons the earlier epoch's proposals. Refuses, before it writes
@@ -343,25 +375,25 @@ pub fn ensure_child(
 /// turn is running on it; input never joins a running assist turn.
 pub async fn submit(
     kernel: &std::sync::Arc<Kernel>, origin: HumanOrigin, console_ctx: ContextId, text: &str,
-) -> Result<SubmitReceipt, String> {
+) -> Result<SubmitReceipt, SubmitError> {
     let owner = origin.owner;
     let child = {
         let db = kernel.kernel_db().lock();
         let Some(row) = db.console_assist_for_owner(owner).map_err(|e| e.to_string())? else {
-            return Err("console assist is not configured".to_string());
+            return Err(SubmitError::NotConfigured);
         };
         if row.console_ctx != console_ctx {
-            return Err(format!("{console_ctx} is not the console of this assist"));
+            return Err(format!("{console_ctx} is not the console of this assist").into());
         }
         if db.get_character_model(row.actor).map_err(|e| e.to_string())?.is_none() {
-            return Err("console assist has no model".to_string());
+            return Err(SubmitError::NoModel);
         }
         row.assist_ctx
     };
     // A broker with no database hands back a stored binding with no ceiling,
     // which would leave the assist's clamp off.
     if !kernel.broker().has_db().await {
-        return Err("console assist needs the broker's database; its tool binding cannot be clamped without it".to_string());
+        return Err("console assist needs the broker's database; its tool binding cannot be clamped without it".to_string().into());
     }
     // The slot, the admission and the lease come before the input, so a
     // refusal leaves no block (`docs/resource-admission.md`, rule 1).
@@ -370,7 +402,7 @@ pub async fn submit(
     let lease = {
         let _db = kernel.kernel_db().lock();
         kernel.turns().begin_if_idle(child)
-    }.ok_or_else(|| "a console assist turn is running; its input does not join it".to_string())?;
+    }.ok_or(SubmitError::Busy)?;
     kernel.client_placement_hold(child)?;
     let epoch = kernel.kernel_db().lock().bump_assist_epoch(child).map_err(|e| e.to_string())?;
     let documents = kernel.blocks();
@@ -393,7 +425,7 @@ pub async fn submit(
         Err(error) => {
             tracing::error!(context.id = %child, %error, "console assist input committed; its turn could not be queued");
             report_failure(kernel, turn_id, &request, turn_origin, error.clone());
-            return Err(error);
+            return Err(error.into());
         }
     }
     Ok(SubmitReceipt { assist_ctx: child, input, epoch, turn_id })
@@ -522,6 +554,16 @@ pub(crate) async fn pin_collaborator(
         label: label.to_string(), template: template.to_string(),
         principal_id: resolved.principal_id, rc_dir: resolved.rc_dir, scripts,
     })
+}
+
+/// The stored payload `propose` would pin for a collaborator, for tests in
+/// other crates that make a proposal without a model turn.
+#[cfg(feature = "test-util")]
+pub async fn pinned_collaborator_payload_for_test(
+    vfs: &crate::vfs::MountTable, db: &parking_lot::Mutex<KernelDb>, label: &str, template: &str,
+) -> Result<serde_json::Value, String> {
+    let pinned = pin_collaborator(vfs, db, label, template).await?;
+    serde_json::to_value(pinned).map_err(|e| e.to_string())
 }
 
 /// A person's decision on a proposal, finished.

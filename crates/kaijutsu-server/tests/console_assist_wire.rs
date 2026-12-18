@@ -61,7 +61,10 @@ impl Rig {
     async fn new(script: Vec<Vec<StreamEvent>>) -> Rig {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let config = SshServerConfig::ephemeral_with_root(addr.port(), "amy");
+        // A collaborator is made only from the shipped, reviewed create scripts. The
+        // ephemeral rc tree strips the exec grant from `kohai/create/S10-binding.kai`,
+        // so without this the pin check refuses it. Nothing here runs a subprocess.
+        let config = SshServerConfig::ephemeral_with_root(addr.port(), "amy").with_host_exec();
         let auth_path = config.auth_db_path.clone().expect("an ephemeral auth db");
         let db_path = config.data_dir.as_ref().unwrap().join("kernel.db");
         let amy = kaijutsu_kernel::KernelDb::open(&db_path)
@@ -180,12 +183,15 @@ impl Rig {
         assert!(self.auth().set_key_role(&self.fingerprints[who], role).unwrap());
     }
 
-    /// A pending proposal for the current epoch, made the way `propose` makes it.
-    fn proposal(&self, assist: ContextId, label: &str) -> String {
+    /// A pending proposal for the current epoch, made the way `propose` makes it:
+    /// with the template's pin in the payload.
+    async fn proposal(&self, assist: ContextId, label: &str) -> String {
+        let payload = kaijutsu_kernel::runtime::console_assist::pinned_collaborator_payload_for_test(
+            self.kernel.kernel.vfs(), &self.kernel.kernel_db, label, TEMPLATE,
+        ).await.expect("pin the template");
         let db = self.kernel.kernel_db.lock();
         db.create_console_proposal(
-            assist, OP_CREATE_COLLABORATOR,
-            &serde_json::json!({ "label": label, "template": TEMPLATE }),
+            assist, OP_CREATE_COLLABORATOR, &payload,
             &format!("Create a context '{label}' performed by '{TEMPLATE}', answering to your console. It gets no prompt and starts no turn."),
         ).unwrap()
     }
@@ -255,7 +261,7 @@ fn an_unknown_or_specialized_key_on_the_owners_principal_is_refused_everywhere()
     run_local(|| async {
         let rig = Rig::new(vec![propose_reply("never")]).await;
         let assist = rig.configure_assist();
-        let ask = rig.proposal(assist, "scribe");
+        let ask = rig.proposal(assist, "scribe").await;
         let before = rig.footprint(assist, &[&ask]);
         for who in ["unknown", "mcp"] {
             let handle = rig.session(who).await;
@@ -278,7 +284,7 @@ fn a_user_key_on_another_principal_is_not_the_owner() {
     run_local(|| async {
         let rig = Rig::new(vec![propose_reply("never")]).await;
         let assist = rig.configure_assist();
-        let ask = rig.proposal(assist, "scribe");
+        let ask = rig.proposal(assist, "scribe").await;
         let before = rig.footprint(assist, &[&ask]);
         let bob = rig.session("bob").await;
         assert_eq!(bob.console_assist_status(rig.console).await.unwrap(), AssistState::Unavailable(Refusal::NotOwner));
@@ -366,7 +372,7 @@ fn a_demoted_key_loses_authority_on_its_open_session() {
     run_local(|| async {
         let rig = Rig::new(vec![propose_reply("never")]).await;
         let assist = rig.configure_assist();
-        let ask = rig.proposal(assist, "scribe");
+        let ask = rig.proposal(assist, "scribe").await;
         let owner = rig.session("user").await;
         assert!(matches!(owner.console_assist_status(rig.console).await.unwrap(), AssistState::AwaitingDecision(_)));
         let before = rig.footprint(assist, &[&ask]);
@@ -393,7 +399,7 @@ fn a_rebound_key_is_refused_on_its_open_session() {
         for to_other_principal in [false, true] {
             let rig = Rig::new(vec![propose_reply("never")]).await;
             let assist = rig.configure_assist();
-            let ask = rig.proposal(assist, "scribe");
+            let ask = rig.proposal(assist, "scribe").await;
             let owner = rig.session("user").await;
             assert!(matches!(owner.console_assist_status(rig.console).await.unwrap(), AssistState::AwaitingDecision(_)));
             let before = rig.footprint(assist, &[&ask]);
@@ -417,7 +423,7 @@ fn stop_and_replay_after_reconnect_run_nothing() {
     run_local(|| async {
         let rig = Rig::new(vec![propose_reply("never")]).await;
         let assist = rig.configure_assist();
-        let stopped_ask = rig.proposal(assist, "scribe");
+        let stopped_ask = rig.proposal(assist, "scribe").await;
         let owner = rig.session("user").await;
 
         let receipt = done_of(owner.console_assist_stop(rig.console).await);
@@ -425,10 +431,10 @@ fn stop_and_replay_after_reconnect_run_nothing() {
         assert!(!receipt.turn_cancelled);
         assert_eq!(owner.console_assist_status(rig.console).await.unwrap(), AssistState::Stopped { epoch: receipt.epoch });
         let late = refused(owner.console_assist_decide(&stopped_ask, true).await);
-        assert!(matches!(late, Refusal::Stopped | Refusal::Stale | Refusal::AlreadyDecided), "{late:?}");
+        assert_eq!(late, Refusal::Stale);
         let (_reconnected_client, reconnected) = rig.handle("user").await;
         let late = refused(reconnected.console_assist_decide(&stopped_ask, true).await);
-        assert!(matches!(late, Refusal::Stopped | Refusal::Stale | Refusal::AlreadyDecided), "{late:?}");
+        assert_eq!(late, Refusal::Stale);
         assert_eq!(rig.live_contexts_labeled("scribe"), 0, "a decision after a stop made a context");
         assert_eq!(
             rig.kernel.kernel_db.lock().get_approval(&stopped_ask).unwrap().unwrap().status.as_str(),
@@ -437,7 +443,7 @@ fn stop_and_replay_after_reconnect_run_nothing() {
 
         // A new submit opens a new epoch; allow once, then replay on a new connection.
         rig.kernel.kernel_db.lock().bump_assist_epoch(assist).unwrap();
-        let ask = rig.proposal(assist, "scribe");
+        let ask = rig.proposal(assist, "scribe").await;
         let allowed = done_of(owner.console_assist_decide(&ask, true).await);
         assert_eq!(allowed.outcome, ProposalOutcome::Done, "{}", allowed.detail);
         assert_eq!(rig.live_contexts_labeled("scribe"), 1);
@@ -455,7 +461,7 @@ fn an_older_client_sees_no_assist_ask_and_the_wire_version_is_unchanged() {
     run_local(|| async {
         let rig = Rig::new(vec![propose_reply("never")]).await;
         let assist = rig.configure_assist();
-        let ask = rig.proposal(assist, "scribe");
+        let ask = rig.proposal(assist, "scribe").await;
         let owner = rig.session("user").await;
 
         let listing = owner.list_asks(&AskFilter::default()).await.unwrap();
